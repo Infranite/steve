@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import * as chatRightModel from "../src/thread/chat-right-model.ts"
 import {
-  buildTodayTimelineModel,
+  buildTodayChecklistModel,
   CHAT_RIGHT_SELECTION_TTL_MS,
   computeVisibleActionCount,
   extractItemOrigin,
@@ -15,6 +15,7 @@ import {
   reconcileSelectedChatTarget,
   splitUnifiedDiffHunks,
   summarizeFoldedHunks,
+  targetFromItemId,
   targetFromTodoRow,
   writeStoredChatTarget,
 } from "../src/thread/chat-right-model.ts"
@@ -254,7 +255,14 @@ test("splitUnifiedDiffHunks and summarizeFoldedHunks ignore preamble +/- headers
   assert.deepEqual(summary, { count: 2, added: 1, removed: 2 })
 })
 
-test("buildTodayTimelineModel renders today's meetings, todayDay in tz, and tomorrow merge", () => {
+test("hourly grid symbols are removed and buildTodayChecklistModel filters, sorts, and counts cleanly", () => {
+  assert.equal("TIMELINE_DEFAULT_START_HOUR" in chatRightModel, false)
+  assert.equal("TIMELINE_DEFAULT_END_HOUR" in chatRightModel, false)
+  assert.equal("TIMELINE_HOUR_HEIGHT_PX" in chatRightModel, false)
+  assert.equal("TIMELINE_EVENT_MIN_HEIGHT_PX" in chatRightModel, false)
+  assert.equal("TIMELINE_EVENT_COMPACT_HEIGHT_PX" in chatRightModel, false)
+  assert.equal("buildTodayTimelineModel" in chatRightModel, false)
+
   const tz = "Asia/Shanghai"
   const at = (dayOffset, h, m) => Date.UTC(2026, 11, 6 + dayOffset, h - 8, m, 0)
   const nowMs = at(0, 14, 20)
@@ -282,6 +290,7 @@ test("buildTodayTimelineModel renders today's meetings, todayDay in tz, and tomo
       all_day: false,
       start_ms: at(0, 14, 0),
       end_ms: at(0, 15, 0),
+      location: "Zoom",
       start: "2026-12-06 14:00",
       end: "2026-12-06 15:00",
       status: "confirmed",
@@ -319,48 +328,79 @@ test("buildTodayTimelineModel renders today's meetings, todayDay in tz, and tomo
     },
   ]
 
+  const baseTodo = (extra) => ({
+    id: "td",
+    text: "Todo",
+    state: "open",
+    item_id: null,
+    matter: null,
+    due: null,
+    due_quote: null,
+    due_kind: null,
+    due_date: null,
+    source: "you",
+    writer: "u1",
+    created: at(0, 8, 0),
+    updated: at(0, 8, 0),
+    closed: null,
+    kind: "todo",
+    parent: null,
+    target_date: null,
+    remind_at: null,
+    snooze_until: null,
+    block_event: null,
+    pri: 1,
+    star: true,
+    recur: null,
+    progress: null,
+    sources: [],
+    people: [],
+    ...extra,
+  })
+
   const todos = [
-    {
-      id: "td_tom",
-      text: "Send hiring plan",
-      state: "open",
-      item_id: null,
-      matter: null,
-      due: null,
-      due_quote: null,
-      due_kind: "date",
-      due_date: "2026-12-07",
-      source: "you",
-      writer: "u1",
-      created: at(0, 8, 0),
-      updated: at(0, 8, 0),
-      closed: null,
-      kind: "todo",
-      parent: null,
-      target_date: null,
-      remind_at: null,
-      snooze_until: null,
-      block_event: null,
-      pri: 1,
-      star: true,
-      recur: null,
-      progress: null,
-      sources: [],
-      people: [],
-    },
+    baseTodo({ id: "td_overdue", text: "Overdue item", due_kind: "date", due_date: "2026-12-05" }),
+    baseTodo({
+      id: "td_by_time",
+      text: "Send notes",
+      source: "steve",
+      writer: "steve",
+      due_kind: "time",
+      due: at(0, 16, 0),
+      parent: { id: "g1", text: "Q4 Release" },
+      sources: [{
+        conv: "mail_thread:m1",
+        message: "msg1",
+        name: "Work Mail",
+        href: "#/mail/t/m1",
+        excerpt: null,
+        account: { id: "conn_1", label: "Work", adapter: "mail" },
+      }],
+    }),
+    baseTodo({ id: "td_date_only_today", text: "Reply to team", due_kind: "date", due_date: "2026-12-06" }),
+    baseTodo({ id: "td_done_today", text: "Completed morning task", state: "done", closed: at(0, 10, 0) }),
+    baseTodo({ id: "td_tom", text: "Send hiring plan", due_kind: "date", due_date: "2026-12-07" }),
   ]
 
-  const model = buildTodayTimelineModel({ events, todos, nowMs, tz })
+  const model = buildTodayChecklistModel({ events, todos, nowMs, tz })
   assert.equal(model.todayDay, "2026-12-06")
   assert.equal(model.tomorrowDay, "2026-12-07")
-  assert.equal(model.showNowLine, true)
-  assert.equal(model.nowMinutes, 14 * 60 + 20)
-  assert.equal(model.timedEvents.length, 2)
-  assert.equal(model.timedEvents[0].status, "past")
-  assert.equal(model.timedEvents[1].status, "current")
-  assert.equal(model.tomorrowEntries.length, 2)
-  assert.equal(model.tomorrowEntries[0].kind, "meeting")
-  assert.equal(model.tomorrowEntries[1].kind, "todo")
+  assert.deepEqual(model.overdue.map((r) => r.entityId), ["td_overdue"])
+  assert.equal(model.overdue[0].late, true)
+  assert.equal(model.overdue[0].actor, "you")
+
+  assert.deepEqual(model.upcoming.map((r) => r.entityId), ["ev_cur", "td_by_time", "td_date_only_today"])
+  assert.deepEqual(model.upcoming[0].time, { kind: "range", startHm: "14:00", endHm: "15:00" })
+  assert.deepEqual(model.upcoming[1].time, { kind: "by_time", hm: "16:00" })
+  assert.equal(model.upcoming[1].isInferred, true)
+  assert.equal(model.upcoming[1].sourceHref, "#/mail/t/m1")
+  assert.deepEqual(model.upcoming[1].sourceAccount, { id: "conn_1", label: "Work", adapter: "mail" })
+  assert.equal(model.upcoming[1].goalTitle, "Q4 Release")
+  assert.deepEqual(model.upcoming[2].time, { kind: "today" })
+
+  assert.deepEqual(model.compactRows.map((r) => r.entityId), ["td_overdue", "ev_cur"])
+  assert.equal(model.tomorrowCount, 2)
+  assert.equal("tomorrowEntries" in model, false)
 })
 
 test("stored chat target entry & expiry tolerate missing or quota-failing sessionStorage", () => {
@@ -524,38 +564,109 @@ test("M3: normalizeItemTimeline accepts only Item.tl tuples and extractRecentAct
   )
 })
 
-test("today timeline preserves side-by-side and short min-height meeting layout without done markers", () => {
+test("buildTodayChecklistModel enforces TODAY_UPCOMING_MAX = 6 cap and expand toggle", () => {
   const tz = "Asia/Shanghai"
-  const nowMs = Date.UTC(2026, 11, 6, 18 - 8, 30, 0)
-  const ev = (id, sh, sm, eh, em) => ({
-    id,
-    meeting_id: id,
-    calendar: { id: "cal_work", name: "Work", scope: "mine", color: "#3b82f6" },
-    title: id,
+  const nowMs = Date.UTC(2026, 11, 6, 9 - 8, 0, 0)
+  const events = Array.from({ length: 8 }, (_, idx) => ({
+    id: `ev_${idx + 1}`,
+    meeting_id: `m_${idx + 1}`,
+    calendar: { id: "cal_work", name: "Work", scope: "mine" },
+    title: `Meeting ${idx + 1}`,
     all_day: false,
-    start_ms: Date.UTC(2026, 11, 6, sh - 8, sm, 0),
-    end_ms: Date.UTC(2026, 11, 6, eh - 8, em, 0),
+    start_ms: Date.UTC(2026, 11, 6, 10 + idx - 8, 0, 0),
+    end_ms: Date.UTC(2026, 11, 6, 10 + idx - 8, 30, 0),
     status: "confirmed",
     busy_only: false,
-    location: "",
+    version: 1,
+  }))
+
+  const folded = buildTodayChecklistModel({ events, todos: [], nowMs, tz })
+  assert.equal(folded.upcoming.length, 8)
+  assert.equal(folded.visibleUpcoming.length, 6)
+  assert.equal(folded.upcomingOverflow, 2)
+
+  const expanded = buildTodayChecklistModel({ events, todos: [], nowMs, tz, expandedUpcoming: true })
+  assert.equal(expanded.visibleUpcoming.length, 8)
+  assert.equal(expanded.upcomingOverflow, 0)
+})
+
+test("extractItemOrigin uses serverOrigin fallback and extractRecentActions unwraps steve_tool_call without Steve placeholder", () => {
+  const fromServer = extractItemOrigin({
+    originMsgId: null,
+    messages: [],
+    serverOrigin: {
+      kind: "schedule",
+      label: "定期整理",
+      text: "计划「对话整理」：52 段对话待整理",
+      href: "#/auto?flow=flw_digest",
+    },
+  })
+  assert.deepEqual(fromServer, {
+    kind: "schedule",
+    label: "定期整理",
+    text: "计划「对话整理」：52 段对话待整理",
+    href: "#/auto?flow=flw_digest",
   })
 
-  const events = [
-    ev("ev_col_long", 10, 0, 11, 0),
-    ev("ev_col_short", 10, 0, 10, 30),
-    ev("ev_short_15", 13, 0, 13, 15),
-  ]
+  const actions = extractRecentActions([
+    [
+      [
+        "tool",
+        "steve",
+        "Steve",
+        "Steve",
+        "",
+        "done",
+        0,
+        0,
+        "",
+        "steve_tool_call",
+        "",
+        "",
+        false,
+        "call_1",
+        { name: "mcp_steve_steve_digest_read", arguments: { packet: "pkt_88", chunk: 1 } },
+      ],
+    ],
+  ])
+  assert.equal(actions.length, 1)
+  assert.equal(actions[0].tool, "steve_digest_read")
+  assert.notEqual(actions[0].verb, "Steve")
+  assert.equal(actions[0].target, "pkt_88 #1")
+})
 
-  const m = buildTodayTimelineModel({ events, todos: [], nowMs, tz })
-  assert.equal(m.todayDay, "2026-12-06")
-  assert.equal(m.timedEvents.length, 3)
+test("targetFromItemId builds item/decision/doneToday keys and preserves tab only on same key", () => {
+  const openItem = targetFromItemId("ST-10")
+  assert.deepEqual(openItem, {
+    key: "item:ST-10",
+    entityKind: "item",
+    entityId: "ST-10",
+    itemId: "ST-10",
+    sessionId: null,
+    tab: "overview",
+  })
 
-  const evColLong = m.timedEvents.find((x) => x.id === "ev_col_long")
-  const evColShort = m.timedEvents.find((x) => x.id === "ev_col_short")
-  const evShort15 = m.timedEvents.find((x) => x.id === "ev_short_15")
-  assert.equal(evColLong?.cols, 2)
-  assert.equal(evColShort?.cols, 2)
-  assert.notEqual(evColLong?.col, evColShort?.col)
-  assert.ok(evShort15 && evShort15.heightPx >= chatRightModel.TIMELINE_EVENT_MIN_HEIGHT_PX)
-  assert.ok(evShort15 && evShort15.heightPx < chatRightModel.TIMELINE_EVENT_COMPACT_HEIGHT_PX)
+  const withChangesTab = { ...openItem, tab: "changes" }
+  assert.equal(targetFromItemId("ST-10", { previous: withChangesTab }).tab, "changes")
+  assert.equal(targetFromItemId("ST-11", { previous: withChangesTab }).tab, "overview")
+
+  const decideItem = targetFromItemId("ST-10", {
+    decisionId: "dec_9",
+    sessionId: "sess_9",
+    previous: withChangesTab,
+  })
+  assert.deepEqual(decideItem, {
+    key: "decision:dec_9",
+    entityKind: "decision",
+    entityId: "dec_9",
+    itemId: "ST-10",
+    sessionId: "sess_9",
+    tab: "overview",
+  })
+
+  const doneItem = targetFromItemId("ST-12", { doneToday: true })
+  assert.equal(doneItem.key, "done:item:ST-12")
+  assert.equal(doneItem.entityKind, "item")
+  assert.equal(doneItem.entityId, "ST-12")
+  assert.equal(doneItem.itemId, "ST-12")
 })

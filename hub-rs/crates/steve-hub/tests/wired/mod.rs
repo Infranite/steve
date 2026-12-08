@@ -775,7 +775,7 @@ async fn a_channel_round_trip_on_the_fake_feishu() {
         .unwrap_or_default()
         .to_string();
     assert!(
-        to.starts_with("/#/accounts/") && !to.contains("error"),
+        to.starts_with("/#/settings/connections/accounts/") && !to.contains("error"),
         "{to}"
     );
     let me: String = store_fixture::personal_feishu_connection(&e.db).expect("your connection");
@@ -940,7 +940,45 @@ async fn a_new_issue_becomes_a_suggestion() {
         .await
         .expect("github ingest");
     eventually(
-        "The incoming issue creates exactly one suggested work item.",
+        "The incoming issue opens an itemless item_proposal card without pre-creating an item.",
+        || async {
+            store_fixture::issue_item_count(&e.db) == Some(0)
+                && e.seams
+                    .flow
+                    .modules
+                    .store
+                    .decisions()
+                    .open("default")
+                    .is_ok_and(|ds| {
+                        ds.iter().any(|d| {
+                            d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
+                                && d.item_id.is_none()
+                        })
+                    })
+        },
+    )
+    .await;
+    let proposal = e
+        .seams
+        .flow
+        .modules
+        .store
+        .decisions()
+        .open("default")
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE && d.item_id.is_none())
+        .expect("open issue item_proposal card");
+    let (s, res) = e
+        .call(
+            "POST",
+            &format!("/api/decisions/{}", proposal.id),
+            Some(json!({"choice": "create"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{res}");
+    eventually(
+        "Approving the issue proposal creates exactly one suggested work item.",
         || async { store_fixture::issue_item_count(&e.db).is_some_and(|n| n == 1) },
     )
     .await;

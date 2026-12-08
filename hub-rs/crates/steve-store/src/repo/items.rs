@@ -1,15 +1,16 @@
 //! Items with their goals, dependencies, timeline and artifacts.
 
-use steve_types::ItemPhase;
+use serde_json::{Map, Value};
+use steve_types::{ItemPhase, ItemRelationKind};
 
 use super::Cached;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
-use super::{Sets, all, file_refs, next_counter, one, revision, to_json};
+use super::{Sets, all, file_refs, must, next_counter, one, revision, to_json};
 use crate::types::{double, json_or};
 use crate::{
-    Artifact, FileRef, Goal, Item, Parent, PlanRound, PlanStep, Result, Snooze, Store,
+    Artifact, FileRef, Goal, Item, Parent, PlanRound, PlanStep, Result, Snooze, Store, StoreError,
     TimelineEntry, Workspace, now, uid,
 };
 
@@ -20,6 +21,9 @@ impl Store {
     pub fn deps(&self) -> Deps<'_> {
         Deps(self)
     }
+    pub fn item_relations(&self) -> ItemRelations<'_> {
+        ItemRelations(self)
+    }
     pub fn timeline(&self) -> Timeline<'_> {
         Timeline(self)
     }
@@ -29,7 +33,8 @@ impl Store {
 }
 
 /// Fields supplied when creating an item.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// Intentionally omits [`Default`] so every caller must supply an explicit [`steve_types::ItemOrigin`].
+#[derive(Debug, Clone, Deserialize)]
 pub struct NewItem {
     pub title: String,
     pub goal: String,
@@ -38,7 +43,7 @@ pub struct NewItem {
     pub project_id: Option<String>,
     pub kind: Option<String>,
     pub phase: Option<ItemPhase>,
-    pub source: Option<(String, String)>,
+    pub source: Option<(String, steve_types::ItemSourceKind)>,
     pub parent: Option<Parent>,
     /// Written in the same transaction; for a task item they may hold at most one category
     /// ([`super::kinds::checked`]); ambiguous multiple categories are refused.
@@ -51,6 +56,8 @@ pub struct NewItem {
     /// True when `title` is a deterministic fallback and should be highlighted for renaming (#671).
     #[serde(default)]
     pub title_fallback: bool,
+    /// Required typed origin (`requested`, approved `inferred`, or `derived`).
+    pub origin: steve_types::ItemOrigin,
 }
 
 /// Editable item metadata. Cycle changes use the lifecycle repository.
@@ -179,68 +186,192 @@ impl Items<'_> {
     /// Goal version 1 is written with it.
     pub fn create(&self, ws: &str, p: &NewItem) -> Result<Option<Item>> {
         self.0.write_conn(|w| {
-            let kind = p.kind.as_deref().unwrap_or("task");
-            let prefix = one(w.c, "SELECT * FROM workspaces WHERE id = ?", [ws], Workspace::from_row)?
-                .map(|w| w.item_prefix)
-                .unwrap_or_else(|| "ST".into());
-            let task = kind == "task";
-            /* checked before anything is written: a refused set leaves no item behind */
-            let tags = if task {
-                super::kinds::ensure(w, ws)?;
-                super::kinds::checked(w.c, ws, &p.tags)?
-            } else {
-                p.tags.clone()
-            };
             let transaction = w.tx()?;
-            let tx = transaction.connection();
-            let no = if task { next_counter(tx, &format!("item:{prefix}"))? } else { 0 };
-            let id = if task { format!("{prefix}-{no}") } else { uid("chat") };
-            let t = now();
-            let source = match &p.source {
-                Some(s) => to_json(s)?,
-                None => r#"["对话","chat"]"#.to_string(),
-            };
-            let parent = p.parent.as_ref().map(to_json).transpose()?;
-            tx.run(
-                "INSERT INTO items (id, workspace_id, no, kind, title, phase, bot_id, project_id, priority, source, parent, created, updated, requested_by, title_fallback) VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, 'medium', ?, ?, ?, ?, ?, ?)",
-                params![
-                    id,
-                    ws,
-                    no,
-                    kind,
-                    p.title,
-                    p.phase.unwrap_or_default().as_str(),
-                    p.bot_id,
-                    p.project_id,
-                    source,
-                    parent,
-                    t,
-                    t,
-                    p.requested_by,
-                    p.title_fallback
-                ],
+            let mut emitted = Vec::new();
+            let item = create_on(
+                self.0,
+                transaction.connection(),
+                &mut |e| emitted.push(e),
+                ws,
+                p,
             )?;
-            super::put_item_tags(tx, &id, &tags)?;
-            tx.run("INSERT INTO item_goals (item_id, version, text, created) VALUES (?, 1, ?, ?)", params![id, p.goal, t])?;
-            if task {
-                // stats: the item's first status
-                mark_phase_change(tx, ws, &id, t, None, p.phase.unwrap_or_default().as_str())?;
-            }
-            let until = crate::diagnostics::capture_created(tx, ws, &id, t);
             transaction.commit()?;
-            if let Some(until) = until {
-                self.0.stage_diagnostic_until(until);
+            for event in emitted {
+                w.publish(event);
             }
-            w.publish(steve_types::DomainEvent::from(
-                steve_types::WorkEvent::Item {
-                    ws: ws.into(),
-                    id: id.clone().into(),
-                },
-            ));
-            one(w.c, ITEM, [&id], Item::from_row)
+            Ok(Some(item))
         })
     }
 
+    /// Creates an item inside an existing storage-contract transaction [`crate::W`].
+    pub fn create_in(w: &mut crate::W<'_>, ws: &str, p: &NewItem) -> Result<Item> {
+        w.scope(|w| {
+            let mut emitted = Vec::new();
+            let item = create_on(w.store, w.conn, &mut |e| emitted.push(e), ws, p)?;
+            for event in emitted {
+                w.emit(event);
+            }
+            Ok(item)
+        })
+    }
+}
+
+fn validate_origin(
+    conn: &rusqlite::Connection,
+    ws: &str,
+    origin: &steve_types::ItemOrigin,
+) -> Result<(&'static str, Option<String>, Option<String>)> {
+    use steve_types::{InferredApproval, ItemOrigin, RequestedBy};
+    match origin {
+        ItemOrigin::Requested { by } => {
+            let valid = match by {
+                RequestedBy::Member { id } => !id.trim().is_empty(),
+                RequestedBy::Schedule { flow_id } => !flow_id.trim().is_empty(),
+                RequestedBy::Automation { source } => !source.trim().is_empty(),
+            };
+            if !valid {
+                return Err(StoreError::Rejected(
+                    "requested item origin requires a non-empty actor".into(),
+                ));
+            }
+            Ok((origin.code(), None, None))
+        }
+        ItemOrigin::Derived { parent } => {
+            if parent.trim().is_empty() {
+                return Err(StoreError::Rejected(
+                    "derived item origin requires a non-empty parent".into(),
+                ));
+            }
+            Ok((origin.code(), None, None))
+        }
+        ItemOrigin::Inferred { approval } => match approval {
+            InferredApproval::Proposal { proposal_id } => {
+                if proposal_id.trim().is_empty() {
+                    return Err(StoreError::Rejected(
+                        "inferred proposal item requires non-empty proposal_id".into(),
+                    ));
+                }
+                let exists = super::exists(
+                    conn,
+                    "SELECT 1 FROM item_proposals WHERE id = ? AND workspace_id = ? AND status = 'open'",
+                    [proposal_id.as_str(), ws],
+                )?;
+                if !exists {
+                    return Err(StoreError::Rejected(format!(
+                        "inferred item proposal {proposal_id} does not exist in workspace {ws}"
+                    )));
+                }
+                Ok((origin.code(), Some(proposal_id.clone()), None))
+            }
+            InferredApproval::SourceDirect {
+                source_ref,
+                authorized_by,
+            } => {
+                if authorized_by.trim().is_empty() {
+                    return Err(StoreError::Rejected(
+                        "source-direct inferred item requires non-empty authorized_by".into(),
+                    ));
+                }
+                Ok((origin.code(), None, Some(to_json(source_ref)?)))
+            }
+        },
+    }
+}
+
+fn create_on(
+    store: &Store,
+    conn: &rusqlite::Connection,
+    emit: &mut impl FnMut(steve_types::BusEvent),
+    ws: &str,
+    p: &NewItem,
+) -> Result<Item> {
+    let (origin_code, proposal_id, origin_source_ref) = validate_origin(conn, ws, &p.origin)?;
+    let kind = p.kind.as_deref().unwrap_or("task");
+    let prefix = one(
+        conn,
+        "SELECT * FROM workspaces WHERE id = ?",
+        [ws],
+        Workspace::from_row,
+    )?
+    .map(|w| w.item_prefix)
+    .unwrap_or_else(|| "ST".into());
+    let task = kind == "task";
+    /* checked before anything is written: a refused set leaves no item behind */
+    let tags = if task {
+        super::kinds::ensure_on(conn, emit, ws)?;
+        super::kinds::checked(conn, ws, &p.tags)?
+    } else {
+        p.tags.clone()
+    };
+    let no = if task {
+        next_counter(conn, &format!("item:{prefix}"))?
+    } else {
+        0
+    };
+    let id = if task {
+        format!("{prefix}-{no}")
+    } else {
+        uid("chat")
+    };
+    let t = now();
+    let source = match &p.source {
+        Some((label, kind)) => {
+            if !kind.is_creatable() {
+                return Err(crate::ItemSourceError::RetiredKind {
+                    code: kind.as_str().to_owned(),
+                }
+                .into());
+            }
+            to_json(&(label, kind))?
+        }
+        None => to_json(&("对话", steve_types::ItemSourceKind::Chat))?,
+    };
+    let parent = p.parent.as_ref().map(to_json).transpose()?;
+    conn.run(
+        "INSERT INTO items (id, workspace_id, no, kind, title, phase, bot_id, project_id, priority, source, parent, created, updated, requested_by, title_fallback, origin, proposal_id, origin_source_ref) VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, 'medium', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![
+            id,
+            ws,
+            no,
+            kind,
+            p.title,
+            p.phase.unwrap_or_default().as_str(),
+            p.bot_id,
+            p.project_id,
+            source,
+            parent,
+            t,
+            t,
+            p.requested_by,
+            p.title_fallback,
+            origin_code,
+            proposal_id,
+            origin_source_ref
+        ],
+    )?;
+    super::put_item_tags(conn, &id, &tags)?;
+    conn.run(
+        "INSERT INTO item_goals (item_id, version, text, created) VALUES (?, 1, ?, ?)",
+        params![id, p.goal, t],
+    )?;
+    if task {
+        // stats: the item's first status
+        mark_phase_change(conn, ws, &id, t, None, p.phase.unwrap_or_default().as_str())?;
+    }
+    if let Some(until) = crate::diagnostics::capture_created(conn, ws, &id, t) {
+        store.stage_diagnostic_until(until);
+    }
+    emit(
+        steve_types::DomainEvent::from(steve_types::WorkEvent::Item {
+            ws: ws.into(),
+            id: id.clone().into(),
+        })
+        .into(),
+    );
+    must(one(conn, ITEM, [&id], Item::from_row)?)
+}
+
+impl Items<'_> {
     /// Sets the given fields and `updated`; an empty patch changes nothing and publishes nothing.
     pub fn patch(&self, id: &str, p: &ItemPatch) -> Result<Option<Item>> {
         self.0.write_conn(|w| {
@@ -335,6 +466,29 @@ impl Items<'_> {
                     .from_table("thread_dispatch_refs")
                     .and_where(Expr::col("target_item_id").eq(id)),
             )?;
+            let ws: Option<String> = w.one(
+                Query::select()
+                    .column("workspace_id")
+                    .from("items")
+                    .and_where(Expr::col("id").eq(id)),
+                |row| row.get(0),
+            )?;
+            if let Some(ref ws_id) = ws {
+                w.exec(
+                    Query::delete()
+                        .from_table("links")
+                        .and_where(Expr::col("workspace_id").eq(ws_id.as_str()))
+                        .and_where(Expr::col("subject_type").eq("item"))
+                        .and_where(Expr::col("subject_id").eq(id)),
+                )?;
+                w.exec(
+                    Query::delete()
+                        .from_table("links")
+                        .and_where(Expr::col("workspace_id").eq(ws_id.as_str()))
+                        .and_where(Expr::col("object_type").eq("item"))
+                        .and_where(Expr::col("object_id").eq(id)),
+                )?;
+            }
             w.exec(
                 Query::delete()
                     .from_table("item_deps")
@@ -345,13 +499,6 @@ impl Items<'_> {
                     .table("decisions")
                     .value("item_id", None::<String>)
                     .and_where(item()),
-            )?;
-            let ws: Option<String> = w.one(
-                Query::select()
-                    .column("workspace_id")
-                    .from("items")
-                    .and_where(Expr::col("id").eq(id)),
-                |row| row.get(0),
             )?;
             w.exec(
                 Query::delete()
@@ -513,28 +660,123 @@ impl Deps<'_> {
     }
 
     pub fn add(&self, item: &str, dep: &str) -> Result<()> {
+        self.add_with_meta(item, dep, "", "manual")?;
+        Ok(())
+    }
+
+    pub fn add_with_meta(&self, item: &str, dep: &str, reason: &str, source: &str) -> Result<bool> {
+        let reason = reason.trim();
+        let source = if source.trim().is_empty() {
+            "manual"
+        } else {
+            source.trim()
+        };
         self.0.write(|tx| {
             let added = tx.conn.execute(
-                "INSERT OR IGNORE INTO item_deps (item_id, dep_id, created) VALUES (?, ?, ?)",
-                params![item, dep, now()],
+                "INSERT OR IGNORE INTO item_deps (item_id, dep_id, created, reason, source) VALUES (?, ?, ?, ?, ?)",
+                params![item, dep, now(), reason, source],
             )?;
             if added > 0 {
                 super::dependency_waits::rearm_in(tx, item)?;
+            } else if !reason.is_empty() || source != "manual" {
+                tx.conn.execute(
+                    "UPDATE item_deps \
+                     SET reason = CASE WHEN ?3 <> '' THEN ?3 ELSE reason END, \
+                         source = ?4 \
+                     WHERE item_id = ?1 AND dep_id = ?2 \
+                       AND ((?3 <> '' AND reason <> ?3) OR source <> ?4)",
+                    params![item, dep, reason, source],
+                )?;
             }
-            if let Some(ws) = crate::repo::one(
-                tx.conn,
-                "SELECT workspace_id FROM items WHERE id = ?",
-                [item],
-                |r| r.get::<_, String>(0),
-            )? {
-                tx.emit(steve_types::DomainEvent::from(
-                    steve_types::WorkEvent::Item {
-                        ws: ws.into(),
-                        id: item.into(),
-                    },
-                ));
+            for target_id in [item, dep] {
+                if let Some(ws) = crate::repo::one(
+                    tx.conn,
+                    "SELECT workspace_id FROM items WHERE id = ?",
+                    [target_id],
+                    |r| r.get::<_, String>(0),
+                )? {
+                    tx.emit(steve_types::DomainEvent::from(
+                        steve_types::WorkEvent::Item {
+                            ws: ws.into(),
+                            id: target_id.into(),
+                        },
+                    ));
+                }
             }
-            Ok(())
+            Ok(added > 0)
+        })
+    }
+
+    /// Atomically checks reachability for cycles and inserts `item -> dep` inside one write transaction.
+    pub fn add_checked_with_meta(
+        &self,
+        item: &str,
+        dep: &str,
+        reason: &str,
+        source: &str,
+    ) -> Result<bool> {
+        if item == dep {
+            return Err(crate::StoreError::DepCycle);
+        }
+        let reason = reason.trim();
+        let source = if source.trim().is_empty() {
+            "manual"
+        } else {
+            source.trim()
+        };
+        self.0.write(|tx| {
+            let already: bool = tx.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM item_deps WHERE item_id = ?1 AND dep_id = ?2)",
+                [item, dep],
+                |r| r.get(0),
+            )?;
+            if !already {
+                let cycles: bool = tx.conn.query_row(
+                    "WITH RECURSIVE reach(id) AS (
+                        SELECT ?1
+                        UNION
+                        SELECT d.dep_id FROM item_deps d JOIN reach r ON d.item_id = r.id
+                    )
+                    SELECT EXISTS(SELECT 1 FROM reach WHERE id = ?2)",
+                    [dep, item],
+                    |r| r.get(0),
+                )?;
+                if cycles {
+                    return Err(crate::StoreError::DepCycle);
+                }
+            }
+            let added = tx.conn.execute(
+                "INSERT OR IGNORE INTO item_deps (item_id, dep_id, created, reason, source) VALUES (?, ?, ?, ?, ?)",
+                params![item, dep, now(), reason, source],
+            )?;
+            if added > 0 {
+                super::dependency_waits::rearm_in(tx, item)?;
+            } else if !reason.is_empty() || source != "manual" {
+                tx.conn.execute(
+                    "UPDATE item_deps \
+                     SET reason = CASE WHEN ?3 <> '' THEN ?3 ELSE reason END, \
+                         source = ?4 \
+                     WHERE item_id = ?1 AND dep_id = ?2 \
+                       AND ((?3 <> '' AND reason <> ?3) OR source <> ?4)",
+                    params![item, dep, reason, source],
+                )?;
+            }
+            for target_id in [item, dep] {
+                if let Some(ws) = crate::repo::one(
+                    tx.conn,
+                    "SELECT workspace_id FROM items WHERE id = ?",
+                    [target_id],
+                    |r| r.get::<_, String>(0),
+                )? {
+                    tx.emit(steve_types::DomainEvent::from(
+                        steve_types::WorkEvent::Item {
+                            ws: ws.into(),
+                            id: target_id.into(),
+                        },
+                    ));
+                }
+            }
+            Ok(added > 0)
         })
     }
 
@@ -544,20 +786,128 @@ impl Deps<'_> {
                 "DELETE FROM item_deps WHERE item_id = ? AND dep_id = ?",
                 [item, dep],
             )?;
-            if let Some(ws) = crate::repo::one(
-                w.c,
-                "SELECT workspace_id FROM items WHERE id = ?",
-                [item],
-                |r| r.get::<_, String>(0),
-            )? {
-                w.publish(steve_types::DomainEvent::from(
+            for target_id in [item, dep] {
+                if let Some(ws) = crate::repo::one(
+                    w.c,
+                    "SELECT workspace_id FROM items WHERE id = ?",
+                    [target_id],
+                    |r| r.get::<_, String>(0),
+                )? {
+                    w.publish(steve_types::DomainEvent::from(
+                        steve_types::WorkEvent::Item {
+                            ws: ws.into(),
+                            id: target_id.into(),
+                        },
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+pub struct ItemRelations<'a>(&'a Store);
+
+impl ItemRelations<'_> {
+    /// Inserts or updates a non-blocking item link (`Relates` or `From`) in `links`.
+    /// Symmetric `Relates` links are canonicalized to `(min(item, target), max(item, target))`.
+    /// Returns `true` only when a row was inserted or its props/source actually changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_link(
+        &self,
+        ws: &str,
+        item: &str,
+        target: &str,
+        kind: ItemRelationKind,
+        reason: &str,
+        source: &str,
+        extra_props: Option<Value>,
+    ) -> Result<bool> {
+        let predicate = match kind {
+            ItemRelationKind::Relates => "related",
+            ItemRelationKind::From => "from",
+            ItemRelationKind::Blocks => {
+                return Err(crate::StoreError::Rejected(
+                    "blocks relation uses item_deps".into(),
+                ));
+            }
+        };
+        let has_extra = matches!(&extra_props, Some(Value::Object(m)) if !m.is_empty());
+        let mut props_map = match extra_props {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        let reason = reason.trim();
+        if !reason.is_empty() {
+            props_map.insert("reason".into(), Value::String(reason.to_owned()));
+        }
+        let update_props = !reason.is_empty() || has_extra;
+        let props_json = to_json(&Value::Object(props_map))?;
+        let source = if source.trim().is_empty() {
+            "manual"
+        } else {
+            source.trim()
+        };
+        let ts = now();
+
+        self.0.write(|tx| {
+            let (subj, obj) = if kind == ItemRelationKind::Relates && target < item {
+                (target, item)
+            } else {
+                (item, target)
+            };
+
+            let existing: Option<(String, String)> = one(
+                tx.conn,
+                "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
+                [ws, subj, predicate, obj],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let changed = match existing {
+                None => {
+                    tx.conn.execute(
+                        "INSERT INTO links (workspace_id, subject_type, subject_id, predicate, object_type, object_id, props, source, confidence, created)
+                         VALUES (?1, 'item', ?2, ?3, 'item', ?4, ?5, ?6, 1.0, ?7)",
+                        params![ws, subj, predicate, obj, props_json, source, ts],
+                    )?;
+                    true
+                }
+                Some((old_props, old_source)) => {
+                    let next_props = if update_props {
+                        props_json.as_str()
+                    } else {
+                        old_props.as_str()
+                    };
+                    if next_props == old_props && source == old_source {
+                        false
+                    } else {
+                        tx.conn.execute(
+                            "UPDATE links SET props = ?5, source = ?6, created = ?7
+                             WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
+                            params![ws, subj, predicate, obj, next_props, source, ts],
+                        )?;
+                        true
+                    }
+                }
+            };
+
+            if changed {
+                tx.emit(steve_types::DomainEvent::from(
                     steve_types::WorkEvent::Item {
                         ws: ws.into(),
                         id: item.into(),
                     },
                 ));
+                if target != item {
+                    tx.emit(steve_types::DomainEvent::from(
+                        steve_types::WorkEvent::Item {
+                            ws: ws.into(),
+                            id: target.into(),
+                        },
+                    ));
+                }
             }
-            Ok(())
+            Ok(changed)
         })
     }
 }

@@ -216,6 +216,32 @@ try {
       if (p === "/api/shell") return
       if (p === "/api/me") return json({ user: { id: "usr_1", name: "Morgan", login: "morgan", email: "me@example.com", role: "owner" } })
       if (p === "/api/contacts/me") return json({ id: "me1", name: "Morgan", is_me: true, kind: "real", aliases: [], rels: ["me"], tags: [], org: null, avatar: null, note: "", status: "active", visibility: "private", profile: { checked: 1, next_check: null, source: null, fields: {} }, jobs: [], attrs: [], teams: [], merges: [], reports_to: [] })
+      if (p === "/api/me/profile") {
+        return json({
+          user_id: "usr_1",
+          has_directory_plugin: false,
+          name: { value: "Morgan", directory_value: null, origin: null, overridden: false, source_label: null, updated_at: null },
+          title: { value: null, directory_value: null, origin: null, overridden: false, source_label: null, updated_at: null },
+          department: { chain: [], directory_chain: [], origin: null, overridden: false, source_label: null, updated_at: null },
+          manager: { value: null, directory_value: null, origin: null, overridden: false, source_label: null, updated_at: null },
+          work_location: { value: null, directory_value: null, origin: null, overridden: false, directory_provides_location: false, source_label: null, updated_at: null },
+          timezone: { iana: "UTC", configured: false, local_time: "12:00" },
+          online_hours: { status: "not_enough_data", windows: null, origin: null, overridden: false, sample_days: 0, min_active_days: 10, window_days: 28, computed_at: null },
+          languages: { shares: [], origin: null, overridden: false, sample_days: 0, computed_at: null },
+          who_i_am: [],
+          how_i_communicate: [],
+          rules: [],
+          can_edit_memory: true,
+          current_focus: [],
+          recent_results: { items: [], computed_at: null, window_days: 28 },
+          help_with: [],
+          interests: [],
+          data_sources: [],
+          prompt_header_preview: null,
+          prompt_header_chars: 0,
+          prompt_header_max_chars: 300,
+        })
+      }
       if (p === "/api/vault/status") return json({ initialized: true, keychain: "ok", kek_version: 1, rotating: false, passkeys: 1 })
       if (p === "/api/passkeys") return json([{ id: "pk_1", name: "Touch ID", rp_id: "localhost", created: now }])
       if (p === "/api/vault/items") return json([vaultItem])
@@ -262,7 +288,7 @@ try {
     await page.waitForTimeout(350)
     assert.equal(gets["/api/contacts/me"], 1, "ProfileSettingsPane must refresh once on own party")
 
-    // B. VaultSettingsPane (#/settings/vault), VaultHome (#/vault), VaultItemView (#/vault/vi_1), PasskeysSection (#/passkeys)
+    // B. VaultSettingsPane (#/settings/vault), VaultItemView (#/settings/vault/vi_1), PasskeysSection (#/passkeys)
     await page.goto(base + "/test/fixtures/settings-panes.html#/settings/vault")
     await page.locator('[data-settings-pane="vault"]').waitFor()
     await page.waitForTimeout(80)
@@ -274,7 +300,7 @@ try {
     await page.waitForTimeout(350)
     assert.equal(gets["/api/vault/status"], 1, "VaultSettingsPane must refresh once on vault_config")
 
-    await page.goto(base + "/test/fixtures/settings-panes.html#/vault/vi_1")
+    await page.goto(base + "/test/fixtures/settings-panes.html#/settings/vault/vi_1")
     await page.locator("[data-del-vault]").waitFor()
     await page.waitForTimeout(80)
     gets = {}
@@ -300,8 +326,8 @@ try {
     assert.equal(gets["/api/passkeys"], 1, "PasskeysSection must refresh once on vault_config")
     assert.equal(gets["/api/vault/status"], 1, "PasskeysSection status must refresh once on vault_config")
 
-    // C. AccountsView (#/accounts) & AccountDetail + useMailSettings (#/accounts/acc_mail)
-    await page.goto(base + "/test/fixtures/settings-panes.html#/accounts")
+    // C. AccountsView (#/settings/connections/accounts) & AccountDetail + useMailSettings (#/settings/connections/accounts/acc_mail)
+    await page.goto(base + "/test/fixtures/settings-panes.html#/settings/connections/accounts")
     await page.locator("[data-add-account-menu]").waitFor()
     await page.waitForTimeout(80)
     gets = {}
@@ -312,7 +338,7 @@ try {
     await page.waitForTimeout(350)
     assert.equal(gets["/api/accounts?scope=mine"], 1, "AccountsView must refresh once on account_config")
 
-    await page.goto(base + "/test/fixtures/settings-panes.html#/accounts/acc_mail")
+    await page.goto(base + "/test/fixtures/settings-panes.html#/settings/connections/accounts/acc_mail")
     await page.locator('[data-mail-settings="con_mail"]').waitFor()
     await page.waitForTimeout(80)
     gets = {}
@@ -334,8 +360,8 @@ try {
     await page.waitForTimeout(350)
     assert.equal(gets["/api/accounts/acc_mail"], 1, "own account_config must refresh AccountDetail once")
 
-    // D. GitHub IndexView (#/github)
-    await page.goto(base + "/test/fixtures/settings-panes.html#/github")
+    // D. GitHub IndexView (#/settings/connections/github)
+    await page.goto(base + "/test/fixtures/settings-panes.html#/settings/connections/github")
     await page.locator('[data-gh-repo="acme/api"]').waitFor()
     await page.waitForTimeout(80)
     gets = {}

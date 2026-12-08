@@ -440,6 +440,8 @@ async fn remote_node_server_refuses_all_host_disk_and_mcp_rpcs() {
     for method in [
         methods::HOST_BROWSE_DIR,
         methods::HOST_DESCRIBE_DIR,
+        methods::HOST_REGISTER_ROOT,
+        methods::HOST_UNREGISTER_ROOT,
         methods::HOST_PATH_CHECK,
         methods::HOST_PROJECT_SETUP_PREVIEW,
         methods::HOST_PROJECT_SETUP_START,
@@ -525,4 +527,149 @@ async fn ordinary_upgrade_status_preserves_structured_failure_when_advertised() 
     let w_v2 = wire(fake, 2);
     let v2_state = w_v2.remote.upgrade_status(op).await.unwrap();
     assert_eq!(v2_state, expected);
+}
+
+#[tokio::test]
+async fn project_ops_gate_toggles_live_and_keeps_host_only_rpcs_forbidden() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    assert_eq!(
+        methods::spec(methods::HOST_REGISTER_ROOT).unwrap().class,
+        methods::Class::Command
+    );
+    assert_eq!(
+        methods::spec(methods::HOST_UNREGISTER_ROOT).unwrap().class,
+        methods::Class::Command
+    );
+
+    let fake = FakeNode::new("n_live_gate");
+    fake.set_features(vec![FEATURE_REMOTE_PROJECT_OPS.into()]);
+    let allow = Arc::new(AtomicBool::new(true));
+    let gate_flag = allow.clone();
+    let w = wire_project_ops_gate(fake.clone(), 1, move || gate_flag.load(Ordering::Acquire));
+
+    let reg = w
+        .remote
+        .register_root(RegisterRootRequest {
+            path: "/srv/repos/live".into(),
+            display: "live".into(),
+        })
+        .await
+        .expect("register_root allowed while gate is true");
+    assert_eq!(reg.canonical_path, "/srv/repos/live");
+
+    // Host-only RPCs stay strictly Forbidden even when project_ops gate is true.
+    for method in [
+        methods::HOST_PATH_CHECK,
+        methods::WORKSPACE_DISK_INSPECT,
+        methods::WORKSPACE_DISK_RECLAIM,
+        methods::MCP_STDIO_LIST,
+        methods::MCP_STDIO_CALL,
+        methods::MCP_STDIO_SWEEP,
+    ] {
+        let err = w
+            .hub_conn
+            .call(method, json!({}), None)
+            .await
+            .expect_err(&format!("{method} must stay Forbidden"));
+        assert_eq!(err.code, Code::Forbidden);
+    }
+
+    // Live policy hot-revoke disables project ops on the existing connection immediately.
+    allow.store(false, Ordering::Release);
+    assert_eq!(
+        w.remote
+            .browse_dir(BrowseDirRequest {
+                path: "/srv/repos".into(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+        Code::Forbidden
+    );
+    assert_eq!(
+        w.remote
+            .register_root(RegisterRootRequest {
+                path: "/srv/repos/live2".into(),
+                display: "live2".into(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+        Code::Forbidden
+    );
+    assert_eq!(
+        w.remote
+            .unregister_root(UnregisterRootRequest {
+                path: "/srv/repos/live".into(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+        Code::Forbidden
+    );
+
+    // Re-enabling exec restores project ops on the same link without reconnect.
+    allow.store(true, Ordering::Release);
+    assert!(
+        w.remote
+            .unregister_root(UnregisterRootRequest {
+                path: "/srv/repos/live".into(),
+            })
+            .await
+            .expect("unregister_root restored after gate flips true")
+            .removed
+    );
+}
+
+#[tokio::test]
+async fn repo_access_check_is_capability_gated_and_round_trips_over_wire() {
+    let fake = FakeNode::new("n_repo_access");
+    let w = wire(fake.clone(), 1);
+    let req = CheckRepoAccessRequest {
+        target: RepoAccessTarget::Directory {
+            path: "/srv/repos/demo".into(),
+            require_git: true,
+        },
+    };
+    // Without FEATURE_REPO_ACCESS_CHECK, RemoteNode fails closed with Unsupported without calling the peer.
+    let err = w
+        .remote
+        .check_repo_access(req.clone())
+        .await
+        .expect_err("older node without capability must fail closed");
+    assert_eq!(err.code, Code::Unsupported);
+
+    // Once advertised on a fresh link, check_repo_access round-trips cleanly.
+    fake.set_features(vec![FEATURE_REPO_ACCESS_CHECK.into()]);
+    let w2 = wire(fake.clone(), 2);
+    let resp = w2
+        .remote
+        .check_repo_access(req)
+        .await
+        .expect("verified directory access");
+    assert_eq!(resp.outcome, RepoAccessOutcome::Verified);
+    assert_eq!(resp.resolved_path.as_deref(), Some("/srv/repos/demo"));
+    assert!(resp.is_git);
+
+    // Custom denial outcome round-trips verbatim.
+    fake.set_repo_access_handler(|_| {
+        Ok(CheckRepoAccessResponse::denied(
+            RepoAccessFailureCode::AuthFailed,
+            "authentication required",
+        ))
+    });
+    let denied = w2
+        .remote
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::RemoteGit {
+                remote_url: "https://github.com/org/private.git".into(),
+                branch: Some("main".into()),
+            },
+        })
+        .await
+        .expect("denied response");
+    assert_eq!(denied.outcome, RepoAccessOutcome::Denied);
+    assert_eq!(denied.reason, Some(RepoAccessFailureCode::AuthFailed));
+    assert_eq!(denied.detail.as_deref(), Some("authentication required"));
 }

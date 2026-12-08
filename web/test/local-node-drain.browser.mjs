@@ -1,4 +1,4 @@
-// Browser E2E test for colocated local Node drain & switch-now on #/devices/nodes/local/version,
+// Browser E2E test for colocated local Node drain & switch-now on #/settings/mydevices/nodes/local/settings,
 // Overview/NodeDetail action parity, owner-only button visibility, and non-draining useNow(false) clock updates.
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
@@ -64,6 +64,7 @@ function makeNodes() {
       max_sessions: 4,
       running: 0,
       waiting: 0,
+      queued_sessions: 1,
       last_seen: offlineSince,
       offline: { reason: "unreachable", since: offlineSince, duration_ms: INITIAL_OFFLINE_MS },
       link: { route: "lan", via: "direct", tls: false, since: 0, latency_ms: null, latency_at: null },
@@ -83,10 +84,12 @@ async function wireRoutes(page) {
     if (!p.startsWith("/api/")) return route.continue()
     if (req.method() !== "GET") writes.push(`${req.method()} ${p}`)
     if (p === "/api/nodes") return json(route, { hub_version: HUB, nodes: makeNodes() })
+    if (p === "/api/nodes/maintenance-log") return json(route, { entries: [] })
+    if (/^\/api\/nodes\/[^/]+\/dispatch$/.test(p)) return json(route, { node_id: p.split("/")[3], bots: [] })
     if (p === "/api/devices") return json(route, { devices: [], runtimes: [] })
     if (p === "/api/vitals") return json(route, { nodes: {} })
     if (p === "/api/node-harnesses") return json(route, { nodes: {} })
-    if (p.startsWith("/api/node-harness-updates/")) return json(route, { report: { node: "local", checking: false, harnesses: [] }, runs: {}, retryable_unknown: [], auto_upgrade: { enabled: false, harnesses: {} }, at: NOW, error: null, code: null })
+    if (p.startsWith("/api/node-harness-updates/")) return json(route, { report: { node: "local", checking: false, harnesses: [] }, runs: {}, auto_failed: {}, retryable_unknown: [], auto_upgrade: { enabled: true, harnesses: {} }, at: NOW, error: null, code: null })
     if (p === "/api/nodes/local/upgrade/switch" && req.method() === "POST") {
       assert.ok(localUpdating && !localUpdating.switching)
       localUpdating = { ...localUpdating, switching: true }
@@ -109,13 +112,13 @@ async function shot(page, name) {
 }
 
 try {
-  // 1. Owner lands directly on #/devices/nodes/local/version (from banner link) and sees "立即切换" button
+  // 1. Owner lands directly on #/settings/mydevices/nodes/local/settings (from banner link) and sees "立即切换" button
   const ownerPage = await browser.newPage({ locale: "zh-CN", viewport: { width: 1360, height: 960 } })
   ownerPage.setDefaultTimeout(12_000)
   await wireRoutes(ownerPage)
 
-  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local/version")
-  await ownerPage.locator('[data-node-panel="version"]').waitFor()
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/local/settings")
+  await ownerPage.locator('[data-node-panel="settings"]').waitFor()
   await ownerPage.locator('[data-node-upgrade="builtInUpdating"]').waitFor()
   await ownerPage.locator('[data-upgrade-drain]').waitFor()
   const switchBtn = ownerPage.locator('[data-node-upgrade-switch]')
@@ -130,49 +133,49 @@ try {
   await shot(ownerPage, "local-version-owner-switching.png")
 
   // Forced switching on NodeDetail Overview shows truthful recovery semantics
-  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local")
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/local")
   await ownerPage.locator('[data-node-action="upgradeRunning"]').getByText(`正在强制把本机 Node 切换到 ${HUB}。排队中的新工作会在重启后继续；被强制中断的运行中会话可能停留在结果未知状态，需在重启后查看并手动恢复。`, { exact: true }).waitFor()
   await shot(ownerPage, "local-overview-forced-switching.png")
 
   // Natural drained switching (running == 0) never claims sessions were forcibly interrupted
   localUpdating = { ...localUpdating, running: 0, switching: true }
-  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local/version")
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/local/settings")
   await ownerPage.locator('[data-node-upgrade="builtInUpdating"]').getByText("正在切换到新版本。排队中的新工作会在 Node 重启后继续。", { exact: true }).waitFor()
   assert.equal(await ownerPage.locator('[data-node-upgrade-switch]').count(), 0)
   const naturalVersionText = await ownerPage.locator('[data-node-upgrade="builtInUpdating"]').innerText()
   assert.ok(!naturalVersionText.includes("被强制中断") && !naturalVersionText.includes("结果未知"), `natural drained switching must not show interruption copy: ${naturalVersionText}`)
   await shot(ownerPage, "local-version-natural-switching.png")
 
-  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local")
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/local")
   await ownerPage.locator('[data-node-action="upgradeRunning"]').getByText(`正在把本机 Node 切换到 ${HUB}，排队中的新工作会在重启后继续。`, { exact: true }).waitFor()
   const naturalOverviewText = await ownerPage.locator('[data-node-action="upgradeRunning"]').innerText()
   assert.ok(!naturalOverviewText.includes("被强制中断") && !naturalOverviewText.includes("结果未知"), `natural drained overview must not show interruption copy: ${naturalOverviewText}`)
 
   // 2. Owner also sees switch action on Overview and NodeDetail Overview while draining
   localUpdating = { ...localUpdating, running: 2, switching: false }
-  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local")
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices/nodes/local")
   await ownerPage.locator('[data-node-action="upgradeRunning"] [data-node-action-run="switchUpgradeNow"]').waitFor()
-  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/overview")
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices")
   await ownerPage.locator('[data-attention-switch-local]').waitFor()
   await ownerPage.close()
 
-  // 3. Non-owner (?member) never sees the "立即切换" button on Version tab, NodeDetail Overview, or Overview
+  // 3. Non-owner (?member) never sees the "立即切换" button on Settings tab, NodeDetail Overview, or Overview
   const memberPage = await browser.newPage({ locale: "zh-CN", viewport: { width: 1360, height: 960 } })
   memberPage.setDefaultTimeout(12_000)
   await wireRoutes(memberPage)
 
-  await memberPage.goto(base + "/test/fixtures/devices.html?strict&member#/devices/nodes/local/version")
-  await memberPage.locator('[data-node-panel="version"]').waitFor()
+  await memberPage.goto(base + "/test/fixtures/devices.html?strict&member#/settings/mydevices/nodes/local/settings")
+  await memberPage.locator('[data-node-panel="settings"]').waitFor()
   await memberPage.locator('[data-node-upgrade="builtInUpdating"]').waitFor()
-  assert.equal(await memberPage.locator('[data-node-upgrade-switch]').count(), 0, "member must not see switch-now button on Version tab")
+  assert.equal(await memberPage.locator('[data-node-upgrade-switch]').count(), 0, "member must not see switch-now button on Settings tab")
   await shot(memberPage, "local-version-member-draining.png")
 
-  await memberPage.goto(base + "/test/fixtures/devices.html?strict&member#/devices/nodes/local")
+  await memberPage.goto(base + "/test/fixtures/devices.html?strict&member#/settings/mydevices/nodes/local")
   await memberPage.locator('[data-node-action="upgradeRunning"]').waitFor()
   assert.equal(await memberPage.locator('[data-node-action-run="switchUpgradeNow"]').count(), 0, "member must not see switchUpgradeNow action")
 
-  await memberPage.goto(base + "/test/fixtures/devices.html?strict&member#/devices/overview")
-  await memberPage.locator('[data-attention-row="local"]').waitFor()
+  await memberPage.goto(base + "/test/fixtures/devices.html?strict&member#/settings/mydevices")
+  await memberPage.locator('[data-attention-row="local:upgradeRunning"]').waitFor()
   assert.equal(await memberPage.locator('[data-attention-switch-local]').count(), 0, "member must not see overview switch-now button")
   await memberPage.close()
 
@@ -188,8 +191,8 @@ try {
   }, clockBase)
   await wireRoutes(clockPage)
 
-  await clockPage.goto(base + "/test/fixtures/devices.html?strict#/devices/overview")
-  const offlineRow = clockPage.locator('[data-attention-row="n-offline"]')
+  await clockPage.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices")
+  const offlineRow = clockPage.locator('[data-attention-row="n-offline:offline"]')
   await offlineRow.waitFor()
   const initialOfflineText = await offlineRow.innerText()
   assert.match(initialOfflineText, /1 分钟/, `expected initial ~1m offline duration, got: ${initialOfflineText}`)
@@ -198,7 +201,7 @@ try {
   pollRev += 1
   await clockPage.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
   await clockPage.waitForFunction(() => {
-    const el = document.querySelector('[data-attention-row="n-offline"]')
+    const el = document.querySelector('[data-attention-row="n-offline:offline"]')
     return el && /6 分钟/.test(el.textContent || "")
   })
   await clockPage.close()

@@ -172,7 +172,7 @@ async fn pushed_message_creates_space_identifies_sender_and_records_event() {
             json!(party),
             json!(h.con),
             json!("王小丽：昨晚的告警是怎么回事"),
-            json!(steve_channels::rules::LABEL_UNADDRESSED),
+            json!(steve_channels::inbound::LABEL_REPLY_RECORD),
         ]
     );
 
@@ -199,24 +199,28 @@ async fn new_group_defaults_to_silent_record_with_no_inbox_decision() {
         .store()
         .read(|db| steve_channels::spaces::settings(db, &r.space_id))
         .unwrap();
-    assert!(set.muted, "new bot groups default to silent record");
+    assert_eq!(
+        set.participation_mode,
+        steve_types::ParticipationMode::Record,
+        "new bot groups default to silent record"
+    );
     assert!(!set.configured);
     push(&h, FakeChannel::message("G1", "m2", "ubob", "hi")).await;
 
-    // One-click rule change via PATCH /spaces/:id enables default rules and marks configured.
+    // One-click rule change via PATCH /spaces/:id enables active participation and marks configured.
     let (status, sp) = call(
         &h.api,
         Some(&caller(WS, ME)),
         "PATCH",
         &format!("/spaces/{}", r.space_id),
-        Some(&json!({"muted": false})),
+        Some(&json!({"participation_mode": "active"})),
     )
     .await;
     assert_eq!(status, 200, "{sp}");
-    assert_eq!(sp["muted"], false);
+    assert_eq!(sp["participation_mode"], "active");
     assert_eq!(sp["configured"], true);
 
-    // a DM: no decision; named after the other person; DMs stay active (not muted) and default to `reasoning`
+    // a DM: no decision; named after the other person; DMs stay active and default to `reasoning`
     let dm = push(&h, FakeChannel::message("D1", "d1", "ualice", "私下问一句")).await;
     assert!(dm.space_created && dm.decision_id.is_none());
     assert_eq!(dm.type_key, "im.dm");
@@ -225,7 +229,11 @@ async fn new_group_defaults_to_silent_record_with_no_inbox_decision() {
         .store()
         .read(|db| steve_channels::spaces::settings(db, &dm.space_id))
         .unwrap();
-    assert!(!dm_set.muted, "DMs are not muted by default");
+    assert_eq!(
+        dm_set.participation_mode,
+        steve_types::ParticipationMode::Active,
+        "DMs stay active by default"
+    );
     assert_eq!(
         inspect::spaces::space_name_kind_disclosure(h.env.store(), &dm.space_id).unwrap(),
         vec![json!("王小丽"), json!("dm"), json!("reasoning")]
@@ -242,7 +250,10 @@ async fn new_group_defaults_to_silent_record_with_no_inbox_decision() {
         .store()
         .read(|db| steve_channels::spaces::settings(db, &x.space_id))
         .unwrap();
-    assert!(x_set.muted);
+    assert_eq!(
+        x_set.participation_mode,
+        steve_types::ParticipationMode::Record
+    );
     assert_eq!(
         inspect::decisions::count_decisions_by_space(h.env.store()).unwrap(),
         0
@@ -455,7 +466,7 @@ async fn many_replies_do_not_silence_the_space() {
         Some(&caller(WS, ME)),
         "PATCH",
         &format!("/spaces/{}", r.space_id),
-        Some(&json!({"muted": false})),
+        Some(&json!({"participation_mode": "active"})),
     )
     .await;
     assert_eq!(status, 200);
@@ -647,7 +658,7 @@ async fn space_routes_list_detail_patch_and_404s() {
     assert_eq!(v["recent"][0]["sender"]["name"], "王小丽");
     assert_eq!(v["recent"][0]["basis"], Value::Null);
 
-    let body = json!({"duty": "负责告警排查", "muted": true, "disclosure": "reasoning", "memory_scope": "persona",
+    let body = json!({"duty": "负责告警排查", "participation_mode": "record", "disclosure": "reasoning", "memory_scope": "persona",
                       "item_defaults": {"tags": [], "project_id": null, "bot_id": null}});
     let (s, v) = call(
         &h.api,
@@ -661,14 +672,14 @@ async fn space_routes_list_detail_patch_and_404s() {
     assert_eq!(
         (
             v["duty"].clone(),
-            v["muted"].clone(),
+            v["participation_mode"].clone(),
             v["disclosure"].clone(),
             v["configured"].clone(),
             v["revision"].clone()
         ),
         (
             json!("负责告警排查"),
-            json!(true),
+            json!("record"),
             json!("reasoning"),
             json!(true),
             json!(2)

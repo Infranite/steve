@@ -36,7 +36,7 @@ pub struct CreateItem {
     /// `None` → the bot's default project; `Some(None)` → explicitly no project.
     pub project: Option<Option<String>>,
     pub tag_ids: Vec<String>,
-    pub source: [String; 2],
+    pub source: (String, steve_types::ItemSourceKind),
     /// `start` or `propose`.
     pub mode: String,
     pub actor: String,
@@ -63,6 +63,7 @@ pub struct Route {
     pub explicit_no_project: bool,
     pub tag_ids: Vec<String>,
     pub new_tags: Vec<NewTag>,
+    pub relations: Vec<steve_core::gateway::RouteRelation>,
     pub reply: String,
 }
 
@@ -143,6 +144,10 @@ fn cerr(e: CoreError) -> BackendError {
             status: 403,
             message: steve_i18n::t!("hub.release.maintainer_workflow_required"),
         },
+        CoreError::DelegatedRedLineBlocked { rule_code, reason } => BackendError {
+            status: 400,
+            message: format!("delegated approval red-line blocked ({rule_code}): {reason}"),
+        },
         CoreError::Handoff(error) => BackendError {
             status: error.http_status(),
             message: handoff_error_text(error),
@@ -175,6 +180,14 @@ fn cerr(e: CoreError) -> BackendError {
         CoreError::Store(steve_store::StoreError::TypedConflict(c)) => BackendError {
             status: 409,
             message: super::store::conflict_shown(&c),
+        },
+        CoreError::Store(steve_store::StoreError::InvalidItemSource(error)) => BackendError {
+            status: 400,
+            message: error.to_string(),
+        },
+        CoreError::DepCycle | CoreError::Store(steve_store::StoreError::DepCycle) => BackendError {
+            status: 400,
+            message: CoreError::DepCycle.to_string(),
         },
         CoreError::NoNodeAvailable(message) => BackendError {
             status: 503,
@@ -1504,7 +1517,7 @@ impl CoreDomain {
 
     pub async fn create_item(&self, p: CreateItem) -> Result<Obj, crate::error::ApiError> {
         let c = self.core.clone();
-        let [a, b] = p.source;
+        let (a, b) = p.source;
         let n = steve_core::CreateItem {
             ws: p.ws,
             goal: p.goal,
@@ -1524,12 +1537,16 @@ impl CoreDomain {
             propose: p.mode == "propose",
             proposal_prompt: None,
             proposal_draft: None,
+            accept_auto: false,
             opening: p.opening,
             files: vec![],
-            actor: Some(p.actor),
+            actor: Some(p.actor.clone()),
             requester: None,
             placement_reason: None,
             placement_why: None,
+            origin: steve_core::CoreItemOrigin::Requested(steve_types::RequestedBy::Member {
+                id: p.actor,
+            }),
         };
         let rt = self.routed.clone();
         let result =
@@ -1572,6 +1589,14 @@ impl CoreDomain {
 
     pub async fn disk_report(&self) -> BResult<Value> {
         let r = self.core.disk_report_async().await.map_err(cerr)?;
+        serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
+    }
+    pub async fn closed_unsubmitted_report(&self) -> BResult<Value> {
+        let r = self
+            .core
+            .closed_unsubmitted_report_async()
+            .await
+            .map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
     }
     pub async fn reclaim_workspaces(&self) -> BResult<Value> {
@@ -1618,6 +1643,7 @@ impl CoreDomain {
                     description: t.description,
                 })
                 .collect(),
+            relations: r.relations,
             reply: r.reply,
         }))
     }
@@ -2045,6 +2071,7 @@ impl CoreDomain {
         })
         .await
     }
+    #[allow(clippy::too_many_arguments)]
     pub async fn say_to(
         &self,
         ws: &str,
@@ -2054,6 +2081,7 @@ impl CoreDomain {
         mentions: Vec<steve_modules::contacts::item_people::Mention>,
         item: Option<String>,
         reply_to: Option<String>,
+        item_refs: Vec<steve_types::ThreadRef>,
         client_id: Option<String>,
     ) -> BResult<steve_core::thread::SayReceipt> {
         let files = refs(files)?;
@@ -2066,6 +2094,7 @@ impl CoreDomain {
         let to = steve_core::thread::SayTo {
             item: item.map(|i| i.trim().trim_start_matches('#').to_uppercase()),
             reply_to,
+            refs: item_refs,
         };
         blocking(move || {
             c.say_to_with_key_receipt(
@@ -2255,11 +2284,30 @@ impl CoreDomain {
         blocking(move || rt.dispatch_nodes(&ws)).await
     }
 
+    pub async fn node_dispatch(
+        &self,
+        ws: &str,
+        me: &str,
+        node_id: &str,
+    ) -> BResult<steve_types::devices::NodeDispatchEligibilityView> {
+        let (rt, ws, me, node_id) = (
+            self.routed.clone(),
+            ws.to_string(),
+            me.to_string(),
+            node_id.to_string(),
+        );
+        blocking(move || rt.node_dispatch(&ws, &me, &node_id)).await
+    }
+
     pub async fn bot_harnesses(
         &self,
         bot: Option<&str>,
     ) -> BResult<Vec<steve_core::harnesses::Harness>> {
         Ok(self.core.models().bot_harnesses(bot))
+    }
+
+    pub fn referenced_harnesses(&self, ws: &str) -> std::collections::BTreeSet<String> {
+        self.core.models().referenced_harnesses(ws)
     }
 
     pub async fn models_view(&self, ws: &str) -> BResult<Value> {

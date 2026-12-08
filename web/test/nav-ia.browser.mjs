@@ -2,7 +2,7 @@
 // reload persistence), combined Workspace + Hub Place menu (Mac app hides Hub without requiring shell.chrome.hub),
 // standalone Settings footer row + ⌘, (hidden in Mac app), Account menu (roles, inline theme, shortcuts, Web/Hub
 // versions, owner-only update indicator), ⌘B editable-field guard, Chat highlight on #/c/... and #/im,
-// RunningNowPill on Items (desktop + mobile), Signals as Automation 4th tab, legacy route redirects, mobile More
+// RunningNowPill on Items (desktop + mobile), Signals as Automation 4th tab, canonical routes and the unknown-route fallback, mobile More
 // regrouping, and Stats nav usage (7d / 30d / all). Runs against synthetic API fixtures only.
 import assert from "node:assert/strict"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
@@ -21,12 +21,12 @@ const steveBot = { id: "steve", name: "Steve", role: "Assistant", main: true, ha
 const decisions = [
   { id: "dec_1", ws: "ws_1", kind: "approve", subject_type: "item", subject_id: "ST-1", item_id: "ST-1", session_id: null, question: { kind: "raw", text: "Approve deploy?" }, draft: "", options: [], status: "open", result: null, requested_by: "steve", created: NOW - 60_000, resolved: null, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 1 },
   { id: "dec_2", ws: "ws_1", kind: "ask", subject_type: "item", subject_id: "ST-2", item_id: "ST-2", session_id: null, question: { kind: "raw", text: "Which target?" }, draft: "", options: [], status: "open", result: null, requested_by: "steve", created: NOW - 120_000, resolved: null, undo_until: null, space_id: null, tier: "decide", folded: null, revision: 1 },
-  { id: "dec_3", ws: "ws_1", kind: "confirm", subject_type: "party_merge", subject_id: "mp_1", item_id: null, session_id: null, question: { kind: "raw", text: "Low-priority folded card" }, draft: "", options: [], status: "open", result: null, requested_by: "steve", created: NOW - 180_000, resolved: null, undo_until: null, space_id: null, tier: "folded", folded: "low_priority", revision: 1 },
+  { id: "dec_3", ws: "ws_1", kind: "propose", subject_type: "party_merge", subject_id: "mp_1", item_id: null, session_id: null, question: { kind: "key", template: { code: "party_merge", handle: "alex.work@example.test", into_name: "Alex", reason: { code: "external_handle_match", name: "Alex" }, from: { party_id: "ct_alex_from", name: "Alex", email: "alex.work@example.test" }, into: { party_id: "ct_alex_me", name: "Alex", org: "Acme", email: "alex@acme.example" } } }, draft: "", options: ["merge", "not_same"], status: "open", result: null, requested_by: "steve", created: NOW - 180_000, resolved: null, undo_until: null, space_id: null, tier: "folded", folded: "low_priority", revision: 1 },
 ]
 const chatItems = [
-  { id: "ST-1", ws: "ws_1", no: 1, title: "Deploy check", state: { kind: "active" }, waits: [], op_blockers: [], snooze: null, bot_id: "steve", source: "chat", created: NOW - 60_000, updated: NOW - 60_000, goals: 1, archived: false, project_id: null, priority: "medium", due: null, starred: false, tags: [], accept_mode: "manual", design_gate: false, progress: "运行中", plan_done: 1, plan_total: 2, parent: null, sessions: [], queued: 0 },
+  { id: "ST-1", ws: "ws_1", no: 1, title: "Deploy check", state: { kind: "active" }, waits: ["decision"], op_blockers: [], snooze: null, bot_id: "steve", source: "chat", created: NOW - 60_000, updated: NOW - 60_000, goals: 1, archived: false, project_id: null, priority: "medium", due: null, starred: false, tags: [], accept_mode: "manual", design_gate: false, progress: "运行中", plan_done: 1, plan_total: 2, parent: null, sessions: [], queued: 0 },
   { id: "ST-3", ws: "ws_1", no: 3, title: "Sync release notes", state: { kind: "active" }, waits: [], op_blockers: [], snooze: null, bot_id: "steve", source: "chat", created: NOW - 90_000, updated: NOW - 90_000, goals: 1, archived: false, project_id: null, priority: "medium", due: null, starred: false, tags: [], accept_mode: "manual", design_gate: false, progress: "整理中", plan_done: 0, plan_total: 1, parent: null, sessions: [], queued: 0 },
-  { id: "ST-2", ws: "ws_1", no: 2, title: "Waiting task", state: { kind: "active" }, waits: ["dec_2"], op_blockers: [], snooze: null, bot_id: "steve", source: "chat", created: NOW - 120_000, updated: NOW - 120_000, goals: 1, archived: false, project_id: null, priority: "medium", due: null, starred: false, tags: [], accept_mode: "manual", design_gate: false, progress: "", plan_done: 0, plan_total: 0, parent: null, sessions: [], queued: 0 },
+  { id: "ST-2", ws: "ws_1", no: 2, title: "Waiting task", state: { kind: "active" }, waits: ["decision"], op_blockers: [], snooze: null, bot_id: "steve", source: "chat", created: NOW - 120_000, updated: NOW - 120_000, goals: 1, archived: false, project_id: null, priority: "medium", due: null, starred: false, tags: [], accept_mode: "manual", design_gate: false, progress: "", plan_done: 0, plan_total: 0, parent: null, sessions: [], queued: 0 },
 ]
 const todos = [
   { id: "td_1", text: "Reply to Morgan", state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: null, due_date: "2026-11-16", source: "you", writer: "owner", created: 0, updated: 0, closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [] },
@@ -416,15 +416,15 @@ try {
       await page.waitForTimeout(100)
       assert.equal(await state(), "collapsed", "⌘B ignored inside contentEditable")
 
-      // Outside editable controls, ⌘B expands Chat cleanly, persists across reload via sidebar_state_chat, and opens Settings
+      // Outside editable controls, ⌘B expands Chat cleanly in memory without persisting cookies, and reload returns to icon rail
       await page.evaluate(() => { (document.activeElement)?.blur?.() })
       await page.keyboard.press("ControlOrMeta+b")
       await page.waitForFunction(() => document.querySelector("[data-slot=sidebar]")?.getAttribute("data-state") === "expanded")
-      assert.match(await page.evaluate(() => document.cookie), /sidebar_state_chat=true/)
+      assert.doesNotMatch(await page.evaluate(() => document.cookie), /sidebar_state_chat/)
       assert.doesNotMatch(await page.evaluate(() => document.cookie), /(?:^|;\s*)sidebar_state=/)
       await page.reload()
       await page.locator('[data-composer="chat"]').waitFor()
-      assert.equal(await state(), "expanded", "expanded Chat sidebar survives reload")
+      assert.equal(await state(), "collapsed", "reloading Chat resets temporary sidebar expansion to icon rail")
       await page.keyboard.press("ControlOrMeta+,")
       await page.waitForFunction(() => location.hash.startsWith("#/settings"), null, { timeout: 5000 })
       await page.evaluate(() => { location.hash = "#/" })
@@ -508,7 +508,8 @@ try {
     } finally { await m.close() }
   }
 
-  // 7. Automation 4th tab (信号) + legacy URL redirects render non-blank pages (admin & non-admin)
+  // 7. Automation 4th tab (信号); canonical routes render non-blank pages; a former top-level route or an unknown
+  //    Settings category lands on the normal fallback (admin & non-admin)
   {
     const f = await open({ lang: "zh-CN", hash: "/#/auto/rules", owner: true })
     try {
@@ -517,49 +518,53 @@ try {
       await page.locator('[data-seg="signals"]').click()
       await page.waitForFunction(() => location.hash === "#/auto/signals")
 
-      const redirects = [
-        ["#/signals?g=blocked", "#/auto/signals?g=blocked"],
-        ["#/integrations", "#/settings/connections"],
-        ["#/capabilities/skills", "#/settings/caps/skills"],
-        ["#/vault", "#/settings/vault"],
-        ["#/devices", "#/settings/mydevices"],
-        ["#/devices/hub", "#/settings/devices"],
-        ["#/devices/monitor", "#/settings/health"],
-        ["#/github", "#/settings/connections/github"],
-        ["#/settings/data", "#/settings/retention"],
-        ["#/settings/stats", "#/settings/models"],
-      ]
-      for (const [legacy, expected] of redirects) {
-        await page.evaluate((h) => { location.hash = h }, legacy)
-        await page.waitForFunction((want) => location.hash === want, expected, { timeout: 5000 })
-          .catch(() => assert.fail(`redirect ${legacy} -> ${expected}, got ${JSON.stringify(errors)}`))
+      const nonBlank = async (hash) => {
         await page.waitForFunction(() => (document.querySelector('[data-slot="sidebar-inset"]')?.textContent?.trim().length ?? 0) > 0, null, { timeout: 5000 })
           .catch(async () => {
             const html = await page.evaluate(() => document.querySelector('[data-slot="sidebar-inset"]')?.innerHTML?.slice(0, 300) ?? "<missing>")
-            assert.fail(`blank page on ${legacy} -> ${expected}; html=${html}; errors=${JSON.stringify(errors)}`)
+            assert.fail(`blank page on ${hash}; html=${html}; errors=${JSON.stringify(errors)}`)
           })
       }
-      // MF2: ?focus=calendar survives #/integrations/connections/<id>?focus=calendar redirect into ConnectionDetailView
-      await page.evaluate(() => { location.hash = "#/integrations/connections/con_multi?focus=calendar" })
-      await page.waitForFunction(() => location.hash === "#/settings/connections/connections/con_multi?focus=calendar", null, { timeout: 5000 })
+      const canonical = [
+        "#/auto/signals?g=blocked",
+        "#/settings/connections",
+        "#/settings/caps/skills",
+        "#/settings/vault",
+        "#/settings/mydevices",
+        "#/settings/devices",
+        "#/settings/health",
+        "#/settings/connections/github",
+        "#/settings/retention",
+        "#/settings/models",
+      ]
+      for (const hash of canonical) {
+        await page.evaluate((h) => { location.hash = h }, hash)
+        await nonBlank(hash)
+        assert.equal(await page.evaluate(() => location.hash), hash, `${hash} is not rewritten`)
+      }
+      // a former top-level route is an unknown route: the chat fallback, never a blank page
+      await page.evaluate(() => { location.hash = "#/devices/hub" })
+      await nonBlank("#/devices/hub")
+      assert.equal(await page.evaluate(() => location.hash), "#/devices/hub")
+      // an unknown Settings category gets the explicit Settings fallback
+      await page.evaluate(() => { location.hash = "#/settings/data" })
+      await page.locator('[data-settings-fallback="unknown"]').waitFor()
+
+      // MF2: ?focus=calendar reaches ConnectionDetailView
+      await page.evaluate(() => { location.hash = "#/settings/connections/connections/con_multi?focus=calendar" })
       const calSec = page.locator('section[data-detail-section="calendar"]')
       await calSec.waitFor()
       assert.match((await calSec.getAttribute("class")) ?? "", /\bscroll-mt-6\b/, "MF2: calendar section receives focus class scroll-mt-6")
 
-      // OAuth error callback toast preserved across #/accounts?error=... redirect
-      await page.evaluate(() => { location.hash = "#/accounts?error=oauth+denied" })
+      // OAuth error callback (`/#/settings/connections/accounts?error=…`): the toast shows and the query is cleaned
+      await page.evaluate(() => { location.hash = "#/settings/connections/accounts?error=oauth+denied" })
       await page.waitForFunction(() => location.hash === "#/settings/connections/accounts", null, { timeout: 5000 })
       await page.getByText("oauth denied").first().waitFor()
     } finally { await f.close() }
 
-    // Non-admin legacy #/devices/hub & #/devices/monitor redirect to #/settings/about;
-    // direct #/settings/health & #/settings/devices render A2's explicit forbidden notice (never blank).
-    const m = await open({ lang: "zh-CN", hash: "/#/devices/hub", owner: false })
+    // Non-admin: #/settings/health & #/settings/devices render A2's explicit forbidden notice (never blank).
+    const m = await open({ lang: "zh-CN", hash: "/#/settings/health", owner: false })
     try {
-      await m.page.waitForFunction(() => location.hash === "#/settings/about", null, { timeout: 5000 })
-      await m.page.evaluate(() => { location.hash = "#/devices/monitor" })
-      await m.page.waitForFunction(() => location.hash === "#/settings/about", null, { timeout: 5000 })
-      await m.page.evaluate(() => { location.hash = "#/settings/health" })
       await m.page.locator('[data-settings-fallback="forbidden"]').waitFor()
       await m.page.evaluate(() => { location.hash = "#/settings/devices" })
       await m.page.locator('[data-settings-fallback="forbidden"]').waitFor()
@@ -627,7 +632,7 @@ try {
       "Chat highlight on #/, #/c/..., #/im, #/im/...",
       "Mac app hides Hub group & ⌘, without shell.chrome.hub",
       "Account menu roles + inline theme + shortcuts + owner-only update indicator",
-      "Automation 4th tab Signals + legacy redirects (admin & non-admin + OAuth error toast)",
+      "Automation 4th tab Signals + canonical routes and fallbacks (admin & non-admin + OAuth error toast)",
       "mobile 390 tabs + Items header pill + More regrouping + zero overflow",
       "chat first screen single waiting badge",
     ],

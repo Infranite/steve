@@ -397,7 +397,7 @@ fn seed_channel_connection(
                     membership_verified_conn: Some(conn_id),
                     has_external: false,
                     disclosure: "internal",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("feishu"),
                     now: enabled_at,
                 },
@@ -1184,8 +1184,19 @@ async fn class5_orphans_auto_reclaim_audit_trail_and_foreign_untouched() {
             WS,
             &steve_store::NewItem {
                 title: "Closed task".into(),
+                goal: String::new(),
+                bot_id: String::new(),
+                project_id: None,
+                kind: None,
                 phase: Some(steve_types::ItemPhase::Closed),
-                ..Default::default()
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -1197,8 +1208,19 @@ async fn class5_orphans_auto_reclaim_audit_trail_and_foreign_untouched() {
             WS,
             &steve_store::NewItem {
                 title: "Open task".into(),
+                goal: String::new(),
+                bot_id: String::new(),
+                project_id: None,
+                kind: None,
                 phase: Some(steve_types::ItemPhase::Active),
-                ..Default::default()
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()

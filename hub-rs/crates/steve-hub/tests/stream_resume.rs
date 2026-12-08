@@ -249,8 +249,17 @@ async fn state_watermark_and_resumable_stream() {
                 title: "x".into(),
                 goal: "x".into(),
                 bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
                 tags: vec![e.store.tags().kinds(ws).unwrap().remove(0).id],
-                ..Default::default()
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()

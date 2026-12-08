@@ -37,7 +37,7 @@ fn adds_receipt_trace_and_only_disables_the_untouched_issue_proposal() {
         )
         .unwrap();
     }
-    db::migrate(&c).unwrap();
+    c.execute_batch(db::MIGRATIONS[106]).unwrap();
     for id in ["untouched", "edited", "toggled", "other"] {
         let settings: (bool, bool) = c
             .query_row(

@@ -62,6 +62,15 @@ fn undo_created_todo(tx: &mut W<'_>, ws: &str, after: &Value) -> ApiResult<()> {
     {
         return Err(ApiError::rule(steve_i18n::t!("digest.change.todo_moved")));
     }
+    let _ = steve_store::auto_outputs::delete_for_target(tx, ws, "todo", &t)?;
+    if cur["source"] == "steve" {
+        let source_kind = cur["inferred_kind"].as_str().unwrap_or("steve").to_owned();
+        metrics::counter!(
+            "steve_todo_inferred_removed_total",
+            "source_kind" => source_kind,
+        )
+        .increment(1);
+    }
     todo::delete(tx, ws, &t)?;
     Ok(())
 }

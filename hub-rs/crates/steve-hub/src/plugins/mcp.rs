@@ -107,14 +107,14 @@ impl DecisionHandler for PluginInstallDecisions {
         if cx.choice != "yes" && cx.choice != "no" {
             return Err(ApiError::invalid("choice"));
         }
+        if !steve_store::UserRows(tx).is_hub_admin(cx.actor)? {
+            return Err(ApiError::forbidden(
+                "only the instance owner can answer a plugin install card",
+            ));
+        }
         let draft: InstallDraft = serde_json::from_str(&d.draft)
             .map_err(|_| ApiError::conflict("plugin install draft is corrupted"))?;
         if cx.choice == "yes" {
-            if !steve_store::UserRows(tx).is_hub_admin(cx.actor)? {
-                return Err(ApiError::forbidden(
-                    "only the instance owner can approve installing a plugin",
-                ));
-            }
             if !steve_store::Workspaces(tx).sole_instance_owner(cx.ws)? {
                 return Err(ApiError::forbidden(
                     "only the sole instance owner workspace can install plugins",

@@ -1,7 +1,7 @@
 import { SessionIdentity } from "@/components/session-identity"
 import { useItemState, useItemView } from "@/data/sync"
 import { useTranscriptSelector } from "@/data/transcript"
-import { botName, closedSt, closeRel, depsOpen, getItem, getSession, isKind, itemDisplayState, itemDisplayStatus, kindOf, st, tag, tagLabel, useItemRuntime, WACT, waitLine, type Item, type Sess } from "@/store"
+import { botName, closedSt, closeRel, depsOpen, getItem, getSession, isKind, itemDisplayStatus, kindOf, st, tag, tagLabel, useItemRuntime, WACT, waitLine, type Item, type Sess } from "@/store"
 import { doingStep } from "@/thread/live-activity"
 import { roomLine } from "@/thread/transcript"
 import { Button } from "@/components/ui/button"
@@ -14,8 +14,7 @@ import { go, ItemNo, Meta, Pill, RelNote, StatusDot } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { isWorkflowChildItem, parentSubscriptionId } from "@/items-hierarchy"
 import { cn } from "cn"
-import { analysisReportDotStatus, analysisReportLabelKey, closedAnalysisReport } from "@/analysis-report"
-import { ChevronRightIcon, CornerDownRightIcon, FileTextIcon, GitBranchIcon, StarIcon } from "lucide-react"
+import { ChevronRightIcon, CornerDownRightIcon, GitBranchIcon, StarIcon } from "lucide-react"
 import { memo, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import { t as tr, useT } from "@/i18n"
 
@@ -176,7 +175,6 @@ export const ItemRow = memo(function ItemRow({
 }) {
   const t = useT()
   const on = selected.has(i.id), closed = closedSt(i.st), w = i.wait
-  const closedReport = closed ? closedAnalysisReport(itemDisplayState(i).kind, i.isAnalysisReport, i.analysisReport) : undefined
   const executions = useItemRuntime(i.id)
   const work = useItemState(i.id)
   const displayStatus = itemDisplayStatus(i)
@@ -287,10 +285,6 @@ export const ItemRow = memo(function ItemRow({
       <span className="col-start-1 row-start-1 flex h-[calc(22px*var(--type-scale))] items-center justify-center" data-row-indicator>
         {pick ? (
           <Checkbox checked={on} aria-label={t("shell:item.select", { id: i.id })} data-pick={i.id} />
-        ) : closedReport ? (
-          closedReport.state === "done"
-            ? <StatusDot s="done" />
-            : <FileTextIcon className="size-3.5 text-muted-foreground" strokeWidth={2} aria-hidden />
         ) : (
           <StatusDot s={displayStatus === "run" && !activelyRunning ? "prop" : displayStatus} />
         )}
@@ -317,21 +311,9 @@ export const ItemRow = memo(function ItemRow({
             <span>{t("shell:item.childrenCount", { count: childCount })}</span>
           </button>
         )}
-        {closed && !closedReport && i.progress && <span className="min-w-0 shrink-[2] truncate type-footnote text-muted-foreground" data-item-now data-item-closed-now>{i.progress}</span>}
+        {closed && i.progress && <span className="min-w-0 shrink-[2] truncate type-footnote text-muted-foreground" data-item-now data-item-closed-now>{i.progress}</span>}
       </div>
       {side}
-      {closedReport && (
-        <Meta one className="col-span-2 col-start-3 mt-0.5">
-          <span
-            className="inline-flex min-w-0 items-center gap-1.5 truncate type-footnote text-muted-foreground"
-            data-analysis-report-state={closedReport.state}
-            title={t(analysisReportLabelKey(closedReport))}
-          >
-            <StatusDot s={analysisReportDotStatus(closedReport.state)} className="size-1.5" />
-            <span className="truncate">{t(analysisReportLabelKey(closedReport))}</span>
-          </span>
-        </Meta>
-      )}
       {/* a card waiting on you says what it asks and takes you to it; otherwise the row says what is going on now */}
       {!closed && w && (
         <div className="col-span-2 col-start-3 mt-0.5 flex min-w-0 items-center gap-2">

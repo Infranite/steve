@@ -1,5 +1,5 @@
 /* Shared personal-trigger controls reused by Channel Account (#/channels/acc/:id) and Connection Detail
- * (#/integrations/connections/:id). Preserves unsaved input when a save fails and keeps validation unified. */
+ * (#/settings/connections/connections/:id). Preserves unsaved input when a save fails and keeps validation unified. */
 import { useState } from "react"
 import { BanIcon, XIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"

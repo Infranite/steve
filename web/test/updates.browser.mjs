@@ -203,7 +203,7 @@ try {
   await page.getByText("仅实例管理员可批准和执行升级", { exact: true }).waitFor()
   assert.equal(await page.locator("[data-upgrade-enable]").count(), 0)
   assert.equal(await page.locator("[data-upgrade-guide]").count(), 0)
-  for (const kind of ["release_script", "source", "external"]) {
+  for (const kind of ["source", "external"]) {
     state.install = { kind, home, repo }; await page.reload()
     await page.locator(`[data-upgrade-guide="${kind}"]`).waitFor()
     assert.ok(!(await page.locator(`[data-upgrade-guide="${kind}"]`).innerText()).includes("local-release.py"), kind)
@@ -337,59 +337,8 @@ try {
   await page.goto(base + "/test/fixtures/updates.html?web=1.2.0"); await phase("succeeded")
   await page.locator('[data-upgrade-verify="passed"]').waitFor({ timeout: 8000 })
   assert.equal(await page.locator("[data-sidebar-hub-update]").count(), 0, "no notice once nothing newer is known")
-  // Legacy macOS launchd service: no one-click button; simultaneously shows #602 latest upgrade record/history AND the one-shot Rust migration command.
-  state = {
-    repository: "Infranite/steve",
-    current: { hub: "0.12.0", web: "0.12.0" },
-    capability: {
-      managed: false,
-      can_execute: false,
-      owner: true,
-      reason: "这台 macOS 上的 Hub 仍通过旧版脚本包装 plist 启动。",
-      reason_code: "legacy_macos_service",
-    },
-    install: { kind: "legacy_macos_service", home, legacy_service: "run_sh" },
-    check: check("available"),
-    operation: {
-      id: "macos-upgrade-0.13.0-20261126-220000",
-      idempotency_key: "",
-      version: "0.13.0",
-      phase: "rolled_back",
-      source: "terminal_deploy",
-      created_at: Date.now() - 60_000,
-      updated_at: Date.now() - 30_000,
-      requested_by: "terminal",
-      error: "probe failed: database busy",
-      previous: `${home}/releases/0.12.0`,
-      previous_version: "0.12.0",
-      target: `${home}/releases/0.13.0-aaaaaaaa`,
-    },
-    history: [{
-      id: "up_old_failed",
-      idempotency_key: "web-upgrade:Infranite/steve:0.13.0",
-      version: "0.13.0",
-      phase: "failed",
-      source: "in_app",
-      created_at: Date.now() - 7200_000,
-      updated_at: Date.now() - 7100_000,
-      requested_by: "owner",
-      error: "legacy wrapper cannot self-upgrade",
-      previous: `${home}/releases/0.12.0`,
-      previous_version: "0.12.0",
-      target: null,
-    }],
-    backup: null,
-  }
-  await page.reload()
-  await page.locator('[data-upgrade-unavailable][data-install-kind="legacy_macos_service"]').waitFor()
-  assert.equal(await page.locator("[data-upgrade-execute]").count(), 0, "legacy macOS service never offers one-click upgrade")
-  await page.locator('[data-upgrade-phase="rolled_back"][data-upgrade-source="terminal_deploy"]').waitFor()
-  assert.equal(await page.locator("[data-upgrade-record-title]").innerText(), "升级到 0.13.0 失败，已恢复到 0.12.0")
-  await page.locator("[data-upgrade-history] summary").waitFor()
-  await page.locator('[data-upgrade-guide="legacy_macos_service"]').waitFor()
-  const macosCmd = await page.locator('[data-upgrade-guide="legacy_macos_service"] [data-upgrade-command]').first().innerText()
-  assert.match(macosCmd, /--local-release upgrade-macos --home/)
   // someone else: no check of their own, no button, and no raw error/drain leakage even if present
+  state.install = { kind: "local_release", home, repo }
   state.capability = { managed: false, can_execute: false, owner: false, reason: "仅实例管理员可批准和执行升级" }; state.check = null; state.operation = null; state.history = []
   const checksNow = checks
   await page.reload(); await page.locator("[data-upgrade-unavailable]").waitFor()

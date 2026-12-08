@@ -26,7 +26,7 @@ const fits = async page => assert.ok(await page.evaluate(() => document.document
 const panel = page => page.locator('[data-node-harnesses="local"]')
 const card = (page, id = "fixture-runtime") => page.locator(`[data-node-harness-id="${id}"]`)
 const installs = (page, id = "fixture-runtime") => page.locator(`[data-harness-install="${id}"]`)
-const notInstalledToggle = page => page.locator('[data-harness-section-toggle="not_installed"]')
+const notInstalledToggle = page => page.locator('[data-harness-section-toggle="collapsed"]')
 const visibleIds = page => page.locator("[data-node-harness-id]:visible").evaluateAll(es => es.map(e => e.dataset.nodeHarnessId))
 const unfoldNotInstalled = async page => {
   await panel(page).waitFor()
@@ -103,10 +103,10 @@ async function fixture({ runtimes = [legacy, runtime("fixture-runtime", "not_ins
     else return route.fulfill({ status: 404, json: {} })
     return route.fulfill({ json: data })
   })
-  f.open = async (hash = "#/devices/nodes/local/harness") => {
+  f.open = async (hash = "#/settings/mydevices/nodes/local/harness") => {
     await page.goto(base + "/" + hash)
-    await page.locator(hash.startsWith("#/devices") ? '[data-node-harnesses="local"]' : "[data-slot=sidebar]").first().waitFor()
-    if (hash.startsWith("#/devices")) {
+    await page.locator(hash.startsWith("#/settings/mydevices") ? '[data-node-harnesses="local"]' : "[data-slot=sidebar]").first().waitFor()
+    if (hash.startsWith("#/settings/mydevices")) {
       await page.locator("[data-node-harness-id], [data-node-harness-empty], [data-harness-section-toggle]").first().waitFor()
     }
   }
@@ -130,7 +130,7 @@ try {
       assert.equal(await page.locator("[data-panel=runtimes]").count(), 0, "duplicate RuntimeSetupPanel is gone")
       assert.equal(await panel(page).count(), 1, "single unified NodeHarnesses panel")
       assert.equal(await notInstalledToggle(page).getAttribute("aria-expanded"), "false")
-      assert.equal(await page.locator('[data-harness-section-count="not_installed"]').innerText(), "6")
+      assert.equal(await page.locator('[data-harness-section-count="collapsed"]').innerText(), "6")
       // Raw paths/reasons stay inside folded details by default.
       assert.doesNotMatch(await panel(page).innerText(), /\/fixture\/|@example\/|Registry reason|Registry help|Simulated registry|credentials missing|fixture: offline/)
       assert.match(await card(page, "ready").innerText(), /2\.4\.1/)
@@ -165,7 +165,7 @@ try {
     try {
       await f.open()
       assert.deepEqual(await visibleIds(page), [])
-      assert.equal(await page.locator('[data-harness-section-count="not_installed"]').innerText(), "17")
+      assert.equal(await page.locator('[data-harness-section-count="collapsed"]').innerText(), "17")
       await unfoldNotInstalled(page)
       assert.equal((await visibleIds(page)).length, 17)
       await notInstalledToggle(page).click()
@@ -174,7 +174,7 @@ try {
       await page.locator("[data-node-harness-refresh]").click()
       await card(page, "missing-0").waitFor()
       assert.equal(await installs(page, "missing-0").isDisabled(), true)
-      assert.equal(await page.locator('[data-harness-section-count="not_installed"]').innerText(), "16")
+      assert.equal(await page.locator('[data-harness-section-count="collapsed"]').innerText(), "16")
       assert.equal(await notInstalledToggle(page).getAttribute("aria-expanded"), "false")
       f.runtimes = f.runtimes.map((r, i) => i === 0 ? runtime(r.id, "ready", [true, true]) : r)
       await page.waitForFunction(() => !document.querySelector("[data-node-harness-refresh]")?.disabled)
@@ -247,7 +247,7 @@ try {
     assert.equal(f.bots.find(b => b.id === "pi-bot").perm_mode, "full_access")
     assert.equal(f.bots.find(b => b.id === "pi-bot").model, "fixture-model")
 
-    await page.goto(base + "/#/devices/nodes/local/harness")
+    await page.goto(base + "/#/settings/mydevices/nodes/local/harness")
     await card(page).locator('[data-harness-use="fixture-runtime"]').click()
     await page.locator("#new-goal").fill("Fixture conversation after runtime installation")
     assert.match(await page.locator('[data-select="new-bot"]').innerText(), /pi-bot/)

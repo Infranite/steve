@@ -26,6 +26,11 @@ struct WorkspaceBody {
     item_prefix: Option<String>,
 }
 
+/// Maximum character length allowed in a structured `ThreadRef::Item.id`.
+const MAX_THREAD_REF_ID_LEN: usize = 80;
+/// Maximum character length allowed in structured `ThreadRef` display `title` / `why` fields.
+const MAX_THREAD_REF_TEXT_LEN: usize = 200;
+
 #[derive(serde::Deserialize)]
 struct SayBody {
     text: String,
@@ -33,6 +38,8 @@ struct SayBody {
     mentions: Option<Value>,
     item: Option<String>,
     reply_to: Option<String>,
+    #[serde(default)]
+    refs: Vec<steve_types::ThreadRef>,
     client_id: Option<String>,
 }
 
@@ -695,6 +702,21 @@ pub async fn thread_say(
     {
         bad.push("reply_to".into());
     }
+    if req.refs.len() > steve_types::MAX_THREAD_REFS
+        || req.refs.iter().any(|r| match r {
+            steve_types::ThreadRef::Item { id, title, why, .. } => {
+                !check_len(id.as_str(), 1, MAX_THREAD_REF_ID_LEN)
+                    || title
+                        .as_deref()
+                        .is_some_and(|s| s.chars().count() > MAX_THREAD_REF_TEXT_LEN)
+                    || why
+                        .as_deref()
+                        .is_some_and(|s| s.chars().count() > MAX_THREAD_REF_TEXT_LEN)
+            }
+        })
+    {
+        bad.push("refs".into());
+    }
     if req
         .client_id
         .as_deref()
@@ -712,8 +734,17 @@ pub async fn thread_say(
         mentions,
         item,
         reply_to,
+        refs: item_refs,
         client_id,
     } = req;
+    for r in &item_refs {
+        let norm_id = r.item_id().trim().trim_start_matches('#').to_uppercase();
+        if let Err(err) = super::items::own_item(&st, &c.ws, &norm_id).await {
+            metrics::counter!("steve_thread_route_ref_rejected_total", "source" => "structured")
+                .increment(1);
+            return Err(err);
+        }
+    }
     // `@` mentions (contacts P3): checked like the module does before anything happens
     let mut checked = Vec::new();
     if let Some(ms) = mentions.filter(|v| !v.is_null()) {
@@ -731,7 +762,7 @@ pub async fn thread_say(
     let receipt = st
         .domain
         .say_to(
-            &c.ws, &c.me, &text, refs, checked, item, reply_to, client_id,
+            &c.ws, &c.me, &text, refs, checked, item, reply_to, item_refs, client_id,
         )
         .await?;
     ok(json!({
@@ -1120,6 +1151,26 @@ fn decision_revision(body: &Value) -> Result<Option<i64>, ApiError> {
         .transpose()
 }
 
+fn attach_decision_release_status(out: &mut Obj) {
+    out.remove("release_status");
+    if out.get("kind").and_then(Value::as_str) != Some("approve")
+        || out.get("subject_type").and_then(Value::as_str) != Some("release")
+    {
+        return;
+    }
+    let Some(dec_id) = out.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(status) = out.get("status").and_then(Value::as_str) else {
+        return;
+    };
+    if let Some(rel) = steve_store::views::decode_release_status(dec_id, status, out.get("result"))
+        && let Ok(val) = serde_json::to_value(rel)
+    {
+        out.insert("release_status".into(), val);
+    }
+}
+
 async fn settle_decision(
     st: &AppState,
     c: &Ctx,
@@ -1127,6 +1178,16 @@ async fn settle_decision(
     revision: Option<i64>,
     command: steve_core::DecisionCommand,
 ) -> Result<Obj, ApiError> {
+    let command = match crate::wire::project_access::ProjectAccessService::from_state(st)
+        .try_settle_decision(c, &id, revision, command)
+        .await?
+    {
+        crate::wire::project_access::SettleOutcome::Handled(mut out) => {
+            super::slim::strip_decision_obj_fences(&mut out);
+            return Ok(out);
+        }
+        crate::wire::project_access::SettleOutcome::Unhandled(cmd) => cmd,
+    };
     let caller = steve_modules::Caller {
         ws: c.ws.clone(),
         me: c.me.clone(),
@@ -1135,6 +1196,7 @@ async fn settle_decision(
         .domain
         .settle_decision(caller, id, revision, command)
         .await?;
+    attach_decision_release_status(&mut out);
     super::slim::strip_decision_obj_fences(&mut out);
     Ok(out)
 }
@@ -1802,6 +1864,18 @@ pub async fn system_workspaces(
     ok(st.domain.disk_report().await?)
 }
 
+/// `GET /api/system/workspaces/unsubmitted`: closed git items whose branch still has unpushed
+/// commits (excluding branches landed on mainline or waived for the current head SHA) or whose
+/// worktree still has uncommitted changes.
+#[allow(clippy::result_large_err)]
+pub async fn system_workspaces_unsubmitted(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+) -> ApiResult {
+    instance_owner(&c)?;
+    ok(st.domain.closed_unsubmitted_report().await?)
+}
+
 /// `POST /api/system/workspaces/reclaim`: one reclaim pass now (what the ten-minute watcher does).
 pub async fn system_workspaces_reclaim(
     State(st): State<AppState>,
@@ -1944,6 +2018,8 @@ pub(crate) async fn system_health(
 const WEB_SAMPLES: usize = 500;
 const WEB_NAV_KEYS_MAX: usize = 64;
 const WEB_NAV_COUNT_MAX: u32 = 10_000;
+/// Maximum tracked web first-action duration (5 minutes), preventing runaway timer outliers.
+const WEB_FIRST_ACTION_MAX_MS: f64 = 300_000.0;
 
 #[derive(Debug, serde::Deserialize)]
 struct WebPerfReport {
@@ -1953,7 +2029,9 @@ struct WebPerfReport {
     patch_apply: Option<Vec<f64>>,
     snapshots: Option<Vec<f64>>,
     transcript_open: Option<Vec<f64>>,
+    first_action_ms: Option<Vec<f64>>,
     dom_nodes: Option<u64>,
+    attention_rows: Option<std::collections::BTreeMap<String, u32>>,
     nav_opens: Option<std::collections::BTreeMap<String, u32>>,
     errors: Option<std::collections::BTreeMap<String, u32>>,
     sse_reconnects: Option<std::collections::BTreeMap<String, u32>>,
@@ -1964,7 +2042,7 @@ struct WebPerfReport {
 pub(crate) fn record_web_perf(b: &Bytes) -> Result<Vec<(&'static str, u32)>, ApiError> {
     let report: WebPerfReport =
         serde_json::from_slice(b).map_err(|_| ApiError::Invalid(vec!["body".to_string()]))?;
-    let seconds = |k: &str, list: Option<Vec<f64>>| -> Result<Vec<f64>, ApiError> {
+    let seconds = |k: &str, list: Option<Vec<f64>>, max_ms: f64| -> Result<Vec<f64>, ApiError> {
         let bad = || ApiError::Invalid(vec![k.to_string()]);
         let Some(list) = list else {
             return Ok(vec![]);
@@ -1974,13 +2052,21 @@ pub(crate) fn record_web_perf(b: &Bytes) -> Result<Vec<(&'static str, u32)>, Api
         }
         list.into_iter()
             .map(|ms| {
-                (0.0..=60_000.0)
+                (0.0..=max_ms)
                     .contains(&ms)
                     .then_some(ms / 1000.0)
                     .ok_or_else(bad)
             })
             .collect()
     };
+    let attention_rows = report.attention_rows.unwrap_or_default();
+    if attention_rows.len() > WEB_NAV_KEYS_MAX
+        || attention_rows
+            .values()
+            .any(|&count| count > WEB_NAV_COUNT_MAX)
+    {
+        return Err(ApiError::Invalid(vec!["attention_rows".to_string()]));
+    }
     let nav_opens = report.nav_opens.unwrap_or_default();
     if nav_opens.len() > WEB_NAV_KEYS_MAX
         || nav_opens.values().any(|&count| count > WEB_NAV_COUNT_MAX)
@@ -2002,12 +2088,18 @@ pub(crate) fn record_web_perf(b: &Bytes) -> Result<Vec<(&'static str, u32)>, Api
     let page = report.page.as_deref().unwrap_or("other");
     Ok(crate::metrics::web_report(
         page,
-        &seconds("long_tasks", report.long_tasks)?,
-        &seconds("interactions", report.interactions)?,
-        &seconds("patch_apply", report.patch_apply)?,
-        &seconds("snapshots", report.snapshots)?,
-        &seconds("transcript_open", report.transcript_open)?,
+        &seconds("long_tasks", report.long_tasks, 60_000.0)?,
+        &seconds("interactions", report.interactions, 60_000.0)?,
+        &seconds("patch_apply", report.patch_apply, 60_000.0)?,
+        &seconds("snapshots", report.snapshots, 60_000.0)?,
+        &seconds("transcript_open", report.transcript_open, 60_000.0)?,
+        &seconds(
+            "first_action_ms",
+            report.first_action_ms,
+            WEB_FIRST_ACTION_MAX_MS,
+        )?,
         report.dom_nodes.filter(|n| *n <= 1_000_000),
+        &attention_rows,
         &nav_opens,
         &errors,
         &sse_reconnects,
@@ -2323,6 +2415,10 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
             delete(misc::system_harness_remove),
         )
         .route("/system/workspaces", get(misc::system_workspaces))
+        .route(
+            "/system/workspaces/unsubmitted",
+            get(misc::system_workspaces_unsubmitted),
+        )
         .route(
             "/system/workspaces/reclaim",
             post(misc::system_workspaces_reclaim),

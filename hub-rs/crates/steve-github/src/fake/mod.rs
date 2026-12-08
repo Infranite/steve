@@ -415,6 +415,24 @@ impl FakeGitHub {
         });
     }
 
+    /// Removes `branch` from `repo` (for testing deleted base branch handling).
+    pub fn remove_branch(&self, repo: &str, branch: &str) {
+        self.with(|w| {
+            if w.bare.contains(repo) {
+                let path = git::bare_path(&w.git_root, repo);
+                if git::branches(&path)
+                    .unwrap_or_default()
+                    .contains_key(branch)
+                {
+                    git::delete_branch(&path, branch).expect("delete bare branch");
+                }
+            }
+            if let Some(r) = w.repos.get_mut(repo) {
+                r.branches.remove(branch);
+            }
+        });
+    }
+
     /// Makes `repo` public or private (as a later visibility change on GitHub would).
     pub fn set_private(&self, repo: &str, private: bool) {
         self.with(|w| {

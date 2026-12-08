@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { isAttachmentPlaceholder, isRenderedMedia } from "../src/channels/attachment-placeholder.ts"
-import { answersOf, canStopHandling, conversationPreview, deriveOlderPagingState, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, isSystemNoticeRecord, mergeLiveRecordReload, mergeNewerRecords, mergeOlderRecords, outStatusText, pendingStatusLabel, pendingUndoSeconds, RECORD_REMOTE_AUTO_EMPTY_MAX, RECORD_SCROLL_TOP_LOAD_PX, shouldAutoLoadOlder, shouldStayPinnedBottom, shownUpTo, skipConnectionHref, skipReasonLabel, UNDO_TICK_MS, unsupportedCategoryLabel, workingHandlingLabel } from "../src/thread/channel-record.ts"
+import { answersOf, canStopHandling, conversationPreview, deriveOlderPagingState, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imAuthor, imTimeline, isInterceptionSkip, isSystemNoticeRecord, mergeLiveRecordReload, mergeNewerRecords, mergeOlderRecords, outStatusText, pendingStatusLabel, pendingUndoSeconds, RECORD_REMOTE_AUTO_EMPTY_MAX, RECORD_SCROLL_TOP_LOAD_PX, shouldAutoLoadOlder, shouldStayPinnedBottom, shownUpTo, skipConnectionHref, skipReasonLabel, UNDO_TICK_MS, unsupportedCategoryLabel, workingHandlingLabel } from "../src/thread/channel-record.ts"
 
 const rec = (id, created, direction = "in", turn = null, handling) => ({ id, created, direction, turn, handling })
 const msg = (id, created) => ({ id, created })
@@ -31,12 +31,31 @@ const ME = "ct_me"
 const DAY = Date.UTC(2026, 10, 20, 2)
 const im = (id, created, sender, extra = {}) => ({ id, created, direction: "in", on_behalf: "none", persona_id: null, text: "hi", attachments: [], purged: null, sender: { name: sender, party_id: sender === "me" ? ME : "ct_" + sender }, ...extra })
 
-test("yours on the right: what you wrote and what Steve sent as you; a bot's message is someone else's", () => {
-  assert.equal(imMine(im("a", DAY, "me"), ME), true)
-  assert.equal(imMine(im("b", DAY, "ann"), ME), false)
-  assert.equal(imMine({ direction: "out", on_behalf: "proxy", sender: { name: "李", party_id: null } }, ME), true)
-  assert.equal(imMine({ direction: "out", on_behalf: "persona", sender: { name: "值班助手", party_id: null } }, ME), false)
-  assert.equal(imMine(im("c", DAY, "me"), null), false, "without knowing who you are nothing is yours")
+test("imAuthor and imTimeline classify live, persona, proxy, and incoming records per Hub semantics", () => {
+  const live = { id: "r_live", created: DAY, direction: "out", on_behalf: "none", persona_id: null, text: "live", attachments: [], purged: null, sender: { name: "值班小运", party_id: null } }
+  const persona = { id: "r_persona", created: DAY + 60_000, direction: "out", on_behalf: "persona", persona_id: "per_0123456789abcdef", text: "drafted", attachments: [], purged: null, sender: { name: "值班小运", party_id: null } }
+  const proxy = { id: "r_proxy", created: DAY + 120_000, direction: "out", on_behalf: "proxy", persona_id: null, status: "sent", text: "proxied", attachments: [], purged: null, sender: { name: "你", party_id: null } }
+  const incomingOther = im("r_in_other", DAY + 180_000, "ann")
+  const incomingMe = im("r_in_me", DAY + 240_000, "me")
+
+  assert.equal(imAuthor(live, ME), "steve")
+  assert.equal(imAuthor(persona, ME), "steve")
+  assert.equal(imAuthor(proxy, ME), "me")
+  assert.equal(imAuthor(incomingOther, ME), "other")
+  assert.equal(imAuthor(incomingMe, ME), "me")
+  assert.equal(imAuthor(im("r_unknown_me", DAY + 300_000, "me"), null), "other", "without knowing who you are nothing is yours")
+
+  const items = imTimeline([live, persona, proxy, incomingOther, incomingMe], ME).filter((x) => x.k === "msg")
+  assert.deepEqual(
+    items.map((x) => ({ id: x.r.id, author: x.author, head: x.head, asYou: x.asYou })),
+    [
+      { id: "r_live", author: "steve", head: true, asYou: false },
+      { id: "r_persona", author: "steve", head: false, asYou: false },
+      { id: "r_proxy", author: "me", head: true, asYou: true },
+      { id: "r_in_other", author: "other", head: true, asYou: false },
+      { id: "r_in_me", author: "me", head: true, asYou: false },
+    ],
+  )
 })
 
 test("a run of one sender has one head; a new sender, a pause or a new day starts another", () => {
@@ -44,7 +63,7 @@ test("a run of one sender has one head; a new sender, a pause or a new day start
     im("1", DAY, "ann"), im("2", DAY + 60_000, "ann"), im("3", DAY + 120_000, "me"),
     im("4", DAY + 120_000 + IM_RUN_GAP_MS + 1, "me"), im("5", DAY + 86_400_000, "me"),
   ], ME)
-  assert.deepEqual(items.map((x) => x.k === "msg" ? `${x.r.id}:${x.mine ? "me" : "them"}:${x.head ? "head" : "-"}` : x.k),
+  assert.deepEqual(items.map((x) => x.k === "msg" ? `${x.r.id}:${x.author === "me" ? "me" : "them"}:${x.head ? "head" : "-"}` : x.k),
     ["day", "1:them:head", "2:them:-", "3:me:head", "4:me:head", "day", "5:me:head"])
 })
 
@@ -378,91 +397,31 @@ test("conversationPreview renders structured system notices and unsupported cate
   assert.equal(unsupportedCategoryLabel("other"), "暂不支持的消息")
 })
 
-test("isSystemNoticeRecord and imTimeline treat legacy untitled system UnsupportedBlock rows like system_notice without sender headers", () => {
-  const legacyUntitledSys = im("sys_legacy", DAY + 10_000, "系统消息", {
+test("isSystemNoticeRecord and imTimeline render only system_notice rows as notices without sender headers", () => {
+  const notice = im("sys_1", DAY + 10_000, "系统消息", { kind: "system_notice", text: "Alice 邀请 Bob 加入群聊" })
+  assert.equal(isSystemNoticeRecord(notice), true)
+
+  // A message whose only content is an untitled system block is still a message: plugins send notices as system_notice.
+  const message = im("sys_msg", DAY + 20_000, "系统消息", {
     kind: "message",
-    text: "[system] Feishu system message",
-    sender: { name: "系统消息", party_id: null },
     content_v2: {
-      blocks: [
-        {
-          type: "unsupported",
-          unsupported: {
-            platform_type: "system",
-            category: "system",
-            summary: "Feishu system message",
-          },
-        },
-      ],
+      blocks: [{ type: "unsupported", unsupported: { platform_type: "system", category: "system", summary: "Feishu system message" } }],
       plain_fallback: "[system] Feishu system message",
       provenance: { fidelity: { kind: "summary_only" } },
     },
   })
-  assert.equal(isSystemNoticeRecord(legacyUntitledSys), true)
-  // Missing `kind` defaults to message behavior when structured untitled system block is present
-  assert.equal(isSystemNoticeRecord({ ...legacyUntitledSys, kind: undefined }), true)
+  assert.equal(isSystemNoticeRecord(message), false)
+  assert.equal(isSystemNoticeRecord({ kind: "custom_event" }), false)
 
-  // Native system_notice stays true
-  assert.equal(isSystemNoticeRecord({ kind: "system_notice", text: "Alice 邀请 Bob 加入群聊" }), true)
-
-  // Titled system block, non-system unsupported block, multi-block, attachment-bearing, or foreign kinds stay normal messages
-  assert.equal(
-    isSystemNoticeRecord(
-      im("sys_titled", DAY + 20_000, "系统消息", {
-        kind: "message",
-        content_v2: {
-          blocks: [{ type: "unsupported", unsupported: { platform_type: "system", category: "system", title: "群规更新", summary: "Feishu system message" } }],
-          plain_fallback: "[system] 群规更新",
-          provenance: { fidelity: { kind: "summary_only" } },
-        },
-      }),
-    ),
-    false,
-  )
-  assert.equal(
-    isSystemNoticeRecord(
-      im("fin_1", DAY + 20_000, "ann", {
-        kind: "message",
-        content_v2: {
-          blocks: [{ type: "unsupported", unsupported: { platform_type: "hongbao", category: "financial" } }],
-          plain_fallback: "[hongbao] Red packet",
-          provenance: { fidelity: { kind: "summary_only" } },
-        },
-      }),
-    ),
-    false,
-  )
-  assert.equal(
-    isSystemNoticeRecord(
-      im("multi_1", DAY + 20_000, "ann", {
-        kind: "message",
-        content_v2: {
-          blocks: [
-            { type: "paragraph", inlines: [{ type: "text", text: "hi" }] },
-            { type: "unsupported", unsupported: { platform_type: "system", category: "system" } },
-          ],
-          plain_fallback: "hi",
-          provenance: { fidelity: { kind: "summary_only" } },
-        },
-      }),
-    ),
-    false,
-  )
-  assert.equal(
-    isSystemNoticeRecord({ ...legacyUntitledSys, attachments: [{ type: "file", name: "x.txt" }] }),
-    false,
-  )
-  assert.equal(isSystemNoticeRecord({ ...legacyUntitledSys, kind: "custom_event" }), false)
-
-  // Timeline renders legacy untitled system row as `{ k: "system" }` and resets run grouping afterwards
+  // Timeline renders the notice as `{ k: "system" }` and resets run grouping afterwards
   const items = imTimeline([
     im("m1", DAY + 1_000, "ann"),
-    legacyUntitledSys,
+    notice,
     im("m2", DAY + 20_000, "ann"),
   ], ME)
   assert.deepEqual(
     items.map((x) => (x.k === "msg" ? `${x.r.id}:${x.head ? "head" : "-"}` : x.k === "system" ? `system:${x.r.id}` : x.k)),
-    ["day", "m1:head", "system:sys_legacy", "m2:head"],
+    ["day", "m1:head", "system:sys_1", "m2:head"],
   )
 })
 

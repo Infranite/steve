@@ -69,7 +69,7 @@ fn is_decide_kind(d: &DecisionView) -> bool {
     }
     match d.subject_type.as_str() {
         // Permission approvals
-        "tool_call" | "secret_use" | "connection" => true,
+        "tool_call" | "secret_use" | "connection" | "plugin_install" => true,
         // Outbound approvals & channel handoff asks
         ABOUT_CHAT_MESSAGE => d.kind == "ask",
         "mail_draft"
@@ -80,19 +80,23 @@ fn is_decide_kind(d: &DecisionView) -> bool {
         | steve_types::GH_CI_RERUN
         | "release" => true,
         // Delivery acceptance, design gate, blocking item questions & effectful actions
-        "design_implementation" | "question" | "action" => true,
-        "item" => match d.kind.as_str() {
-            "propose" => match &d.question {
-                Said::Key {
-                    template: DecisionPrompt::BotNoticeProposal(p),
-                } => p.bot_notices == steve_types::BotNotices::Item,
-                _ => true,
-            },
-            "accept" | "ask" | "approve" => true,
-            _ => false,
-        },
-        // Bot creation / placement decisions
-        "no_executor" | "handoff_unavailable" | "agents_proposal" => true,
+        "design_implementation" | "question" | "action" | steve_types::UNPUSHED_COMMITS => true,
+        "item" => matches!(d.kind.as_str(), "accept" | "ask" | "approve" | "propose"),
+        steve_types::ITEM_PROPOSAL_SUBJECT_TYPE => {
+            d.kind == "propose"
+                && matches!(
+                    &d.question,
+                    Said::Key {
+                        template: DecisionPrompt::ItemProposal(p),
+                    } if p.tier_decide
+                )
+        }
+        // Bot creation / placement decisions & Project <-> Node binding gates
+        "no_executor"
+        | "handoff_unavailable"
+        | "agents_proposal"
+        | steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
+        | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT => true,
         // Failures & stalls
         "stall" | "turn_stall" | "session_start" | steve_types::HEALTH_ALERT => true,
         // High-risk flow approvals & run budget/recovery gates
@@ -253,8 +257,10 @@ fn candidate(r: &Row<'_>) -> Result<Candidate> {
         .map(|undo| undo.0);
     let undo_until = crate::decision_repo::undo_until(status, resolved, undo.as_ref());
     let options: Option<Json<Vec<String>>> = r.get(9).ok();
+    let id: String = r.get(0)?;
     let (kind, subject_type): (String, String) = (r.get(2)?, r.get(3)?);
-    let parsed_result = (subject_type == ABOUT_CHAT_MESSAGE && kind == "approve")
+    let parsed_result = ((subject_type == ABOUT_CHAT_MESSAGE || subject_type == "release")
+        && kind == "approve")
         .then(|| {
             result
                 .as_deref()
@@ -269,10 +275,13 @@ fn candidate(r: &Row<'_>) -> Result<Candidate> {
         .as_ref()
         .and_then(|r| r.get("escalated").and_then(serde_json::Value::as_bool))
         == Some(true);
+    let release_status = (subject_type == "release" && kind == "approve")
+        .then(|| super::items::decode_release_status(&id, status.as_str(), parsed_result.as_ref()))
+        .flatten();
     let wait =
         crate::wait_repo::decode_contract(r.get(21)?, r.get(22)?, r.get(23)?, r.get(24)?).ok();
     let view = DecisionView {
-        id: r.get::<String>(0)?.into(),
+        id: id.into(),
         revision: r.get(19)?,
         ws: r.get::<String>(1)?.into(),
         kind,
@@ -297,6 +306,7 @@ fn candidate(r: &Row<'_>) -> Result<Candidate> {
         tier: DecisionTier::Decide,
         folded: None,
         wait,
+        release_status,
     };
     Ok(Candidate {
         view,
@@ -345,6 +355,18 @@ impl<C: Read> DecisionViews<'_, C> {
         self.read(
             select()
                 .and_where(d(D::Status).eq("open"))
+                .order_by((D::Table, D::Created), Order::Asc)
+                .order_by((D::Table, D::Id), Order::Asc),
+        )
+    }
+
+    /// Open decisions in `ws` created strictly after `since`, oldest first.
+    pub fn open_in_workspace_since(&mut self, ws: &str, since: i64) -> Result<Vec<DecisionView>> {
+        self.read(
+            select()
+                .and_where(d(D::WorkspaceId).eq(ws))
+                .and_where(d(D::Status).eq("open"))
+                .and_where(d(D::Created).gt(since))
                 .order_by((D::Table, D::Created), Order::Asc)
                 .order_by((D::Table, D::Id), Order::Asc),
         )
@@ -492,6 +514,7 @@ mod tests {
             tier: DecisionTier::Decide,
             folded: None,
             wait: None,
+            release_status: None,
         }
     }
 
@@ -501,6 +524,7 @@ mod tests {
             ("approve", "tool_call"),
             ("approve", "secret_use"),
             ("approve", "connection"),
+            ("approve", "plugin_install"),
             ("approve", "mail_draft"),
             ("approve", "gh_pr_open"),
             ("approve", "gh_issue_open"),
@@ -510,6 +534,7 @@ mod tests {
             ("approve", "release"),
             ("accept", "item"),
             ("ask", "design_implementation"),
+            ("ask", steve_types::UNPUSHED_COMMITS),
             ("ask", "question"),
             ("approve", "action"),
             ("propose", "item"),
@@ -586,39 +611,48 @@ mod tests {
     }
 
     #[test]
-    fn bot_notice_proposal_tiers_only_item_mode_as_decide() {
-        let prompt = |mode: steve_types::BotNotices| {
-            DecisionPrompt::BotNoticeProposal(Box::new(steve_types::BotNoticeProposalPrompt {
-                space_id: "sp_1".into(),
-                space_name: "Ops".into(),
-                sender_id: "bot_1".into(),
-                sender_name: "DeployBot".into(),
-                kind_key: "alert".into(),
+    fn item_proposal_tiers_only_decide_flag_as_decide() {
+        let prompt = |tier_decide: bool| {
+            DecisionPrompt::ItemProposal(Box::new(steve_types::ItemProposalPrompt {
+                path: steve_types::ItemIntakePath::BotNotice,
+                source_ref: steve_types::SourceRef::ChannelSpace {
+                    connection_id: "con_1".into(),
+                    adapter: "feishu_user".into(),
+                    space_id: "sp_1".into(),
+                    thread_id: None,
+                    sender_id: Some("bot_1".into()),
+                },
+                source_label: "Ops".into(),
+                sender_name: Some("DeployBot".into()),
+                space_id: Some("sp_1".into()),
+                title: "Alert".into(),
+                summary: "CPU high".into(),
                 link_host: None,
-                template: None,
-                bot_notices: mode,
+                recent: vec![],
                 total_count: 1,
                 first_at: 10,
                 last_at: 10,
-                recent: vec![],
+                tier_decide,
+                extra_options: vec![],
+                ci_failure: None,
             }))
         };
 
-        let mut auto_card = sample("propose", "item");
-        auto_card.question = Said::Key {
-            template: prompt(steve_types::BotNotices::Auto),
+        let mut folded_card = sample("propose", steve_types::ITEM_PROPOSAL_SUBJECT_TYPE);
+        folded_card.question = Said::Key {
+            template: prompt(false),
         };
         assert_eq!(
-            tier(&auto_card, false, false, false, false, false),
+            tier(&folded_card, false, false, false, false, false),
             (DecisionTier::Folded, Some(FoldReason::LowPriority)),
         );
 
-        let mut item_card = sample("propose", "item");
-        item_card.question = Said::Key {
-            template: prompt(steve_types::BotNotices::Item),
+        let mut decide_card = sample("propose", steve_types::ITEM_PROPOSAL_SUBJECT_TYPE);
+        decide_card.question = Said::Key {
+            template: prompt(true),
         };
         assert_eq!(
-            tier(&item_card, false, false, false, false, false),
+            tier(&decide_card, false, false, false, false, false),
             (DecisionTier::Decide, None),
         );
     }

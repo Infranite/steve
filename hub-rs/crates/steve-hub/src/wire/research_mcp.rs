@@ -1876,14 +1876,6 @@ pub(super) async fn authorize_cached_tool(
         else {
             return false;
         };
-        if audit.iter().any(|a| {
-            a.via_registry
-                && a.tool == super::diagnostics::TOOL
-                && a.outcome != CallOutcomeKind::Refused.as_str()
-                && a.outcome != CallOutcomeKind::Error.as_str()
-        }) {
-            return false;
-        }
         let audited_connectors: Vec<String> = audit
             .into_iter()
             .filter(|a| a.via_registry && a.source == "connector")
@@ -2320,9 +2312,19 @@ mod tests {
                 ws,
                 &steve_store::NewItem {
                     title: "Active task".into(),
+                    goal: String::new(),
                     bot_id: "dev".into(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags: vec![kind_tag.clone()],
-                    ..Default::default()
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()
@@ -2334,9 +2336,19 @@ mod tests {
                     ws,
                     &steve_store::NewItem {
                         title: format!("Closed #{i}"),
+                        goal: String::new(),
                         bot_id: "dev".into(),
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
                         tags: vec![kind_tag.clone()],
-                        ..Default::default()
+                        requested_by: None,
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member { id: "me".into() },
+                        },
                     },
                 )
                 .unwrap()
@@ -2700,6 +2712,7 @@ mod tests {
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    refs_json: None,
                     files_json: None,
                     mentions_json: None,
                     reply_to_message_id: None,

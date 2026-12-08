@@ -179,6 +179,7 @@
   "flow.node.http_url": "网址不对：%{url}",
   "flow.node.item_accept": "accept 只能是 auto 或 inherit",
   "flow.node.item_mode": "mode 只能是 start 或 propose",
+  "flow.node.item_mode_removed": "事件流程里的建事项动作不再支持 mode，是否先确认由接入开关决定",
   "flow.node.link_by": "by 只能是 branch、ref 或 thread",
   "flow.node.link_fallback": "fallback 只能是 create 或 none",
   "flow.node.missing_command": "要填命令",

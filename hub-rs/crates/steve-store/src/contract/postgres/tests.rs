@@ -389,6 +389,8 @@ fn domain_round_trips(f: &mut Fixture) -> Result<()> {
     })?;
     workflow_ledger_round_trip(f)?;
     stat_rebuilds_and_foreign_bot_round_trip(f)?;
+    profile_round_trip(f)?;
+    preauth_and_plugin_install_effects_round_trip(f)?;
     Ok(())
 }
 
@@ -921,5 +923,227 @@ fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
         )
         .map_err(|e| StoreError::Storage(e.to_string()))?;
     assert_eq!(ext_type_row, ("w".to_string(), "bot".to_string(), None));
+
+    // Verify Postgres 001.sql `profile_facts` and `profile_source_exclusions` conflict/constraint paths.
+    check_conn
+        .execute(
+            "INSERT INTO profile_facts (workspace_id, user_id, field, origin_class, value_json, computed_at, sample_days, updated_at)
+             VALUES ('w', 'u1', 'online_hours', 'computed', '{\"total_active_days\":5}', 1000, 5, 1000)",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    check_conn
+        .execute(
+            "INSERT INTO profile_facts (workspace_id, user_id, field, origin_class, value_json, computed_at, sample_days, updated_at)
+             VALUES ('w', 'u1', 'online_hours', 'owner_explicit', '{\"total_active_days\":0}', 2000, 0, 2000)
+             ON CONFLICT (workspace_id, user_id, field) DO UPDATE SET
+               origin_class = excluded.origin_class,
+               value_json = excluded.value_json,
+               computed_at = excluded.computed_at,
+               sample_days = excluded.sample_days,
+               updated_at = excluded.updated_at",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    let (oh_origin, oh_updated): (String, i64) = check_conn
+        .query_row(
+            "SELECT origin_class, updated_at FROM profile_facts WHERE workspace_id = 'w' AND user_id = 'u1' AND field = 'online_hours'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    assert_eq!(oh_origin, "owner_explicit");
+    assert_eq!(oh_updated, 2000);
+    check_conn
+        .execute(
+            "INSERT INTO profile_source_exclusions (workspace_id, user_id, source_kind, source_id, created_at)
+             VALUES ('w', 'u1', 'channel_space', 'sp_1', 1000)
+             ON CONFLICT (workspace_id, user_id, source_kind, source_id) DO NOTHING",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    check_conn
+        .execute(
+            "INSERT INTO profile_source_exclusions (workspace_id, user_id, source_kind, source_id, created_at)
+             VALUES ('w', 'u1', 'channel_space', 'sp_1', 2000)
+             ON CONFLICT (workspace_id, user_id, source_kind, source_id) DO NOTHING",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    let excl_count: i64 = check_conn
+        .query_row(
+            "SELECT COUNT(*) FROM profile_source_exclusions WHERE workspace_id = 'w' AND user_id = 'u1'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    assert_eq!(excl_count, 1);
+    Ok(())
+}
+
+fn profile_round_trip(f: &mut Fixture) -> Result<()> {
+    use steve_types::{ProfileFactOrigin, ProfileSourceKind};
+
+    use crate::profile::{ProfileFactKey, ProfileFactRow, ProfileFacts, ProfileSourceExclusions};
+
+    let at = 4_000_000_300_i64;
+    f.write(|w| {
+        ProfileFacts(w).upsert(&ProfileFactRow {
+            workspace_id: "w".into(),
+            user_id: "user".into(),
+            field: ProfileFactKey::OnlineHours,
+            origin_class: ProfileFactOrigin::Computed,
+            value_json: "{\"total_active_days\":12}".into(),
+            computed_at: at,
+            sample_days: 12,
+            updated_at: at,
+        })?;
+        // Repeat upsert updates existing row cleanly on conflict.
+        let changed = ProfileFacts(w).upsert_if_not_owner_explicit(&ProfileFactRow {
+            workspace_id: "w".into(),
+            user_id: "user".into(),
+            field: ProfileFactKey::OnlineHours,
+            origin_class: ProfileFactOrigin::Computed,
+            value_json: "{\"total_active_days\":14}".into(),
+            computed_at: at + 1000,
+            sample_days: 14,
+            updated_at: at + 1000,
+        })?;
+        assert!(changed);
+
+        ProfileSourceExclusions(w).set_excluded(
+            "w",
+            "user",
+            ProfileSourceKind::ChannelSpace,
+            "sp_1",
+            true,
+            at,
+        )?;
+        // Repeat exclusion hits ON CONFLICT DO NOTHING without failing.
+        ProfileSourceExclusions(w).set_excluded(
+            "w",
+            "user",
+            ProfileSourceKind::ChannelSpace,
+            "sp_1",
+            true,
+            at + 1000,
+        )?;
+        ProfileSourceExclusions(w).set_excluded(
+            "w",
+            "user",
+            ProfileSourceKind::SteveChat,
+            crate::profile::STEVE_CHAT_SOURCE_ID,
+            true,
+            at + 1000,
+        )?;
+        Ok(())
+    })?;
+
+    f.read(|r| {
+        let row = ProfileFacts(r)
+            .get("w", "user", ProfileFactKey::OnlineHours)?
+            .expect("online_hours row");
+        assert_eq!(row.sample_days, 14);
+        assert_eq!(row.computed_at, at + 1000);
+        let listed = ProfileFacts(r).list_for_user("w", "user")?;
+        assert_eq!(listed.len(), 1);
+        let excl = ProfileSourceExclusions(r).list_for_user("w", "user")?;
+        assert_eq!(
+            excl,
+            vec![
+                (ProfileSourceKind::ChannelSpace, "sp_1".into()),
+                (
+                    ProfileSourceKind::SteveChat,
+                    crate::profile::STEVE_CHAT_SOURCE_ID.into()
+                ),
+            ]
+        );
+        Ok(())
+    })?;
+
+    f.write(|w| {
+        assert!(ProfileFacts(w).delete("w", "user", ProfileFactKey::OnlineHours)?);
+        ProfileSourceExclusions(w).set_excluded(
+            "w",
+            "user",
+            ProfileSourceKind::ChannelSpace,
+            "sp_1",
+            false,
+            at + 2000,
+        )?;
+        Ok(())
+    })?;
+
+    f.read(|r| {
+        assert!(
+            ProfileFacts(r)
+                .get("w", "user", ProfileFactKey::OnlineHours)?
+                .is_none()
+        );
+        let excl = ProfileSourceExclusions(r).list_for_user("w", "user")?;
+        assert_eq!(
+            excl,
+            vec![(
+                ProfileSourceKind::SteveChat,
+                crate::profile::STEVE_CHAT_SOURCE_ID.into()
+            )]
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn preauth_and_plugin_install_effects_round_trip(f: &mut Fixture) -> Result<()> {
+    use crate::{approval, plugin_install_effects as fx};
+
+    let at = 4_000_000_500_i64;
+    let dec_id = f.write(|w| {
+        w.db().batch(
+            "INSERT INTO approval_policies (workspace_id, mode, revision, actor)
+             VALUES ('w', 'ask', 1, 'usr_owner');",
+        )?;
+        let (dec, _) = DecisionRows(w).open_in(&NewDecision {
+            workspace_id: "w".into(),
+            kind: "approve".into(),
+            subject_type: "plugin_install".into(),
+            subject_id: "plug_pg".into(),
+            question: "Install plugin?".into(),
+            options: Some(vec!["yes".into(), "no".into()]),
+            requested_by: "steve".into(),
+            ..Default::default()
+        })?;
+        fx::enqueue(w, &dec.id, "w", "yes", at)?;
+        // Idempotent duplicate enqueue is ignored.
+        fx::enqueue(w, &dec.id, "w", "yes", at + 1)?;
+        Ok(dec.id)
+    })?;
+
+    f.read(|r| {
+        let pol = approval::policy(r, "w")?;
+        assert_eq!(pol.revision, 1);
+        assert!(pol.preauthorized.public_repo_push);
+        assert!(pol.preauthorized.plugin_repo_merge);
+        assert!(pol.preauthorized.plugin_install);
+        assert_eq!(fx::pending_ids(r, 10)?, vec![dec_id.clone()]);
+        Ok(())
+    })?;
+
+    f.write(|w| {
+        assert_eq!(fx::claim(w, &dec_id, at + 2)?, Some(1));
+        assert_eq!(fx::claim(w, &dec_id, at + 3)?, None);
+        assert_eq!(fx::recover_interrupted_running(w, at + 4)?, 1);
+        assert_eq!(fx::claim(w, &dec_id, at + 5)?, Some(2));
+        fx::mark_done(w, &dec_id, at + 6)?;
+        assert_eq!(fx::mark_failed_if_pending(w, &dec_id, "late", at + 7)?, 0);
+        Ok(())
+    })?;
+
+    f.read(|r| {
+        assert_eq!(
+            fx::get_status(r, &dec_id)?,
+            Some((fx::STATE_DONE.into(), 2, None))
+        );
+        Ok(())
+    })?;
     Ok(())
 }

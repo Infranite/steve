@@ -98,6 +98,7 @@ impl steve_flow::Core for FlowCore {
                     node: None,
                     node_tags: req.node_tag.into_iter().collect(),
                     required_specialties: vec![],
+                    excluded_bots: vec![],
                     project: req.project.map(Some),
                     source: Some(req.source),
                     parent: None,
@@ -106,25 +107,62 @@ impl steve_flow::Core for FlowCore {
                     propose: req.propose,
                     proposal_prompt: req.proposal_prompt,
                     proposal_draft: req.proposal_draft,
+                    accept_auto: req.accept_auto,
                     opening: None,
                     files: vec![],
                     actor: Some("steve".into()),
                     requester: req.requester,
-                    ..Default::default()
+                    placement_reason: None,
+                    placement_why: None,
+                    title_fallback: false,
+                    origin: steve_core::CoreItemOrigin::Requested(req.requested_by),
                 })
                 .map_err(|e| e.to_string())?;
-            if req.accept_auto {
-                let p = steve_store::ItemPatch {
-                    accept_mode: Some(Some("auto".into())),
-                    ..Default::default()
-                };
-                c.store()
-                    .store()
-                    .items()
-                    .patch(&item.id, &p)
-                    .map_err(|e| e.to_string())?;
-            }
             Ok(item.id)
+        })
+        .await
+    }
+    async fn submit_item_candidate(
+        &self,
+        req: steve_flow::ports::ItemCandidateRequest,
+    ) -> Result<steve_types::IntakeOutcome, String> {
+        let c = self.core.clone();
+        blocking(move || {
+            c.submit_item_candidate(steve_core::ItemCandidate {
+                ws: req.ws,
+                title: req.title,
+                goal: req.goal,
+                bot: req.bot,
+                node: None,
+                node_tags: req.node_tag.into_iter().collect(),
+                required_specialties: vec![],
+                excluded_bots: vec![],
+                project: req.project.map(Some),
+                tag_ids: req.tag_ids,
+                deps: vec![],
+                source: req.source,
+                accept_auto: req.accept_auto,
+                opening: None,
+                files: vec![],
+                requester: None,
+                placement_reason: None,
+                placement_why: None,
+                title_fallback: req.title_fallback,
+                path: req.path,
+                source_ref: req.source_ref,
+                source_label: req.source_label,
+                sender_name: req.sender_name,
+                space_id: req.space_id,
+                summary: req.summary,
+                link_host: req.link_host,
+                sample: req.sample,
+                fold_key_override: req.fold_key_override,
+                ci_failure: req.ci_failure,
+                links: req.links,
+                tier_decide: req.tier_decide,
+                chat_origin: None,
+            })
+            .map_err(|e| e.to_string())
         })
         .await
     }
@@ -149,6 +187,40 @@ impl steve_flow::Core for FlowCore {
     async fn digest_text(&self, ws: &str) -> Result<String, String> {
         let (c, ws) = (self.core.clone(), ws.to_string());
         blocking(move || c.digest_text(&ws).map_err(|e| e.to_string())).await
+    }
+    async fn create_digest_batch(
+        &self,
+        req: steve_flow::DigestBatchRequest,
+    ) -> Result<steve_flow::DigestBatchCreated, String> {
+        let c = self.core.clone();
+        blocking(move || {
+            let created = c
+                .create_digest_batch(steve_core::DigestBatchCreateRequest {
+                    ws: req.ws,
+                    flow_id: req.flow_id,
+                    flow_run_id: req.flow_run_id,
+                    schedule_name: req.schedule_name,
+                    local_day: req.local_day,
+                    mm_dd: req.mm_dd,
+                    what: req.what,
+                    planned: req.planned,
+                    last: req.last,
+                    bot: req.bot,
+                    project: req.project,
+                    tag_ids: req.tag_ids,
+                    requester: req.requester,
+                    propose: req.propose,
+                    accept_auto: req.accept_auto,
+                    now: req.now,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(steve_flow::DigestBatchCreated {
+                parent_item_id: created.parent_item_id,
+                child_item_id: created.child_item_id,
+                batch_no: created.batch_no,
+            })
+        })
+        .await
     }
     /// `item.link` (S2): the text goes to the item like a user supplement (`auto`: steer a running
     /// turn, else a new one).
@@ -367,7 +439,17 @@ mod tests {
                     title: "Ended PR item".into(),
                     goal: "Already finished".into(),
                     bot_id: "steve".into(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![],
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .expect("create item")
@@ -413,7 +495,17 @@ mod tests {
                     title: "Cancelling PR item".into(),
                     goal: "Stopping".into(),
                     bot_id: "steve".into(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![],
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .expect("create closing item")

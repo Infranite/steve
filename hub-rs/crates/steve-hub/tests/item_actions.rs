@@ -396,7 +396,16 @@ async fn closing_a_parent_archives_a_historical_failed_child_over_http() {
                 title: "parent".into(),
                 goal: "fixture parent".into(),
                 bot_id: "steve".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -419,11 +428,19 @@ async fn closing_a_parent_archives_a_historical_failed_child_over_http() {
                 title: "failed child".into(),
                 goal: "fixture attempt".into(),
                 bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
                 parent: Some(steve_store::Parent {
                     item: Some(Some(parent.id.clone())),
                     ..Default::default()
                 }),
-                ..Default::default()
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Derived {
+                    parent: parent.id.clone(),
+                },
             },
         )
         .unwrap()

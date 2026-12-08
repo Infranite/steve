@@ -73,7 +73,7 @@
 //!     [`config::CommentGrants`] ([`config::GrantCapability`]: Chinese name “在 GitHub 评论”, the
 //!     repo as resource, `plan_grant` → a `gh.grant.add` operation); the grants list shows the
 //!     resource with `resource_label`;
-//! 22. web: `#/github/:repo` reads `GET /github/repos/:id`; Issue rows' “转成事项” posts to-item.
+//! 22. web: `#/settings/connections/github/:repo` reads `GET /github/repos/:id`; Issue rows' “转成事项” posts to-item.
 
 steve_i18n::init!();
 
@@ -82,8 +82,6 @@ pub mod adapters;
 pub mod after;
 pub mod api;
 pub mod auth;
-pub mod automation;
-pub(crate) mod automation_rules;
 pub mod ci_triage;
 pub mod comment;
 pub mod config;
@@ -94,6 +92,7 @@ pub mod events;
 pub mod flow;
 pub mod hooks;
 pub mod issues;
+pub mod item_source;
 pub mod link;
 pub mod manifest;
 pub mod mcp;
@@ -217,8 +216,6 @@ struct Inner {
     git_nodes: RwLock<Option<Arc<dyn push::GitNodes>>>,
     /// Configured plugin library repositories for deterministic `PluginRepoMerge` checks.
     plugin_repos: RwLock<Option<Arc<dyn PluginRepos>>>,
-    /// Settle delay before running an Issue triage model call (default: [`automation::ISSUE_TRIAGE_SETTLE_DELAY`]).
-    issue_triage_settle_delay: RwLock<std::time::Duration>,
 }
 
 impl GitHub {
@@ -245,7 +242,6 @@ impl GitHub {
             sessions: RwLock::new(None),
             git_nodes: RwLock::new(None),
             plugin_repos: RwLock::new(None),
-            issue_triage_settle_delay: RwLock::new(automation::ISSUE_TRIAGE_SETTLE_DELAY),
         }))
     }
 
@@ -268,24 +264,6 @@ impl GitHub {
             .as_ref()
             .is_some_and(|p| p.is_plugin_repo(full_name))
     }
-
-    /// Overrides the Issue triage settle delay (e.g. shorter or zero in tests).
-    pub fn set_issue_triage_settle_delay(&self, delay: std::time::Duration) {
-        *self
-            .0
-            .issue_triage_settle_delay
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = delay;
-    }
-
-    pub(crate) fn issue_triage_settle_delay(&self) -> std::time::Duration {
-        *self
-            .0
-            .issue_triage_settle_delay
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
     /// steve-core for the wrap-up (finish, fail, progress). Default: [`NoCore`].
     pub fn set_core(&self, c: Arc<dyn ItemCore>) {
         *self.0.core.write().unwrap_or_else(|e| e.into_inner()) = c;

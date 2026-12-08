@@ -11,7 +11,7 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { st, toast } from "@/store"
 import { Unauthenticated } from "@/api"
-import { go, Page, Group, Row, SectionLabel, Meta, Empty, StatusDot, ConnectPrompt } from "@/ui"
+import { go, Group, Row, SectionLabel, Meta, Empty, StatusDot, ConnectPrompt } from "@/ui"
 import { SettingsFrame } from "@/settings-shell"
 import { HoverCard } from "@/components/affect/hover-card-clean"
 import { Select } from "@/view-shared"
@@ -74,21 +74,21 @@ function GhMark({ className }: { className?: string }) {
 export const GhIcon = () => <span className={ICO}><GhMark className="size-4" /></span>
 const projectName = (id: string) => st.projects.find((p) => p.id === id)?.name ?? id
 
-/* one-shot query of #/github?error=…|app=created|link=<project>: read, then the hash is cleaned (which remounts the page) */
+/* one-shot query of #/settings/connections/github?error=…|app=created|link=<project>: read, then the hash is cleaned (which remounts the page) */
 let flash: { error?: string; errorCode?: string; app?: string; link?: string } | null = null
 function takeQuery() {
   if (!location.hash.includes("?")) return // StrictMode runs the effect twice; the first run already took it
   const [base, query = ""] = location.hash.split("?")
   const p = new URLSearchParams(query)
   flash = { error: p.get("error") ?? undefined, errorCode: p.get("error_code") ?? undefined, app: p.get("app") ?? undefined, link: p.get("link") ?? undefined }
-  go(base || "#/github")
+  go(base || "#/settings/connections/github")
 }
 
-export function GitHubView({ repo, embedded = false }: { repo?: string; embedded?: boolean }) {
+export function GitHubView({ repo }: { repo?: string }) {
   const q = !repo && location.hash.includes("?")
   useLayoutEffect(() => { if (q) takeQuery() }, [q])
   if (q) return null
-  return repo ? <RepoView id={repo} embedded={embedded} /> : <IndexView embedded={embedded} />
+  return repo ? <RepoView id={repo} /> : <IndexView />
 }
 
 /** Compact linked repositories & suggestions section embedded under 代码托管 in 设置 · 连接与账号 (settings-conn-1512-full.png). */
@@ -167,8 +167,8 @@ export function GitHubReposSection() {
   )
 }
 
-/* ── #/github (or #/settings/connections/github) ── */
-function IndexView({ embedded = false }: { embedded?: boolean }) {
+/* ── #/settings/connections/github ── */
+function IndexView() {
   const t = useT()
   const [ov, load] = useOverview()
   const [note] = useState(() => flash)
@@ -184,7 +184,7 @@ function IndexView({ embedded = false }: { embedded?: boolean }) {
   const personalOnlyApps = (v?.apps ?? [])
     .map((a) => ({ app: a, owner: personalOnlyOwnerOf(a) }))
     .filter((x) => x.owner)
-  const repoBase = embedded ? "#/settings/connections/github/" : "#/github/"
+  const repoBase = "#/settings/connections/github/"
   const actionsNode = connected ? <Button size="sm" onClick={() => setAdding({})} data-gh-add><PlusIcon />{t("github:index.addRepo")}</Button> : undefined
   const body = (
     <>
@@ -255,9 +255,7 @@ function IndexView({ embedded = false }: { embedded?: boolean }) {
       {adding && v && <AddRepoDialog ov={v} init={adding} onClose={() => setAdding(null)} onDone={(r) => { setAdding(null); void load(); go(repoBase + r.id) }} />}
     </>
   )
-  return embedded
-    ? <SettingsFrame title="GitHub" sub={t("github:index.sub")} back={["#/settings/connections", t("manage:settings.catConnections")]} actions={actionsNode} wide paneId="connections">{body}</SettingsFrame>
-    : <Page title="GitHub" sub={t("github:index.sub")} max={720} actions={actionsNode}>{body}</Page>
+  return <SettingsFrame title="GitHub" sub={t("github:index.sub")} back={["#/settings/connections", t("manage:settings.catConnections")]} actions={actionsNode} wide paneId="connections">{body}</SettingsFrame>
 }
 
 function CreateAppDialog({ forOrg, onClose }: { forOrg?: boolean; onClose: () => void }) {
@@ -397,10 +395,10 @@ export function GitHubLine({ project, ov, onOv }: { project: string; ov: GhOverv
   const t = useT()
   const r = projectRepo(ov, project), s = ov.suggestions.find((x) => x.project_id === project)
   return r
-    ? <Row icon={<GhIcon />} onClick={() => go("#/github/" + r.id)} title={r.full_name} sub={<Meta><Health r={r} /><span>{t("github:shared.openPrs", { count: r.open_prs })}</span></Meta>} data-gh-line><ChevronRightIcon className="size-4 text-tertiary" /></Row>
+    ? <Row icon={<GhIcon />} onClick={() => go("#/settings/connections/github/" + r.id)} title={r.full_name} sub={<Meta><Health r={r} /><span>{t("github:shared.openPrs", { count: r.open_prs })}</span></Meta>} data-gh-line><ChevronRightIcon className="size-4 text-tertiary" /></Row>
     : s ? <Row icon={<GhIcon />} title={<span><Trans t={t} i18nKey="github:line.suggestTitle" values={{ repo: s.full_name }} components={{ mono: <span className="font-medium" /> }} /></span>} sub={t("github:shared.linkHint")} data-gh-line>
         <Button size="sm" variant="outline" onClick={() => void applySuggestion(s).then((x) => { toast(t("github:shared.linked", { name: x.full_name })); onOv({ ...ov, repos: mergeLinkedRepo(ov.repos, x), suggestions: ov.suggestions.filter((y) => y !== s) }) }, (e) => toast(errMsg(e)))} data-gh-line-suggest>{t("github:shared.link")}</Button></Row>
     : <Row icon={<GhIcon />} title={t("github:shared.noRepo")} sub={ov.connections.length ? t("github:line.linkedSub") : t("github:line.connectFirst")} data-gh-line>
-        <Button size="sm" variant="outline" onClick={() => go(ov.connections.length ? "#/github?link=" + encodeURIComponent(project) : "#/github")} data-gh-line-link>{ov.connections.length ? t("github:line.linkRepo") : t("github:shared.connectGithub")}</Button></Row>
+        <Button size="sm" variant="outline" onClick={() => go(ov.connections.length ? "#/settings/connections/github?link=" + encodeURIComponent(project) : "#/settings/connections/github")} data-gh-line-link>{ov.connections.length ? t("github:line.linkRepo") : t("github:shared.connectGithub")}</Button></Row>
 }
 

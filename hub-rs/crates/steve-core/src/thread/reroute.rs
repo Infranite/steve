@@ -82,7 +82,11 @@ impl Core {
                     Some(r) if super::offer::has_open_offers(&r.meta) => {
                         self.offer(ws, &r.id, true, None, by)
                     }
-                    Some(r) if r.item_id.is_some() => {
+                    Some(r)
+                        if r.item_id.is_some()
+                            && r.meta.get("cycle_reopens").is_none()
+                            && r.meta.get("supplement_summaries").is_none() =>
+                    {
                         let item = self
                             .store()
                             .item(r.item_id.as_deref().unwrap_or_default())?;
@@ -369,6 +373,7 @@ impl Core {
                     conv_json: Some(&conv_json),
                     to_item: None,
                     to_reply_to: None,
+                    refs_json: None,
                     files_json: files_json.as_deref(),
                     mentions_json: None,
                     reply_to_message_id: reply_to,
@@ -689,14 +694,29 @@ impl Core {
             title: title.clone(),
             title_fallback,
             bot,
+            team: None,
+            node: None,
+            node_tags: Vec::new(),
+            required_specialties: Vec::new(),
+            excluded_bots: Vec::new(),
             project: project_req,
-            source: Some(("对话".into(), "chat".into())),
+            source: Some(("对话".into(), steve_types::ItemSourceKind::Chat)),
+            parent: None,
             tag_ids: tag_ids.clone(),
+            deps: Vec::new(),
             opening,
             files: files_of(&m, "chatFiles"),
             propose: false,
+            proposal_prompt: None,
+            proposal_draft: None,
+            accept_auto: false,
+            actor: by.map(String::from),
             requester: by.map(String::from),
-            ..Default::default()
+            placement_reason: None,
+            placement_why: None,
+            origin: crate::intake::CoreItemOrigin::Requested(steve_types::RequestedBy::Member {
+                id: by.unwrap_or("owner").to_owned(),
+            }),
         }) {
             Ok(item) => {
                 self.store().store().write(|w| {

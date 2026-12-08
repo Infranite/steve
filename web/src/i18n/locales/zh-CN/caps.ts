@@ -2,7 +2,6 @@
 export default {
   page: {
     title: "能力",
-    sub: "MCP 服务器、技能和远程 Agent 在这里定义一次，再到每个 Bot 的「能力」里选用。",
     tab_mcp: "MCP 服务器",
     tab_skills: "技能",
     tab_a2a: "A2A",
@@ -273,6 +272,7 @@ export default {
     debug: "读取事项的诊断快照和事件记录（只读）",
     upgrade: "检查 Steve 的新版本，申请升级，由你批准",
     devices: "查看能干活的设备，指定接下来用哪台",
+    projectBindPropose: "提议把项目绑定到设备节点，待主人确认",
     replySource: "把进展或结果回复到事项来源的对话里",
     eventGet: "读取事项来源的原始邮件、消息或告警",
     imRead: "读一个群聊或私聊某段时间的消息（只读）",

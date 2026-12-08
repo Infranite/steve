@@ -545,7 +545,7 @@ struct Fetched {
 impl GitHub {
     /// Applies one change. Never panics on odd payloads: what cannot be read is `ignored`.
     pub async fn apply(&self, src: &Source, event: &str, payload: &Value) -> Outcome {
-        self.apply_as(src, event, payload, false, None).await
+        self.apply_as(src, event, payload, false).await
     }
 
     /// [`GitHub::apply`]; `late`: processed after it was received (a retry, the recovery), so an
@@ -556,7 +556,6 @@ impl GitHub {
         event: &str,
         payload: &Value,
         late: bool,
-        delivery: Option<&str>,
     ) -> Outcome {
         // Which connection, and in which workspace.
         let resolved = match src {
@@ -634,11 +633,9 @@ impl GitHub {
         let note = fetched.as_ref().err().map(|(e, _)| e.clone());
         let mut fetched = fetched.unwrap_or_default();
         let now = self.now();
-        let flow = self.flow();
         let mut retries = 0usize;
         let (
             out,
-            staged,
             check_metrics,
             triage_metrics,
             notice_metrics,
@@ -652,7 +649,6 @@ impl GitHub {
                 else {
                     return Ok((
                         Outcome::ignored(Some(&ws), None, "这个仓库没有关联"),
-                        None,
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
@@ -660,16 +656,9 @@ impl GitHub {
                         Vec::new(),
                     ));
                 };
-                let staged = match delivery {
-                    Some(id) => {
-                        crate::automation::stage(tx, flow.as_ref(), &repo, id, event, payload, now)?
-                    }
-                    None => None,
-                };
                 if !repo.enabled {
                     return Ok((
                         Outcome::ignored(Some(&ws), Some(&repo.id), "这个仓库已停用"),
-                        staged,
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
@@ -691,7 +680,6 @@ impl GitHub {
                 out.error = fx.note.clone();
                 Ok::<_, ApplyTxError>((
                     out,
-                    staged,
                     fx.check_metrics,
                     fx.triage_metrics,
                     fx.notice_metrics,
@@ -742,9 +730,6 @@ impl GitHub {
         }
         for metric in github_notice_metrics {
             metric.record();
-        }
-        if let (Some(commit), Some(flow)) = (staged, flow.as_ref()) {
-            commit.dispatch(flow, &ws);
         }
         out
     }

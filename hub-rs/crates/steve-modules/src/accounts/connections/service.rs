@@ -29,8 +29,10 @@ use super::provider::{
     Paired, ProviderError, StewardHint, TokenKind,
 };
 use super::repo::{ConnRow, HealthState};
-use crate::accounts::claim::claim_self;
-use crate::accounts::identify::{Attach, attach_handle};
+use crate::accounts::claim::{
+    ReclaimAttach, ReclaimOutcome, ReclaimReport, attach_account_handle, attach_alias_handle,
+    reclaim_self_keys, record_outcome,
+};
 use crate::accounts::repo as arepo;
 use crate::accounts::service::{
     self as asvc, Record, default_label, may_connect, normalize, own_account, own_system,
@@ -671,10 +673,10 @@ fn url_host(u: &str) -> Option<String> {
     })
 }
 
-/// `/#/accounts?error=<中文>`.
+/// `/#/settings/connections/accounts?error=<中文>`.
 pub fn error_location(msg: &str) -> String {
     let q: String = url::form_urlencoded::byte_serialize(msg.as_bytes()).collect();
-    format!("/#/accounts?error={q}")
+    format!("/#/settings/connections/accounts?error={q}")
 }
 
 impl Connections {
@@ -1550,34 +1552,34 @@ impl Connections {
             .map(|p| p.id))
     }
 
-    /// [`claim_self`] of a verified identity for `actor`'s “我”: the primary and extra handles in
-    /// the provider's system, then each alias in its own. In a savepoint: a merge that fails is
-    /// undone and only logged (the connect then says who holds the account).
-    fn claim_into_me(
+    /// Structured-key self-reclaim for `actor`'s verified “我”: claims unclaimed contacts,
+    /// proposes merges for manually edited/confirmed contacts, and optionally attaches newly
+    /// discovered unclaimed keys when `attach` is `Some`.
+    pub(super) fn reclaim_self_tx(
         &self,
         tx: &mut W<'_>,
         viewer: &Viewer,
         actor: &str,
         system: &str,
         info: &AccountInfo,
-    ) -> VaultResult<()> {
-        let Some(me) = tx.contacts().me(&viewer.ws, actor)? else {
-            return Ok(());
-        };
-        let outcome = tx.scope(|tx| -> crate::ApiResult<()> {
-            let hooks = &self.0.party_hooks;
-            let mut handles: Vec<&str> = vec![info.handle.as_str()];
-            handles.extend(info.extra_handles.iter().map(String::as_str));
-            claim_self(tx, hooks, viewer, actor, &me, system, &handles)?;
-            for (sys, h) in &info.aliases {
-                claim_self(tx, hooks, viewer, actor, &me, sys, &[h])?;
-            }
-            Ok(())
-        });
-        if let Err(error) = outcome {
-            tracing::warn!(%error, "connection: could not merge your contact into 我");
+        attach: Option<&ReclaimAttach<'_>>,
+    ) -> VaultResult<ReclaimReport> {
+        if info.owner != Owner::Me {
+            return Ok(ReclaimReport::default());
         }
-        Ok(())
+        let Some(me) = tx.contacts().me(&viewer.ws, actor)? else {
+            return Ok(ReclaimReport::default());
+        };
+        Ok(reclaim_self_keys(
+            tx,
+            &self.0.party_hooks,
+            viewer,
+            actor,
+            &me,
+            system,
+            info,
+            attach,
+        )?)
     }
 
     /// Settles the open `reauth` decision of a connection, if any.
@@ -1646,8 +1648,8 @@ impl Connections {
         oauth::authorize_url(&spec, &client.id, &redirect_uri, &state, &challenge).map_err(perr)
     }
 
-    /// `GET /auth/connect/callback`: where to send the browser (`/#/accounts/<id>`, or
-    /// `/#/accounts?error=…`). The state is consumed whatever happens; it must have been issued here,
+    /// `GET /auth/connect/callback`: where to send the browser (`/#/settings/connections/accounts/<id>`, or
+    /// `/#/settings/connections/accounts?error=…`). The state is consumed whatever happens; it must have been issued here,
     /// within 10 minutes, to the signed-in user.
     pub async fn oauth_callback(
         &self,
@@ -1657,7 +1659,7 @@ impl Connections {
         error: Option<&str>,
     ) -> String {
         match self.callback_inner(who, state, code, error).await {
-            Ok(account) => format!("/#/accounts/{account}"),
+            Ok(account) => format!("/#/settings/connections/accounts/{account}"),
             Err(msg) => error_location(&msg),
         }
     }
@@ -2573,6 +2575,119 @@ impl Connections {
         }
     }
 
+    /// Reclaims post-connect contacts and attaches newly verified structured keys for an active
+    /// connection whose provider attests the user's own identity (`claims_self`).
+    ///
+    /// Called by long-lived adapters such as `ext_ws` upon live `Ready` reconnect handshakes.
+    /// Strict structural invariants enforced before reclaiming:
+    /// - connection is not `paused` / `revoked`, provider `claims_self()`, `info.owner == Owner::Me`;
+    /// - normalized primary `info.handle` resolves to `conn.account_id`;
+    /// - target “我” row satisfies [`steve_store::Contacts::is_verified_me_party`] (`rels` contains `"me"` or `party.create` carries `detail.me == true`).
+    pub async fn reclaim_self(
+        &self,
+        ws: &str,
+        id: &str,
+        info: AccountInfo,
+    ) -> VaultResult<ReclaimReport> {
+        if info.owner != Owner::Me {
+            record_outcome(ReclaimOutcome::SkippedNotOwnerMe);
+            return Ok(ReclaimReport::default());
+        }
+        let (ws, id) = (ws.to_string(), id.to_string());
+        let conn_id_for_log = id.clone();
+        let res = self
+            .blocking(move |c| -> VaultResult<ReclaimReport> {
+                c.0.m.store.write(|tx| {
+                    let Some(r) = ConnectionRows(tx)
+                        .get(&id)?
+                        .filter(|r| r.workspace_id == ws)
+                    else {
+                        record_outcome(ReclaimOutcome::SkippedConnMissing);
+                        return Ok(ReclaimReport::default());
+                    };
+                    if matches!(r.status.as_str(), "paused" | "revoked") {
+                        record_outcome(ReclaimOutcome::SkippedConnInactive);
+                        return Ok(ReclaimReport::default());
+                    }
+                    let Some(p) = c.provider(&r.adapter) else {
+                        record_outcome(ReclaimOutcome::SkippedNoProvider);
+                        return Ok(ReclaimReport::default());
+                    };
+                    if !p.claims_self() {
+                        record_outcome(ReclaimOutcome::SkippedNoClaimsSelf);
+                        return Ok(ReclaimReport::default());
+                    }
+                    let Some(system) = steve_store::Systems(tx).get(&ws, p.system())? else {
+                        record_outcome(ReclaimOutcome::SystemMissing);
+                        return Ok(ReclaimReport::default());
+                    };
+                    let Some(primary) = normalize(&system, &info.handle) else {
+                        record_outcome(ReclaimOutcome::SkippedBadPrimary);
+                        return Ok(ReclaimReport::default());
+                    };
+                    if Accounts(tx).by_handle(&ws, &system.family, &primary.handle)?
+                        != Some(r.account_id.clone())
+                    {
+                        tracing::warn!(
+                            connection = %r.id,
+                            account = %r.account_id,
+                            "connections: skipping reclaim_self because primary handle does not resolve to connection account"
+                        );
+                        record_outcome(ReclaimOutcome::SkippedPrimaryMismatch);
+                        return Ok(ReclaimReport::default());
+                    }
+                    let Some(account) = Accounts(tx).get(&r.account_id)? else {
+                        record_outcome(ReclaimOutcome::SkippedAccountMissing);
+                        return Ok(ReclaimReport::default());
+                    };
+                    let Some(me) = tx.contacts().me(&ws, &r.created_by)? else {
+                        record_outcome(ReclaimOutcome::SkippedNoMe);
+                        return Ok(ReclaimReport::default());
+                    };
+                    if !tx
+                        .contacts()
+                        .current_party(&account.party_id)?
+                        .is_some_and(|party| party.id == me.id)
+                    {
+                        record_outcome(ReclaimOutcome::SkippedAccountNotMe);
+                        return Ok(ReclaimReport::default());
+                    }
+                    let viewer = Viewer::bare(&ws, &r.created_by);
+                    let attach = ReclaimAttach {
+                        account_id: &account.id,
+                        connection_id: Some(&r.id),
+                        kind: &info.kind,
+                        display_name: &info.display_name,
+                    };
+                    let report = c.reclaim_self_tx(
+                        tx,
+                        &viewer,
+                        &r.created_by,
+                        &system.id,
+                        &info,
+                        Some(&attach),
+                    )?;
+                    // Reconnect alias attachment is background identity reconciliation rather than an
+                    // explicit user/config change (`account_config_event`), so emit `PeopleEvent::Account` only.
+                    if report.attached > 0 {
+                        tx.emit(steve_types::DomainEvent::from(
+                            steve_types::PeopleEvent::Account {
+                                id: steve_types::AccountId::from(account.id.clone()),
+                                ws: steve_types::WorkspaceId::from(ws.clone()),
+                            },
+                        ));
+                    }
+                    Ok(report)
+                })
+            })
+            .await;
+        if let Err(ref error) = res {
+            record_outcome(ReclaimOutcome::Error);
+            tracing::warn!(connection = %conn_id_for_log, %error, "connections: reclaim_self failed");
+        }
+        res
+    }
+
     /// Marks `reauth` every connection stored under another [`ConnectionProvider::config_version`]
     /// than its provider's now ([`CONFIG_VERSION_KEY`]; a provider replaced under the same id, or
     /// a new stored shape), with the provider's question; what runs for it stops. Run at startup,
@@ -3074,7 +3189,10 @@ mod tests {
 
     #[test]
     fn error_location_is_encoded() {
-        assert_eq!(error_location("a b&c"), "/#/accounts?error=a+b%26c");
+        assert_eq!(
+            error_location("a b&c"),
+            "/#/settings/connections/accounts?error=a+b%26c"
+        );
     }
 
     #[test]

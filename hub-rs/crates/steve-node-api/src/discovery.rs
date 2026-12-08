@@ -541,6 +541,10 @@ impl Capabilities {
         self.has_feature(FEATURE_GIT_BOUNDED_DIFF)
     }
 
+    pub fn supports_git_unpushed(&self) -> bool {
+        self.has_feature(FEATURE_GIT_UNPUSHED)
+    }
+
     pub fn supports_policy_control(&self) -> bool {
         self.has_feature(FEATURE_POLICY_CONTROL)
     }
@@ -552,6 +556,17 @@ impl Capabilities {
     pub fn supports_node_upgrade_status(&self) -> bool {
         self.has_feature(FEATURE_NODE_UPGRADE_STATUS)
     }
+
+    pub fn supports_repo_access_check(&self) -> bool {
+        self.has_feature(FEATURE_REPO_ACCESS_CHECK)
+    }
+
+    /// True when the Node permits owner-initiated project directory operations (`browse_dir`,
+    /// `describe_dir`, `register_root`, `unregister_root`, `project_setup_*`), either via
+    /// colocated host mode or live `policy.json` `"exec": true` on a remote Node.
+    pub fn supports_project_ops(&self) -> bool {
+        self.has_feature(FEATURE_COLOCATED_HOST) || self.has_feature(FEATURE_REMOTE_PROJECT_OPS)
+    }
 }
 
 /// The Node writes a secret to a temporary file for a command ([`crate::SecretDelivery::File`]).
@@ -561,6 +576,9 @@ pub const FEATURE_SECRET_FILE: &str = "secret-file";
 /// `mcp.stdio_*`). Only `steve-node --local-node` sets this; remote Nodes never advertise or
 /// serve these methods.
 pub const FEATURE_COLOCATED_HOST: &str = "colocated-host-v1";
+/// The remote Node allows bounded owner project operations within its configured `roots.json`
+/// while its live `policy.json` has `"exec": true`.
+pub const FEATURE_REMOTE_PROJECT_OPS: &str = "remote-project-ops-v1";
 /// The Node implements `history.resume_probe`.
 pub const FEATURE_RESUME_PROBE: &str = "resume-probe-v1";
 /// The Node has research job execution enabled (`JobKind::Research` on `job.start`).
@@ -571,6 +589,8 @@ pub const FEATURE_THINK_STEVE_TOOLS: &str = "think-steve-tools-v1";
 /// The Node supports bounded Git summary and single-file diff reads
 /// (`GitRead::DiffSummary` and `GitRead::FileDiff`).
 pub const FEATURE_GIT_BOUNDED_DIFF: &str = "git-bounded-diff-v1";
+/// The Node supports deterministic unpushed-branch inspection (`GitRead::BranchUnpushed`).
+pub const FEATURE_GIT_UNPUSHED: &str = "git-unpushed-v1";
 /// The Node supports live policy inspection, hot reload, and Hub-proposed policy change requests
 /// requiring local host confirmation.
 pub const FEATURE_POLICY_CONTROL: &str = "policy-control-v1";
@@ -578,6 +598,9 @@ pub const FEATURE_POLICY_CONTROL: &str = "policy-control-v1";
 /// (including `ExecEnvMode::Minimal` cleared-environment isolation and policy-ceiling checks
 /// for unsandboxed execution).
 pub const FEATURE_EXEC_POLICY_CONTRACT: &str = "exec-policy-contract-v1";
+/// The Node implements deterministic per-Node repository/directory access verification
+/// (`workspace.check_repo_access`).
+pub const FEATURE_REPO_ACCESS_CHECK: &str = "repo-access-check-v1";
 /// Stage a release on the Node (H→N upgrade-v1 `upgrade_stage`), under `operation`: the Node pulls the archive
 /// `artifact` from the Hub over its link (`blob.fetch`, [`crate::FileAccess::Operation`]), checks
 /// its size and SHA256 and the build identity of what it unpacks, and keeps it next to its current

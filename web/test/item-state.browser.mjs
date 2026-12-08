@@ -41,7 +41,7 @@ const cases = [
     title: "补充消息排队接手",
     compact: false,
     sublabel: { key: "waitingAgent", text: { "zh-CN": "等 Agent 接手", en: "Waiting for an agent" } },
-    item: itemView({ id: "ST-102", title: "补充消息排队接手", state: { kind: "active" }, bot_id: "backend", created: now - 60_000, updated: now, goals: 1, detail_stamp: 1 }),
+    item: itemView({ id: "ST-102", title: "补充消息排队接手", state: { kind: "active" }, waits: ["queued"], bot_id: "backend", created: now - 60_000, updated: now, goals: 1, detail_stamp: 1 }),
     headline: { "zh-CN": "你的消息在排队", en: "Your message is queued" },
   },
   {
@@ -78,7 +78,7 @@ const cases = [
     title: "待决定事项",
     compact: null,
     sublabel: null,
-    item: itemView({ id: "ST-106", title: "待决定事项", state: { kind: "active" }, bot_id: "backend", created: now - 60_000, updated: now, goals: 1, detail_stamp: 1 }),
+    item: itemView({ id: "ST-106", title: "待决定事项", state: { kind: "active" }, waits: ["decision"], bot_id: "backend", created: now - 60_000, updated: now, goals: 1, detail_stamp: 1 }),
     headline: { "zh-CN": "等你决定", en: "Waiting for you" },
   },
   {

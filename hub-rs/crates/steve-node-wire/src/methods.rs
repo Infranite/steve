@@ -114,6 +114,8 @@ rpc_table! {
     SCAN_PAGE = "scan.page": HubToNode Control Read false;
     HOST_BROWSE_DIR = "host.browse_dir": HubToNode Control Read false;
     HOST_DESCRIBE_DIR = "host.describe_dir": HubToNode Control Read false;
+    HOST_REGISTER_ROOT = "host.register_root": HubToNode Control Command false;
+    HOST_UNREGISTER_ROOT = "host.unregister_root": HubToNode Control Command false;
     HOST_PATH_CHECK = "host.path_check": HubToNode Control Read false;
     HOST_PROJECT_SETUP_PREVIEW = "host.project_setup_preview": HubToNode Control Read false;
     HOST_PROJECT_SETUP_START = "host.project_setup_start": HubToNode Control Command true;
@@ -123,6 +125,7 @@ rpc_table! {
     MCP_STDIO_LIST = "mcp.stdio_list": HubToNode Control Long false;
     MCP_STDIO_CALL = "mcp.stdio_call": HubToNode Control Long false;
     MCP_STDIO_SWEEP = "mcp.stdio_sweep": HubToNode Control Read false;
+    WORKSPACE_CHECK_REPO_ACCESS = "workspace.check_repo_access": HubToNode Control Read false;
     // Discovery
     HARNESS_PROBE = "harness.probe": HubToNode Control Read false;
     HARNESS_INSTALL = "harness.install": HubToNode Control Command true;

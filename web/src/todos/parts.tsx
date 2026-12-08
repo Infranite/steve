@@ -4,6 +4,7 @@ import { getItem } from "@/store"
 import { useMemo, useRef, useState, type ReactNode } from "react"
 import { BotIcon, CalendarClockIcon, ChevronDownIcon, CircleSlashIcon, MoreHorizontalIcon, PlusIcon, RepeatIcon, SparklesIcon, StarIcon, TargetIcon, UndoIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
+import { inferredTodoBadgeLabel } from "@/digest/digest-rollup-card"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -12,7 +13,7 @@ import { t as t_, useT } from "@/i18n"
 import { monthDayShort, weekday } from "@/i18n/format"
 import { emit, newItem, st, toast } from "@/store"
 import { Card, go, Status } from "@/ui"
-import { change, loadTodos, todosApi } from "./data"
+import { applyOptimisticTodoState, change, loadTodos, todosApi } from "./data"
 import { dateOf, dayOf, dueWhen, handClientId, isSnoozed, parseQuick, snoozeChoices, type Goal, type Todo, type Token } from "./model"
 
 /* ───────── a deadline in words ───────── */
@@ -112,9 +113,18 @@ export async function handToBot(x: Todo) {
     await loadTodos()
   } finally { st.pendingActions.delete(key); emit() }
 }
-export const complete = (x: Todo, done: boolean) =>
-  change(todosApi.state(x.id, done ? "done" : "open"), done ? t_(x.recur ? "todos:toast.doneNext" : "todos:toast.done", { text: x.text }) : t_("todos:toast.reopened"))
+export const complete = (x: Todo, done: boolean) => {
+  applyOptimisticTodoState(x.id, done ? "done" : "open", Date.now())
+  return change(todosApi.state(x.id, done ? "done" : "open"), done ? t_(x.recur ? "todos:toast.doneNext" : "todos:toast.done", { text: x.text }) : t_("todos:toast.reopened"))
+}
 export const drop = (x: Todo) => change(todosApi.state(x.id, "dropped"), t_("todos:toast.dropped", { text: x.text }))
+export const dropNotMine = (x: Todo) => {
+  applyOptimisticTodoState(x.id, "dropped", Date.now())
+  return change(
+    todosApi.state(x.id, "dropped", { reason: "not_mine" }),
+    t_("todos:toast.notMine", { text: x.text }),
+  )
+}
 export const snooze = (x: Todo, until: number | null) => change(todosApi.patch(x.id, { snooze_until: until }), until ? t_("todos:toast.snoozed") : t_("todos:toast.unsnoozed"))
 export const setStar = (x: Todo, star: boolean) => change(todosApi.patch(x.id, { star }))
 
@@ -157,10 +167,33 @@ export function TodoMenu({ x, now }: { x: Todo; now: number }) {
 function Origin({ x }: { x: Todo }) {
   const t = useT()
   if (x.source === "you") return null
-  const s = x.sources[0], label = x.source === "steve" ? t("todos:origin.steve") : t("todos:origin.agent")
+  const s = x.sources[0], label = inferredTodoBadgeLabel(t, x.inferred_kind, x.source)
   return (
-    <span className="relative z-[1] inline-flex h-5 min-w-0 items-center gap-1 rounded-md bg-muted/70 px-1.5 type-label text-muted-foreground" title={x.due_quote ?? s?.excerpt ?? undefined} data-todo-origin={x.source}>
-      <SparklesIcon className="size-3 shrink-0" aria-hidden /><span className="truncate">{s?.name ? t("todos:origin.from", { who: label, from: s.name }) : label}</span>
+    <span className="relative z-[1] inline-flex min-h-5 max-w-full flex-wrap items-center gap-x-1 gap-y-0.5 rounded-md bg-muted/70 px-1.5 py-0.5 type-label text-muted-foreground" title={x.due_quote ?? s?.excerpt ?? undefined} data-todo-origin={x.source} data-todo-inferred={x.inferred_kind ?? undefined}>
+      <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+        <SparklesIcon className="size-3 shrink-0" aria-hidden />
+        <span className="truncate">{label}</span>
+      </span>
+      {s?.name && (
+        <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+          <span aria-hidden>·</span>
+          {s.href ? (
+            <a href={s.href} onClick={(e) => e.stopPropagation()} className="min-w-0 max-w-full truncate hover:text-foreground hover:underline" data-todo-source-link>
+              {s.name}
+            </a>
+          ) : (
+            <span className="min-w-0 max-w-full truncate">{s.name}</span>
+          )}
+        </span>
+      )}
+      {!s?.name && s?.href && (
+        <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+          <span aria-hidden>·</span>
+          <a href={s.href} onClick={(e) => e.stopPropagation()} className="min-w-0 max-w-full truncate hover:text-foreground hover:underline" data-todo-source-link>
+            {t("views:digest.sourceFallback")}
+          </a>
+        </span>
+      )}
     </span>
   )
 }
@@ -212,10 +245,24 @@ export function TodoRow({ x, now, showGoal = true }: { x: Todo; now: number; sho
         ) : null}
       </div>
       {/* the actions come in over the deadline on hover; on a phone "…" holds them */}
-      {x.state === "open" && <div className="relative z-[1] hidden shrink-0 items-center gap-1 opacity-0 transition-opacity group-focus-within/todo:opacity-100 group-hover/todo:opacity-100 md:flex" data-todo-actions>
+      {x.state === "open" && <div className="relative z-[1] hidden shrink-0 items-center gap-1 md:group-focus-within/todo:flex md:group-hover/todo:flex md:has-[[aria-expanded=true]]:flex" data-todo-actions>
         <Button size="sm" variant="outline" className="h-7 gap-1 px-2" disabled={handing(x)} onClick={() => void handToBot(x)} data-todo-hand><BotIcon className="size-3.5" />{t("todos:action.hand")}</Button>
         <SnoozeMenu x={x} now={now} />
       </div>}
+      {x.state === "open" && x.source === "steve" && (
+        <Button
+          type="button"
+          size="icon-sm"
+          variant="ghost"
+          className="relative z-[1] size-7 shrink-0 text-muted-foreground hover:text-destructive"
+          aria-label={t("todos:action.removeInferred")}
+          title={t("todos:action.removeInferred")}
+          data-todo-remove={x.id}
+          onClick={(e) => { e.stopPropagation(); void drop(x) }}
+        >
+          <XIcon className="size-3.5" />
+        </Button>
+      )}
       <span className={cn("shrink-0 pt-0.5 type-footnote tabular-nums", x.state === "open" && "md:group-hover/todo:hidden md:group-focus-within/todo:hidden", w?.overdue && !closed ? "text-destructive" : "text-muted-foreground")} data-todo-due>
         {isSnoozed(x, now) && x.state === "open" ? t("todos:row.snoozedUntil", { when: due(at(x.snooze_until!), now) }) : x.state === "dropped" ? t("todos:row.dropped") : x.state === "done" && x.closed ? due(at(x.closed), now) : w ? (w.time && w.rel === "today" && !w.overdue ? t("todos:row.before", { time: w.time }) : due(x, now)) : null}
       </span>

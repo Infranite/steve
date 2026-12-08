@@ -36,6 +36,8 @@ pub struct SubmitInput<'a> {
     pub conv_json: Option<&'a str>,
     pub to_item: Option<&'a str>,
     pub to_reply_to: Option<&'a str>,
+    pub ref_item_ids: &'a [String],
+    pub refs_json: Option<&'a str>,
     pub file_ids: &'a [String],
     pub files_json: Option<&'a str>,
     pub mentions_json: Option<&'a str>,
@@ -112,6 +114,7 @@ pub struct ThreadTask {
     pub conv_json: Option<String>,
     pub to_item: Option<String>,
     pub to_reply_to: Option<String>,
+    pub refs_json: Option<String>,
     pub files_json: Option<String>,
     pub mentions_json: Option<String>,
     pub reply_to_message_id: Option<String>,
@@ -136,6 +139,7 @@ pub struct NewRevisionTask<'a> {
     pub conv_json: Option<&'a str>,
     pub to_item: Option<&'a str>,
     pub to_reply_to: Option<&'a str>,
+    pub refs_json: Option<&'a str>,
     pub files_json: Option<&'a str>,
     pub mentions_json: Option<&'a str>,
     pub reply_to_message_id: Option<&'a str>,
@@ -323,7 +327,7 @@ pub struct ThreadNotice {
 
 // ── Column projections & decoders ────────────────────────────────────────────
 
-const TASK_COLS: [&str; 29] = [
+const TASK_COLS: [&str; 30] = [
     "id",
     "workspace_id",
     "space",
@@ -353,6 +357,7 @@ const TASK_COLS: [&str; 29] = [
     "receipt_id",
     "created",
     "claimed_at",
+    "refs_json",
 ];
 
 fn decode_task(r: &Row<'_>) -> Result<ThreadTask> {
@@ -386,7 +391,8 @@ fn decode_task(r: &Row<'_>) -> Result<ThreadTask> {
         receipt_id: r.get(26)?,
         created: r.get(27)?,
         claimed_at: r.get(28)?,
-        updated: r.get(29)?,
+        refs_json: r.get(29)?,
+        updated: r.get(30)?,
     })
 }
 
@@ -739,7 +745,11 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
 
     // 2. Fail-closed cross-workspace / cross-space reference validation.
     if input.validate_refs {
-        if let Some(item_id) = input.to_item {
+        for item_id in input
+            .to_item
+            .into_iter()
+            .chain(input.ref_item_ids.iter().map(String::as_str))
+        {
             let exists = w
                 .one(
                     Query::select()
@@ -897,6 +907,7 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
                     "conv_json",
                     "to_item",
                     "to_reply_to",
+                    "refs_json",
                     "files_json",
                     "mentions_json",
                     "created",
@@ -917,6 +928,7 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
                     input.conv_json.into(),
                     input.to_item.into(),
                     input.to_reply_to.into(),
+                    input.refs_json.into(),
                     input.files_json.into(),
                     input.mentions_json.into(),
                     at.into(),
@@ -1533,6 +1545,7 @@ pub fn enqueue_revision(w: &mut W<'_>, input: &NewRevisionTask<'_>) -> Result<Th
                 "conv_json",
                 "to_item",
                 "to_reply_to",
+                "refs_json",
                 "files_json",
                 "mentions_json",
                 "reply_to_message_id",
@@ -1559,6 +1572,7 @@ pub fn enqueue_revision(w: &mut W<'_>, input: &NewRevisionTask<'_>) -> Result<Th
                 input.conv_json.into(),
                 input.to_item.into(),
                 input.to_reply_to.into(),
+                input.refs_json.into(),
                 input.files_json.into(),
                 input.mentions_json.into(),
                 input.reply_to_message_id.into(),
@@ -2775,6 +2789,14 @@ pub fn post_notice_with_causal_key(
         ws: ws.into(),
         space: "notify".into(),
     }));
+    if kind == "release"
+        && let Some(item_id) = normalized_item_id
+    {
+        w.emit(DomainEvent::from(WorkEvent::Item {
+            id: item_id.into(),
+            ws: ws.into(),
+        }));
+    }
 
     Ok(ThreadNotice {
         id,
@@ -2837,6 +2859,14 @@ pub fn close_notice(
                 ws: ws.into(),
                 space: "notify".into(),
             }));
+            if row.kind == "release"
+                && let Some(ref item_id) = row.item_id
+            {
+                w.emit(DomainEvent::from(WorkEvent::Item {
+                    id: item_id.as_str().into(),
+                    ws: ws.into(),
+                }));
+            }
             closed_any = true;
         }
         return Ok(closed_any);
@@ -2877,8 +2907,37 @@ pub fn close_notice(
             ws: ws.into(),
             space: "notify".into(),
         }));
+        if let Some(item_id) = w.one(
+            Query::select()
+                .column("item_id")
+                .from("decisions")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("id").eq(id_or_host_msg))
+                .and_where(Expr::col("subject_type").eq("release"))
+                .and_where(Expr::col("item_id").is_not_null()),
+            |r| r.get::<String>(0),
+        )? {
+            w.emit(DomainEvent::from(WorkEvent::Item {
+                id: item_id.into(),
+                ws: ws.into(),
+            }));
+        }
     }
     Ok(inserted > 0)
+}
+
+/// Returns true if any `thread_notices` row (open or closed) already exists for `(workspace_id, causal_key)`.
+pub fn has_notice_with_causal_key(r: &mut impl Read, ws: &str, causal_key: &str) -> Result<bool> {
+    Ok(r.one(
+        Query::select()
+            .column("id")
+            .from("thread_notices")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("causal_key").eq(causal_key))
+            .limit(1),
+        |_| Ok(()),
+    )?
+    .is_some())
 }
 
 /// Closes every open `thread_notices` row matching `(workspace_id, causal_key)` with a typed
@@ -2890,17 +2949,23 @@ pub fn close_open_notices_by_causal_key(
     reason: crate::notify::NoticeCloseReason,
     at: i64,
 ) -> Result<u64> {
-    let open: Vec<(String, Option<String>, Option<String>)> = w.all(
+    let open: Vec<(
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+    )> = w.all(
         Query::select()
-            .columns(["id", "host_message_id", "code"])
+            .columns(["id", "host_message_id", "code", "kind", "item_id"])
             .from("thread_notices")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("causal_key").eq(causal_key))
             .and_where(Expr::col("closed_at").is_null()),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let mut closed = 0u64;
-    for (id, host_mid, code) in open {
+    for (id, host_mid, code, kind, item_id) in open {
         let n = w.exec(
             Query::update()
                 .table("thread_notices")
@@ -2933,6 +2998,14 @@ pub fn close_open_notices_by_causal_key(
             ws: ws.into(),
             space: "notify".into(),
         }));
+        if kind == "release"
+            && let Some(item_id) = item_id
+        {
+            w.emit(DomainEvent::from(WorkEvent::Item {
+                id: item_id.into(),
+                ws: ws.into(),
+            }));
+        }
     }
     Ok(closed)
 }

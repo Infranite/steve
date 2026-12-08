@@ -25,8 +25,10 @@
 mod item_delivery;
 pub use item_delivery::{
     ClosePolicy, CloseRequest, DeliveryBaseline, DeliveryProof, DeliveryRef, DeliveryVersion,
-    PullProof,
+    PullProof, UNPUSHED_COMMITS, UnpushedCommitsChoice,
 };
+pub mod attention;
+pub mod auto_output;
 pub mod automation;
 pub mod autonomy;
 pub mod backup;
@@ -42,22 +44,31 @@ pub mod gateway;
 pub mod health_watch;
 pub mod id;
 pub mod integrations;
+pub mod item_intake;
 pub mod item_workbench;
 pub mod knowledge;
 pub mod orchestration;
 pub mod people;
 pub mod placement;
+pub mod profile;
 pub mod projects;
 pub mod raw;
 pub mod routes;
 pub mod settings;
 pub mod stats;
 pub mod stream;
+pub mod thread_routing;
 pub mod vault;
 pub mod view;
 pub mod wait;
 pub mod work;
 
+pub use auto_output::{
+    AskKind, AudienceKind, AutoOutput, AutoOutputSeverity, DigestBatchSummary, DigestInputConv,
+    DigestRollup, DigestRollupAuditChange, DigestRollupChild, DigestRollupExposure,
+    DigestRollupNeedsOwner, DigestRollupProgress, DigestRollupRecorded, InferredTodoKind,
+    ItemOriginView, ProducerKind,
+};
 pub use error::{
     ALL_REASONS, Code, Error, HttpErrorBody, NOW_MAX_ATTEMPTS, Param, Params, Reason, ReasonCode,
     ReasonDef, ReasonSet, Retry,
@@ -73,36 +84,51 @@ pub use health_watch::{
     HealthSeverity, HealthWatchSnapshot, HealthWatchThresholds,
 };
 pub use id::*;
+pub use item_intake::{
+    BotNotices, ITEM_PROPOSAL_CHOICE_CREATE, ITEM_PROPOSAL_CHOICE_DISMISS,
+    ITEM_PROPOSAL_FOLD_WINDOW_MS, ITEM_PROPOSAL_MAX_PER_SOURCE_PER_HOUR,
+    ITEM_PROPOSAL_RATE_WINDOW_MS, ITEM_PROPOSAL_RECENT_MAX, ITEM_PROPOSAL_SUBJECT_TYPE,
+    ITEM_PROPOSAL_WAIT_MS, InferredApproval, IntakeOutcome, ItemIntakeMode, ItemIntakePath,
+    ItemOrigin, ItemProposalPrompt, ItemProposalSample, ItemProposalSettledChoice,
+    ParticipationMode, RequestedBy, SourceDecisionOption, SourceRef,
+};
 pub use orchestration::{
     STOP_REASON_STALL_NO_PROGRESS, STOP_REASON_STALL_REPEATED_FAILURE, StallBlocker,
     StallBlockerKind, StallEvidence, StallReason, TURN_STALL,
 };
 pub use placement::*;
 pub use projects::{
-    ProjectNodeAccessReason, ProjectNodeAccessStatus, ProjectNodeBinding, ProjectNodeBindingMode,
-    ProjectNodeBindingStatus, ProjectNodeBindingsResponse, ProjectNodeCandidate,
-    PruneProjectNodeBindingsResponse, UpsertProjectNodeBindingRequest,
+    GitBranchNameError, MAX_GIT_BRANCH_NAME_LEN, PROJECT_NODE_ACCESS_ALERT_OPTIONS,
+    PROJECT_NODE_ACCESS_ALERT_SUBJECT, PROJECT_NODE_BINDING_PROPOSAL_OPTIONS,
+    PROJECT_NODE_BINDING_PROPOSAL_SUBJECT, ProjectNodeAccessReason, ProjectNodeAccessStatus,
+    ProjectNodeBinding, ProjectNodeBindingMode, ProjectNodeBindingStatus,
+    ProjectNodeBindingsResponse, ProjectNodeCandidate, ProposeProjectNodeBindingRequest,
+    PruneProjectNodeBindingsResponse, UpsertProjectNodeBindingRequest, validate_git_branch_name,
 };
 pub use raw::RawJson;
 pub use stream::StreamControl;
 pub use view::{
-    AnalysisPublishState, AnalysisReportKind, BOT_NOTICE_FOLD_WINDOW_MS,
-    BOT_NOTICE_PROPOSAL_WAIT_MS, BOT_NOTICE_RECENT_MAX, BotNoticeProposalPrompt, BotNoticeSample,
-    BotNotices, ById, CiFailedCheck, CiFailureCategory, CiFailureIdentity, CiFailureTarget,
-    CiSuggestedAction, CloseKind, ClosedBy, DecisionPrompt, DecisionStatus, DecisionTier,
-    DecisionView, FoldReason, GH_CI_RERUN, ItemAnalysisReport, ItemOutcome, ItemParent, ItemPhase,
-    ItemSnooze, ItemState, ItemView, ItemWait, MessageView, Op, OperationBlocker,
-    OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag, Said, SessionLiveVitals,
-    SessionView, SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
+    ById, CiFailedCheck, CiFailureCategory, CiFailureIdentity, CiFailureProposalData,
+    CiFailureTarget, CiSuggestedAction, CloseKind, ClosedBy, DecisionPrompt, DecisionStatus,
+    DecisionTier, DecisionView, FoldReason, GH_CI_RERUN, ItemOutcome, ItemParent, ItemPhase,
+    ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView, ItemWait, MessageView, Op,
+    OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag,
+    PullRequestBaseSource, ReleaseOutcome, ReleaseTargetKind, Said, SessionLiveVitals, SessionView,
+    SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
 };
 pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction};
 
 #[cfg(test)]
 mod r#gen;
 
+pub use attention::{
+    AWAY_SUMMARY_MIN_GAP_MS, AttentionSeenResponse, AttentionSinceResponse, DigestState,
+    TodoDropReason,
+};
 pub use automation::{
-    AutomationEvent, BlockedSignalGroup, CalendarReason, FlowSignalCounts, SignalBlockKind,
-    SignalBlocker, SignalOutcome, SignalRepairTarget, SignalSkipReason, SignalStats,
+    AutomationEvent, BlockedSignalGroup, CalendarReason, ConnectorRunStatus, FlowSignalCounts,
+    SignalBlockKind, SignalBlocker, SignalOutcome, SignalRepairTarget, SignalSkipReason,
+    SignalStats,
 };
 pub use autonomy::{
     ApprovalMode, ApprovalPolicy, AutonomyEvent, BotActionKind,
@@ -132,8 +158,17 @@ pub use item_workbench::{
     ItemWorkflowRunStatus,
 };
 pub use knowledge::KnowledgeEvent;
-pub use people::{AvatarRef, MemberIdentity, PeopleEvent, TimezoneSource, UserTimezone};
+pub use people::{
+    AvatarRef, MemberIdentity, MergePartyCard, MergeProposalReason, PartyMergePrompt, PeopleEvent,
+    TimezoneSource, UserTimezone,
+};
+pub use profile::*;
 pub use stats::StatsEvent;
+pub use thread_routing::{
+    ItemRelationKind, MAX_THREAD_REFS, OfferRelation, ThreadCancelledChoice, ThreadCancelledRoute,
+    ThreadCycleReopen, ThreadCycleReopenState, ThreadRef, ThreadRouteDelivery,
+    ThreadRouteRefSource, ThreadSupplementSummary,
+};
 pub use vault::{VaultEvent, VaultReason};
 pub use work::{
     ThreadLiveSnapshot, ThreadLiveThought, ThreadLiveTool, ThreadPlanEntry, ThreadPlanStatus,

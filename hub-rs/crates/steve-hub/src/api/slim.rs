@@ -149,8 +149,11 @@ pub fn strip_decision_obj_fences(o: &mut Obj) {
 /// editing never escalates untrusted external content into trusted user instructions. Leaves
 /// stored prompt-fenced goals in SQLite untouched for agents, and leaves non-inline sources
 /// (`chat`, `manual`, `mail`, etc.) verbatim.
-pub fn sanitize_item_text_for_display(text: &mut Obj, source_kind: Option<&str>) {
-    if !source_kind.is_some_and(steve_core::supports_inline_untrusted_fences) {
+pub fn sanitize_item_text_for_display(
+    text: &mut Obj,
+    source_kind: Option<steve_types::ItemSourceKind>,
+) {
+    if !source_kind.is_some_and(steve_types::ItemSourceKind::supports_inline_untrusted_fences) {
         return;
     }
     if let Some(Value::Array(goals)) = text.get_mut("goalsList") {
@@ -419,6 +422,7 @@ mod tests {
             options: vec!["yes".into(), "no".into()],
             status: DecisionStatus::Open,
             result: None,
+            release_status: None,
             requested_by: "steve".into(),
             resolved_by: None,
             created: Millis(1),
@@ -493,7 +497,7 @@ mod tests {
                 {"version": 2, "text": "纯用户目标", "created": 2}
             ]),
         );
-        sanitize_item_text_for_display(&mut item_text, Some("sig"));
+        sanitize_item_text_for_display(&mut item_text, Some(steve_types::ItemSourceKind::Sig));
         assert_eq!(
             item_text["goalsList"][0]["text"],
             json!("处理：{\"repo\":\"acme/widget\"}")
@@ -509,7 +513,12 @@ mod tests {
 
         // Non-inline sources (`chat`, `manual`, `mail`) must keep text verbatim and never split out
         // `editable_text` even when the body contains literal fence markers.
-        for non_inline in [Some("chat"), Some("manual"), Some("mail"), None] {
+        for non_inline in [
+            Some(steve_types::ItemSourceKind::Chat),
+            Some(steve_types::ItemSourceKind::Manual),
+            Some(steve_types::ItemSourceKind::Mail),
+            None,
+        ] {
             let mut raw_item = Obj::new();
             raw_item.insert(
                 "goalsList".into(),

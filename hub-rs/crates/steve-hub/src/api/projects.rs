@@ -16,13 +16,9 @@ use serde_json::{Value, json};
 use steve_node_api as na;
 use steve_store::{Members, StoreError};
 use steve_types::{
-    ProjectNodeAccessStatus, ProjectNodeBindingMode, ProjectNodeBindingStatus,
     ProjectNodeBindingsResponse, ProjectNodeCandidate, PruneProjectNodeBindingsResponse,
     UpsertProjectNodeBindingRequest,
 };
-
-/// Maximum accepted length (bytes) for a bound project directory path.
-const MAX_PROJECT_PATH_LEN: usize = 4096;
 
 use super::misc::FAST;
 use super::{ApiResult, AppState, Ctx, Noun, Patch, check_len, json_body, ok, own, own_bot};
@@ -205,6 +201,8 @@ struct PatchBody {
     worktree: Option<bool>,
     #[serde(default)]
     default_bot: Patch<String>,
+    #[serde(default)]
+    default_branch: Patch<String>,
     archived: Option<bool>,
     #[serde(default)]
     release: Patch<Value>,
@@ -293,10 +291,21 @@ pub async fn patch_one(
     Path(id): Path<String>,
     b: Bytes,
 ) -> ApiResult {
-    let (i, ws) = (id.clone(), c.ws.clone());
-    st.read(move |r| Ok(own(r.project_get(&i)?, &ws, Noun::Project)?))
-        .await?;
+    let (i, ws, me) = (id.clone(), c.ws.clone(), c.me.clone());
     let req: PatchBody = json_body(&b)?;
+    let touches_default_branch = !matches!(req.default_branch, Patch::Missing);
+    let (existing, is_ws_owner) = st
+        .read(move |r| {
+            let proj = own(r.project_get(&i)?, &ws, Noun::Project)?;
+            let owner = if touches_default_branch {
+                r.0.read::<_, StoreError>(|tx| Members::new(tx).is_owner(&ws, &me))
+                    .map_err(|e| ApiError::internal(e.to_string()))?
+            } else {
+                true
+            };
+            Ok((proj, owner))
+        })
+        .await?;
     let release_action: Option<&'static str> = match &req.release {
         Patch::Missing => None,
         Patch::Value(None) => Some("clear"),
@@ -309,6 +318,12 @@ pub async fn patch_one(
         return Err(ApiError::Json(
             403,
             steve_i18n::t!("hub.project.release_owner_only"),
+        ));
+    }
+    if touches_default_branch && !is_ws_owner {
+        return Err(ApiError::Json(
+            403,
+            steve_i18n::t!("hub.project.integration_branch_owner_only"),
         ));
     }
     let mut bad = Vec::new();
@@ -333,6 +348,36 @@ pub async fn patch_one(
     }
     if let Some(x) = req.default_bot.into_option() {
         p.insert("default_bot".into(), json!(x));
+    }
+    let mut default_branch_audit: Option<(&'static str, Value)> = None;
+    if let Some(opt_branch) = req.default_branch.into_option() {
+        let cleaned = opt_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match cleaned {
+            Some(_) if existing.get("kind").and_then(Value::as_str) != Some("git") => {
+                bad.push("default_branch (git projects only)".into());
+            }
+            Some(branch) => {
+                if let Err(err) = steve_types::validate_git_branch_name(branch) {
+                    bad.push(format!("default_branch ({err})"));
+                } else {
+                    p.insert("default_branch".into(), json!(branch));
+                    default_branch_audit = Some((
+                        "project.default_branch.update",
+                        json!({ "default_branch": branch }),
+                    ));
+                }
+            }
+            None => {
+                p.insert("default_branch".into(), Value::Null);
+                default_branch_audit = Some((
+                    "project.default_branch.clear",
+                    json!({ "default_branch": Value::Null }),
+                ));
+            }
+        }
     }
     if let Some(x) = req.archived {
         p.insert("archived".into(), json!(x));
@@ -368,35 +413,52 @@ pub async fn patch_one(
         }
         return Err(ApiError::Invalid(bad));
     }
-    st.write(move |r| {
-        if let Some(action) = release_action {
-            let is_release_owner = r
-                .0
-                .read::<_, StoreError>(|tx| steve_store::approval::release_owner(tx, &c.ws, &c.me))
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-            if !is_release_owner {
-                record_release_config_metric(action, "forbidden");
+    let resp = st
+        .write(move |r| {
+            if let Some(action) = release_action {
+                let is_release_owner =
+                    r.0.read::<_, StoreError>(|tx| {
+                        steve_store::approval::release_owner(tx, &c.ws, &c.me)
+                    })
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                if !is_release_owner {
+                    record_release_config_metric(action, "forbidden");
+                    return Err(ApiError::Json(
+                        403,
+                        steve_i18n::t!("hub.project.release_owner_only"),
+                    ));
+                }
+            }
+            if touches_default_branch
+                && !r
+                    .0
+                    .read::<_, StoreError>(|tx| Members::new(tx).is_owner(&c.ws, &c.me))
+                    .map_err(|e| ApiError::internal(e.to_string()))?
+            {
                 return Err(ApiError::Json(
                     403,
-                    steve_i18n::t!("hub.project.release_owner_only"),
+                    steve_i18n::t!("hub.project.integration_branch_owner_only"),
                 ));
             }
-        }
-        if let Some(Value::String(bot)) = p.get("default_bot")
-            && !bot.is_empty()
-        {
-            own_bot(r, bot, &c.ws)?;
-        }
-        let updated = r.project_patch(&id, &p, &c.me)?;
-        if let Some((audit_action, detail)) = release_audit {
-            r.audit(&c.me, audit_action, &id, &detail, &c.ws)?;
-        }
-        if let Some(action) = release_action {
-            record_release_config_metric(action, "ok");
-        }
-        ok(Value::Object(updated))
-    })
-    .await
+            if let Some(Value::String(bot)) = p.get("default_bot")
+                && !bot.is_empty()
+            {
+                own_bot(r, bot, &c.ws)?;
+            }
+            let updated = r.project_patch(&id, &p, &c.me)?;
+            if let Some((audit_action, detail)) = default_branch_audit {
+                r.audit(&c.me, audit_action, &id, &detail, &c.ws)?;
+            }
+            if let Some((audit_action, detail)) = release_audit {
+                r.audit(&c.me, audit_action, &id, &detail, &c.ws)?;
+            }
+            if let Some(action) = release_action {
+                record_release_config_metric(action, "ok");
+            }
+            ok(Value::Object(updated))
+        })
+        .await?;
+    Ok(resp)
 }
 
 /// Let Steve draft a description from what is in the directory (read on the colocated Node).
@@ -481,7 +543,7 @@ pub async fn browse(
     ok(json!(resp))
 }
 
-pub(super) fn require_fs_owner(c: &Ctx) -> Result<(), ApiError> {
+pub(crate) fn require_fs_owner(c: &Ctx) -> Result<(), ApiError> {
     if super::is_hub_admin(c) {
         Ok(())
     } else {
@@ -492,26 +554,6 @@ pub(super) fn require_fs_owner(c: &Ctx) -> Result<(), ApiError> {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-enum BindingWriteError {
-    #[error(transparent)]
-    Store(#[from] StoreError),
-    #[error(transparent)]
-    Api(#[from] ApiError),
-}
-
-impl From<BindingWriteError> for ApiError {
-    fn from(e: BindingWriteError) -> Self {
-        match e {
-            BindingWriteError::Api(err) => err,
-            BindingWriteError::Store(err) => {
-                tracing::error!("project node binding store error: {err}");
-                ApiError::internal(steve_i18n::t!("hub.error.generic"))
-            }
-        }
-    }
-}
-
 fn record_binding_metric(op: &'static str, ok: bool) {
     metrics::counter!(
         "steve_project_node_binding_total",
@@ -519,40 +561,6 @@ fn record_binding_metric(op: &'static str, ok: bool) {
         "outcome" => if ok { "ok" } else { "error" }
     )
     .increment(1);
-}
-
-fn normalize_binding_path(raw: &str, is_local: bool) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_PROJECT_PATH_LEN
-        || trimmed.chars().any(char::is_control)
-        || trimmed.split('/').any(|seg| seg == "..")
-    {
-        return None;
-    }
-    if is_local {
-        if !trimmed.starts_with('/') {
-            return None;
-        }
-        let cleaned = normalize(trimmed).trim_end_matches('/').to_owned();
-        if cleaned.is_empty() || crate::wire::node_binding::root_id(FsPath::new(&cleaned)).is_none()
-        {
-            return None;
-        }
-        return Some(cleaned);
-    }
-    if trimmed.starts_with('/') {
-        let cleaned = normalize(trimmed).trim_end_matches('/').to_owned();
-        return (!cleaned.is_empty()).then_some(cleaned);
-    }
-    let cleaned = trimmed.trim_end_matches('/');
-    if cleaned.is_empty() {
-        return None;
-    }
-    let (root, rel) = cleaned.split_once('/').unwrap_or((cleaned, ""));
-    na::RootId::new(root).ok()?;
-    na::RelPath::new(rel).ok()?;
-    Some(cleaned.to_owned())
 }
 
 /// `GET /api/projects/{id}/nodes`: list Project <-> Node bindings and workspace candidate Nodes.
@@ -626,25 +634,6 @@ pub async fn list_nodes(
     .into_response())
 }
 
-/// Refresh the Hub's local workspace roots on the blocking pool without blocking async workers.
-async fn refresh_local_roots(st: &AppState, project_id: &str) {
-    let Some(ws) = st.workspaces.clone() else {
-        return;
-    };
-    match super::blocking(move || Ok(ws.refresh_roots())).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            tracing::warn!(project_id, "failed to refresh local workspace roots: {e}");
-        }
-        Err(e) => {
-            tracing::warn!(
-                project_id,
-                "local workspace root refresh task failed: {e:?}"
-            );
-        }
-    }
-}
-
 /// `POST /api/projects/{id}/nodes/prune`: remove stale/unavailable remote Node bindings (owner-only).
 pub async fn prune_nodes(
     State(st): State<AppState>,
@@ -665,33 +654,43 @@ async fn prune_nodes_inner(st: &AppState, c: Ctx, id: String) -> ApiResult {
     let store = st.backend.0.clone();
     let project_id = id.clone();
     let removed = super::blocking(move || -> Result<Vec<String>, ApiError> {
-        let out: Result<Vec<String>, BindingWriteError> = store.write(|tx| {
-            if !Members::new(tx).is_owner(&c.ws, &c.me)? {
-                return Err(
-                    ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into(),
-                );
-            }
-            let Some(proj) = steve_store::projects::project(tx, &c.ws, &id)? else {
-                return Err(ApiError::not_found(Noun::Project.missing()).into());
-            };
-            if proj.archived {
-                return Err(
-                    ApiError::Json(409, steve_i18n::t!("hub.project.binding_archived")).into(),
-                );
-            }
-            let removed =
-                steve_store::projects::prune_unavailable_bindings(tx, &c.ws, &id, &visible_ids)?;
-            if !removed.is_empty() {
-                tx.audit(
+        let out: Result<Vec<String>, crate::wire::project_access::BindingWriteError> =
+            store.write(|tx| {
+                if !Members::new(tx).is_owner(&c.ws, &c.me)? {
+                    return Err(ApiError::Json(
+                        403,
+                        steve_i18n::t!("hub.project.binding_owner_only"),
+                    )
+                    .into());
+                }
+                let Some(proj) = steve_store::projects::project(tx, &c.ws, &id)? else {
+                    return Err(ApiError::not_found(Noun::Project.missing()).into());
+                };
+                if proj.archived {
+                    return Err(ApiError::Json(
+                        409,
+                        steve_i18n::t!("hub.project.binding_archived"),
+                    )
+                    .into());
+                }
+                let removed = steve_store::projects::prune_unavailable_bindings(
+                    tx,
                     &c.ws,
-                    &c.me,
-                    "project.node.prune",
                     &id,
-                    &json!({ "removed_nodes": removed }),
+                    &visible_ids,
+                    Some(&c.me),
                 )?;
-            }
-            Ok(removed)
-        });
+                if !removed.is_empty() {
+                    tx.audit(
+                        &c.ws,
+                        &c.me,
+                        "project.node.prune",
+                        &id,
+                        &json!({ "removed_nodes": removed }),
+                    )?;
+                }
+                Ok(removed)
+            });
         out.map_err(Into::into)
     })
     .await?;
@@ -703,223 +702,40 @@ async fn prune_nodes_inner(st: &AppState, c: Ctx, id: String) -> ApiResult {
     .into_response())
 }
 
-/// `PUT /api/projects/{id}/nodes/{node_id}`: bind or update one Node on a project (owner-only).
+/// `PUT /api/projects/{id}/nodes/{node_id}`: verify live repository access and bind/update one Node (owner-only).
 pub async fn upsert_node(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
     Path((id, node_id)): Path<(String, String)>,
     b: Bytes,
 ) -> ApiResult {
-    let result = upsert_node_inner(&st, c, id, node_id, b).await;
+    let result = async {
+        let req: UpsertProjectNodeBindingRequest = json_body(&b)?;
+        let binding = crate::wire::project_access::ProjectAccessService::from_state(&st)
+            .bind_node(&c, &id, &node_id, req)
+            .await?;
+        Ok(Json(binding).into_response())
+    }
+    .await;
     record_binding_metric("bind", result.is_ok());
     result
 }
 
-async fn upsert_node_inner(
-    st: &AppState,
-    c: Ctx,
-    id: String,
-    node_id: String,
-    b: Bytes,
+/// `POST /api/projects/{id}/nodes/{node_id}/verify`: owner-triggered live repository access re-check.
+pub async fn verify_node(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path((id, node_id)): Path<(String, String)>,
 ) -> ApiResult {
-    if na::NodeId::new(node_id.clone()).is_err() {
-        return Err(ApiError::Invalid(vec!["node_id".into()]));
+    let result = async {
+        let binding = crate::wire::project_access::ProjectAccessService::from_state(&st)
+            .verify_binding(&c, &id, &node_id)
+            .await?;
+        Ok(Json(binding).into_response())
     }
-    let is_local = node_id == "local";
-    if is_local {
-        require_fs_owner(&c)?;
-    }
-    let req: UpsertProjectNodeBindingRequest = json_body(&b)?;
-    let validated_path: Option<String> = match req.mode {
-        ProjectNodeBindingMode::Directory => {
-            let raw = req.path.as_deref().unwrap_or("");
-            let Some(cleaned) = normalize_binding_path(raw, is_local) else {
-                return Err(ApiError::bad_request(steve_i18n::t!(
-                    "hub.project.binding_invalid_path"
-                )));
-            };
-            Some(cleaned)
-        }
-        ProjectNodeBindingMode::RemoteGit => {
-            if req.path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
-                return Err(ApiError::Invalid(vec!["path".into()]));
-            }
-            None
-        }
-    };
-
-    let mode = req.mode;
-    // Validate workspace ownership, project state, and anti-enumeration boundaries before probing
-    // the host filesystem or checking PR-1 execution support.
-    let store_chk = st.backend.0.clone();
-    let (ws_chk, me_chk, pid_chk, nid_chk) =
-        (c.ws.clone(), c.me.clone(), id.clone(), node_id.clone());
-    super::blocking(move || -> Result<(), ApiError> {
-        let out: Result<(), BindingWriteError> = store_chk.read(|r| {
-            if !Members::new(r).is_owner(&ws_chk, &me_chk)? {
-                return Err(
-                    ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into(),
-                );
-            }
-            let Some(proj) = steve_store::projects::project(r, &ws_chk, &pid_chk)? else {
-                return Err(ApiError::not_found(Noun::Project.missing()).into());
-            };
-            if proj.archived {
-                return Err(
-                    ApiError::Json(409, steve_i18n::t!("hub.project.binding_archived")).into(),
-                );
-            }
-            if mode == ProjectNodeBindingMode::RemoteGit
-                && proj.remote_url.as_deref().is_none_or(str::is_empty)
-            {
-                return Err(ApiError::Json(
-                    409,
-                    steve_i18n::t!("hub.project.binding_remote_required"),
-                )
-                .into());
-            }
-            if nid_chk != "local" {
-                // Check ownership first so non-owners never observe whether another user's Node
-                // exists or is paused/revoked (#744-B7).
-                if steve_store::node_directory::owner(r, &nid_chk)?.as_deref()
-                    != Some(me_chk.as_str())
-                {
-                    return Err(ApiError::not_found(steve_i18n::t!(
-                        "hub.project.binding_node_not_found"
-                    ))
-                    .into());
-                }
-                match crate::wire::node_binding::remote_refusal(r, &nid_chk, &ws_chk)? {
-                    None => {}
-                    Some(crate::wire::node_binding::RemoteRefusal::Shared) => {
-                        return Err(
-                            ApiError::Json(403, steve_i18n::t!("hub.node.remote.shared")).into(),
-                        );
-                    }
-                    Some(crate::wire::node_binding::RemoteRefusal::Inactive) => {
-                        return Err(ApiError::Json(
-                            409,
-                            steve_i18n::t!("hub.project.binding_node_inactive"),
-                        )
-                        .into());
-                    }
-                    Some(crate::wire::node_binding::RemoteRefusal::NotOwner) => {
-                        return Err(ApiError::not_found(steve_i18n::t!(
-                            "hub.project.binding_node_not_found"
-                        ))
-                        .into());
-                    }
-                }
-            }
-            Ok(())
-        });
-        out.map_err(Into::into)
-    })
-    .await?;
-
-    // Remote Node and RemoteGit execution are not enabled yet in PR 1: fail closed instead of
-    // storing an active binding that execution unconditionally rejects.
-    if !is_local || mode != ProjectNodeBindingMode::Directory {
-        return Err(ApiError::Json(
-            409,
-            steve_i18n::t!("hub.project.binding_exec_unsupported"),
-        ));
-    }
-
-    // Verify local host directory existence and canonicalize symlinks (blocking symlinks to `/`).
-    let raw_local = validated_path
-        .ok_or_else(|| ApiError::bad_request(steve_i18n::t!("hub.project.binding_invalid_path")))?;
-    let local = local_node(st)?;
-    let info = local
-        .describe_dir(na::DescribeDirRequest {
-            path: raw_local.clone(),
-            with_readme: false,
-        })
-        .await
-        .map_err(map_node_err)?;
-    if !info.exists || !info.is_dir {
-        return Err(ApiError::bad_request(steve_i18n::t!(
-            "hub.project.dir_missing",
-            path = raw_local
-        )));
-    }
-    let canonical_local = if info.resolved_path.is_empty() {
-        raw_local
-    } else {
-        info.resolved_path
-    }
-    .trim_end_matches('/')
-    .to_owned();
-    if canonical_local.is_empty()
-        || crate::wire::node_binding::root_id(FsPath::new(&canonical_local)).is_none()
-    {
-        return Err(ApiError::bad_request(steve_i18n::t!(
-            "hub.project.binding_invalid_path"
-        )));
-    }
-
-    let store = st.backend.0.clone();
-    let binding = super::blocking(move || -> Result<_, ApiError> {
-        let out: Result<_, BindingWriteError> = store.write(|tx| {
-            if !Members::new(tx).is_owner(&c.ws, &c.me)? {
-                return Err(
-                    ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into(),
-                );
-            }
-            let Some(proj) = steve_store::projects::project(tx, &c.ws, &id)? else {
-                return Err(ApiError::not_found(Noun::Project.missing()).into());
-            };
-            if proj.archived {
-                return Err(
-                    ApiError::Json(409, steve_i18n::t!("hub.project.binding_archived")).into(),
-                );
-            }
-            if is_local
-                && steve_store::projects::local_path_owner(tx, &c.ws, &canonical_local, Some(&id))?
-                    .is_some()
-            {
-                return Err(already_project().into());
-            }
-            let saved = steve_store::projects::upsert_binding(
-                tx,
-                &steve_store::projects::UpsertProjectNodeBinding {
-                    project_id: &id,
-                    workspace_id: &c.ws,
-                    node_id: &node_id,
-                    status: ProjectNodeBindingStatus::Active,
-                    mode,
-                    path: Some(canonical_local.as_str()),
-                    access_status: ProjectNodeAccessStatus::Unknown,
-                    access_reason: None,
-                    access_detail: None,
-                    verified_at: None,
-                    next_check_at: None,
-                    proposed_by: None,
-                    proposed_reason: None,
-                    decision_id: None,
-                },
-            )?;
-            tx.audit(
-                &c.ws,
-                &c.me,
-                "project.node.bind",
-                &id,
-                &json!({
-                    "node_id": node_id,
-                    "mode": mode.as_str(),
-                    "path": canonical_local,
-                }),
-            )?;
-            Ok(saved)
-        });
-        out.map_err(Into::into)
-    })
-    .await?;
-
-    if is_local {
-        refresh_local_roots(st, binding.project_id.as_str()).await;
-    }
-    Ok(Json(binding).into_response())
+    .await;
+    record_binding_metric("verify", result.is_ok());
+    result
 }
 
 /// `DELETE /api/projects/{id}/nodes/{node_id}`: unbind a Node from a project (owner-only).
@@ -928,57 +744,15 @@ pub async fn delete_node(
     Extension(c): Extension<Ctx>,
     Path((id, node_id)): Path<(String, String)>,
 ) -> ApiResult {
-    let result = delete_node_inner(&st, c, id, node_id).await;
+    let result = async {
+        crate::wire::project_access::ProjectAccessService::from_state(&st)
+            .unbind_node(&c, &id, &node_id)
+            .await?;
+        ok(json!({ "ok": true }))
+    }
+    .await;
     record_binding_metric("unbind", result.is_ok());
     result
-}
-
-async fn delete_node_inner(st: &AppState, c: Ctx, id: String, node_id: String) -> ApiResult {
-    if na::NodeId::new(node_id.clone()).is_err() {
-        return Err(ApiError::Invalid(vec!["node_id".into()]));
-    }
-    let is_local = node_id == "local";
-    if is_local {
-        require_fs_owner(&c)?;
-    }
-    let store = st.backend.0.clone();
-    let project_id_for_log = id.clone();
-    super::blocking(move || -> Result<(), ApiError> {
-        let out: Result<(), BindingWriteError> = store.write(|tx| {
-            if !Members::new(tx).is_owner(&c.ws, &c.me)? {
-                return Err(
-                    ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into(),
-                );
-            }
-            let Some(proj) = steve_store::projects::project(tx, &c.ws, &id)? else {
-                return Err(ApiError::not_found(Noun::Project.missing()).into());
-            };
-            if proj.archived {
-                return Err(
-                    ApiError::Json(409, steve_i18n::t!("hub.project.binding_archived")).into(),
-                );
-            }
-            if !steve_store::projects::remove_binding(tx, &c.ws, &id, &node_id)? {
-                return Err(
-                    ApiError::not_found(steve_i18n::t!("hub.project.binding_not_found")).into(),
-                );
-            }
-            tx.audit(
-                &c.ws,
-                &c.me,
-                "project.node.unbind",
-                &id,
-                &json!({ "node_id": node_id }),
-            )?;
-            Ok(())
-        });
-        out.map_err(Into::into)
-    })
-    .await?;
-    if is_local {
-        refresh_local_roots(st, &project_id_for_log).await;
-    }
-    ok(json!({ "ok": true }))
 }
 
 #[cfg(test)]
@@ -1037,6 +811,10 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route(
             "/projects/{id}/nodes/{node_id}",
             put(projects::upsert_node).delete(projects::delete_node),
+        )
+        .route(
+            "/projects/{id}/nodes/{node_id}/verify",
+            post(projects::verify_node),
         )
         .route("/fs/browse", get(projects::browse))
 }

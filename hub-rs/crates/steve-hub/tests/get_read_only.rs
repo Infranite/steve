@@ -514,8 +514,17 @@ async fn seventeen_concurrent_sessions_with_attention_polls_never_hit_a_locked_d
                 title: "Stress Item".into(),
                 goal: "17 concurrent sessions".into(),
                 bot_id: bot.id.clone(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
                 tags: vec![tag],
-                ..Default::default()
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()

@@ -104,7 +104,8 @@ static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
                 json!({
                     "title": {"type": "string"},
                     "body": {"type": "string"},
-                    "draft": {"type": "boolean", "description": "default true"}
+                    "draft": {"type": "boolean", "description": "default true"},
+                    "base": {"type": "string", "description": "target base branch on GitHub; defaults to the project integration branch or repository default branch"}
                 }),
                 &["title", "body"],
             )
@@ -330,6 +331,7 @@ pub async fn call(gh: &GitHub, cx: &McpCx, name: &str, args: &Value) -> Result<T
             ("title", true, "string"),
             ("body", true, "string"),
             ("draft", false, "boolean"),
+            ("base", false, "string"),
         ],
         MERGE_PR => &[("number", false, "number")],
         OPEN_ISSUE => &[
@@ -376,7 +378,8 @@ pub async fn call(gh: &GitHub, cx: &McpCx, name: &str, args: &Value) -> Result<T
         }
         _ => {
             let draft = args.get("draft").and_then(Value::as_bool).unwrap_or(true);
-            open_pr(gh, cx, &l, s(args, "title"), s(args, "body"), draft).await
+            let base = args.get("base").and_then(Value::as_str);
+            open_pr(gh, cx, &l, s(args, "title"), s(args, "body"), draft, base).await
         }
     };
     if let Err(e) = &r {
@@ -454,9 +457,27 @@ fn status(gh: &GitHub, l: &Linked) -> Result<String, String> {
             .project_repo
             .as_ref()
             .ok_or_else(|| unlinked_message(l.unlinked_reason.as_ref()))?;
+        let integration_branch = gh
+            .store()
+            .read(|c| match l.item.project_id.as_deref() {
+                Some(pid) => Ok(steve_store::projects::project(c, ws, pid)?
+                    .and_then(|p| p.default_branch)
+                    .map(|b| b.trim().to_string())
+                    .filter(|b| !b.is_empty())),
+                None => Ok::<_, ApiError>(None),
+            })
+            .map_err(internal)?;
+        let branch_summary = match integration_branch.as_deref() {
+            Some(integration) if integration != r.default_branch => format!(
+                "integration branch {integration}, repository default branch {}",
+                r.default_branch
+            ),
+            Some(integration) => format!("integration branch {integration}"),
+            None => format!("default branch {}", r.default_branch),
+        };
         let mut s = format!(
-            "No pull request is linked to this item yet. Repository {} (default branch {}).",
-            r.full_name, r.default_branch
+            "No pull request is linked to this item yet. Repository {} ({branch_summary}).",
+            r.full_name
         );
         if let Some(b) = l.item.branch.as_deref().filter(|b| !b.is_empty()) {
             s.push_str(&format!(" This item's branch: {b}."));
@@ -724,6 +745,7 @@ async fn open_pr(
     title: &str,
     body: &str,
     draft: bool,
+    explicit_base: Option<&str>,
 ) -> Result<ToolOut, String> {
     let r = l
         .project_repo
@@ -736,15 +758,89 @@ async fn open_pr(
     if title.trim().is_empty() || title.contains('\n') {
         return Err("Give a one-line title.".into());
     }
-    if let Some((_, p)) = l
-        .prs
-        .iter()
-        .find(|(x, p)| x.id == r.id && p.state == "open" && p.head_ref == branch)
-    {
+    let project_default_branch = gh
+        .store()
+        .read(|c| match l.item.project_id.as_deref() {
+            Some(pid) => Ok(steve_store::projects::project(c, &cx.ws, pid)?
+                .and_then(|p| p.default_branch)
+                .map(|b| b.trim().to_string())
+                .filter(|b| !b.is_empty())),
+            None => Ok::<_, ApiError>(None),
+        })
+        .map_err(internal)?;
+    const NO_SHELL_PR_BYPASS_HINT: &str = "Do not push branches or create PRs via shell (git push / gh pr create); retry steve_github_open_pr with an existing branch or ask the user.";
+    let (target_base, base_source) = match explicit_base {
+        Some(raw) => {
+            let candidate = raw.trim();
+            if let Err(err) = steve_types::validate_git_branch_name(candidate) {
+                accept::record_pr_open_error(accept::OpenPrErrorKind::InvalidBase);
+                return Err(format!(
+                    "Invalid base branch {raw:?}: {err} (error: invalid_base). Pass a bare branch name without origin/ or refs/ prefixes. {NO_SHELL_PR_BYPASS_HINT}"
+                ));
+            }
+            (
+                candidate.to_string(),
+                steve_types::PullRequestBaseSource::Explicit,
+            )
+        }
+        None => match project_default_branch {
+            Some(project_branch) => {
+                if let Err(err) = steve_types::validate_git_branch_name(&project_branch) {
+                    accept::record_pr_open_error(accept::OpenPrErrorKind::InvalidBase);
+                    return Err(format!(
+                        "Project integration branch {project_branch:?} is invalid ({err}) (error: invalid_base). Update project settings or pass an explicit valid `base`. {NO_SHELL_PR_BYPASS_HINT}"
+                    ));
+                }
+                (project_branch, steve_types::PullRequestBaseSource::Project)
+            }
+            None => {
+                let default_branch = r.default_branch.trim();
+                if let Err(err) = steve_types::validate_git_branch_name(default_branch) {
+                    accept::record_pr_open_error(accept::OpenPrErrorKind::InvalidBase);
+                    return Err(format!(
+                        "Linked repository default branch {default_branch:?} is invalid ({err}) (error: invalid_base). {NO_SHELL_PR_BYPASS_HINT}"
+                    ));
+                }
+                (
+                    default_branch.to_string(),
+                    steve_types::PullRequestBaseSource::RepoDefault,
+                )
+            }
+        },
+    };
+    if let Some((_, p)) = l.prs.iter().find(|(x, p)| {
+        x.id == r.id && p.state == "open" && p.head_ref == branch && p.base_ref == target_base
+    }) {
         return Err(format!(
-            "A pull request from {branch} is already open: {}",
+            "A pull request from {branch} is already open (base {target_base}): {}",
             p.url
         ));
+    }
+    if base_source != steve_types::PullRequestBaseSource::RepoDefault {
+        let conn = gh.conn(&cx.ws, &r.connection_id).map_err(|e| {
+            accept::record_pr_open_error(accept::OpenPrErrorKind::RemoteCheckFailed);
+            format!(
+                "GitHub connection for {} is unavailable: {e} (error: remote_check_failed). {NO_SHELL_PR_BYPASS_HINT}",
+                r.full_name
+            )
+        })?;
+        match accept::check_remote_branch_exists(&conn, &r.full_name, &target_base).await {
+            Ok(()) => {}
+            Err(accept::CheckRemoteBranchError::NotFound) => {
+                accept::record_pr_open_error(accept::OpenPrErrorKind::UnknownBase);
+                return Err(format!(
+                    "Base branch '{target_base}' does not exist in {} on GitHub (error: unknown_base). Choose an existing branch (or update the project's integration branch setting). {NO_SHELL_PR_BYPASS_HINT}",
+                    r.full_name
+                ));
+            }
+            Err(accept::CheckRemoteBranchError::Api(err)) => {
+                accept::record_pr_open_error(accept::OpenPrErrorKind::RemoteCheckFailed);
+                return Err(format!(
+                    "Could not verify base branch '{target_base}' in {}: {err} (error: remote_check_failed). {NO_SHELL_PR_BYPASS_HINT}",
+                    r.full_name
+                ));
+            }
+        }
     }
     let body = body.trim();
     let ws = cx.ws.clone();
@@ -754,11 +850,15 @@ async fn open_pr(
         .map_err(internal)?;
     // Verify live repository visibility and default branch directly from GitHub API before
     // considering public-repo pre-authorization (fail closed to the approval card if unavailable,
-    // private, or targeting the live default branch).
+    // private, or pushing to the live default/target branch).
+    let mut effective_base = target_base.clone();
     let public_repo = if policy.preauthorized.public_repo_push {
         match gh.refresh_live_repo_visibility(&ws, r).await {
             Ok((live_private, live_default_branch)) => {
-                !live_private && branch != live_default_branch
+                if base_source == steve_types::PullRequestBaseSource::RepoDefault {
+                    effective_base = live_default_branch.clone();
+                }
+                !live_private && branch != live_default_branch && branch != effective_base
             }
             Err(err) => {
                 tracing::warn!(
@@ -782,9 +882,9 @@ async fn open_pr(
                 if steve_store::item_repo::open_cycle(c, &ws, &l.item.id)?.is_none() {
                     return Ok::<_, ApiError>(Err("The item cycle is already closed.".to_string()));
                 }
-                if steve_store::github::has_open_pr_from(c, &r.id, branch)? {
+                if steve_store::github::has_open_pr_from(c, &r.id, branch, &effective_base)? {
                     return Ok(Err(format!(
-                        "A pull request from {branch} is already open."
+                        "A pull request from {branch} is already open (base {effective_base})."
                     )));
                 }
                 if steve_store::decision_repo::open_for(c, &ws, PR_OPEN, &l.item.id)?.is_some() {
@@ -805,6 +905,8 @@ async fn open_pr(
                 cx.session_id.as_deref(),
                 r,
                 branch,
+                &effective_base,
+                base_source,
                 &title,
                 body,
                 draft,
@@ -845,7 +947,7 @@ async fn open_pr(
         subject_id: l.item.id.clone(),
         item_id: Some(l.item.id.clone()),
         session_id: cx.session_id.clone(),
-        question: accept::agent_question(&r.full_name, &title, draft),
+        question: String::new(),
         draft: Some(draft_text),
         options: Some(OPTIONS.map(String::from).to_vec()),
         requested_by: if cx.bot_id.is_empty() {
@@ -863,9 +965,9 @@ async fn open_pr(
             if steve_store::item_repo::open_cycle(tx, &ws, &l.item.id)?.is_none() {
                 return Ok(Err("The item cycle is already closed.".to_string()));
             }
-            if steve_store::github::has_open_pr_from(tx, &r.id, branch)? {
+            if steve_store::github::has_open_pr_from(tx, &r.id, branch, &target_base)? {
                 return Ok(Err(format!(
-                    "A pull request from {branch} is already open."
+                    "A pull request from {branch} is already open (base {target_base})."
                 )));
             }
             if steve_store::decision_repo::open_for(tx, &ws, PR_OPEN, &l.item.id)?.is_some() {
@@ -884,11 +986,22 @@ async fn open_pr(
             let (adapter, account, _) =
                 steve_store::connections::connection_label(tx, &r.connection_id)?
                     .unwrap_or_default();
-            if adapter == crate::adapters::github_pat::ID {
-                d.question.push_str(&accept::pat_note(&account));
-            }
+            let pat_login = (adapter == crate::adapters::github_pat::ID)
+                .then_some(account)
+                .filter(|login| !login.is_empty());
+            d.question_template = Some(DecisionPrompt::OpenGithubPullRequest {
+                repo: r.full_name.clone(),
+                base: target_base.clone(),
+                base_source,
+                title: title.clone(),
+                draft,
+                pat_login,
+            });
             d.source = Some(steve_store::DecisionSource::Revision {
-                revision: format!("pr_open:{}:{branch}:{digest}:{settled}", l.item.cycle),
+                revision: format!(
+                    "pr_open:{}:{branch}:{target_base}:{digest}:{settled}",
+                    l.item.cycle
+                ),
             });
             steve_store::DecisionRows(tx).open(&d)?;
             Ok::<_, ApiError>(Ok(()))

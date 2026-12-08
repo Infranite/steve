@@ -283,6 +283,28 @@ pub fn matches_fingerprint(
 }
 
 /// Checks whether candidate text matches any permanent tombstone in `rejected_patterns`.
+fn tombstone_matches_row(
+    row: &steve_store::knowledge::RejectedPatternRow,
+    sha256: &str,
+    simhash: i64,
+    bg: &[u64],
+    subject_type: &str,
+    subject_id: &str,
+) -> bool {
+    ((row.subject_type == subject_type && row.subject_id == subject_id)
+        || row.content_sha256 == sha256)
+        && matches_fingerprint(
+            sha256,
+            simhash,
+            bg,
+            &row.content_sha256,
+            row.simhash,
+            &row.bigram_fingerprint,
+            TOMBSTONE_MATCH_MIN_SIMILARITY,
+        )
+}
+
+/// Checks whether a normalized text matches any recorded rejection tombstone.
 pub fn matches_tombstone(
     c: &mut impl Read,
     ws: &str,
@@ -295,23 +317,33 @@ pub fn matches_tombstone(
     let sh = compute_simhash(&bg);
     // Check both subject-scoped and workspace-wide tombstones (e.g. if a block moved files).
     for row in RejectedPatterns(c).list_ws(ws)? {
-        if (row.subject_type == subject_type && row.subject_id == subject_id)
-            || row.content_sha256 == sha256
-        {
-            if matches_fingerprint(
-                &sha256,
-                sh,
-                &bg,
-                &row.content_sha256,
-                row.simhash,
-                &row.bigram_fingerprint,
-                TOMBSTONE_MATCH_MIN_SIMILARITY,
-            ) {
-                return Ok(true);
-            }
+        if tombstone_matches_row(&row, &sha256, sh, &bg, subject_type, subject_id) {
+            return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Removes matching rejection tombstones when the owner explicitly re-adds an entry in the UI.
+pub fn clear_matching_tombstones(
+    tx: &mut W<'_>,
+    ws: &str,
+    subject_type: &str,
+    subject_id: &str,
+    text: &str,
+) -> Result<usize> {
+    let sha256 = block_sha256(text);
+    let bg = bigram_hashes(text);
+    let sh = compute_simhash(&bg);
+    let mut cleared = 0usize;
+    for row in RejectedPatterns(tx).list_ws(ws)? {
+        if tombstone_matches_row(&row, &sha256, sh, &bg, subject_type, subject_id)
+            && RejectedPatterns(tx).delete_by_id(&row.id)?
+        {
+            cleared += 1;
+        }
+    }
+    Ok(cleared)
 }
 
 // ---------------------------------------------------------------- Markdown Parsing
@@ -1963,7 +1995,8 @@ pub fn apply_memory_add(
     }
 }
 
-/// Applies an `## Overview` refresh to a memory file (enforcing `WriteMode`).
+/// Applies an `## Overview` refresh to a memory file (enforcing `WriteMode`, `owner_edited`/
+/// `pinned` owner protection, and `rejected_patterns` tombstones).
 pub fn apply_overview_refresh(
     tx: &mut W<'_>,
     source: &SourceRow,
@@ -1973,6 +2006,10 @@ pub fn apply_overview_refresh(
     now: i64,
 ) -> ApiResult<Option<MemoryRevisionRow>> {
     if source.role != SourceRole::Memory {
+        return Ok(None);
+    }
+    let clean_overview = new_overview.trim();
+    if clean_overview.is_empty() {
         return Ok(None);
     }
     let Some(existing_raw) = read_memory_file_from_disk(source, rel_path)? else {
@@ -1985,7 +2022,71 @@ pub fn apply_overview_refresh(
         .find(|b| b.kind == MemoryKind::Overview)
         .map(|b| b.text.clone())
         .unwrap_or_default();
-    let diff = make_diff_preview(&before_overview, new_overview.trim());
+    if before_overview.trim() == clean_overview {
+        return Ok(None);
+    }
+    if matches_tombstone(
+        tx,
+        &source.workspace_id,
+        &parsed_before.subject_type,
+        &parsed_before.subject_id,
+        clean_overview,
+    )? {
+        metrics::counter!(
+            "steve_memory_writes_total",
+            "mode" => "overview",
+            "result" => "blocked_tombstone"
+        )
+        .increment(1);
+        return Ok(None);
+    }
+
+    let active_overview_entry = MemoryEntries(tx)
+        .active_by_source_path(&source.id, rel_path)?
+        .into_iter()
+        .find(|e| e.kind == MemoryKind::Overview);
+    let owner_protected = active_overview_entry
+        .as_ref()
+        .is_some_and(|e| e.origin_class == OriginClass::OwnerEdited || e.pinned);
+    let diff = make_diff_preview(&before_overview, clean_overview);
+
+    if owner_protected {
+        let protected_entry_id = active_overview_entry.as_ref().map(|e| e.id.as_str());
+        if MemoryRevisions(tx).has_pending_update_proposal(
+            &source.id,
+            rel_path,
+            protected_entry_id,
+            clean_overview,
+        )? {
+            return Ok(None);
+        }
+        let rev = MemoryRevisions(tx).insert(&NewMemoryRevision {
+            workspace_id: &source.workspace_id,
+            source_id: &source.id,
+            rel_path,
+            entry_id: protected_entry_id,
+            op: RevisionOp::Update,
+            write_mode: WriteMode::Propose,
+            status: RevisionStatus::Proposed,
+            heading_path: HEADING_OVERVIEW,
+            before_block: &before_overview,
+            after_block: clean_overview,
+            diff_preview: &diff,
+            reason: "overview_refresh_protected_owner_line",
+            origin_class: OriginClass::ImplicitPattern.code(),
+            actor,
+            now,
+            applied_at: None,
+        })?;
+        metrics::counter!(
+            "steve_profile_field_updates_total",
+            "class" => steve_types::ProfileFieldClass::Synthesized.as_str(),
+            "writer" => steve_types::ProfileFieldWriter::Synthesis.as_str(),
+        )
+        .increment(1);
+        crate::state::emit_change(tx, &source.workspace_id, &rev.id);
+        return Ok(Some(rev));
+    }
 
     match source.write_mode {
         WriteMode::ReadOnly => {
@@ -1994,17 +2095,25 @@ pub fn apply_overview_refresh(
             Ok(None)
         }
         WriteMode::Propose => {
+            if MemoryRevisions(tx).has_pending_update_proposal(
+                &source.id,
+                rel_path,
+                active_overview_entry.as_ref().map(|e| e.id.as_str()),
+                clean_overview,
+            )? {
+                return Ok(None);
+            }
             let rev = MemoryRevisions(tx).insert(&NewMemoryRevision {
                 workspace_id: &source.workspace_id,
                 source_id: &source.id,
                 rel_path,
-                entry_id: None,
+                entry_id: active_overview_entry.as_ref().map(|e| e.id.as_str()),
                 op: RevisionOp::OverviewRefresh,
                 write_mode: WriteMode::Propose,
                 status: RevisionStatus::Proposed,
                 heading_path: HEADING_OVERVIEW,
                 before_block: &before_overview,
-                after_block: new_overview.trim(),
+                after_block: clean_overview,
                 diff_preview: &diff,
                 reason: "event_driven_overview_refresh",
                 origin_class: OriginClass::ImplicitPattern.code(),
@@ -2012,29 +2121,39 @@ pub fn apply_overview_refresh(
                 now,
                 applied_at: None,
             })?;
+            metrics::counter!(
+                "steve_profile_field_updates_total",
+                "class" => steve_types::ProfileFieldClass::Synthesized.as_str(),
+                "writer" => steve_types::ProfileFieldWriter::Synthesis.as_str(),
+            )
+            .increment(1);
             Ok(Some(rev))
         }
         WriteMode::DirectWrite => {
             let root = folder_root(source)
                 .ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
-            let updated_md = render_replace_overview(&existing_raw, new_overview);
+            let updated_md = render_replace_overview(&existing_raw, clean_overview);
             let (size, mtime) = atomic_write_file(&root, rel_path, &updated_md)?;
             if let Some(doc) = Documents(tx).doc_by_ref(&source.id, rel_path)? {
                 Documents(tx).set_doc_seen(&doc.id, size, mtime, now)?;
                 let doc = Documents(tx).doc(&doc.id)?.unwrap_or(doc);
                 reconcile_memory_file(tx, &doc, source, &updated_md, now)?;
             }
+            let synced_entry = MemoryEntries(tx)
+                .active_by_source_path(&source.id, rel_path)?
+                .into_iter()
+                .find(|e| e.kind == MemoryKind::Overview);
             let rev = MemoryRevisions(tx).insert(&NewMemoryRevision {
                 workspace_id: &source.workspace_id,
                 source_id: &source.id,
                 rel_path,
-                entry_id: None,
+                entry_id: synced_entry.as_ref().map(|e| e.id.as_str()),
                 op: RevisionOp::OverviewRefresh,
                 write_mode: WriteMode::DirectWrite,
                 status: RevisionStatus::Applied,
                 heading_path: HEADING_OVERVIEW,
                 before_block: &before_overview,
-                after_block: new_overview.trim(),
+                after_block: clean_overview,
                 diff_preview: &diff,
                 reason: "event_driven_overview_refresh",
                 origin_class: OriginClass::ImplicitPattern.code(),
@@ -2044,6 +2163,12 @@ pub fn apply_overview_refresh(
             })?;
             metrics::counter!("steve_memory_writes_total", "mode" => "direct_write", "result" => "overview_applied")
                 .increment(1);
+            metrics::counter!(
+                "steve_profile_field_updates_total",
+                "class" => steve_types::ProfileFieldClass::Synthesized.as_str(),
+                "writer" => steve_types::ProfileFieldWriter::Synthesis.as_str(),
+            )
+            .increment(1);
             Ok(Some(rev))
         }
     }
@@ -2198,6 +2323,28 @@ pub fn apply_proposed_revision(
         }
     } else if rev.op == RevisionOp::OverviewRefresh {
         render_replace_overview(existing_raw.as_deref().unwrap_or(""), &rev.after_block)
+    } else if rev.op == RevisionOp::Update {
+        let entry_id = rev
+            .entry_id
+            .as_deref()
+            .ok_or_else(|| ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed")))?;
+        let entry = MemoryEntries(tx)
+            .get(entry_id)?
+            .filter(|e| e.status == EntryStatus::Active && e.workspace_id == ws)
+            .ok_or_else(|| ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed")))?;
+        let cur = existing_raw
+            .as_deref()
+            .ok_or_else(|| ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed")))?;
+        let parsed = parse_memory_file(&rev.rel_path, cur);
+        let blk = find_parsed_block(&parsed, &entry)
+            .ok_or_else(|| ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed")))?;
+        if !rev.before_block.trim().is_empty() && blk.text.trim() != rev.before_block.trim() {
+            return Err(ApiError::conflict(steve_i18n::t!(
+                "knowledge.proposal.file_changed"
+            )));
+        }
+        render_replace_entry_block(&rev.rel_path, cur, &entry, &rev.after_block)
+            .ok_or_else(|| ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed")))?
     } else {
         let title = folder::default_title(&rev.rel_path);
         render_append_block(
@@ -2258,6 +2405,128 @@ pub fn apply_proposed_revision(
         .ok_or_else(|| ApiError::not_found("revision"))
 }
 
+/// Dismisses a pending `Propose`-mode revision without touching the underlying Markdown entry.
+pub fn dismiss_proposed_revision(
+    tx: &mut W<'_>,
+    ws: &str,
+    revision_id: &str,
+    actor: &str,
+    _now: i64,
+) -> ApiResult<MemoryRevisionRow> {
+    let rev = MemoryRevisions(tx)
+        .get(revision_id)?
+        .filter(|r| r.workspace_id == ws)
+        .ok_or_else(|| ApiError::not_found("revision"))?;
+    if rev.status != RevisionStatus::Proposed {
+        return Err(ApiError::conflict(steve_i18n::t!(
+            "knowledge.proposal.already_handled"
+        )));
+    }
+    MemoryRevisions(tx).set_status(&rev.id, RevisionStatus::Dismissed, None, None)?;
+    tx.audit(
+        ws,
+        actor,
+        "memory_revision.dismiss_proposed",
+        &rev.id,
+        &json!({ "rel_path": rev.rel_path, "entry_id": rev.entry_id }),
+    )?;
+    crate::state::emit_change(tx, ws, &rev.id);
+    MemoryRevisions(tx)
+        .get(&rev.id)?
+        .ok_or_else(|| ApiError::not_found("revision"))
+}
+
+/// Promotes a provisional entry to verified after explicit owner confirmation.
+pub fn confirm_memory_entry(
+    tx: &mut W<'_>,
+    ws: &str,
+    entry_id: &str,
+    now: i64,
+) -> ApiResult<MemoryEntryRow> {
+    let entry = MemoryEntries(tx)
+        .get(entry_id)?
+        .filter(|e| e.workspace_id == ws && e.status != EntryStatus::Deleted)
+        .ok_or_else(|| ApiError::not_found("记忆"))?;
+    MemoryEntries(tx).confirm_owner(&entry.id, now)?;
+    crate::state::emit_change(tx, ws, &entry.id);
+    MemoryEntries(tx)
+        .get(&entry.id)?
+        .ok_or_else(|| ApiError::not_found("记忆"))
+}
+
+/// Writes or updates an owner-explicit `## Overview` prose block directly into `rel_path`
+/// (creating the file on disk and its `kb_docs` row if needed) and pins the resulting entry.
+pub fn write_owner_overview(
+    tx: &mut W<'_>,
+    source: &SourceRow,
+    rel_path: &str,
+    text: &str,
+    actor: &str,
+    now: i64,
+) -> ApiResult<MemoryEntryRow> {
+    if source.role != SourceRole::Memory || source.write_mode != WriteMode::DirectWrite {
+        return Err(ApiError::rule(steve_i18n::t!(
+            "knowledge.memory.not_directly_writable"
+        )));
+    }
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Err(ApiError::rule("overview cannot be empty"));
+    }
+    let root = folder_root(source)
+        .ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
+    let (subject_type, subject_id) = infer_subject(rel_path, &FrontMatter::default());
+    let updated_md = match read_memory_file_from_disk(source, rel_path)? {
+        Some(raw) if !raw.trim().is_empty() => render_replace_overview(&raw, clean),
+        _ => render_new_memory_doc(
+            &folder::default_title(rel_path),
+            &subject_type,
+            &subject_id,
+            source.level,
+            &source.visibility,
+            HEADING_OVERVIEW,
+            clean,
+        ),
+    };
+    let (size, mtime) = atomic_write_file(&root, rel_path, &updated_md)?;
+    let doc = match Documents(tx).doc_by_ref(&source.id, rel_path)? {
+        Some(d) => {
+            Documents(tx).set_doc_seen(&d.id, size, mtime, now)?;
+            Documents(tx).doc(&d.id)?.unwrap_or(d)
+        }
+        None => {
+            let doc_id = uid("kd");
+            Documents(tx).insert_doc(
+                &source.workspace_id,
+                &NewDoc {
+                    id: doc_id.clone(),
+                    source_id: source.id.clone(),
+                    r#ref: rel_path.to_string(),
+                    title: folder::default_title(rel_path),
+                    mime: "text/markdown".to_string(),
+                    size,
+                    mtime: Some(mtime),
+                    created_by: actor.to_string(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            Documents(tx)
+                .doc(&doc_id)?
+                .ok_or_else(|| ApiError::Internal("inserted overview doc missing".into()))?
+        }
+    };
+    reconcile_memory_file(tx, &doc, source, &updated_md, now)?;
+    let entry = MemoryEntries(tx)
+        .active_by_source_path(&source.id, rel_path)?
+        .into_iter()
+        .find(|e| e.kind == MemoryKind::Overview)
+        .ok_or_else(|| ApiError::Internal("owner overview entry missing after reconcile".into()))?;
+    MemoryEntries(tx).confirm_owner(&entry.id, now)?;
+    MemoryEntries(tx).set_metadata(&entry.id, entry.level, &entry.visibility, true, now)?;
+    Ok(MemoryEntries(tx).get(&entry.id)?.unwrap_or(entry))
+}
+
 /// Edits a file-backed `me_*` entry via `PATCH /mems/:id`:
 /// - Reads live prose BEFORE mutating `kb_chunks` so `stale` / `never` responses keep full prose.
 /// - When `text` actually changes, enforces `WriteMode::DirectWrite`, rewrites the exact Markdown
@@ -2289,9 +2558,11 @@ pub fn patch_memory_entry(
     };
 
     let mut effective_text = old_text.clone();
+    let mut text_changed = false;
     if let Some(new_text) = text
         && new_text != old_text
     {
+        text_changed = true;
         match src.write_mode {
             WriteMode::ReadOnly => {
                 return Err(ApiError::rule(steve_i18n::t!(
@@ -2405,12 +2676,17 @@ pub fn patch_memory_entry(
     let current = MemoryEntries(tx)
         .get(&entry.id)?
         .ok_or_else(|| ApiError::not_found("记忆"))?;
-    if level.is_some() || visibility.is_some() || pinned.is_some() {
+    if text_changed || level.is_some() || visibility.is_some() || pinned.is_some() {
+        let effective_pinned = if text_changed {
+            pinned.unwrap_or(true)
+        } else {
+            pinned.unwrap_or(current.pinned)
+        };
         MemoryEntries(tx).set_metadata(
             &current.id,
             level.unwrap_or(current.level),
             visibility.unwrap_or(&current.visibility),
-            pinned.unwrap_or(current.pinned),
+            effective_pinned,
             now,
         )?;
     }
@@ -2516,23 +2792,20 @@ pub fn delete_memory_entry(
         applied_at: Some(now),
     })?;
 
-    if entry.kind != MemoryKind::Overview {
-        RejectedPatterns(tx).record(&NewRejectedPattern {
-            workspace_id: &entry.workspace_id,
-            subject_type: &entry.subject_type,
-            subject_id: &entry.subject_id,
-            content_sha256: &entry.content_sha256,
-            simhash: entry.simhash,
-            bigram_fingerprint: &entry.bigram_fingerprint,
-            reason: RejectionReason::OwnerDeleted,
-            entry_id: Some(&entry.id),
-            created_by: actor,
-            now,
-        })?;
-        if entry.origin_class != OriginClass::OwnerFile {
-            metrics::counter!("steve_memory_reverted_total", "reason" => "owner_deleted")
-                .increment(1);
-        }
+    RejectedPatterns(tx).record(&NewRejectedPattern {
+        workspace_id: &entry.workspace_id,
+        subject_type: &entry.subject_type,
+        subject_id: &entry.subject_id,
+        content_sha256: &entry.content_sha256,
+        simhash: entry.simhash,
+        bigram_fingerprint: &entry.bigram_fingerprint,
+        reason: RejectionReason::OwnerDeleted,
+        entry_id: Some(&entry.id),
+        created_by: actor,
+        now,
+    })?;
+    if entry.origin_class != OriginClass::OwnerFile {
+        metrics::counter!("steve_memory_reverted_total", "reason" => "owner_deleted").increment(1);
     }
 
     if let Some(updated_md) = updated_on_disk

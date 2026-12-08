@@ -5,6 +5,7 @@ import {
   buildChatTodoRows,
   countActiveItemWork,
   decisionTime,
+  DEFAULT_COLLAPSED_GROUPS,
   FILTER_TTL_MS,
   GROUP_VISIBLE_LIMIT,
   isProjectFilterExpired,
@@ -13,9 +14,11 @@ import {
   readStoredProjectFilterEntry,
   reconcileProjectFilter,
   runningTime,
+  sourceKindForItem,
   sourceKindForTodo,
   writeStoredProjectFilter,
 } from "../src/thread/chat-todos-model.ts"
+import { DECIDE_VISIBLE_MAX, DONE_VISIBLE_MAX } from "../src/thread/attention-placement.ts"
 
 const NOW = new Date(2026, 11, 6, 9, 41, 0).getTime()
 const MIN = 60_000
@@ -50,6 +53,7 @@ const item = (extra = {}) => ({
   b: "steve",
   st: "run",
   phase: "active",
+  source: "chat",
   src: ["chat", "chat"],
   project: null,
   progress: "",
@@ -172,6 +176,7 @@ test("buildChatTodoRows classifies all 4 groups, inherits todo project from link
       item({ id: "ST-4", t: "待合并交付", b: "codex_bot", st: "run", phase: "closing", project: "p_web", created: NOW - 2 * MIN, updated: NOW - 2 * MIN }),
       item({ id: "ST-5", t: "昨日已完成", st: "done", updated: new Date(2026, 11, 5, 17, 0).getTime() }),
       item({ id: "ST-6", t: "今日已完成事项", st: "done", project: "p_bill", updated: new Date(2026, 11, 6, 9, 10).getTime() }),
+      item({ id: "ST-FAIL", t: "失败卡住事项", st: "fail", project: "p_bill", progress: "编译超时", updated: NOW - 2 * MIN }),
     ],
     sessions: [
       session({ id: "s_bound", item_id: "ST-3", status: "running", harness: "claude", created: NOW - 5 * MIN, updated: NOW - 5 * MIN }),
@@ -180,45 +185,63 @@ test("buildChatTodoRows classifies all 4 groups, inherits todo project from link
     ],
     todos: [
       todo({ id: "td_due", text: "看交接文档", due: new Date(2026, 11, 6, 15, 0).getTime(), sources: [{ conv: "calendar:c1", message: "1", name: "日程", href: null, excerpt: null }] }),
-      todo({ id: "td_proj", text: "补齐限流文档", item_id: "ST-3", due_date: "2026-12-08" }),
+      todo({
+        id: "td_proj",
+        text: "补齐限流文档",
+        item_id: "ST-3",
+        due_date: "2026-12-08",
+        source: "steve",
+        sources: [{ conv: "mail_thread:m1", message: "2", name: "邮件", href: "#/mail/t/m1", excerpt: null, account: { id: "conn_w", label: "Work", adapter: "mail" } }],
+      }),
       todo({ id: "td_snoozed", text: "已推迟待办", snooze_until: NOW + 60 * MIN }),
       todo({ id: "td_handed", text: "已转交事项", state: "handed", item_id: "ST-3" }),
-      todo({ id: "td_goal", text: "季度目标", kind: "goal" }),
+      todo({ id: "td_goal", text: "季度目标", kind: "goal", progress: { done: 2, open: 3, dropped: 0, total: 5, pct: 40 } }),
       todo({ id: "td_done_today", text: "发周报", state: "done", closed: new Date(2026, 11, 6, 9, 5).getTime() }),
     ],
   })
 
-  // Decisions exclude folded, mem, and snoozed item
-  assert.deepEqual(built.decide.map((r) => r.entityId), ["d_bill", "d_chat"])
+  // Decisions exclude folded, mem, and snoozed item; failed/stuck items without open decision surface in decide
+  assert.deepEqual(built.decide.map((r) => r.entityId), ["d_bill", "d_chat", "ST-FAIL"])
   assert.equal(built.decide[0].projectId, "p_bill")
   assert.equal(built.decide[0].projectTag, "BA")
   assert.equal(built.decide[1].projectId, null)
   assert.equal(built.decide[1].note, "Draft ready")
+  assert.equal(built.decide[2].entityKind, "item")
 
-  // Todos include open non-snoozed non-handed non-goal items; inherit project from linked item
-  assert.deepEqual(built.todo.map((r) => r.entityId), ["td_due", "td_proj"])
-  assert.equal(built.todo[0].dueUrgent, true)
-  assert.equal(built.todo[1].projectId, "p_bill")
-  assert.equal(built.todo[1].dueUrgent, false)
+  // Left.Mine excludes due-today td_due (placed in Right.Upcoming), includes later/no-date todos & open goals
+  assert.deepEqual(built.todo.map((r) => r.entityId), ["td_proj", "td_goal"])
+  assert.equal(built.todo[0].projectId, "p_bill")
+  assert.equal(built.todo[0].isInferred, true)
+  assert.equal(built.todo[0].sourceHref, "#/mail/t/m1")
+  assert.deepEqual(built.todo[0].sourceAccount, { id: "conn_w", label: "Work", adapter: "mail" })
+  assert.equal(built.todo[0].dueUrgent, false)
+  assert.deepEqual(built.todo[1].goalProgress, { done: 2, total: 5 })
 
-  // Running includes ST-3 (not duplicated with d_bill/s_bound), ST-4 (closing), and standalone running session matched by normalized cwd
+  // Running includes ST-4 (closing), ST-3 (not duplicated with d_bill/s_bound), and standalone running session matched by normalized cwd
   assert.deepEqual(built.running.map((r) => r.entityId), ["ST-4", "ST-3", "s_standalone"])
   assert.equal(built.running[2].projectId, "p_web")
   assert.equal(built.idle.length, 0)
 
-  // Done today excludes closing items and yesterday's closures
-  assert.deepEqual(built.doneToday.map((r) => r.entityId), ["ST-6", "td_done_today"])
+  // Done today distinguishes item vs you and excludes yesterday's closures
+  assert.deepEqual(built.doneToday.map((r) => [r.entityId, r.doneBy]), [
+    ["ST-6", "item"],
+    ["td_done_today", "you"],
+  ])
 
   // Projects list preserves fixed alphabetical order and omits archived project with 0 open rows
   assert.deepEqual(built.projects.map((p) => [p.name, p.openCount]), [
-    ["billing-api", 3],
+    ["billing-api", 4],
     ["website", 2],
   ])
   assert.equal(built.unattachedOpenCount, 2)
-  assert.equal(built.totalOpenCount, 7)
+  assert.equal(built.totalOpenCount, 8)
 })
 
-test("applyProjectFilterAndCap folds urgent rows from other sources, counts accurately, and caps groups at N", () => {
+test("applyProjectFilterAndCap folds urgent rows, applies per-group caps (decide=3, todo=5, done=3), and defaults", () => {
+  assert.equal(DEFAULT_COLLAPSED_GROUPS.has("running"), true)
+  assert.equal(DEFAULT_COLLAPSED_GROUPS.has("idle"), true)
+  assert.equal(DEFAULT_COLLAPSED_GROUPS.has("done"), true)
+
   const projects = [
     { id: "p_a", name: "alpha-svc", path: "/a", archived: false },
     { id: "p_b", name: "beta-app", path: "/b", archived: false },
@@ -228,20 +251,27 @@ test("applyProjectFilterAndCap folds urgent rows from other sources, counts accu
       id: `td_a_${i}`,
       text: `Alpha todo ${i}`,
       item_id: "ST-A",
-      due_date: i === 0 ? "2026-12-06" : "2026-12-10",
+      due_date: "2026-12-10",
     }),
   )
   todos.push(
-    todo({ id: "td_un_due", text: "今天到期私聊", due_date: "2026-12-06" }),
-    todo({ id: "td_un_later", text: "下周待办", due_date: "2026-12-10" }),
+    todo({ id: "td_un_due_today", text: "今天到期私聊", due_date: "2026-12-06" }),
+    todo({ id: "td_un_later_1", text: "下周待办 1", due_date: "2026-12-10" }),
+    todo({ id: "td_un_later_2", text: "下周待办 2", due_date: "2026-12-11" }),
+    ...Array.from({ length: 5 }, (_, i) =>
+      todo({ id: `td_done_${i}`, text: `Done ${i}`, state: "done", closed: NOW - (i + 1) * MIN }),
+    ),
   )
   const built = buildChatTodoRows({
     now: NOW,
     projects,
     bots: {},
     decisions: [
-      decision({ id: "d_a", item_id: "ST-A" }),
-      decision({ id: "d_b", item_id: "ST-B" }),
+      decision({ id: "d_a", item_id: "ST-A", created: NOW - 1 * MIN }),
+      decision({ id: "d_a2", item_id: "ST-A", created: NOW - 2 * MIN }),
+      decision({ id: "d_a3", item_id: "ST-A", created: NOW - 3 * MIN }),
+      decision({ id: "d_a4", item_id: "ST-A", created: NOW - 4 * MIN }),
+      decision({ id: "d_b", item_id: "ST-B", created: NOW - 5 * MIN }),
     ],
     items: [
       item({ id: "ST-A", t: "Alpha review", st: "wait", project: "p_a" }),
@@ -256,42 +286,49 @@ test("applyProjectFilterAndCap folds urgent rows from other sources, counts accu
     todos,
   })
 
-  // Unfiltered caps 7 alpha todos + 2 unattached (9 total) to GROUP_VISIBLE_LIMIT = 5
+  // Unfiltered caps: decide -> DECIDE_VISIBLE_MAX = 3; todo (excluding today-due td_un_due_today!) -> GROUP_VISIBLE_LIMIT = 5; doneToday -> DONE_VISIBLE_MAX = 3
   const unfiltered = applyProjectFilterAndCap(built, { kind: "all" }, new Set())
+  const decideGroupAll = unfiltered.groups.find((g) => g.id === "decide")
   const todoGroupAll = unfiltered.groups.find((g) => g.id === "todo")
+  assert.equal(decideGroupAll.visibleRows.length, DECIDE_VISIBLE_MAX)
+  assert.equal(decideGroupAll.overflowCount, 2)
   assert.equal(todoGroupAll.visibleRows.length, GROUP_VISIBLE_LIMIT)
   assert.equal(todoGroupAll.overflowCount, 4)
+  assert.equal(unfiltered.doneTodayCount, 5)
+  assert.equal(unfiltered.visibleDoneToday.length, DONE_VISIBLE_MAX)
+  assert.equal(unfiltered.doneOverflowCount, 2)
 
-  // Expanded group shows all 9
-  const expanded = applyProjectFilterAndCap(built, { kind: "all" }, new Set(["todo"]))
+  // Expanded groups lift caps
+  const expanded = applyProjectFilterAndCap(built, { kind: "all" }, new Set(["decide", "todo", "done"]))
+  assert.equal(expanded.groups.find((g) => g.id === "decide").visibleRows.length, 5)
   assert.equal(expanded.groups.find((g) => g.id === "todo").visibleRows.length, 9)
-  assert.equal(expanded.groups.find((g) => g.id === "todo").overflowCount, 0)
+  assert.equal(expanded.visibleDoneToday.length, 5)
+  assert.equal(expanded.doneOverflowCount, 0)
 
-  // Filter to alpha-svc: Beta decision folds into decide urgent; td_un_due folds into todo urgent;
-  // ST-B2 + td_un_later + ST-UN go into hiddenOtherProjects (1) / hiddenUnattached (2);
-  // totalDecideCount stays 2
+  // Filter to alpha-svc: Beta decision folds into decide urgent; ST-B2 + td_un_later_* + ST-UN go into hiddenOtherProjects (1) / hiddenUnattached (3)
   const filteredA = applyProjectFilterAndCap(built, { kind: "project", projectId: "p_a" }, new Set())
   const gDecide = filteredA.groups.find((g) => g.id === "decide")
   const gTodo = filteredA.groups.find((g) => g.id === "todo")
   const gRun = filteredA.groups.find((g) => g.id === "running")
-  assert.deepEqual(gDecide.visibleRows.map((r) => r.entityId), ["d_a"])
+  assert.equal(gDecide.totalMatching, 4)
+  assert.deepEqual(gDecide.visibleRows.map((r) => r.entityId), ["d_a", "d_a2", "d_a3"])
   assert.deepEqual(gDecide.foldedUrgent.map((r) => r.entityId), ["d_b"])
   assert.equal(gDecide.totalMatching + gDecide.foldedUrgent.length, filteredA.totalDecideCount)
 
   assert.equal(gTodo.totalMatching, 7)
   assert.equal(gTodo.visibleRows.length, GROUP_VISIBLE_LIMIT)
   assert.equal(gTodo.overflowCount, 2)
-  assert.deepEqual(gTodo.foldedUrgent.map((r) => r.entityId), ["td_un_due"])
+  assert.equal(gTodo.foldedUrgent.length, 0)
 
   assert.deepEqual(gRun.visibleRows.map((r) => r.entityId), ["ST-A2"])
   assert.equal(filteredA.hiddenOtherProjects, 1)
-  assert.equal(filteredA.hiddenUnattached, 2)
+  assert.equal(filteredA.hiddenUnattached, 3)
 
-  // Filter to "none" (不属于项目): matching urgent is td_un_due, project decisions d_a/d_b fold
+  // Filter to "none" (不属于项目): td_un_due_today stays in Right.Upcoming, only later unattached todos match
   const filteredNone = applyProjectFilterAndCap(built, { kind: "none" }, new Set())
   assert.equal(filteredNone.groups.find((g) => g.id === "decide").totalMatching, 0)
-  assert.equal(filteredNone.groups.find((g) => g.id === "decide").foldedUrgent.length, 2)
-  assert.deepEqual(filteredNone.groups.find((g) => g.id === "todo").visibleRows.map((r) => r.entityId), ["td_un_due", "td_un_later"])
+  assert.equal(filteredNone.groups.find((g) => g.id === "decide").foldedUrgent.length, 5)
+  assert.deepEqual(filteredNone.groups.find((g) => g.id === "todo").visibleRows.map((r) => r.entityId), ["td_un_later_1", "td_un_later_2"])
   assert.deepEqual(filteredNone.groups.find((g) => g.id === "running").visibleRows.map((r) => r.entityId), ["ST-UN"])
 })
 
@@ -329,7 +366,7 @@ test("buildChatTodoRows separates idle items into idle group and matches countAc
     item({ id: "ST-IDLE", t: "无人推进事项", st: "run", project: "p_bill", created: NOW - 90 * MIN, updated: NOW - 45 * MIN }),
     item({ id: "ST-WORK", t: "正在跑会话", st: "run", project: "p_bill", updated: NOW - 4 * MIN }),
     item({ id: "ST-DISP", t: "正在分配执行者", st: "run", project: "p_bill", dispatching: true, created: NOW - 5 * MIN, updated: NOW - 5 * MIN }),
-    item({ id: "ST-QUEUE", t: "消息排队中", st: "run", project: "p_bill", queued: 1, created: NOW - 6 * MIN, updated: NOW - 6 * MIN }),
+    item({ id: "ST-QUEUE", t: "消息排队中", st: "run", project: "p_bill", hasQueued: true, created: NOW - 6 * MIN, updated: NOW - 6 * MIN }),
     item({ id: "ST-SUB", t: "等待子任务", st: "run", project: "p_bill", waitingSubtasks: true, created: NOW - 7 * MIN, updated: NOW - 7 * MIN }),
     item({ id: "ST-CLOSE", t: "收尾合入中", st: "run", phase: "closing", project: "p_bill", created: NOW - 8 * MIN, updated: NOW - 8 * MIN }),
     item({ id: "ST-SNOOZE", t: "暂缓事项", st: "run", project: "p_web", snoozeUntil: NOW + 60 * MIN, created: NOW - 1 * MIN, updated: NOW - 1 * MIN }),
@@ -485,24 +522,31 @@ test("buildChatTodoRows excludes folded bot notices and expired channel fail dec
       decision({
         id: "dec_bot_auto",
         kind: "propose",
-        subject_type: "item",
-        subject_id: "ST-AUTO",
-        item_id: "ST-AUTO",
+        subject_type: "item_proposal",
+        subject_id: "prop_auto",
+        item_id: null,
         tier: "folded",
         folded: "low_priority",
         question: {
           kind: "key",
           template: {
-            code: "bot_notice_proposal",
-            space_id: "sp_1",
-            space_name: "Ops Alerts",
-            sender_id: "bot_alerts",
+            code: "item_proposal",
+            path: "bot_notice",
+            source_ref: {
+              kind: "channel_space",
+              connection_id: "con_1",
+              adapter: "feishu_user",
+              space_id: "sp_1",
+            },
+            source_label: "Ops Alerts",
             sender_name: "AlertBot",
-            kind_key: "alarm",
-            bot_notices: "auto",
+            space_id: "sp_1",
+            title: "[warning] Function latency ...",
+            summary: "[warning] Function latency ...",
             total_count: 2,
             first_at: NOW - 10 * MIN,
             last_at: NOW - 5 * MIN,
+            tier_decide: false,
             recent: [],
           },
         },
@@ -521,33 +565,37 @@ test("buildChatTodoRows excludes folded bot notices and expired channel fail dec
       decision({
         id: "dec_bot_item",
         kind: "propose",
-        subject_type: "item",
-        subject_id: "ST-BOT-ITEM",
-        item_id: "ST-BOT-ITEM",
+        subject_type: "item_proposal",
+        subject_id: "prop_item",
+        item_id: null,
         tier: "decide",
         folded: null,
         question: {
           kind: "key",
           template: {
-            code: "bot_notice_proposal",
-            space_id: "sp_2",
-            space_name: "核心告警",
-            sender_id: "bot_oncall",
+            code: "item_proposal",
+            path: "chat_proposal",
+            source_ref: {
+              kind: "channel_space",
+              connection_id: "con_2",
+              adapter: "feishu_user",
+              space_id: "sp_2",
+            },
+            source_label: "核心告警",
             sender_name: "OncallBot",
-            kind_key: "alarm",
-            bot_notices: "item",
+            space_id: "sp_2",
+            title: "处理核心告警",
+            summary: "处理核心告警",
             total_count: 1,
             first_at: NOW - 3 * MIN,
             last_at: NOW - 3 * MIN,
+            tier_decide: true,
             recent: [],
           },
         },
       }),
     ],
-    items: [
-      item({ id: "ST-AUTO", t: "[warning] Function latency ...", phase: "active" }),
-      item({ id: "ST-BOT-ITEM", t: "处理核心告警", phase: "active" }),
-    ],
+    items: [],
     sessions: [],
     todos: [],
   })
@@ -555,7 +603,7 @@ test("buildChatTodoRows excludes folded bot notices and expired channel fail dec
   assert.deepEqual(built.decide.map((r) => r.entityId), ["dec_bot_item"])
 })
 
-test("applyProjectFilterAndCap excludes analysis reports from doneToday and aligns todayDay across timezones", () => {
+test("buildChatTodoRows aligns todayDay across timezones for done items", () => {
   const tzLA = "America/Los_Angeles"
   const tzSH = "Asia/Shanghai"
   // 2026-12-06T20:00:00Z = 2026-12-07 04:00 in Asia/Shanghai, 2026-12-06 12:00 in America/Los_Angeles.
@@ -565,37 +613,7 @@ test("applyProjectFilterAndCap excludes analysis reports from doneToday and alig
 
   const items = [
     item({ id: "ST-DONE-1", t: "普通已办", st: "done", updated: NOW - 20 * MIN }),
-    item({
-      id: "ST-MEETING-NOTE",
-      t: "PR 评审会议纪要",
-      st: "done",
-      updated: NOW - 15 * MIN,
-      isAnalysisReport: false,
-      analysisReport: { kind: "pr_review", state: "done" },
-    }),
-    item({
-      id: "ST-RPT-1",
-      t: "PR 评审 #1",
-      st: "done",
-      updated: NOW - 10 * MIN,
-      isAnalysisReport: true,
-      analysisReport: { kind: "pr_review", state: "available" },
-    }),
-    item({
-      id: "ST-RPT-2",
-      t: "PR 评审 #2",
-      st: "done",
-      updated: NOW - 5 * MIN,
-      isAnalysisReport: true,
-      analysisReport: { kind: "pr_review", state: "done", url: "https://example.test/pr/2" },
-    }),
-    item({
-      id: "ST-RPT-CORRUPT",
-      t: "PR 评审损坏元数据 #3",
-      st: "done",
-      updated: NOW - 2 * MIN,
-      isAnalysisReport: true,
-    }),
+    item({ id: "ST-MEETING-NOTE", t: "评审会议纪要", st: "done", updated: NOW - 15 * MIN }),
   ]
   const built = buildChatTodoRows({
     now: NOW,
@@ -611,17 +629,9 @@ test("applyProjectFilterAndCap excludes analysis reports from doneToday and alig
   assert.deepEqual(
     built.doneToday.map((r) => r.entityId),
     ["ST-MEETING-NOTE", "ST-DONE-1"],
-    "ordinary closed items including items with stray metadata must stay in doneToday when isAnalysisReport is false",
   )
-  assert.deepEqual(
-    built.reportsToday?.map((r) => r.entityId),
-    ["ST-RPT-CORRUPT", "ST-RPT-2", "ST-RPT-1"],
-    "analysis reports including links without decoded analysisReport must be separated into reportsToday",
-  )
-  assert.equal(snap.doneToday.length, 2, "snap.doneToday must exclude analysis reports")
-  assert.equal(snap.reportsToday?.length, 3, "snap.reportsToday must contain all Hub-classified reports")
+  assert.equal(snap.doneToday.length, 2)
   assert.equal(snap.doneTodayCount, 2)
-  assert.equal(snap.reportsTodayCount, 3)
 
   // Timezone parity check across UTC midnight:
   const crossItems = [item({ id: "ST-TZ", t: "跨时区已办", st: "done", updated: dec6Utc15 })]
@@ -843,4 +853,96 @@ test("buildChatTodoRows shows sendUnknown instead of sendFailed for uncertain fa
   })
   assert.equal(builtDefault.decide[0]?.note, "May have been sent, checking")
   assert.notEqual(builtDefault.decide[0]?.note, "Not sent")
+})
+
+test("sourceKindForItem maps all Hub ItemSourceKind codes exhaustively and rejects unknown values", () => {
+  const expected = {
+    chat: "chat",
+    chat_proposal: "chat",
+    chan: "chat",
+    mail: "mail",
+    sched: "calendar",
+    digest_parent: "calendar",
+    digest_batch: "calendar",
+    manual: "personal",
+    fork: "session",
+    script: "session",
+    workflow: "session",
+    sig: "signal",
+    mcp: "integration",
+    a2a: "integration",
+  }
+  for (const [hubCode, bucket] of Object.entries(expected)) {
+    assert.equal(sourceKindForItem(hubCode), bucket, `${hubCode} -> ${bucket}`)
+  }
+  assert.throws(() => sourceKindForItem("bogus"), /Unknown item source kind: bogus/)
+
+  const built = buildChatTodoRows({
+    now: NOW,
+    tz: "Asia/Shanghai",
+    projects: [],
+    bots: {},
+    decisions: [],
+    items: [
+      // Localized label in src[0] says "对话", while canonical Hub code is "sig" -> must map to "signal".
+      item({ id: "ST-SIG", t: "Signal item", st: "done", source: "sig", src: ["对话", "sig"], updated: NOW - 5 * MIN }),
+      item({ id: "ST-MCP", t: "MCP item", st: "run", source: "mcp", src: ["MCP · external", "mcp"], dispatching: true, updated: NOW - 2 * MIN }),
+      item({ id: "ST-PROP", t: "Chat proposal", st: "run", source: "chat_proposal", src: ["对话里别人的提议", "chat_proposal"], dispatching: true, updated: NOW - 1 * MIN }),
+    ],
+    sessions: [],
+    todos: [],
+  })
+  assert.equal(built.doneToday.find((r) => r.entityId === "ST-SIG")?.sourceKind, "signal")
+  assert.equal(built.running.find((r) => r.entityId === "ST-MCP")?.sourceKind, "integration")
+  assert.equal(built.running.find((r) => r.entityId === "ST-PROP")?.sourceKind, "chat")
+})
+
+test("buildChatTodoRows and countActiveItemWork exclude folded digest_batch children", () => {
+  const items = [
+    item({
+      id: "ST-700",
+      t: "对话整理 · 12-07",
+      st: "run",
+      phase: "active",
+      src: ["整理", "digest_parent"],
+    }),
+    item({
+      id: "ST-701",
+      t: "对话整理 · 第 1 批",
+      st: "run",
+      phase: "active",
+      src: ["整理批次", "digest_batch"],
+      parent: { item: "ST-700" },
+    }),
+    item({
+      id: "ST-702",
+      t: "对话整理 · 第 2 批",
+      st: "done",
+      phase: "closed",
+      src: ["整理批次", "digest_batch"],
+      parent: { item: "ST-700" },
+    }),
+  ]
+  const sessions = [
+    session({ id: "s_701", item_id: "ST-701", status: "running", updated: NOW - MIN }),
+  ]
+
+  const built = buildChatTodoRows({
+    now: NOW,
+    projects: [],
+    bots: {},
+    decisions: [],
+    items,
+    sessions,
+    todos: [],
+  })
+  assert.deepEqual(
+    built.idle.map((r) => r.entityId),
+    ["ST-700"],
+  )
+  assert.equal(built.running.length, 0)
+  assert.equal(built.doneToday.length, 0)
+
+  const counts = countActiveItemWork({ items, sessions, decisions: [], now: NOW })
+  assert.deepEqual(counts, { running: 1, waiting: 0 })
 })

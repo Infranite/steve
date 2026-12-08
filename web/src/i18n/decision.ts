@@ -1,4 +1,6 @@
 import type { CiFailedCheck } from "../gen/CiFailedCheck.ts"
+import type { CiFailureProposalData } from "../gen/CiFailureProposalData.ts"
+import type { ProjectNodeAccessReason } from "../gen/ProjectNodeAccessReason.ts"
 import type { Said } from "../gen/Said.ts"
 import { t } from "./index.ts"
 
@@ -13,6 +15,71 @@ function formatCiChecks(failed: ReadonlyArray<CiFailedCheck>): string {
     names: names.slice(0, CI_HEADLINE_MAX_CHECKS).join(sep),
     total: names.length,
   })
+}
+
+function formatCiFailureHeadline(prompt: CiFailureProposalData): string {
+  const checks = formatCiChecks(prompt.failed)
+  const category = t(`views:decision.ciFailureCategory.${prompt.category}`)
+  if (prompt.configured_goal?.trim()) {
+    if (prompt.target.kind === "pull_request") {
+      return t("views:decision.ciFailureProposalPrWithGoal", {
+        repo: prompt.repo,
+        number: prompt.target.number,
+        checks,
+        category,
+      })
+    }
+    return t("views:decision.ciFailureProposalBranchWithGoal", {
+      repo: prompt.repo,
+      branch: prompt.target.name,
+      checks,
+      category,
+    })
+  }
+  const action = t(`views:decision.ciSuggestedAction.${prompt.suggested_action}`)
+  if (prompt.target.kind === "pull_request") {
+    return t("views:decision.ciFailureProposalPr", {
+      repo: prompt.repo,
+      number: prompt.target.number,
+      checks,
+      category,
+      action,
+    })
+  }
+  return t("views:decision.ciFailureProposalBranch", {
+    repo: prompt.repo,
+    branch: prompt.target.name,
+    checks,
+    category,
+    action,
+  })
+}
+
+const ACCESS_REASON_KEYS = {
+  auth_failed: "views:decision.projectNodeAccessReason.auth_failed",
+  repo_not_found: "views:decision.projectNodeAccessReason.repo_not_found",
+  dir_missing: "views:decision.projectNodeAccessReason.dir_missing",
+  outside_roots: "views:decision.projectNodeAccessReason.outside_roots",
+  node_exec_disabled: "views:decision.projectNodeAccessReason.node_exec_disabled",
+  node_offline: "views:decision.projectNodeAccessReason.node_offline",
+  node_unauthorized: "views:decision.projectNodeAccessReason.node_unauthorized",
+  git_unavailable: "views:decision.projectNodeAccessReason.git_unavailable",
+  network_error: "views:decision.projectNodeAccessReason.network_error",
+  timeout: "views:decision.projectNodeAccessReason.timeout",
+  remote_missing: "views:decision.projectNodeAccessReason.remote_missing",
+  unsupported_node: "views:decision.projectNodeAccessReason.unsupported_node",
+  invalid_target: "views:decision.projectNodeAccessReason.invalid_target",
+  unknown: "views:decision.projectNodeAccessReason.unknown",
+} as const satisfies Record<ProjectNodeAccessReason, string>
+
+export function formatProjectNodeName(nodeId: string, nodeName: string): string {
+  if (nodeId === "local") return t("views:decision.projectNodeDetail.localHost")
+  return nodeName.trim() || nodeId
+}
+
+export function projectNodeAccessReasonText(reason: ProjectNodeAccessReason): string {
+  const key = ACCESS_REASON_KEYS[reason] ?? "views:decision.projectNodeAccessReason.unknown"
+  return t(key)
 }
 
 export function decisionText(said: Said): string {
@@ -38,42 +105,15 @@ export function decisionText(said: Said): string {
       return prompt.version
         ? t("views:decision.installPluginVersion", { store: prompt.store, plugin: prompt.plugin, version: prompt.version })
         : t("views:decision.installPlugin", { store: prompt.store, plugin: prompt.plugin })
-    case "ci_failure_proposal": {
-      const checks = formatCiChecks(prompt.failed)
-      const category = t(`views:decision.ciFailureCategory.${prompt.category}`)
-      if (prompt.configured_goal?.trim()) {
-        if (prompt.target.kind === "pull_request") {
-          return t("views:decision.ciFailureProposalPrWithGoal", {
-            repo: prompt.repo,
-            number: prompt.target.number,
-            checks,
-            category,
-          })
-        }
-        return t("views:decision.ciFailureProposalBranchWithGoal", {
-          repo: prompt.repo,
-          branch: prompt.target.name,
-          checks,
-          category,
-        })
-      }
-      const action = t(`views:decision.ciSuggestedAction.${prompt.suggested_action}`)
-      if (prompt.target.kind === "pull_request") {
-        return t("views:decision.ciFailureProposalPr", {
-          repo: prompt.repo,
-          number: prompt.target.number,
-          checks,
-          category,
-          action,
-        })
-      }
-      return t("views:decision.ciFailureProposalBranch", {
-        repo: prompt.repo,
-        branch: prompt.target.name,
-        checks,
-        category,
-        action,
-      })
+    case "ci_failure_proposal": return formatCiFailureHeadline(prompt)
+    case "open_github_pull_request": {
+      const key = prompt.draft
+        ? "views:decision.openGitHubPullRequestDraft"
+        : "views:decision.openGitHubPullRequest"
+      const head = t(key, { repo: prompt.repo, base: prompt.base, title: prompt.title })
+      return prompt.pat_login
+        ? head + t("views:decision.openGitHubIssuePat", { login: prompt.pat_login })
+        : head
     }
     case "open_github_issue": {
       const base = t(
@@ -104,6 +144,33 @@ export function decisionText(said: Said): string {
     case "workflow_budget_exhausted": return t("views:decision.workflowBudgetExhausted", { scope: prompt.scope, used: prompt.used, limit: prompt.limit })
     case "workflow_review_blocked": return t("views:decision.workflowReviewBlocked", { reason: prompt.reason })
     case "workflow_single_session_override": return t("views:decision.workflowSingleSessionOverride")
+    case "unpushed_commits": return t("views:decision.unpushedCommits", {
+      branch: prompt.branch,
+      count: prompt.unpushed_commits,
+      files: prompt.files_changed,
+      insertions: prompt.insertions,
+      deletions: prompt.deletions,
+    })
+    case "project_node_access_alert": {
+      const node = formatProjectNodeName(prompt.node_id, prompt.node_name)
+      const reason = projectNodeAccessReasonText(prompt.reason)
+      switch (prompt.reason) {
+        case "node_unauthorized":
+          return t("views:decision.projectNodeAccessAlertUnauthorized", { project: prompt.project_name, node })
+        case "unsupported_node":
+          return t("views:decision.projectNodeAccessAlertOutdated", { project: prompt.project_name, node })
+        case "timeout":
+        case "network_error":
+        case "node_offline":
+          return t("views:decision.projectNodeAccessAlertTransient", { project: prompt.project_name, node, reason })
+        default:
+          return t("views:decision.projectNodeAccessAlert", { project: prompt.project_name, node, reason })
+      }
+    }
+    case "project_node_binding_proposal": return t("views:decision.projectNodeBindingProposal", {
+      project: prompt.project_name,
+      node: formatProjectNodeName(prompt.node_id, prompt.node_name),
+    })
     case "health_alert": {
       const d = prompt.detail
       switch (d.kind) {
@@ -146,11 +213,23 @@ export function decisionText(said: Said): string {
           return t("views:decision.healthAlert.title.pluginCredential", { name: d.name })
       }
     }
-    case "bot_notice_proposal": {
-      const space = prompt.space_name || prompt.space_id
+    case "item_proposal": {
+      if (prompt.ci_failure) return formatCiFailureHeadline(prompt.ci_failure)
       return prompt.total_count <= 1
-        ? t("views:decision.botNoticeProposalSingle", { space })
-        : t("views:decision.botNoticeProposalFolded", { space, count: prompt.total_count })
+        ? t("views:decision.itemProposalSingle", {
+            source: prompt.source_label,
+            title: prompt.title,
+          })
+        : t("views:decision.itemProposalFolded", {
+            source: prompt.source_label,
+            title: prompt.title,
+            count: prompt.total_count,
+          })
     }
+    case "party_merge":
+      return t("views:decision.partyMerge", {
+        handle: prompt.handle,
+        intoName: prompt.into_name,
+      })
   }
 }

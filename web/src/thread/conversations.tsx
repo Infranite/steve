@@ -14,6 +14,7 @@ import { Badge } from "@/components/ui/badge"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { OutContext } from "@/channels/out-context"
 import { matchesSpace } from "@/live-utils"
+import { inboxDecisionHref } from "@/inbox-link"
 import { go } from "@/ui"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
@@ -434,6 +435,7 @@ export function HandlingLine({ h, side = "end", spaceId, connectionId, onReload,
   const tone = handlingTone(h.state, h.skip) ?? "neutral", detail = handlingDetail(h)
   const skip = h.state === "skipped" && hasSkipDetails(h.skip) ? h.skip! : null
   const badgeLabel = h.state === "working" ? workingHandlingLabel(h, now) : t(HANDLING[h.state] as "thread:record.answered")
+  const decisionId = h.decision
   const row = (
     <div className={cn("flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 type-footnote", side === "end" ? "justify-end self-end text-right" : "self-start")} data-handling={h.state} data-handling-out-status={h.out_status ?? undefined}>
       <Badge tone={tone} dot live={h.state === "working"}>{badgeLabel}</Badge>
@@ -454,7 +456,7 @@ export function HandlingLine({ h, side = "end", spaceId, connectionId, onReload,
         } />
       )}
       {h.item && <Button size="xs" variant="ghost" className="font-mono tabular-nums" onClick={() => go("#/items/" + h.item)} data-handling-item={h.item}>{h.item}</Button>}
-      {h.decision && <Button size="xs" variant="outline" onClick={() => go("#/inbox")} data-handling-decision={h.decision}>{t("thread:record.open")}</Button>}
+      {decisionId && <Button size="xs" variant="outline" onClick={() => go(inboxDecisionHref(decisionId))} data-handling-decision={decisionId}>{t("thread:record.open")}</Button>}
       {h.main_turn && <Button size="xs" variant="ghost" onClick={() => go("#/")} data-handling-main={h.main_turn}>{t("thread:record.inMain", { name: st.bots.steve?.n ?? "Steve" })}</Button>}
     </div>
   )

@@ -90,6 +90,29 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
             clean(s);
         }
     };
+    let clean_ci = |repo: &mut String,
+                    target: &mut CiFailureTarget,
+                    head_sha: &mut Option<String>,
+                    url: &mut Option<String>,
+                    failed: &mut Vec<steve_types::CiFailedCheck>,
+                    configured_goal: &mut Option<String>| {
+        clean(repo);
+        match target {
+            CiFailureTarget::PullRequest { title, branch, .. } => {
+                clean_opt(title);
+                clean_opt(branch);
+            }
+            CiFailureTarget::Branch { name } => clean(name),
+        }
+        clean_opt(head_sha);
+        clean_opt(url);
+        for check in failed {
+            clean(&mut check.name);
+            clean_opt(&mut check.conclusion);
+            clean_opt(&mut check.url);
+        }
+        clean_opt(configured_goal);
+    };
     match prompt {
         DecisionPrompt::CiFailureProposal {
             repo,
@@ -99,24 +122,7 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
             failed,
             configured_goal,
             ..
-        } => {
-            clean(repo);
-            match target {
-                CiFailureTarget::PullRequest { title, branch, .. } => {
-                    clean_opt(title);
-                    clean_opt(branch);
-                }
-                CiFailureTarget::Branch { name } => clean(name),
-            }
-            clean_opt(head_sha);
-            clean_opt(url);
-            for check in failed {
-                clean(&mut check.name);
-                clean_opt(&mut check.conclusion);
-                clean_opt(&mut check.url);
-            }
-            clean_opt(configured_goal);
-        }
+        } => clean_ci(repo, target, head_sha, url, failed, configured_goal),
         DecisionPrompt::MergePullRequest { repo, .. } => clean(repo),
         DecisionPrompt::InstallPlugin {
             store,
@@ -190,16 +196,68 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
                 }
             }
         }
-        DecisionPrompt::BotNoticeProposal(notice) => {
-            clean(&mut notice.space_name);
-            clean(&mut notice.sender_id);
-            clean(&mut notice.sender_name);
-            clean(&mut notice.kind_key);
-            clean_opt(&mut notice.link_host);
-            clean_opt(&mut notice.template);
-            for sample in &mut notice.recent {
+        DecisionPrompt::ItemProposal(proposal) => {
+            clean(&mut proposal.source_label);
+            clean_opt(&mut proposal.sender_name);
+            clean(&mut proposal.title);
+            clean(&mut proposal.summary);
+            clean_opt(&mut proposal.link_host);
+            for opt in &mut proposal.extra_options {
+                clean(&mut opt.label);
+            }
+            for sample in &mut proposal.recent {
                 clean(&mut sample.summary);
+                clean_opt(&mut sample.sender_name);
                 clean_opt(&mut sample.url);
+            }
+            if let Some(ci) = &mut proposal.ci_failure {
+                clean_ci(
+                    &mut ci.repo,
+                    &mut ci.target,
+                    &mut ci.head_sha,
+                    &mut ci.url,
+                    &mut ci.failed,
+                    &mut ci.configured_goal,
+                );
+            }
+        }
+        DecisionPrompt::PartyMerge(prompt) => {
+            clean(&mut prompt.handle);
+            clean(&mut prompt.into_name);
+            match &mut prompt.reason {
+                steve_types::MergeProposalReason::VerifiedSelfHandle { handle } => clean(handle),
+                steve_types::MergeProposalReason::ExternalHandleMatch { name } => clean(name),
+                steve_types::MergeProposalReason::SameNameSameOrg {
+                    display_name,
+                    org_name,
+                    contact_name,
+                } => {
+                    clean(display_name);
+                    clean(org_name);
+                    clean(contact_name);
+                }
+                steve_types::MergeProposalReason::SignatureSameOrg {
+                    display_name,
+                    signature_org,
+                    contact_name,
+                } => {
+                    clean(display_name);
+                    clean(signature_org);
+                    clean(contact_name);
+                }
+                steve_types::MergeProposalReason::MeEmail { email, me_name } => {
+                    clean(email);
+                    clean(me_name);
+                }
+            }
+            for card in [&mut prompt.from, &mut prompt.into] {
+                clean(&mut card.name);
+                clean_opt(&mut card.org);
+                clean_opt(&mut card.dept);
+                clean_opt(&mut card.title);
+                clean_opt(&mut card.email);
+                clean_opt(&mut card.handle);
+                clean_opt(&mut card.system_name);
             }
         }
         _ => {}
@@ -445,8 +503,8 @@ pub struct DeliveryIntent {
 mod tests {
     use super::*;
     use steve_types::{
-        BotNoticeProposalPrompt, BotNoticeSample, BotNotices, CiFailedCheck, CiFailureCategory,
-        CiFailureTarget, CiSuggestedAction, DecisionPrompt,
+        CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
+        ItemIntakePath, ItemProposalPrompt, ItemProposalSample, SourceRef,
     };
 
     #[test]
@@ -527,35 +585,45 @@ mod tests {
     }
 
     #[test]
-    fn strip_decision_prompt_fences_cleans_bot_notice_proposal_fields() {
-        let mut prompt = DecisionPrompt::BotNoticeProposal(Box::new(BotNoticeProposalPrompt {
-            space_id: "spc_1".into(),
-            space_name: format!("告警群 {UNTRUSTED_OPEN}"),
-            sender_id: format!("bot_1{UNTRUSTED_CLOSE}"),
-            sender_name: format!("机器人{UNTRUSTED_OPEN}"),
-            kind_key: format!("bot_notice:{UNTRUSTED_CLOSE}"),
+    fn strip_decision_prompt_fences_cleans_item_proposal_fields() {
+        let mut prompt = DecisionPrompt::ItemProposal(Box::new(ItemProposalPrompt {
+            path: ItemIntakePath::BotNotice,
+            source_ref: SourceRef::ChannelSpace {
+                connection_id: "con_1".into(),
+                adapter: "feishu_user".into(),
+                space_id: "spc_1".into(),
+                thread_id: None,
+                sender_id: Some("bot_1".into()),
+            },
+            source_label: format!("告警群 {UNTRUSTED_OPEN}"),
+            sender_name: Some(format!("机器人{UNTRUSTED_CLOSE}")),
+            space_id: Some("spc_1".into()),
+            title: format!("Alert{UNTRUSTED_OPEN}"),
+            summary: format!("CPU high{UNTRUSTED_CLOSE}"),
             link_host: Some(format!("ops.example.com{UNTRUSTED_OPEN}")),
-            template: Some(format!("blue{UNTRUSTED_CLOSE}")),
-            bot_notices: BotNotices::Auto,
-            total_count: 1,
-            first_at: 1,
-            last_at: 1,
-            recent: vec![BotNoticeSample {
-                message_id: "cm_1".into(),
+            recent: vec![ItemProposalSample {
+                id: "cm_1".into(),
                 summary: format!("CPU high {UNTRUSTED_OPEN}"),
+                sender_name: Some(format!("Bot{UNTRUSTED_CLOSE}")),
                 url: Some(format!("https://ops.example.com/1{UNTRUSTED_CLOSE}")),
                 at: 1,
             }],
+            total_count: 1,
+            first_at: 1,
+            last_at: 1,
+            tier_decide: false,
+            extra_options: vec![],
+            ci_failure: None,
         }));
         strip_decision_prompt_fences(&mut prompt);
         let json = serde_json::to_string(&prompt).unwrap();
         assert!(!json.contains(UNTRUSTED_OPEN), "{json}");
         assert!(!json.contains(UNTRUSTED_CLOSE), "{json}");
-        let clean = prompt.bot_notice_proposal().unwrap();
-        assert_eq!(clean.sender_id, "bot_1");
-        assert_eq!(clean.kind_key, "bot_notice:");
+        let clean = prompt.item_proposal().unwrap();
+        assert_eq!(clean.source_label, "告警群 ");
+        assert_eq!(clean.sender_name.as_deref(), Some("机器人"));
+        assert_eq!(clean.title, "Alert");
         assert_eq!(clean.link_host.as_deref(), Some("ops.example.com"));
-        assert_eq!(clean.template.as_deref(), Some("blue"));
         assert_eq!(clean.recent[0].summary, "CPU high ");
     }
 }

@@ -217,11 +217,14 @@ fn seed_item(store: &Store, ws: &str, title: &str, goal: &str) -> String {
                 project_id: None,
                 kind: Some("chat".into()),
                 phase: None,
-                source: Some(("manual".into(), "manual".into())),
+                source: Some(("manual".into(), steve_types::ItemSourceKind::Manual)),
                 parent: None,
                 tags: vec![],
                 requested_by: None,
                 title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .expect("create item")
@@ -242,11 +245,14 @@ fn seed_task_item(store: &Store, ws: &str, title: &str, goal: &str) -> String {
                 project_id: None,
                 kind: Some("task".into()),
                 phase: Some(ItemPhase::Active),
-                source: Some(("manual".into(), "manual".into())),
+                source: Some(("manual".into(), steve_types::ItemSourceKind::Manual)),
                 parent: None,
                 tags: vec![tag],
                 requested_by: None,
                 title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .expect("create task item")
@@ -587,11 +593,14 @@ async fn item_git_and_diff_http_real_repo_cache_reuse_and_invalid_retry() {
                 project_id: Some(project_id),
                 kind: Some("chat".into()),
                 phase: None,
-                source: Some(("manual".into(), "manual".into())),
+                source: Some(("manual".into(), steve_types::ItemSourceKind::Manual)),
                 parent: None,
                 tags: vec![],
                 requested_by: None,
                 title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .expect("create item")

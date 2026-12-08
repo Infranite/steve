@@ -1,6 +1,6 @@
 import { applyPatch, qc, scopeKey } from "../../src/data/sync"
 import type { Bot, Item, Msg, Sess, Wait } from "../../src/store"
-import type { DecisionView, ItemView, MessageView, PatchOp, SessionView } from "../../src/gen"
+import type { DecisionView, ItemSourceKind, ItemView, MessageView, PatchOp, SessionView } from "../../src/gen"
 import { api, type ConversationMessage, type DecisionAnswer, type RBot, type RItemDetail, type RProject, type RRuntime, type RWorkspace, type Shell } from "../../src/api"
 import type { UsageCoverage } from "../../src/api/stats"
 import { decisionView, itemView, messageView, sessionView } from "./wire-views.ts"
@@ -61,10 +61,12 @@ export function fixtureShell(overrides: Partial<Shell> = {}): Shell {
 }
 
 export function fixtureItem(overrides: Partial<Item> & Pick<Item, "id" | "t">): Item {
+  const source: ItemSourceKind = overrides.source ?? overrides.src?.[1] ?? "chat"
   return {
-    b: "dev", st: "run", src: ["", ""], ws: "default", project: null, up: "", acc: "inherit",
+    b: "dev", st: "run", source, src: overrides.src ?? ["", source], ws: "default", project: null, up: "", acc: "inherit",
+    awaitingDecision: false, hasQueued: false,
     goals: [], progress: "", rounds: [], waits: [], ss: [], tl: [], outs: [], anns: [], q: [], qs: null,
-    branch: null, cwd: null, detail: false, isAnalysisReport: false, dependents: [], created: 0, updated: 0,
+    branch: null, cwd: null, projNext: false, detail: false, dependents: [], created: 0, updated: 0,
     ...overrides,
   }
 }
@@ -149,20 +151,33 @@ export function seedItems(items: (Pick<Item, "id" | "t" | "st" | "b"> & Partial<
   const ops: PatchOp[] = []
   for (const i of items) {
     const parent = typeof i.parent === "object" ? i.parent : null
+    const waits = [
+      ...(i.st === "block" ? ["prerequisite" as const] : []),
+      ...(i.waitingSubtasks ? ["workflow" as const] : []),
+      ...(i.st === "wait" || i.awaitingDecision || i.waits?.length ? ["decision" as const] : []),
+      ...(i.hasQueued || i.q?.length ? ["queued" as const] : []),
+    ]
+    const source: ItemSourceKind = i.source ?? i.src?.[1] ?? "chat"
     const view: ItemView = itemView({
       id: i.id, title: i.t, bot_id: i.b,
       state: fixtureState(i.st, i.phase), cycle: i.cycle ?? 1,
-      waits: [...(i.st === "block" ? ["prerequisite" as const] : []), ...(i.waitingSubtasks ? ["workflow" as const] : [])],
+      waits,
       priority: i.pri ?? "medium", star: !!i.star, archived: !!i.arch, design_gate: !!i.designGate,
       parent: parent ? { item: parent.item, session: parent.s, at: parent.at } : undefined,
-      accept_mode: i.acc, project_id: i.project ?? undefined, source: i.src?.[1] ?? "", due: i.due ?? undefined,
+      accept_mode: i.acc, project_id: i.project ?? undefined, source, due: i.due ?? undefined,
       created: i.created ?? 0, updated: i.updated ?? 0,
       goals: i.goals?.length ?? 0,
       tags: i.tags ?? [], deps: i.deps ?? [], plan_total: i.plan?.length ?? 0,
       plan_done: i.plan?.filter((p) => p[1] === 1).length ?? 0,
       has_branch: !!i.branch,
-      is_analysis_report: !!i.isAnalysisReport,
-      ...(i.analysisReport ? { analysis_report: i.analysisReport } : {}),
+      project_pending_next_session: !!i.projNext,
+      ...(i.rel?.outcome ? {
+        release_status: {
+          decision_id: i.rel.key ?? "",
+          outcome: i.rel.outcome,
+          hub_only: false,
+        },
+      } : {}),
     })
     ops.push({ type: "item", op: "upsert", id: i.id, view })
     for (const [n, w] of (i.waits ?? []).entries()) {

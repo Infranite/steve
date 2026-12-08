@@ -393,13 +393,18 @@ impl WorkspaceExecutor for RemoteNode {
             .reads
             .iter()
             .any(|r| matches!(r, GitRead::DiffSummary { .. } | GitRead::FileDiff { .. }));
-        if needs_bounded_diff
-            && !self
-                .ensure_capabilities()
-                .await?
-                .supports_git_bounded_diff()
-        {
-            return Err(self.capability_unavailable("git.bounded_diff"));
+        let needs_unpushed = q
+            .reads
+            .iter()
+            .any(|r| matches!(r, GitRead::BranchUnpushed { .. }));
+        if needs_bounded_diff || needs_unpushed {
+            let caps = self.ensure_capabilities().await?;
+            if needs_bounded_diff && !caps.supports_git_bounded_diff() {
+                return Err(self.capability_unavailable("git.bounded_diff"));
+            }
+            if needs_unpushed && !caps.supports_git_unpushed() {
+                return Err(self.capability_unavailable("git.unpushed"));
+            }
         }
         self.go(GIT_INSPECT, &q, None, false).await
     }
@@ -462,28 +467,52 @@ impl WorkspaceExecutor for RemoteNode {
         self.go(SCAN_PAGE, &a, None, false).await
     }
     async fn browse_dir(&self, q: BrowseDirRequest) -> ApiResult<BrowseDirResponse> {
-        if !self.is_colocated() {
-            return Err(Error::new(
-                Code::Forbidden,
-                "host directory browsing is limited to the colocated node",
-            ));
-        }
-        if !self.ensure_capabilities().await?.supports_colocated_host() {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
             return Err(self.capability_unavailable("host.browse_dir"));
         }
         self.go(HOST_BROWSE_DIR, &q, None, false).await
     }
     async fn describe_dir(&self, q: DescribeDirRequest) -> ApiResult<DescribeDirResponse> {
-        if !self.is_colocated() {
-            return Err(Error::new(
-                Code::Forbidden,
-                "host directory inspection is limited to the colocated node",
-            ));
-        }
-        if !self.ensure_capabilities().await?.supports_colocated_host() {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
             return Err(self.capability_unavailable("host.describe_dir"));
         }
         self.go(HOST_DESCRIBE_DIR, &q, None, false).await
+    }
+    async fn register_root(&self, q: RegisterRootRequest) -> ApiResult<RegisterRootResponse> {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
+            return Err(self.capability_unavailable("host.register_root"));
+        }
+        self.go(HOST_REGISTER_ROOT, &q, None, false).await
+    }
+    async fn unregister_root(&self, q: UnregisterRootRequest) -> ApiResult<UnregisterRootResponse> {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
+            return Err(self.capability_unavailable("host.unregister_root"));
+        }
+        self.go(HOST_UNREGISTER_ROOT, &q, None, false).await
     }
     async fn path_check(&self, q: PathCheckRequest) -> ApiResult<PathCheckResponse> {
         if !self.is_colocated() {
@@ -501,13 +530,13 @@ impl WorkspaceExecutor for RemoteNode {
         &self,
         q: ProjectSetupPreviewRequest,
     ) -> ApiResult<ProjectSetupPreview> {
-        if !self.is_colocated() {
-            return Err(Error::new(
-                Code::Forbidden,
-                "host project setup is limited to the colocated node",
-            ));
-        }
-        if !self.ensure_capabilities().await?.supports_colocated_host() {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
             return Err(self.capability_unavailable("host.project_setup_preview"));
         }
         self.go(HOST_PROJECT_SETUP_PREVIEW, &q, None, false).await
@@ -516,26 +545,26 @@ impl WorkspaceExecutor for RemoteNode {
         &self,
         c: Command<ProjectSetupRequest>,
     ) -> ApiResult<ProjectSetupStatus> {
-        if !self.is_colocated() {
-            return Err(Error::new(
-                Code::Forbidden,
-                "host project setup is limited to the colocated node",
-            ));
-        }
-        if !self.ensure_capabilities().await?.supports_colocated_host() {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
             return Err(self.capability_unavailable("host.project_setup_start"));
         }
         let op = c.id.clone();
         self.go(HOST_PROJECT_SETUP_START, &c, Some(&op), true).await
     }
     async fn project_setup_status(&self, op: OperationId) -> ApiResult<ProjectSetupStatus> {
-        if !self.is_colocated() {
-            return Err(Error::new(
-                Code::Forbidden,
-                "host project setup is limited to the colocated node",
-            ));
-        }
-        if !self.ensure_capabilities().await?.supports_colocated_host() {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
             return Err(self.capability_unavailable("host.project_setup_status"));
         }
         self.go(HOST_PROJECT_SETUP_STATUS, &op, None, false).await
@@ -599,6 +628,19 @@ impl WorkspaceExecutor for RemoteNode {
             return Err(self.capability_unavailable("mcp.stdio_sweep"));
         }
         self.go(MCP_STDIO_SWEEP, &req, None, false).await
+    }
+    async fn check_repo_access(
+        &self,
+        q: CheckRepoAccessRequest,
+    ) -> ApiResult<CheckRepoAccessResponse> {
+        if !self
+            .ensure_capabilities()
+            .await?
+            .supports_repo_access_check()
+        {
+            return Err(self.capability_unavailable(WORKSPACE_CHECK_REPO_ACCESS));
+        }
+        self.go(WORKSPACE_CHECK_REPO_ACCESS, &q, None, false).await
     }
 }
 

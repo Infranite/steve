@@ -1,4 +1,4 @@
-/* Devices · Hub (#/devices/hub, formerly 设置 · Hub 管理): the Hub's shared name and purpose, its version, address
+/* Settings · Devices (#/settings/devices): the Hub's shared name and purpose, its version, address
  * and ID, the alias this client shows it by; the computer it runs on and its own Node; how remote Nodes reach it; and
  * how clients sign in. The shared name is written with its revision: a conflict, a failed or timed-out save is read
  * back and compared, never taken for success, and a draft is kept until it is saved or discarded. */
@@ -37,42 +37,34 @@ const equal = (a: HubDraft, b: HubDraft) => JSON.stringify(normalizeHubDraft(a))
 /** Read-only recovery view when the shell can load but the Hub cannot bootstrap. */
 export function HubOfflinePage() {
   const t = useT()
-  return <main className="h-dvh overflow-y-auto bg-background p-4 text-foreground sm:p-8"><div className="mx-auto flex max-w-3xl flex-col gap-6"><h1 className="type-title">{t("devices:tab.hub")}</h1><HubCard readOnly /><Button onClick={() => location.reload()} data-hub-reconnect>{t("common:action.retry")}</Button><HubChooser down /></div></main>
+  return <main className="h-dvh overflow-y-auto bg-background p-4 text-foreground sm:p-8"><div className="mx-auto flex max-w-3xl flex-col gap-6"><h1 className="type-title">{t("devices:hub.offlineTitle")}</h1><HubCard readOnly /><Button onClick={() => location.reload()} data-hub-reconnect>{t("common:action.retry")}</Button><HubChooser down /></div></main>
 }
 
-export function HubTab({ stacked = false }: { stacked?: boolean }) {
+export function HubTab() {
   const t = useT()
   useStore()
   const { access: v } = useDevices()
-  if (stacked) {
-    return (
-      <div className="flex min-w-0 flex-col gap-8" data-devices-hub>
-        <div className="flex min-w-0 flex-col gap-4">
-          <HubCard route={v?.route ?? null} />
-          <HubMachine />
-          <RemoteNodes />
-        </div>
-        <Panel>
-          <Row
-            icon={<Tile I={LaptopIcon} />}
-            title={t("manage:hubDevices.ownNodesTitle")}
-            sub={t("manage:hubDevices.ownNodesSub")}
-            onClick={() => go("#/settings/mydevices")}
-            data-hub-own-nodes-link
-          >
-            <Chevron />
-          </Row>
-        </Panel>
-        {st.owner ? <HubAdminNodesSection /> : null}
-        <NodeDefaults />
-        <SignIn />
-      </div>
-    )
-  }
   return (
-    <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]" data-devices-hub>
-      <div className="flex min-w-0 flex-col gap-4"><HubCard route={v?.route ?? null} /><HubMachine /></div>
-      <div className="flex min-w-0 flex-col gap-4"><RemoteNodes /><NodeDefaults /><SignIn /></div>
+    <div className="flex min-w-0 flex-col gap-8" data-devices-hub>
+      <div className="flex min-w-0 flex-col gap-4">
+        <HubCard route={v?.route ?? null} />
+        <HubMachine />
+        <RemoteNodes />
+      </div>
+      <Panel>
+        <Row
+          icon={<Tile I={LaptopIcon} />}
+          title={t("manage:hubDevices.ownNodesTitle")}
+          sub={t("manage:hubDevices.ownNodesSub")}
+          onClick={() => go("#/settings/mydevices")}
+          data-hub-own-nodes-link
+        >
+          <Chevron />
+        </Row>
+      </Panel>
+      {st.owner ? <HubAdminNodesSection /> : null}
+      <NodeDefaults />
+      <SignIn />
     </div>
   )
 }

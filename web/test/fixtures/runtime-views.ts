@@ -24,7 +24,7 @@ export function runtimeScopeItemView(input: {
     bot_id: input.bot_id,
     project_id: input.project_id ?? undefined,
     priority: input.priority,
-    source: "web",
+    source: "manual",
     created: input.created,
     updated: input.updated,
     goals: 1,
@@ -40,7 +40,7 @@ export function runtimeSetupItemView(goal: string, botId: string): ItemView {
     state: { kind: "active" },
     revision: 0,
     bot_id: botId,
-    source: "web",
+    source: "manual",
     goals: 1,
   })
 }
@@ -48,7 +48,7 @@ export function runtimeSetupItemView(goal: string, botId: string): ItemView {
 export function runtimeSetupItemDetail(goal: string): RItemDetail {
   return {
     id: "ST-900",
-    source: ["web", ""],
+    source: ["web", "manual"],
     cwd: "/fixture",
     branch: null,
     plan: [],

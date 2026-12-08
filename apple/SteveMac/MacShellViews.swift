@@ -53,7 +53,7 @@ struct MacHubMenu: View {
             Divider()
             Button(L10n.tr("添加或管理 Hub…", "Add or Manage Hubs…")) { navigate("#/hub/add") }
             Button(L10n.tr("配对新设备…", "Pair Device…")) { navigate("#/hub/pair") }
-            Button(L10n.tr("设备…", "Devices…")) { navigate("#/devices") }
+            Button(L10n.tr("设备…", "Devices…")) { navigate("#/settings/mydevices") }
         } label: {
             Label {
                 Text(hubStore.activeProfile.displayName)
@@ -319,7 +319,7 @@ struct MacNavigationCommands: Commands {
             Button(L10n.tr("待处理", "Inbox")) { navigate("#/inbox") }
             Button(L10n.tr("动态与交付", "Feed & deliveries")) { navigate("#/feed") }
             Button(L10n.tr("渠道", "Channels")) { navigate("#/channels") }
-            Button(L10n.tr("Hub 设置…", "Hub Settings…")) { navigate("#/devices/hub") }
+            Button(L10n.tr("Hub 设置…", "Hub Settings…")) { navigate("#/settings/devices") }
         }
     }
 

@@ -117,11 +117,14 @@ static CLOSED_PR_CI_NOTIFY: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio:
 enum ClosedPrCiClaim {
     Claiming { claim_id: String, claimed_at: i64 },
     Proposed { proposal_id: String },
+    ProposedDecision { decision_id: String },
 }
 
 enum ClaimAttempt {
     Claimed,
     Existing { proposal_id: String, phase: String },
+    ExistingDecision { decision_id: String },
+    SettledDismissed { decision_id: String },
     InFlight,
 }
 
@@ -273,6 +276,39 @@ fn try_claim_closed_pr_ci(
                     links::Links(tx).set_props(ws, &key, &claiming_props)?;
                     return Ok(ClaimAttempt::Claimed);
                 }
+                Ok(ClosedPrCiClaim::ProposedDecision { decision_id }) => {
+                    match steve_store::item_proposal_repo::by_decision(tx, ws, &decision_id)? {
+                        Some(row) if row.status == steve_store::ProposalStatus::Created => {
+                            if let Some(pid) = row.item_id
+                                && let Some((_, phase)) =
+                                    steve_store::item_repo::item_brief(tx, ws, &pid)?
+                            {
+                                return Ok(ClaimAttempt::Existing {
+                                    proposal_id: pid,
+                                    phase,
+                                });
+                            }
+                            links::Links(tx).set_props(ws, &key, &claiming_props)?;
+                            return Ok(ClaimAttempt::Claimed);
+                        }
+                        Some(row) if row.status == steve_store::ProposalStatus::Open => {
+                            if steve_store::decision_repo::get(tx, &decision_id)?
+                                .is_some_and(|d| d.status == steve_types::DecisionStatus::Open)
+                            {
+                                return Ok(ClaimAttempt::ExistingDecision { decision_id });
+                            }
+                            links::Links(tx).set_props(ws, &key, &claiming_props)?;
+                            return Ok(ClaimAttempt::Claimed);
+                        }
+                        Some(row) if row.status == steve_store::ProposalStatus::Dismissed => {
+                            return Ok(ClaimAttempt::SettledDismissed { decision_id });
+                        }
+                        _ => {
+                            links::Links(tx).set_props(ws, &key, &claiming_props)?;
+                            return Ok(ClaimAttempt::Claimed);
+                        }
+                    }
+                }
                 Ok(ClosedPrCiClaim::Claiming { claimed_at, .. }) => {
                     if now.saturating_sub(claimed_at) >= CLOSED_PR_CI_CLAIM_STALE_MS {
                         links::Links(tx).set_props(ws, &key, &claiming_props)?;
@@ -325,6 +361,26 @@ fn release_closed_pr_ci_claim(
     CLOSED_PR_CI_NOTIFY.notify_waiters();
 }
 
+fn write_closed_pr_ci_claim(
+    tx: &mut steve_store::W<'_>,
+    ws: &str,
+    key: &LinkKey,
+    props: &Value,
+) -> steve_store::Result<()> {
+    if !links::Links(tx).set_props(ws, key, props)? {
+        let mut link = NewLink::new(
+            key.subject.clone(),
+            CLOSED_PR_CI_PREDICATE,
+            key.object.clone(),
+            "github",
+        );
+        link.props = props.clone();
+        links::Links(tx).add(ws, &link)?;
+        links::Links(tx).set_props(ws, key, props)?;
+    }
+    Ok(())
+}
+
 fn finalize_closed_pr_ci_claim(
     store: &steve_store::Store,
     ws: &str,
@@ -338,17 +394,7 @@ fn finalize_closed_pr_ci_claim(
         proposal_id: proposal_id.to_owned(),
     });
     let res = store.write::<_, steve_store::StoreError>(|tx| {
-        if !links::Links(tx).set_props(ws, &key, &props)? {
-            let mut link = NewLink::new(
-                key.subject.clone(),
-                CLOSED_PR_CI_PREDICATE,
-                key.object.clone(),
-                "github",
-            );
-            link.props = props.clone();
-            links::Links(tx).add(ws, &link)?;
-            links::Links(tx).set_props(ws, &key, &props)?;
-        }
+        write_closed_pr_ci_claim(tx, ws, &key, &props)?;
         links::Links(tx).add(
             ws,
             &NewLink::new(
@@ -371,6 +417,22 @@ fn finalize_closed_pr_ci_claim(
         }
         Ok(())
     });
+    CLOSED_PR_CI_NOTIFY.notify_waiters();
+    res
+}
+
+fn finalize_closed_pr_ci_claim_decision(
+    store: &steve_store::Store,
+    ws: &str,
+    dedupe_key: &str,
+    decision_id: &str,
+) -> steve_store::Result<()> {
+    let key = claim_link_key(dedupe_key);
+    let props = claim_props_value(&ClosedPrCiClaim::ProposedDecision {
+        decision_id: decision_id.to_owned(),
+    });
+    let res = store
+        .write::<_, steve_store::StoreError>(|tx| write_closed_pr_ci_claim(tx, ws, &key, &props));
     CLOSED_PR_CI_NOTIFY.notify_waiters();
     res
 }
@@ -452,7 +514,6 @@ fn closed_item_proposal_cfg(
     };
     let mut cfg = json!({
         "action": "item.create",
-        "mode": "propose",
         "title": title,
         "goal": goal,
     });
@@ -507,13 +568,56 @@ fn existing_proposal_outcome(
     }))
 }
 
+fn existing_decision_outcome(
+    cx: &mut RunCx<'_>,
+    item: &str,
+    decision_id: String,
+    dismissed: bool,
+) -> NodeOutcome {
+    cx.effects.decision_id = Some(decision_id.clone());
+    if dismissed {
+        record_pr_link_outcome("deduped_closed_proposal_handled");
+        cx.effects.outcome = Some("ignored".into());
+        cx.effects.reason = Some("item_closed_proposal_handled".into());
+        cx.effects.label = Some(steve_i18n::t!(
+            "github.flow.item_closed_proposal_handled",
+            item = item,
+            proposal = decision_id
+        ));
+        return NodeOutcome::next(json!({
+            "found": true,
+            "ignored": true,
+            "item_closed": true,
+            "reason": "item_closed_proposal_handled",
+            "previous_item_id": item,
+            "decision_id": decision_id,
+        }));
+    }
+    record_pr_link_outcome("deduped_closed_proposal");
+    cx.effects.outcome = Some("linked".into());
+    cx.effects.reason = Some("item_closed_existing_proposal".into());
+    cx.effects.label = Some(steve_i18n::t!(
+        "github.flow.item_closed_linked_proposal",
+        item = item,
+        proposal = decision_id
+    ));
+    NodeOutcome::next(json!({
+        "found": true,
+        "item_closed": true,
+        "deduped": true,
+        "previous_item_id": item,
+        "decision_id": decision_id,
+    }))
+}
+
 /// Handles a PR event whose linked item is already `Closed` (or closing/ending).
 ///
 /// Closed items represent an explicit owner decision and are never reopened silently:
 /// - for `github.check_failed` on an open PR's current head, atomically claims a unique
-///   `(workspace, dedupe_key)` reservation row in `links` before creating a `propose` follow-up
-///   item (inheriting the ended item's project and linked via `follows` to both the ended item and
-///   source `gh_pr`), or links to the existing proposal if this commit was already claimed/proposed;
+///   `(workspace, dedupe_key)` reservation row in `links` before proposing a follow-up item
+///   (inheriting the ended item's project and staged with `follows` links to both the ended item
+///   and source `gh_pr`), or links to the existing proposal if this commit was already
+///   claimed/proposed;
 /// - for non-check events, records an explicit `ignored` outcome.
 async fn handle_closed_item(
     cx: &mut RunCx<'_>,
@@ -549,6 +653,12 @@ async fn handle_closed_item(
             Ok(ClaimAttempt::Existing { proposal_id, phase }) => {
                 return existing_proposal_outcome(cx, ws, ev, item, proposal_id, phase);
             }
+            Ok(ClaimAttempt::ExistingDecision { decision_id }) => {
+                return existing_decision_outcome(cx, item, decision_id, false);
+            }
+            Ok(ClaimAttempt::SettledDismissed { decision_id }) => {
+                return existing_decision_outcome(cx, item, decision_id, true);
+            }
             Ok(ClaimAttempt::InFlight) => {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     record_pr_link_outcome("failed");
@@ -561,6 +671,25 @@ async fn handle_closed_item(
                 return NodeOutcome::Fail(e.to_string());
             }
         }
+    }
+
+    cx.pending_links.push(steve_store::PendingLinkSpec {
+        predicate: FOLLOWS_PREDICATE.into(),
+        object_kind: "item".into(),
+        object_id: item.to_owned(),
+        props: json!({}),
+        source: "sig".into(),
+        confidence: 1.0,
+    });
+    if let Some(pid) = pr_id {
+        cx.pending_links.push(steve_store::PendingLinkSpec {
+            predicate: FOLLOWS_PREDICATE.into(),
+            object_kind: "gh_pr".into(),
+            object_id: pid.to_owned(),
+            props: json!({}),
+            source: crate::link::LINK_SOURCE.into(),
+            confidence: 1.0,
+        });
     }
 
     let cfg = closed_item_proposal_cfg(item, project, number, ev);
@@ -594,6 +723,36 @@ async fn handle_closed_item(
                     "previous_item_id": item,
                     "item_id": proposal_id,
                 }))
+            } else if let Some(decision_id) = cx.effects.decision_id.clone() {
+                if let Err(err) = finalize_closed_pr_ci_claim_decision(
+                    cx.flow.store(),
+                    ws,
+                    &dedupe_key,
+                    &decision_id,
+                ) {
+                    release_closed_pr_ci_claim(cx.flow.store(), ws, &dedupe_key, &claim_id);
+                    record_pr_link_outcome("failed");
+                    return NodeOutcome::Fail(format!("closed_item_proposal_link_failed: {err}"));
+                }
+                record_pr_link_outcome("proposed_item_closed");
+                cx.effects.outcome = Some("item".into());
+                cx.effects.reason = Some("item_closed_proposed".into());
+                cx.effects.decision_id = Some(decision_id.clone());
+                cx.effects.label = Some(steve_i18n::t!(
+                    "github.flow.item_closed_proposed",
+                    item = item,
+                    proposal = decision_id
+                ));
+                NodeOutcome::next(json!({
+                    "found": true,
+                    "item_closed": true,
+                    "previous_item_id": item,
+                    "decision_id": decision_id,
+                }))
+            } else if cx.effects.outcome.as_deref() == Some("recorded") {
+                release_closed_pr_ci_claim(cx.flow.store(), ws, &dedupe_key, &claim_id);
+                let label = cx.effects.label.take().unwrap_or_else(|| "只记录".into());
+                ignored_pr_link(cx, "ignored_recorded", "item_closed_recorded", label, None)
             } else {
                 release_closed_pr_ci_claim(cx.flow.store(), ws, &dedupe_key, &claim_id);
                 record_pr_link_outcome("failed");
@@ -794,7 +953,7 @@ pub fn template_graph() -> Value {
             {"id": "l", "kind": "action", "title": "送补充给事项",
              "config": {"action": "item.link", "by": BY, "fallback": "none"}},
             {"id": "n", "kind": "action", "title": "建议去修",
-             "config": {"action": "item.create", "mode": "propose", "title": "主干检查失败：{{event.summary}}"}}
+             "config": {"action": "item.create", "title": "主干检查失败：{{event.summary}}"}}
         ],
         "edges": [
             {"from": "t", "to": "f"},
@@ -813,7 +972,7 @@ pub fn issue_template_graph() -> Value {
             {"id": "t", "kind": "trigger", "title": "新 issue",
              "config": {"source": "github", "types": ["github.issue_opened"]}},
             {"id": "c", "kind": "action", "title": "建议处理",
-             "config": {"action": "item.create", "mode": "propose", "title": "{{event.summary}}"}}
+             "config": {"action": "item.create", "title": "{{event.summary}}"}}
         ],
         "edges": [{"from": "t", "to": "c"}]
     })
@@ -852,32 +1011,14 @@ impl GitHub {
     /// Installs “PR 检查失败” (enabled, `origin=template:github`) unless the workspace ever had it
     /// (a deleted template stays deleted). Returns the new flow's id.
     pub fn install_template(&self, ws: &str, actor: &str) -> Result<Option<String>, ApiError> {
-        use crate::automation as auto;
-        let checks = self.install_one(
+        self.install_one(
             ws,
             actor,
             TEMPLATE_ORIGIN,
             TEMPLATE_NAME,
             "关联事项的 PR 检查失败时，把失败的检查送给事项去修；主干失败时提一个建议事项。",
             template_graph(),
-        )?;
-        let review = self.install_one(
-            ws,
-            actor,
-            auto::PR_FLOW,
-            "GitHub PR 评审",
-            "在仓库启用评审后，由无工具 Bot 分析 PR 差异并保存内部事项。",
-            auto::graph(auto::PR_TYPE, "评审提交差异"),
-        )?;
-        let issues = self.install_one(
-            ws,
-            actor,
-            auto::ISSUE_FLOW,
-            "GitHub Issue 初筛",
-            "在仓库启用初筛后，由无工具 Bot 判断新 Issue 并保存内部事项。",
-            auto::graph(auto::ISSUE_TYPE, "初筛新 Issue"),
-        )?;
-        Ok(checks.or(review).or(issues))
+        )
     }
 
     /// One template, unless the workspace ever had it (a deleted template stays deleted).
@@ -936,6 +1077,12 @@ mod tests {
         async fn create_item(&self, req: steve_flow::ItemRequest) -> Result<String, String> {
             self.0.create_item(req).await
         }
+        async fn submit_item_candidate(
+            &self,
+            req: steve_flow::ports::ItemCandidateRequest,
+        ) -> Result<steve_types::IntakeOutcome, String> {
+            self.0.submit_item_candidate(req).await
+        }
         async fn pause_item(&self, ws: &str, item_id: &str) -> Result<(), String> {
             self.0.pause_item(ws, item_id).await
         }
@@ -976,7 +1123,7 @@ mod tests {
                 title: "Open then closed concurrently",
                 bot: "steve",
                 project: Some("prj_a"),
-                source: &json!(["GitHub", "sig"]),
+                source: ("GitHub", steve_types::ItemSourceKind::Sig),
                 requester: None,
                 tag_ids: &[],
                 propose: false,
@@ -1056,10 +1203,11 @@ mod tests {
             "outcome={} label={}",
             row.outcome, row.label
         );
-        let created = fake.created();
-        assert_eq!(created.len(), 1);
-        assert!(created[0].propose);
-        assert_eq!(created[0].project.as_deref(), Some("prj_a"));
+        let candidates = fake.candidates();
+        assert!(fake.created().is_empty(), "{:?}", fake.created());
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].project.as_deref(), Some("prj_a"));
+        assert!(row.decision.is_some());
     }
 
     fn seed_pr_row(
@@ -1210,7 +1358,7 @@ mod tests {
                 title: "Finished delivery",
                 bot: "steve",
                 project: Some("prj_a"),
-                source: &json!(["GitHub", "sig"]),
+                source: ("GitHub", steve_types::ItemSourceKind::Sig),
                 requester: None,
                 tag_ids: &[],
                 propose: false,
@@ -1279,7 +1427,7 @@ mod tests {
             ev
         };
 
-        // 1) Open PR on current head + closed item -> creates 1 proposal in same project + follows link.
+        // 1) Open PR on current head + closed item -> opens 1 itemless proposal in same project + staged follows links.
         let id1 = flow
             .ingest(WS, None, make_ev("e1", sha1))
             .await
@@ -1290,30 +1438,23 @@ mod tests {
         let row1 = wait_signal_settled(&env, &flow, &id1).await;
         assert_eq!(row1.outcome, "item");
         assert_eq!(row1.reason, "item_closed_proposed");
-        let proposal_id = row1.item.clone().expect("proposal id");
-        assert_ne!(proposal_id, item_id);
-        assert_eq!(fake.created().len(), 1);
-        assert!(fake.created()[0].propose);
-        assert_eq!(fake.created()[0].project.as_deref(), Some("prj_a"));
+        let decision1 = row1.decision.clone().expect("proposal decision id");
+        assert!(row1.item.is_none());
+        assert!(fake.created().is_empty());
+        let candidates = fake.candidates();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].project.as_deref(), Some("prj_a"));
+        assert!(candidates[0].links.iter().any(|l| {
+            l.predicate == FOLLOWS_PREDICATE && l.object_kind == "item" && l.object_id == item_id
+        }));
+        assert!(candidates[0].links.iter().any(|l| {
+            l.predicate == FOLLOWS_PREDICATE && l.object_kind == "gh_pr" && l.object_id == "ghp_1"
+        }));
         assert!(
             fake.calls()
                 .iter()
                 .all(|c| !matches!(c, steve_flow::testkit::CoreCall::Supplement { .. }))
         );
-        let follows = env
-            .store()
-            .read::<_, steve_store::StoreError>(|r| {
-                steve_store::link_repo::subject_for_object(
-                    r,
-                    WS,
-                    "item",
-                    FOLLOWS_PREDICATE,
-                    "item",
-                    &item_id,
-                )
-            })
-            .unwrap();
-        assert_eq!(follows.as_deref(), Some(proposal_id.as_str()));
 
         // 2) Second failure on SAME head while proposal is open -> deduplicated as `linked`.
         let id2 = flow
@@ -1326,12 +1467,23 @@ mod tests {
         let row2 = wait_signal_settled(&env, &flow, &id2).await;
         assert_eq!(row2.outcome, "linked");
         assert_eq!(row2.reason, "item_closed_existing_proposal");
-        assert_eq!(row2.item.as_deref(), Some(proposal_id.as_str()));
-        assert_eq!(fake.created().len(), 1);
+        assert_eq!(row2.decision.as_deref(), Some(decision1.as_str()));
+        assert_eq!(fake.candidates().len(), 1);
 
-        // 3) Once that proposal is closed, another failure on the SAME head settles as `ignored`.
-        steve_store::testkit::flow::set_item_phase(env.store(), &proposal_id, ItemPhase::Closed)
-            .expect("close proposal");
+        // 3) Once that proposal is dismissed, another failure on the SAME head settles as `ignored`.
+        env.store()
+            .write::<_, steve_store::StoreError>(|tx| {
+                let prp = steve_store::item_proposal_repo::by_decision(tx, WS, &decision1)?
+                    .expect("proposal row");
+                steve_store::item_proposal_repo::mark_status(
+                    tx,
+                    WS,
+                    &prp.id,
+                    steve_store::ProposalStatus::Dismissed,
+                )?;
+                Ok(())
+            })
+            .expect("dismiss proposal");
         let id3 = flow
             .ingest(WS, None, make_ev("e3", sha1))
             .await
@@ -1342,7 +1494,7 @@ mod tests {
         let row3 = wait_signal_settled(&env, &flow, &id3).await;
         assert_eq!(row3.outcome, "ignored");
         assert_eq!(row3.reason, "item_closed_proposal_handled");
-        assert_eq!(fake.created().len(), 1);
+        assert_eq!(fake.candidates().len(), 1);
 
         // 4) Stale failure for sha1 after PR advances to sha2 -> ignored with `head_superseded`.
         seed_pr_row(
@@ -1364,9 +1516,9 @@ mod tests {
         let row4 = wait_signal_settled(&env, &flow, &id4).await;
         assert_eq!(row4.outcome, "ignored");
         assert_eq!(row4.reason, "head_superseded");
-        assert_eq!(fake.created().len(), 1);
+        assert_eq!(fake.candidates().len(), 1);
 
-        // 5) Failure on the NEW head sha2 -> creates a fresh proposal.
+        // 5) Failure on the NEW head sha2 -> opens a fresh proposal.
         let id5 = flow
             .ingest(WS, None, make_ev("e5", sha2))
             .await
@@ -1377,7 +1529,9 @@ mod tests {
         let row5 = wait_signal_settled(&env, &flow, &id5).await;
         assert_eq!(row5.outcome, "item");
         assert_eq!(row5.reason, "item_closed_proposed");
-        assert_eq!(fake.created().len(), 2);
+        assert!(row5.decision.is_some());
+        assert_ne!(row5.decision, Some(decision1));
+        assert_eq!(fake.candidates().len(), 2);
 
         // 6) Merged PR -> ignored with `pr_merged`.
         seed_pr_row(
@@ -1399,7 +1553,7 @@ mod tests {
         let row6 = wait_signal_settled(&env, &flow, &id6).await;
         assert_eq!(row6.outcome, "ignored");
         assert_eq!(row6.reason, "pr_merged");
-        assert_eq!(fake.created().len(), 2);
+        assert_eq!(fake.candidates().len(), 2);
 
         // 7) Closed (unmerged) PR -> ignored with `pr_closed`.
         seed_pr_row(
@@ -1421,7 +1575,7 @@ mod tests {
         let row7 = wait_signal_settled(&env, &flow, &id7).await;
         assert_eq!(row7.outcome, "ignored");
         assert_eq!(row7.reason, "pr_closed");
-        assert_eq!(fake.created().len(), 2);
+        assert_eq!(fake.candidates().len(), 2);
     }
 
     #[test]
@@ -1477,6 +1631,13 @@ mod tests {
             tokio::time::sleep(self.delay).await;
             self.inner.create_item(req).await
         }
+        async fn submit_item_candidate(
+            &self,
+            req: steve_flow::ports::ItemCandidateRequest,
+        ) -> Result<steve_types::IntakeOutcome, String> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.submit_item_candidate(req).await
+        }
         async fn pause_item(&self, ws: &str, item_id: &str) -> Result<(), String> {
             self.inner.pause_item(ws, item_id).await
         }
@@ -1519,7 +1680,7 @@ mod tests {
                 title: "Ended delivery",
                 bot: "steve",
                 project: Some("prj_a"),
-                source: &json!(["GitHub", "sig"]),
+                source: ("GitHub", steve_types::ItemSourceKind::Sig),
                 requester: None,
                 tag_ids: &[],
                 propose: false,
@@ -1599,20 +1760,21 @@ mod tests {
         );
 
         assert_eq!(
-            fake.created().len(),
+            fake.candidates().len(),
             1,
             "concurrent same-head check_failed runs must create exactly one proposal"
         );
+        assert!(fake.created().is_empty());
         let mut pairs = vec![
             (
                 row1.outcome.as_str(),
                 row1.reason.as_str(),
-                row1.item.clone(),
+                row1.decision.clone(),
             ),
             (
                 row2.outcome.as_str(),
                 row2.reason.as_str(),
-                row2.item.clone(),
+                row2.decision.clone(),
             ),
         ];
         pairs.sort_by_key(|(o, _, _)| *o);
@@ -1627,13 +1789,11 @@ mod tests {
     #[tokio::test]
     async fn followed_pr_works_in_mcp_and_panel_and_orphan_claim_recovers() {
         let fake = Arc::new(FakeCore::default());
+        fake.set_direct_intake(true);
         let setup = FlowSetup::new(fake.clone())
             .item_finder(BY, Arc::new(GhPrFinder))
             .action(Arc::new(GhItemLink));
-        let env = TestEnv::new(|r| {
-            steve_modules::accounts::connections::register(r);
-            setup.register(r);
-        });
+        let env = TestEnv::new(|r| setup.register(r));
         *fake.store.lock().expect("lock") = Some(env.store().clone());
         steve_store::testkit::flow::seed_workspace(env.store()).expect("seed");
         let flow = setup.build(env.modules.clone(), Arc::new(GraphEngine));
@@ -1645,7 +1805,7 @@ mod tests {
                 title: "Ended delivery",
                 bot: "steve",
                 project: Some("prj_a"),
-                source: &json!(["GitHub", "sig"]),
+                source: ("GitHub", steve_types::ItemSourceKind::Sig),
                 requester: None,
                 tag_ids: &[],
                 propose: false,
@@ -1837,7 +1997,7 @@ mod tests {
                 title: "Ended delivery",
                 bot: "steve",
                 project: Some("prj_a"),
-                source: &json!(["GitHub", "sig"]),
+                source: ("GitHub", steve_types::ItemSourceKind::Sig),
                 requester: None,
                 tag_ids: &[],
                 propose: false,
@@ -1941,7 +2101,8 @@ mod tests {
         let row_a = wait_signal_settled(&env, &flow, &id_a).await;
         assert_eq!(row_a.outcome, "item");
         assert_eq!(row_a.reason, "item_closed_proposed");
-        let created = fake.created();
+        let created = fake.candidates();
+        assert!(fake.created().is_empty());
         assert_eq!(created.len(), 1);
         assert!(created[0].title.contains("#42"), "{}", created[0].title);
         assert!(created[0].goal.contains("PR #42"), "{}", created[0].goal);
@@ -1961,15 +2122,16 @@ mod tests {
         let row_b = wait_signal_settled(&env, &flow, &id_b).await;
         assert_eq!(row_b.outcome, "linked");
         assert_eq!(row_b.reason, "item_closed_existing_proposal");
-        assert_eq!(row_b.item, row_a.item);
-        assert_eq!(fake.created().len(), 1);
+        assert_eq!(row_b.decision, row_a.decision);
+        assert_eq!(fake.candidates().len(), 1);
     }
 
     #[tokio::test]
     async fn default_branch_check_failed_template_produces_structured_branch_proposal() {
         use steve_modules::outbound::{UNTRUSTED_CLOSE, UNTRUSTED_OPEN};
         use steve_types::{
-            CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
+            CiFailedCheck, CiFailureCategory, CiFailureProposalData, CiFailureTarget,
+            CiSuggestedAction, DecisionPrompt,
         };
 
         let fake = Arc::new(FakeCore::default());
@@ -2038,16 +2200,17 @@ mod tests {
             .to_string();
         let row = wait_signal_settled(&env, &flow, &sig_id).await;
         assert_eq!(row.outcome, "item");
+        let dec_id = row.decision.expect("decision id");
 
-        let created = fake.created();
-        assert_eq!(created.len(), 1, "{created:?}");
-        let req = &created[0];
-        assert!(req.propose);
+        assert!(fake.created().is_empty());
+        let candidates = fake.candidates();
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        let req = &candidates[0];
         assert!(req.goal.contains(UNTRUSTED_OPEN), "{}", req.goal);
         assert!(req.goal.contains(UNTRUSTED_CLOSE), "{}", req.goal);
         assert_eq!(
-            req.proposal_prompt,
-            Some(DecisionPrompt::CiFailureProposal {
+            req.ci_failure,
+            Some(CiFailureProposalData {
                 repo: "acme/demo".into(),
                 target: CiFailureTarget::Branch {
                     name: "main".into(),
@@ -2064,11 +2227,20 @@ mod tests {
                 configured_goal: None,
             })
         );
-        let draft = req.proposal_draft.as_deref().expect("proposal draft");
-        assert!(!draft.contains(UNTRUSTED_OPEN), "{draft}");
-        assert!(!draft.contains(UNTRUSTED_CLOSE), "{draft}");
-        let parsed: Value = serde_json::from_str(draft).expect("pretty JSON detail");
+        assert!(!req.summary.contains(UNTRUSTED_OPEN), "{}", req.summary);
+        assert!(!req.summary.contains(UNTRUSTED_CLOSE), "{}", req.summary);
+        let parsed: Value = serde_json::from_str(&req.summary).expect("pretty JSON detail");
         assert_eq!(parsed["head_ref"], "main");
         assert!(parsed["number"].is_null(), "{parsed}");
+
+        let dec = env.store().decisions().get(&dec_id).unwrap().unwrap();
+        assert_eq!(dec.subject_type, steve_types::ITEM_PROPOSAL_SUBJECT_TYPE);
+        assert!(dec.item_id.is_none());
+        match dec.question_template {
+            Some(DecisionPrompt::ItemProposal(p)) => {
+                assert_eq!(p.ci_failure, req.ci_failure);
+            }
+            other => panic!("expected ItemProposal prompt, got {other:?}"),
+        }
     }
 }

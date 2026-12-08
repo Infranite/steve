@@ -859,9 +859,17 @@ fn fixture_item(hub: &Hub, requester: Option<String>) -> String {
                 title: "x".into(),
                 goal: "x".into(),
                 bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
                 requested_by: requester,
                 tags: vec![store.tags().kinds(ws).unwrap().remove(0).id],
-                ..Default::default()
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -1310,15 +1318,15 @@ async fn connections_passkeys_and_github_are_mounted() {
     for (path, to) in [
         (
             "/auth/connect/callback?code=x&state=y",
-            "/#/accounts?error=",
+            "/#/settings/connections/accounts?error=",
         ),
         (
             "/api/github/app/manifest/callback?code=x&state=y",
-            "/#/github?error=",
+            "/#/settings/connections/github?error=",
         ),
         (
             "/api/github/app/installed?installation_id=1",
-            "/#/github?error=",
+            "/#/settings/connections/github?error=",
         ),
     ] {
         let r = get(path).await.expect("get");
@@ -2078,8 +2086,16 @@ async fn github_tools_are_listed_for_github_project_sessions() {
                 goal: "gh".into(),
                 bot_id: "steve".into(),
                 project_id: Some(prj.id.clone()),
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
                 tags: vec![kind_tag],
-                ..Default::default()
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()

@@ -20,10 +20,12 @@ import { ChannelConversationLinks } from "@/channels/open-in-app"
 import { SendRecovery } from "@/channels/send-recovery"
 import { outContext, type ROutContext } from "@/api/channels"
 import { t as tr, useT } from "@/i18n"
-import { FLOW_SUBJECTS, hasOptionIds, isModuleCard, isPeopleDecision, WITH_WORDS, WORDS_OPTIONS } from "@/decision-options"
+import { inboxDecisionHref } from "@/inbox-link"
+import { FLOW_SUBJECTS, hasOptionIds, isModuleCard, isPeopleDecision, optionKey, WITH_WORDS, WORDS_OPTIONS } from "@/decision-options"
 import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
 import { CiFailureProposalDetail } from "@/thread/ci-failure-proposal"
-import { BotNoticeProposalDetail } from "@/thread/bot-notice-proposal"
+import { ItemProposalDetail } from "@/thread/item-proposal"
+import { ProjectNodeAccessAlertDetail, ProjectNodeBindingProposalDetail } from "@/thread/project-node-decision"
 import { botName, channelAnswer, decide, dismiss, FAIL_CHOICE, isWorkspaceOwnerRole, optionLabel, decideCards, GITHUB_CI_RERUN, GITHUB_PR_MERGE, actOnItem, SNOOZE_KEYS, snooze, snoozeLabel, st, WT, type Item, type Wait } from "@/store"
 import { GITHUB_ISSUE_OPEN, isPublicIssueRisk, issueDraftApprovalText, splitIssueDraft, type IssueDraftEditor } from "@/thread/github-issue-draft"
 import { permissionCommand, Pill } from "@/ui"
@@ -68,7 +70,7 @@ export function CardTools({ i, w }: { i: Item; w: Wait }) {
   const t = useT(), busy = busyOf(w), dismissBusy = submittingOf(w)
   const [confirmDrop, setConfirmDrop] = useState<ItemConfirmAction | null>(null)
   return <span className="flex min-w-0 items-center gap-0.5 type-footnote text-muted-foreground">
-    <span className="mr-1 max-w-48 truncate max-sm:hidden">{t("core:card.waited", { bot: botName(w.by === "steve" ? "steve" : w.by), since: w.since })}</span>
+    <span className="mr-1 max-w-48 truncate max-sm:hidden" data-card-waited>{t("core:card.waited", { bot: botName(w.by === "steve" ? "steve" : w.by), since: w.since })}</span>
     {i.id && <DropdownMenu>
       <DropdownMenuTrigger render={<Button variant="ghost" size="icon-xs" aria-label={t("core:card.snooze")} className="text-muted-foreground" data-snooze={i.id} />}><AlarmClockIcon /></DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-40">
@@ -78,7 +80,7 @@ export function CardTools({ i, w }: { i: Item; w: Wait }) {
     <DropdownMenu>
       <DropdownMenuTrigger render={<Button variant="ghost" size="icon-xs" aria-label={t("common:action.more")} className="text-muted-foreground" data-decision-more={i.id} />}><EllipsisIcon /></DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-52">
-        {w.subject !== "session_start" && !(w.subject === "mail_draft" && w.options.includes("confirmed_not_sent")) && <DropdownMenuItem disabled={dismissBusy} onClick={() => void dismiss(i.id, w.decision)} data-dismiss={i.id}><BellOffIcon />{t(w.subject === "tool_call" ? "core:card.dismissTool" : w.subject === "item" && w.type === "propose" ? "core:card.dismissPropose" : "core:card.dismiss")}</DropdownMenuItem>}
+        {w.subject !== "session_start" && !(w.subject === "mail_draft" && w.options.includes("confirmed_not_sent")) && <DropdownMenuItem disabled={dismissBusy} onClick={() => void dismiss(i.id, w.decision)} data-dismiss={i.id}><BellOffIcon />{t(w.subject === "tool_call" ? "core:card.dismissTool" : (w.subject === "item" || w.subject === "item_proposal") && w.type === "propose" ? "core:card.dismissPropose" : "core:card.dismiss")}</DropdownMenuItem>}
         {i.id && <><DropdownMenuSeparator />
         <DropdownMenuItem variant="destructive" disabled={busy} onClick={() => setConfirmDrop({ kind: "drop", itemId: i.id })} data-drop-item={i.id}><BanIcon />{t("core:card.dropItem")}</DropdownMenuItem></>}
       </DropdownMenuContent>
@@ -128,9 +130,13 @@ function Detail({ w, extra, reply = false, ownChannelLinks = false }: { w: Wait;
     {/* the draft's headings are text: a "## 交付" never outranks the question above it */}
     {w.prompt?.code === "ci_failure_proposal"
       ? <CiFailureProposalDetail prompt={w.prompt} rawPayload={w.draft} />
-      : w.prompt?.code === "bot_notice_proposal"
-        ? <BotNoticeProposalDetail prompt={w.prompt} />
-        : w.draft && !isToolCall(w) && !reply && (w.subject === "chan_message" ? <ReplyDraft text={w.draft} /> : <div className="max-h-72 overflow-auto break-words text-muted-foreground [&_:is(h1,h2,h3,h4,h5,h6)]:mt-0! [&_:is(h1,h2,h3,h4,h5,h6)]:mb-1! [&_:is(h1,h2,h3,h4,h5,h6)]:[font:inherit]! [&_:is(h1,h2,h3,h4,h5,h6)]:font-medium! [&_:is(h1,h2,h3,h4,h5,h6)]:text-foreground"><Markdown text={w.draft} /></div>)}
+      : w.prompt?.code === "item_proposal"
+        ? <ItemProposalDetail prompt={w.prompt} rawPayload={w.draft} />
+        : w.prompt?.code === "project_node_binding_proposal"
+          ? <ProjectNodeBindingProposalDetail prompt={w.prompt} />
+          : w.prompt?.code === "project_node_access_alert"
+            ? <ProjectNodeAccessAlertDetail prompt={w.prompt} />
+            : w.draft && !isToolCall(w) && !reply && (w.subject === "chan_message" ? <ReplyDraft text={w.draft} /> : <div className="max-h-72 overflow-auto break-words text-muted-foreground [&_:is(h1,h2,h3,h4,h5,h6)]:mt-0! [&_:is(h1,h2,h3,h4,h5,h6)]:mb-1! [&_:is(h1,h2,h3,h4,h5,h6)]:[font:inherit]! [&_:is(h1,h2,h3,h4,h5,h6)]:font-medium! [&_:is(h1,h2,h3,h4,h5,h6)]:text-foreground"><Markdown text={w.draft} /></div>)}
     {extra}
     {w.busy && <div role="status" className="flex items-center gap-1.5 type-footnote text-muted-foreground" data-agent-busy><span className="size-1.5 rounded-full bg-blue dot-running" aria-hidden />{t("core:card.agentBusy")}</div>}
     {st.pendingActions.has("decision:" + w.decision) && !channelAnswer(w) && <div role="status" className="type-footnote text-muted-foreground">{t("core:card.submitting")}</div>}
@@ -283,7 +289,7 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
   }
   if (hasOwnBody(w)) {
     if (where === "inline") return null
-    const href = i.id ? "#/items/" + i.id : "#/inbox"
+    const href = i.id ? "#/items/" + i.id : inboxDecisionHref(w.decision)
     return { d: { ...base, detail: <div className="type-footnote text-muted-foreground">{tr("core:card.openToAnswerSub")}</div>, options: [opt("open", tr("core:card.openToAnswer"))], own: false }, answer: () => { location.hash = href } }
   }
   if (isToolCall(w)) {
@@ -325,7 +331,38 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
       answer: (a) => pick(a, { yes: () => act("yes"), rewrite: () => act("rewrite") }, (x) => act("no", x || undefined)),
     }
   }
+  if (w.type === "propose" && hasOptionIds(w.subject)) {
+    const opts = w.options.filter((o) => optionKey(w.subject, o))
+    return {
+      d: { ...base, options: opts.map((o) => opt(o, optionLabel(w.subject, o), { "data-option": o })), own: false },
+      answer: (a) => typeof a === "object" && a.option && opts.includes(a.option) && act(a.option),
+    }
+  }
   if (w.type === "propose") {
+    if (w.subject === "item_proposal" || w.prompt?.code === "item_proposal") {
+      const wsRole = st.workspaces.find((ws) => ws.id === st.workspace?.id)?.role
+      const isOwner = wsRole === undefined || isWorkspaceOwnerRole(wsRole)
+      const rows: DecisionOption[] = []
+      if (w.options.includes("create")) {
+        rows.push(opt("create", tr("views:decision.itemProposalCreate"), { "data-propose-create": "" }))
+      }
+      if (w.options.includes("dismiss")) {
+        rows.push(opt("dismiss", tr("core:card.notNeeded"), { "data-propose-dismiss": "" }))
+      }
+      const extras = w.prompt?.code === "item_proposal" ? (w.prompt.extra_options ?? []) : []
+      for (const o of extras) {
+        if (w.options.includes(o.id) && (!o.requires_owner || isOwner)) {
+          rows.push(opt(o.id, o.label, { "data-propose-extra": o.id }))
+        }
+      }
+      const allowed = new Set(rows.map((r) => r.id))
+      return {
+        d: { ...base, options: rows, own: false },
+        answer: (a) => {
+          if (typeof a === "object" && a.option && allowed.has(a.option)) act(a.option)
+        },
+      }
+    }
     const yesLabel = w.subject === GITHUB_CI_RERUN
       ? tr("views:decision.ciSuggestedAction.rerun_failed_jobs")
       : tr("core:card.start")
@@ -333,23 +370,11 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
       opt("yes", yesLabel, { "data-propose-yes": "" }),
       opt("no", tr("core:card.notNeeded")),
     ]
-    if (w.prompt?.code === "bot_notice_proposal") {
-      const wsRole = st.workspaces.find((ws) => ws.id === st.workspace?.id)?.role
-      const canChangeBotNotices = wsRole === undefined || isWorkspaceOwnerRole(wsRole)
-      if (canChangeBotNotices && w.options.includes("set_record")) {
-        rows.push(opt("set_record", tr("views:decision.botNoticeSetRecord"), { "data-propose-set-record": "" }))
-      }
-      if (canChangeBotNotices && w.options.includes("set_item") && w.prompt.bot_notices !== "item") {
-        rows.push(opt("set_item", tr("views:decision.botNoticeSetItem"), { "data-propose-set-item": "" }))
-      }
-    }
     return {
       d: { ...base, options: rows, own: false },
       answer: (a) => pick(a, {
         yes: () => act("yes"),
         no: () => act("no"),
-        set_record: () => act("set_record"),
-        set_item: () => act("set_item"),
       }),
     }
   }
@@ -359,10 +384,13 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
       options: w.options.filter((o) => o !== "rewrite").map((o) => opt(o, o === "retry" && w.options.includes("rewrite") ? tr("core:sendRecovery.retry") : optionLabel(w.subject, o), { "data-fail": o })), own: false },
     answer: (a) => typeof a === "object" && a.option && w.options.includes(a.option) && a.option !== "rewrite" && act(a.option),
   }
-  if (w.type === "fail" && hasOptionIds(w.subject)) return {
-    /* a module's failure card (a reply that didn't go out): its own options, in the Hub's order, each by its label */
-    d: { ...base, options: w.options.map((o) => opt(o, optionLabel(w.subject, o), { "data-fail": o })), own: false },
-    answer: (a) => typeof a === "object" && a.option && act(a.option),
+  if (w.type === "fail" && hasOptionIds(w.subject)) {
+    /* a module/domain failure card with declared option ids: render each recognized option id by its label */
+    const opts = w.options.filter((o) => optionKey(w.subject, o))
+    return {
+      d: { ...base, options: opts.map((o) => opt(o, optionLabel(w.subject, o), { "data-fail": o })), own: false },
+      answer: (a) => typeof a === "object" && a.option && opts.includes(a.option) && act(a.option),
+    }
   }
   if (w.type === "fail") {
     const botOpts = w.options.filter((o) => o.startsWith("bot:"))
@@ -400,13 +428,15 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
     const words = (WORDS_OPTIONS[w.subject] ?? []).find((o) => w.options.includes(o)), withWords = WITH_WORDS[w.subject] ?? []
     const [head, ...rest] = w.q.split("\n")
     const channel = w.subject === "chan_message"
+    const draftLabel = w.subject === "unpushed_commits" ? tr("core:card.unpushedChangesLabel") : tr("core:card.candidateDraft")
+    const ownPlaceholder = w.subject === "unpushed_commits" ? tr("core:card.unpushedDiscardPlaceholder") : tr("core:card.instructPlaceholder")
     const detail = <Detail w={{ ...w, draft: undefined }} ownChannelLinks={channel} extra={channel ? <HandoffPreview key={w.decision} question={w.q} draft={w.draft} subjectId={w.subjectId} spaceId={w.space} /> : <>
       {rest.length > 0 && <div className="whitespace-pre-line type-footnote text-muted-foreground" data-card-context>{rest.join("\n")}</div>}
-      {w.draft && <div className="flex flex-col gap-1" data-card-draft><span className="type-footnote text-muted-foreground">{tr("core:card.candidateDraft")}</span><div className="break-words whitespace-pre-line">{w.draft}</div></div>}
+      {w.draft && <div className="flex flex-col gap-1" data-card-draft><span className="type-footnote text-muted-foreground">{draftLabel}</span><div className="break-words whitespace-pre-line">{w.draft}</div></div>}
     </>} />
     return {
       d: { ...base, question: (channel && handoffContent(w.q)?.question) || head, detail, options: w.options.filter((o) => o !== words).map((o) => opt(o, optionLabel(w.subject, o), { "data-option": o })),
-        own: words ? { placeholder: tr("core:card.instructPlaceholder"), send: optionLabel(w.subject, words), attrs: { "data-option-words": words }, sendAttrs: { "data-option": words } } : false },
+        own: words ? { placeholder: ownPlaceholder, send: optionLabel(w.subject, words), attrs: { "data-option-words": words }, sendAttrs: { "data-option": words } } : false },
       answer: (a) => {
         if (typeof a !== "object") return
         if (a.option && withWords.includes(a.option)) { if (a.text?.trim()) act(a.option, a.text.trim()) }
@@ -507,7 +537,7 @@ export function PlainApproval({ i, w, showItem }: { i: Item; w: Wait; showItem: 
       ? <div className="w-full min-w-0"><GithubIssueApproval key={w.decision} i={i} w={w} /></div>
       : <div className="flex w-full min-w-0 flex-col gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Input className="min-w-40 flex-1" value={reason} disabled={busy} placeholder={t("core:card.rejectPlaceholder")}
+          <Input className="min-w-[min(10rem,100%)] flex-1" value={reason} disabled={busy} placeholder={t("core:card.rejectPlaceholder")}
             onChange={(e) => setReason(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit("no", reason.trim() || undefined) } }}
             data-reject-reason />

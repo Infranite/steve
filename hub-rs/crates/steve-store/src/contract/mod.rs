@@ -18,6 +18,7 @@ pub(crate) mod alarms;
 pub mod approval;
 mod attribute_rows;
 pub mod audit;
+pub mod auto_outputs;
 pub(crate) mod automation;
 mod backend;
 pub mod backup_policy;
@@ -56,6 +57,7 @@ mod grant_rows;
 pub mod grants;
 pub mod health_watch;
 pub mod item_delivery;
+pub mod item_proposals;
 pub mod items;
 mod knowledge_references;
 pub mod links;
@@ -79,6 +81,7 @@ mod passkey_rows;
 pub mod plugin_install_effects;
 #[cfg(test)]
 mod postgres;
+pub mod profile;
 mod project_rows;
 pub mod projects;
 pub(crate) mod read_models;
@@ -130,6 +133,10 @@ pub use flow_sources::{FlowSources, SourceConfig};
 pub use flow_triggers::{DueTrigger, FlowTriggers};
 pub use flow_waits::{FlowWaits, NewWait};
 pub use grant_rows::{FlowGrant, GrantRows, NewVaultGrant, VaultGrant, VaultGrantRecord};
+pub use item_proposals::{
+    ItemProposalRow, NewItemProposal, PendingChatOrigin, PendingLinkSpec, ProposalStatus,
+    StoredProposalCandidate,
+};
 pub use knowledge_references::{
     FileInfo, FileReads, ItemEvidence, MessageEvidence, ProjectRef, References, SessionEvidence,
 };
@@ -139,8 +146,13 @@ pub use memory_index::{
     Added as AddedMemoryIndex, Index as MemoryIndexData, IndexedRange, MemoryIndex,
     Range as MemoryRange,
 };
-pub use merge_proposals::{ContactMerge, ContactMerges, MergeProposals, NewMergeProposal};
-pub use party_rows::{ContactQuery, NewParty, Party, PartyPatch};
+pub use merge_proposals::{
+    ContactMerge, ContactMerges, MergeProposals, NewMergeProposal, Proposal, ProposalMeta,
+};
+pub use party_rows::{
+    ActiveHumanNameIndex, ContactQuery, NameMatch, NewParty, Party, PartyPatch,
+    normalize_human_name,
+};
 pub use passkey_rows::{PasskeyInfo, PasskeyRows};
 pub use project_rows::{ProjectRows, TagRows};
 pub use revisions::Revisions;
@@ -169,9 +181,9 @@ pub struct R<'a> {
 /// The write transaction (or a scope of it).
 pub struct W<'a> {
     db: &'a mut dyn Backend,
-    store: &'a Store,
+    pub(crate) store: &'a Store,
     // SQLite repositories reuse the writer for SQLite-specific queries and fixtures.
-    pub(super) conn: &'a Connection,
+    pub(crate) conn: &'a Connection,
 }
 
 pub(crate) struct ReadConnection {

@@ -167,7 +167,8 @@ export function doingLine(s: Space, a: ChannelAccount | null) {
   const att = attentionOf(s)
   if (att === "blocked") return t("channels:list.doing.blocked")
   if (att === "quiet") return t("channels:list.doing.quiet")
-  if (s.muted || s.role === "record") return t("channels:list.doing.record")
+  if (s.participation_mode === "off") return t("channels:list.doing.off")
+  if (s.participation_mode === "record" || s.role === "record") return t("channels:list.doing.record")
   if (s.role === "observe") return t("channels:list.doing.observe")
   const self = (s.voice?.mode ?? a?.mode) === "self"
   const who = s.persona?.name ?? a?.persona?.name ?? t("channels:word.defaultPersona")

@@ -1,4 +1,4 @@
-//! Project <-> Node binding API contract and security boundary tests (#744-B7).
+//! Project <-> Node binding API contract and security boundary tests.
 //! Runs the full Axum Hub router in-process via `tower::ServiceExt::oneshot` with no sockets.
 
 use std::collections::HashMap;
@@ -12,12 +12,25 @@ use serde_json::{Value, json};
 use steve_hub::api::AppState;
 use steve_hub::bus::Bus;
 use steve_hub::config::Config;
+use steve_hub::nodes::NodeService;
+use steve_hub::wire::project_access::{
+    AccessProbeResult, CheckTrigger, OFFLINE_RECHECK_INTERVAL_MS, ProbeProjectTarget,
+    ProjectAccessService,
+};
 use steve_hub::wire::workspaces::Workspaces;
+use steve_node_api as na;
+use steve_node_api::testkit::FakeNode;
 use steve_store::StoreError;
 use tower::ServiceExt;
 
 #[path = "support/local_node.rs"]
 mod local_node;
+
+struct AttachedFakeRemote {
+    fake: Arc<FakeNode>,
+    _hub_conn: Arc<steve_node_wire::Conn>,
+    _node_conn: Arc<steve_node_wire::Conn>,
+}
 
 struct TestHub {
     home: tempfile::TempDir,
@@ -26,6 +39,7 @@ struct TestHub {
     cookie: String,
     owner_id: String,
     workspaces: Arc<Workspaces>,
+    nodes: Arc<NodeService>,
     store: steve_store::Store,
 }
 
@@ -69,6 +83,7 @@ impl TestHub {
         let local_node = local_node::attach(&w, &cfg, &vars).await;
         let store = w.modules.as_ref().expect("modules").store.clone();
         let workspaces = w.workspaces.clone();
+        let nodes = w.nodes.clone().expect("nodes service");
         let st = AppState::new(cfg.clone(), w.backend, w.domain, bus)
             .with_nodes(w.nodes.clone())
             .with_workspaces(Some(w.workspaces.clone()))
@@ -107,7 +122,53 @@ impl TestHub {
             cookie,
             owner_id,
             workspaces,
+            nodes,
             store,
+        }
+    }
+
+    fn attach_remote_fake(&self, node_id: &str, features: Vec<String>) -> AttachedFakeRemote {
+        let fake = FakeNode::new(node_id);
+        fake.set_features(features);
+        let nid = na::NodeId::new(node_id).unwrap();
+        let (hub_end, node_end) = steve_node_wire::testkit::pair();
+        let hub_server = Arc::new(steve_node_wire::ServeHub {
+            sink: self.nodes.fleet.sink_for(&nid),
+            tools: self.nodes.fleet.tools_for(&nid),
+            files: Some(self.nodes.fleet.files_for(&nid)),
+            secrets: None,
+        });
+        let node_server = steve_node_wire::NodeServer::new(fake.clone());
+        let hub_conn = steve_node_wire::Conn::spawn(
+            hub_end.sink,
+            hub_end.stream,
+            1,
+            hub_server,
+            steve_node_wire::ConnOptions {
+                side: "h",
+                ..Default::default()
+            },
+        );
+        let node_conn = steve_node_wire::Conn::spawn(
+            node_end.sink,
+            node_end.stream,
+            1,
+            node_server,
+            steve_node_wire::ConnOptions {
+                side: "n",
+                ..Default::default()
+            },
+        );
+        assert!(self.nodes.registry.install(node_id, 1, hub_conn.clone()));
+        assert!(
+            self.nodes
+                .fleet
+                .attach_link(&nid, hub_conn.clone(), false, na::PROTOCOL)
+        );
+        AttachedFakeRemote {
+            fake,
+            _hub_conn: hub_conn,
+            _node_conn: node_conn,
         }
     }
 
@@ -272,7 +333,8 @@ async fn project_node_bindings_crud_and_local_root_sync() {
             Some(json!({ "mode": "directory", "path": "/nonexistent/steve/dir" })),
         )
         .await;
-    assert_eq!(s, 400, "missing local dir must return 400: {err}");
+    assert_eq!(s, 409, "missing local dir must fail verification: {err}");
+    assert_eq!(err["access_reason"], "dir_missing");
 
     #[cfg(unix)]
     {
@@ -288,14 +350,16 @@ async fn project_node_bindings_crud_and_local_root_sync() {
                 })),
             )
             .await;
-        assert_eq!(
-            s, 400,
-            "symlink pointing to `/` must be canonicalized and rejected: {err}"
+        assert!(
+            matches!(s, 400 | 409),
+            "symlink pointing to `/` must be canonicalized and rejected: ({s}) {err}"
         );
     }
 
-    // 3) Remote Node binding & RemoteGit fail closed in PR 1 (preventing LLM dispatch deadlock),
-    //    while still enforcing path traversal, degenerate root, remote_url, and paused-node checks.
+    // 3) Execution gate remains closed until remote execution lands:
+    //    - bad remote paths fail with 400
+    //    - Remote Node `Directory` and `RemoteGit` fail closed with 409 `binding_exec_unsupported`
+    //      while still checking `remote_url` first.
     hub.seed_node("nod_mbp", "Studio-Mac", &hub.owner_id, false);
     for bad_remote_path in ["/srv/../etc", "work/../etc", "//", "/.", "/.."] {
         let (s, err) = hub
@@ -310,17 +374,39 @@ async fn project_node_bindings_crud_and_local_root_sync() {
             "remote path `{bad_remote_path}` must fail validation: {err}"
         );
     }
-    let (s, err) = hub
+    let _mbp = hub.attach_remote_fake("nod_mbp", vec![na::FEATURE_REPO_ACCESS_CHECK.into()]);
+    let (s, remote_err) = hub
         .call(
             "PUT",
             &format!("/api/projects/{pid}/nodes/nod_mbp"),
-            Some(json!({ "mode": "directory", "path": "/srv/work/alpha" })),
+            Some(json!({
+                "mode": "directory",
+                "path": "/srv/work/alpha",
+            })),
         )
         .await;
     assert_eq!(
         s, 409,
-        "PR 1 must fail closed instead of storing unexecutable active remote binding: {err}"
+        "execution gate must fail closed for remote Directory binding: {remote_err}"
     );
+    assert!(
+        matches!(
+            remote_err["error"].as_str(),
+            Some(
+                "Only local directory project bindings can be activated right now; remote Node and Remote Git execution are not yet enabled."
+                    | "当前仅支持激活本机目录绑定；远端 Node 与 Remote Git 项目执行尚未启用。"
+            )
+        ),
+        "unexpected execution gate error payload: {remote_err}"
+    );
+    assert!(
+        hub.store
+            .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "nod_mbp"))
+            .unwrap()
+            .is_none(),
+        "execution gate refusal must not persist a binding"
+    );
+
     let (s, err) = hub
         .call(
             "PUT",
@@ -329,6 +415,41 @@ async fn project_node_bindings_crud_and_local_root_sync() {
         )
         .await;
     assert_eq!(s, 409, "remote_git without remote_url must fail: {err}");
+
+    let (s, err) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{pid}/nodes/local"),
+            Some(json!({ "mode": "remote_git" })),
+        )
+        .await;
+    assert_eq!(s, 409, "local remote_git must fail closed: {err}");
+
+    // Seed a remote binding directly in store to exercise listing/pruning/paused guards below.
+    hub.store
+        .write::<_, StoreError>(|tx| {
+            steve_store::projects::upsert_binding(
+                tx,
+                &steve_store::projects::UpsertProjectNodeBinding {
+                    project_id: &pid,
+                    workspace_id: steve_store::WS,
+                    node_id: "nod_mbp",
+                    status: steve_types::ProjectNodeBindingStatus::Active,
+                    mode: steve_types::ProjectNodeBindingMode::Directory,
+                    path: Some("/srv/work/alpha"),
+                    access_status: steve_types::ProjectNodeAccessStatus::Verified,
+                    access_reason: None,
+                    access_detail: None,
+                    verified_at: Some(100),
+                    next_check_at: Some(9_999_999_999_999),
+                    proposed_by: None,
+                    proposed_reason: None,
+                    decision_id: None,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
 
     let (s, err) = hub
         .call(
@@ -376,8 +497,8 @@ async fn project_node_bindings_crud_and_local_root_sync() {
         "binding another project's local path must fail with 400: {dup_err}"
     );
 
-    // 4) DELETE /api/projects/{id}/nodes/local unbinds local, removes it from local Node roots,
-    //    and clears legacy projects.device_id/path atomically.
+    // 4) DELETE /api/projects/{id}/nodes/local unbinds local and removes it from local Node roots;
+    //    because `nod_mbp` is still an active directory binding, projects.device_id/path falls over cleanly.
     let (s, deleted) = hub
         .call("DELETE", &format!("/api/projects/{pid}/nodes/local"), None)
         .await;
@@ -391,32 +512,12 @@ async fn project_node_bindings_crud_and_local_root_sync() {
         "unbinding local must remove project path from local roots"
     );
     let proj_after_unbind = hub.store.projects().get(&pid).unwrap().unwrap();
-    assert_eq!(proj_after_unbind.device_id, "");
-    assert_eq!(proj_after_unbind.path, "");
+    assert_eq!(proj_after_unbind.device_id, "nod_mbp");
+    assert_eq!(proj_after_unbind.path, "/srv/work/alpha");
 
-    // Seed a remote binding row directly (e.g. from migration backfill) to verify pausing hides it
-    // behind `unavailable_bindings`, and re-binding a paused remote Node returns 409.
+    // 5) Pausing the remote Node hides it behind `unavailable_bindings` and refuses re-binding.
     hub.store
         .write::<_, StoreError>(|tx| {
-            steve_store::projects::upsert_binding(
-                tx,
-                &steve_store::projects::UpsertProjectNodeBinding {
-                    project_id: &pid,
-                    workspace_id: steve_store::WS,
-                    node_id: "nod_mbp",
-                    status: steve_types::ProjectNodeBindingStatus::Active,
-                    mode: steve_types::ProjectNodeBindingMode::Directory,
-                    path: Some("/srv/work/alpha"),
-                    access_status: steve_types::ProjectNodeAccessStatus::Unknown,
-                    access_reason: None,
-                    access_detail: None,
-                    verified_at: None,
-                    next_check_at: None,
-                    proposed_by: None,
-                    proposed_reason: None,
-                    decision_id: None,
-                },
-            )?;
             assert!(steve_store::nodes::set_state(
                 tx,
                 "nod_mbp",
@@ -706,7 +807,7 @@ async fn project_endpoints_enforce_owner_and_anti_enumeration_boundaries() {
         "non-instance-owner workspace owner must not unbind local host paths: {err}"
     );
 
-    // 3) Anti-enumeration (#744-B7): probing another user's active Node, paused Node, and a
+    // 3) Anti-enumeration: probing another user's active Node, paused Node, and a
     //    nonexistent Node must return identical 404 responses.
     let (s_active, b_active) = hub
         .call_as(
@@ -804,4 +905,1279 @@ async fn offline_node_project_outputs_report_device_offline() {
         .await;
     assert_eq!(s_raw, 503, "{v_raw}");
     assert_eq!(v_raw["error"], "设备离线");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn node_repo_access_verification_periodic_alerts_and_proposals() {
+    let hub = TestHub::start().await;
+    let proj_dir = hub.home.path().join("repo-access");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj_path = std::fs::canonicalize(&proj_dir)
+        .unwrap()
+        .display()
+        .to_string();
+    let swap_dir = hub.home.path().join("repo-access-swapped");
+    std::fs::create_dir_all(&swap_dir).unwrap();
+    let swap_path = std::fs::canonicalize(&swap_dir)
+        .unwrap()
+        .display()
+        .to_string();
+
+    let (s, created) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "AccessProj",
+                "path": proj_path,
+                "remote_url": "https://github.com/example/access.git",
+                "default_branch": "main",
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{created}");
+    let pid = created["id"].as_str().unwrap().to_owned();
+
+    // Removed HTTP `/propose` endpoint must return 404.
+    let (s, _) = hub
+        .call(
+            "POST",
+            &format!("/api/projects/{pid}/nodes/local/propose"),
+            Some(json!({ "mode": "directory", "path": proj_path })),
+        )
+        .await;
+    assert_eq!(s, 404, "unused HTTP propose endpoint must be removed");
+
+    // Seed remote FakeNodes: `probe_access` works across versions/capabilities while
+    // `propose_binding` / `confirm` enforce the execution gate (`409 binding_exec_unsupported`).
+    hub.seed_node("nod_old", "OldMac", &hub.owner_id, false);
+    hub.seed_node("nod_dev", "DevBox", &hub.owner_id, false);
+    let _old = hub.attach_remote_fake("nod_old", vec![]);
+    let dev = hub.attach_remote_fake("nod_dev", vec![na::FEATURE_REPO_ACCESS_CHECK.into()]);
+    let access_svc = ProjectAccessService::from_workspaces(hub.workspaces.clone());
+    let proj_brief = hub
+        .store
+        .read(|r| steve_store::projects::project(r, steve_store::WS, &pid))
+        .unwrap()
+        .unwrap();
+
+    // 1) Remote FakeNode RPC probe handles old nodes & denied/verified responses directly.
+    let old_probe = access_svc
+        .probe_access(
+            CheckTrigger::Manual,
+            steve_store::WS,
+            ProbeProjectTarget::from_brief(&proj_brief),
+            "nod_old",
+            steve_types::ProjectNodeBindingMode::Directory,
+            Some("/srv/work/access"),
+        )
+        .await;
+    assert_eq!(
+        old_probe.access_reason,
+        Some(steve_types::ProjectNodeAccessReason::UnsupportedNode)
+    );
+
+    dev.fake.set_repo_access_handler(|_| {
+        Ok(na::CheckRepoAccessResponse::denied(
+            na::RepoAccessFailureCode::AuthFailed,
+            "permission denied",
+        ))
+    });
+    let denied_probe = access_svc
+        .probe_access(
+            CheckTrigger::Manual,
+            steve_store::WS,
+            ProbeProjectTarget::from_brief(&proj_brief),
+            "nod_dev",
+            steve_types::ProjectNodeBindingMode::Directory,
+            Some("/srv/work/access"),
+        )
+        .await;
+    assert_eq!(
+        denied_probe.access_status,
+        steve_types::ProjectNodeAccessStatus::Denied
+    );
+    assert_eq!(
+        denied_probe.access_reason,
+        Some(steve_types::ProjectNodeAccessReason::AuthFailed)
+    );
+
+    dev.fake.clear_repo_access_handler();
+    let ok_probe = access_svc
+        .probe_access(
+            CheckTrigger::Manual,
+            steve_store::WS,
+            ProbeProjectTarget::from_brief(&proj_brief),
+            "nod_dev",
+            steve_types::ProjectNodeBindingMode::Directory,
+            Some("/srv/work/access"),
+        )
+        .await;
+    assert!(ok_probe.is_verified());
+
+    // Proposing remote Node or RemoteGit fails closed with 409 execution gate.
+    let remote_prop_err = access_svc
+        .propose_binding(
+            steve_store::WS,
+            &hub.owner_id,
+            "bot:steve",
+            &pid,
+            "nod_dev",
+            steve_types::ProposeProjectNodeBindingRequest {
+                mode: steve_types::ProjectNodeBindingMode::Directory,
+                path: Some("/srv/work/access".into()),
+                reason: Some("remote execution not open yet".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        remote_prop_err,
+        steve_hub::error::ApiError::Json(409, _)
+    ));
+
+    let rgit_prop_err = access_svc
+        .propose_binding(
+            steve_store::WS,
+            &hub.owner_id,
+            "bot:steve",
+            &pid,
+            "local",
+            steve_types::ProposeProjectNodeBindingRequest {
+                mode: steve_types::ProjectNodeBindingMode::RemoteGit,
+                path: None,
+                reason: Some("remote git execution not open yet".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        rgit_prop_err,
+        steve_hub::error::ApiError::Json(409, _)
+    ));
+
+    // 2) Active local binding: removing directory causes periodic check -> status=invalid,
+    //    clears legacy projects.device_id/path atomically, excludes from dispatch, opens alert card.
+    let active_local = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "local"))
+        .unwrap()
+        .unwrap();
+    let next_due = active_local.next_check_at.map_or(0, |m| m.0);
+    std::fs::remove_dir_all(&proj_dir).unwrap();
+    let checked = access_svc.run_due_checks(next_due + 1_000).await.unwrap();
+    assert!(checked >= 1);
+
+    let invalid_row = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "local"))
+        .unwrap()
+        .expect("binding exists");
+    assert_eq!(
+        invalid_row.status,
+        steve_types::ProjectNodeBindingStatus::Invalid
+    );
+    assert_eq!(
+        invalid_row.access_status,
+        steve_types::ProjectNodeAccessStatus::Denied
+    );
+    assert_eq!(
+        invalid_row.access_reason,
+        Some(steve_types::ProjectNodeAccessReason::DirMissing)
+    );
+    let alert_id = invalid_row
+        .decision_id
+        .as_ref()
+        .expect("alert decision id")
+        .as_str()
+        .to_owned();
+    let proj_after_invalid = hub.store.projects().get(&pid).unwrap().unwrap();
+    assert_eq!(proj_after_invalid.device_id, "");
+    assert_eq!(proj_after_invalid.path, "");
+    assert!(
+        !hub.store
+            .read(|r| steve_store::projects::active_binding_nodes(r, steve_store::WS, &pid))
+            .unwrap()
+            .contains(&"local".to_string()),
+        "invalid binding must be excluded from active dispatch nodes"
+    );
+
+    let open_views = hub
+        .store
+        .read(|r| {
+            use steve_store::views::Views;
+            r.decision_views().open()
+        })
+        .unwrap();
+    let alert_view = open_views
+        .iter()
+        .find(|d| d.id.as_str() == alert_id)
+        .expect("alert card in open views");
+    assert_eq!(alert_view.tier, steve_types::DecisionTier::Decide);
+    assert_eq!(
+        alert_view.subject_type,
+        steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
+    );
+    assert_eq!(alert_view.options, vec!["recheck", "unbind"]);
+    assert!(matches!(
+        &alert_view.question,
+        steve_types::Said::Key {
+            template: steve_types::DecisionPrompt::ProjectNodeAccessAlert {
+                node_name,
+                path,
+                reason: steve_types::ProjectNodeAccessReason::DirMissing,
+                ..
+            }
+        } if node_name == "local" && path.as_deref() == Some(proj_path.as_str())
+    ));
+
+    // 3) Proposing on an existing Invalid binding must fail 409 and preserve BOTH the
+    //    Invalid binding and its open alert card (reject must never wipe existing bindings).
+    let invalid_due = invalid_row.next_check_at.unwrap().0;
+    let prop_on_invalid = access_svc
+        .propose_binding(
+            steve_store::WS,
+            &hub.owner_id,
+            "bot:steve",
+            &pid,
+            "local",
+            steve_types::ProposeProjectNodeBindingRequest {
+                mode: steve_types::ProjectNodeBindingMode::Directory,
+                path: Some(swap_path.clone()),
+                reason: Some("try replacing invalid binding".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        prop_on_invalid,
+        steve_hub::error::ApiError::Json(409, _)
+    ));
+    let still_invalid = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "local"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still_invalid.status,
+        steve_types::ProjectNodeBindingStatus::Invalid
+    );
+    assert_eq!(still_invalid.path.as_deref(), Some(proj_path.as_str()));
+    assert_eq!(
+        still_invalid.decision_id.as_ref().map(|d| d.as_str()),
+        Some(alert_id.as_str())
+    );
+
+    // 4) Alert Dismiss preserves `decision_id` and suppresses re-opening on the SAME reason,
+    //    while reopening immediately when the failure reason changes OR after recovery.
+    let (s, dismissed_dec) = hub
+        .call("POST", &format!("/api/decisions/{alert_id}/dismiss"), None)
+        .await;
+    assert_eq!(s, 200, "dismiss alert failed: {dismissed_dec}");
+    assert_eq!(dismissed_dec["status"], "dismissed");
+    let after_dismiss = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "local"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_dismiss.decision_id.as_ref().map(|d| d.as_str()),
+        Some(alert_id.as_str()),
+        "dismissing alert must keep binding.decision_id pointing to dismissed card"
+    );
+
+    // Same failure reason (`dir_missing`): next periodic re-check must NOT open a new card.
+    access_svc
+        .run_due_checks(invalid_due + 1_000)
+        .await
+        .unwrap();
+    let same_reason_row = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "local"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        same_reason_row.decision_id.as_ref().map(|d| d.as_str()),
+        Some(alert_id.as_str())
+    );
+    let open_alerts_count = hub
+        .store
+        .read(|r| {
+            use steve_store::views::Views;
+            r.decision_views().open()
+        })
+        .unwrap()
+        .iter()
+        .filter(|d| d.subject_type == steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT)
+        .count();
+    assert_eq!(
+        open_alerts_count, 0,
+        "dismissed alert must not reopen while failure reason is unchanged"
+    );
+
+    // 5) Replacing the directory with a symlink pointing elsewhere triggers `invalid_target`,
+    //    never rewrites `binding.path`, and opens a NEW alert card because the reason changed.
+    #[cfg(unix)]
+    let alert_after_swap_id = {
+        std::os::unix::fs::symlink(&swap_dir, &proj_dir).unwrap();
+        let next_due_2 = same_reason_row.next_check_at.unwrap().0;
+        access_svc.run_due_checks(next_due_2 + 1_000).await.unwrap();
+        let symlink_row = hub
+            .store
+            .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "local"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            symlink_row.status,
+            steve_types::ProjectNodeBindingStatus::Invalid
+        );
+        assert_eq!(
+            symlink_row.access_reason,
+            Some(steve_types::ProjectNodeAccessReason::InvalidTarget)
+        );
+        assert_eq!(
+            symlink_row.path.as_deref(),
+            Some(proj_path.as_str()),
+            "periodic verify must never rewrite binding.path to symlink target"
+        );
+        let new_alert_id = symlink_row
+            .decision_id
+            .as_ref()
+            .expect("new alert id on reason change")
+            .as_str()
+            .to_owned();
+        assert_ne!(
+            new_alert_id, alert_id,
+            "reason change must open a fresh alert card"
+        );
+
+        // Manual POST /verify and alert `recheck` while symlinked both refuse path drift cleanly.
+        let (s, verified_drift) = hub
+            .call(
+                "POST",
+                &format!("/api/projects/{pid}/nodes/local/verify"),
+                None,
+            )
+            .await;
+        assert_eq!(s, 200, "manual verify failed: {verified_drift}");
+        assert_eq!(verified_drift["access_reason"], "invalid_target");
+        assert_eq!(verified_drift["path"], proj_path);
+
+        let (s, recheck_drift) = hub
+            .call(
+                "POST",
+                &format!("/api/decisions/{new_alert_id}"),
+                Some(json!({ "choice": "recheck" })),
+            )
+            .await;
+        assert_eq!(
+            s, 409,
+            "recheck while symlinked must reject with 409: {recheck_drift}"
+        );
+        assert_eq!(recheck_drift["access_reason"], "invalid_target");
+
+        std::fs::remove_file(&proj_dir).unwrap();
+        new_alert_id
+    };
+    #[cfg(not(unix))]
+    let alert_after_swap_id = {
+        let next_due_2 = same_reason_row.next_check_at.unwrap().0;
+        let _ = (next_due_2, swap_dir);
+        alert_id.clone()
+    };
+
+    // 6) Restoring real directory recovers status=active, syncs projects.device_id/path,
+    //    auto-closes the open alert card, and clears decision_id so future failure alerts again.
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let row_before_recover = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "local"))
+        .unwrap()
+        .unwrap();
+    access_svc
+        .run_due_checks(row_before_recover.next_check_at.unwrap().0 + 1_000)
+        .await
+        .unwrap();
+    let recovered = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "local"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recovered.status,
+        steve_types::ProjectNodeBindingStatus::Active
+    );
+    assert!(recovered.decision_id.is_none());
+    let proj_recovered = hub.store.projects().get(&pid).unwrap().unwrap();
+    assert_eq!(proj_recovered.device_id, "hub");
+    assert_eq!(proj_recovered.path, proj_path);
+    let alert_after_rec = hub
+        .store
+        .read(|r| steve_store::decision_repo::get(r, &alert_after_swap_id))
+        .unwrap()
+        .unwrap();
+    assert_ne!(alert_after_rec.status, steve_types::DecisionStatus::Open);
+
+    // Relapse with original reason (`dir_missing`) after recovery must open a fresh alert card,
+    // and fixing + choosing `recheck` restores Active cleanly, then manual verify -> unbind works.
+    std::fs::remove_dir_all(&proj_dir).unwrap();
+    let (s, manual_broken) = hub
+        .call(
+            "POST",
+            &format!("/api/projects/{pid}/nodes/local/verify"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{manual_broken}");
+    assert_eq!(manual_broken["status"], "invalid");
+    let alert2_id = manual_broken["decision_id"]
+        .as_str()
+        .expect("alert decision id after recovery relapse")
+        .to_owned();
+    let (s, recheck_fail) = hub
+        .call(
+            "POST",
+            &format!("/api/decisions/{alert2_id}"),
+            Some(json!({ "choice": "recheck" })),
+        )
+        .await;
+    assert_eq!(s, 409, "recheck while broken must be 409: {recheck_fail}");
+    assert_eq!(recheck_fail["access_reason"], "dir_missing");
+
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let (s, recheck_ok) = hub
+        .call(
+            "POST",
+            &format!("/api/decisions/{alert2_id}"),
+            Some(json!({ "choice": "recheck" })),
+        )
+        .await;
+    assert_eq!(s, 200, "recheck after fix failed: {recheck_ok}");
+    assert_eq!(recheck_ok["status"], "resolved");
+
+    std::fs::remove_dir_all(&proj_dir).unwrap();
+    let (s, manual_broken2) = hub
+        .call(
+            "POST",
+            &format!("/api/projects/{pid}/nodes/local/verify"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{manual_broken2}");
+    let alert3_id = manual_broken2["decision_id"].as_str().unwrap().to_owned();
+    let (s, unbound_dec) = hub
+        .call(
+            "POST",
+            &format!("/api/decisions/{alert3_id}"),
+            Some(json!({ "choice": "unbind" })),
+        )
+        .await;
+    assert_eq!(s, 200, "unbind via alert card failed: {unbound_dec}");
+    assert_eq!(unbound_dec["status"], "resolved");
+    assert!(
+        hub.store
+            .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "local"))
+            .unwrap()
+            .is_none()
+    );
+
+    // 7) Local binding proposal (`status=proposed`): excluded from dispatch until owner confirms
+    //    AND live verification succeeds; confirming while broken sets last_error; non-owner confirm is 403.
+    let (proposed_binding, proposal_id) = access_svc
+        .propose_binding(
+            steve_store::WS,
+            &hub.owner_id,
+            "bot:steve",
+            &pid,
+            "local",
+            steve_types::ProposeProjectNodeBindingRequest {
+                mode: steve_types::ProjectNodeBindingMode::Directory,
+                path: Some(proj_path.clone()),
+                reason: Some("re-attach local checkout".into()),
+            },
+        )
+        .await
+        .expect("local binding proposal");
+    assert_eq!(
+        proposed_binding.status,
+        steve_types::ProjectNodeBindingStatus::Proposed
+    );
+    assert!(
+        !hub.store
+            .read(|r| steve_store::projects::active_binding_nodes(r, steve_store::WS, &pid))
+            .unwrap()
+            .contains(&"local".to_string()),
+        "proposed binding must never enter active dispatch nodes before confirmation"
+    );
+
+    let (s, confirm_fail) = hub
+        .call(
+            "POST",
+            &format!("/api/decisions/{proposal_id}"),
+            Some(json!({ "choice": "confirm" })),
+        )
+        .await;
+    assert_eq!(
+        s, 409,
+        "confirm with failed access must return 409: {confirm_fail}"
+    );
+    assert_eq!(confirm_fail["access_reason"], "dir_missing");
+    let proposal_after_fail = hub
+        .store
+        .read(|r| steve_store::decision_repo::get(r, &proposal_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        proposal_after_fail.status,
+        steve_types::DecisionStatus::Open
+    );
+    assert!(matches!(
+        &proposal_after_fail.question_template,
+        Some(steve_types::DecisionPrompt::ProjectNodeBindingProposal {
+            last_error: Some(steve_types::ProjectNodeAccessReason::DirMissing),
+            ..
+        })
+    ));
+
+    // Non-owner cannot confirm; workspace owner + instance owner confirms cleanly once dir exists.
+    let bob_token = "tok_bob_proposal_guard";
+    let bob_user_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_bob_proposal",
+        "Bob",
+        &[steve_store::WS],
+        bob_token,
+    )
+    .unwrap();
+    let bob_cookie = format!("steve_session={bob_token}");
+    let (s, err) = hub
+        .call_as(
+            &bob_cookie,
+            Some(steve_store::WS),
+            "POST",
+            &format!("/api/decisions/{proposal_id}"),
+            Some(json!({ "choice": "confirm" })),
+        )
+        .await;
+    assert_eq!(s, 403, "non-owner confirm must be 403: {err}");
+    steve_store::testkit::hub::authority::remove_member(&hub.store, steve_store::WS, &bob_user_id)
+        .unwrap();
+
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let (s, confirmed_dec) = hub
+        .call(
+            "POST",
+            &format!("/api/decisions/{proposal_id}"),
+            Some(json!({ "choice": "confirm" })),
+        )
+        .await;
+    assert_eq!(s, 200, "owner confirm failed: {confirmed_dec}");
+    assert_eq!(confirmed_dec["status"], "resolved");
+    let active_after_confirm = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "local"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        active_after_confirm.status,
+        steve_types::ProjectNodeBindingStatus::Active
+    );
+    let proj_after_confirm = hub.store.projects().get(&pid).unwrap().unwrap();
+    assert_eq!(proj_after_confirm.device_id, "hub");
+    assert_eq!(proj_after_confirm.path, proj_path);
+
+    // 8) Confirming a remote / RemoteGit store-seeded proposal is blocked by execution gate,
+    //    and rejecting a valid `Proposed` binding removes ONLY that proposal row.
+    let (remote_prop_id, _reject_prop) = {
+        let remote_prop = hub
+            .store
+            .write::<_, StoreError>(|tx| {
+                let (d, _) = steve_store::DecisionRows(tx).open_in(&steve_store::NewDecision {
+                    workspace_id: steve_store::WS.into(),
+                    kind: "propose".into(),
+                    subject_type: steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT.into(),
+                    subject_id: steve_store::projects::binding_subject_id(&pid, "nod_dev"),
+                    question: String::new(),
+                    question_template: Some(
+                        steve_types::DecisionPrompt::ProjectNodeBindingProposal {
+                            project_id: pid.clone().into(),
+                            project_name: "AccessProj".into(),
+                            node_id: "nod_dev".into(),
+                            node_name: "DevBox".into(),
+                            mode: steve_types::ProjectNodeBindingMode::Directory,
+                            path: Some("/srv/work/access".into()),
+                            proposed_by: Some("bot:steve".into()),
+                            reason: Some("remote".into()),
+                            last_error: None,
+                        },
+                    ),
+                    options: Some(vec!["confirm".into(), "reject".into()]),
+                    requested_by: "bot:steve".into(),
+                    ..Default::default()
+                })?;
+                steve_store::projects::upsert_binding(
+                    tx,
+                    &steve_store::projects::UpsertProjectNodeBinding {
+                        project_id: &pid,
+                        workspace_id: steve_store::WS,
+                        node_id: "nod_dev",
+                        status: steve_types::ProjectNodeBindingStatus::Proposed,
+                        mode: steve_types::ProjectNodeBindingMode::Directory,
+                        path: Some("/srv/work/access"),
+                        access_status: steve_types::ProjectNodeAccessStatus::Unknown,
+                        access_reason: None,
+                        access_detail: None,
+                        verified_at: None,
+                        next_check_at: None,
+                        proposed_by: Some("bot:steve"),
+                        proposed_reason: Some("remote"),
+                        decision_id: Some(&d.id),
+                    },
+                )?;
+                Ok(d.id)
+            })
+            .unwrap();
+        let reject_dir = hub.home.path().join("repo-reject");
+        std::fs::create_dir_all(&reject_dir).unwrap();
+        let reject_path = std::fs::canonicalize(&reject_dir)
+            .unwrap()
+            .display()
+            .to_string();
+        let (s, reject_proj) = hub
+            .call(
+                "POST",
+                "/api/projects",
+                Some(json!({ "name": "RejectProj", "path": reject_path })),
+            )
+            .await;
+        assert_eq!(s, 200, "{reject_proj}");
+        let rej_pid = reject_proj["id"].as_str().unwrap().to_owned();
+        let (s, _) = hub
+            .call(
+                "DELETE",
+                &format!("/api/projects/{rej_pid}/nodes/local"),
+                None,
+            )
+            .await;
+        assert_eq!(s, 200);
+        let (_, rej_dec_id) = access_svc
+            .propose_binding(
+                steve_store::WS,
+                &hub.owner_id,
+                "bot:steve",
+                &rej_pid,
+                "local",
+                steve_types::ProposeProjectNodeBindingRequest {
+                    mode: steve_types::ProjectNodeBindingMode::Directory,
+                    path: Some(reject_path),
+                    reason: Some("test reject".into()),
+                },
+            )
+            .await
+            .unwrap();
+        let (s, rejected_dec) = hub
+            .call(
+                "POST",
+                &format!("/api/decisions/{rej_dec_id}"),
+                Some(json!({ "choice": "reject" })),
+            )
+            .await;
+        assert_eq!(s, 200, "reject proposal failed: {rejected_dec}");
+        assert_eq!(rejected_dec["status"], "resolved");
+        assert!(
+            hub.store
+                .read(|r| steve_store::projects::binding(r, steve_store::WS, &rej_pid, "local"))
+                .unwrap()
+                .is_none()
+        );
+        (remote_prop, rej_pid)
+    };
+    let (s, gate_err) = hub
+        .call(
+            "POST",
+            &format!("/api/decisions/{remote_prop_id}"),
+            Some(json!({ "choice": "confirm" })),
+        )
+        .await;
+    assert_eq!(
+        s, 409,
+        "confirming store-seeded remote proposal must enforce execution gate: {gate_err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn node_repo_access_rework_closes_races_and_stale_alerts() {
+    use steve_types::{
+        DecisionStatus, ProjectNodeAccessReason, ProjectNodeAccessStatus, ProjectNodeBinding,
+        ProjectNodeBindingStatus,
+    };
+
+    let hub = TestHub::start().await;
+    let proj_dir = hub.home.path().join("repo-race");
+    let proj_dir_alt = hub.home.path().join("repo-race-alt");
+    let proj_dir_alt2 = hub.home.path().join("repo-race-alt2");
+    for d in [&proj_dir, &proj_dir_alt, &proj_dir_alt2] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let proj_path = std::fs::canonicalize(&proj_dir)
+        .unwrap()
+        .display()
+        .to_string();
+    let alt_path = std::fs::canonicalize(&proj_dir_alt)
+        .unwrap()
+        .display()
+        .to_string();
+    let alt2_path = std::fs::canonicalize(&proj_dir_alt2)
+        .unwrap()
+        .display()
+        .to_string();
+
+    let (s, created) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({ "name": "RaceProj", "path": proj_path })),
+        )
+        .await;
+    assert_eq!(s, 200, "{created}");
+    let pid = created["id"].as_str().unwrap().to_owned();
+
+    hub.seed_node("nod_dev", "DevBox", &hub.owner_id, false);
+    let dev = hub.attach_remote_fake("nod_dev", vec![na::FEATURE_REPO_ACCESS_CHECK.into()]);
+    let access_svc = ProjectAccessService::from_workspaces(hub.workspaces.clone());
+
+    // 1) Transient Error tolerance during periodic re-check:
+    //    first Timeout/NetworkError keeps Active + Verified intact, schedules OFFLINE_RECHECK_INTERVAL_MS,
+    //    and opens zero alert cards; recovery restores Verified cleanly, while TWO consecutive
+    //    periodic Errors transition Active -> Invalid and open one alert card.
+    hub.store
+        .write::<_, StoreError>(|tx| {
+            steve_store::projects::upsert_binding(
+                tx,
+                &steve_store::projects::UpsertProjectNodeBinding {
+                    project_id: &pid,
+                    workspace_id: steve_store::WS,
+                    node_id: "nod_dev",
+                    status: ProjectNodeBindingStatus::Active,
+                    mode: steve_types::ProjectNodeBindingMode::Directory,
+                    path: Some("/srv/work/r1"),
+                    access_status: ProjectNodeAccessStatus::Verified,
+                    access_reason: None,
+                    access_detail: None,
+                    verified_at: Some(1_000),
+                    next_check_at: Some(2_000),
+                    proposed_by: None,
+                    proposed_reason: None,
+                    decision_id: None,
+                },
+            )?;
+            // Push `local` check far into the future so only `nod_dev` runs in this pass.
+            steve_store::projects::update_binding_access(
+                tx,
+                &steve_store::projects::UpdateProjectNodeBindingAccess {
+                    workspace_id: steve_store::WS,
+                    project_id: &pid,
+                    node_id: "local",
+                    status: ProjectNodeBindingStatus::Active,
+                    path: None,
+                    access_status: ProjectNodeAccessStatus::Verified,
+                    access_reason: None,
+                    access_detail: None,
+                    verified_at: Some(1_000),
+                    next_check_at: Some(9_999_999_999_999),
+                    decision_id: None,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    dev.fake.set_repo_access_handler(|_| {
+        Ok(na::CheckRepoAccessResponse::error(
+            na::RepoAccessFailureCode::Timeout,
+            "transient timeout",
+        ))
+    });
+    access_svc.run_due_checks(3_000).await.unwrap();
+    let after_first_err = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "nod_dev"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_first_err.status,
+        ProjectNodeBindingStatus::Active,
+        "single transient error must not invalidate active binding"
+    );
+    assert_eq!(
+        after_first_err.access_status,
+        ProjectNodeAccessStatus::Error
+    );
+    assert_eq!(
+        after_first_err.access_reason,
+        Some(ProjectNodeAccessReason::Timeout)
+    );
+    assert!(after_first_err.decision_id.is_none());
+    let retry_due = after_first_err.next_check_at.unwrap().0;
+    assert!(retry_due >= steve_store::now() + OFFLINE_RECHECK_INTERVAL_MS - 5_000);
+    assert!(retry_due <= steve_store::now() + OFFLINE_RECHECK_INTERVAL_MS);
+
+    // Retry check succeeds -> returns Verified with zero alert churn.
+    dev.fake.clear_repo_access_handler();
+    access_svc.run_due_checks(retry_due + 1_000).await.unwrap();
+    let after_transient_recover = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "nod_dev"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_transient_recover.status,
+        ProjectNodeBindingStatus::Active
+    );
+    assert_eq!(
+        after_transient_recover.access_status,
+        ProjectNodeAccessStatus::Verified
+    );
+    assert!(after_transient_recover.decision_id.is_none());
+
+    // Two consecutive periodic Errors transition Active -> Invalid and open an alert card.
+    dev.fake.set_repo_access_handler(|_| {
+        Ok(na::CheckRepoAccessResponse::error(
+            na::RepoAccessFailureCode::NetworkError,
+            "connection reset",
+        ))
+    });
+    access_svc
+        .run_due_checks(after_transient_recover.next_check_at.unwrap().0 + 1_000)
+        .await
+        .unwrap();
+    let first_net = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "nod_dev"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_net.status, ProjectNodeBindingStatus::Active);
+    access_svc
+        .run_due_checks(first_net.next_check_at.unwrap().0 + 1_000)
+        .await
+        .unwrap();
+    let second_net = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "nod_dev"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_net.status, ProjectNodeBindingStatus::Invalid);
+    assert_eq!(
+        second_net.access_reason,
+        Some(ProjectNodeAccessReason::NetworkError)
+    );
+    let net_alert_id = second_net.decision_id.unwrap().as_str().to_owned();
+
+    // 2) `prune` closes open alert card on unavailable remote node in the same tx.
+    hub.store
+        .write::<_, StoreError>(|tx| {
+            assert!(steve_store::nodes::set_state(
+                tx,
+                "nod_dev",
+                &hub.owner_id,
+                "active",
+                "paused"
+            )?);
+            Ok(())
+        })
+        .unwrap();
+    let (s, pruned) = hub
+        .call("POST", &format!("/api/projects/{pid}/nodes/prune"), None)
+        .await;
+    assert_eq!(s, 200, "prune failed: {pruned}");
+    assert_eq!(pruned["removed"], json!(["nod_dev"]));
+    let pruned_alert = hub
+        .store
+        .read(|r| steve_store::decision_repo::get(r, &net_alert_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pruned_alert.status, DecisionStatus::Superseded);
+    assert_eq!(pruned_alert.result["reason"], "node_pruned");
+
+    // 3) Changing a Proposed target supersedes prior proposal card (`prop_id` -> 409).
+    let (s, _) = hub
+        .call("DELETE", &format!("/api/projects/{pid}/nodes/local"), None)
+        .await;
+    assert_eq!(s, 200);
+    let (_, prop_id) = access_svc
+        .propose_binding(
+            steve_store::WS,
+            &hub.owner_id,
+            "bot:steve",
+            &pid,
+            "local",
+            steve_types::ProposeProjectNodeBindingRequest {
+                mode: steve_types::ProjectNodeBindingMode::Directory,
+                path: Some(alt_path),
+                reason: Some("proposal v1".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let (_, prop2_id) = access_svc
+        .propose_binding(
+            steve_store::WS,
+            &hub.owner_id,
+            "bot:steve",
+            &pid,
+            "local",
+            steve_types::ProposeProjectNodeBindingRequest {
+                mode: steve_types::ProjectNodeBindingMode::Directory,
+                path: Some(alt2_path.clone()),
+                reason: Some("proposal v2".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(prop2_id, prop_id);
+    let old_prop_dec = hub
+        .store
+        .read(|r| steve_store::decision_repo::get(r, &prop_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_prop_dec.status, DecisionStatus::Superseded);
+    let (s, stale_confirm) = hub
+        .call(
+            "POST",
+            &format!("/api/decisions/{prop_id}"),
+            Some(json!({ "choice": "confirm" })),
+        )
+        .await;
+    assert_eq!(
+        s, 409,
+        "confirming superseded proposal must fail 409: {stale_confirm}"
+    );
+
+    // 4) Activate local binding via PUT, verify stale snapshot + archive writebacks are discarded,
+    //    AND verify HTTP archive supersedes remaining open proposal/alert cards cleanly.
+    let (s, bound) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{pid}/nodes/local"),
+            Some(json!({ "mode": "directory", "path": alt2_path })),
+        )
+        .await;
+    assert_eq!(s, 200, "PUT failed: {bound}");
+    let prop2_after_put = hub
+        .store
+        .read(|r| steve_store::decision_repo::get(r, &prop2_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(prop2_after_put.status, DecisionStatus::Superseded);
+
+    let active_row = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "local"))
+        .unwrap()
+        .unwrap();
+    let stale_binding = ProjectNodeBinding {
+        path: Some("/srv/work/r1".into()),
+        ..active_row.clone()
+    };
+    let proj_brief = hub
+        .store
+        .read(|r| steve_store::projects::project(r, steve_store::WS, &pid))
+        .unwrap()
+        .unwrap();
+    let stale_due = steve_store::projects::DueProjectBindingCheck {
+        binding: stale_binding,
+        project_name: proj_brief.name.clone(),
+        project_kind: proj_brief.kind.clone(),
+        remote_url: proj_brief.remote_url.clone(),
+        default_branch: proj_brief.default_branch.clone(),
+    };
+    let failed_probe = AccessProbeResult {
+        access_status: ProjectNodeAccessStatus::Denied,
+        access_reason: Some(ProjectNodeAccessReason::AuthFailed),
+        access_detail: Some("stale check".into()),
+        resolved_path: None,
+        checked_at: 9_999_999,
+    };
+    let _ = access_svc
+        .apply_check_outcome(CheckTrigger::Periodic, &stale_due, failed_probe.clone())
+        .await
+        .unwrap();
+    let still_active = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "local"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_active.status, ProjectNodeBindingStatus::Active);
+
+    // Break access -> open alert -> HTTP archive must close the open alert card in same tx.
+    std::fs::remove_dir_all(&proj_dir_alt2).unwrap();
+    let (s, broken_local) = hub
+        .call(
+            "POST",
+            &format!("/api/projects/{pid}/nodes/local/verify"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{broken_local}");
+    let open_alert_id = broken_local["decision_id"].as_str().unwrap().to_owned();
+    let (s, archived) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{pid}"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+    assert_eq!(s, 200, "archive failed: {archived}");
+    let alert_after_archive = hub
+        .store
+        .read(|r| steve_store::decision_repo::get(r, &open_alert_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(alert_after_archive.status, DecisionStatus::Superseded);
+    assert_eq!(alert_after_archive.result["reason"], "project_archived");
+
+    // In-flight probe finishing after archive must also be discarded cleanly.
+    let matching_due = steve_store::projects::DueProjectBindingCheck {
+        binding: active_row,
+        project_name: proj_brief.name,
+        project_kind: proj_brief.kind,
+        remote_url: proj_brief.remote_url,
+        default_branch: proj_brief.default_branch,
+    };
+    let archive_apply = access_svc
+        .apply_check_outcome(CheckTrigger::Periodic, &matching_due, failed_probe)
+        .await
+        .unwrap();
+    assert!(
+        archive_apply.is_none(),
+        "probe completing after project archive must be discarded"
+    );
+    let open_alerts = hub
+        .store
+        .read(|r| {
+            use steve_store::views::Views;
+            r.decision_views().open()
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.subject_type == steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT)
+        .count();
+    assert_eq!(
+        open_alerts, 0,
+        "archived project must never receive an orphan alert card"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn patch_project_default_branch_validates_persists_and_clears() {
+    let hub = TestHub::start().await;
+    let proj_dir = hub.home.path().join("proj-integration-branch");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj = hub
+        .store
+        .projects()
+        .create(
+            steve_store::WS,
+            &steve_store::NewProject {
+                name: "Integration Branch Project".into(),
+                description: "Tests PATCH /api/projects/{id} default_branch".into(),
+                device_id: "hub".into(),
+                path: proj_dir.display().to_string(),
+                kind: "git".into(),
+                worktree: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 1. Valid integration branch (including slash namespace) saves & appears in GET /api/shell.
+    let (s, patched) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": " release/v2 " })),
+        )
+        .await;
+    assert_eq!(s, 200, "set default_branch: {patched}");
+    assert_eq!(patched["default_branch"], "release/v2");
+
+    let (s, shell) = hub.call("GET", "/api/shell", None).await;
+    assert_eq!(s, 200, "shell: {shell}");
+    let listed = shell["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == proj.id)
+        .expect("project present in /api/shell");
+    assert_eq!(listed["default_branch"], "release/v2");
+
+    // 2. Reject invalid branch names cleanly with 400.
+    for bad in [
+        "origin/staging",
+        "refs/heads/main",
+        "bad..branch",
+        "with space",
+        "HEAD",
+        "-dash",
+    ] {
+        let (s, err) = hub
+            .call(
+                "PATCH",
+                &format!("/api/projects/{}", proj.id),
+                Some(json!({ "default_branch": bad })),
+            )
+            .await;
+        assert_eq!(s, 400, "expected 400 for {bad:?}, got {s}: {err}");
+    }
+    // Original valid branch remains intact after failed PATCHes.
+    assert_eq!(
+        hub.store
+            .projects()
+            .get(&proj.id)
+            .unwrap()
+            .unwrap()
+            .default_branch
+            .as_deref(),
+        Some("release/v2")
+    );
+
+    // 3. Whitespace string clears back to null (fall back to linked repo default).
+    let (s, cleared_ws) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": "   " })),
+        )
+        .await;
+    assert_eq!(s, 200, "whitespace clear: {cleared_ws}");
+    assert_eq!(cleared_ws["default_branch"], Value::Null);
+
+    // 4. Explicit set then explicit null clears cleanly.
+    let (s, set_staging) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": "staging" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{set_staging}");
+    assert_eq!(set_staging["default_branch"], "staging");
+
+    let (s, cleared_null) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": Value::Null })),
+        )
+        .await;
+    assert_eq!(s, 200, "{cleared_null}");
+    assert_eq!(cleared_null["default_branch"], Value::Null);
+
+    let (s, shell_after) = hub.call("GET", "/api/shell", None).await;
+    assert_eq!(s, 200);
+    let listed_after = shell_after["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == proj.id)
+        .unwrap();
+    assert_eq!(listed_after["default_branch"], Value::Null);
+
+    // 5. Reject setting an integration branch on a non-git directory project.
+    let plain_dir = hub.home.path().join("proj-plain-dir");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let plain = hub
+        .store
+        .projects()
+        .create(
+            steve_store::WS,
+            &steve_store::NewProject {
+                name: "Plain Dir Project".into(),
+                description: "Non-git project".into(),
+                device_id: "hub".into(),
+                path: plain_dir.display().to_string(),
+                kind: "dir".into(),
+                worktree: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (s, err_dir) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", plain.id),
+            Some(json!({ "default_branch": "staging" })),
+        )
+        .await;
+    assert_eq!(
+        s, 400,
+        "non-git project must reject default_branch: {err_dir}"
+    );
+
+    // 6. Non-owner workspace member cannot set or clear integration branch (403).
+    let bob_token = "tok_bob_default_branch";
+    let bob_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_bob_default_branch",
+        "Bob",
+        &[steve_store::WS],
+        bob_token,
+    )
+    .unwrap();
+    let bob_cookie = format!("steve_session={bob_token}");
+    let (s, err_bob_set) = hub
+        .call_as(
+            &bob_cookie,
+            Some(steve_store::WS),
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": "staging" })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-owner must not set default_branch: {err_bob_set}"
+    );
+    let (s, err_bob_clear) = hub
+        .call_as(
+            &bob_cookie,
+            Some(steve_store::WS),
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": Value::Null })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-owner must not clear default_branch: {err_bob_clear}"
+    );
+    assert_eq!(
+        hub.store
+            .projects()
+            .get(&proj.id)
+            .unwrap()
+            .unwrap()
+            .default_branch,
+        None,
+        "rejected non-owner patch must not alter default_branch"
+    );
+    steve_store::testkit::hub::authority::remove_member(&hub.store, steve_store::WS, &bob_id)
+        .unwrap();
+
+    // 7. Audit trail records both `project.default_branch.update` and `project.default_branch.clear`.
+    let (s, audit_page) = hub.call("GET", "/api/audit?limit=50", None).await;
+    assert_eq!(s, 200, "{audit_page}");
+    let entries = audit_page["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|a| a["action"] == "project.default_branch.update" && a["target"] == proj.id),
+        "missing project.default_branch.update audit: {audit_page}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|a| a["action"] == "project.default_branch.clear" && a["target"] == proj.id),
+        "missing project.default_branch.clear audit: {audit_page}"
+    );
 }

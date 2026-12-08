@@ -14,7 +14,6 @@ import * as i18n from "../src/i18n/index.ts"
 import * as composerDraft from "../src/composer-draft.ts"
 import * as runtimeStatus from "../src/runtime-status.ts"
 import * as itemState from "../src/item-state.ts"
-import * as analysisReport from "../src/analysis-report.ts"
 
 import * as chatProgress from "../src/thread/chat-progress.ts"
 import * as settingsAccess from "../src/settings-access.ts"
@@ -96,6 +95,7 @@ const notifyCursorCode = compile("notify-cursor.ts")
 const channelLiveCode = compile("channels/live-state.ts")
 const liveCode = compile("data/live.ts")
 const transcriptCode = compile("data/transcript.ts")
+const steveToolDisplayCode = compile("data/steve-tool-display.ts")
 const transcriptModelCode = compile("data/transcript-model.ts")
 const page = (events = [], next = null) => ({ events, next })
 const chunk = (seq, text = "ABC"[seq - 1]) => ({ seq, ts: seq, kind: "text", data: { role: "assistant", text } })
@@ -116,6 +116,7 @@ function harness(local = { getItem: () => "1" }, doc = { querySelector: () => nu
       if (id === "./api" || id === "../api") return { api, setPageWorkspace: (ws) => { pageWs.push(ws) }, stream: (event, open, cursor) => { onEvent = event; onOpen = open; cursorFn = cursor; opens++; return () => { closes++ } }, Unauthenticated: class extends Error {} }
       if (id === "./data/live") return chat
       if (id === "./data/transcript") return transcript
+      if (id === "./steve-tool-display" || id === "./data/steve-tool-display") return steveToolDisplay
       if (id === "./data/transcript-model" || id === "./transcript-model") return model
       if (id === "./data/sync" || id === "./sync") return views
       if (id === "./stream-cursor") return streamCursor
@@ -129,7 +130,6 @@ function harness(local = { getItem: () => "1" }, doc = { querySelector: () => nu
       if (id === "./composer-draft") return composerDraft
       if (id === "./runtime-status") return runtimeStatus
       if (id === "./item-state") return itemState
-      if (id === "./analysis-report") return analysisReport
       if (id === "./notify-cursor") return notifyCursor
       if (id === "./bus") return { cue: (x) => cues.push(x) }
       if (id === "./components/ui/toaster" || id === "../components/ui/toaster") return { toast: (x) => notices.push(x) }
@@ -143,6 +143,7 @@ function harness(local = { getItem: () => "1" }, doc = { querySelector: () => nu
     AbortController, AbortSignal,
   }
   const load = (code) => { const exports = {}; runInNewContext(code, { ...env, exports }); return exports }
+  const steveToolDisplay = load(steveToolDisplayCode)
   const model = load(transcriptModelCode), transcript = load(transcriptCode), notifyCursor = load(notifyCursorCode), channelLive = load(channelLiveCode), chat = load(liveCode), exports = load(code)
   const open = async (id) => { const release = transcript.observeTranscript(id); await flush(); return release }
   const tuples = (id) => transcript.getTranscript(id)?.turns.flatMap((turn) => turn.ev) ?? []
@@ -633,7 +634,7 @@ test("acceptance modes round-trip through their Hub keys in en", async () => {
   await i18n.default.changeLanguage("en")
   try {
     const h = harness(), s = h.store, sent = []
-    h.snapshot.item = [{ id: "ST-1", title: "x", state: { kind: "active" }, cycle: 1, revision: 0, delivery: [], accept_mode: "auto", deps: [], source: [], tags: [], plan: [], sessionIds: [], timeline: [], created: 1, updated: 2 }]
+    h.snapshot.item = [{ id: "ST-1", title: "x", state: { kind: "active" }, cycle: 1, revision: 0, delivery: [], accept_mode: "auto", deps: [], source: "manual", tags: [], plan: [], sessionIds: [], timeline: [], created: 1, updated: 2 }]
     h.api.patchItem = async (id, p) => { sent.push([id, p]); return {} }
     s.start(); await flush()
     const i = s.getItem("ST-1")
@@ -650,11 +651,12 @@ test("an approved release that was not released says so by its outcome in en, no
   const s = harness().store
   await i18n.default.changeLanguage("en")
   try {
-    const d = (result) => ({ id: "d1", kind: "approve", subject_type: "release", status: "resolved", result: { approved: true, ...result } })
-    const not = s.relOf(d({ outcome: "not_released" }))
+    const d = (release_status) => ({ id: "d1", kind: "approve", subject_type: "release", status: "resolved", release_status })
+    const not = s.relOf(d({ decision_id: "d1", outcome: "not_released" }))
     assert.equal(not.tone, "fail"); assert.equal(not.outcome, "not_released"); assert.doesNotMatch(not.text, /[一-鿿]/)
-    assert.equal(s.relOf(d({ outcome: "not_released", reason: "no changes" })).outcome, "not_released")
-    assert.equal(s.relOf(d({ outcome: "failed" })).outcome, "failed")
+    assert.equal(s.relOf(d({ decision_id: "d1", outcome: "not_released", reason: "no changes" })).outcome, "not_released")
+    assert.equal(s.relOf(d({ decision_id: "d1", outcome: "failed" })).outcome, "failed")
+    assert.equal(s.relOf({ id: "d_raw", kind: "approve", subject_type: "release", status: "resolved", result: { approved: true, outcome: "released", kind: "hub" } }), undefined)
   } finally { await i18n.default.changeLanguage("zh-CN") }
 })
 
@@ -762,7 +764,7 @@ test("defaultHarness, permModes, defaultPermMode and makeBot adapt across hetero
 test("decision patches change the cards and their item without reading /api/shell again", async () => {
   const h = harness(), s = h.store
   let reads = 0; const read = h.api.shell; h.api.shell = async () => { reads++; return read() }
-  h.snapshot.item = [{ id: "ST-1", no: 1, title: "x", state: { kind: "active" }, cycle: 1, revision: 0, delivery: [], plan: [], sessionIds: [], tags: [], deps: [], source: ["你", "web"], created: 1, updated: 1, goal: "g" }]
+  h.snapshot.item = [{ id: "ST-1", no: 1, title: "x", state: { kind: "active" }, cycle: 1, revision: 0, delivery: [], plan: [], sessionIds: [], tags: [], deps: [], source: "manual", created: 1, updated: 1, goal: "g" }]
   h.snapshot.decision = [{ id: "d1", ws: "ws", kind: "ask", item_id: "ST-1", session_id: null, subject_type: "item", subject_id: "ST-1", question: { kind: "raw", text: "ok?" }, draft: "", options: [], status: "open", created: 1, tier: "decide" }]
   s.start(); await flush()
   assert.deepEqual(Array.from(s.pendingCards(), (c) => c.w.decision), ["d1"])
@@ -908,7 +910,7 @@ test("itemOf hides internal deferred_start and deferred_supplement timeline rows
     delivery: [],
     accept_mode: "auto",
     deps: [],
-    source: [],
+    source: "manual",
     tags: [],
     plan: [],
     sessionIds: [],
@@ -917,7 +919,7 @@ test("itemOf hides internal deferred_start and deferred_supplement timeline rows
     updated: 5,
   }
   const detail = {
-    source: ["web", "web"],
+    source: ["web", "manual"],
     goalsList: [{ text: "goal" }],
     plan: [],
     planRounds: [],
@@ -958,7 +960,7 @@ test("itemOf maps untrusted goal trust provenance and saveGoal preserves untrust
     delivery: [],
     accept_mode: "auto",
     deps: [],
-    source: [],
+    source: "sig",
     tags: [],
     plan: [],
     sessionIds: [],
@@ -1098,37 +1100,57 @@ test("member-scoped settings proposals lock apply/undo to the drafter and derive
   }
 })
 
-test("isClosedReportItem reads Hub is_analysis_report flag without client-side derivation", async () => {
+test("Item classifications (waits, projNext, release_status, queued, source) read Hub view fields directly", async () => {
   const h = harness()
   const s = h.store
-  const finished = { kind: "closed", outcome: "finished", by: "owner" }
-  const sampleReport = { kind: "pr_review", state: "available" }
+  const active = { kind: "active" }
   h.snapshot.item = [
-    { id: "ST-ORD", state: finished, cycle: 1, revision: 1, delivery: [], title: "PR 评审会议纪要" },
-    { id: "ST-RPT-VALID", state: finished, cycle: 1, revision: 1, delivery: [], is_analysis_report: true, analysis_report: sampleReport },
-    { id: "ST-RPT-CORRUPT", state: finished, cycle: 1, revision: 1, delivery: [], is_analysis_report: true },
-    { id: "ST-STRAY-META", state: finished, cycle: 1, revision: 1, delivery: [], analysis_report: sampleReport },
-    { id: "ST-REOPENED", state: { kind: "active" }, cycle: 2, revision: 2, delivery: [], is_analysis_report: true, analysis_report: sampleReport },
-    { id: "ST-FAILED", state: { kind: "closed", outcome: "failed", by: "agent" }, cycle: 1, revision: 1, delivery: [], is_analysis_report: true, analysis_report: sampleReport },
+    {
+      id: "ST-WAIT",
+      title: "Waiting item",
+      state: active,
+      cycle: 1,
+      revision: 1,
+      delivery: [],
+      source: "sig",
+      waits: ["decision", "queued"],
+      project_pending_next_session: true,
+      release_status: { decision_id: "dec_rel_old", outcome: "released", target_kind: "hub+web", version: "0.9.1" },
+    },
+    {
+      id: "ST-NOWAIT",
+      title: "Active without waits",
+      state: active,
+      cycle: 1,
+      revision: 1,
+      delivery: [],
+      source: "mcp",
+      waits: [],
+    },
   ]
+  // Even with an open decision present locally, ST-NOWAIT stays "run" unless Hub waits includes "decision";
+  // and even with empty settled() and no det, ST-WAIT gets projNext=true & rel from ItemView.
+  h.snapshot.decision = [
+    { id: "dec_open", ws: "ws", kind: "ask", item_id: "ST-NOWAIT", session_id: null, subject_type: "item", subject_id: "ST-NOWAIT", question: { kind: "raw", text: "?" }, draft: "", options: [], status: "open", created: 1, tier: "decide" },
+  ]
+  h.snapshot.session = [{ ...session("ses_1"), item_id: "ST-NOWAIT", status: "idle", queued: 0 }]
   s.start()
   await flush()
 
-  assert.equal(s.getItem("ST-ORD").isAnalysisReport, false)
-  assert.equal(s.isClosedReportItem(s.getItem("ST-ORD")), false)
+  const waitItem = s.getItem("ST-WAIT")
+  assert.equal(waitItem.st, "wait")
+  assert.equal(waitItem.awaitingDecision, true)
+  assert.equal(waitItem.hasQueued, true)
+  assert.equal(waitItem.projNext, true)
+  assert.equal(waitItem.source, "sig")
+  assert.equal(waitItem.rel?.outcome, "released")
+  assert.equal(waitItem.rel?.key, "dec_rel_old")
 
-  assert.equal(s.getItem("ST-RPT-VALID").isAnalysisReport, true)
-  assert.equal(s.isClosedReportItem(s.getItem("ST-RPT-VALID")), true)
-
-  assert.equal(s.getItem("ST-RPT-CORRUPT").isAnalysisReport, true)
-  assert.equal(s.isClosedReportItem(s.getItem("ST-RPT-CORRUPT")), true)
-
-  assert.equal(s.getItem("ST-STRAY-META").isAnalysisReport, false)
-  assert.equal(s.isClosedReportItem(s.getItem("ST-STRAY-META")), false)
-
-  assert.equal(s.getItem("ST-REOPENED").isAnalysisReport, true)
-  assert.equal(s.isClosedReportItem(s.getItem("ST-REOPENED")), false)
-
-  assert.equal(s.getItem("ST-FAILED").isAnalysisReport, true)
-  assert.equal(s.isClosedReportItem(s.getItem("ST-FAILED")), false)
+  const noWaitItem = s.getItem("ST-NOWAIT")
+  assert.equal(noWaitItem.st, "run")
+  assert.equal(noWaitItem.awaitingDecision, false)
+  assert.equal(noWaitItem.hasQueued, false)
+  assert.equal(noWaitItem.projNext, false, "unloaded det must never falsely imply projNext")
+  assert.equal(noWaitItem.source, "mcp")
+  assert.equal(noWaitItem.rel, undefined)
 })

@@ -247,6 +247,29 @@ pub fn other_account(store: &Store) -> Result<()> {
     })
 }
 
+pub fn bind_space_connection(
+    store: &Store,
+    space: Option<&str>,
+    conn_id: &str,
+    account_id: &str,
+    adapter: &str,
+) -> Result<()> {
+    store.write_locked(|c| {
+        c.execute(
+            "INSERT INTO connections(id, workspace_id, account_id, adapter, auth, status, created_by, created, updated)
+             VALUES(?1, 'default', ?2, ?3, 'none', 'ok', 'usr_dev', 1, 1)",
+            params![conn_id, account_id, adapter],
+        )?;
+        if let Some(space_id) = space {
+            c.execute(
+                "UPDATE spaces SET connection_id = ?1 WHERE id = ?2",
+                params![conn_id, space_id],
+            )?;
+        }
+        Ok(())
+    })
+}
+
 pub fn ts5_space(store: &Store) -> Result<()> {
     store.write_locked(|c| {
         c.execute_batch("INSERT INTO spaces(id,workspace_id,system_id,kind,external_id,name,created,updated) VALUES('ts5-space','default','test','group','ts5','TS5',1,1);

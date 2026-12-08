@@ -1,9 +1,9 @@
 import { useNativeShell } from "@/use-native-shell"
 import { lazyView } from "@/lazy"
-import { useEffect, useLayoutEffect, useState } from "react"
+import { useEffect, useState } from "react"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster, toast as notify } from "@/components/ui/toaster"
-import { CHAT_SIDEBAR_COOKIE_NAME, SIDEBAR_COOKIE_NAME, SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
+import { SIDEBAR_COOKIE_NAME, SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { Input } from "@/components/ui/input"
@@ -16,7 +16,7 @@ import { HubChooser, hubErrorText, HubLine, HubLostBanner, HubsDialog, HubsOffer
 import { readHubInfo } from "@/api/hub-management"
 import { st, useSession, useShellSelector, start, type Sess } from "@/store"
 import { lang, useT } from "@/i18n"
-import { useCommandShortcut, useRoute, getSheet, openSheet, replaceRoute } from "@/ui"
+import { useCommandShortcut, useRoute, getSheet, openSheet } from "@/ui"
 import { getRouteHash } from "@/route"
 import { Sidebar, MobileTabs, ShortcutsDialog } from "@/shell"
 import { SettingsFallback, SettingsFrame, SettingsSidebar, rememberNonSettingsHash, settingsCategoryCopy } from "@/settings-shell"
@@ -24,7 +24,7 @@ import { resolveSettingsCategory, type SettingsCatId } from "@/settings-nav"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { Trans } from "react-i18next"
 import { isChatRoute, navItemOf } from "@/nav"
-import { resolveLegacyHash } from "@/nav-redirects"
+import { parseInboxFocus } from "@/inbox-link"
 import { recordNavOpen } from "@/perf"
 const CommandPalette = lazyView(() => import("@/command-palette").then((m) => ({ default: m.CommandPalette })))
 const FeedView = lazyView(() => import("@/feed").then((m) => ({ default: m.FeedView })))
@@ -230,7 +230,7 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
   const root = a.split("?")[0]
   const label = isChatRoute(root) ? t("core:nav.chat")
     : root === "more" ? t("core:nav.mine")
-    : t("core:nav." + root, { defaultValue: root === "github" ? "GitHub" : "Steve" })
+    : t("core:nav." + root, { defaultValue: "Steve" })
   const pageTitle = root === "items" && b ? itemTitle ?? label
     : root === "projects" && b ? projectTitle ?? label
     : root === "sessions" && b ? session?.title ?? label : label
@@ -245,7 +245,7 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
   const list = others || intent === "add"
   if (pairing) return <Splash><PairClaim /></Splash>
   const bBase = b?.split("?")[0]
-  if (((a === "settings" && (bBase === "hub" || bBase === "devices")) || (a === "devices" && bBase === "hub")) && !signInPath && (hub === "missing" || (!ready && !!error))) return <HubOfflinePage />
+  if (a === "settings" && bBase === "devices" && !signInPath && (hub === "missing" || (!ready && !!error))) return <HubOfflinePage />
   if (hub === "missing") return (
     <Splash>{title(t("shell:app.connectTitle"))}<HubsOffer className="max-w-xs" /><HubChooser down className="max-w-xs" /></Splash>
   )
@@ -301,7 +301,6 @@ function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: st
         sub={d}
         scope="mine"
         baseHref="#/settings/myconn"
-        embedded
         title={copy.label}
         subtitle={copy.sub}
         wsScope={wsName}
@@ -315,8 +314,8 @@ function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: st
     )
   }
   if (cat === "connections") {
-    if (seg1 === "accounts") return <AccountsRoute route={rawHash} id={seg2} sub={seg3} embedded />
-    if (seg1 === "github") return <GitHubView repo={seg2} embedded />
+    if (seg1 === "accounts") return <AccountsRoute route={rawHash} id={seg2} sub={seg3} />
+    if (seg1 === "github") return <GitHubView repo={seg2} />
     return (
       // Pass raw `c`/`d` so IntegrationsRoute preserves query parameters such as `?focus=calendar`.
       <IntegrationsRoute
@@ -324,7 +323,6 @@ function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: st
         sub={d}
         scope="shared"
         baseHref="#/settings/connections"
-        embedded
         title={copy.label}
         subtitle={copy.sub}
         paneId="connections"
@@ -343,16 +341,16 @@ function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: st
   if (cat === "caps") {
     return (
       <SettingsFrame title={copy.label} sub={copy.sub} paneId="caps">
-        <CapabilitiesView tab={seg1} embedded />
+        <CapabilitiesView tab={seg1} />
       </SettingsFrame>
     )
   }
   if (cat === "vault") {
     const itemId = seg1 && seg1 !== "items" ? seg1 : undefined
-    if (itemId) return <VaultRoute id={itemId} embedded />
+    if (itemId) return <VaultRoute id={itemId} />
     return (
       <SettingsFrame title={copy.label} sub={copy.sub} paneId="vault">
-        <VaultRoute embedded />
+        <VaultRoute />
       </SettingsFrame>
     )
   }
@@ -387,24 +385,19 @@ function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: s
   const owner = useShellSelector(() => st.owner)
   const isDesktop = !useIsMobile()
   const rawHash = getRouteHash() || (location.hash || "#/")
-  const legacyTarget = resolveLegacyHash(rawHash, { hubAdmin: owner })
-  useLayoutEffect(() => {
-    if (legacyTarget) replaceRoute(legacyTarget)
-  }, [legacyTarget])
   const routeRoot = a.split("?")[0]
-  const inSettings = !legacyTarget && routeRoot === "settings"
+  const inSettings = routeRoot === "settings"
   useEffect(() => {
-    if (!legacyTarget && routeRoot !== "settings") rememberNonSettingsHash(rawHash)
-  }, [legacyTarget, routeRoot, rawHash])
+    if (routeRoot !== "settings") rememberNonSettingsHash(rawHash)
+  }, [routeRoot, rawHash])
   const navPath = a === "contacts" && b === "me" ? "#/contacts/me" : "#/" + a
-  const navKey = legacyTarget ? null : navItemOf(navPath)
+  const navKey = navItemOf(navPath)
   useEffect(() => { if (navKey) recordNavOpen(navPath) }, [navKey]) // eslint-disable-line react-hooks/exhaustive-deps
-  if (legacyTarget) return null
   const resolvedSettings = inSettings ? resolveSettingsCategory(b, { hubAdmin: owner, isDesktop }) : null
   const activeSettingsCat: SettingsCatId | null = resolvedSettings?.kind === "ok" ? resolvedSettings.spec.id : null
   const nonChatView =
     a.split("?")[0] === "feed" ? <FeedView workspace={workspace} filter={new URLSearchParams(a.split("?")[1]).get("kind") ?? ""} /> :
-    a === "inbox" ? <InboxView /> :
+    a.split("?")[0] === "inbox" ? <InboxView focusDecisionId={parseInboxFocus(a.split("?")[1])} /> :
     a.split("?")[0] === "todos" ? (b ? <TodoRoute key={b} id={b} /> : <TodosView query={a.split("?")[1]} />) :
     a.split("?")[0] === "calendar" ? <CalendarView query={(b === "e" ? c ?? "" : a).split("?")[1]} event={b === "e" && c ? decodeURIComponent(c.split("?")[0]) : undefined} /> :
     a === "items" ? (b ? <ItemView key={b} id={b} /> : <ItemsView />) :
@@ -435,10 +428,10 @@ function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: s
     : `${a.split("?")[0]}/${b?.split("?")[0] ?? ""}/${c?.split("?")[0] ?? ""}/${d?.split("?")[0] ?? ""}`
   return (
     <TooltipProvider delay={400}>
-      {/* Chat defaults collapsed via sidebar_state_chat so the todos pane + chat stay roomy; other pages default
-       * expanded via sidebar_state; Settings locks expanded without overwriting either cookie. */}
+      {/* Chat defaults collapsed in memory only (reset on reload/re-entry); other pages persist via
+       * sidebar_state; Settings locks expanded without overwriting sidebar_state. */}
       <SidebarProvider
-        cookieName={inChat ? CHAT_SIDEBAR_COOKIE_NAME : SIDEBAR_COOKIE_NAME}
+        cookieName={inChat ? null : SIDEBAR_COOKIE_NAME}
         defaultOpen={!inChat}
         open={inSettings ? true : undefined}
         className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]"

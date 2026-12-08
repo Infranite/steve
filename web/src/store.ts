@@ -11,7 +11,7 @@ import { isCancelledError, useQuery } from "@tanstack/react-query"
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react"
 import { toast as notify, type ToastOptions } from "./components/ui/toaster"
 import { promptNeedle, withDecisionNotes } from "./decision-notes"
-import { OPTION_IDS, canUndoDecisionAnswer, optionKey } from "./decision-options"
+import { AMBIGUOUS_NAMESAKE_REASON, OPTION_IDS, canUndoDecisionAnswer, isAmbiguousNamesakeExpired, optionKey } from "./decision-options"
 import { blockSlots, type FeedRow } from "./feed-order"
 import { api, setPageWorkspace, stream, Unauthenticated, BotPlacementError, type OfferActionReq, type Shell, type ConversationMessage, type RItemDetail, type RBot, type RExecutionSurface, type RProject, type Proposal, type LocalSession, type HubEvent, type RNotice, type RRuntime, type RDevice, type DecisionAnswer } from "./api"
 import { cue } from "./bus"
@@ -24,12 +24,11 @@ import type { Cite } from "./api/knowledge"
 import { nextNoticeSeen, reconcileReadNotificationsAck, reconcileReadNotificationsError, sameNoticeScope, scopeOfShell, type NoticeCursorScope } from "./notify-cursor"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
-import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemAnalysisReport, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, UserTimezone, ViewKind } from "./gen"
+import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemReleaseStatus, ItemSourceKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadSupplementSummary, UserTimezone, ViewKind } from "./gen"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, clearAllSpaceLive, setSpaceLive, spaceLive, updateChat } from "./data/live"
 import { EMPTY_SPACE_LIVE, SPACE_LIVE_CLEAR_DELAY_MS, isChannelLiveSpace, reduceSpaceLiveState } from "./channels/live-state"
 import { itemDisplayStatusOf, itemState } from "./item-state"
-import { isClosedAnalysisReport } from "./analysis-report"
 
 /* ───────── view types (from the prototype) ───────── */
 export type Sess = { id: string; n: number; item: string | null; b: string | null; h?: string; harness?: string; nativeId?: string | null; cwd?: string; m?: string; reasoningEffort?: ReasoningEffort | null; effortMapping?: EffortMapping | null; contextKnown?: boolean; /** the context in tokens, as the harness reported it: used and the window's size */ ctxUsed?: number; ctxSize?: number; st: "run" | "wait" | "idle" | "ended"; title: string; dur: string; ctx: number; src: string; up: string; /** status updated (ms), not execution activity */ at?: number; from?: string | null; fork?: { s: string; at: number }; queue: RQueued[]; ro?: boolean; device: string; node?: string; queued: number; busy: boolean; /** its next turn waits for room on its device */ room?: SessionWaiting | null
@@ -58,11 +57,13 @@ export type Rel = { tone: "run" | "fail" | "ok"; text: string; /** the Hub's out
 export type Out = [string, string, string | null, string, number?, ("record" | "result")?, (string | null)?]
 export type PlanRound = { n: number; steps: [string, number][]; end: "done" | "replaced"; at: string }
 export type Item = {
-  id: string; t: string; b: string; st: "prop" | "run" | "wait" | "pause" | "done" | "drop" | "block" | "fail"; phase?: ItemView["state"]["kind"]; cycle?: number; deps?: string[]; src: [string, string]; ws: string; project: string | null; up: string; star?: boolean; acc: string
+  id: string; t: string; b: string; st: "prop" | "run" | "wait" | "pause" | "done" | "drop" | "block" | "fail"; phase?: ItemView["state"]["kind"]; cycle?: number; deps?: string[]; source: ItemSourceKind; src: [string, ItemSourceKind]; ws: string; project: string | null; up: string; star?: boolean; acc: string
   /** the design gate (Q1): a delivery waits for the owner to confirm the design; off unless the owner turned it on */
   designGate?: boolean
   /** true when title was produced deterministically by fallback and should be renamed (#671) */
   titleFallback?: boolean
+  awaitingDecision: boolean
+  hasQueued: boolean
   queued?: number
   goals: string[]; goalTrust?: { hasUntrusted: boolean; editableText: string; untrustedContext: string }; progress: string; planDone?: number; planTotal?: number; plan?: [string, number][]; rounds: PlanRound[]; wait?: Wait; waits: Wait[]; ss: string[]; tl: any[]; outs: Out[]; anns: RAnnotation[]; q: RQueued[]; qs: string | null; parent?: { item?: string; s?: string; at?: number } | null
   due?: string; pri?: "high" | "medium" | "low"; arch?: boolean; snooze?: string; snoozeUntil?: number; tags?: string[]; branch: string | null; /** the item works on a branch of its own (the Hub knows one, whether or not its name is loaded) */ hasBranch?: boolean; cwd: string | null; projNext?: boolean; detail: boolean; dependents: string[]; created: number; updated: number
@@ -73,9 +74,10 @@ export type Item = {
   dispatching?: boolean
   waitingSubtasks?: boolean
   placement?: PlacementExplanation
-  isAnalysisReport: boolean
-  analysisReport?: ItemAnalysisReport
   thread?: { follow: boolean; origin_msg: string } | null
+  originView?: import("./gen").ItemOriginView | null
+  digestRollup?: import("./gen").DigestRollup | null
+  digestBatch?: import("./gen").DigestBatchSummary | null
 }
 export type Tag = { id: string; name: string; cat: string; desc: string; by: "Steve" | "user"; created: string }
 export type ExecutionSurface = RExecutionSurface
@@ -88,6 +90,7 @@ export type Msg = { id?: string; clientId?: string; k: "me" | "steve" | "thinkin
   /* thread routing (§3.4, §5.2): the offer under an answer, ask options, a user message waiting in the
    * queue, the message this one answers or quotes, flow-back from an item, a research cut off by a restart */
   offers?: Offer[]; batchItems?: string[]; ask?: { options: string[] }; queued?: { run?: string | null }; replyTo?: string; origin?: string; answer?: string
+  refs?: ThreadRef[]; cycleReopens?: ThreadCycleReopen[]; cancelledRoutes?: ThreadCancelledRoute[]; supplementSummaries?: ThreadSupplementSummary[]
   /* said while Steve was on a turn: waits in the queue above the composer (editable, withdrawable) until the turn ends;
    * `stopped`: a reply the user stopped */
   held?: boolean; stopped?: boolean
@@ -322,7 +325,7 @@ export const defaultColor = (id: string) => AVATAR_COLORS[hash(id) % AVATAR_COLO
 export const defaultRound = (id: string) => DEFAULT_AVATAR_ROUNDS[(hash(id) >>> 3) % DEFAULT_AVATAR_ROUNDS.length]
 
 /** what Steve's own tools are called; one Steve has no word for goes by its name */
-export const STEVE_TOOL: Record<string, string> = live(["steve_contacts","steve_github_read","steve_mail_read","steve_matters","steve_tools_search","steve_tool_call","steve_person_holdings","steve_digest_batch","steve_digest_read","steve_digest_chunk","steve_digest_finish","steve_digest_control","steve_digest_report","steve_matters_search","steve_matter_read","steve_todo_list","steve_todo_add","steve_todo_update","steve_todo_complete", "steve_update", "steve_ask", "steve_request_approval", "steve_deliver", "steve_deliver_file", "steve_workflow_run", "steve_publish", "steve_lane_status", "steve_item_read", "steve_items_search", "steve_item_dependencies", "steve_knowledge_search", "steve_knowledge_read", "steve_knowledge_get", "steve_debug", "steve_devices", "steve_reply_source", "steve_event_get", "steve_sessions_list", "steve_remember", "steve_memory_list", "steve_memory_tidy", "steve_note", "steve_whois", "steve_contacts_find", "steve_contacts_search", "steve_contact_get", "steve_contacts_remember", "steve_im_read", "steve_mail_thread", "steve_mail_attachment", "steve_mail_draft", "steve_mail_send", "steve_github_status", "steve_github_ci_log", "steve_github_comment", "steve_github_open_pr", "steve_github_open_issue", "steve_secret_list", "steve_secret_use", "steve_steward_propose", "steve_upgrade"] as const, (k) => t(`core:steveTool.${k}`))
+export const STEVE_TOOL: Record<string, string> = live(["steve_contacts","steve_github_read","steve_mail_read","steve_matters","steve_tools_search","steve_tool_call","steve_person_holdings","steve_digest_batch","steve_digest_read","steve_digest_chunk","steve_digest_finish","steve_digest_control","steve_digest_report","steve_matters_search","steve_matter_read","steve_todo_list","steve_todo_add","steve_todo_update","steve_todo_complete", "steve_update", "steve_ask", "steve_request_approval", "steve_deliver", "steve_deliver_file", "steve_workflow_run", "steve_publish", "steve_lane_status", "steve_item_read", "steve_items_search", "steve_item_dependencies", "steve_knowledge_search", "steve_knowledge_read", "steve_knowledge_get", "steve_debug", "steve_devices", "steve_project_bind_propose", "steve_reply_source", "steve_event_get", "steve_sessions_list", "steve_remember", "steve_memory_list", "steve_memory_tidy", "steve_note", "steve_whois", "steve_contacts_find", "steve_contacts_search", "steve_contact_get", "steve_contacts_remember", "steve_im_read", "steve_mail_thread", "steve_mail_attachment", "steve_mail_draft", "steve_mail_send", "steve_github_status", "steve_github_ci_log", "steve_github_comment", "steve_github_open_pr", "steve_github_open_issue", "steve_secret_list", "steve_secret_use", "steve_steward_propose", "steve_upgrade"] as const, (k) => t(`core:steveTool.${k}`))
 /** Unfolded device evidence; the general conversation view intentionally has coarser states. */
 export const deviceWorkEvidence = () => ({ loaded: !!viewsCursor(), sessions: sessionViews(), decisions: openDecisions() })
 export function deviceDecision(id: string) {
@@ -397,7 +400,7 @@ function orphanOf(d: DecisionView): Orphan {
   const cached = orphansByView.get(d)
   if (cached) return cached
   const s = d.session_id ? sessionView(d.session_id) : undefined, w = waitOf(d)
-  const i = { id: "", t: s?.title || t("core:orphan.title"), b: s?.bot_id ?? d.requested_by, st: "wait", waits: [w], wait: w, ss: s ? [s.id] : [], tags: [], deps: [], tl: [], outs: [], anns: [], q: [], goals: [], rounds: [], now: "", src: [t("core:orphan.source"), "session"], ws: "—", project: null, up: "", acc: ACC.inherit, branch: null, cwd: null, detail: false, dependents: [], created: d.created, updated: d.created } as unknown as Item
+  const i = { id: "", t: s?.title || t("core:orphan.title"), b: s?.bot_id ?? d.requested_by, st: "wait", awaitingDecision: true, hasQueued: false, waits: [w], wait: w, ss: s ? [s.id] : [], tags: [], deps: [], tl: [], outs: [], anns: [], q: [], goals: [], rounds: [], now: "", source: "chat" as ItemSourceKind, src: [t("core:orphan.source"), "chat"] as [string, ItemSourceKind], ws: "—", project: null, up: "", acc: ACC.inherit, branch: null, cwd: null, projNext: false, detail: false, dependents: [], created: d.created, updated: d.created } as unknown as Item
   const card = { i, w }; orphansByView.set(d, card); return card
 }
 /* what was chosen on a module card (signals, flows, vault, connections); a flow_step choice is its own label */
@@ -405,60 +408,55 @@ const MODULE_CHOICE_SUBJECTS = new Set(["signal", "flow_step", "flow_run", "secr
 const MODULE_CHOICE: Record<string, string> = live(["done", "to_item", "retry", "drop", "continue_once", "stop", "once", "grant_1h", "grant_8h", "grant_24h", "deny", "pause", "reauth", "send", "no"] as const, (k) => t(`core:moduleChoice.${k}`))
 /** an option's label: the label of a module's option id (decision-options.ts), else the option itself, already words */
 export const optionLabel = (subject: string, option: string) => { const k = optionKey(subject, option); return k ? t(k as "core:option.chan_message.done") : option }
-/** an approved release's outcome; undefined for anything else (and for approvals recorded before outcomes existed) */
-export function relOf(d: { kind: string; subject_type: string; status: string; result?: unknown }): Rel | undefined {
-  const r = resultOf(d)
-  if (d.kind !== "approve" || d.subject_type !== "release" || d.status !== "resolved" || !r.approved) return undefined
-  switch (r.outcome) {
-    case "releasing": return { tone: "run", outcome: "releasing", text: t("core:rel.releasing") }
-    case "not_released": return { tone: "fail", outcome: "not_released", text: r.reason ? t("core:rel.notReleasedWhy", { why: r.reason }) : t("core:rel.notReleased") }
+/** Format a typed Hub release status for UI display (pure presentation). */
+export function formatReleaseStatus(status: ItemReleaseStatus): Rel {
+  switch (status.outcome) {
+    case "releasing":
+      return { tone: "run", outcome: "releasing", text: t("core:rel.releasing"), key: status.decision_id }
+    case "not_released":
+      return {
+        tone: "fail",
+        outcome: "not_released",
+        text: status.reason ? t("core:rel.notReleasedWhy", { why: status.reason }) : t("core:rel.notReleased"),
+        key: status.decision_id,
+      }
     case "failed": {
-      const why = [r.reason, r.note].filter(Boolean).join(t("core:rel.sep")), hubOnly = r.hub_ok && !r.web_ok
-      return { tone: "fail", outcome: "failed", text: hubOnly ? (why ? t("core:rel.hubOnlyWhy", { why }) : t("core:rel.hubOnly")) : why ? t("core:rel.failedWhy", { why }) : t("core:rel.failed") }
+      const why = [status.reason, status.note].filter(Boolean).join(t("core:rel.sep"))
+      return {
+        tone: "fail",
+        outcome: "failed",
+        text: status.hub_only
+          ? (why ? t("core:rel.hubOnlyWhy", { why }) : t("core:rel.hubOnly"))
+          : (why ? t("core:rel.failedWhy", { why }) : t("core:rel.failed")),
+        key: status.decision_id,
+      }
     }
     case "released": {
-      const what = t(r.kind === "web" ? "core:rel.releasedWeb" : r.kind === "hub+web" ? "core:rel.releasedBoth" : "core:rel.released")
-      return { tone: "ok", outcome: "released", text: r.version ? t("core:rel.withVersion", { what, version: r.version }) : what }
+      const what = t(
+        status.target_kind === "web"
+          ? "core:rel.releasedWeb"
+          : status.target_kind === "hub+web"
+            ? "core:rel.releasedBoth"
+            : "core:rel.released",
+      )
+      return {
+        tone: "ok",
+        outcome: "released",
+        text: status.version ? t("core:rel.withVersion", { what, version: status.version }) : what,
+        key: status.decision_id,
+      }
     }
   }
-  return undefined
 }
-/** The item's latest release decision, from the current projection and any older item history. */
-function itemRel(id: string, details: DecisionView[] = []): Rel | undefined {
-  const history = settled()
-  if (history !== releaseHistory) {
-    releaseHistory = history
-    releases = new Map()
-    for (const d of history) {
-      if (!d.item_id || !isRelease(d)) continue
-      const previous = releases.get(d.item_id)
-      if (!previous || d.created > previous.created) releases.set(d.item_id, d)
-    }
-  }
-  let last = releases.get(id)
-  for (const d of details) {
-    if (isRelease(d) && (!last || d.created > last.created)) last = d
-  }
-  const r = last && relOf(last)
-  return r && { ...r, key: last!.id }
+/** Single settled decision's release outcome for toast and Inbox Done rows; item cards read `Item.rel` from `ItemView.release_status`. */
+export function relOf(d: { release_status?: ItemReleaseStatus | null }): Rel | undefined {
+  return d.release_status ? formatReleaseStatus(d.release_status) : undefined
 }
-const isRelease = (d: DecisionView) => d.kind === "approve" && d.subject_type === "release"
-let releaseHistory: DecisionView[] | undefined, releases = new Map<string, DecisionView>()
 /* ── alerts that are over ──
- * a failure asks for attention only while it is current: a later release took its place (only the newest counts), the item
- * went on or finished, or you closed it. Closed ones are remembered by the Hub in `thread_notices` (returned in
- * `shell.dismissedAlerts`), so a refresh or another device does not bring them back.
- * The failure itself stays in the item's timeline and in the notifications. */
+ * closed alerts are remembered by the Hub in `thread_notices` (returned in `shell.dismissedAlerts`),
+ * so `ItemView.release_status` clears on dismissal and panel fail-lines stay closed across devices. */
 export function alertClosed(key?: string) {
   return !!key && st.dismissedAlerts.includes(key)
-}
-/** the failed release still worth showing on the item, or undefined */
-function liveRel(i: ItemView, r?: Rel): Rel | undefined {
-  if (r?.tone !== "fail") return r
-  if (i.state.kind === "closed" || alertClosed(r.key)) return undefined
-  /* closed from the notifications: the item's newest release notice (they come newest first) */
-  const n = noticeList().find((x) => x.item_id === i.id && x.kind === "release")
-  return n?.level === "fail" && n.closed ? undefined : r
 }
 /** close alerts by hand: decision ids, notification ids or their lines in the conversation */
 export function closeAlerts(keys: string[]) {
@@ -483,9 +481,13 @@ export async function closeRel(i: Item) {
 function choiceLabel(d: DecisionView) {
   const r = resultOf(d)
   if (r.dismissed) return t("core:choice.dismissed")
-  if (d.status === "expired") return String(r.superseded ?? (r.dropped ? t("core:choice.itemDropped") : r.reassigned ? t("core:choice.reassigned") : t("core:choice.expired")))
+  if (d.status === "expired") {
+    if (r.reason === AMBIGUOUS_NAMESAKE_REASON) return t("people:pending.expiredAmbiguous")
+    return String(r.superseded ?? (r.dropped ? t("core:choice.itemDropped") : r.reassigned ? t("core:choice.reassigned") : t("core:choice.expired")))
+  }
   if (d.kind === "accept") return r.choice === "pass" ? t("core:choice.pass") : t("core:choice.rework", { text: r.text ?? "" })
-  if (d.subject_type === "space") return (r.choice ?? r.answer) === "mute" ? t("core:choice.mute") : t("core:choice.setup")
+  if (d.subject_type === "space") return (r.choice ?? r.answer) === "record_only" ? t("channels:ruleSuggestion.recordOnly") : t("channels:ruleSuggestion.keep")
+  if (d.subject_type === "unpushed_commits" && r.choice === "discard" && r.text) return t("core:choice.unpushedDiscard", { text: r.text })
   if (optionKey(d.subject_type, r.choice)) return optionLabel(d.subject_type, r.choice)
   if (d.subject_type === "no_executor") {
     if (r.choice === "later") return t("core:choice.noExecutorLater")
@@ -496,8 +498,15 @@ function choiceLabel(d: DecisionView) {
   if (d.subject_type === "party_merge") return r.choice === "merge" ? t("core:choice.merge") : t("core:choice.notSame")
   if (d.kind === "confirm") return r.choice === "yes" ? t("core:choice.confirmYes") : t("core:choice.confirmNo")
   if (d.kind === "propose") {
-    if (r.choice === "set_record") return t("core:choice.botNoticeSetRecord")
-    if (r.choice === "set_item") return t("core:choice.botNoticeSetItem")
+    if (d.subject_type === "item_proposal") {
+      if (r.choice === "create") return t("core:choice.itemProposalCreate")
+      if (r.choice === "dismiss") return t("core:choice.proposeNo")
+      const extras = d.question.kind === "key" && d.question.template.code === "item_proposal"
+        ? d.question.template.extra_options
+        : undefined
+      const matched = extras?.find((o) => o.id === r.choice)
+      return matched ? matched.label : String(r.choice ?? t("core:choice.handled"))
+    }
     return r.choice === "yes" ? t("core:choice.proposeYes") : t("core:choice.proposeNo")
   }
   if (MODULE_CHOICE_SUBJECTS.has(d.subject_type)) return MODULE_CHOICE[r.choice] ?? String(r.choice ?? t("core:choice.handled"))
@@ -577,7 +586,7 @@ function itemStatus(item: ItemView) {
     case "active":
     case "closing":
       if (item.waits?.includes("prerequisite")) return "block"
-      return decisionsForItem(item.id).length ? "wait" : "run"
+      return item.waits?.includes("decision") ? "wait" : "run"
   }
 }
 
@@ -617,28 +626,26 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
       }
     : undefined
   return {
-    id: i.id, t: i.title, b: i.bot_id ?? "", get st() { return itemStatus(i) }, phase: i.state.kind, cycle: i.cycle, deps: i.deps ?? [], src: det?.source ?? [i.source, i.source], get ws() { return st.projects.find((p) => p.id === i.project_id)?.name ?? "—" }, project: i.project_id ?? null, get up() { return tm(i.updated) }, star: !!i.star, get acc() { return ACC[i.accept_mode ?? "inherit"] ?? ACC.inherit }, designGate: !!i.design_gate, titleFallback: !!i.title_fallback,
+    id: i.id, t: i.title, b: i.bot_id ?? "", get st() { return itemStatus(i) }, phase: i.state.kind, cycle: i.cycle, deps: i.deps ?? [], source: i.source, src: [det?.source?.[0] ?? i.source, i.source], get ws() { return st.projects.find((p) => p.id === i.project_id)?.name ?? "—" }, project: i.project_id ?? null, get up() { return tm(i.updated) }, star: !!i.star, get acc() { return ACC[i.accept_mode ?? "inherit"] ?? ACC.inherit }, designGate: !!i.design_gate, titleFallback: !!i.title_fallback,
     goals: det?.goalsList.map((g) => g.text) ?? [], goalTrust, progress: det?.timeline.findLast((entry) => entry.kind === "progress")?.text ?? "", plan: det?.plan.length ? steps(det.plan) : undefined, planDone: i.plan_done, planTotal: i.plan_total,
     rounds: (det?.planRounds ?? []).map((r) => ({ n: r.round, steps: steps(r.steps), end: r.end, at: tm(r.created) })),
     dependencyWait: det?.dependency_wait,
     dispatch: det?.dispatch,
+    awaitingDecision: !!i.waits?.includes("decision"),
     dispatching: !!i.waits?.includes("dispatching"),
+    hasQueued: !!i.waits?.includes("queued"),
     waitingSubtasks: !!i.waits?.includes("workflow"),
     placement: i.placement,
-    isAnalysisReport: !!i.is_analysis_report,
-    analysisReport: i.analysis_report,
     get wait() { const d = decisionsForItem(i.id)[0]; return d ? waitOf(d) : undefined },
     get waits() { return itemWork(i.id).decisions.map(waitOf) }, get ss() { return ss().map((s) => s.id) }, tl, outs: det ? det.artifacts.map((a): Out => [a.kind, a.title, a.location, a.id, a.created, det.artifactRoles?.[a.id] as Out[5], a.delivery_id]) : [], anns: det?.annotations ?? [],
     get queued() { return itemWork(i.id).queued }, get q() { const a = act(); return a ? sessOf(a).queue : emptyQueue }, get qs() { return act()?.id ?? null },
     parent: i.parent?.item || i.parent?.session ? { item: i.parent.item ?? undefined, s: i.parent.session ?? undefined, at: i.parent.at ?? undefined } : null, due: i.due ?? undefined, pri: (i.priority as Item["pri"]) ?? "medium", arch: i.archived, get snooze() { return snooze()?.label }, get snoozeUntil() { return snooze()?.until }, tags: i.tags,
-    /* the hub clears cwd when the project changes; a session still running then is in the old directory */
-    branch: det?.branch ?? null, hasBranch: !!i.has_branch, cwd: det?.cwd ?? null, get projNext() { return !det?.cwd && !!act() }, detail: !!det, dependents: det?.dependents ?? [], created: i.created, updated: i.updated,
+    branch: det?.branch ?? null, hasBranch: !!i.has_branch, cwd: det?.cwd ?? null, projNext: !!i.project_pending_next_session, detail: !!det, dependents: det?.dependents ?? [], created: i.created, updated: i.updated,
     thread: det?.thread ?? null,
-    /* an open release card wins (it is the newest); a settled one says what happened */
-    get rel() {
-      if (decisionsForItem(i.id).some((d) => d.subject_type === "release")) return undefined
-      return liveRel(i, itemRel(i.id, det?.decisions))
-    },
+    originView: det?.origin_view ?? null,
+    digestRollup: det?.digest_rollup ?? null,
+    digestBatch: det?.digest_batch ?? null,
+    get rel() { return i.release_status ? formatReleaseStatus(i.release_status) : undefined },
   }
 }
 /* A rerun keeps the question's origin: replies already on screen cannot finish its new draft. */
@@ -656,7 +663,11 @@ export function msgOf(m: ConversationMessage): Msg {
     offers: Array.isArray(x.offers) && x.offers.length ? x.offers : undefined, batchItems: Array.isArray(x.batch_items) ? x.batch_items : undefined, ask: x.ask ?? undefined, queued: x.queued ?? undefined, replyTo: x.reply_to ?? undefined, origin: x.origin ?? undefined, answer: x.answer ?? undefined,
     update: x.update ?? undefined, updates: Array.isArray(x.updates) ? x.updates : undefined, rerun: x.rerun ?? undefined,
     card: x.card?.item ? x.card : undefined, cardOnly: !!x.card_only, wasCard: !!x.was_card,
-    a2ui: x.a2ui && typeof x.a2ui === "object" ? x.a2ui : undefined, a2uiAction: x.a2ui_action?.name ? x.a2ui_action : undefined }
+    a2ui: x.a2ui && typeof x.a2ui === "object" ? x.a2ui : undefined, a2uiAction: x.a2ui_action?.name ? x.a2ui_action : undefined,
+    refs: Array.isArray(x.refs) && x.refs.length ? x.refs : undefined,
+    cycleReopens: Array.isArray(x.cycle_reopens) && x.cycle_reopens.length ? x.cycle_reopens : undefined,
+    cancelledRoutes: Array.isArray(x.cancelled_routes) && x.cancelled_routes.length ? x.cancelled_routes : undefined,
+    supplementSummaries: Array.isArray(x.supplement_summaries) && x.supplement_summaries.length ? x.supplement_summaries : undefined }
 }
 const messages = new WeakMap<MessageView, Msg>()
 export function msgOfView(view: MessageView): Msg {
@@ -1259,11 +1270,12 @@ export function useItemRuntime(id: string) {
 export const nextItemNumber = () => 1 + Math.max(0, ...itemViews().filter((v) => v.id.startsWith(st.prefix + "-")).map((v) => v.no))
 export const pending = () => getItems().filter((i) => (i.st === "wait" || i.st === "prop" || !!i.wait) && !!i.wait && !i.snooze && !i.arch)
 const itemOfDecision = (d: DecisionView) => d.item_id ? getItem(d.item_id) : undefined
-const cardFrom = (d: DecisionView, i = itemOfDecision(d)): Orphan => i ? { i, w: waitOf(d) } : orphanOf(d)
+/** Build the `{ i, w }` card input for one decision, shared by `pendingCards` (`inbox.tsx`) and the chat right rail. */
+export const decisionCard = (d: DecisionView, i = itemOfDecision(d)): Orphan => i ? { i, w: waitOf(d) } : orphanOf(d)
 export const orphans = (): Orphan[] => openDecisions().filter((d) => !itemOfDecision(d)).map(orphanOf)
 const allCards = (decisions = openDecisions()): Orphan[] => decisions.flatMap((d) => {
   const i = itemOfDecision(d)
-  return i?.arch || i?.snooze ? [] : [cardFrom(d, i)]
+  return i?.arch || i?.snooze ? [] : [decisionCard(d, i)]
 })
 /** a memory to confirm: it blocks nothing, so it is counted on one line of 待处理, not shown as a card */
 export const isMemCard = (w: Wait) => w.type === "confirm" && w.subject === "mem"
@@ -1271,6 +1283,18 @@ export const isMemCard = (w: Wait) => w.type === "confirm" && w.subject === "mem
 export const pendingCards = (decisions?: DecisionView[]): Orphan[] => allCards(decisions).filter((c) => !isMemCard(c.w))
 /** the open cards that ask you (tier `decide`): what the badge counts and what reminds you */
 export const decideCards = (views = openDecisions()): Orphan[] => pendingCards(views).filter((c) => c.w.tier === "decide")
+/** Open non-memory decision cards attached to `item`, with `preferDecisionId` placed first when present. */
+export const itemDecisionCards = (
+  item: Item,
+  decisions: readonly DecisionView[],
+  preferDecisionId?: string | null,
+): Orphan[] => {
+  const matched = decisions.filter((d) => d.status === "open" && d.item_id === item.id)
+  const ordered = preferDecisionId
+    ? [...matched.filter((d) => d.id === preferDecisionId), ...matched.filter((d) => d.id !== preferDecisionId)]
+    : matched
+  return ordered.map((d) => decisionCard(d, item)).filter((c) => !isMemCard(c.w))
+}
 export const decisionBadgeCount = () => {
   const now = Date.now()
   return openDecisions().filter((d) => {
@@ -1283,12 +1307,12 @@ export const useDecisionBadgeCount = () => useSyncExternalStore(onDecisionBadge,
 /** the memories waiting to be confirmed (their batch page is 知识 › 待确认) */
 export const memCards = (decisions?: DecisionView[]): Orphan[] => allCards(decisions).filter((c) => isMemCard(c.w))
 /** the open cards a session is waiting on, with or without an item */
-export const sessionCards = (sid: string): Orphan[] => decisionsForSession(sid).map((d) => cardFrom(d))
+export const sessionCards = (sid: string): Orphan[] => decisionsForSession(sid).map((d) => decisionCard(d))
 /** "" is the stand-in id of a card without an item */
 function cardOf(id: string, decision?: string): { i?: Item; w?: Wait } {
   if (decision) {
     const d = decisionView(decision)
-    return d?.status === "open" ? cardFrom(d) : {}
+    return d?.status === "open" ? decisionCard(d) : {}
   }
   const i = it(id)
   return { i, w: i?.wait }
@@ -1355,15 +1379,15 @@ export const depsOpen = (i: Item) => (i.deps || []).filter((d) => getItem(d)?.st
 /** how long the conversation keeps talking to an item after the last message sent to it (§5.3) */
 const FOCUS_MS = 10 * 60_000
 /** `clientId`: the send idempotency key (the composer's draft keeps one across retries; a button sends a new one) */
-export async function chatSend(v: string, files: string[] = [], refs: RFile[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], clientId = newClientId()) {
+export async function chatSend(v: string, files: string[] = [], refs: RFile[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], clientId = newClientId(), itemRefs: ThreadRef[] = []) {
   /* Only an explicit quote or focus selects an item. A textual reference never starts a focus. */
   const quoted = st.quote ? chatMessage(st.quote) : undefined
   const focus = focusItem() ?? undefined
   const item = quoted?.item ?? (quoted ? undefined : focus)
-  const to = { item, reply_to: quoted?.id, client_id: clientId }
+  const to = { item, reply_to: quoted?.id, client_id: clientId, refs: itemRefs.length ? itemRefs : undefined }
   st.quote = null
   st.focus = item && !closedSt(it(item)?.st) ? { item, until: Date.now() + FOCUS_MS } : null
-  const sending: Msg = { clientId, k: "me", t: v, files: refs, replyTo: to.reply_to, held: chatBusy() }
+  const sending: Msg = { clientId, k: "me", t: v, files: refs, refs: itemRefs.length ? itemRefs : undefined, replyTo: to.reply_to, held: chatBusy() }
   const scope = scopeKey()
   updateChat({ sending: [...chatLive().sending, sending] })
   emit()
@@ -1529,7 +1553,7 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
   flow_run: ["retry", "drop", "continue_once", "stop"],
   secret_use: ["once", "grant_1h", "grant_8h", "grant_24h", "deny"],
   connection: ["pause"],
-  space: ["open", "mute"],
+  space: ["record_only", "keep"],
   mem: ["yes", "no"],
   party_merge: ["merge", "not_same"],
   release: ["no"],
@@ -1537,9 +1561,19 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
   health_alert: ["reclaim_disk", "recheck", "dismiss"],
   chan_message: OPTION_IDS.chan_message,
   wf_run: OPTION_IDS.wf_run,
+  project_node_access_alert: OPTION_IDS.project_node_access_alert,
+  project_node_binding_proposal: OPTION_IDS.project_node_binding_proposal,
+  unpushed_commits: OPTION_IDS.unpushed_commits,
 }
 const DECIDED_ANY = ["pass", "rework", "yes", "no", "continue", "delivered", "look", "tosteve", "drop", "deny"]
 function decidedText(w: Wait, c: string, bot: string | null) {
+  if (w.subject === "item_proposal") {
+    if (c === "create") return t("core:decided.itemProposalCreate")
+    if (c === "dismiss") return t("core:decided.any.no")
+    const extras = w.prompt?.code === "item_proposal" ? w.prompt.extra_options : undefined
+    const matched = extras?.find((o) => o.id === c)
+    return matched ? matched.label : t("core:decided.handled")
+  }
   const m = DECIDED_BY_SUBJECT[w.subject]
   if (typeof m === "function") return m(c)
   if (m?.includes(c)) return t(`core:decided.${w.subject}.${c}` as "core:decided.signal.done")
@@ -1596,7 +1630,16 @@ export async function decide(id: string, c: string, text?: string, decision?: st
       if (d) { const rel = relOf(d); toast(rel?.text ?? t("core:decided.releaseApproved")); if (rel?.tone === "fail") cue("failure") }
       return
     }
-    const result = await decisionCall(answer(w.decision, c, text), decidedText(w, c, i?.b ?? null))
+    const result = await decisionCall(answer(w.decision, c, text))
+    if (result) {
+      if (isAmbiguousNamesakeExpired(result)) {
+        toast(t("people:pending.expiredAmbiguous"))
+      } else if (result.status === "expired") {
+        toast(t("core:choice.expired"))
+      } else {
+        toast(decidedText(w, c, i?.b ?? null))
+      }
+    }
     if (result && c === "pass") cue("success")
     if (result && w.subject === "no_executor" && (c === "later" || c === "confirm_proposal")) void refresh()
   } finally { st.pendingActions.delete(key); emit() }
@@ -1925,9 +1968,6 @@ export function setSetting(p: Record<string, string>, msg = t("common:state.save
 
 export const itemDisplayState = (item: Item) => itemState(item, itemRunning(item.id))
 export const itemDisplayStatus = (item: Item): Item["st"] => itemDisplayStatusOf(itemDisplayState(item))
-/** Single source of truth excluding closed GitHub analysis reports from "done" work surfaces. */
-export const isClosedReportItem = (item: Item): boolean =>
-  isClosedAnalysisReport(itemDisplayState(item).kind, item.isAnalysisReport)
 
 /* ───────── relation graph model ───────── */
 export type GNode = { id: string; k: "item" | "sess" | "proj" | "missing"; title: string; st: string; n?: number; b?: string | null; project?: string | null; itemId?: string | null; group?: string; arch?: boolean; sourceAt?: number }

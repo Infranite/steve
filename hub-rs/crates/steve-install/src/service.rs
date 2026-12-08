@@ -614,16 +614,6 @@ pub fn detect_legacy_hub_launchd_plist(
     None
 }
 
-/// Locate the Hub's macOS LaunchAgent plist for `home` and detect whether it still uses a legacy
-/// shell wrapper script.
-pub fn detect_legacy_hub_launchd(
-    service_home: &Path,
-    home: &Path,
-) -> Option<LegacyMacosServiceKind> {
-    let (_, plist_path) = hub_launchd_plist_path(service_home, home, None).ok()?;
-    detect_legacy_hub_launchd_plist(&plist_path, home)
-}
-
 fn remove_regular_file(path: &Path) -> Result<()> {
     fs::remove_file(path)?;
     Ok(())

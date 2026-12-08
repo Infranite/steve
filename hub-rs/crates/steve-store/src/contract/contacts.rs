@@ -293,4 +293,255 @@ impl<C: Read> Contacts<'_, C> {
         }
         Ok(visible)
     }
+
+    /// Whether `party_id` in `ws` has a `party.create` audit entry carrying `detail.me == true`.
+    pub fn has_me_create_audit(&mut self, ws: &str, party_id: &str) -> Result<bool> {
+        let details: Vec<String> = self.0.all(
+            Query::select()
+                .column("detail")
+                .from("audit")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("action").eq("party.create"))
+                .and_where(Expr::col("target").eq(party_id)),
+            |row| row.get(0),
+        )?;
+        Ok(details.iter().any(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .ok()
+                .and_then(|v| v.get("me").and_then(serde_json::Value::as_bool))
+                == Some(true)
+        }))
+    }
+
+    /// Single source of truth for whether `party` is a structurally verified `"me"` contact in
+    /// `ws`: requires workspace ownership, `kind == "contact"`, `status == "active"`, non-null
+    /// `user_id`, and either `rels` containing `"me"` or a `party.create` audit with `detail.me == true`.
+    pub fn is_verified_me_party(&mut self, ws: &str, party: &crate::Party) -> Result<bool> {
+        if party.workspace_id != ws
+            || party.kind != "contact"
+            || party.status != "active"
+            || party.user_id.is_none()
+        {
+            return Ok(false);
+        }
+        if party.rels.iter().any(|r| r == "me") {
+            return Ok(true);
+        }
+        self.has_me_create_audit(ws, &party.id)
+    }
+
+    /// Whether the `"me"` relation on `party` is locked and must be preserved across edits: true
+    /// only when `party` already carries `"me"` in `rels` AND satisfies [`Self::is_verified_me_party`].
+    pub fn me_rel_locked(&mut self, ws: &str, party: &crate::Party) -> Result<bool> {
+        Ok(party.rels.iter().any(|r| r == "me") && self.is_verified_me_party(ws, party)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_query::Query;
+    use serde_json::json;
+
+    use crate::{NewParty, NoPublisher, Store, UserRows, WS};
+
+    fn test_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.db"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        store
+            .write(|w| {
+                for id in [
+                    "usr_owner",
+                    "usr_owner_2",
+                    "usr_legacy",
+                    "usr_org",
+                    "usr_bad",
+                ] {
+                    UserRows(w).insert(id, WS, id, id, "member", 1)?;
+                }
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn verified_me_party_requires_contact_active_ws_user_id_and_me_rel_or_create_audit() {
+        let (_dir, store) = test_store();
+
+        let mut proven_rel = NewParty::new("contact", "Owner Rel", "usr_owner");
+        proven_rel.user_id = Some("usr_owner".into());
+        proven_rel.rels = vec!["me".into()];
+        let p_rel = store
+            .write(|w| w.contacts().insert(WS, &proven_rel))
+            .unwrap();
+
+        let mut proven_audit = NewParty::new("contact", "Owner Audit", "usr_owner_2");
+        proven_audit.user_id = Some("usr_owner_2".into());
+        let p_audit = store
+            .write(|w| {
+                let p = w.contacts().insert(WS, &proven_audit)?;
+                w.audit(
+                    WS,
+                    "usr_owner_2",
+                    "party.create",
+                    &p.id,
+                    &json!({ "type": "contact", "me": true }),
+                )?;
+                Ok::<_, crate::StoreError>(p)
+            })
+            .unwrap();
+
+        // Legacy 129.sql name-matched user_id backfill shape: neither `"me"` rel nor `party.create {me:true}` audit.
+        let mut legacy = NewParty::new("contact", "Owner Legacy", "usr_legacy");
+        legacy.user_id = Some("usr_legacy".into());
+        let p_legacy = store.write(|w| w.contacts().insert(WS, &legacy)).unwrap();
+
+        // Org row carrying user_id + rels:["me"] must be rejected by kind == "contact".
+        let mut org = NewParty::new("org", "Owner Org", "usr_org");
+        org.user_id = Some("usr_org".into());
+        org.rels = vec!["me".into()];
+        let p_org = store
+            .write(|w| {
+                let p = w.contacts().insert(WS, &org)?;
+                w.audit(
+                    WS,
+                    "usr_org",
+                    "party.create",
+                    &p.id,
+                    &json!({ "type": "org", "me": true }),
+                )?;
+                Ok::<_, crate::StoreError>(p)
+            })
+            .unwrap();
+
+        // Audit edge cases (`me: false`, string `"true"`, wrong action, malformed JSON, wrong ws).
+        let mut bad_audit = NewParty::new("contact", "Bad Audit", "usr_bad");
+        bad_audit.user_id = Some("usr_bad".into());
+        let p_bad_audit = store
+            .write(|w| {
+                crate::Workspaces(w).insert("other_ws", "Other", 1)?;
+                let p = w.contacts().insert(WS, &bad_audit)?;
+                w.audit(
+                    WS,
+                    "usr_bad",
+                    "party.create",
+                    &p.id,
+                    &json!({ "me": false }),
+                )?;
+                w.audit(
+                    WS,
+                    "usr_bad",
+                    "party.create",
+                    &p.id,
+                    &json!({ "me": "true" }),
+                )?;
+                w.audit(
+                    WS,
+                    "usr_bad",
+                    "party.create",
+                    &p.id,
+                    &json!({ "type": "contact" }),
+                )?;
+                w.audit(WS, "usr_bad", "party.update", &p.id, &json!({ "me": true }))?;
+                w.audit(
+                    WS,
+                    "usr_bad",
+                    "party.create",
+                    "ct_other_target",
+                    &json!({ "me": true }),
+                )?;
+                w.audit(
+                    "other_ws",
+                    "usr_bad",
+                    "party.create",
+                    &p.id,
+                    &json!({ "me": true }),
+                )?;
+                w.exec(
+                    Query::insert()
+                        .into_table("audit")
+                        .columns(["workspace_id", "ts", "actor", "action", "target", "detail"])
+                        .values_panic([
+                            WS.into(),
+                            1_i64.into(),
+                            "usr_bad".into(),
+                            "party.create".into(),
+                            p.id.as_str().into(),
+                            "{not-json".into(),
+                        ]),
+                )?;
+                Ok::<_, crate::StoreError>(p)
+            })
+            .unwrap();
+
+        store
+            .read(|r| {
+                assert!(r.contacts().is_verified_me_party(WS, &p_rel)?);
+                assert!(r.contacts().has_me_create_audit(WS, &p_audit.id)?);
+                assert!(r.contacts().is_verified_me_party(WS, &p_audit)?);
+
+                assert!(!r.contacts().has_me_create_audit(WS, &p_legacy.id)?);
+                assert!(!r.contacts().is_verified_me_party(WS, &p_legacy)?);
+
+                assert!(!r.contacts().is_verified_me_party(WS, &p_org)?);
+                assert!(!r.contacts().has_me_create_audit(WS, &p_bad_audit.id)?);
+                assert!(!r.contacts().is_verified_me_party(WS, &p_bad_audit)?);
+
+                // Wrong workspace, non-active status, and missing user_id must all fail closed.
+                assert!(!r.contacts().is_verified_me_party("other_ws", &p_rel)?);
+
+                let mut inactive = p_rel.clone();
+                inactive.status = "merged".into();
+                assert!(!r.contacts().is_verified_me_party(WS, &inactive)?);
+
+                let mut no_user = p_audit.clone();
+                no_user.user_id = None;
+                no_user.rels = vec!["me".into()];
+                assert!(!r.contacts().is_verified_me_party(WS, &no_user)?);
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn me_rel_locked_matches_rels_me_and_verified_proof() {
+        let (_dir, store) = test_store();
+
+        let mut proven_rel = NewParty::new("contact", "Owner Rel", "usr_owner");
+        proven_rel.user_id = Some("usr_owner".into());
+        proven_rel.rels = vec!["me".into()];
+        let p_rel = store
+            .write(|w| w.contacts().insert(WS, &proven_rel))
+            .unwrap();
+
+        let mut proven_audit_only = NewParty::new("contact", "Owner Audit Only", "usr_owner_2");
+        proven_audit_only.user_id = Some("usr_owner_2".into());
+        let p_audit_only = store
+            .write(|w| {
+                let p = w.contacts().insert(WS, &proven_audit_only)?;
+                w.audit(
+                    WS,
+                    "usr_owner_2",
+                    "party.create",
+                    &p.id,
+                    &json!({ "type": "contact", "me": true }),
+                )?;
+                Ok::<_, crate::StoreError>(p)
+            })
+            .unwrap();
+
+        let mut legacy = NewParty::new("contact", "Owner Legacy", "usr_legacy");
+        legacy.user_id = Some("usr_legacy".into());
+        let p_legacy = store.write(|w| w.contacts().insert(WS, &legacy)).unwrap();
+
+        store
+            .read(|r| {
+                assert!(r.contacts().me_rel_locked(WS, &p_rel)?);
+                assert!(!r.contacts().me_rel_locked(WS, &p_audit_only)?);
+                assert!(!r.contacts().me_rel_locked(WS, &p_legacy)?);
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+    }
 }

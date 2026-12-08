@@ -1,6 +1,6 @@
 //! Message text from a channel space for reply and intent context.
 
-use sea_query::{Expr, ExprTrait, Func, Order, Query, SelectStatement};
+use sea_query::{Expr, ExprTrait, JoinType, Order, Query, SelectStatement};
 
 use crate::contract::Row;
 use crate::{Read, Result};
@@ -12,16 +12,36 @@ pub fn bot_notice_samples(
     since: i64,
     limit: u64,
 ) -> Result<Vec<(String, serde_json::Value)>> {
+    let proposed = Query::select()
+        .expr(Expr::cust("1"))
+        .from_as("ext_events", "e")
+        .join_as(
+            JoinType::LeftJoin,
+            "decisions",
+            "d",
+            Expr::col(("d", "id")).equals(("e", "decision_id")),
+        )
+        .and_where(Expr::col(("e", "id")).equals(("m", "event_id")))
+        .and_where(
+            Expr::col(("e", "work_item_id"))
+                .is_not_null()
+                .or(Expr::col(("d", "subject_type")).eq(steve_types::ITEM_PROPOSAL_SUBJECT_TYPE)),
+        )
+        .take();
     r.all(
         Query::select()
-            .columns(["text", "attachments"])
-            .from("chan_messages")
-            .and_where(Expr::col("space_id").eq(space))
-            .and_where(Expr::col("direction").eq("in"))
-            .and_where(Expr::col("work_item_id").is_not_null())
-            .and_where(Expr::col("id").ne(message))
-            .and_where(Expr::col("created").gte(since))
-            .order_by("created", Order::Desc)
+            .columns([("m", "text"), ("m", "attachments")])
+            .from_as("chan_messages", "m")
+            .and_where(Expr::col(("m", "space_id")).eq(space))
+            .and_where(Expr::col(("m", "direction")).eq("in"))
+            .and_where(
+                Expr::col(("m", "work_item_id"))
+                    .is_not_null()
+                    .or(Expr::exists(proposed)),
+            )
+            .and_where(Expr::col(("m", "id")).ne(message))
+            .and_where(Expr::col(("m", "created")).gte(since))
+            .order_by(("m", "created"), Order::Desc)
             .limit(limit),
         |row| {
             let text: Option<String> = row.get(0)?;
@@ -34,39 +54,6 @@ pub fn bot_notice_samples(
             ))
         },
     )
-}
-
-/// Counts distinct work items initiated by inbound notices in `space` whose earliest linked
-/// inbound message across ALL stored messages arrived at or after `window_since`. Selecting
-/// candidate `work_item_id`s inside `window_since` first and then taking an untruncated
-/// `MIN(created)` with `HAVING MIN(created) >= window_since` ensures an old item folded/linked
-/// again after a long quiet period is never miscounted as newly created inside the rolling window.
-pub fn recent_bot_notice_proposal_count(
-    r: &mut impl Read,
-    space: &str,
-    window_since: i64,
-) -> Result<usize> {
-    let candidates = Query::select()
-        .distinct()
-        .column("work_item_id")
-        .from("chan_messages")
-        .and_where(Expr::col("space_id").eq(space))
-        .and_where(Expr::col("direction").eq("in"))
-        .and_where(Expr::col("work_item_id").is_not_null())
-        .and_where(Expr::col("created").gte(window_since))
-        .to_owned();
-    let first_timestamps: Vec<i64> = r.all(
-        Query::select()
-            .expr(Func::min(Expr::col("created")))
-            .from("chan_messages")
-            .and_where(Expr::col("space_id").eq(space))
-            .and_where(Expr::col("direction").eq("in"))
-            .and_where(Expr::col("work_item_id").in_subquery(candidates))
-            .group_by_col("work_item_id")
-            .and_having(Expr::expr(Func::min(Expr::col("created"))).gte(window_since)),
-        |row| row.get(0),
-    )?;
-    Ok(first_timestamps.len())
 }
 
 pub fn bot_share(r: &mut impl Read, space: &str, sample_size: u64) -> Result<(i64, i64)> {

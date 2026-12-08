@@ -243,6 +243,7 @@ export const messageViews = () => views.viewsOf<MessageView>("message")
 export const itemView = (id: string) => views.viewOf<ItemView>("item", id)
 export const sessionView = (id: string) => views.viewOf<SessionView>("session", id)
 export const itemViews = () => views.viewsOf<ItemView>("item", "hot:item")
+export const allItemViews = () => views.viewsOf<ItemView>("item")
 export const itemIds = () => views.index.get("item")
 export const sessionViews = () => views.viewsOf<SessionView>("session", "hot:session")
 export const sessionsForItem = (id: string) => views.viewsOf<SessionView>("session", `session:item:${id}`)
@@ -378,7 +379,8 @@ function workOf(id: string) {
     if (waiting.has("operation") && !blockers.some((b) => b.kind === "operation")) blockers.push({ kind: "operation" })
   }
   blockers.sort((a, b) => blockerOrder.indexOf(a.kind) - blockerOrder.indexOf(b.kind))
-  return { running, active: newest, queued: newest?.queued ?? 0, decisions, blockers, waiting: [...waiting] }
+  const queued = active.reduce((sum, s) => sum + (s.queued ?? 0), 0)
+  return { running, active: newest, queued, decisions, blockers, waiting: [...waiting] }
 }
 
 const workCache = new Map<string, { ver: number; state: ReturnType<typeof workOf> }>()

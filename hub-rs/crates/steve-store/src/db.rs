@@ -374,8 +374,28 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/179.sql"),
     // 180: per-Node Hub-enforced upgrade download rate limit and cancelled pre-switch phase.
     include_str!("../migrations/180.sql"),
-    // 181: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
+    // 181: clear the retired `verify_failed` error state on Feishu / Lark app registrations (#1120).
     include_str!("../migrations/181.sql"),
+    // 182: delete retired navigation counters and rewrite persisted `changesets.href` routes (#1120).
+    include_str!("../migrations/182.sql"),
+    // 183: drop open merge proposals, expire open party_merge decisions, and detach rule:email_prefix accounts (verified=1) and their records from me.
+    include_str!("../migrations/183.sql"),
+    // 184: unify space participation/intake switches, add `item_proposals` + `items.origin`, and strip flow/rule `mode`.
+    include_str!("../migrations/184.sql"),
+    // 185: remove automatic GitHub PR review and issue triage analysis settings, links, template flows, source types, open approvals, pending comment effects, and gh_deliveries.automation (#1204).
+    include_str!("../migrations/185.sql"),
+    // 186: daily digest parent items, child batch tracking, typed auto_outputs contract, and todo inferred_kind (#1202).
+    include_str!("../migrations/186.sql"),
+    // 187: per-Node harness takeover overrides and Node/harness maintenance audit log (#733).
+    include_str!("../migrations/187.sql"),
+    // 188: private owner profile derived cache (`profile_facts`) and source exclusions (#1208).
+    include_str!("../migrations/188.sql"),
+    // 189: bind sessions to item cycles (#673) and persist structured thread refs on reply tasks.
+    include_str!("../migrations/189.sql"),
+    // 190: per-member attention last-seen timestamp for cross-device away summary (#1205).
+    include_str!("../migrations/190.sql"),
+    // 191: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
+    include_str!("../migrations/191.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

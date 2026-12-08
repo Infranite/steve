@@ -152,8 +152,17 @@ fn create_item(store: &Store, ws: &str, title: &str, goal: &str) -> steve_store:
                 title: title.into(),
                 goal: goal.into(),
                 bot_id,
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
                 tags: vec![tag],
-                ..Default::default()
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -387,7 +396,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                         membership_verified_conn: None,
                         has_external: false,
                         disclosure: "public",
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
                         platform: Some("feishu"),
                         now,
                     },
@@ -589,7 +598,10 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         let settings = store
             .read(|r| steve_channels::spaces::settings(r, &space_id))
             .unwrap();
-        assert!(settings.muted);
+        assert_eq!(
+            settings.participation_mode,
+            steve_types::ParticipationMode::Record
+        );
     }
 
     // 3. flow_run (module)
@@ -1270,7 +1282,9 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                     from: &party_b,
                     into: &party_a,
                     account: &account_id,
-                    reason: "same person",
+                    reason: &steve_types::MergeProposalReason::ExternalHandleMatch {
+                        name: "Same Person".into(),
+                    },
                     confidence: 0.9,
                 })?;
                 Ok::<_, StoreError>(())
@@ -1311,7 +1325,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         );
         assert_eq!(
             store
-                .read(|r| MergeProposals(r).get(prop_id))
+                .read(|r| MergeProposals(r).get_meta(prop_id))
                 .unwrap()
                 .unwrap()
                 .status,
@@ -1531,6 +1545,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                 cwd: work_dir.display().to_string(),
                 title: "Secret session".into(),
                 token: "tok_secret".into(),
+                ..Default::default()
             })
             .unwrap();
         let asked =
@@ -1700,7 +1715,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                 ..Default::default()
             },
         );
-        // Non-owner cannot approve plugin installation.
+        // Non-owner cannot approve, reject, or dismiss plugin installation.
         assert_refused_cleanly(
             &h.w,
             store,
@@ -1710,6 +1725,22 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
             "yes",
             "",
             "plugin_install non-owner",
+        );
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &member,
+            &d.id,
+            d.revision,
+            "no",
+            "",
+            "plugin_install non-owner reject",
+        );
+        assert!(
+            h.w.core
+                .decision_command(&member, &d.id, Some(d.revision), DecisionCommand::Dismiss)
+                .is_err(),
+            "non-owner dismiss of plugin_install must be refused"
         );
         // Invalid choice is refused cleanly.
         assert_refused_cleanly(
@@ -1731,6 +1762,47 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
             "no",
             "yes",
             "plugin_install",
+        );
+        // Owner Dismiss routes through PluginInstallDecisions so plugin_install_effects is enqueued.
+        let d_dismiss = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "approve".into(),
+                subject_type: "plugin_install".into(),
+                subject_id: "library/echo-dismiss".into(),
+                item_id: Some(item_id.clone()),
+                question: String::new(),
+                draft: Some(json!({"store": "library", "plugin": "echo-dismiss"}).to_string()),
+                options: Some(vec!["yes".into(), "no".into()]),
+                requested_by: "bot".into(),
+                question_template: Some(steve_types::DecisionPrompt::InstallPlugin {
+                    store: "library".into(),
+                    plugin: "echo-dismiss".into(),
+                    version: None,
+                }),
+                source: Some(DecisionSource::Revision {
+                    revision: "accept:plugin_install:dismiss".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        let dismissed =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_dismiss.id,
+                    Some(d_dismiss.revision),
+                    DecisionCommand::Dismiss,
+                )
+                .expect("owner dismiss plugin_install");
+        assert_eq!(dismissed.status, DecisionStatus::Resolved);
+        assert_eq!(
+            store
+                .read(|r| steve_store::plugin_install_effects::get_status(r, &d_dismiss.id))
+                .unwrap()
+                .map(|(s, _, _)| s),
+            Some(steve_store::plugin_install_effects::STATE_PENDING.into())
         );
     }
 
@@ -2016,6 +2088,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                 cwd: h._dir.path().display().to_string(),
                 title: "Ended start session".into(),
                 token: "tok_start".into(),
+                ..Default::default()
             })
             .unwrap();
         store
@@ -2204,6 +2277,7 @@ async fn answering_an_ask_decision_wakes_an_idle_node_session() {
             cwd: dir.path().display().to_string(),
             title: "Idle node session".into(),
             token: "tok_wake".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -2413,6 +2487,7 @@ async fn ask_owner_and_harness_native_permission_flow_through_unified_settlement
                 cwd: dir.path().display().to_string(),
                 title: title.into(),
                 token: tok.into(),
+                ..Default::default()
             })
             .unwrap()
     };

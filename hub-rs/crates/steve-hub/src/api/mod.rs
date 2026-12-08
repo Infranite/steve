@@ -21,8 +21,9 @@ mod node_env;
 mod node_harnesses;
 pub(crate) mod node_tags;
 pub(crate) mod outputs;
+mod profile;
 mod project_setup;
-mod projects;
+pub(crate) mod projects;
 mod sessions;
 pub mod slim;
 pub mod stats;
@@ -665,6 +666,7 @@ pub fn router(st: AppState, modules: Router) -> Router {
         node_env::routes,
         files::routes,
         avatar::routes,
+        profile::routes,
         items::routes,
         diagnostics::routes,
         outputs::routes,

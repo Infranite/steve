@@ -1425,6 +1425,9 @@ async fn report_retry_recovers_canonical_result_before_model_or_digest_and_nodes
         dry_run: false,
         sender: Value::Null,
         effects: Effects::default(),
+        pending_links: Vec::new(),
+        source_ref_override: None,
+        path_override: None,
     };
     Report
         .run(
@@ -1820,7 +1823,7 @@ async fn report_skips_model_when_nothing_changed_and_runs_only_on_changes() {
             title: "修复告警",
             bot: "steve",
             project: None,
-            source: &json!({"kind": "chat"}),
+            source: ("对话", steve_types::ItemSourceKind::Chat),
             requester: Some(ME),
             tag_ids: &[],
             propose: false,

@@ -271,6 +271,8 @@ impl Env {
                         conv_json: Some(r#"{"space":"steve","research":true,"items":true,"owner_only":false,"start":true,"hands_on":false}"#),
                         to_item: None,
                         to_reply_to: None,
+                        ref_item_ids: &[],
+                        refs_json: None,
                         file_ids: &[],
                         files_json: None,
                         mentions_json: None,
@@ -317,6 +319,7 @@ impl Env {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        refs_json: None,
                         files_json: None,
                         mentions_json: None,
                         reply_to_message_id: None,
@@ -853,6 +856,7 @@ async fn w34_thread_replay_hub_acl_04_attention_replies_isolates_users_guests_no
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    refs_json: None,
                     files_json: None,
                     mentions_json: None,
                     reply_to_message_id: None,
@@ -1252,8 +1256,17 @@ async fn w34_thread_replay_hub_proj_06_flowback_card_move_zero_projection_diff()
                 title: "回流测试".into(),
                 goal: "回流".into(),
                 bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
                 tags: vec![e.store.tags().kinds(WS).unwrap().remove(0).id],
-                ..Default::default()
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()

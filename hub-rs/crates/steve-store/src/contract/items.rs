@@ -58,37 +58,6 @@ pub fn append_goal_in(tx: &mut W<'_>, ws: &str, id: &str, goal: &str, now: i64) 
     Ok(true)
 }
 
-/// Updates an existing analysis carrier item's title and appends a new goal version inside `tx`.
-/// Returns `false` if the item no longer exists in `ws`.
-pub fn update_analysis_report_in(
-    tx: &mut W<'_>,
-    ws: &str,
-    id: &str,
-    title: &str,
-    goal: &str,
-    now: i64,
-) -> Result<bool> {
-    if item_brief(tx, ws, id)?.is_none() {
-        return Ok(false);
-    }
-    tx.exec(
-        Query::update()
-            .table("items")
-            .value("title", title)
-            .value("updated", now)
-            .and_where(Expr::col("id").eq(id))
-            .and_where(Expr::col("workspace_id").eq(ws)),
-    )?;
-    append_goal_version_in(tx, id, goal, now)?;
-    tx.emit(steve_types::DomainEvent::from(
-        steve_types::WorkEvent::Item {
-            ws: ws.to_string().into(),
-            id: id.to_string().into(),
-        },
-    ));
-    Ok(true)
-}
-
 /// The item whose branch is `branch` in `project` (newest first).
 pub fn item_for_branch(
     c: &mut impl Read,
@@ -208,6 +177,20 @@ pub fn add_preauthorized_trace(
         params,
     )?;
     Ok(())
+}
+
+/// Latest `kind='progress'` line on `item`, if any.
+pub fn latest_progress(r: &mut impl Read, item: &str) -> Result<Option<String>> {
+    r.one(
+        Query::select()
+            .column("text")
+            .from("timeline")
+            .and_where(Expr::col("item_id").eq(item))
+            .and_where(Expr::col("kind").eq("progress"))
+            .order_by("id", sea_query::Order::Desc)
+            .limit(1),
+        |row| row.get(0),
+    )
 }
 
 pub(crate) fn store_timeline_coded(

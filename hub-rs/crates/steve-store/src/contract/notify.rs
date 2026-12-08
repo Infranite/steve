@@ -110,12 +110,12 @@ pub enum NoticeCause<'a> {
         node_id: &'a str,
         harness_id: &'a str,
     },
-    /// Workspace GitHub analysis blocked because no usable harness is currently available.
-    GithubAnalysisHarnessBlocked,
     /// Rollback report in `releases/rollback.json` not bound to any tracked item.
     UnlinkedRollback { version: &'a str },
     /// Release report in `releases/result.json` not bound to any tracked item.
     UnlinkedRelease { version: &'a str },
+    /// Plaintext credential exposure alert detected in a digest batch child item.
+    DigestSecurityExposure { child_item_id: &'a str },
 }
 
 impl NoticeCause<'_> {
@@ -151,7 +151,6 @@ impl NoticeCause<'_> {
                 escape_key_part(normalize_key_part(node_id)),
                 escape_key_part(normalize_key_part(harness_id))
             ),
-            Self::GithubAnalysisHarnessBlocked => "github.analysis.harness_blocked".to_owned(),
             Self::UnlinkedRollback { version } => format!(
                 "release.rollback_unlinked:{}",
                 escape_key_part(normalize_key_part(version))
@@ -159,6 +158,10 @@ impl NoticeCause<'_> {
             Self::UnlinkedRelease { version } => format!(
                 "release.result_unlinked:{}",
                 escape_key_part(normalize_key_part(version))
+            ),
+            Self::DigestSecurityExposure { child_item_id } => format!(
+                "digest.security:{}",
+                escape_key_part(normalize_key_part(child_item_id))
             ),
         };
         NoticeCausalKey(raw)

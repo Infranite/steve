@@ -49,7 +49,7 @@ fn create(k: &Kit, p: &str) -> crate::repo::Item {
             title: "新事项".into(),
             bot: Some("dev".into()),
             project: Some(Some(p.into())),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap()
 }
@@ -953,6 +953,7 @@ impl crate::workspace::NodeHousekeeping for RecordingHousekeeping {
                 } else {
                     Some("deadbeef".into())
                 },
+                ..Default::default()
             })
             .collect();
         Ok(steve_node_api::DiskInspectResponse {

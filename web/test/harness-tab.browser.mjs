@@ -63,6 +63,8 @@ const routeApi = async (route) => {
   if (url.origin !== base) return route.abort("blockedbyclient")
   if (!p.startsWith("/api/")) return route.continue()
   if (p === "/api/nodes") return json(route, { nodes })
+  if (p === "/api/nodes/maintenance-log") return json(route, { entries: [] })
+  if (/^\/api\/nodes\/[^/]+\/dispatch$/.test(p)) return json(route, { node_id: p.split("/")[3], bots: [] })
   if (p === "/api/devices") return json(route, { devices: [], runtimes: [] })
   if (p === "/api/vitals") return json(route, { nodes: {} })
   if (p === "/api/node-harnesses") {
@@ -122,28 +124,28 @@ try {
   assert.equal(MACBOOK_HARNESS_REPORT.harnesses.length, 18, "MacBook fixture has 18 harnesses")
   assert.ok(CLAUDE_CODE_MODELS.length >= 60, "Claude Code fixture has 60+ models")
 
-  await page.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/${MACBOOK_NODE_ID}/harness`)
+  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/${MACBOOK_NODE_ID}/harness`)
   const root = page.locator(`[data-node-harnesses="${MACBOOK_NODE_ID}"]`)
-  await root.locator('[data-harness-section="available"]').waitFor()
+  await root.locator('[data-harness-section="in_use"]').waitFor()
 
-  // 1. Section counts & default open/closed states
-  assert.equal(await root.locator('[data-harness-section-count="available"]').innerText(), "4")
-  assert.equal(await root.locator('[data-harness-section-count="attention"]').innerText(), "4")
-  assert.equal(await root.locator('[data-harness-section-count="not_installed"]').innerText(), "10")
+  // 1. Section counts & default open/closed states (使用中 / 可用 / 已折叠)
+  assert.equal(await root.locator('[data-harness-section-count="in_use"]').innerText(), "5")
+  assert.equal(await root.locator('[data-harness-section-count="available"]').innerText(), "2")
+  assert.equal(await root.locator('[data-harness-section-count="collapsed"]').innerText(), "11")
 
+  assert.equal(await root.locator('[data-harness-section="in_use"]').getAttribute("data-open"), "true")
   assert.equal(await root.locator('[data-harness-section="available"]').getAttribute("data-open"), "true")
-  assert.equal(await root.locator('[data-harness-section="attention"]').getAttribute("data-open"), "true")
-  assert.equal(await root.locator('[data-harness-section="not_installed"]').getAttribute("data-open"), "false")
-  assert.equal(await root.locator('[data-harness-section="not_installed"] [data-node-harness-id]').count(), 0, "Not installed starts collapsed")
+  assert.equal(await root.locator('[data-harness-section="collapsed"]').getAttribute("data-open"), "false")
+  assert.equal(await root.locator('[data-harness-section="collapsed"] [data-node-harness-id]').count(), 0, "Collapsed section starts closed")
 
-  // Deterministic ordering inside Available and Needs Attention
+  // Deterministic ordering inside In use and Available
+  const inUseIds = await root.locator('[data-harness-section="in_use"] [data-node-harness-id]').evaluateAll((els) => els.map((el) => el.getAttribute("data-node-harness-id")))
+  assert.deepEqual(inUseIds, ["kimi-code", "antigravity", "pi", "claude-code", "codex"])
+
   const availIds = await root.locator('[data-harness-section="available"] [data-node-harness-id]').evaluateAll((els) => els.map((el) => el.getAttribute("data-node-harness-id")))
-  assert.deepEqual(availIds, ["claude-code", "codex", "gemini", "opencode"])
+  assert.deepEqual(availIds, ["gemini", "opencode"])
 
-  const attnIds = await root.locator('[data-harness-section="attention"] [data-node-harness-id]').evaluateAll((els) => els.map((el) => el.getAttribute("data-node-harness-id")))
-  assert.deepEqual(attnIds, ["kimi-code", "antigravity", "pi", "codebuddy-code"])
-
-  // Typed reasons, MissingCommandDiagnostic, and concrete actions on every Needs Attention card
+  // Typed reasons, MissingCommandDiagnostic, manual sign-in copy, and concrete actions
   const agyCard = root.locator('[data-node-harness-id="antigravity"]')
   await agyCard.locator('[data-node-harness-reason="command_not_in_service_path"]').waitFor()
   await agyCard.locator("[data-node-harness-missing-command]").waitFor()
@@ -153,20 +155,20 @@ try {
   await agyCard.locator('[data-harness-attention-action="copy_refresh_env"][data-harness-refresh-env-copy="antigravity"]').waitFor()
   await agyCard.locator('[data-harness-attention-action="refresh"]').waitFor()
   await root.locator('[data-node-harness-id="kimi-code"] [data-node-harness-reason="authentication_required"]').waitFor()
+  await root.locator('[data-node-harness-id="kimi-code"] [data-harness-attention-action="copy_login_command"]').waitFor()
   await root.locator('[data-node-harness-id="pi"] [data-node-harness-reason="version_outdated"]').waitFor()
   await root.locator('[data-node-harness-id="pi"] [data-harness-attention-action="upgrade"]').waitFor()
-  await root.locator('[data-node-harness-id="codebuddy-code"] [data-node-harness-reason="session_unavailable"]').waitFor()
 
   // Secondary details & Kimi's last reported models stay folded inside Details by default
   assert.equal(await root.getByText("the adapter's command is missing", { exact: false }).isVisible(), false)
   assert.equal(await root.locator('[data-node-harness-id="kimi-code"] [data-node-harness-reported-models]').isVisible(), false)
 
-  // Compact Claude Code card: default model + family chips + "全部 66 个模型" toggle (not a wall of 66 IDs)
+  // Compact Claude Code card: serving bot + local default model + "全部 66 个模型" modal trigger (no wall of chips)
   const claude = root.locator('[data-node-harness-id="claude-code"]')
   await claude.locator('[data-harness-default-model="claude-opus-4-6"]').waitFor()
-  const chipFamilies = await claude.locator("[data-harness-family-chip]").evaluateAll((els) => els.map((el) => el.getAttribute("data-harness-family-chip")))
-  assert.deepEqual(chipFamilies, ["claude", "deepseek", "gemini", "gpt", "kimi", "glm", "llama", "qwen"])
-  assert.equal(await claude.getByText("auto-mode-classifier").count(), 0, "unrecognized IDs stay out of summary chips")
+  await claude.locator("[data-node-harness-models]").getByText("开发 Bot").waitFor()
+  assert.equal(await claude.locator("[data-harness-family-chip]").count(), 0)
+  assert.equal(await claude.getByText("auto-mode-classifier").count(), 0, "unrecognized IDs stay out of inline summary")
   assert.match(await claude.locator("[data-harness-models-toggle]").innerText(), /全部 66 个模型/)
 
   // Capture default glanceable Light + Dark desktop screenshots
@@ -175,38 +177,36 @@ try {
   await snap("harness-tab-dark.png")
   await page.evaluate(() => document.documentElement.classList.remove("dark"))
 
-  // 2. Expand "全部 66 个模型", verify grouping, snapshot collapsing, and search
+  // 2. Open "全部 66 个模型" ModelDrawer modal, verify live search filtering, and close via Escape
   await claude.locator("[data-harness-models-toggle]").click()
-  const drawer = claude.locator("[data-harness-models-drawer]")
+  const drawer = page.locator("[data-model-drawer]")
   await drawer.waitFor()
-  const groupNames = await drawer.locator("[data-model-family-group]").evaluateAll((els) => els.map((el) => el.getAttribute("data-model-family-group")))
-  assert.deepEqual(groupNames, ["claude", "deepseek", "gemini", "gpt", "kimi", "glm", "llama", "qwen", "other"])
-  // Snapshot collapsed under alias until expanded or matched by search
-  await drawer.locator('[data-model-snapshots-toggle="claude-opus-4-5"]').waitFor()
-  assert.equal(await drawer.locator('[data-model-snapshots-list="claude-opus-4-5"]').count(), 0)
+  assert.equal(await drawer.locator("[data-harness-model-item]").count(), 66)
 
-  // Search by dated snapshot ID -> finds alias row and auto-reveals matching snapshot
+  // Search by dated snapshot ID -> finds exact snapshot item
   const search = drawer.locator("[data-harness-models-search]")
   await search.fill("20251101")
-  await drawer.locator('[data-model-snapshots-list="claude-opus-4-5"]').getByText("claude-opus-4-5-20251101").waitFor()
-  assert.equal(await drawer.locator("[data-model-family-group]").count(), 1)
+  await drawer.locator('[data-harness-model-item="claude-opus-4-5-20251101"]').waitFor()
+  assert.equal(await drawer.locator("[data-harness-model-item]").count(), 1)
 
-  // Search by passthrough source -> finds passthrough + passthrough_local families
+  // Search by passthrough -> finds matching models
   await search.fill("passthrough")
-  const ptGroups = await drawer.locator("[data-model-family-group]").evaluateAll((els) => els.map((el) => el.getAttribute("data-model-family-group")))
-  assert.deepEqual(ptGroups, ["glm", "llama", "qwen"])
+  assert.ok((await drawer.locator("[data-harness-model-item]").count()) > 0)
 
   // Search with no results -> empty message
   await search.fill("no-such-model-xyz")
   await drawer.locator("[data-harness-models-empty]").waitFor()
 
-  // Clear search -> all 9 groups restored
+  // Clear search -> all 66 models restored, then close modal
   await search.fill("")
-  assert.equal(await drawer.locator("[data-model-family-group]").count(), 9)
+  assert.equal(await drawer.locator("[data-harness-model-item]").count(), 66)
+  await page.keyboard.press("Escape")
+  await drawer.waitFor({ state: "detached" })
 
-  // 3. Expand Not installed section -> 10 compact rows with install entries; expand Antigravity Details
-  await root.locator('[data-harness-section-toggle="not_installed"]').click()
-  assert.equal(await root.locator('[data-harness-section="not_installed"] [data-node-harness-id]').count(), 10)
+  // 3. Expand Collapsed section -> 11 compact rows (broken unmanaged codebuddy-code + 10 uninstalled); expand Antigravity Details
+  await root.locator('[data-harness-section-toggle="collapsed"]').click()
+  assert.equal(await root.locator('[data-harness-section="collapsed"] [data-node-harness-id]').count(), 11)
+  await root.locator('[data-node-harness-id="codebuddy-code"] [data-node-harness-reason="session_unavailable"]').waitFor()
   await root.locator('[data-node-harness-id="cursor"] [data-harness-install-copy="cursor"]').waitFor()
 
   await root.locator('[data-node-harness-id="antigravity"] [data-node-harness-details] summary').click()
@@ -218,10 +218,9 @@ try {
   await snap("harness-tab-expanded-dark.png")
   await page.evaluate(() => document.documentElement.classList.remove("dark"))
 
-  // Collapse Not installed + Claude models + Antigravity details for crisp 390px overview, then check 390px expanded too
+  // Collapse Collapsed + Antigravity details for crisp 390px overview, then check 390px expanded too
   await root.locator('[data-node-harness-id="antigravity"] [data-node-harness-details] summary').click()
-  await root.locator('[data-harness-section-toggle="not_installed"]').click()
-  await claude.locator("[data-harness-models-toggle]").click()
+  await root.locator('[data-harness-section-toggle="collapsed"]').click()
   await page.setViewportSize({ width: 390, height: 844 })
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "390px collapsed fits without horizontal overflow")
   await snap("harness-tab-390-light.png")
@@ -229,18 +228,22 @@ try {
   await snap("harness-tab-390-dark.png")
   await page.evaluate(() => document.documentElement.classList.remove("dark"))
 
-  // Expand models + not-installed at 390px and verify still zero horizontal overflow
-  await claude.locator("[data-harness-models-toggle]").click()
-  await root.locator('[data-harness-section-toggle="not_installed"]').click()
+  // Expand collapsed section + model drawer at 390px and verify zero horizontal overflow
+  await root.locator('[data-harness-section-toggle="collapsed"]').click()
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "390px expanded fits without horizontal overflow")
+  await claude.locator("[data-harness-models-toggle]").click()
+  await drawer.waitFor()
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "390px model drawer fits without horizontal overflow")
+  await page.keyboard.press("Escape")
+  await drawer.waitFor({ state: "detached" })
 
-  // 4. Verify all 4 typed missing/broken diagnosis cards + exec_denied policy guidance + Access entry + remote install
+  // 4. Verify all 4 typed missing/broken diagnosis cards + exec_denied policy guidance + Settings entry + remote install
   await page.setViewportSize({ width: 1280, height: 960 })
-  await page.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/${DIAG_DENIED_NODE_ID}/harness`)
+  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/${DIAG_DENIED_NODE_ID}/harness`)
   const diagRoot = page.locator(`[data-node-harnesses="${DIAG_DENIED_NODE_ID}"]`)
-  await diagRoot.locator('[data-harness-section="attention"]').waitFor()
-  assert.equal(await diagRoot.locator('[data-harness-section-count="attention"]').innerText(), "3")
-  assert.equal(await diagRoot.locator('[data-harness-section-count="not_installed"]').innerText(), "1")
+  await diagRoot.locator('[data-harness-section="in_use"]').waitFor()
+  assert.equal(await diagRoot.locator('[data-harness-section-count="in_use"]').innerText(), "3")
+  assert.equal(await diagRoot.locator('[data-harness-section-count="collapsed"]').innerText(), "1")
 
   // Pi: CLI present on service PATH, ACP adapter package missing + exec_denied explanation (never "服务 PATH 缺失")
   const piDiagCard = diagRoot.locator('[data-node-harness-id="pi"]')
@@ -253,8 +256,9 @@ try {
   assert.equal(await piDiagCard.locator("[data-missing-command-adapter-pkg]").innerText(), "@openma/pi-acp")
   assert.equal(await piDiagCard.locator("[data-missing-command-install-cli]").innerText(), "steve adapters install pi node")
   await piDiagCard.locator('[data-harness-attention-action="copy_adapter_install"][data-harness-install-copy="pi"]').waitFor()
-  // Single clear exec_denied explanation (not duplicated) with policy.json detail and clickable Access entry
+  // Single clear exec_denied explanation (not duplicated) with hot-reload policy detail and clickable Settings entry
   assert.equal(await piDiagCard.locator('[data-harness-blocked-reason="exec_denied"]').count(), 1)
+  assert.match(await piDiagCard.locator('[data-harness-blocked-reason="exec_denied"]').innerText(), /设置与诊断/)
   assert.match(await piDiagCard.locator('[data-harness-blocked-reason="exec_denied"]').innerText(), /steve node policy set exec=on/)
   assert.doesNotMatch(await piDiagCard.locator('[data-harness-blocked-reason="exec_denied"]').innerText(), /steve node restart/)
 
@@ -268,16 +272,16 @@ try {
   assert.match(await codexDiagCard.innerText(), /启动失败/)
   assert.equal(await codexDiagCard.locator("[data-node-harness-missing-command]").count(), 0)
 
-  // Clicking the Access policy entry navigates directly to the Access tab's execution policy section
+  // Clicking the policy entry navigates directly to the Settings tab's execution policy section
   await piDiagCard.locator("[data-open-access-policy]").click()
-  await page.waitForFunction((id) => location.hash === `#/devices/nodes/${id}/access`, DIAG_DENIED_NODE_ID)
+  await page.waitForFunction((id) => location.hash === `#/settings/mydevices/nodes/${id}/settings`, DIAG_DENIED_NODE_ID)
   const policySection = page.locator('[data-node-execution-policy="denied"]')
   await policySection.waitFor()
   assert.match(await policySection.innerText(), /steve node policy set exec=on/)
   assert.doesNotMatch(await policySection.innerText(), /steve node restart/)
 
   // Remote Node with exec allowed: Pi shows one-click Install ACP adapter button and posts to /api/node-harnesses/{id}/pi/install
-  await page.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/${DIAG_ALLOWED_NODE_ID}/harness`)
+  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/${DIAG_ALLOWED_NODE_ID}/harness`)
   const allowedRoot = page.locator(`[data-node-harnesses="${DIAG_ALLOWED_NODE_ID}"]`)
   const piInstallBtn = allowedRoot.locator('[data-node-harness-id="pi"] [data-harness-attention-action="install"][data-harness-install="pi"]')
   await piInstallBtn.waitFor()
@@ -291,26 +295,26 @@ try {
   enPage.setDefaultTimeout(12_000)
   enPage.on("pageerror", (e) => errors.push(e.stack || e.message))
   await enPage.route("**/*", routeApi)
-  await enPage.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/${MACBOOK_NODE_ID}/harness`)
+  await enPage.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/${MACBOOK_NODE_ID}/harness`)
   const enRoot = enPage.locator(`[data-node-harnesses="${MACBOOK_NODE_ID}"]`)
+  await enRoot.locator('[data-harness-section-toggle="in_use"]').getByText("In use").waitFor()
   await enRoot.locator('[data-harness-section-toggle="available"]').getByText("Available").waitFor()
-  await enRoot.locator('[data-harness-section-toggle="attention"]').getByText("Needs attention").waitFor()
-  await enRoot.locator('[data-harness-section-toggle="not_installed"]').getByText("Not installed").waitFor()
+  await enRoot.locator('[data-harness-section-toggle="collapsed"]').getByText("Collapsed").waitFor()
   await enRoot.locator('[data-node-harness-id="antigravity"]').getByText("Missing from service PATH").waitFor()
   await enRoot.locator('[data-node-harness-id="antigravity"]').getByText("Copy refresh command").waitFor()
   await enRoot.locator('[data-node-harness-id="antigravity"] [data-missing-command-refresh]').getByText("steve node refresh-env").waitFor()
   await enRoot.locator('[data-node-harness-id="pi"]').getByText("Version outdated").waitFor()
   await enRoot.locator('[data-node-harness-id="claude-code"] [data-harness-models-toggle]').getByText("All 66 models").waitFor()
-  await enPage.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/${DIAG_DENIED_NODE_ID}/harness`)
+  await enPage.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/${DIAG_DENIED_NODE_ID}/harness`)
   const enDiag = enPage.locator(`[data-node-harnesses="${DIAG_DENIED_NODE_ID}"]`)
   await enDiag.locator('[data-node-harness-id="pi"]').getByText("ACP adapter not installed").waitFor()
   await enDiag.locator('[data-node-harness-id="pi"]').getByText("Pi's ACP adapter (@openma/pi-acp) is not installed", { exact: false }).waitFor()
-  await enDiag.locator('[data-node-harness-id="pi"] [data-open-access-policy]').getByText("Open Access to request or copy CLI command").waitFor()
+  await enDiag.locator('[data-node-harness-id="pi"] [data-open-access-policy]').getByText("Open Settings & Diagnostics to manage policy").waitFor()
   await enDiag.locator('[data-node-harness-id="codex"]').getByText("Startup failed").waitFor()
   await enPage.close()
 
   assert.deepEqual(errors, [])
-  process.stdout.write("Harness tab layout: 18 harnesses (4/4/10), 4-way diagnosis cards, exec_denied Access flow, remote adapter install, en/zh i18n, and 390px passed\n")
+  process.stdout.write("Harness tab layout: 18 harnesses (5/2/11), 4-way diagnosis cards, manual login copy, ModelDrawer search, exec_denied Settings flow, en/zh i18n, and 390px passed\n")
 } finally {
   await browser.close()
 }

@@ -62,7 +62,7 @@ use crate::disclosure::{self, MAX_REWRITES};
 use crate::flow_actions::{LateChannels, plan_in, plan_of};
 use crate::personas::{self, PersonaRow};
 use crate::respond::{self, DRAFT_OPTIONS, SUBJECT_MESSAGE};
-use crate::rules::{self, Act, ItemMode, Trigger};
+use crate::rules::{self, Act, Trigger};
 use crate::skip::{SkipAction, SkipDetail, SkipReason, SkipRecoveryResult};
 use crate::spaces::{self, Mode, SpaceRow};
 use crate::{ChannelResult, Channels, bindings, compose, fallback, send_state, write_blocks};
@@ -1955,14 +1955,18 @@ pub fn verify(
                     .map(|s| s.rules)
                     .unwrap_or(Value::Null),
             };
-            let speaks = matches!(act, Act::Reply | Act::CreateItem(_) | Act::Handoff);
+            let speaks = matches!(act, Act::Reply | Act::CreateItem | Act::Handoff);
             let replies = speaks
                 && rules::load(&rules_v, mode)
                     .iter()
                     .any(|r| r.act.code() == act.code());
             let src =
                 channel_message_repo::ingress::external_id_in_space(r, &row.ws, &space.id, source)?;
-            !set.muted && set.flow_id.is_none() && replies && src.is_some() && src == row.reply_to
+            set.participation_mode == steve_types::ParticipationMode::Active
+                && set.flow_id.is_none()
+                && replies
+                && src.is_some()
+                && src == row.reply_to
         }
         Auth::Trigger { source } => {
             crate::arbiter::command(r, &row.ws, &space, &space.connection_id, source)?.is_some()
@@ -3286,11 +3290,14 @@ pub(crate) async fn check_bot_live_turn_disclosure(
     }
     // Check space mute / flow / rules consistency with `verify` for `Auth::Rule`.
     if let Auth::Rule { .. } = &req.auth {
-        let muted_or_flow = ch.store().read(|r| -> ChannelResult<bool> {
+        let inactive_or_flow = ch.store().read(|r| -> ChannelResult<bool> {
             let set = spaces::settings(r, &req.target.space_id)?;
-            Ok(set.muted || set.flow_id.is_some())
+            Ok(
+                set.participation_mode != steve_types::ParticipationMode::Active
+                    || set.flow_id.is_some(),
+            )
         })?;
-        if muted_or_flow {
+        if inactive_or_flow {
             return Ok(LiveTurnDisclosure::HoldAsDraft);
         }
     }
@@ -4371,19 +4378,24 @@ impl Outbox {
         };
         for (_guard, (decision, ws, source)) in pending {
             let result = async {
-                let prior = ch.store().read(|r| -> ChannelResult<Option<String>> {
-                    channel_message_repo::projection::get(r, &source)?
+                let (prior, actor) = ch.store().read(|r| -> ChannelResult<_> {
+                    let prior = channel_message_repo::projection::get(r, &source)?
                         .filter(|row| row.direction == "in")
                         .map(|row| row.work_item_id)
-                        .ok_or_else(|| ApiError::not_found("消息"))
+                        .ok_or_else(|| ApiError::not_found("消息"))?;
+                    let actor = steve_store::DecisionRows(r)
+                        .get(&decision)?
+                        .and_then(|d| d.resolved_by);
+                    Ok((prior, actor))
                 })?;
                 let item = match prior {
                     Some(item) => item,
                     None => {
+                        let actor = actor.ok_or_else(|| ApiError::rule("缺少确认人"))?;
                         let mut plan = plan_of(ch.store(), &ws, &source)?;
-                        plan.act = Act::CreateItem(ItemMode::Start);
+                        plan.act = Act::CreateItem;
                         ch.responder()
-                            .to_item(ch, &plan)
+                            .to_item(ch, &plan, &actor)
                             .await?
                             .and_then(|a| a.item_id)
                             .ok_or_else(|| ApiError::rule("转事项尚未完成"))?

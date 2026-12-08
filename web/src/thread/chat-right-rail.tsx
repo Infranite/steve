@@ -1,6 +1,9 @@
 import {
   ArrowUpRightIcon,
+  CheckCircle2Icon,
   ChevronDownIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   ExternalLinkIcon,
   FileCodeIcon,
   FileTextIcon,
@@ -20,41 +23,41 @@ import {
   type ReactNode,
 } from "react"
 import { cn } from "cn"
-import {
-  closedAnalysisReport,
-} from "@/analysis-report"
-import { calendarApi } from "@/api/calendar"
 import { browserTz, dateForName, dayIn, hmIn, safeUrl, type Agenda } from "@/calendar/model"
 import { HarnessMark } from "@/components/harness-mark"
-import { AnalysisReportActions, AnalysisReportBadge } from "@/github/analysis-report-actions"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { Spinner } from "@/components/ui/spinner"
 import { renderUnifiedDiffLines } from "@/components/unified-diff"
 import { SubSteps } from "@/components/work-trail"
+import { formatSteveToolFallback } from "@/data/steve-tool-display"
 import { useTranscripts } from "@/data/transcript"
 import type { Transcript } from "@/data/transcript-model"
-import { itemView, openDecisions, useViewKinds } from "@/data/sync"
+import { itemView, settled, useDecisionView, useOpenDecisions, useSettledVersion, useViewKinds } from "@/data/sync"
 import type { ItemGitDiffFile, ItemGitResponse } from "@/gen"
 import { lang, useT } from "@/i18n"
-import { decisionText } from "@/i18n/decision"
+import { monthDayShort } from "@/i18n/format"
+import { inboxDecisionHref } from "@/inbox-link"
 import {
   aggregateSessionFiles,
   getSessionFilePatch,
 } from "@/item-workbench/session-files"
 
 type SessionFileSummary = ReturnType<typeof aggregateSessionFiles>[number]
+import { DigestBatchCard, DigestRollupCard, inferredTodoBadgeLabel } from "@/digest/digest-rollup-card"
 import { useItemGit, useItemGitDiff } from "@/item-workbench/state"
+import { drop } from "@/todos/parts"
 import { isEditableKeyboardTarget } from "@/lib/keyboard"
 import { reducedMotion } from "@/lib/motion"
 import {
+  STEVE_TOOL,
   botName,
+  decisionCard,
   getSession,
-  itemDisplayState,
+  itemDecisionCards,
   itemDisplayStatus,
   st,
-  useHubEvents,
   useItemDetail,
   useShellSelector,
   useStore,
@@ -63,8 +66,10 @@ import {
   type Rel,
   type Sess,
 } from "@/store"
-import { useMinute, useTodos } from "@/todos/data"
+import { DecisionCard } from "@/thread/decision-card"
+import { useMinute } from "@/todos/data"
 import type { Todo } from "@/todos/model"
+import { complete, dropNotMine } from "@/todos/parts"
 import {
   Blank,
   PanelHead,
@@ -76,22 +81,29 @@ import {
   useScrollMore,
 } from "@/ui"
 import {
-  CHAT_RIGHT_RAIL_TRIGGER,
   NoticesSection,
   setRailSheetOpen,
   toggleRail,
   useRail,
 } from "@/chat2"
+import { TODAY_UPCOMING_MAX } from "./attention-placement"
+import {
+  AccountIndicator,
+  ActorTag,
+  CalendarRangeReader,
+  NotMineButton,
+  SectionRuleHeader,
+  TodoCheckButton,
+  WorkspaceTodosReader,
+  useMedia,
+} from "./attention-parts"
 import {
   ACTION_ROW_GAP_PX,
   ACTION_ROW_HEIGHT_PX,
   INITIAL_EAGER_DIFF_FILES,
   MAX_VISIBLE_ACTIONS,
   MIN_VISIBLE_ACTIONS,
-  NOW_LABEL_COLLISION_MIN,
-  TIMELINE_EVENT_COMPACT_HEIGHT_PX,
-  TIMELINE_HOUR_HEIGHT_PX,
-  buildTodayTimelineModel,
+  buildTodayChecklistModel,
   computeVisibleActionCount,
   extractItemOrigin,
   extractRecentActions,
@@ -105,25 +117,14 @@ import {
   type ItemReleaseBadge,
   type RecentAction,
   type SelectedChatTarget,
+  type TodayChecklistModel,
+  type TodayChecklistRow,
+  type TodayChecklistTime,
 } from "./chat-right-model"
 import { threadMessages } from "./history"
 
 const RIGHT_RAIL_WIDTH_CLASS = "w-[clamp(340px,30vw,600px)]"
 const ACTIONS_BOTTOM_RESERVE_PX = 28
-
-function useMedia(query: string): boolean {
-  const [matches, setMatches] = useState(() =>
-    typeof window !== "undefined" ? window.matchMedia(query).matches : false,
-  )
-  useEffect(() => {
-    const mq = window.matchMedia(query)
-    const onChange = () => setMatches(mq.matches)
-    onChange()
-    mq.addEventListener("change", onChange)
-    return () => mq.removeEventListener("change", onChange)
-  }, [query])
-  return matches
-}
 
 function verticalScrollMask(more?: string): CSSProperties | undefined {
   if (!more) return undefined
@@ -144,8 +145,43 @@ function detailHrefOf(target: SelectedChatTarget): string {
   if (target.itemId) return `#/items/${target.itemId}`
   if (target.entityKind === "item") return `#/items/${target.entityId}`
   if (target.entityKind === "todo") return `#/todos/${target.entityId}`
+  if (target.sessionId) return `#/sessions/${target.sessionId}`
   if (target.entityKind === "session") return `#/sessions/${target.entityId}`
+  if (target.entityKind === "decision") return inboxDecisionHref(target.entityId)
   return "#/inbox"
+}
+
+function useDecisionSettled(decisionId: string | null): boolean {
+  const view = useDecisionView(decisionId)
+  useSettledVersion()
+  if (!decisionId) return false
+  if (view !== undefined) return view.status !== "open"
+  return settled().some((d) => d.id === decisionId && d.status !== "open")
+}
+
+function DecisionSettledBanner({ decisionId, className }: { decisionId: string; className?: string }) {
+  const t = useT()
+  return (
+    <div
+      role="status"
+      data-chat-right-decision-settled={decisionId}
+      className={cn(
+        "flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 type-footnote text-muted-foreground",
+        className,
+      )}
+    >
+      <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+        <CheckCircle2Icon className="size-3.5 shrink-0 text-success" aria-hidden />
+        <span className="truncate">{t("pages:chatRight.decisionSettled")}</span>
+      </span>
+      <a
+        href={inboxDecisionHref(decisionId)}
+        className="shrink-0 text-muted-foreground transition-colors hover:text-foreground hover:underline"
+      >
+        {t("pages:chatRight.openInInbox")}
+      </a>
+    </div>
+  )
 }
 
 function releaseBadgeTone(tone: Rel["tone"]) {
@@ -197,60 +233,6 @@ function sessionStateLabel(t: ReturnType<typeof useT>, state: Sess["st"]): strin
   }
 }
 
-function CalendarRangeReader({
-  from,
-  to,
-  userTz,
-  onAgenda,
-  onError,
-}: {
-  from: string
-  to: string
-  userTz: string
-  onAgenda: (agenda: Agenda | null) => void
-  onError: (err: string | null) => void
-}) {
-  const seqRef = useRef(0)
-  const mountedRef = useRef(true)
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
-
-  const fetchRange = () => {
-    const seq = ++seqRef.current
-    calendarApi.events({ from, to }).then(
-      (a) => {
-        if (!mountedRef.current || seq !== seqRef.current) return
-        onAgenda(a)
-        onError(null)
-      },
-      (err) => {
-        if (!mountedRef.current || seq !== seqRef.current) return
-        onError((err as Error).message || "calendar error")
-      },
-    )
-  }
-
-  useEffect(() => {
-    fetchRange()
-  }, [from, to, userTz]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  useHubEvents(["calendar", "settings"], fetchRange, 400)
-  return null
-}
-
-function WorkspaceTodosReader({ onTodos }: { onTodos: (todos: Todo[] | null) => void }) {
-  const shared = useTodos()
-  useEffect(() => {
-    onTodos(shared.todos)
-  }, [shared.todos, shared.ver, onTodos])
-  return null
-}
-
 function ScrollPane({
   children,
   className,
@@ -287,32 +269,62 @@ function ScrollPane({
 
 function MatterRightHeader({
   target,
+  detailItem,
   onSelectTab,
   onClearTarget,
   diffSummary,
 }: {
   target: SelectedChatTarget
+  detailItem?: Item | null
   onSelectTab: (tab: ChatRightTab) => void
   onClearTarget: () => void
   diffSummary?: { added: number; removed: number } | null
 }) {
   const t = useT()
+  const openDecs = useOpenDecisions()
+  const isStandaloneDecision =
+    target.entityKind === "decision" && !target.itemId && !target.sessionId
+  const isSessionDetail =
+    !target.itemId &&
+    (target.entityKind === "session" || (target.entityKind === "decision" && Boolean(target.sessionId)))
+  const decisionIdForHeader =
+    target.entityKind === "decision"
+      ? target.entityId
+      : detailItem
+        ? itemDecisionCards(detailItem, openDecs)[0]?.w.decision ?? null
+        : null
+  const decisionHref = decisionIdForHeader ? inboxDecisionHref(decisionIdForHeader) : null
   return (
     <div
-      className="flex h-13 shrink-0 items-center gap-2 border-b border-sidebar-border px-4"
+      className="flex h-13 shrink-0 items-center gap-1.5 border-b border-sidebar-border px-3"
       data-chat-right-header
     >
-      <Segmented
-        size="sm"
-        value={target.tab}
-        onChange={onSelectTab}
-        label={t("pages:chatRight.tabListLabel")}
-        options={[
-          ["overview", t("pages:chatRight.tabs.overview")],
-          ["changes", t("pages:chatRight.tabs.changes")],
-        ]}
-      />
-      {diffSummary && (diffSummary.added > 0 || diffSummary.removed > 0) && (
+      <button
+        type="button"
+        onClick={onClearTarget}
+        data-chat-right-back-today
+        className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-md px-1.5 type-footnote font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <ChevronLeftIcon className="size-3.5 shrink-0" aria-hidden />
+        <span>{t("pages:chatRight.backToToday")}</span>
+      </button>
+      {isStandaloneDecision ? (
+        <span className="min-w-0 truncate type-callout font-medium text-foreground">
+          {t("pages:chatRight.decideMeta")}
+        </span>
+      ) : (
+        <Segmented
+          size="sm"
+          value={target.tab}
+          onChange={onSelectTab}
+          label={t("pages:chatRight.tabListLabel")}
+          options={[
+            ["overview", t("pages:chatRight.tabs.overview")],
+            ["changes", t("pages:chatRight.tabs.changes")],
+          ]}
+        />
+      )}
+      {!isStandaloneDecision && diffSummary && (diffSummary.added > 0 || diffSummary.removed > 0) && (
         <DiffCounts
           added={diffSummary.added}
           removed={diffSummary.removed}
@@ -320,17 +332,33 @@ function MatterRightHeader({
           className="shrink-0 type-footnote"
         />
       )}
-      <div className="ml-auto flex shrink-0 items-center gap-1">
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          className="text-muted-foreground hover:text-foreground"
-          aria-label={t("pages:chatRight.openDetail")}
-          onClick={() => go(detailHrefOf(target))}
-          data-chat-right-open-detail
-        >
-          <ArrowUpRightIcon />
-        </Button>
+      <div className="ml-auto flex min-w-0 shrink items-center gap-1">
+        {decisionHref && (
+          <a
+            href={decisionHref}
+            data-chat-right-open-inbox
+            aria-label={t("pages:chatRight.openInInboxLabel")}
+            title={t("pages:chatRight.openInInboxLabel")}
+            className="inline-flex min-w-0 items-center gap-1 rounded-md px-1.5 py-1 type-footnote text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="truncate">
+              {t(isStandaloneDecision ? "pages:chatRight.openInInboxLabel" : "pages:chatRight.openInInbox")}
+            </span>
+            <ArrowUpRightIcon className="size-3.5 shrink-0" aria-hidden />
+          </a>
+        )}
+        {!isStandaloneDecision && (
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            className="text-muted-foreground hover:text-foreground"
+            aria-label={t(isSessionDetail ? "pages:chatRight.openSessionDetail" : "pages:chatRight.openDetail")}
+            onClick={() => go(detailHrefOf(target))}
+            data-chat-right-open-detail
+          >
+            <ArrowUpRightIcon />
+          </Button>
+        )}
         <Button
           variant="ghost"
           size="icon-sm"
@@ -403,6 +431,19 @@ function actionVerbText(
         return t("pages:chatRight.timelineVerb.sys")
     }
   }
+  if (a.kind === "steve") {
+    const mapped = a.tool ? STEVE_TOOL[a.tool] : undefined
+    if (mapped && mapped !== a.tool && mapped !== "Steve") return mapped
+    if (a.verb) {
+      const verbMapped = STEVE_TOOL[a.verb]
+      if (verbMapped && verbMapped !== a.verb && verbMapped !== "Steve") return verbMapped
+      if (a.verb !== "Steve" && a.verb !== "steve_tool_call") {
+        if (a.tool && a.verb === a.tool) return formatSteveToolFallback(a.tool)
+        return a.verb
+      }
+    }
+    return a.tool ? formatSteveToolFallback(a.tool) : t("pages:chatRight.actionVerb.steve")
+  }
   if (a.kind !== "other" && KNOWN_TOOL_KINDS.has(a.kind)) {
     return t(`pages:chatRight.actionVerb.${a.kind}` as "pages:chatRight.actionVerb.run")
   }
@@ -463,7 +504,7 @@ function RecentActionsSection({
 
   const shown = expanded ? actions : actions.slice(0, visibleLimit)
   const canExpand = actions.length > visibleLimit
-  const verbColClass = currentLang === "zh-CN" ? "w-11" : "w-16"
+  const verbColClass = currentLang === "zh-CN" ? "min-w-11 max-w-28" : "min-w-16 max-w-36"
 
   return (
     <section className="min-w-0 py-3 last:pb-0" data-chat-right-section="actions">
@@ -577,8 +618,9 @@ function ItemOverviewView({
       extractItemOrigin({
         originMsgId: item.thread?.origin_msg,
         messages,
+        serverOrigin: item.originView ?? null,
       }),
-    [item.thread?.origin_msg, messages],
+    [item.thread?.origin_msg, messages, item.originView],
   )
 
   const { prs, others: nonPrOutputs, release } = useMemo(
@@ -610,15 +652,10 @@ function ItemOverviewView({
     [evGroups, timelineEntries],
   )
 
-  const decision =
-    target.entityKind === "decision"
-      ? openDecisions().find((d) => d.id === target.entityId) ?? item.wait
-      : item.wait
-  const decisionQuestion = decision
-    ? "q" in decision
-      ? decision.q
-      : decisionText(decision.question)
-    : ""
+  const openDecs = useOpenDecisions()
+  const preferredDecisionId = target.entityKind === "decision" ? target.entityId : null
+  const decisionCards = itemDecisionCards(item, openDecs, preferredDecisionId)
+  const targetedDecisionSettled = useDecisionSettled(preferredDecisionId)
 
   const metaParts = [item.id, projectName, botLabel, modelName].filter(Boolean)
   const originAuthor = origin?.author
@@ -636,8 +673,6 @@ function ItemOverviewView({
       : ""
   const originMeta = [originAuthor, originTime].filter(Boolean).join(" · ")
 
-  const itemStateKind = itemDisplayState(item).kind
-  const closedReport = closedAnalysisReport(itemStateKind, item.isAnalysisReport, item.analysisReport)
   return (
     <ScrollPane onScrollEl={setScrollEl} testAttr={{ "data-chat-right-panel": "overview" }}>
       <div className="flex min-w-0 flex-col divide-y divide-border/55 px-4 pb-5 pt-3.5">
@@ -650,13 +685,8 @@ function ItemOverviewView({
                 {item.t}
               </h2>
             </div>
-            {!closedReport && <Status s={itemDisplayStatus(item)} />}
+            <Status s={itemDisplayStatus(item)} />
           </div>
-          {closedReport && (
-            <div className="flex flex-wrap items-center gap-2 pt-0.5">
-              <AnalysisReportBadge report={closedReport} pill />
-            </div>
-          )}
           {metaParts.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 type-footnote text-muted-foreground">
               {metaParts.map((part, idx) => (
@@ -670,14 +700,15 @@ function ItemOverviewView({
               ))}
             </div>
           )}
-          {closedReport && (
-            <AnalysisReportActions itemId={item.id} report={closedReport} compact />
-          )}
-          {decisionQuestion && (
-            <div className="mt-1 border-l-2 border-attention bg-attention/8 px-2.5 py-1.5 type-footnote text-foreground">
-              <div className="font-medium text-attention">{t("pages:chatRight.decideMeta")}</div>
-              <div className="mt-0.5 break-words">{decisionQuestion}</div>
+          {decisionCards.length > 0 && (
+            <div className="mt-2 flex min-w-0 flex-col gap-2.5" data-chat-right-decision>
+              {decisionCards.map(({ i, w }) => (
+                <DecisionCard key={w.decision} i={i} w={w} showItem={false} />
+              ))}
             </div>
+          )}
+          {targetedDecisionSettled && preferredDecisionId && (
+            <DecisionSettledBanner decisionId={preferredDecisionId} className="mt-2" />
           )}
         </div>
 
@@ -690,10 +721,20 @@ function ItemOverviewView({
             <div className="py-0.5 type-callout text-foreground">
               {item.progress}
             </div>
-          ) : (
+          ) : !item.digestRollup && !item.digestBatch ? (
             <Blank className="px-2 py-2 type-footnote">
               {t("pages:chatRight.noProgress")}
             </Blank>
+          ) : null}
+          {item.digestRollup && (
+            <div className="mt-2">
+              <DigestRollupCard rollup={item.digestRollup} compact />
+            </div>
+          )}
+          {item.digestBatch && (
+            <div className="mt-2">
+              <DigestBatchCard batch={item.digestBatch} compact />
+            </div>
           )}
         </section>
 
@@ -710,7 +751,18 @@ function ItemOverviewView({
                   {originMeta}
                 </span>
               )}
-              <span>{origin.text}</span>
+              {origin.label && (
+                <Badge variant="secondary" size="sm" className="mr-1.5 align-baseline">
+                  {origin.label}
+                </Badge>
+              )}
+              {origin.href ? (
+                <a href={origin.href} className="hover:underline" data-chat-right-origin-link>
+                  {origin.text}
+                </a>
+              ) : (
+                <span>{origin.text}</span>
+              )}
             </div>
           ) : (
             <div className="type-footnote text-muted-foreground">
@@ -722,12 +774,28 @@ function ItemOverviewView({
         {/* 3. 产出 */}
         <section className="min-w-0 py-3" data-chat-right-section="outputs">
           <SectionLabel>{t("pages:chatRight.section.outputs")}</SectionLabel>
-          {!branch && prs.length === 0 && !release && totalFiles === 0 && nonPrOutputs.length === 0 ? (
+          {!branch && prs.length === 0 && !release && totalFiles === 0 && nonPrOutputs.length === 0 && !item.digestRollup && !item.digestBatch ? (
             <Blank className="px-2 py-2 type-footnote">
               {t("pages:chatRight.noOutputs")}
             </Blank>
           ) : (
             <div className="flex flex-col gap-0.5">
+              {item.digestRollup && !branch && prs.length === 0 && !release && totalFiles === 0 && nonPrOutputs.length === 0 && (
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 py-1 type-footnote text-muted-foreground" data-chat-right-digest-outputs>
+                  <span>{t("views:digest.recordedTodos", { count: item.digestRollup.recorded.todos_count })}</span>
+                  <span>·</span>
+                  <span>{t("views:digest.recordedMemories", { count: item.digestRollup.recorded.memories_count })}</span>
+                  <span>·</span>
+                  <span>{t("views:digest.recordedSummaries", { count: item.digestRollup.recorded.summaries_count })}</span>
+                </div>
+              )}
+              {item.digestBatch && !branch && prs.length === 0 && !release && totalFiles === 0 && nonPrOutputs.length === 0 && (
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 py-1 type-footnote text-muted-foreground" data-chat-right-digest-outputs>
+                  <span>{t("views:digest.recordedTodos", { count: item.digestBatch.todos_count })}</span>
+                  <span>·</span>
+                  <span>{t("views:digest.recordedChanges", { count: item.digestBatch.changes_count })}</span>
+                </div>
+              )}
               {branch && (
                 <div
                   className="flex min-w-0 items-center gap-2 py-1"
@@ -813,7 +881,7 @@ function ItemOverviewView({
           actions={recentActions}
           scrollEl={scrollEl}
           resetKey={item.id}
-          layoutKey={`${item.id}:${planSteps.length}:${Boolean(origin)}:${prs.length}:${totalFiles}:${nonPrOutputs.length}:${Boolean(decisionQuestion)}`}
+          layoutKey={`${item.id}:${planSteps.length}:${Boolean(origin)}:${prs.length}:${totalFiles}:${nonPrOutputs.length}:${decisionCards.length}:${targetedDecisionSettled}`}
         />
       </div>
     </ScrollPane>
@@ -830,15 +898,19 @@ function SessionOrTodoFallbackOverview({
   const t = useT()
   useStore()
   useViewKinds(["decision", "session"])
+  const openDecs = useOpenDecisions()
+  const ready = useShellSelector(() => st.ready)
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null)
 
   const session = target.entityKind === "session" ? getSession(target.entityId) : undefined
   const todo =
     target.entityKind === "todo" ? todos?.find((x) => x.id === target.entityId) : undefined
-  const orphanDecision =
-    target.entityKind === "decision"
-      ? openDecisions().find((d) => d.id === target.entityId)
-      : undefined
+  const targetDecisionId = target.entityKind === "decision" ? target.entityId : null
+  const standaloneDecision = targetDecisionId
+    ? openDecs.find((d) => d.id === targetDecisionId)
+    : undefined
+  const standaloneCard = standaloneDecision ? decisionCard(standaloneDecision) : null
+  const standaloneSettled = useDecisionSettled(targetDecisionId)
   const sessionList = useMemo(() => (session ? [session.id] : []), [session?.id])
   const transcripts = useTranscripts(sessionList, sessionList)
   const evGroups = useMemo(
@@ -858,20 +930,56 @@ function SessionOrTodoFallbackOverview({
           <div className="flex flex-col gap-1.5" data-chat-right-summary>
             <div className="flex items-start justify-between gap-2">
               <h2 className="type-headline text-foreground">{todo.text}</h2>
-              <Badge tone={todo.state === "done" ? "success" : "info"} size="sm">
-                {t("pages:chatRight.todoMeta")}
-              </Badge>
+              <div className="flex shrink-0 items-center gap-1">
+                <Badge tone={todo.state === "done" ? "success" : "info"} size="sm">
+                  {todo.source !== "you"
+                    ? inferredTodoBadgeLabel(t, todo.inferred_kind, todo.source)
+                    : t("pages:chatRight.todoMeta")}
+                </Badge>
+                {todo.state === "open" && todo.source === "steve" && (
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    className="size-7 text-muted-foreground hover:text-destructive"
+                    aria-label={t("todos:action.removeInferred")}
+                    title={t("todos:action.removeInferred")}
+                    data-todo-remove={todo.id}
+                    onClick={() => void drop(todo)}
+                  >
+                    <XIcon className="size-3.5" />
+                  </Button>
+                )}
+              </div>
             </div>
             {todo.matter?.title && (
               <div className="type-footnote text-muted-foreground">{todo.matter.title}</div>
             )}
           </div>
-          {excerpt && (
-            <section>
+          {(excerpt || (todo.sources?.length ?? 0) > 0) && (
+            <section className="flex flex-col gap-2">
               <SectionLabel>{t("pages:chatRight.section.origin")}</SectionLabel>
-              <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 type-callout whitespace-pre-wrap text-foreground/90">
-                {excerpt}
-              </div>
+              {excerpt && (
+                <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 type-callout whitespace-pre-wrap text-foreground/90">
+                  {excerpt}
+                </div>
+              )}
+              {todo.sources?.length > 0 && (
+                <div className="flex flex-col gap-1">
+                  {todo.sources.map((s) => (
+                    <div key={s.conv + s.message} className="type-footnote text-muted-foreground">
+                      {s.href ? (
+                        <a href={s.href} className="inline-flex items-center gap-1 hover:text-foreground hover:underline" data-todo-source-link>
+                          <span>{s.name ?? s.conv}</span>
+                          <ExternalLinkIcon className="size-3" aria-hidden />
+                        </a>
+                      ) : (
+                        <span>{s.name ?? s.conv}</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </section>
           )}
         </div>
@@ -879,31 +987,30 @@ function SessionOrTodoFallbackOverview({
     )
   }
 
-  if (orphanDecision) {
-    const q = decisionText(orphanDecision.question)
+  if (standaloneCard) {
     return (
       <ScrollPane testAttr={{ "data-chat-right-panel": "overview" }}>
-        <div className="flex flex-col gap-4 px-4 pb-6 pt-4">
-          <div className="flex flex-col gap-1.5" data-chat-right-summary>
-            <div className="flex items-start justify-between gap-2">
-              <h2 className="min-w-0 flex-1 type-headline break-words text-foreground">
-                {q || orphanDecision.id}
-              </h2>
-              <Badge tone="warning" size="sm">
-                {t("pages:chatRight.decideMeta")}
-              </Badge>
-            </div>
-            {orphanDecision.draft && (
-              <section className="mt-2">
-                <SectionLabel>{t("pages:chatRight.section.outputs")}</SectionLabel>
-                <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 type-callout whitespace-pre-wrap text-foreground/90">
-                  {orphanDecision.draft}
-                </div>
-              </section>
-            )}
-          </div>
+        <div className="flex min-w-0 flex-col gap-3 px-4 pb-6 pt-3.5" data-chat-right-decision>
+          <DecisionCard key={standaloneCard.w.decision} i={standaloneCard.i} w={standaloneCard.w} />
         </div>
       </ScrollPane>
+    )
+  }
+
+  if (targetDecisionId && standaloneSettled) {
+    return (
+      <div className="p-4">
+        <DecisionSettledBanner decisionId={targetDecisionId} className="py-2.5" />
+      </div>
+    )
+  }
+
+  if (targetDecisionId && !ready) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6 type-callout text-muted-foreground">
+        <Spinner className="mr-2 size-4" />
+        <span>{t("pages:chatRight.loadingItem")}</span>
+      </div>
     )
   }
 
@@ -1302,12 +1409,181 @@ function ItemChangesView({
   )
 }
 
+function checklistTimeText(time: TodayChecklistTime, t: ReturnType<typeof useT>): string {
+  switch (time.kind) {
+    case "overdue":
+      return time.dueDay
+        ? monthDayShort(dateForName(time.dueDay), "UTC")
+        : t("pages:chatRight.today.overdue")
+    case "all_day":
+      return t("pages:chatRight.today.allDay")
+    case "range":
+      return `${time.startHm}–${time.endHm}`
+    case "by_time":
+      return t("pages:chatRight.today.dueBy", { time: time.hm })
+    case "today":
+      return t("pages:chatRight.today.dueToday")
+  }
+}
+
+function TodayChecklistItemRow({
+  row,
+  onFirstAction,
+}: {
+  row: TodayChecklistRow
+  onFirstAction?: () => void
+}) {
+  const t = useT()
+  const timeText = checklistTimeText(row.time, t)
+
+  if (row.kind === "meeting") {
+    const titleTip = row.location
+      ? `${row.title} · ${timeText} · ${row.location}`
+      : `${row.title} · ${timeText}`
+    return (
+      <div
+        data-chat-right-today-event={row.entityId}
+        title={titleTip}
+        className="grid grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-x-2 rounded-lg px-2 py-[5px] transition-colors hover:bg-sidebar-accent/50"
+      >
+        <span className="flex h-5 items-center justify-center" aria-hidden>
+          <span className="h-3.5 w-[3px] rounded-full bg-foreground/45" />
+        </span>
+        <span className="block min-w-0">
+          <span className="flex min-w-0 items-baseline gap-2" data-chat-right-event-row>
+            <span
+              data-chat-right-event-time
+              className="shrink-0 font-mono type-footnote tabular-nums text-muted-foreground"
+            >
+              {timeText}
+            </span>
+            <span
+              data-chat-right-event-title
+              className="min-w-0 flex-1 truncate type-callout font-medium text-foreground"
+            >
+              {row.title}
+            </span>
+          </span>
+          {row.location && (
+            <span className="flex min-w-0 items-center gap-1 type-footnote text-muted-foreground">
+              <MapPinIcon className="size-3 shrink-0 text-tertiary" aria-hidden />
+              <span className="truncate">{row.location}</span>
+            </span>
+          )}
+        </span>
+        <ActorTag actor={row.actor} />
+      </div>
+    )
+  }
+
+  const todo = row.todo
+  const hasMeta = row.isInferred || row.sourceLabel || row.sourceHref || row.sourceAccount || row.goalTitle
+  return (
+    <div
+      data-chat-right-today-todo={row.entityId}
+      data-overdue={row.late ? "true" : undefined}
+      className="grid grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-x-2 rounded-lg px-2 py-[5px] transition-colors hover:bg-sidebar-accent/50"
+    >
+      <span className="flex h-5 items-center justify-center">
+        {todo && (
+          <TodoCheckButton
+            inferred={row.isInferred}
+            ariaLabel={t("pages:chatTodos.markDone")}
+            onClick={() => {
+              onFirstAction?.()
+              void complete(todo, true)
+            }}
+            testAttr={{ "data-chat-right-todo-complete": row.entityId }}
+          />
+        )}
+      </span>
+      <span className="flex min-w-0 items-baseline gap-2">
+        <span
+          className={cn(
+            "shrink-0 font-mono type-footnote tabular-nums",
+            row.late ? "font-medium text-attention" : "text-muted-foreground",
+          )}
+        >
+          {timeText}
+        </span>
+        <a
+          href={`#/todos/${row.entityId}`}
+          onClick={() => onFirstAction?.()}
+          className="min-w-0 flex-1 truncate type-callout font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {row.title}
+        </a>
+      </span>
+      <ActorTag actor={row.actor} />
+
+      {hasMeta && (
+        <>
+          <span aria-hidden />
+          <span className="flex min-w-0 items-center gap-1 type-footnote text-muted-foreground">
+            {row.isInferred && (
+              <span className="shrink-0 font-medium text-muted-foreground" data-chat-todo-inferred>
+                {t("pages:chatTodos.inferred")}
+              </span>
+            )}
+            {row.isInferred && (row.sourceLabel || row.sourceHref || row.goalTitle) && (
+              <span className="shrink-0 text-tertiary/70">·</span>
+            )}
+            {row.sourceHref ? (
+              <a
+                href={row.sourceHref}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onFirstAction?.()
+                }}
+                data-chat-todo-source-link
+                className="min-w-0 truncate hover:text-foreground hover:underline"
+              >
+                {row.sourceLabel || row.sourceHref}
+              </a>
+            ) : row.sourceLabel ? (
+              <span className="min-w-0 truncate">{row.sourceLabel}</span>
+            ) : null}
+            <AccountIndicator account={row.sourceAccount} />
+            {row.goalTitle && (row.sourceLabel || row.sourceHref) && (
+              <span className="shrink-0 text-tertiary/70">·</span>
+            )}
+            {row.goalTitle && <span className="min-w-0 truncate">{row.goalTitle}</span>}
+          </span>
+          <span className="flex justify-end pl-1">
+            {row.isInferred && todo && (
+              <NotMineButton
+                todoId={row.entityId}
+                onClick={() => {
+                  onFirstAction?.()
+                  void dropNotMine(todo)
+                }}
+              />
+            )}
+          </span>
+        </>
+      )}
+    </div>
+  )
+}
+
 function TodayRightView({
   open,
   tz,
+  onOpenItem,
+  todayModel,
+  calendarConnected,
+  expandedUpcoming,
+  onToggleExpandUpcoming,
+  onFirstAction,
 }: {
   open: boolean
   tz: string
+  onOpenItem?: (itemId: string) => void
+  todayModel?: TodayChecklistModel
+  calendarConnected?: boolean
+  expandedUpcoming?: boolean
+  onToggleExpandUpcoming?: () => void
+  onFirstAction?: () => void
 }) {
   const t = useT()
   const currentLang = lang()
@@ -1316,37 +1592,40 @@ function TodayRightView({
   const { noticesRequested } = useRail()
   const userTz = useUserTimezone()?.effective || ""
 
+  const useLifted = todayModel !== undefined
   const [agenda, setAgenda] = useState<Agenda | null>(null)
   const [calError, setCalError] = useState<string | null>(null)
+  const [calLoaded, setCalLoaded] = useState(false)
   const [wsTodos, setWsTodos] = useState<Todo[] | null>(null)
+  const [localExpanded, setLocalExpanded] = useState(false)
 
   useEffect(() => {
     setAgenda(null)
     setCalError(null)
+    setCalLoaded(false)
+    setLocalExpanded(false)
   }, [wsId])
 
-  const preModel = useMemo(
+  const effectiveExpanded = expandedUpcoming ?? localExpanded
+  const handleToggleUpcoming =
+    onToggleExpandUpcoming ?? (() => setLocalExpanded((v) => !v))
+
+  const fallbackModel = useMemo(
     () =>
-      buildTodayTimelineModel({
+      buildTodayChecklistModel({
         events: agenda?.events ?? [],
         todos: wsTodos ?? [],
         nowMs: now,
         tz,
+        expandedUpcoming: effectiveExpanded,
       }),
-    [agenda, wsTodos, now, tz],
+    [agenda, wsTodos, now, tz, effectiveExpanded],
   )
+  const model = todayModel ?? fallbackModel
 
-  const tomorrowWeekday = useMemo(() => {
-    try {
-      const locale = currentLang === "zh-CN" ? "zh-CN" : "en-US"
-      return new Intl.DateTimeFormat(locale, {
-        weekday: "short",
-        timeZone: "UTC",
-      }).format(dateForName(preModel.tomorrowDay))
-    } catch {
-      return ""
-    }
-  }, [preModel.tomorrowDay, currentLang])
+  const effectiveCalendarConnected =
+    calendarConnected ??
+    !(wsId && (Boolean(calError) || (calLoaded && (agenda?.calendars?.length ?? 0) === 0)))
 
   const todayDateLabel = useMemo(() => {
     try {
@@ -1356,34 +1635,35 @@ function TodayRightView({
         month: "short",
         day: "numeric",
         timeZone: "UTC",
-      }).format(dateForName(preModel.todayDay))
+      }).format(dateForName(model.todayDay))
     } catch {
       return ""
     }
-  }, [preModel.todayDay, currentLang])
+  }, [model.todayDay, currentLang])
 
-  const startMin = preModel.startHour * 60
-  const totalHeightPx = preModel.hours.length * TIMELINE_HOUR_HEIGHT_PX
-  const pxPerMin = TIMELINE_HOUR_HEIGHT_PX / 60
+  const showUpcomingOverflowToggle =
+    model.upcomingOverflow > 0 ||
+    (effectiveExpanded && model.upcoming.length > TODAY_UPCOMING_MAX)
 
   return (
     <>
-      {wsId && open && (
+      {!useLifted && wsId && open && (
         <>
           <CalendarRangeReader
             key={wsId}
-            from={preModel.todayDay}
-            to={preModel.tomorrowDay}
+            from={model.todayDay}
+            to={model.tomorrowDay}
             userTz={userTz}
             onAgenda={setAgenda}
             onError={setCalError}
+            onLoaded={setCalLoaded}
           />
           <WorkspaceTodosReader onTodos={setWsTodos} />
         </>
       )}
       <PanelHead
-        title={t(CHAT_RIGHT_RAIL_TRIGGER.labelKey)}
-        closeLabel={t(CHAT_RIGHT_RAIL_TRIGGER.hideKey)}
+        title={t("pages:chatRight.today.title")}
+        closeLabel={t("pages:chatRight.hideRail")}
         onClose={toggleRail}
         closeTest="data-rail-close"
         data-rail-head
@@ -1393,292 +1673,115 @@ function TodayRightView({
             {todayDateLabel}
           </span>
         )}
+        <a
+          href="#/calendar"
+          data-chat-right-open-calendar
+          onClick={() => onFirstAction?.()}
+          className="ml-auto inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-1 type-footnote text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <span>{t("pages:chatRight.today.openCalendar")}</span>
+          <ArrowUpRightIcon className="size-3 shrink-0" aria-hidden />
+        </a>
       </PanelHead>
 
       <ScrollPane testAttr={{ "data-chat-right-panel": "today" }}>
-        <div className="flex min-w-0 flex-col gap-4 px-4 pb-6 pt-3">
-          {calError && (
-            <div className="py-1 type-footnote text-muted-foreground" data-chat-right-calendar-error>
-              {t("pages:chatRight.today.calendarUnavailable")}
-            </div>
-          )}
-
-          {preModel.allDayEvents.length > 0 && (
-            <div className="flex flex-col divide-y divide-border/50 border-b border-border/50 pb-1" data-chat-right-today-allday>
-              {preModel.allDayEvents.map((e) => (
-                <div
-                  key={e.id}
-                  className="flex items-center gap-2 py-1 type-footnote"
-                >
-                  <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/50" aria-hidden />
-                  <span className="shrink-0 font-medium text-muted-foreground">
-                    {t("pages:chatRight.today.allDay")}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-foreground">
-                    {e.title}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Day Schedule (collapse empty 10-hour grid when no timed meetings exist today) */}
-          <section className="min-w-0" data-chat-right-today-timeline>
-            {preModel.timedEvents.length > 0 ? (
-              <div
-                className="relative mt-1.5 mb-2 select-none"
-                style={{ height: `${totalHeightPx}px` }}
+        <div className="flex min-w-0 flex-col gap-3 px-2.5 pb-6 pt-2.5">
+          {!effectiveCalendarConnected && (
+            <div
+              className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/35 px-3 py-2 type-footnote text-muted-foreground"
+              data-chat-right-calendar-disconnected
+            >
+              <span>{t("pages:chatRight.today.calendarUnavailable")}</span>
+              <a
+                href="#/integrations"
+                onClick={() => onFirstAction?.()}
+                className="inline-flex shrink-0 items-center gap-0.5 font-medium text-foreground hover:underline"
               >
-                {/* Hourly hairlines + time gutter */}
-                {preModel.hours.map((hour, idx) => {
-                  const topPx = idx * TIMELINE_HOUR_HEIGHT_PX
-                  const hideLabel =
-                    preModel.showNowLine &&
-                    Math.abs(hour * 60 - preModel.nowMinutes) <= NOW_LABEL_COLLISION_MIN
-                  return (
-                    <div
-                      key={hour}
-                      className="pointer-events-none absolute inset-x-0 flex items-start"
-                      style={{
-                        top: `${topPx}px`,
-                        height: `${TIMELINE_HOUR_HEIGHT_PX}px`,
-                      }}
-                    >
-                      <span
-                        className={cn(
-                          "w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary",
-                          hideLabel && "opacity-0",
-                        )}
-                      >
-                        {`${String(hour).padStart(2, "0")}:00`}
-                      </span>
-                      <div className="flex-1 border-t border-border/50" />
-                    </div>
-                  )
-                })}
-                {/* Closing hour tick at end of timeline */}
-                <div
-                  className="pointer-events-none absolute inset-x-0 flex items-start"
-                  style={{ top: `${totalHeightPx}px` }}
-                >
-                  <span
-                    className={cn(
-                      "w-11 shrink-0 -translate-y-2 pr-2 text-right font-mono type-footnote tabular-nums text-tertiary",
-                      preModel.showNowLine &&
-                        Math.abs(preModel.endHour * 60 - preModel.nowMinutes) <=
-                          NOW_LABEL_COLLISION_MIN &&
-                        "opacity-0",
-                    )}
-                  >
-                    {`${String(preModel.endHour).padStart(2, "0")}:00`}
-                  </span>
-                  <div className="flex-1 border-t border-border/50" />
-                </div>
+                <span>{t("pages:chatRight.today.connectCalendar")}</span>
+                <ChevronRightIcon className="size-3" aria-hidden />
+              </a>
+            </div>
+          )}
 
-                {/* Red Now horizontal hairline strictly beneath meeting cards (z-[5]) */}
-                {preModel.showNowLine && (
-                  <div
-                    className="pointer-events-none absolute left-11 right-0 z-[5] h-[1.5px] -translate-y-1/2 bg-destructive"
-                    style={{
-                      top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
-                    }}
-                    aria-hidden
-                    data-chat-right-now-bar
+          {model.overdue.length > 0 && (
+            <section className="min-w-0" data-chat-right-overdue>
+              <SectionRuleHeader
+                label={t("pages:chatRight.today.overdue")}
+                count={model.overdue.length}
+                collapsible={false}
+                stickyBg="bg-sidebar"
+              />
+              <div className="flex flex-col">
+                {model.overdue.map((row) => (
+                  <TodayChecklistItemRow
+                    key={row.key}
+                    row={row}
+                    onFirstAction={onFirstAction}
                   />
-                )}
-
-                {/* Event column (z-10 cards occlude horizontal now bar cleanly) */}
-                <div className="absolute inset-y-0 left-11 right-0">
-                  {preModel.timedEvents.map((ev) => {
-                    const compactInline = ev.heightPx < TIMELINE_EVENT_COMPACT_HEIGHT_PX
-                    const leftStyle = `${(ev.col / ev.cols) * 100}%`
-                    const widthStyle =
-                      ev.col + ev.span === ev.cols
-                        ? `${(ev.span / ev.cols) * 100}%`
-                        : `calc(${(ev.span / ev.cols) * 100}% - 2px)`
-                    const fullRange = `${ev.startHm}–${ev.endHm}`
-                    const timeText = ev.cols >= 2 ? ev.startHm : fullRange
-                    const eventTitleTip = ev.location
-                      ? `${ev.title} · ${fullRange} · ${ev.location}`
-                      : `${ev.title} · ${fullRange}`
-                    return (
-                      <div
-                        key={ev.id}
-                        data-chat-right-today-event={ev.id}
-                        data-status={ev.status}
-                        title={eventTitleTip}
-                        className={cn(
-                          "absolute z-10 flex flex-col justify-center overflow-hidden rounded-md border py-0.5",
-                          ev.cols >= 2 ? "px-1.5" : "px-2",
-                          ev.status === "past" && "border-border/55 bg-sidebar",
-                          ev.status === "upcoming" && "border-border/70 bg-card",
-                          ev.status === "current" &&
-                            "border-blue/45 border-l-2 border-l-blue bg-[color-mix(in_srgb,var(--blue)_9%,var(--card))]",
-                        )}
-                        style={{
-                          top: `${ev.topPx}px`,
-                          height: `${ev.heightPx}px`,
-                          left: leftStyle,
-                          width: widthStyle,
-                        }}
-                      >
-                        {compactInline ? (
-                          <div
-                            data-chat-right-event-row
-                            className={cn(
-                              "flex min-w-0 items-center truncate type-footnote",
-                              ev.cols >= 2 ? "gap-1" : "gap-1.5",
-                            )}
-                          >
-                            <span
-                              data-chat-right-event-title
-                              className={cn(
-                                "min-w-[1.5rem] flex-1 truncate font-medium",
-                                ev.status === "past" ? "text-muted-foreground" : "text-foreground",
-                              )}
-                            >
-                              {ev.title}
-                            </span>
-                            <span
-                              data-chat-right-event-time
-                              className="shrink-0 font-mono type-label tabular-nums text-tertiary"
-                            >
-                              {timeText}
-                            </span>
-                          </div>
-                        ) : (
-                          <>
-                            <div
-                              data-chat-right-event-title
-                              className={cn(
-                                "truncate type-footnote font-medium",
-                                ev.status === "past" ? "text-muted-foreground" : "text-foreground",
-                              )}
-                            >
-                              {ev.title}
-                            </div>
-                            <div className="flex min-w-0 items-center gap-1.5 truncate type-label text-muted-foreground tabular-nums">
-                              <span data-chat-right-event-time className="shrink-0 font-mono">
-                                {timeText}
-                              </span>
-                              {ev.location && ev.cols === 1 && (
-                                <span className="inline-flex min-w-0 items-center gap-0.5 truncate">
-                                  <MapPinIcon className="size-2.5 shrink-0" aria-hidden />
-                                  <span className="truncate">{ev.location}</span>
-                                </span>
-                              )}
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-
-                {/* Red Now gutter clock & dot above cards */}
-                {preModel.showNowLine && (
-                  <div
-                    className="pointer-events-none absolute left-0 z-20 flex -translate-y-1/2 items-center"
-                    style={{
-                      top: `${(preModel.nowMinutes - startMin) * pxPerMin}px`,
-                    }}
-                    aria-label={t("pages:chatRight.today.now")}
-                    data-chat-right-now-line
-                  >
-                    <span className="w-11 shrink-0 bg-sidebar pr-2 text-right font-mono type-label font-medium tabular-nums text-destructive">
-                      {hmIn(now, tz)}
-                    </span>
-                    <span
-                      className="-ml-1 size-2 shrink-0 rounded-full bg-destructive"
-                      aria-hidden
-                    />
-                  </div>
-                )}
+                ))}
               </div>
-            ) : (
-              agenda !== null &&
-              preModel.allDayEvents.length === 0 &&
-              !calError && (
+            </section>
+          )}
+
+          {(effectiveCalendarConnected || model.upcoming.length > 0) && (
+            <section className="min-w-0" data-chat-right-upcoming>
+              <SectionRuleHeader
+                label={t("pages:chatRight.today.upcoming")}
+                count={model.upcoming.length > 0 ? model.upcoming.length : undefined}
+                collapsible={false}
+                stickyBg="bg-sidebar"
+              />
+              {model.upcoming.length === 0 ? (
                 <div
                   data-chat-right-today-empty
-                  className="py-1 type-footnote text-muted-foreground"
+                  className="px-2.5 py-2 type-footnote text-muted-foreground"
                 >
-                  {t("pages:chatRight.today.noEvents")}
+                  {t("pages:chatRight.today.empty")}
                 </div>
-              )
-            )}
-          </section>
-
-          {/* 明天 · 周X */}
-          <section className="min-w-0" data-chat-right-tomorrow>
-            <SectionLabel>
-              {t("pages:chatRight.today.tomorrowPrefix", {
-                weekday: tomorrowWeekday,
-              })}
-            </SectionLabel>
-            {preModel.tomorrowEntries.length === 0 ? (
-              (agenda !== null || calError !== null) && (
-                <div className="py-1 type-footnote text-muted-foreground" data-chat-right-tomorrow-empty>
-                  {t("pages:chatRight.today.tomorrowEmpty")}
-                </div>
-              )
-            ) : (
-              <div className="flex flex-col divide-y divide-border/50 border-t border-border/50">
-                {preModel.tomorrowEntries.map((entry) => {
-                  const rowBody = (
-                    <>
-                      {entry.kind === "meeting" ? (
-                        <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/60" aria-hidden />
-                      ) : (
-                        <span
-                          className="size-3 shrink-0 rounded-full border border-tertiary/80"
-                          aria-hidden
-                        />
-                      )}
-                      {entry.timeLabel && (
-                        <span className="shrink-0 font-mono type-footnote tabular-nums text-muted-foreground">
-                          {entry.timeLabel}
-                        </span>
-                      )}
-                      <span className="min-w-0 flex-1 truncate type-footnote font-medium text-foreground">
-                        {entry.title}
+              ) : (
+                <div className="flex flex-col">
+                  {model.visibleUpcoming.map((row) => (
+                    <TodayChecklistItemRow
+                      key={row.key}
+                      row={row}
+                      onFirstAction={onFirstAction}
+                    />
+                  ))}
+                  {showUpcomingOverflowToggle && (
+                    <button
+                      type="button"
+                      onClick={handleToggleUpcoming}
+                      aria-expanded={effectiveExpanded}
+                      data-chat-right-upcoming-overflow
+                      className="mt-0.5 flex items-center gap-1 rounded-lg px-2 py-1.5 text-left type-footnote text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+                    >
+                      <span>
+                        {effectiveExpanded
+                          ? t("pages:chatRight.today.showLess")
+                          : t("pages:chatRight.today.showMore", { count: model.upcomingOverflow })}
                       </span>
-                      {entry.note && (
-                        <span className="max-w-28 shrink-0 truncate type-label text-muted-foreground">
-                          {entry.note}
-                        </span>
-                      )}
-                      {entry.kind === "todo" && (
-                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 type-label text-muted-foreground">
-                          {t("pages:chatRight.today.dueTag")}
-                        </span>
-                      )}
-                    </>
-                  )
-                  return entry.href ? (
-                    <a
-                      key={entry.key}
-                      href={entry.href}
-                      data-chat-right-tomorrow-entry={entry.key}
-                      className="flex min-w-0 items-center gap-2 rounded-sm px-1 py-1.5 transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    >
-                      {rowBody}
-                    </a>
-                  ) : (
-                    <div
-                      key={entry.key}
-                      data-chat-right-tomorrow-entry={entry.key}
-                      className="flex min-w-0 items-center gap-2 px-1 py-1.5"
-                    >
-                      {rowBody}
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </section>
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
 
-          {noticesRequested && <NoticesSection active={open} />}
+          <a
+            href="#/calendar"
+            data-chat-right-tomorrow
+            onClick={() => onFirstAction?.()}
+            className="inline-flex items-center gap-1 self-start rounded-md px-2.5 py-1 type-footnote text-tertiary transition-colors hover:text-foreground"
+          >
+            <span>
+              {model.tomorrowCount > 0
+                ? t("pages:chatRight.today.tomorrowCount", { count: model.tomorrowCount })
+                : t("pages:chatRight.today.tomorrowNone")}
+            </span>
+            <ChevronRightIcon className="size-3" aria-hidden />
+          </a>
+
+          {noticesRequested && <NoticesSection active={open} onOpenItem={onOpenItem} />}
         </div>
       </ScrollPane>
     </>
@@ -1716,11 +1819,15 @@ function SelectedMatterBody({
     return null
   }, [git])
 
+  const isStandaloneDecision =
+    target.entityKind === "decision" && !target.itemId && !target.sessionId
+
   return (
     <>
       {target.entityKind === "todo" && <WorkspaceTodosReader onTodos={setWsTodos} />}
       <MatterRightHeader
         target={target}
+        detailItem={detailItem ?? null}
         onSelectTab={onSelectTab}
         onClearTarget={onClearTarget}
         diffSummary={diffSummary}
@@ -1730,7 +1837,7 @@ function SelectedMatterBody({
           <Spinner className="mr-2 size-4" />
           <span>{t("pages:chatRight.loadingItem")}</span>
         </div>
-      ) : target.tab === "changes" ? (
+      ) : !isStandaloneDecision && target.tab === "changes" ? (
         <ItemChangesView
           key={detailItem?.id ?? target.key}
           item={detailItem ?? null}
@@ -1756,12 +1863,24 @@ export function ChatRightRail({
   selectedTarget,
   onSelectTab,
   onClearTarget,
+  onOpenItem,
   tz,
+  todayModel,
+  calendarConnected,
+  expandedUpcoming,
+  onToggleExpandUpcoming,
+  onFirstAction,
 }: {
   selectedTarget: SelectedChatTarget | null
   onSelectTab: (tab: ChatRightTab) => void
   onClearTarget: () => void
+  onOpenItem?: (itemId: string) => void
   tz: string
+  todayModel?: TodayChecklistModel
+  calendarConnected?: boolean
+  expandedUpcoming?: boolean
+  onToggleExpandUpcoming?: () => void
+  onFirstAction?: () => void
 }) {
   const t = useT()
   const { railOpen, sheetOpen } = useRail()
@@ -1849,6 +1968,12 @@ export function ChatRightRail({
     <TodayRightView
       open={isWide ? railOpen : sheetOpen}
       tz={tz}
+      onOpenItem={onOpenItem}
+      todayModel={todayModel}
+      calendarConnected={calendarConnected}
+      expandedUpcoming={expandedUpcoming}
+      onToggleExpandUpcoming={onToggleExpandUpcoming}
+      onFirstAction={onFirstAction}
     />
   )
 
@@ -1888,7 +2013,7 @@ export function ChatRightRail({
             data-rail="sheet"
           >
             <SheetTitle className="sr-only">
-              {selectedTarget ? panelLabel : t(CHAT_RIGHT_RAIL_TRIGGER.labelKey)}
+              {selectedTarget ? panelLabel : t("pages:chatRight.today.title")}
             </SheetTitle>
             {content}
           </SheetContent>

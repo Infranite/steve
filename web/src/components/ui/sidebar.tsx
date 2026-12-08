@@ -26,7 +26,7 @@ import { PanelLeftIcon } from "lucide-react"
 import { isEditableKeyboardTarget } from "@/lib/keyboard"
 
 const SIDEBAR_COOKIE_NAME = "sidebar_state"
-const CHAT_SIDEBAR_COOKIE_NAME = "sidebar_state_chat"
+const EPHEMERAL_SIDEBAR_SCOPE = "__ephemeral__"
 const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7
 const SIDEBAR_WIDTH = "16rem"
 const SIDEBAR_WIDTH_MOBILE = "18rem"
@@ -78,21 +78,33 @@ function SidebarProvider({
   ...props
 }: React.ComponentProps<"div"> & {
   defaultOpen?: boolean
-  cookieName?: string
+  cookieName?: string | null
   open?: boolean
   onOpenChange?: (open: boolean) => void
 }) {
   const isMobile = useIsMobile()
   const [openMobile, setOpenMobile] = React.useState(false)
 
-  // Store internal open state per cookie scope so Chat defaults collapsed (sidebar_state_chat) while other
-  // pages stay expanded by default (sidebar_state) and switching routes never leaks state across scopes.
-  const [openByCookie, setOpenByCookie] = React.useState<Record<string, boolean>>(() => ({
-    [cookieName]: readSidebarCookie(cookieName) ?? defaultOpen,
-  }))
-  const storedOpen = Object.prototype.hasOwnProperty.call(openByCookie, cookieName)
-    ? openByCookie[cookieName]
-    : (readSidebarCookie(cookieName) ?? defaultOpen)
+  // Persistent routes store open state per cookie scope (sidebar_state); ephemeral routes (cookieName = null,
+  // i.e. Chat) stay in memory only for the current visit so reload or leaving and re-entering resets to defaultOpen.
+  const scopeKey = cookieName ?? EPHEMERAL_SIDEBAR_SCOPE
+  const [prevScopeKey, setPrevScopeKey] = React.useState(scopeKey)
+  const [ephemeralOpen, setEphemeralOpen] = React.useState(defaultOpen)
+  const [openByCookie, setOpenByCookie] = React.useState<Record<string, boolean>>(() =>
+    cookieName ? { [cookieName]: readSidebarCookie(cookieName) ?? defaultOpen } : {},
+  )
+  if (scopeKey !== prevScopeKey) {
+    setPrevScopeKey(scopeKey)
+    if (cookieName === null) {
+      setEphemeralOpen(defaultOpen)
+    }
+  }
+  const storedOpen =
+    cookieName === null
+      ? ephemeralOpen
+      : Object.prototype.hasOwnProperty.call(openByCookie, cookieName)
+        ? openByCookie[cookieName]
+        : (readSidebarCookie(cookieName) ?? defaultOpen)
   const lockedOpen = openProp !== undefined && !setOpenProp
   const open = openProp ?? storedOpen
   const setOpen = React.useCallback(
@@ -101,11 +113,16 @@ function SidebarProvider({
       const openState = typeof value === "function" ? value(open) : value
       if (setOpenProp) {
         setOpenProp(openState)
+      } else if (cookieName === null) {
+        setEphemeralOpen(openState)
+        return
       } else {
         setOpenByCookie((prev) => ({ ...prev, [cookieName]: openState }))
       }
 
-      document.cookie = `${cookieName}=${openState}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}; SameSite=Lax`
+      if (cookieName) {
+        document.cookie = `${cookieName}=${openState}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}; SameSite=Lax`
+      }
     },
     [lockedOpen, setOpenProp, open, cookieName]
   )
@@ -732,7 +749,6 @@ function SidebarMenuSubButton({
 }
 
 export {
-  CHAT_SIDEBAR_COOKIE_NAME,
   SIDEBAR_COOKIE_NAME,
   Sidebar,
   SidebarContent,

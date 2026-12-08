@@ -138,7 +138,7 @@ impl DraftTarget for MailAccountTarget {
             target_id: Some(r.id.clone()),
             revision: Some(s.revision),
             title: format!("邮箱 {addr} 的设置"),
-            href: format!("#/accounts/{}", r.account_id),
+            href: format!("#/settings/connections/accounts/{}", r.account_id),
             subject: format!("the mailbox \"{addr}\""),
             fields: vec![
                 FieldSpec::new("signature", "签名", "text", json!(s.signature)),

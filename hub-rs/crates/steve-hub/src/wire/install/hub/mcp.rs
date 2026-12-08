@@ -20,6 +20,7 @@ install! { install(reg, cx) [built, core, db, fleet, harnesses, mut jobs, node_h
                 .clone()
                 .map(|n| n as Arc<dyn steve_node_api::Discovery>),
         }),
+        workspaces: workspaces.clone(),
     };
     // Periodic cleanup is an every callback, so each pass has its own run/duration metrics.
     {
@@ -69,8 +70,24 @@ install! { install(reg, cx) [built, core, db, fleet, harnesses, mut jobs, node_h
         let local_for_upgrades = local_node;
         let nodes = nodes.clone();
         let bus = cx.bus.clone();
+        let core_for_roles = core.clone();
+        let referenced_harnesses: crate::api::harness_updates::ReferencedHarnesses =
+            Arc::new(move |ws| core_for_roles.models().referenced_harnesses(ws));
         jobs.push(Job::task("nodes.harness_auto_upgrade", move || {
-            crate::api::harness_updates::auto_upgrade_task(db, local_for_upgrades, nodes, bus)
+            crate::api::harness_updates::auto_upgrade_task(
+                db,
+                local_for_upgrades,
+                nodes,
+                bus,
+                referenced_harnesses,
+            )
+        }));
+    }
+    if !cfg.diagnostic() {
+        let ws_check = workspaces.clone();
+        let clock = built.modules.clock.clone();
+        jobs.push(Job::supervised("project_bindings.check", move || {
+            crate::wire::project_access::background_task(ws_check.clone(), clock.clone())
         }));
     }
     let local_runtime = node_host.as_ref().map(|h| h.runtime.clone());

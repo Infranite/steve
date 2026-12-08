@@ -4,6 +4,7 @@ install! { prepare(reg, _cx) [mut registry] => [gh_slot, registry] {
     // G3/G4/G5: PR open/merge and comment decisions, the wrap-up hook, the GitHub panels, the
     // `gh_repo` draft target
     let gh_slot = steve_github::accept::register(&mut registry);
+    registry.item_source(Box::new(steve_github::item_source::GithubItemSourceProvider));
 }}
 
 struct HubPluginRepos(crate::plugins::Plugins);

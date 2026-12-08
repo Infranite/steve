@@ -1,6 +1,6 @@
 //! Creating and installing the GitHub App: the three endpoints of the manifest
 //! flow. All three are top-level browser steps of the signed-in user; the two GETs answer with a
-//! `302` to the web app (`/#/github…`), errors as `/#/github?error=<text>` (plus `&error_code=<code>`
+//! `302` to the web app (`/#/settings/connections/github…`), errors as `/#/settings/connections/github?error=<text>` (plus `&error_code=<code>`
 //! where the web acts on the error: the redirect is a top-level navigation from GitHub, so its
 //! text follows the browser's language, not the one picked in Steve).
 //!
@@ -55,10 +55,10 @@ pub fn routes(gh: GitHub) -> Router<Modules> {
         .layer(Extension(gh))
 }
 
-/// `/#/github?error=<text>`.
+/// `/#/settings/connections/github?error=<text>`.
 pub fn error_location(msg: &str) -> String {
     let q: String = url::form_urlencoded::byte_serialize(msg.as_bytes()).collect();
-    format!("/#/github?error={q}")
+    format!("/#/settings/connections/github?error={q}")
 }
 
 /// The `error_code` of a callback that stopped because the vault can't take the App's secrets
@@ -264,7 +264,7 @@ impl GitHub {
         )
         .increment(1);
         match res {
-            Ok(()) => "/#/github?app=created".into(),
+            Ok(()) => "/#/settings/connections/github?app=created".into(),
             // same locale as the text `convert` returned, so the comparison is exact
             Err(msg) if msg == steve_i18n::t!("github.manifest.vault_needed") => {
                 format!("{}&error_code={VAULT_NEEDED_CODE}", error_location(&msg))
@@ -408,7 +408,7 @@ impl GitHub {
         )
         .increment(1);
         match res {
-            Ok(()) => "/#/github".into(),
+            Ok(()) => "/#/settings/connections/github".into(),
             Err(msg) => error_location(&msg),
         }
     }

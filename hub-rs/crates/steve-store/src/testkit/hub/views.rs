@@ -133,3 +133,13 @@ pub fn silently_reopen_decision(store: &Store, id: &str) -> Result<()> {
         Ok(())
     })
 }
+
+pub fn set_item_source_json(store: &Store, id: &str, source_json: &str) -> Result<()> {
+    store.write(|w| {
+        w.conn.execute(
+            "UPDATE items SET source = ? WHERE id = ?",
+            [source_json, id],
+        )?;
+        Ok(())
+    })
+}

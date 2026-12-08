@@ -192,6 +192,32 @@ fn conv_of(db: &Db, origin: &str) -> String {
         .unwrap_or_else(|| super::MAIN.into())
 }
 
+fn non_empty_reply_to(m: &Message) -> Option<&str> {
+    m.meta
+        .get("reply_to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_reply_to(
+    db: &Db,
+    previous_host: Option<&Message>,
+    ti: &steve_store::thread::DispatchRef,
+) -> Result<String> {
+    if let Some(reply_to) = previous_host.and_then(non_empty_reply_to) {
+        return Ok(reply_to.to_owned());
+    }
+    if let Some(reply_id) = ti.reply_message_id.as_deref()
+        && previous_host.is_none_or(|m| m.id != reply_id)
+        && let Some(reply_msg) = db.message(reply_id)?
+        && let Some(reply_to) = non_empty_reply_to(&reply_msg)
+    {
+        return Ok(reply_to.to_owned());
+    }
+    Ok(ti.origin_message_id.clone())
+}
+
 /// Post `u` for `item` if it came from the conversation; the message whose card shows it.
 pub fn flow(db: &Db, item: &str, u: Update<'_>) -> Result<Option<String>> {
     let Some(ti) = db
@@ -232,13 +258,14 @@ pub fn flow(db: &Db, item: &str, u: Update<'_>) -> Result<Option<String>> {
             .write(|w| steve_store::thread::set_dispatch_last_post(w, item, at))?;
         return Ok(Some(m.id.clone()));
     }
+    let reply_to = resolve_reply_to(db, h.map(|i| &visible[i]), &ti)?;
     if let Some(i) = h {
         release_host(db, &visible[i])?;
     }
     /* a question's answer is a normal message (the summary is its text); otherwise the card is the message */
     let full = u.kind == "deliver" && u.full;
     let text = if full { u.text } else { text };
-    let meta = json!({"card": card, "card_only": !full, "reply_to": ti.origin_message_id});
+    let meta = json!({"card": card, "card_only": !full, "reply_to": reply_to});
     let id = db.message_add_in(&ti.workspace_id, &space, "steve", &text, Some(item), &meta)?;
     db.store()
         .write(|w| steve_store::thread::set_dispatch_last_post(w, item, at))?;
@@ -672,6 +699,7 @@ mod tests {
             node: None,
             node_tags: vec![],
             deps: deps.into_iter().map(str::to_owned).collect(),
+            relations: vec![],
             group: group.map(str::to_owned),
             recommended: false,
             rationale: None,

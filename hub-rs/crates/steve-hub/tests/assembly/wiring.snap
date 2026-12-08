@@ -118,6 +118,7 @@ api GET /mail/threads/x
 api GET /match-rules
 api GET /me/attention
 api GET /me/attention/replies/x
+api GET /me/attention/since
 api GET /me/contact
 api GET /me/feed
 api GET /me/feed/x
@@ -258,7 +259,6 @@ api POST /flows/x/duplicate
 api POST /flows/x/edit-draft
 api POST /flows/x/rollback
 api POST /flows/x/run
-api POST /github/analysis/x/comment-draft
 api POST /github/app/manifest
 api POST /github/comments
 api POST /github/issues/x/to-item
@@ -336,6 +336,7 @@ api PUT /github/items/x/delivery
 api PUT /kb/notes/x
 api PUT /kb/steward
 api PUT /mail/drafts/x
+api PUT /me/attention/seen
 api PUT /me/notification-policy
 api PUT /permission-policy
 api PUT /permission-policy/delegated
@@ -355,7 +356,7 @@ decl feishu_app platform 1ms
 decl feishu_user platform 1ms
 event_source github_app
 event_source github_pat
-jobs 41
+jobs 42
 lifecycle ext_ws
 lifecycle ext_ws.bot
 lifecycle feishu_app

@@ -13,10 +13,8 @@ export type SidebarNavKey =
   | "feed" | "channels" | "mail" | "contacts"
   | "bots" | "sessions" | "auto" | "stats"
 
-/** Tracked destinations that live outside the 15-item sidebar (plus moved legacy keys for Stats history). */
-export type ExtraNavKey =
-  | "me" | "devices" | "accounts" | "vault" | "settings" | "publications" | "github"
-  | "integrations" | "capabilities" | "signals"
+/** Tracked destinations that live outside the 15-item sidebar. */
+export type ExtraNavKey = "me" | "settings" | "publications"
 export type NavItemKey = SidebarNavKey | ExtraNavKey
 
 export type SidebarNavEntry = { h: string; l: SidebarNavKey; group: NavGroup }
@@ -46,15 +44,8 @@ export const MOBILE_TAB_KEYS: readonly SidebarNavKey[] = ["chat", "inbox", "item
 
 const EXTRA_HREF: Record<ExtraNavKey, string> = {
   me: "contacts/me",
-  devices: "settings/mydevices",
-  accounts: "settings/connections/accounts",
-  vault: "settings/vault",
   settings: "settings",
   publications: "publications",
-  github: "settings/connections/github",
-  integrations: "settings/connections",
-  capabilities: "settings/caps",
-  signals: "auto/signals",
 }
 
 const SIDEBAR_BY_KEY = new Map<string, SidebarNavEntry>(SIDEBAR_NAV.map((e) => [e.l, e]))
@@ -82,7 +73,7 @@ export function navMetaOf(item: string): { href: string; group: NavGroup | "acco
   const entry = SIDEBAR_BY_KEY.get(item)
   if (entry) return { href: "#/" + entry.h, group: entry.group }
   if (Object.prototype.hasOwnProperty.call(EXTRA_HREF, item)) {
-    return { href: "#/" + EXTRA_HREF[item as ExtraNavKey], group: item === "signals" ? "automate" : "account" }
+    return { href: "#/" + EXTRA_HREF[item as ExtraNavKey], group: "account" }
   }
   return null
 }

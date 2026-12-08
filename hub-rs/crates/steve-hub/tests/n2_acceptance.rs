@@ -320,6 +320,8 @@ struct NodeHome {
 impl NodeHome {
     fn new() -> NodeHome {
         let dir = tempfile::tempdir().expect("tmp");
+        let steve = dir.path().join("steve");
+        std::fs::create_dir_all(&steve).unwrap();
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../steve-acp/tests/fake-acp.js");
         let adapter = dir.path().join("adapter.sh");
         std::fs::write(
@@ -334,7 +336,7 @@ impl NodeHome {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(
-            dir.path().join("harness.json"),
+            steve.join("harness.json"),
             json!({"adapters": {"claude-code": adapter}}).to_string(),
         )
         .unwrap();
@@ -342,6 +344,9 @@ impl NodeHome {
     }
     fn path(&self) -> &Path {
         self.dir.path()
+    }
+    fn steve(&self) -> PathBuf {
+        self.dir.path().join("steve")
     }
     /// Prompts the Node's agent got that contain `token`.
     fn got(&self, token: &str) -> usize {
@@ -360,7 +365,7 @@ impl NodeHome {
         c.args(["--exact", "node_child", "--nocapture", "--test-threads=1"])
             .env("STEVE_N2_CHILD", mode)
             .env("HOME", self.path())
-            .env("STEVE_HOME", self.path())
+            .env("STEVE_HOME", self.steve())
             .env("STEVE_NODE_LOOPBACK_PLAINTEXT", "1")
             .env("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false")
             .env_remove("STEVE_HARNESS_MANIFEST")
@@ -486,7 +491,7 @@ async fn setup() -> (Home, Hub, NodeHome, NodeProc, String) {
         .expect("the hub's identity key")
         .public();
     let paired: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(n.path().join("node/node.json")).expect("node.json"),
+        &std::fs::read_to_string(n.steve().join("node/node.json")).expect("node.json"),
     )
     .expect("pairing");
     assert_eq!(paired["hub_key"], hex::encode(hub_key));
@@ -600,7 +605,7 @@ async fn a_second_node_runs_a_whole_item() {
         0,
         "the item's turns never ran on the local model-job host"
     );
-    assert!(n.path().join("node/local").exists(), "the Node's own home");
+    assert!(n.steve().join("node/local").exists(), "the Node's own home");
     assert!(p.alive());
 }
 
@@ -929,7 +934,7 @@ async fn another_nodes_session_is_refused() {
     let code = c.code().await;
     let real_b = nb.pair(&h, &code);
     c.confirm(&real_b).await;
-    let f = nb.path().join("node/node.json");
+    let f = nb.steve().join("node/node.json");
     let mut pairing: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
     pairing["node_id"] = json!(node);
     std::fs::write(&f, pairing.to_string()).unwrap();

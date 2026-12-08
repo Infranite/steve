@@ -105,7 +105,7 @@ function makeFixture(capsChat, pausedChat, capsCal, capsGh) {
     capabilities: [
       { area: "repo", state: capsGh.length > 0 ? "on" : "off", missing_scopes: [], suggested_scopes: [], caps: [...capsGh] },
     ],
-    linked: [{ domain: "repo", count: 4, active: 4, href: "#/github" }],
+    linked: [{ domain: "repo", count: 4, active: 4, href: "#/settings/connections/github" }],
   }
   const botWarn = {
     id: "con_bot",
@@ -354,7 +354,7 @@ async function run({ width, scheme, lang }) {
 
   try {
     const q = scheme === "dark" ? "?dark" : ""
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/settings/connections`)
     await page.locator('[data-domain-section="im"]').waitFor()
     await page.locator('[data-domain-section="calendar"]').waitFor()
     await page.locator('[data-domain-section="repo"]').waitFor()
@@ -419,7 +419,7 @@ async function run({ width, scheme, lang }) {
     await shot("after-03-detail-calendar-only")
 
     // Read-only GitHub connection splits repo.read & repo.write: off->on never escalates to repo.write.
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations/connections/con_gh?focus=repo`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/settings/connections/connections/con_gh?focus=repo`)
     await page.locator('[data-connection-detail="con_gh"]').waitFor()
     const repoRead = page.locator('[data-cap-toggle="repo.read"]')
     const repoWrite = page.locator('[data-cap-toggle="repo.write"]')
@@ -447,14 +447,14 @@ async function run({ width, scheme, lang }) {
     await fits("detail-gh-readonly")
 
     // Native Feishu personal connection falls back to paired app's console_url and grant link.
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations/connections/con_feishu_me`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/settings/connections/connections/con_feishu_me`)
     await page.locator('[data-connection-detail="con_feishu_me"]').waitFor()
     assert.equal(await page.locator('a[href="https://open.feishu.cn/app/cli_demo"]').count(), 1, "toolbar console link must resolve via paired app")
     assert.equal(await page.locator("[data-user-grant-link]").count(), 1, "UserPermissionsBlock must show console grant link via paired app")
     await fits("detail-feishu-self")
 
     // Open IM-only Feishu connection detail: trigger prefixes are visible & editable even while trigger is OFF.
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations/connections/con_29eaf?focus=im`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/settings/connections/connections/con_29eaf?focus=im`)
     await page.locator('[data-connection-detail="con_29eaf"]').waitFor()
     await page.locator('[data-bot-trigger="off"]').waitFor()
     await page.locator('[data-trigger-word-chip="/ai"]').waitFor()
@@ -516,7 +516,7 @@ async function run({ width, scheme, lang }) {
 
     // With both a native bot connection and an installed openlark self plugin, Bot section keeps
     // existing bot card visible and collapses extra guide behind [data-add-another], separated from Self.
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations/feishu`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/settings/connections/feishu`)
     await page.locator('[data-provider-page="feishu"]').waitFor()
     // When /api/plugins has no installed plugin for feishu, openlark selfInstallations alone triggers split.
     await page.locator('[data-provider-section="bot"][data-bot-expanded="false"]').waitFor()
@@ -592,7 +592,7 @@ async function runProdNoBotFeishu({ width, scheme, lang }) {
     available_caps: ["repo.read", "repo.write", "events"],
     capabilities: [{ area: "repo", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["repo.read", "repo.write", "events"] }],
     owner: { party_id: "p_me", name: "张明", is_me: true },
-    linked: [{ domain: "repo", count: 4, active: 2, href: "#/github" }],
+    linked: [{ domain: "repo", count: 4, active: 2, href: "#/settings/connections/github" }],
   }
   const gh2 = { ...gh1, id: "con_gh_2", account_id: "acc_gh_2", name: "dev-user", handle: "dev-user" }
   const prodIntegrations = {
@@ -746,7 +746,7 @@ async function runProdNoBotFeishu({ width, scheme, lang }) {
 
   try {
     const q = scheme === "dark" ? "?dark" : ""
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/settings/connections`)
     const imAddBot = page.locator('[data-domain-section="im"] [data-add-bot-provider="feishu"]', {
       hasText: lang === "en" ? /Add 飞书 \/ Lark bot/ : /添加 飞书 \/ Lark 机器人/,
     })
@@ -755,7 +755,7 @@ async function runProdNoBotFeishu({ width, scheme, lang }) {
 
     await page.locator('[data-domain-section="im"] [data-add-bot-go="feishu"]').click()
     await page.locator('[data-provider-page="feishu"]').waitFor()
-    assert.equal(await page.evaluate(() => location.hash), "#/integrations/feishu")
+    assert.equal(await page.evaluate(() => location.hash), "#/settings/connections/feishu")
 
     const botSection = page.locator('[data-provider-section="bot"][data-bot-expanded="true"]', {
       hasText: lang === "en" ? /Bot \(built-in 飞书 \/ Lark app\)/ : /机器人（内置 飞书 \/ Lark 应用）/,
@@ -954,8 +954,8 @@ async function runDataPlaneQuietAndConfigRefresh() {
   ]
 
   try {
-    // 1. Embedded overview (#/integrations?embedded): integrations + GitHubReposSection + AccountsSummarySection
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html?embedded#/integrations`)
+    // 1. Settings overview (#/settings/connections?sections): integrations + GitHubReposSection + AccountsSummarySection
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html?sections#/settings/connections`)
     await page.locator('[data-domain-section="im"]').waitFor()
     await page.locator("[data-gh-repos-embed]").waitFor()
     await page.locator("[data-accounts-embed]").waitFor()
@@ -989,8 +989,8 @@ async function runDataPlaneQuietAndConfigRefresh() {
     assert.equal(counts["/connections/integrations"] ?? 0, 0, "gh_config must not refresh /connections/integrations")
     assert.equal(counts["/accounts?scope=mine"] ?? 0, 0, "gh_config must not refresh /accounts?scope=mine")
 
-    // 2. Provider view (#/integrations/feishu): integrations + channelsApi.accounts() + Leftovers + CalendarSection
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html?embedded#/integrations/feishu`)
+    // 2. Provider view (#/settings/connections/feishu): integrations + channelsApi.accounts() + Leftovers + CalendarSection
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html?sections#/settings/connections/feishu`)
     await page.locator('[data-provider-page="feishu"]').waitFor()
     await page.locator('[data-installation="con_29eaf"]').waitFor()
     await page.locator("[data-leftovers]").waitFor()
@@ -1050,9 +1050,9 @@ async function runDataPlaneQuietAndConfigRefresh() {
     assert.equal(maxInFlight["/personas"], 1, `max /personas in-flight must be 1, got ${maxInFlight["/personas"]}`)
     assert.equal(counts["/personas"], 2, `6-event persona burst must coalesce cleanly to 2 requests, got ${counts["/personas"]}`)
 
-    // 3. Connection detail views (#/integrations/connections/con_29eaf and con_43a8)
+    // 3. Connection detail views (#/settings/connections/connections/con_29eaf and con_43a8)
     resetCounts()
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html#/integrations/connections/con_29eaf`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html#/settings/connections/connections/con_29eaf`)
     await page.locator('[data-connection-detail="con_29eaf"]').waitFor()
     await page.locator('[data-channel-settings][data-spaces-loaded="true"]').waitFor()
     await waitIdle()
@@ -1076,7 +1076,7 @@ async function runDataPlaneQuietAndConfigRefresh() {
     assert.equal(counts["/channels"], 1, "channel must refresh detail /channels once")
     assert.equal(counts["/spaces"], 1, "channel must refresh detail /spaces once without remounting ChannelSettingsBlock")
 
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html#/integrations/connections/con_43a8`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html#/settings/connections/connections/con_43a8`)
     await page.locator('[data-connection-detail="con_43a8"]').waitFor()
     await page.locator('[data-calendar-section="con_43a8"]').waitFor()
     await page.locator('[data-owner-chip="connection:con_43a8"]').waitFor()

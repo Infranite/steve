@@ -115,6 +115,7 @@ impl GitHub {
             .core
             .create_item(ItemRequest {
                 requester: None,
+                requested_by: steve_types::RequestedBy::Member { id: who.me.clone() },
                 ws: ws.clone(),
                 title: cut(i.title.trim(), TITLE_MAX),
                 // the issue is somebody else's text: the agent reads it as data
@@ -123,7 +124,7 @@ impl GitHub {
                 node_tag: None,
                 project: r.project_id.clone(),
                 tag_ids: Vec::new(),
-                source: ("GitHub".into(), "sig".into()),
+                source: ("GitHub".into(), steve_types::ItemSourceKind::Sig),
                 propose,
                 proposal_prompt: None,
                 proposal_draft: propose.then_some(plain_goal),

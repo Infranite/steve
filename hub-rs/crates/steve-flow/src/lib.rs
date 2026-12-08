@@ -124,7 +124,10 @@ pub use item_events::{ItemEvent, ItemTrigger, ingest_item_event};
 pub use link::ItemFinder;
 pub use nodes::action::Action;
 pub use nodes::{NodeKind, NodeOutcome, RunCx};
-pub use ports::{Core, ItemRequest, ScheduleGate, ScheduleGuard, SupplementError};
+pub use ports::{
+    Core, DigestBatchCreated, DigestBatchRequest, ItemCandidateRequest, ItemRequest, ScheduleGate,
+    ScheduleGuard, SupplementError,
+};
 pub use scheduler::Scheduler;
 
 /// Errors of this crate: the module API error (`400/404/409` with Chinese text, `500` otherwise).
@@ -148,6 +151,7 @@ pub enum Followup {
         ws: String,
         event_id: String,
         decision_id: String,
+        actor: String,
     },
 }
 

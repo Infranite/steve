@@ -1,4 +1,5 @@
 import { getItems, useBotMemories, useShellStore } from "@/store"
+import { excludeFoldedDigestChildren } from "@/items-hierarchy"
 import { useViewKinds } from "@/data/sync"
 /* A Bot's page, the parts beyond its settings form (manage.tsx holds the page and the other tabs):
  *  - 概览: who it is, what it did in the last 30 days (GET /stats/summary?bot=), its items (running first, then the
@@ -44,7 +45,7 @@ export function RunsOn({ k, className, effort }: { k: string; className?: string
 const RECENT = 6
 /** its items: the open ones (newest change first), then the latest closed ones up to six in all */
 export function recentItems(k: string, items: Item[]) {
-  const mine = items.filter((i) => i.b === k && !i.arch)
+  const mine = excludeFoldedDigestChildren(items).filter((i) => i.b === k && !i.arch)
   const open = mine.filter((i) => !closedSt(i.st)).sort((a, b) => b.updated - a.updated)
   const closed = mine.filter((i) => closedSt(i.st)).sort((a, b) => b.updated - a.updated)
   return { open, list: [...open, ...closed.slice(0, Math.max(0, RECENT - open.length))], any: mine.length > 0 }

@@ -1,4 +1,5 @@
 import type { DecisionPrompt } from "@/gen"
+import type { CiFailureProposalData } from "@/gen/CiFailureProposalData"
 import { useT } from "@/i18n"
 import { formatCiRawPayload, safeCiHttpUrl, SHORT_SHA_LEN } from "@/thread/ci-failure-proposal-model"
 import { Pill } from "@/ui"
@@ -12,7 +13,7 @@ export function CiFailureProposalDetail({
   prompt,
   rawPayload,
 }: {
-  prompt: CiFailureProposalPrompt
+  prompt: CiFailureProposalData
   rawPayload?: string
 }) {
   const t = useT()

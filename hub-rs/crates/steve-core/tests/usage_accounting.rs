@@ -53,7 +53,16 @@ fn fixture() -> (tempfile::TempDir, Store, String, String, String) {
                 title: "accounting probe".into(),
                 goal: "g".into(),
                 bot_id: "dev".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -69,6 +78,7 @@ fn fixture() -> (tempfile::TempDir, Store, String, String, String) {
             model: None,
             reasoning_effort: Default::default(),
             cwd: ".".into(),
+            cycle: 1,
             title: "accounting".into(),
             token: "test".into(),
         })

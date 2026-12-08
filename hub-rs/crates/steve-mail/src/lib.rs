@@ -42,6 +42,7 @@ pub mod drafts;
 pub mod error;
 pub mod events;
 pub mod flow_events;
+pub mod item_source;
 pub mod items;
 pub mod knowledge;
 pub mod mcp;
