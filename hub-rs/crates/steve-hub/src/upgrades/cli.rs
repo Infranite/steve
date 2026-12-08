@@ -388,13 +388,15 @@ impl Owner {
         {
             bail!("signed Hub service ownership is ambiguous")
         }
-        let direct_entry = json!([home.join("current/bin/steve-hub")]);
-        let legacy_entry = json!(["/bin/zsh", home.join("current/ops/run.sh")]);
-        let valid_entry = definition["ProgramArguments"] == direct_entry
-            || (definition["ProgramArguments"] == legacy_entry
-                && home.join("current/ops/run.sh").is_file());
-        if !valid_entry {
-            bail!("signed Hub service does not use its installed entry point")
+        let direct_bin = home.join("current/bin/steve-hub");
+        let direct_entry = json!([&direct_bin]);
+        if definition["ProgramArguments"] != direct_entry {
+            let home_text = home.to_string_lossy();
+            bail!(
+                "signed Hub service must invoke {} directly; reinstall the service first by running `{}` to rebuild the direct-launch plist from `current` before upgrading",
+                direct_bin.display(),
+                steve_install::service::signed_hub_reinstall_command(&home_text)
+            );
         }
         let environment = definition
             .get("EnvironmentVariables")
@@ -1387,6 +1389,27 @@ mod tests {
         foreign["Program"] = json!("/foreign/executable");
         atomic(&plist, &foreign).unwrap();
         assert!(Owner::inspect(&home, account.clone(), uid, Some(execute.clone())).is_err());
+        // Shell-wrapper entry points (e.g. v0.12/v0.13 ops/run.sh) are rejected even when present.
+        directory(&release.join("ops"), uid).unwrap();
+        fs::write(release.join("ops/run.sh"), b"#!/bin/zsh\n").unwrap();
+        let mut wrapper = definition.clone();
+        wrapper["ProgramArguments"] = json!(["/bin/zsh", home.join("current/ops/run.sh")]);
+        atomic(&plist, &wrapper).unwrap();
+        let wrapper_err = Owner::inspect(&home, account.clone(), uid, Some(execute.clone()))
+            .err()
+            .expect("wrapper script LaunchAgent must be rejected");
+        let wrapper_msg = wrapper_err.to_string();
+        let expected_reinstall =
+            steve_install::service::signed_hub_reinstall_command(&home.to_string_lossy());
+        assert!(
+            wrapper_msg.contains("reinstall") && wrapper_msg.contains(&expected_reinstall),
+            "unexpected error: {wrapper_msg}"
+        );
+        assert!(
+            !wrapper_msg.contains("--release <bundle>"),
+            "reinstall hint must not suggest passing a new bundle while current exists: {wrapper_msg}"
+        );
+        fs::remove_dir_all(release.join("ops")).unwrap();
         atomic(&plist, &definition).unwrap();
         atomic(
             &release.join("release.json"),

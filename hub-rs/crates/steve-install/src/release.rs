@@ -1564,6 +1564,14 @@ fn deploy_with(
 ) -> Result<DeployOutcome> {
     let home = &runtime.home;
     let ident = signing::identity(home, &runtime.tools)?;
+    let label = ident["label"].as_str().context("service label missing")?;
+    let plist = runtime
+        .service_home
+        .join("Library/LaunchAgents")
+        .join(format!("{label}.plist"));
+    if crate::common::exists(&plist) {
+        crate::service::require_direct_hub_launchd_plist(&plist, home)?;
+    }
     let manifest = json_file(&candidate.join("release.json"))?;
     let version = manifest["version"]
         .as_str()
@@ -1660,13 +1668,7 @@ fn deploy_with(
         link(&home.join("current"), candidate)?;
         changed.web_link = true;
         link(&home.join("web/current"), &candidate.join("web/dist"))?;
-        let label = ident["label"].as_str().context("service label missing")?;
-        let plist = runtime
-            .service_home
-            .join("Library/LaunchAgents")
-            .join(format!("{label}.plist"));
-        changed.service_definition =
-            crate::service::sync_hub_launchd_plist(&plist, home, candidate)?;
+        changed.service_definition = crate::service::sync_hub_launchd_plist(&plist, home)?;
         // From here the new process may run business, even if launchctl returns an error.
         changed.started = true;
         runtime.service("start", &ident)?;
@@ -2194,14 +2196,15 @@ fn effective_service_env(
     Ok((env, plist_wd))
 }
 
-/// One-shot macOS migration/upgrade driven purely by the Rust binary inside the new release
-/// package: records a durable rollback journal and `.plist.previous` before touching the running
-/// service, validates and signs the script-free bundle (fetching the signing password lazily only
-/// when the staged binary is not already signed) while holding one continuous POSIX release lock,
-/// drains and stops the prior Hub, backs up SQLite (reusing an existing clean pre-upgrade snapshot
-/// on crash resume), runs the bounded maintenance probe (vault read + migration budget + parent
-/// watchdog), switches `current` + `web/current`, rewrites the legacy LaunchAgent plist with
-/// `PATH`/`NO_COLOR`/`WorkingDirectory`, verifies configured harnesses/Node/tailcat, starts
+/// One-shot macOS upgrade driven purely by the Rust binary inside the new release package:
+/// verifies the LaunchAgent plist invokes `<home>/current/bin/steve-hub` directly, records a
+/// durable rollback journal and `.plist.previous` before touching the running service, validates
+/// and signs the script-free bundle (fetching the signing password lazily only when the staged
+/// binary is not already signed) while holding one continuous POSIX release lock, drains and stops
+/// the prior Hub, backs up SQLite (reusing an existing clean pre-upgrade snapshot on crash
+/// resume), runs the bounded maintenance probe (vault read + migration budget + parent watchdog),
+/// switches `current` + `web/current`, populates any missing `PATH`/`NO_COLOR`/`WorkingDirectory`
+/// entries on the direct LaunchAgent plist, verifies configured harnesses/Node/tailcat, starts
 /// launchd, and checks `/healthz`. Pre-commit failures automatically roll back and lift
 /// maintenance; post-commit failures follow `committed_startup_failed` (exit 3).
 pub fn upgrade_macos<F>(
@@ -2272,6 +2275,7 @@ where
         "LaunchAgent plist not found at {}",
         plist_path.display()
     );
+    crate::service::require_direct_hub_launchd_plist(&plist_path, home)?;
 
     let actual_current = canonical(&home.join("current"))
         .context("current release symlink is missing; cannot establish rollback target")?;
@@ -2328,12 +2332,11 @@ where
             )
         };
 
-    // Refuse re-running upgrade-macos with the exact version/commit already running on a migrated
-    // plist so a duplicate invocation never overwrites .macos-rollback.json or .plist.previous.
+    // Refuse re-running upgrade-macos with the exact version/commit already running so a
+    // duplicate invocation never overwrites .macos-rollback.json or .plist.previous.
     if preserve_previous.is_none()
         && old_manifest["version"] == version
         && old_manifest["commit"] == commit
-        && crate::service::detect_legacy_hub_launchd_plist(&plist_path, home).is_none()
     {
         anyhow::bail!(
             "current installation is already running version {version} ({commit}); refusing duplicate upgrade to preserve rollback metadata"
@@ -2535,12 +2538,8 @@ where
         changed.web_link = true;
         link(&home.join("web/current"), &staged.join("web/dist"))?;
         phase = "plist";
-        let rewritten_backup = crate::service::sync_hub_launchd_plist_preserving_backup(
-            &plist_path,
-            home,
-            &staged,
-            true,
-        )?;
+        let rewritten_backup =
+            crate::service::sync_hub_launchd_plist_preserving_backup(&plist_path, home, true)?;
         plist_rewritten = rewritten_backup.is_some();
         changed.service_definition = rewritten_backup.or(plist_backup_snapshot.clone());
         journal.stage = MacosUpgradeStage::Switched;
@@ -2843,13 +2842,15 @@ fn rollback_macos_with(
         } else {
             journal.plist_path.clone()
         };
-        let plist_backup_path = crate::service::previous_service_definition_path(&plist_path);
-        ensure!(
-            (crate::common::exists(&plist_backup_path) && plist_backup_path.is_file())
-                || (crate::common::exists(&plist_path) && plist_path.is_file()),
-            "neither LaunchAgent plist nor its .previous backup exists at {}",
-            plist_path.display()
-        );
+        let has_plist_backup = crate::service::has_valid_service_definition_backup(&plist_path)?;
+        if !has_plist_backup {
+            ensure!(
+                crate::common::exists(&plist_path),
+                "neither LaunchAgent plist nor its .previous backup exists at {}",
+                plist_path.display()
+            );
+            crate::service::require_direct_hub_launchd_plist(&plist_path, home)?;
+        }
 
         let db = home.join("data/steve.sqlite3");
         // Treat Probed, Switched, Started, and CommittedFailed consistently: once probe ran,
@@ -2984,7 +2985,7 @@ fn rollback_macos_with(
         let restored_from_backup =
             crate::service::restore_service_definition_from_backup(&plist_path)?;
         if !restored_from_backup {
-            crate::service::sync_hub_launchd_plist(&plist_path, home, &journal.previous_hub)?;
+            crate::service::sync_hub_launchd_plist(&plist_path, home)?;
         }
         link(&home.join("web/current"), &journal.previous_web)?;
         link(&home.join("current"), &journal.previous_hub)?;
@@ -3670,24 +3671,44 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
         );
     }
     #[test]
-    fn upgrade_from_012_plist_rewrites_to_direct_hub_and_rollback_preserves_012_plist() {
+    fn deploy_rejects_wrapper_plist_and_preserves_direct_plist_with_rollback() {
         let (dir, candidate, runtime, _service, journal) = runtime_fixture(false, false);
         let home = dir.path();
-        // Shape the current installation like v0.12.0: ops/run.sh + LaunchAgent plist calling /bin/zsh .../ops/run.sh.
         let old = fs::canonicalize(home.join("current")).unwrap();
-        fs::create_dir_all(old.join("ops")).unwrap();
-        executable(&old.join("ops/run.sh"), "#!/bin/zsh\nexit 0\n");
         let agents = home.join("Library/LaunchAgents");
         fs::create_dir_all(&agents).unwrap();
         let plist_path = agents.join("fixture.steve.plist");
-        let legacy_plist = json!({
+
+        // Wrapper-script plist (ops/run.sh) must be refused BEFORE draining or stopping.
+        let wrapper_plist = json!({
             "Label": "fixture.steve",
             "ProgramArguments": ["/bin/zsh", format!("{}/current/ops/run.sh", home.display())],
             "EnvironmentVariables": {"STEVE_HOME": home.display().to_string()},
             "RunAtLoad": true,
         });
+        let mut wrapper_bytes = Vec::new();
+        plist::to_writer_xml(&mut wrapper_bytes, &wrapper_plist).unwrap();
+        fs::write(&plist_path, &wrapper_bytes).unwrap();
+        let err = deploy_with(&runtime, &candidate, &journal, Duration::from_secs(2))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("reinstall"), "unexpected error: {err}");
+        assert_eq!(fs::read(&plist_path).unwrap(), wrapper_bytes);
+        assert_eq!(fs::canonicalize(home.join("current")).unwrap(), old);
+        assert_eq!(
+            fs::read_to_string(home.join("service-state")).unwrap(),
+            "start"
+        );
+
+        // Direct `steve-hub` plist missing PATH/NO_COLOR/WorkingDirectory deploys and populates them.
+        let direct_plist = json!({
+            "Label": "fixture.steve",
+            "ProgramArguments": [format!("{}/current/bin/steve-hub", home.display())],
+            "EnvironmentVariables": {"STEVE_HOME": home.display().to_string()},
+            "RunAtLoad": true,
+        });
         let mut plist_bytes = Vec::new();
-        plist::to_writer_xml(&mut plist_bytes, &legacy_plist).unwrap();
+        plist::to_writer_xml(&mut plist_bytes, &direct_plist).unwrap();
         fs::write(&plist_path, &plist_bytes).unwrap();
         assert!(
             !candidate.join("ops").exists(),
@@ -3696,29 +3717,27 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
 
         let outcome = deploy_with(&runtime, &candidate, &journal, Duration::from_secs(2)).unwrap();
         assert_eq!(outcome.exit_code, 0, "{}", outcome.receipt);
-        let rewritten: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
+        let updated: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
         assert_eq!(
-            rewritten["ProgramArguments"],
+            updated["ProgramArguments"],
             json!([format!("{}/current/bin/steve-hub", home.display())])
         );
+        assert_eq!(updated["EnvironmentVariables"]["NO_COLOR"], json!("1"));
 
-        // Pre-commit rollback from a 0.12.0 fixture keeps 0.12.0 plist and restarts cleanly.
+        // Pre-commit rollback keeps the exact original direct plist and restarts cleanly.
         let (dir_rb, cand_rb, runtime_rb, _svc_rb, journal_rb) = runtime_fixture(true, false);
         let home_rb = dir_rb.path();
-        let old_rb = fs::canonicalize(home_rb.join("current")).unwrap();
-        fs::create_dir_all(old_rb.join("ops")).unwrap();
-        executable(&old_rb.join("ops/run.sh"), "#!/bin/zsh\nexit 0\n");
         let agents_rb = home_rb.join("Library/LaunchAgents");
         fs::create_dir_all(&agents_rb).unwrap();
         let plist_rb = agents_rb.join("fixture.steve.plist");
-        let legacy_rb = json!({
+        let direct_rb = json!({
             "Label": "fixture.steve",
-            "ProgramArguments": ["/bin/zsh", format!("{}/current/ops/run.sh", home_rb.display())],
+            "ProgramArguments": [format!("{}/current/bin/steve-hub", home_rb.display())],
             "EnvironmentVariables": {"STEVE_HOME": home_rb.display().to_string()},
             "RunAtLoad": true,
         });
         let mut rb_bytes = Vec::new();
-        plist::to_writer_xml(&mut rb_bytes, &legacy_rb).unwrap();
+        plist::to_writer_xml(&mut rb_bytes, &direct_rb).unwrap();
         fs::write(&plist_rb, &rb_bytes).unwrap();
 
         let rb_outcome =
@@ -3728,23 +3747,17 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
             json_file(journal_rb.path.as_ref().unwrap()).unwrap()["phase"],
             "rolled_back"
         );
-        let kept: Value = plist::from_bytes(&fs::read(&plist_rb).unwrap()).unwrap();
-        assert_eq!(
-            kept["ProgramArguments"],
-            json!([
-                "/bin/zsh",
-                format!("{}/current/ops/run.sh", home_rb.display())
-            ])
-        );
+        assert_eq!(fs::read(&plist_rb).unwrap(), rb_bytes);
         assert_eq!(
             fs::read_to_string(home_rb.join("service-state")).unwrap(),
             "start"
         );
     }
-    /// Build a realistic v0.12.0 macOS installation (release directory with `ops/run.sh`,
-    /// LaunchAgent plist invoking `/bin/zsh <home>/current/ops/run.sh`, and an external
-    /// script-free candidate directory outside `<home>/releases/`).
-    fn macos_012_fixture(
+    /// Build a realistic direct-launch macOS installation (`current/bin/steve-hub`, zero `ops/`
+    /// scripts, minimal LaunchAgent plist missing `PATH`/`NO_COLOR`/`WorkingDirectory` so plist
+    /// backup/restore is exercised, and an external script-free candidate directory outside
+    /// `<home>/releases/`).
+    fn macos_direct_fixture(
         managed: bool,
     ) -> (
         tempfile::TempDir,
@@ -3757,25 +3770,22 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
     ) {
         let (dir, staged_like_candidate, tools) = fixture();
         let home = dir.path();
-        let old = home.join("releases/0.12.0");
+        let old = home.join("releases/0.14.0");
         fs::create_dir_all(old.join("bin")).unwrap();
         fs::create_dir_all(old.join("web/dist")).unwrap();
-        fs::create_dir_all(old.join("ops")).unwrap();
         let old_manifest = json!({
             "format_version": 1,
-            "version": "0.12.0",
+            "version": "0.14.0",
             "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "hub_version": "0.12.0",
-            "web_version": "0.12.0",
+            "hub_version": "0.14.0",
+            "web_version": "0.14.0",
             "api_protocol": 1,
             "schema": {"min_read": 53, "max_read": 53, "target": 53},
             "assets": []
         });
         fs::write(old.join("release.json"), old_manifest.to_string()).unwrap();
         executable(&old.join("bin/steve-hub"), "#!/bin/sh\nexit 0\n");
-        fs::write(old.join("web/dist/index.html"), "<html>0.12.0</html>").unwrap();
-        executable(&old.join("ops/run.sh"), "#!/bin/zsh\nexit 0\n");
-        executable(&old.join("ops/run-managed.sh"), "#!/bin/sh\nexit 0\n");
+        fs::write(old.join("web/dist/index.html"), "<html>0.14.0</html>").unwrap();
         fs::create_dir_all(home.join("web")).unwrap();
         std::os::unix::fs::symlink(&old, home.join("current")).unwrap();
         std::os::unix::fs::symlink(old.join("web/dist"), home.join("web/current")).unwrap();
@@ -3799,22 +3809,22 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
         let agents = home.join("Library/LaunchAgents");
         fs::create_dir_all(&agents).unwrap();
         let plist_path = agents.join(format!("{label}.plist"));
-        let legacy_args = if managed {
+        let direct_args = if managed {
             json!([
-                "/bin/sh",
-                format!("{}/current/ops/run-managed.sh", home.display())
+                format!("{}/current/bin/steve-hub", home.display()),
+                "--supervise"
             ])
         } else {
-            json!(["/bin/zsh", format!("{}/current/ops/run.sh", home.display())])
+            json!([format!("{}/current/bin/steve-hub", home.display())])
         };
-        let legacy_plist = json!({
+        let direct_plist = json!({
             "Label": label,
-            "ProgramArguments": legacy_args,
+            "ProgramArguments": direct_args,
             "EnvironmentVariables": {"STEVE_HOME": home.display().to_string()},
             "RunAtLoad": true,
         });
         let mut original_plist = Vec::new();
-        plist::to_writer_xml(&mut original_plist, &legacy_plist).unwrap();
+        plist::to_writer_xml(&mut original_plist, &direct_plist).unwrap();
         fs::write(&plist_path, &original_plist).unwrap();
 
         // External unpacked new release bundle (outside `<home>/releases/`, 0 scripts).
@@ -3941,20 +3951,12 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
     }
 
     #[test]
-    fn macos_upgrade_from_012_succeeds_and_rewrites_plist() {
+    fn macos_upgrade_succeeds_for_direct_plists_and_normalizes_missing_env() {
         for managed in [false, true] {
             let (dir, _ext_dir, ext_candidate, plist_path, original_plist, runtime, _service) =
-                macos_012_fixture(managed);
+                macos_direct_fixture(managed);
             let home = dir.path();
-            assert_eq!(
-                crate::service::detect_legacy_hub_launchd_plist(&plist_path, home),
-                Some(if managed {
-                    crate::service::LegacyMacosServiceKind::RunManagedSh
-                } else {
-                    crate::service::LegacyMacosServiceKind::RunSh
-                })
-            );
-            // Reject a candidate that still ships a legacy runtime script before changing anything.
+            // Reject a candidate that still ships a runtime script before changing anything.
             let bad_script = ext_candidate.join("ops/run.sh");
             fs::create_dir_all(bad_script.parent().unwrap()).unwrap();
             fs::write(&bad_script, "#!/bin/sh\n").unwrap();
@@ -3968,6 +3970,7 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
                 run_upgrade_macos(&runtime, &ext_candidate, None, Duration::from_secs(2), None)
                     .unwrap();
             assert_eq!(outcome.exit_code, 0, "{}", outcome.receipt);
+            assert_eq!(outcome.receipt["plist_rewritten"], true);
             let current = fs::canonicalize(home.join("current")).unwrap();
             assert!(
                 current.starts_with(fs::canonicalize(home.join("releases")).unwrap()),
@@ -3977,7 +3980,7 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
                 json_file(&current.join("release.json")).unwrap()["version"],
                 "1.2.3"
             );
-            let rewritten: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
+            let updated: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
             let expected_args = if managed {
                 json!([
                     format!("{}/current/bin/steve-hub", home.display()),
@@ -3986,20 +3989,16 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
             } else {
                 json!([format!("{}/current/bin/steve-hub", home.display())])
             };
-            assert_eq!(rewritten["ProgramArguments"], expected_args);
+            assert_eq!(updated["ProgramArguments"], expected_args);
             assert_eq!(
-                rewritten["WorkingDirectory"],
+                updated["WorkingDirectory"],
                 json!(format!("{}/current", home.display()))
             );
-            assert_eq!(rewritten["EnvironmentVariables"]["NO_COLOR"], json!("1"));
+            assert_eq!(updated["EnvironmentVariables"]["NO_COLOR"], json!("1"));
             assert!(
-                rewritten["EnvironmentVariables"]["PATH"]
+                updated["EnvironmentVariables"]["PATH"]
                     .as_str()
                     .is_some_and(|p| p.contains("/opt/homebrew/bin"))
-            );
-            assert_eq!(
-                crate::service::detect_legacy_hub_launchd_plist(&plist_path, home),
-                None
             );
             assert_eq!(
                 fs::read(crate::service::previous_service_definition_path(
@@ -4014,14 +4013,83 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
                 "start"
             );
         }
+
+        // Already-complete direct plist stays byte-identical (`plist_rewritten == false`).
+        let (dir, _ext_dir, ext_candidate, plist_path, _orig, runtime, _service) =
+            macos_direct_fixture(false);
+        let home = dir.path();
+        let complete = json!({
+            "Label": "io.github.infranite.steve.hub",
+            "ProgramArguments": [format!("{}/current/bin/steve-hub", home.display())],
+            "EnvironmentVariables": {
+                "STEVE_HOME": home.display().to_string(),
+                "PATH": "/opt/homebrew/bin:/usr/bin:/bin",
+                "NO_COLOR": "1",
+            },
+            "WorkingDirectory": format!("{}/current", home.display()),
+            "RunAtLoad": true,
+        });
+        let mut complete_bytes = Vec::new();
+        plist::to_writer_xml(&mut complete_bytes, &complete).unwrap();
+        fs::write(&plist_path, &complete_bytes).unwrap();
+        let outcome =
+            run_upgrade_macos(&runtime, &ext_candidate, None, Duration::from_secs(2), None)
+                .unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", outcome.receipt);
+        assert_eq!(outcome.receipt["plist_rewritten"], false);
+        assert_eq!(fs::read(&plist_path).unwrap(), complete_bytes);
     }
 
     #[test]
-    fn macos_upgrade_from_012_auto_rolls_back_on_health_probe_failure() {
+    fn macos_upgrade_rejects_wrapper_script_launchd_plist() {
+        for managed in [false, true] {
+            let (dir, _ext_dir, ext_candidate, plist_path, _orig, runtime, _service) =
+                macos_direct_fixture(managed);
+            let home = dir.path();
+            let old = fs::canonicalize(home.join("current")).unwrap();
+            let wrapper_args = if managed {
+                json!([
+                    "/bin/sh",
+                    format!("{}/current/ops/run-managed.sh", home.display())
+                ])
+            } else {
+                json!(["/bin/zsh", format!("{}/current/ops/run.sh", home.display())])
+            };
+            let wrapper_plist = json!({
+                "Label": "io.github.infranite.steve.hub",
+                "ProgramArguments": wrapper_args,
+                "EnvironmentVariables": {"STEVE_HOME": home.display().to_string()},
+                "RunAtLoad": true,
+            });
+            let mut wrapper_bytes = Vec::new();
+            plist::to_writer_xml(&mut wrapper_bytes, &wrapper_plist).unwrap();
+            fs::write(&plist_path, &wrapper_bytes).unwrap();
+
+            let err =
+                run_upgrade_macos(&runtime, &ext_candidate, None, Duration::from_secs(2), None)
+                    .unwrap_err()
+                    .to_string();
+            assert!(
+                err.contains("reinstall"),
+                "wrapper plist rejection must advise reinstalling: {err}"
+            );
+            assert_eq!(fs::read(&plist_path).unwrap(), wrapper_bytes);
+            assert!(!macos_journal_path(home).exists());
+            assert!(!crate::service::previous_service_definition_path(&plist_path).exists());
+            assert_eq!(fs::canonicalize(home.join("current")).unwrap(), old);
+            assert_eq!(
+                fs::read_to_string(home.join("service-state")).unwrap(),
+                "start"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_upgrade_auto_rolls_back_on_health_probe_failure() {
         let (dir, _ext_dir, ext_candidate, plist_path, original_plist, mut runtime, _service) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
-        // Simulate pre-commit maintenance probe failure after migrating DB -> auto rollback to 0.12.0.
+        // Simulate pre-commit maintenance probe failure after migrating DB -> auto rollback to 0.14.0.
         runtime
             .env
             .insert("STEVE_NATIVE_TEST_PROBE_FAIL".into(), "1".into());
@@ -4034,11 +4102,11 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
         assert_eq!(outcome.receipt["phase"], "probe");
         assert_eq!(
             json_file(&home.join("current/release.json")).unwrap()["version"],
-            "0.12.0"
+            "0.14.0"
         );
         assert_eq!(
             fs::canonicalize(home.join("web/current")).unwrap(),
-            fs::canonicalize(home.join("releases/0.12.0/web/dist")).unwrap()
+            fs::canonicalize(home.join("releases/0.14.0/web/dist")).unwrap()
         );
         assert_eq!(fs::read(&plist_path).unwrap(), original_plist);
         assert!(home.join("data/failed-probe.sqlite3").is_file());
@@ -4055,9 +4123,9 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
     }
 
     #[test]
-    fn macos_manual_rollback_restores_012_release_and_plist() {
+    fn macos_manual_rollback_restores_previous_release_and_plist() {
         let (dir, _ext_dir, ext_candidate, plist_path, original_plist, runtime, _service) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         let upgraded =
             run_upgrade_macos(&runtime, &ext_candidate, None, Duration::from_secs(2), None)
@@ -4081,15 +4149,15 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
             rollback_macos_with(&runtime, None, Duration::from_secs(2), false).unwrap();
         assert_eq!(rolled_back.exit_code, 0, "{}", rolled_back.receipt);
         assert_eq!(rolled_back.receipt["ok"], true);
-        assert_eq!(rolled_back.receipt["version"], "0.12.0");
+        assert_eq!(rolled_back.receipt["version"], "0.14.0");
         assert_eq!(rolled_back.receipt["database_restored"], true);
         assert_eq!(
             json_file(&home.join("current/release.json")).unwrap()["version"],
-            "0.12.0"
+            "0.14.0"
         );
         assert_eq!(
             fs::canonicalize(home.join("web/current")).unwrap(),
-            fs::canonicalize(home.join("releases/0.12.0/web/dist")).unwrap()
+            fs::canonicalize(home.join("releases/0.14.0/web/dist")).unwrap()
         );
         assert_eq!(fs::read(&plist_path).unwrap(), original_plist);
         assert_eq!(
@@ -4107,11 +4175,11 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
     #[test]
     fn review593_1_drain_failure_lifts_maintenance_on_upgrade_and_rollback() {
         let (dir, _ext_dir, ext_candidate, _plist_path, _original_plist, runtime, _service) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         private_dir(&home.join("updates")).unwrap();
         signing::exclusive_json(&home.join("updates/control-token.json"), &json!("tok")).unwrap();
-        // Part A: upgrade drain timeout must lift maintenance instead of leaving 0.12.0 stuck in 503.
+        // Part A: upgrade drain timeout must lift maintenance instead of leaving 0.14.0 stuck in 503.
         fs::write(home.join("drain-never-ready"), "1").unwrap();
         let outcome = run_upgrade_macos(
             &runtime,
@@ -4122,10 +4190,10 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
         )
         .unwrap();
         assert_eq!(outcome.exit_code, 1, "{}", outcome.receipt);
-        let health = runtime.health().expect("0.12.0 must still answer /healthz");
+        let health = runtime.health().expect("0.14.0 must still answer /healthz");
         assert_eq!(
             health["drain"], false,
-            "drain timeout must lift maintenance instead of leaving 0.12.0 stuck in 503: {health}"
+            "drain timeout must lift maintenance instead of leaving 0.14.0 stuck in 503: {health}"
         );
 
         // Part B: rollback drain timeout must ALSO lift maintenance without calling bootout.
@@ -4155,7 +4223,7 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
     #[test]
     fn review593_2_missing_token_creates_token_and_drain_error_aborts_without_bootout() {
         let (dir, _ext_dir, ext_candidate, _plist_path, _original_plist, runtime, _service) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         // Missing control-token.json must NOT skip drain; drain POST failure must abort before bootout.
         assert!(!home.join("updates/control-token.json").exists());
@@ -4178,7 +4246,7 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
     #[test]
     fn review593_4_upgrade_rejects_broken_harness_path() {
         let (dir, _ext_dir, ext_candidate, _plist_path, _original_plist, runtime, _service) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         // Candidate --check-config reports a missing configured adapter/node on the effective PATH.
         let stub = ext_candidate.join("bin/steve-hub");
@@ -4201,17 +4269,17 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
         );
         assert_eq!(
             json_file(&home.join("current/release.json")).unwrap()["version"],
-            "0.12.0"
+            "0.14.0"
         );
     }
 
     #[test]
     fn review593_5_signing_preserves_release_lock_for_entire_upgrade() {
         let (dir, _ext_dir, ext_candidate, _plist_path, _original_plist, mut runtime, _service) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         // Make codesign fail ONLY for the newly staged unsigned 1.2.3 steve-hub until
-        // codesign --force --sign runs, while installed 0.12.0 current/bin/steve-hub and
+        // codesign --force --sign runs, while installed 0.14.0 current/bin/steve-hub and
         // bin/steve-keyhelper stay verified as on a real signed macOS installation.
         let flag = home.join("signed-once");
         let codesign = home.join("codesign");
@@ -4275,9 +4343,9 @@ exit 0
     }
 
     #[test]
-    fn review593_6_interrupt_mid_upgrade_recovers_and_rerun_preserves_012_target() {
+    fn review593_6_interrupt_mid_upgrade_recovers_and_rerun_preserves_previous_target() {
         let (dir, _ext_dir, ext_candidate, plist_path, original_plist, mut runtime, _service) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         // Part A: SIGINT/SIGTERM during upgrade must abort cleanly without leaving Hub stuck in drain.
         runtime.interrupt.store(true, Ordering::SeqCst);
@@ -4310,7 +4378,7 @@ exit 0
             ".plist.previous must be captured at Step 0 before any mutation"
         );
         // Simulate a mid-switch crash where current points to 1.2.3 before finish:
-        // re-running upgrade_macos must preserve 0.12.0 as previous_hub, never overwrite it with 1.2.3!
+        // re-running upgrade_macos must preserve 0.14.0 as previous_hub, never overwrite it with 1.2.3!
         runtime.env.remove("STEVE_NATIVE_TEST_BACKUP_FAIL");
         let staged = fs::read_dir(home.join("releases"))
             .unwrap()
@@ -4329,10 +4397,10 @@ exit 0
         let meta = json_file(&home.join("releases/.macos-rollback.json")).unwrap();
         assert_eq!(
             meta["previous_hub"],
-            json!(fs::canonicalize(home.join("releases/0.12.0")).unwrap()),
-            "re-running after mid-switch crash must keep 0.12.0 as rollback target"
+            json!(fs::canonicalize(home.join("releases/0.14.0")).unwrap()),
+            "re-running after mid-switch crash must keep 0.14.0 as rollback target"
         );
-        // And manual rollback from that resumed upgrade must restore 0.12.0 & original plist.
+        // And manual rollback from that resumed upgrade must restore 0.14.0 & original plist.
         let rb = rollback_macos_with(&runtime, None, Duration::from_secs(2), false).unwrap();
         assert_eq!(rb.exit_code, 0, "{}", rb.receipt);
         assert_eq!(fs::read(&plist_path).unwrap(), original_plist);
@@ -4341,7 +4409,7 @@ exit 0
     #[test]
     fn review593_7_rollback_preflights_unconditionally_bootouts_and_cleans_metadata() {
         let (dir, _ext_dir, ext_candidate, plist_path, original_plist, runtime, _service) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         let upgraded =
             run_upgrade_macos(&runtime, &ext_candidate, None, Duration::from_secs(2), None)
@@ -4426,9 +4494,84 @@ exit 0
     }
 
     #[test]
+    fn rollback_macos_preflights_missing_and_symlink_plist_backup() {
+        let (dir, _ext_dir, ext_candidate, plist_path, _original_plist, runtime, _service) =
+            macos_direct_fixture(false);
+        let home = dir.path();
+        let upgraded =
+            run_upgrade_macos(&runtime, &ext_candidate, None, Duration::from_secs(2), None)
+                .unwrap();
+        assert_eq!(upgraded.exit_code, 0, "{}", upgraded.receipt);
+        let backup_path = crate::service::previous_service_definition_path(&plist_path);
+        let direct_bytes = fs::read(&plist_path).unwrap();
+
+        // 1) Symlink `.plist.previous` must fail preflight BEFORE bootout even when `plist_path`
+        //    is a valid direct plist (otherwise restore_service_definition_from_backup fails late).
+        let decoy = home.join("decoy.plist");
+        fs::write(&decoy, &direct_bytes).unwrap();
+        fs::remove_file(&backup_path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &backup_path).unwrap();
+        let _ = fs::remove_file(home.join("launchctl-log"));
+        let sym_err = rollback_macos_with(&runtime, None, Duration::from_secs(2), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            sym_err.contains("regular file"),
+            "symlink backup must fail with clear regular-file error: {sym_err}"
+        );
+        assert!(
+            !fs::read_to_string(home.join("launchctl-log"))
+                .unwrap_or_default()
+                .contains("bootout"),
+            "symlink .plist.previous must fail BEFORE bootout"
+        );
+        fs::remove_file(&backup_path).unwrap();
+
+        // 2) Missing `.plist.previous` with a wrapper-script live plist must fail BEFORE bootout.
+        let wrapper_plist = json!({
+            "Label": "io.github.infranite.steve.hub",
+            "ProgramArguments": ["/bin/zsh", format!("{}/current/ops/run.sh", home.display())],
+            "EnvironmentVariables": {"STEVE_HOME": home.display().to_string()},
+        });
+        let mut wrapper_bytes = Vec::new();
+        plist::to_writer_xml(&mut wrapper_bytes, &wrapper_plist).unwrap();
+        fs::write(&plist_path, &wrapper_bytes).unwrap();
+        let _ = fs::remove_file(home.join("launchctl-log"));
+        let wrap_err = rollback_macos_with(&runtime, None, Duration::from_secs(2), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            wrap_err.contains("reinstall"),
+            "wrapper live plist without backup must tell operator to reinstall: {wrap_err}"
+        );
+        assert!(
+            !fs::read_to_string(home.join("launchctl-log"))
+                .unwrap_or_default()
+                .contains("bootout"),
+            "wrapper live plist without backup must fail BEFORE bootout"
+        );
+
+        // 3) Missing `.plist.previous` with a valid direct live plist rolls back cleanly.
+        fs::write(&plist_path, &direct_bytes).unwrap();
+        let _ = fs::remove_file(home.join("launchctl-log"));
+        let rb = rollback_macos_with(&runtime, None, Duration::from_secs(2), false).unwrap();
+        assert_eq!(rb.exit_code, 0, "{}", rb.receipt);
+        assert_eq!(
+            fs::canonicalize(home.join("current")).unwrap(),
+            fs::canonicalize(home.join("releases/0.14.0")).unwrap()
+        );
+        let active: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
+        assert_eq!(
+            active["ProgramArguments"],
+            json!([format!("{}/current/bin/steve-hub", home.display())])
+        );
+    }
+
+    #[test]
     fn review593_8_upgrade_runs_maintenance_probe_and_refuses_db_rollback_after_commit() {
         // Part A: pre-commit maintenance probe failure must abort and restore DB before switching.
-        let (dir_p, _ext_p, cand_p, plist_p, orig_p, mut rt_p, _svc_p) = macos_012_fixture(false);
+        let (dir_p, _ext_p, cand_p, plist_p, orig_p, mut rt_p, _svc_p) =
+            macos_direct_fixture(false);
         rt_p.env
             .insert("STEVE_NATIVE_TEST_PROBE_FAIL".into(), "1".into());
         let res_p = run_upgrade_macos(&rt_p, &cand_p, None, Duration::from_secs(2), None).unwrap();
@@ -4439,7 +4582,7 @@ exit 0
         );
         assert_eq!(
             json_file(&dir_p.path().join("current/release.json")).unwrap()["version"],
-            "0.12.0"
+            "0.14.0"
         );
         assert_eq!(fs::read(&plist_p).unwrap(), orig_p);
         assert_eq!(
@@ -4451,7 +4594,7 @@ exit 0
 
         // Part B: post-commit startup failure (after launchd bootstrap) must follow deploy's
         // committed_startup_failed policy (exit 3, keep new DB, NO automatic DB rollback).
-        let (dir_c, _ext_c, cand_c, _plist_c, _orig_c, rt_c, _svc_c) = macos_012_fixture(false);
+        let (dir_c, _ext_c, cand_c, _plist_c, _orig_c, rt_c, _svc_c) = macos_direct_fixture(false);
         fs::write(dir_c.path().join("fail-health-version"), "1.2.3").unwrap();
         let res_c = run_upgrade_macos(&rt_c, &cand_c, None, Duration::from_secs(2), None).unwrap();
         assert_eq!(
@@ -4472,9 +4615,9 @@ exit 0
     #[test]
     fn review593_re_a_hard_kill_during_drain_rerun_lifts_stranded_maintenance() {
         let (dir, _ext_dir, ext_candidate, plist_path, _orig_p, mut runtime, _svc) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
-        // Simulate run 1: drained 0.12.0 (maintenance=true), stopped service (bootout),
+        // Simulate run 1: drained 0.14.0 (maintenance=true), stopped service (bootout),
         // wrote stage=stopped to journal, then got SIGKILL'd!
         runtime
             .control_with_timeout(Method::POST, CONTROL_HTTP_TIMEOUT)
@@ -4484,7 +4627,7 @@ exit 0
             .service_at("stop", "io.github.infranite.steve.hub", &plist_path)
             .unwrap();
         assert!(runtime.health().is_none());
-        let old_hub = fs::canonicalize(home.join("releases/0.12.0")).unwrap();
+        let old_hub = fs::canonicalize(home.join("releases/0.14.0")).unwrap();
         let old_manifest = json_file(&old_hub.join("release.json")).unwrap();
         let staged = crate::service::stage_release_bundle(
             home,
@@ -4518,7 +4661,7 @@ exit 0
         save_macos_journal(home, &mut journal).unwrap();
         crate::service::backup_service_definition(&plist_path, false).unwrap();
 
-        // Run 2 hits a pre-commit backup failure and rolls back to 0.12.0:
+        // Run 2 hits a pre-commit backup failure and rolls back to 0.14.0:
         // it MUST lift the stranded drain left over from the hard-killed Run 1!
         runtime
             .env
@@ -4527,7 +4670,7 @@ exit 0
             run_upgrade_macos(&runtime, &ext_candidate, None, Duration::from_secs(2), None)
                 .unwrap();
         assert_eq!(outcome.exit_code, 1, "{}", outcome.receipt);
-        let health = runtime.health().expect("0.12.0 must be back up");
+        let health = runtime.health().expect("0.14.0 must be back up");
         assert_eq!(
             health["drain"], false,
             "resuming after hard-kill in Stopped/Draining must lift stranded maintenance: {health}"
@@ -4610,12 +4753,12 @@ exit 0
     #[test]
     fn review593_re_b_orphan_probe_pid_reaped_on_recovery() {
         let (dir, _ext_dir, ext_candidate, plist_path, _orig_p, runtime, _svc) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         // Spawn an orphan process-group-leader child simulating a probe Hub left behind after SIGKILL.
         let (mut orphan, orphan_exe, orphan_start_us) = spawn_observable_sleep();
         let orphan_pid = orphan.id();
-        let old_hub = fs::canonicalize(home.join("releases/0.12.0")).unwrap();
+        let old_hub = fs::canonicalize(home.join("releases/0.14.0")).unwrap();
         let old_manifest = json_file(&old_hub.join("release.json")).unwrap();
         let staged = crate::service::stage_release_bundle(
             home,
@@ -4663,7 +4806,7 @@ exit 0
     #[test]
     fn review593_re_c_resume_reuses_recorded_pre_upgrade_snapshot() {
         let (dir, _ext_dir, ext_candidate, plist_path, _orig_p, mut runtime, _svc) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         // Seed existing clean backup snapshot in fixture repo + BackedUp journal (DB still schema 53).
         let clean_snap = "a".repeat(64);
@@ -4683,7 +4826,7 @@ exit 0
             }),
         )
         .unwrap();
-        let old_hub = fs::canonicalize(home.join("releases/0.12.0")).unwrap();
+        let old_hub = fs::canonicalize(home.join("releases/0.14.0")).unwrap();
         let old_manifest = json_file(&old_hub.join("release.json")).unwrap();
         let staged = crate::service::stage_release_bundle(
             home,
@@ -4733,21 +4876,21 @@ exit 0
     }
 
     #[test]
-    fn review593_re_d_duplicate_upgrade_refused_and_preserves_012_metadata() {
+    fn review593_re_d_duplicate_upgrade_refused_and_preserves_previous_metadata() {
         let (dir, _ext_dir, ext_candidate, plist_path, original_plist, runtime, _svc) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         let first = run_upgrade_macos(&runtime, &ext_candidate, None, Duration::from_secs(2), None)
             .unwrap();
         assert_eq!(first.exit_code, 0, "{}", first.receipt);
-        let old_012 = fs::canonicalize(home.join("releases/0.12.0")).unwrap();
+        let old_prev = fs::canonicalize(home.join("releases/0.14.0")).unwrap();
         assert_eq!(
             json_file(&macos_journal_path(home)).unwrap()["previous_hub"],
-            json!(old_012)
+            json!(old_prev)
         );
 
         // Re-running upgrade-macos with the exact same bundle after success MUST refuse
-        // and preserve 0.12.0 as previous_hub and original .plist.previous!
+        // and preserve 0.14.0 as previous_hub and original .plist.previous!
         let second =
             run_upgrade_macos(&runtime, &ext_candidate, None, Duration::from_secs(2), None);
         assert!(
@@ -4756,8 +4899,8 @@ exit 0
         );
         assert_eq!(
             json_file(&macos_journal_path(home)).unwrap()["previous_hub"],
-            json!(old_012),
-            "duplicate upgrade attempt must not overwrite 0.12.0 rollback target"
+            json!(old_prev),
+            "duplicate upgrade attempt must not overwrite 0.14.0 rollback target"
         );
         assert_eq!(
             fs::read(crate::service::previous_service_definition_path(
@@ -4771,7 +4914,7 @@ exit 0
     #[test]
     fn review593_re_7_snapshot_repo_preflight_and_switched_db_parity() {
         let (dir, _ext_dir, ext_candidate, plist_path, _orig_p, runtime, _svc) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         let upgraded =
             run_upgrade_macos(&runtime, &ext_candidate, None, Duration::from_secs(2), None)
@@ -4824,7 +4967,7 @@ exit 0
 
         // Gap 7c: crash at stage=Switched with same schema (53) must STILL restore DB snapshot just like Probed.
         let (dir_sw, _ext_sw, cand_sw, plist_sw, _orig_sw, rt_sw, _svc_sw) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home_sw = dir_sw.path();
         let up_sw =
             run_upgrade_macos(&rt_sw, &cand_sw, None, Duration::from_secs(2), None).unwrap();
@@ -4844,7 +4987,7 @@ exit 0
 
         // Also confirm --confirm-data-loss succeeds on an intentionally confirmed stale rollback.
         let (dir_cf, _ext_cf, cand_cf, _plist_cf, _orig_cf, rt_cf, _svc_cf) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home_cf = dir_cf.path();
         let up_cf =
             run_upgrade_macos(&rt_cf, &cand_cf, None, Duration::from_secs(2), None).unwrap();
@@ -4860,11 +5003,11 @@ exit 0
     #[test]
     fn review593_re_resume_already_signed_skips_password_prompt() {
         let (dir, _ext_dir, ext_candidate, plist_path, _orig_p, runtime, _svc) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         // Stage and leave an interrupted journal where the staged binary is ALREADY validly signed
         // (default fixture tools.codesign verifies it). Resuming MUST NOT invoke the password callback!
-        let old_hub = fs::canonicalize(home.join("releases/0.12.0")).unwrap();
+        let old_hub = fs::canonicalize(home.join("releases/0.14.0")).unwrap();
         let old_manifest = json_file(&old_hub.join("release.json")).unwrap();
         let staged = crate::service::stage_release_bundle(
             home,
@@ -4918,7 +5061,7 @@ exit 0
     #[test]
     fn review593_re_sighup_sets_interrupt_and_aborts_cleanly() {
         let (_dir, _ext_dir, _ext_candidate, _plist_path, _orig_p, mut runtime, _svc) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         runtime.watch_global_signal = true;
         let _guard = SignalGuard::install();
         let mut current_hup: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -4941,7 +5084,7 @@ exit 0
     #[test]
     fn review593_re_4_upgrade_rejects_missing_tailcat() {
         let (dir, _ext_dir, ext_candidate, _plist_path, _orig_p, runtime, _svc) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         let stub = ext_candidate.join("bin/steve-hub");
         let original_stub = fs::read_to_string(&stub).unwrap();
@@ -4963,7 +5106,7 @@ exit 0
         );
         assert_eq!(
             json_file(&home.join("current/release.json")).unwrap()["version"],
-            "0.12.0"
+            "0.14.0"
         );
     }
 
@@ -4971,7 +5114,7 @@ exit 0
     fn review593_r3_1_started_and_committed_failed_require_confirm_data_loss() {
         // Part A: CommittedFailed records finished_at_ms + DB stamp and refuses rollback without --confirm-data-loss.
         let (dir_cf, _ext_cf, cand_cf, _plist_cf, _orig_cf, rt_cf, _svc_cf) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home_cf = dir_cf.path();
         fs::write(home_cf.join("fail-health-version"), "1.2.3").unwrap();
         let res_cf =
@@ -5004,7 +5147,7 @@ exit 0
 
         // Part B: Started stage (crash after launchctl bootstrap) also requires --confirm-data-loss.
         let (dir_st, _ext_st, cand_st, _plist_st, _orig_st, rt_st, _svc_st) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home_st = dir_st.path();
         let up_st =
             run_upgrade_macos(&rt_st, &cand_st, None, Duration::from_secs(2), None).unwrap();
@@ -5033,7 +5176,7 @@ exit 0
     #[test]
     fn review593_r3_2_orphan_reap_verifies_executable_or_start_time_and_spares_unrelated_pid() {
         let (dir, _ext_dir, ext_candidate, plist_path, _orig_p, runtime, _svc) =
-            macos_012_fixture(false);
+            macos_direct_fixture(false);
         let home = dir.path();
         // Spawn an UNRELATED process-group leader (simulating PID reuse after reboot).
         let mut unrelated = Command::new("/bin/sleep")
@@ -5045,7 +5188,7 @@ exit 0
             .spawn()
             .unwrap();
         let unrelated_pid = unrelated.id();
-        let old_hub = fs::canonicalize(home.join("releases/0.12.0")).unwrap();
+        let old_hub = fs::canonicalize(home.join("releases/0.14.0")).unwrap();
         let old_manifest = json_file(&old_hub.join("release.json")).unwrap();
         let staged = crate::service::stage_release_bundle(
             home,
