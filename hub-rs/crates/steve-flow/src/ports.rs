@@ -53,8 +53,6 @@ pub struct ItemCandidateRequest {
     pub bot: Option<String>,
     pub node_tag: Option<String>,
     pub project: Option<String>,
-    /// Optional git branch for the item's worktree (reuses an existing PR branch for rework).
-    pub branch: Option<String>,
     pub tag_ids: Vec<String>,
     pub source: (String, steve_types::ItemSourceKind),
     pub accept_auto: bool,

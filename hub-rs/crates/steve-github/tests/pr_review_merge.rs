@@ -271,6 +271,9 @@ fn create_author_item(h: &H, title: &str, branch: &str) -> String {
                 tags: Vec::new(),
                 requested_by: Some(ME.into()),
                 title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: ME.into() },
+                },
             },
         )
         .expect("create item")
@@ -389,6 +392,34 @@ async fn wait_cr_state(
 }
 
 async fn complete_review_item(h: &H, review_item_id: &str, verdict: Value) {
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let armed = h
+            .env
+            .store()
+            .read(|r| {
+                for w in steve_store::FlowWaits(r).matching_event(WS)? {
+                    if w.node == "wait_rev"
+                        && let Some(run) = steve_store::RunRows(r).get(&w.run)?
+                        && run.context["steps"]["start_rev"]["review_item_id"].as_str()
+                            == Some(review_item_id)
+                    {
+                        return Ok::<_, steve_store::StoreError>(true);
+                    }
+                }
+                Ok(false)
+            })
+            .expect("check wait_rev armed");
+        if armed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "timed out waiting for wait_rev on review item {review_item_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     let now = steve_store::now();
     h.env
         .store()
@@ -951,9 +982,10 @@ async fn behind_main_updates_branch_and_waits_before_merging() {
         s.stage == ChangeRequestStage::Reviewing && s.review_item_id.is_some()
     })
     .await;
+    let rev1_id = st1.review_item_id.unwrap();
     complete_review_item(
         &h,
-        &st1.review_item_id.unwrap(),
+        &rev1_id,
         json!({ "head_sha": sha1, "summary": "LGTM", "findings": [] }),
     )
     .await;
@@ -983,7 +1015,7 @@ async fn behind_main_updates_branch_and_waits_before_merging() {
     let st2 = wait_cr_state(&h, &id, "Reviewing updated head", |s| {
         s.stage == ChangeRequestStage::Reviewing
             && s.head_sha == updated_sha
-            && s.review_item_id.is_some()
+            && s.review_item_id.as_deref().is_some_and(|r| r != rev1_id)
     })
     .await;
     complete_review_item(
@@ -1549,11 +1581,23 @@ async fn escalation_decision_retry_resets_state_to_waiting_ci() {
     })
     .await;
 
-    let open = h.env.store().decisions().open(WS).unwrap();
-    let dec = open
-        .into_iter()
-        .find(|d| d.subject_type == "change_request" && d.subject_id.starts_with(&id))
-        .expect("change_request escalation decision");
+    let dec = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        loop {
+            let open = h.env.store().decisions().open(WS).unwrap();
+            if let Some(d) = open
+                .into_iter()
+                .find(|d| d.subject_type == "change_request" && d.subject_id.starts_with(&id))
+            {
+                break d;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for change_request escalation decision"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
     let me = caller(WS, ME);
     steve_modules::decisions::resolve(&h.env.modules, &me, &dec.id, dec.revision, "retry", "")
         .expect("resolve retry decision");

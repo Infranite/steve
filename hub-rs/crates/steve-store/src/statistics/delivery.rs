@@ -2,7 +2,7 @@ use sea_query::{Expr, ExprTrait, Func, JoinType, Query};
 
 use crate::{Read, Result};
 
-use super::reports::{exclude_analysis_reports, join_items, range};
+use super::reports::{join_items, range};
 use super::{ItemStats, ReportScope, SessionReads};
 
 pub struct ConversationMeasures<'a, C>(pub &'a mut C);
@@ -20,7 +20,6 @@ impl<C: Read> SessionReads<'_, C> {
             .and_where(Expr::col(("s", "workspace_id")).eq(scope.ws))
             .and_where(range(Expr::col(("s", "done_at")), scope));
         join_items(&mut q, "s", scope);
-        exclude_analysis_reports(&mut q, "i");
         self.0.all(&q, |r| r.get(0))
     }
 

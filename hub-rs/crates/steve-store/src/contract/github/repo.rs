@@ -1,10 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::{DELIVERY_COLS, DeliveryRow};
 use crate::contract::{Q, Row};
 use crate::{Read, Result, W};
 use sea_query::{Asterisk, Expr, ExprTrait, Func, OnConflict, Order, Query};
 use serde_json::Value;
+
+pub const COMMENT_SUBJECT_TYPE: &str = "gh_comment";
 
 /// A `gh_apps` row: a GitHub App created through the manifest flow.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -480,7 +482,6 @@ pub fn insert_repo(c: &mut W<'_>, r: &RepoRow) -> Result<()> {
 
 /// Writes every mutable column of `r` back.
 pub fn update_repo(c: &mut W<'_>, r: &RepoRow) -> Result<()> {
-    let prev_enabled = repo_get(c, &r.id)?.map(|old| old.enabled);
     c.exec(
         Query::update()
             .table("gh_repos")
@@ -501,9 +502,6 @@ pub fn update_repo(c: &mut W<'_>, r: &RepoRow) -> Result<()> {
             .value("updated", r.updated)
             .and_where(Expr::col("id").eq(r.id.as_str())),
     )?;
-    if prev_enabled.is_some_and(|enabled| enabled != r.enabled) {
-        super::analysis::emit_analysis_items_for_repo(c, &r.workspace_id, &r.id)?;
-    }
     Ok(())
 }
 
@@ -614,7 +612,6 @@ pub fn set_last_delivery(c: &mut W<'_>, id: &str, at: i64) -> Result<()> {
 
 /// Deletes the repo with its PRs, checks and issues (links and artifacts on items stay).
 pub fn delete_repo(c: &mut W<'_>, id: &str) -> Result<()> {
-    let ws = repo_get(c, id)?.map(|r| r.workspace_id);
     for table in ["gh_checks", "gh_prs", "gh_issues"] {
         c.exec(
             Query::delete()
@@ -627,9 +624,6 @@ pub fn delete_repo(c: &mut W<'_>, id: &str) -> Result<()> {
             .from_table("gh_repos")
             .and_where(Expr::col("id").eq(id)),
     )?;
-    if let Some(ws) = ws {
-        super::analysis::emit_analysis_items_for_repo(c, &ws, id)?;
-    }
     Ok(())
 }
 
@@ -659,7 +653,6 @@ pub fn open_counts(c: &mut impl Read, repo: &str) -> Result<(i64, i64)> {
 
 /// Inserts or replaces the row with `p.id` (the `(repo_id, number)` key must match it).
 pub fn upsert_pr(c: &mut W<'_>, p: &PrRow) -> Result<()> {
-    let prev = pr_get(c, &p.id)?;
     c.exec(
         Query::insert()
             .into_table("gh_prs")
@@ -718,17 +711,6 @@ pub fn upsert_pr(c: &mut W<'_>, p: &PrRow) -> Result<()> {
                     .to_owned(),
             ),
     )?;
-    if prev.is_none_or(|old| {
-        old.state != p.state || old.draft != p.draft || old.head_sha != p.head_sha
-    }) {
-        super::analysis::emit_analysis_items_for_target(
-            c,
-            &p.workspace_id,
-            &p.repo_id,
-            steve_types::AnalysisReportKind::PrReview,
-            p.number,
-        )?;
-    }
     Ok(())
 }
 
@@ -877,7 +859,6 @@ pub fn checks_for_sha(c: &mut impl Read, repo: &str, sha: &str) -> Result<Vec<Ch
 }
 
 pub fn upsert_issue(c: &mut W<'_>, i: &IssueRow) -> Result<()> {
-    let prev = issue_get(c, &i.id)?;
     c.exec(
         Query::insert()
             .into_table("gh_issues")
@@ -912,15 +893,6 @@ pub fn upsert_issue(c: &mut W<'_>, i: &IssueRow) -> Result<()> {
                     .to_owned(),
             ),
     )?;
-    if prev.is_none_or(|old| old.state != i.state) {
-        super::analysis::emit_analysis_items_for_target(
-            c,
-            &i.workspace_id,
-            &i.repo_id,
-            steve_types::AnalysisReportKind::IssueTriage,
-            i.number,
-        )?;
-    }
     Ok(())
 }
 
@@ -977,7 +949,6 @@ pub fn deliveries(
     ws: &str,
     repo: Option<&str>,
     limit: i64,
-    automation_only: bool,
 ) -> Result<Vec<DeliveryRow>> {
     let dialect = c.db().dialect();
     c.all(
@@ -986,11 +957,6 @@ pub fn deliveries(
             .from("gh_deliveries")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::val(repo).is_null().or(Expr::col("repo_id").eq(repo)))
-            .and_where(
-                Expr::val(i64::from(automation_only))
-                    .eq(0_i64)
-                    .or(Expr::col("event").is_in(["pull_request", "issues"])),
-            )
             .order_by("received", Order::Desc)
             .order_by_expr(dialect.insertion_order(Some("gh_deliveries")), Order::Desc)
             .limit(limit as u64),
@@ -1097,7 +1063,6 @@ pub fn insert_effect(c: &mut W<'_>, ws: &str, decision: &str, kind: &str, now: i
             ])
             .on_conflict(OnConflict::columns(["decision_id"]).do_nothing().to_owned()),
     )?;
-    super::analysis::emit_analysis_item_for_decision(c, decision)?;
     Ok(())
 }
 
@@ -1109,86 +1074,6 @@ pub fn effect_of(c: &mut impl Read, decision: &str) -> Result<Option<EffectRow>>
             .and_where(Expr::col("decision_id").eq(decision)),
         effect_row,
     )
-}
-
-pub(crate) fn effects_of_decisions(
-    c: &mut impl Read,
-    decisions: &[&str],
-) -> Result<Vec<EffectRow>> {
-    if decisions.is_empty() {
-        return Ok(Vec::new());
-    }
-    c.all(
-        Query::select()
-            .columns(EFFECT_COLS)
-            .from("gh_effects")
-            .and_where(Expr::col("decision_id").is_in(decisions.iter().copied())),
-        effect_row,
-    )
-}
-
-pub(crate) fn enabled_repo_ids(
-    c: &mut impl Read,
-    ws: &str,
-    repo_ids: &[&str],
-) -> Result<HashSet<String>> {
-    if repo_ids.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let ids: Vec<String> = c.all(
-        Query::select()
-            .column("id")
-            .from("gh_repos")
-            .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("enabled").eq(1_i64))
-            .and_where(Expr::col("id").is_in(repo_ids.iter().copied())),
-        |r| r.get(0),
-    )?;
-    Ok(ids.into_iter().collect())
-}
-
-pub(crate) fn pr_heads_for_numbers(
-    c: &mut impl Read,
-    repo_ids: &[&str],
-    numbers: &[i64],
-) -> Result<HashMap<(String, i64), Option<String>>> {
-    if repo_ids.is_empty() || numbers.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows: Vec<(String, i64, String, i64, String)> = c.all(
-        Query::select()
-            .columns(["repo_id", "number", "state", "draft", "head_sha"])
-            .from("gh_prs")
-            .and_where(Expr::col("repo_id").is_in(repo_ids.iter().copied()))
-            .and_where(Expr::col("number").is_in(numbers.iter().copied())),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
-    let mut out = HashMap::with_capacity(rows.len());
-    for (repo_id, number, state, draft, head_sha) in rows {
-        let open_head = (state == "open" && draft == 0).then_some(head_sha);
-        out.insert((repo_id, number), open_head);
-    }
-    Ok(out)
-}
-
-pub(crate) fn open_issue_numbers(
-    c: &mut impl Read,
-    repo_ids: &[&str],
-    numbers: &[i64],
-) -> Result<HashSet<(String, i64)>> {
-    if repo_ids.is_empty() || numbers.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let rows: Vec<(String, i64)> = c.all(
-        Query::select()
-            .columns(["repo_id", "number"])
-            .from("gh_issues")
-            .and_where(Expr::col("repo_id").is_in(repo_ids.iter().copied()))
-            .and_where(Expr::col("number").is_in(numbers.iter().copied()))
-            .and_where(Expr::col("state").eq("open")),
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    Ok(rows.into_iter().collect())
 }
 
 /// Earliest `next_at` (ms) among pending or unknown effects, or `None` when none are scheduled.
@@ -1235,17 +1120,6 @@ pub fn claim_effect(c: &mut W<'_>, id: &str, attempts: i64, now: i64) -> Result<
             .and_where(Expr::col("next_at").is_not_null())
             .and_where(Expr::col("next_at").lte(now)),
     )? == 1;
-    if changed
-        && let Some(decision_id) = c.one(
-            Query::select()
-                .column("decision_id")
-                .from("gh_effects")
-                .and_where(Expr::col("id").eq(id)),
-            |r| r.get::<String>(0),
-        )?
-    {
-        super::analysis::emit_analysis_item_for_decision(c, &decision_id)?;
-    }
     Ok(changed)
 }
 
@@ -1284,28 +1158,12 @@ pub fn settle_effect(
             .value("updated", now)
             .and_where(Expr::col("id").eq(id)),
     )?;
-    if let Some(decision_id) = c.one(
-        Query::select()
-            .column("decision_id")
-            .from("gh_effects")
-            .and_where(Expr::col("id").eq(id)),
-        |r| r.get::<String>(0),
-    )? {
-        super::analysis::emit_analysis_item_for_decision(c, &decision_id)?;
-    }
     Ok(())
 }
 
 /// After a restart: what was running may or may not have happened on GitHub.
 /// Reconciled from `next_at` on: after a request the restart cut off could still have landed.
 pub fn interrupted_effects(c: &mut W<'_>, now: i64, next_at: i64) -> Result<usize> {
-    let decisions: Vec<String> = c.all(
-        Query::select()
-            .column("decision_id")
-            .from("gh_effects")
-            .and_where(Expr::col("state").eq("running")),
-        |r| r.get(0),
-    )?;
     let n = c.exec(
         Query::update()
             .table("gh_effects")
@@ -1315,7 +1173,6 @@ pub fn interrupted_effects(c: &mut W<'_>, now: i64, next_at: i64) -> Result<usiz
             .value("updated", now)
             .and_where(Expr::col("state").eq("running")),
     )? as usize;
-    super::analysis::emit_analysis_items_for_decisions(c, &decisions)?;
     Ok(n)
 }
 
@@ -1369,66 +1226,6 @@ pub fn comment_claimed(c: &mut impl Read, comment_id: i64) -> Result<bool> {
     .map(|row| row.is_some())
 }
 
-pub fn automation(c: &mut impl Read, id: &str, ws: Option<&str>) -> Result<Option<Value>> {
-    c.one(
-        Query::select()
-            .columns(["automation"])
-            .from("gh_deliveries")
-            .and_where(Expr::col("delivery_id").eq(id))
-            .and_where(Expr::val(ws).is_null().or(Expr::col("workspace_id").eq(ws))),
-        |r| {
-            Ok(r.get::<Option<crate::contract::Json<Value>>>(0)?
-                .map(|v| v.0))
-        },
-    )
-    .map(|row| row.flatten())
-}
-
-pub fn previously_disabled(c: &mut impl Read, repo: &str, key: &str) -> Result<bool> {
-    let dialect = c.db().dialect();
-    c.one(
-        Query::select()
-            .expr(Expr::cust("1"))
-            .from("gh_deliveries")
-            .and_where(Expr::col("repo_id").eq(repo))
-            .and_where(Expr::col("automation").is_not_null())
-            .and_where(dialect.json_field(Expr::col("automation"), "key").eq(key))
-            .and_where(
-                dialect
-                    .json_field(Expr::col("automation"), "reason")
-                    .is_in(["disabled", "repo_disabled"]),
-            )
-            .limit(1),
-        |_| Ok(()),
-    )
-    .map(|row| row.is_some())
-}
-
-pub fn admits_event(c: &mut impl Read, ws: &str, repo: &str, event: &str) -> Result<bool> {
-    let dialect = c.db().dialect();
-    c.one(
-        Query::select()
-            .expr(Expr::cust("1"))
-            .from("gh_deliveries")
-            .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("repo_id").eq(repo))
-            .and_where(Expr::col("automation").is_not_null())
-            .and_where(
-                dialect
-                    .json_field(Expr::col("automation"), "state")
-                    .eq("matched"),
-            )
-            .and_where(
-                dialect
-                    .json_field(Expr::col("automation"), "event_id")
-                    .eq(event),
-            )
-            .limit(1),
-        |_| Ok(()),
-    )
-    .map(|row| row.is_some())
-}
-
 pub fn repo_workspaces(c: &mut impl Read) -> Result<Vec<String>> {
     c.all(
         Query::select()
@@ -1437,18 +1234,6 @@ pub fn repo_workspaces(c: &mut impl Read) -> Result<Vec<String>> {
             .from("gh_repos"),
         |r| r.get(0),
     )
-}
-
-pub fn set_automation(c: &mut W<'_>, ws: &str, repo: &str, id: &str, data: &Value) -> Result<()> {
-    c.exec(
-        Query::update()
-            .table("gh_deliveries")
-            .value("workspace_id", ws)
-            .value("repo_id", repo)
-            .value("automation", data.to_string())
-            .and_where(Expr::col("delivery_id").eq(id)),
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]

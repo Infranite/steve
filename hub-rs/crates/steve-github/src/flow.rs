@@ -1015,7 +1015,6 @@ impl GitHub {
     /// Installs “PR 检查失败” (enabled, `origin=template:github`) unless the workspace ever had it
     /// (a deleted template stays deleted). Returns the new flow's id.
     pub fn install_template(&self, ws: &str, actor: &str) -> Result<Option<String>, ApiError> {
-        use crate::automation as auto;
         let checks = self.install_one(
             ws,
             actor,
@@ -1023,22 +1022,6 @@ impl GitHub {
             TEMPLATE_NAME,
             "关联事项的 PR 检查失败时，把失败的检查送给事项去修；主干失败时提一个建议事项。",
             template_graph(),
-        )?;
-        let review = self.install_one(
-            ws,
-            actor,
-            auto::PR_FLOW,
-            "GitHub PR 评审",
-            "在仓库启用评审后，由无工具 Bot 分析 PR 差异并保存内部事项。",
-            auto::graph(auto::PR_TYPE, "评审提交差异"),
-        )?;
-        let issues = self.install_one(
-            ws,
-            actor,
-            auto::ISSUE_FLOW,
-            "GitHub Issue 初筛",
-            "在仓库启用初筛后，由无工具 Bot 判断新 Issue 并保存内部事项。",
-            auto::graph(auto::ISSUE_TYPE, "初筛新 Issue"),
         )?;
         let review_merge = self.install_one(
             ws,
@@ -1048,7 +1031,7 @@ impl GitHub {
             "PR 在当前 head 上 CI 通过后，自动分派独立评审 Bot 评审，通过并在门禁绿灯时自动合并，不通过则评论并在上限内自动返工。",
             steve_flow::change_request::review_merge_graph(),
         )?;
-        Ok(checks.or(review).or(issues).or(review_merge))
+        Ok(checks.or(review_merge))
     }
 
     /// One template, unless the workspace ever had it (a deleted template stays deleted).

@@ -1022,6 +1022,7 @@ fn prepare_explicit_item_request(
             bot,
             node_tag: None,
             project: d["project_id"].as_str().map(String::from),
+            branch: None,
             tag_ids: compose::str_list(&d["tags"]),
             source: (space_name, steve_types::ItemSourceKind::Chan),
             propose: false,

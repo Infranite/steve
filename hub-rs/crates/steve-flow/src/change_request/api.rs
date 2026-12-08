@@ -26,7 +26,7 @@ async fn state(
     Extension(cx): Cx,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ChangeRequestPipelineView>> {
-    let row = cx.read(|r| ChangeRequests(r).get(&caller.ws, &id))?;
+    let row = cx.read(|r| Ok(ChangeRequests(r).get(&caller.ws, &id)?))?;
     let row = row.ok_or_else(|| ApiError::not_found("change_request"))?;
     Ok(Json(row.to_pipeline_view(MAX_REWORK_ROUNDS)))
 }

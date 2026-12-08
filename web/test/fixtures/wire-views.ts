@@ -66,7 +66,6 @@ export function itemView(fields: Partial<ItemView> & Pick<ItemView, "id" | "titl
     active_operations: 0,
     detail_stamp: 0,
     has_branch: false,
-    is_analysis_report: false,
     ...fields,
   }
 }

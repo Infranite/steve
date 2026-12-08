@@ -168,6 +168,7 @@ fn file_or_sibling_dir_changed(lock_path: &str, changed_files: &[String]) -> boo
     changed_files.iter().any(|f| f.starts_with(&prefix))
 }
 
+#[cfg(test)]
 fn check_monotonic_lock_contents(
     name: &str,
     path: &str,

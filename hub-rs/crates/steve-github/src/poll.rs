@@ -495,9 +495,7 @@ impl GitHub {
         if !self.take_delivery(key) {
             return Ok(());
         }
-        let out = self
-            .apply_as(&source, event, payload, false, Some(key))
-            .await;
+        let out = self.apply_as(&source, event, payload, false).await;
         self.delivered(source.kind(), key, event, &out);
         self.release_delivery(key);
         Ok(())

@@ -1876,6 +1876,27 @@ impl Action for EscalateAction {
             .or_else(|| step_str(cx, input, "start_rev", "origin_item_id"))
             .map(str::to_string);
 
+        let decision_id = match cx
+            .flow
+            .core
+            .open_escalation_decision(EscalationDecisionRequest {
+                ws: ws.clone(),
+                subject_type: ESCALATION_SUBJECT_TYPE.into(),
+                subject_id: format!("{cr_id}:{head_sha}"),
+                item_id: origin_item_id,
+                question: format!("变更请求自动流程需要确认：{reason}"),
+                draft: reason.clone(),
+                options: vec!["retry".into(), "close".into()],
+            })
+            .await
+        {
+            Ok(id) => Some(id),
+            Err(e) => {
+                tracing::warn!(cr_id, "open_escalation_decision failed: {e}");
+                None
+            }
+        };
+
         if !cr_id.is_empty() {
             let _ = cx.flow.store().write(|w| {
                 let mut repo = ChangeRequests(w);
@@ -1906,32 +1927,11 @@ impl Action for EscalateAction {
                 ChangeRequestStage::Escalated,
                 "escalated",
                 &reason,
-                &json!({}),
+                &json!({ "decision_id": decision_id }),
                 (!head_sha.is_empty()).then_some(head_sha.as_str()),
                 cx.now(),
             );
         }
-
-        let decision_id = match cx
-            .flow
-            .core
-            .open_escalation_decision(EscalationDecisionRequest {
-                ws: ws.clone(),
-                subject_type: ESCALATION_SUBJECT_TYPE.into(),
-                subject_id: format!("{cr_id}:{head_sha}"),
-                item_id: origin_item_id,
-                question: format!("变更请求自动流程需要确认：{reason}"),
-                draft: reason.clone(),
-                options: vec!["retry".into(), "close".into()],
-            })
-            .await
-        {
-            Ok(id) => Some(id),
-            Err(e) => {
-                tracing::warn!(cr_id, "open_escalation_decision failed: {e}");
-                None
-            }
-        };
 
         action_metric("escalate", "escalated");
         cx.effects.outcome = Some("escalated".into());

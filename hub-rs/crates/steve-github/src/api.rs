@@ -624,7 +624,7 @@ impl GhConn {
         full_name: &str,
         number: i64,
     ) -> Result<Vec<Value>, GhError> {
-        self.get_all(
+        self.get_pages(
             &format!("/repos/{full_name}/issues/{number}/comments"),
             None,
             CHECK_RUNS_MAX_PAGES,
@@ -651,7 +651,7 @@ impl GhConn {
 
         let enc_ref = percent_encode(git_ref, false);
         let runs = self
-            .get_all(
+            .get_pages(
                 &format!("/repos/{full_name}/commits/{enc_ref}/check-runs"),
                 Some("check_runs"),
                 CHECK_RUNS_MAX_PAGES,

@@ -54,10 +54,6 @@ pub struct Settings {
     pub delete_branch: bool,
     /// `supplement|signal`.
     pub ci_fail: String,
-    pub pr_review: bool,
-    /// `all|unlinked|external`.
-    pub pr_review_scope: String,
-    pub issue_triage: bool,
     pub auto_review_merge: bool,
     pub reviewer_bot_id: Option<String>,
     /// Optional owner-declared required/gate check names (unioned with GitHub branch rulesets /
@@ -65,17 +61,11 @@ pub struct Settings {
     pub required_checks: Vec<String>,
 }
 
-const ENUMS: [(&str, &[&str]); 3] = [
+const ENUMS: [(&str, &[&str]); 2] = [
     ("merge_method", &["squash", "merge", "rebase"]),
     ("ci_fail", &["supplement", "signal"]),
-    ("pr_review_scope", &["all", "unlinked", "external"]),
 ];
-const BOOLS: [&str; 4] = [
-    "delete_branch",
-    "pr_review",
-    "issue_triage",
-    "auto_review_merge",
-];
+const BOOLS: [&str; 2] = ["delete_branch", "auto_review_merge"];
 const REQUIRED_CHECKS_KEY: &str = "required_checks";
 const REVIEWER_BOT_ID_KEY: &str = "reviewer_bot_id";
 
@@ -121,9 +111,6 @@ impl Settings {
             merge_method: e("merge_method", "squash"),
             delete_branch: v["delete_branch"].as_bool().unwrap_or(true),
             ci_fail: e("ci_fail", "supplement"),
-            pr_review: v["pr_review"].as_bool().unwrap_or(false),
-            pr_review_scope: e("pr_review_scope", "all"),
-            issue_triage: v["issue_triage"].as_bool().unwrap_or(false),
             auto_review_merge: v["auto_review_merge"].as_bool().unwrap_or(false),
             reviewer_bot_id,
             required_checks: parse_required_checks(&v[REQUIRED_CHECKS_KEY]).unwrap_or_default(),
@@ -134,8 +121,6 @@ impl Settings {
         json!({
             "merge_method": self.merge_method, "delete_branch": self.delete_branch,
             "ci_fail": self.ci_fail,
-            "pr_review": self.pr_review, "pr_review_scope": self.pr_review_scope,
-            "issue_triage": self.issue_triage,
             "auto_review_merge": self.auto_review_merge,
             "reviewer_bot_id": self.reviewer_bot_id,
             "required_checks": self.required_checks,
@@ -1076,19 +1061,16 @@ impl GitHub {
         };
         Ok(self.store().read(|c| {
             let mut rows = Vec::new();
-            for d in steve_store::github::deliveries(
-                c,
-                &who.ws,
-                q.repo.as_deref(),
-                limit,
-                q.automation.as_deref() == Some("only"),
-            )? {
-                let trace = crate::automation::delivery_trace(c, &who.ws, &d)?;
-                rows.push(
-                    json!({"id": d.delivery_id, "received": d.received, "event": d.event,
-                    "action": d.action, "status": d.status, "error": d.error, "repo_id": d.repo_id,
-                    "automation": trace}),
-                );
+            for d in steve_store::github::deliveries(c, &who.ws, q.repo.as_deref(), limit)? {
+                rows.push(json!({
+                    "id": d.delivery_id,
+                    "received": d.received,
+                    "event": d.event,
+                    "action": d.action,
+                    "status": d.status,
+                    "error": d.error,
+                    "repo_id": d.repo_id,
+                }));
             }
             Ok::<_, ApiError>(Value::Array(rows))
         })?)
@@ -1303,7 +1285,6 @@ pub struct ListQuery {
     pub state: Option<String>,
     pub item: Option<String>,
     pub limit: Option<String>,
-    pub automation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1339,10 +1320,6 @@ pub fn routes(gh: GitHub) -> Router<Modules> {
         )
         .route("/github/issues", get(issues))
         .route("/github/deliveries", get(deliveries))
-        .route(
-            "/github/analysis/{id}/comment-draft",
-            post(crate::automation::comment_draft),
-        )
         .layer(Extension(gh.clone()))
         .merge(crate::link::routes(gh))
 }

@@ -84,7 +84,6 @@ install! { install(reg, cx) [conns, declared, digest, gh, item_events, late, mai
         .action(Arc::new(steve_mail::nodes::WithMailLinks(
             steve_github::flow::GhItemLink,
         )))
-        .action(Arc::new(steve_github::automation::Analyze::new(&gh)))
         .change_request_host(Arc::new(steve_github::change_request::GitHubHost::new(
             gh.clone(),
         )))
