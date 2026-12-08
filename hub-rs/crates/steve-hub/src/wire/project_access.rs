@@ -183,7 +183,7 @@ impl ProjectAccessService {
     async fn resolve_remote_project_caps(
         &self,
         node_id: &str,
-    ) -> Result<(Arc<crate::nodes::RemoteNode>, na::Capabilities), ApiError> {
+    ) -> Result<(Arc<steve_node_wire::RemoteNode>, na::Capabilities), ApiError> {
         let Some(fleet) = self.fleet.as_ref() else {
             return Err(ApiError::Json(
                 503,
@@ -257,9 +257,9 @@ impl ProjectAccessService {
         let store = self.store.clone();
         let (nid_q, path_q) = (node_id.to_owned(), path.to_owned());
         let in_use = crate::api::blocking(move || {
-            Ok(store
+            store
                 .read(|r| store_projects::has_active_project_using_dir(r, &nid_q, &path_q))
-                .map_err(crate::error::BackendError::from)?)
+                .map_err(|e| ApiError::from(BindingWriteError::Store(e)))
         })
         .await;
         if !matches!(in_use, Ok(false)) {
@@ -1642,7 +1642,7 @@ impl ProjectAccessService {
                                 )
                                 .increment(1);
                                 let d = DecisionRows(tx).get(&decision.id)?.ok_or_else(|| {
-                                    StoreError::Storage("decision missing".into()).into()
+                                    StoreError::Storage("decision missing".into())
                                 })?;
                                 Ok((d, old_dir_path))
                             });

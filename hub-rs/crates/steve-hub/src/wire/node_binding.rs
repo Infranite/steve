@@ -1180,16 +1180,25 @@ mod host_tests {
                 },
             )
             .unwrap();
+        let test_item = |title: &str, project_id: &str| steve_store::NewItem {
+            title: title.into(),
+            goal: format!("goal: {title}"),
+            bot_id: String::new(),
+            project_id: Some(project_id.into()),
+            kind: None,
+            phase: None,
+            source: None,
+            parent: None,
+            tags: Vec::new(),
+            requested_by: None,
+            title_fallback: false,
+            origin: steve_types::ItemOrigin::Requested {
+                by: steve_types::RequestedBy::Member { id: "me".into() },
+            },
+        };
         let item_dir = store
             .items()
-            .create(
-                steve_store::WS,
-                &steve_store::NewItem {
-                    title: "Run on MBP dir".into(),
-                    project_id: Some(dir_proj.id.clone()),
-                    ..Default::default()
-                },
-            )
+            .create(steve_store::WS, &test_item("Run on MBP dir", &dir_proj.id))
             .unwrap()
             .unwrap();
         let ses_dir = store
@@ -1266,11 +1275,7 @@ mod host_tests {
             .items()
             .create(
                 steve_store::WS,
-                &steve_store::NewItem {
-                    title: "Run on MBP remote git".into(),
-                    project_id: Some(git_proj.id.clone()),
-                    ..Default::default()
-                },
+                &test_item("Run on MBP remote git", &git_proj.id),
             )
             .unwrap()
             .unwrap();

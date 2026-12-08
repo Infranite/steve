@@ -1221,7 +1221,8 @@ mod tests {
     fn offline_remote_node_with_remote_git_binding_reports_offline_not_pending() {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+            steve_store::Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher)
+                .unwrap();
         store.ensure_workspace().unwrap();
         store
             .write::<_, StoreError>(|tx| {
@@ -1325,7 +1326,7 @@ mod tests {
             .node_dispatch(steve_store::WS, "me", "nod_mbp")
             .unwrap();
         let row = view.bots.iter().find(|b| b.bot_id == bot.id).unwrap();
-        assert_eq!(row.reason_code, Some(NodeBotEligibilityReason::NodeOffline));
+        assert_eq!(row.reason_code, NodeBotEligibilityReason::NodeOffline);
     }
 }
 
