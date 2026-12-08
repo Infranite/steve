@@ -356,23 +356,33 @@ fn stale_cycle_session_turn_end_does_not_open_current_cycle_fallback() {
         k.open_fails(&id).is_empty(),
         "stale cycle-1 session turn end must not open a fallback fail card on cycle 2"
     );
-    let diag = core
-        .store()
-        .store()
-        .diagnostics()
-        .events(
-            WS,
-            &id,
-            steve_store::diagnostics::Filter {
-                reason_code: Some("stale_cycle".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(
-        !diag["events"].as_array().unwrap().is_empty(),
-        "expected stale_cycle diagnostic for dropped prior-cycle turn end: {diag}"
-    );
+    // Diagnostics persist asynchronously; poll with a bounded deadline (matching dependencies.rs).
+    const DIAG_FLUSH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+    const DIAG_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
+    let until = std::time::Instant::now() + DIAG_FLUSH_DEADLINE;
+    loop {
+        let diag = core
+            .store()
+            .store()
+            .diagnostics()
+            .events(
+                WS,
+                &id,
+                steve_store::diagnostics::Filter {
+                    reason_code: Some("stale_cycle".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        if !diag["events"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "expected stale_cycle diagnostic for dropped prior-cycle turn end: {diag}"
+        );
+        std::thread::sleep(DIAG_POLL_INTERVAL);
+    }
 }
 
 #[test]

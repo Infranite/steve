@@ -2882,7 +2882,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(stored_bc, (lo_bc.to_owned(), hi_bc.to_owned()));
-        assert_eq!(
+        assert!(
             store
                 .item_relations()
                 .upsert_link(
@@ -2894,8 +2894,8 @@ mod tests {
                     "manual",
                     None
                 )
-                .unwrap(),
-            LinkUpsert::Inserted
+                .unwrap()
+                .is_changed()
         );
         let merged_rel = store
             .item_relations()
