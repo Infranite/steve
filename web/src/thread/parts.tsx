@@ -21,7 +21,7 @@ import { chatBusy, refresh } from "@/store"
 import { Markdown } from "@/components/markdown"
 import { Textarea } from "@/components/ui/textarea"
 import { clip as clipPlain, resolveQuote } from "@/thread/topics"
-import { GITHUB_PR_MERGE, STEVE_TOOL, st, tm, emit, chatSend, takeOffer, cancelQueued, clearFocus, focusItem, quoteMsg, decisionDraft, decide, botName, alertClosed, closeAlerts, useShellStore, type Msg, type Offer, type Steps, type Update, type Item, type ItemCardState, type LiveRun } from "@/store"
+import { GITHUB_PR_MERGE, STEVE_TOOL, st, tm, emit, chatSend, takeOffer, cancelQueued, clearFocus, focusItem, quoteMsg, decisionDraft, decide, botName, alertClosed, closeAlerts, useShellStore, runThreadRouteAction, type Msg, type Offer, type Steps, type Update, type Item, type ItemCardState, type LiveRun } from "@/store"
 import { Select, type SelectOption } from "@/components/affect/select-clean"
 import { Badge } from "@/components/affect/badge-clean"
 import { ItemRef, ItemNo, AlertClose, go, Pill } from "@/ui"
@@ -1181,8 +1181,20 @@ export function ComposerBars() {
 /* ───────── deterministic routing feedback cards (cycle reopen / cancelled prompt / long supplement summary) ───────── */
 export function CycleReopenCards({ m }: { m: Msg }) {
   const t = useT()
+  const [busyId, setBusyId] = useState<string | null>(null)
+  const busyRef = useRef(false)
   const items = m.cycleReopens ?? []
   if (!items.length) return null
+  const undo = async (itemId: string) => {
+    if (!m.id || busyRef.current || busyId) return
+    busyRef.current = true
+    setBusyId(itemId)
+    try { await runThreadRouteAction(m.id, itemId, "undo_reopen") }
+    finally {
+      busyRef.current = false
+      setBusyId(null)
+    }
+  }
   return (
     <div className="mt-2.5 flex flex-col gap-2" data-cycle-reopens>
       {items.map((c) => (
@@ -1201,23 +1213,40 @@ export function CycleReopenCards({ m }: { m: Msg }) {
               <ItemNo id={c.item_id} />
               <span className="truncate type-callout font-medium text-foreground">{c.item_title}</span>
             </button>
-            <Badge tone="info" size="sm">
-              {t("thread:route.cycleReopened", { item: c.item_id, cycle: c.new_cycle })}
+            <Badge tone={c.state === "undone" ? "neutral" : "info"} size="sm">
+              {c.state === "undone"
+                ? t("thread:route.cycleReopenUndone", { prev: c.prev_cycle })
+                : t("thread:route.cycleReopened", { item: c.item_id, cycle: c.new_cycle })}
             </Badge>
           </div>
           {c.summary && <p className="type-callout text-muted-foreground [overflow-wrap:anywhere]">{c.summary}</p>}
-          {c.truncated && (
+          {(c.state === "active" && m.id) || c.truncated ? (
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => go("#/items/" + c.item_id)}
-                className="type-footnote text-muted-foreground hover:text-foreground hover:underline"
-                data-cycle-reopen-timeline={c.item_id}
-              >
-                {t("thread:route.openTimeline")}
-              </button>
+              {c.state === "active" && m.id && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="rounded-full"
+                  disabled={busyId !== null}
+                  onClick={() => void undo(c.item_id)}
+                  data-cycle-reopen-undo={c.item_id}
+                >
+                  <RotateCcwIcon className="size-3.5" />
+                  {t("thread:route.cycleReopenUndo")}
+                </Button>
+              )}
+              {c.truncated && (
+                <button
+                  type="button"
+                  onClick={() => go("#/items/" + c.item_id)}
+                  className="type-footnote text-muted-foreground hover:text-foreground hover:underline"
+                  data-cycle-reopen-timeline={c.item_id}
+                >
+                  {t("thread:route.openTimeline")}
+                </button>
+              )}
             </div>
-          )}
+          ) : null}
         </div>
       ))}
     </div>
@@ -1226,8 +1255,20 @@ export function CycleReopenCards({ m }: { m: Msg }) {
 
 export function CancelledRouteCards({ m }: { m: Msg }) {
   const t = useT()
+  const [busyKey, setBusyKey] = useState<string | null>(null)
+  const busyRef = useRef(false)
   const items = m.cancelledRoutes ?? []
   if (!items.length) return null
+  const act = async (itemId: string, action: "reopen" | "create_new") => {
+    if (!m.id || busyRef.current || busyKey) return
+    busyRef.current = true
+    setBusyKey(`${itemId}:${action}`)
+    try { await runThreadRouteAction(m.id, itemId, action) }
+    finally {
+      busyRef.current = false
+      setBusyKey(null)
+    }
+  }
   return (
     <div className="mt-2.5 flex flex-col gap-2" data-cancelled-routes>
       {items.map((r) => (
@@ -1238,19 +1279,52 @@ export function CancelledRouteCards({ m }: { m: Msg }) {
           data-cancelled-route-state={r.state}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="type-callout font-medium text-foreground">
+              {t("thread:route.cancelledPrompt", { item: r.item_id })}
+            </span>
             <button
               type="button"
               onClick={() => go("#/items/" + r.item_id)}
-              className="flex min-w-0 items-center gap-1.5 text-left hover:underline"
+              className="flex min-w-0 items-center gap-1 type-footnote text-muted-foreground hover:text-foreground hover:underline"
             >
               <ItemNo id={r.item_id} />
-              <span className="truncate type-callout font-medium text-foreground">{r.item_title}</span>
+              <span className="max-w-44 truncate">{r.item_title}</span>
             </button>
-            <Badge tone="warning" size="sm">
-              {t("thread:route.cancelledPrompt", { item: r.item_id })}
-            </Badge>
           </div>
           {r.summary && <p className="type-callout text-muted-foreground [overflow-wrap:anywhere]">{r.summary}</p>}
+          {r.state === "open" ? (
+            m.id ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="rounded-full"
+                  disabled={busyKey !== null}
+                  onClick={() => void act(r.item_id, "reopen")}
+                  data-cancelled-reopen={r.item_id}
+                >
+                  {t("thread:route.cancelledReopen")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="default"
+                  className="rounded-full"
+                  disabled={busyKey !== null}
+                  onClick={() => void act(r.item_id, "create_new")}
+                  data-cancelled-create={r.item_id}
+                >
+                  {t("thread:route.cancelledCreateNew")}
+                </Button>
+              </div>
+            ) : null
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone="success" size="sm">
+                {r.state === "reopened" ? t("thread:route.cancelledReopened") : t("thread:route.cancelledCreatedNew")}
+              </Badge>
+              {r.result_item_id && <ItemRef id={r.result_item_id} />}
+            </div>
+          )}
         </div>
       ))}
     </div>
