@@ -72,9 +72,23 @@ install! { jobs(reg, cx) [mut jobs, modules, plugins] => [jobs, modules, plugins
         let store = store_dec.clone();
         let core = core_dec.clone();
         async move {
-            crate::plugins::mcp::recover_and_drain_decisions(&plugins, &store, &core).await;
+            let mut recovered =
+                crate::plugins::mcp::try_recover_interrupted_decisions(&store).await;
+            crate::plugins::mcp::drain_pending_decisions(&plugins, &store, &core).await;
+            let mut poll =
+                tokio::time::interval(crate::plugins::mcp::PLUGIN_INSTALL_FALLBACK_POLL);
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consume the immediate first tick so fallback polling runs one full interval after startup.
+            poll.tick().await;
             loop {
-                wake.notified().await;
+                tokio::select! {
+                    _ = wake.notified() => {}
+                    _ = poll.tick() => {}
+                }
+                if !recovered {
+                    recovered =
+                        crate::plugins::mcp::try_recover_interrupted_decisions(&store).await;
+                }
                 crate::plugins::mcp::drain_pending_decisions(&plugins, &store, &core).await;
             }
         }

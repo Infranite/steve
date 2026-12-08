@@ -3349,6 +3349,22 @@ async fn preauthorized_live_guards_item_scope_and_partial_push_trace() {
         "must NOT push branch matching live default branch"
     );
     let (dec_def, _, _) = open_decision(&h, accept::PR_OPEN).expect("gh_pr_open opened");
+    let dec_def_row = h
+        .env
+        .store()
+        .decisions()
+        .get(&dec_def)
+        .expect("read decision")
+        .expect("decision exists");
+    match dec_def_row.question_template {
+        Some(steve_types::DecisionPrompt::OpenGithubPullRequest { base, .. }) => {
+            assert_eq!(
+                base, BRANCH,
+                "fallback gh_pr_open approval card must use live effective_base, not stale default_branch"
+            );
+        }
+        other => panic!("expected OpenGithubPullRequest template, got {other:?}"),
+    }
     answer(&h, &dec_def, "no", "").await;
     h.gh.settle().await;
     let synced_default = h
@@ -3430,8 +3446,8 @@ async fn preauthorized_live_guards_item_scope_and_partial_push_trace() {
     let pull_a = h2.fake.pull(REPO, pr_a).expect("pull A");
     make_pr_merge_ready(&h2, pr_a, &pull_a.head_sha).await;
 
-    // S1: invalid number parameters (0, -1, 1.5) must fail explicitly with -32602.
-    for bad in [json!(0), json!(-1), json!(1.5)] {
+    // S1 + P2-1: invalid/non-integer/out-of-range number parameters must fail explicitly with -32602.
+    for bad in [json!(0), json!(-1), json!(1.5), json!("1"), json!(u64::MAX)] {
         let err = tool(&h2, &c_a, mcp::MERGE_PR, json!({ "number": bad }))
             .await
             .expect_err("invalid number must be rejected");
@@ -3518,8 +3534,69 @@ async fn preauthorized_live_guards_item_scope_and_partial_push_trace() {
     h2.fake
         .set_check(REPO, &pull_a.head_sha, "lint", Some("success"));
 
-    // B3 (live review check): SQLite still says review_state = none & ready, but live GitHub
-    // now has a CHANGES_REQUESTED review -> pre-authorized merge MUST refuse.
+    // P1-4(c): all-skipped / neutral checks (no genuine `success`) must block pre-authorized merge.
+    h2.fake
+        .set_check(REPO, &pull_a.head_sha, "ci", Some("skipped"));
+    h2.fake
+        .set_check(REPO, &pull_a.head_sha, "lint", Some("neutral"));
+    let err = tool(&h2, &c_a, mcp::MERGE_PR, json!({}))
+        .await
+        .expect_err("all skipped/neutral checks must block pre-authorized merge");
+    assert!(
+        err.contains("success"),
+        "expected genuine-success check refusal, got: {err}"
+    );
+    assert!(!h2.fake.pull(REPO, pr_a).expect("pull A open").merged);
+    h2.fake
+        .set_check(REPO, &pull_a.head_sha, "ci", Some("success"));
+    h2.fake
+        .set_check(REPO, &pull_a.head_sha, "lint", Some("success"));
+
+    // P1-4(c): configured `required_checks` missing from live checks must block pre-authorized merge.
+    let repo_id_2 = q(&h2, Inspect::GhReposId, &[])
+        .as_str()
+        .expect("repo id 2")
+        .to_owned();
+    let owner_caller = steve_modules::Caller {
+        ws: WS.into(),
+        me: ME.into(),
+    };
+    let (patch_status, patch_body) = call(
+        &h2.api,
+        Some(&owner_caller),
+        "PATCH",
+        &format!("/github/repos/{repo_id_2}"),
+        Some(&json!({"settings": {"required_checks": ["security-gate"]}})),
+    )
+    .await;
+    assert_eq!(patch_status, 200, "PATCH required_checks: {patch_body}");
+    let err = tool(&h2, &c_a, mcp::MERGE_PR, json!({}))
+        .await
+        .expect_err("missing required check must block pre-authorized merge");
+    assert!(
+        err.contains("security-gate"),
+        "expected missing required check refusal, got: {err}"
+    );
+    assert!(!h2.fake.pull(REPO, pr_a).expect("pull A open").merged);
+    h2.fake
+        .set_check(REPO, &pull_a.head_sha, "security-gate", Some("success"));
+
+    // P1-4(a): non-success live combined commit status must block pre-authorized merge.
+    h2.fake
+        .set_status(REPO, &pull_a.head_sha, "deploy-verify", "pending", "");
+    let err = tool(&h2, &c_a, mcp::MERGE_PR, json!({}))
+        .await
+        .expect_err("pending commit status must block pre-authorized merge");
+    assert!(
+        err.contains("commit status"),
+        "expected combined commit status refusal, got: {err}"
+    );
+    assert!(!h2.fake.pull(REPO, pr_a).expect("pull A open").merged);
+    h2.fake
+        .set_status(REPO, &pull_a.head_sha, "deploy-verify", "success", "");
+
+    // B3 + P1-4(b) (live review check): live GitHub has a CHANGES_REQUESTED review, and a later
+    // DISMISSED review from the same reviewer must NOT erase that active CHANGES_REQUESTED.
     h2.fake
         .add_pull_review(REPO, pr_a, "reviewer-one", "CHANGES_REQUESTED");
     let err = tool(&h2, &c_a, mcp::MERGE_PR, json!({}))
@@ -3532,6 +3609,22 @@ async fn preauthorized_live_guards_item_scope_and_partial_push_trace() {
     assert!(
         !h2.fake.pull(REPO, pr_a).expect("pull A not merged").merged,
         "PR with live CHANGES_REQUESTED must not be merged"
+    );
+    h2.fake
+        .add_pull_review(REPO, pr_a, "reviewer-one", "DISMISSED");
+    let err = tool(&h2, &c_a, mcp::MERGE_PR, json!({}))
+        .await
+        .expect_err("later DISMISSED review must NOT overwrite earlier CHANGES_REQUESTED");
+    assert!(
+        err.contains("CHANGES_REQUESTED"),
+        "expected CHANGES_REQUESTED refusal after DISMISSED, got: {err}"
+    );
+    assert!(
+        !h2.fake
+            .pull(REPO, pr_a)
+            .expect("pull A still not merged")
+            .merged,
+        "DISMISSED review must not clear prior CHANGES_REQUESTED"
     );
 
     // Once the reviewer approves on live GitHub, pre-authorized merge succeeds cleanly.

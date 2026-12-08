@@ -1155,10 +1155,10 @@ impl GitHub {
                     .as_str()
                     .unwrap_or_default()
                     .to_ascii_uppercase();
-                if matches!(
-                    state.as_str(),
-                    "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
-                ) {
+                // GitHub updates a dismissed review's `state` to DISMISSED in-place, so ignore
+                // DISMISSED here rather than letting a newer dismissed review erase an earlier
+                // still-active CHANGES_REQUESTED review from the same reviewer.
+                if matches!(state.as_str(), "APPROVED" | "CHANGES_REQUESTED") {
                     let reviewer = rev["user"]["login"]
                         .as_str()
                         .map(|s| s.trim().to_ascii_lowercase())
@@ -1193,21 +1193,64 @@ impl GitHub {
 
         // Check live commit check-runs and commit statuses for the exact head SHA (bypass ETag
         // cache and paginate completely so missing/failing checks are never missed).
+        const MAX_LIVE_STATUS_PAGES: usize = 100;
         let runs_path = format!(
             "/repos/{}/commits/{}/check-runs?per_page=100",
             r.full_name, pr.head_sha
         );
-        let status_path = format!("/repos/{}/commits/{}/status", r.full_name, pr.head_sha);
-        let (run_items, status_res) = tokio::try_join!(
-            conn.get_all_complete(&runs_path, Some("check_runs")),
-            conn.get_if_changed(&status_path, None),
-        )
-        .map_err(Fail::from)?;
-        let Some(statuses) = status_res.body["statuses"].as_array() else {
-            return Err(Fail::definite(
-                "GitHub commit status response is missing structured `statuses` list",
-            ));
+        let mut status_url = format!(
+            "/repos/{}/commits/{}/status?per_page=100",
+            r.full_name, pr.head_sha
+        );
+        let fetch_statuses = async {
+            let mut statuses = Vec::new();
+            let mut combined_state: Option<String> = None;
+            let mut total_count: Option<u64> = None;
+            for page in 0..MAX_LIVE_STATUS_PAGES {
+                let res = conn
+                    .get_if_changed(&status_url, None)
+                    .await
+                    .map_err(Fail::from)?;
+                if page == 0 {
+                    combined_state = res.body["state"].as_str().map(str::to_owned);
+                    total_count = res.body["total_count"].as_u64();
+                }
+                let Some(arr) = res.body["statuses"].as_array() else {
+                    return Err(Fail::definite(
+                        "GitHub commit status response is missing structured `statuses` list",
+                    ));
+                };
+                statuses.extend(arr.iter().cloned());
+                match res.next {
+                    Some(next) if page + 1 < MAX_LIVE_STATUS_PAGES => status_url = next,
+                    Some(_) => {
+                        return Err(Fail::definite(
+                            "PR has too many commit status pages to verify live check state safely",
+                        ));
+                    }
+                    None => break,
+                }
+            }
+            if total_count.is_some_and(|n| (statuses.len() as u64) < n) {
+                return Err(Fail::definite(
+                    "GitHub commit status response was incomplete (total_count exceeds returned statuses)",
+                ));
+            }
+            if !statuses.is_empty() && combined_state.as_deref() != Some("success") {
+                return Err(Fail::definite(
+                    "GitHub combined commit status is not success for the current head commit",
+                ));
+            }
+            Ok::<Vec<Value>, Fail>(statuses)
         };
+        let (run_items, statuses) = tokio::try_join!(
+            async {
+                conn.get_all_complete(&runs_path, Some("check_runs"))
+                    .await
+                    .map_err(Fail::from)
+            },
+            fetch_statuses,
+        )?;
         let now = self.now();
         let mut live_checks = Vec::new();
         for run in &run_items {
@@ -1215,7 +1258,7 @@ impl GitHub {
                 live_checks.push(row);
             }
         }
-        for st in statuses {
+        for st in &statuses {
             if let Some(row) = crate::sync::check_from_status(r, &pr.head_sha, st, now) {
                 live_checks.push(row);
             }
@@ -1225,13 +1268,44 @@ impl GitHub {
                 "PR checks are not all passing on GitHub for the current head commit",
             ));
         }
+        let latest = crate::sync::latest_checks(&live_checks);
+        let has_real_success = latest.iter().any(|c| {
+            c.status == "completed"
+                && c.conclusion
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("success"))
+        });
+        if !has_real_success {
+            return Err(Fail::definite(
+                "PR requires at least one completed check with conclusion `success` before pre-authorized merge",
+            ));
+        }
+        let required = crate::ci_triage::effective_required_checks(
+            &r.poll_state,
+            &Settings::of(&r.settings).required_checks,
+            &pr.base_ref,
+        );
+        let missing_required: Vec<&str> = required
+            .iter()
+            .filter(|name| {
+                !latest
+                    .iter()
+                    .any(|c| c.name == name.as_str() && crate::sync::row_is_passing(c))
+            })
+            .map(String::as_str)
+            .collect();
+        if !missing_required.is_empty() {
+            return Err(Fail::definite(format!(
+                "PR is missing passing required check(s) on GitHub: {}",
+                missing_required.join(", ")
+            )));
+        }
         Ok(())
     }
 
     /// Executes a pre-authorized branch push and PR creation on a linked public repository
     /// without opening a per-action approval card, recording a visible pre-authorization trace on
     /// the item (including if the branch push succeeded but opening the PR subsequently failed).
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn preauthorized_push_and_open(
         &self,
@@ -1406,6 +1480,7 @@ impl GitHub {
                 "action": "push_branch_pr_open_failed",
                 "repo": r.full_name,
                 "branch": branch,
+                "base": effective_base,
                 "head_sha": sha,
                 "head_sha_short": sha_short,
                 "error": err_msg,
@@ -1470,7 +1545,10 @@ impl GitHub {
                     .find_opened_pull_request(&conn, &r, branch, effective_base, &sha)
                     .await
                 {
-                    Ok(Some(v)) => v,
+                    Ok(Some(v)) => {
+                        record_pr_open(base_source);
+                        v
+                    }
                     Ok(None) => {
                         let f = Fail::definite(
                             "GitHub rejected opening the pull request (422) and no matching PR exists",
@@ -1572,6 +1650,7 @@ impl GitHub {
                     "action": "push_branch_and_open_pr",
                     "repo": r.full_name,
                     "branch": branch,
+                    "base": effective_base,
                     "head_sha": sha,
                     "pr_number": pr_number,
                     "pr_url": pr_url,
@@ -1990,9 +2069,12 @@ impl DecisionHandler for PrMergeDecisions {
         if pr.state != "open" {
             return Err(ApiError::conflict(steve_i18n::t!("github.pr.closed")));
         }
-        if cx.choice == "yes" && !steve_store::UserRows(tx).is_hub_admin(cx.actor)? {
+        if cx.choice != "yes" && cx.choice != "no" {
+            return Err(ApiError::invalid("choice"));
+        }
+        if !steve_store::approval::release_owner(tx, cx.ws, cx.actor)? {
             return Err(ApiError::forbidden(
-                "only the owner can approve a pull request merge",
+                "only the owner can answer a pull request merge card",
             ));
         }
         if pr.item_id != d.item_id {

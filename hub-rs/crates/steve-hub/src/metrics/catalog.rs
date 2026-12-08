@@ -2016,7 +2016,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_preauthorized_actions_total",
         Count,
-        "Routine Bot actions evaluated against workspace pre-authorizations. Labels: class (public_repo_push, plugin_repo_merge, plugin_install), outcome (executed, failed, approval_card).",
+        "Routine Bot actions evaluated against workspace pre-authorizations. Labels: class (public_repo_push, plugin_repo_merge, plugin_install), outcome (executed, failed, approval_card, partial_push_pr_failed).",
     ),
     MetricSpec::counter(
         "steve_preauthorized_policy_updates_total",

@@ -372,10 +372,7 @@ pub async fn call(gh: &GitHub, cx: &McpCx, name: &str, args: &Value) -> Result<T
                 .unwrap_or_default();
             open_issue(gh, cx, &l, s(args, "title"), s(args, "body"), labels).await
         }
-        MERGE_PR => {
-            let number = args.get("number").and_then(Value::as_f64);
-            merge_pr(gh, cx, &l, number).await
-        }
+        MERGE_PR => merge_pr(gh, cx, &l, args.get("number")).await,
         _ => {
             let draft = args.get("draft").and_then(Value::as_bool).unwrap_or(true);
             let base = args.get("base").and_then(Value::as_str);
@@ -783,15 +780,18 @@ async fn open_pr(
                 steve_types::PullRequestBaseSource::Explicit,
             )
         }
-        None => match project_default_branch {
+        None => match project_default_branch.as_deref() {
             Some(project_branch) => {
-                if let Err(err) = steve_types::validate_git_branch_name(&project_branch) {
+                if let Err(err) = steve_types::validate_git_branch_name(project_branch) {
                     accept::record_pr_open_error(accept::OpenPrErrorKind::InvalidBase);
                     return Err(format!(
                         "Project integration branch {project_branch:?} is invalid ({err}) (error: invalid_base). Update project settings or pass an explicit valid `base`. {NO_SHELL_PR_BYPASS_HINT}"
                     ));
                 }
-                (project_branch, steve_types::PullRequestBaseSource::Project)
+                (
+                    project_branch.to_string(),
+                    steve_types::PullRequestBaseSource::Project,
+                )
             }
             None => {
                 let default_branch = r.default_branch.trim();
@@ -855,10 +855,24 @@ async fn open_pr(
     let public_repo = if policy.preauthorized.public_repo_push {
         match gh.refresh_live_repo_visibility(&ws, r).await {
             Ok((live_private, live_default_branch)) => {
-                if base_source == steve_types::PullRequestBaseSource::RepoDefault {
-                    effective_base = live_default_branch.clone();
+                let live_default = live_default_branch.trim();
+                if let Err(err) = steve_types::validate_git_branch_name(live_default) {
+                    tracing::warn!(
+                        repo = %r.full_name,
+                        branch = %live_default_branch,
+                        error = %err,
+                        "live repo default branch is invalid; falling back to gh_pr_open approval card"
+                    );
+                    false
+                } else {
+                    if base_source == steve_types::PullRequestBaseSource::RepoDefault {
+                        effective_base = live_default.to_string();
+                    }
+                    !live_private
+                        && branch != live_default
+                        && branch != effective_base
+                        && project_default_branch.as_deref() != Some(branch)
                 }
-                !live_private && branch != live_default_branch && branch != effective_base
             }
             Err(err) => {
                 tracing::warn!(
@@ -965,9 +979,9 @@ async fn open_pr(
             if steve_store::item_repo::open_cycle(tx, &ws, &l.item.id)?.is_none() {
                 return Ok(Err("The item cycle is already closed.".to_string()));
             }
-            if steve_store::github::has_open_pr_from(tx, &r.id, branch, &target_base)? {
+            if steve_store::github::has_open_pr_from(tx, &r.id, branch, &effective_base)? {
                 return Ok(Err(format!(
-                    "A pull request from {branch} is already open (base {target_base})."
+                    "A pull request from {branch} is already open (base {effective_base})."
                 )));
             }
             if steve_store::decision_repo::open_for(tx, &ws, PR_OPEN, &l.item.id)?.is_some() {
@@ -991,7 +1005,7 @@ async fn open_pr(
                 .filter(|login| !login.is_empty());
             d.question_template = Some(DecisionPrompt::OpenGithubPullRequest {
                 repo: r.full_name.clone(),
-                base: target_base.clone(),
+                base: effective_base.clone(),
                 base_source,
                 title: title.clone(),
                 draft,
@@ -999,7 +1013,7 @@ async fn open_pr(
             });
             d.source = Some(steve_store::DecisionSource::Revision {
                 revision: format!(
-                    "pr_open:{}:{branch}:{target_base}:{digest}:{settled}",
+                    "pr_open:{}:{branch}:{effective_base}:{digest}:{settled}",
                     l.item.cycle
                 ),
             });
@@ -1027,13 +1041,28 @@ async fn merge_pr(
     gh: &GitHub,
     cx: &McpCx,
     l: &Linked,
-    number: Option<f64>,
+    number: Option<&Value>,
 ) -> Result<ToolOut, String> {
     let ws = cx.ws.clone();
     let requested: Option<i64> = match number {
-        None => None,
-        Some(n) if n.is_finite() && n.fract() == 0.0 && n >= 1.0 && n <= (i64::MAX as f64) => {
-            Some(n as i64)
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                if i >= 1 {
+                    Some(i)
+                } else {
+                    return Err("MCP error -32602: expected positive integer at number".into());
+                }
+            } else if let Some(u) = n.as_u64() {
+                match i64::try_from(u) {
+                    Ok(i) if i >= 1 => Some(i),
+                    _ => {
+                        return Err("MCP error -32602: expected positive integer at number".into());
+                    }
+                }
+            } else {
+                return Err("MCP error -32602: expected positive integer at number".into());
+            }
         }
         Some(_) => {
             return Err("MCP error -32602: expected positive integer at number".into());

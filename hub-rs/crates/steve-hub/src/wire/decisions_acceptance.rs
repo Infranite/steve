@@ -947,7 +947,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                 ..Default::default()
             },
         );
-        // Non-owner cannot approve PR merge.
+        // Non-owner cannot approve, deny, or dismiss PR merge.
         assert_refused_cleanly(
             &h.w,
             store,
@@ -956,9 +956,65 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
             d.revision,
             "yes",
             "",
-            "gh_pr_merge non-owner",
+            "gh_pr_merge non-owner yes",
+        );
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &member,
+            &d.id,
+            d.revision,
+            "no",
+            "",
+            "gh_pr_merge non-owner no",
+        );
+        let non_owner_dismiss =
+            h.w.core
+                .decision_command(&member, &d.id, Some(d.revision), DecisionCommand::Dismiss);
+        assert!(
+            non_owner_dismiss.is_err(),
+            "non-owner dismiss on gh_pr_merge must be refused"
         );
         assert_success_replay_and_conflict(&h.w, store, &owner, &d.id, "yes", "no", "gh_pr_merge");
+
+        // Owner Dismiss on a session-attached gh_pr_merge card routes through PrMergeDecisions as
+        // `"no"` and queues the merge-denial effect so the waiting agent session wakes up.
+        let d_dismiss = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "approve".into(),
+                subject_type: "gh_pr_merge".into(),
+                subject_id: pr_id.clone(),
+                item_id: Some(item_id.clone()),
+                session_id: Some("ses_accept_merge_dismiss".into()),
+                question: "Merge PR #7?".into(),
+                draft: Some("abc1234".into()),
+                options: Some(vec!["yes".into(), "no".into()]),
+                requested_by: "owner".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "accept:gh_pr_merge:dismiss".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        let dismissed =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_dismiss.id,
+                    Some(d_dismiss.revision),
+                    DecisionCommand::Dismiss,
+                )
+                .expect("owner dismiss on gh_pr_merge routes through handler");
+        assert_eq!(dismissed.result["choice"], "no");
+        let queued = store
+            .read(|r| steve_store::github::effect_of(r, &d_dismiss.id))
+            .unwrap();
+        assert!(
+            queued.is_some(),
+            "dismissing session-bound gh_pr_merge must queue effect to notify waiting session"
+        );
     }
 
     // 8. gh_comment (module)

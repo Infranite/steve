@@ -8707,3 +8707,209 @@ async fn plugin_install_effects_recover_interrupted_running_on_restart_and_cap_r
 
     p.stop_all().await;
 }
+
+/// PR #1247 r2 (P1-3 + P2-5): pre-authorized `steve_plugin_install` upgrades forward directly
+/// (`0.1.0 -> 0.2.0`) but never silently downgrades (`0.2.0 -> 0.1.0`), falling back to an owner
+/// approval card instead; corrupted drafts can still be declined with `"no"`; and settled `"yes"`
+/// decisions with missing `resolved_by` fail closed.
+#[tokio::test]
+async fn preauthorized_plugin_install_blocks_silent_downgrade_and_hardens_decision_settlement() {
+    use steve_modules::contacts::mcp::McpCx;
+    use steve_store::base::DecisionKind;
+    use steve_store::{DecisionRows, NewDecision};
+
+    let PreauthTestEnv {
+        _home,
+        store,
+        plugins: p,
+        modules,
+        domain,
+        owner,
+        member: _,
+        store_id,
+        item_id,
+    } = setup_preauth_plugin_test(&[
+        ("0.2.0", b"#!/bin/sh\ncat\n"),
+        ("0.1.0", b"#!/bin/sh\ncat\n"),
+    ])
+    .await;
+    let cx = McpCx {
+        ws: "default".into(),
+        user: "owner".into(),
+        bot_id: "steve".into(),
+        item_id: Some(item_id.clone()),
+        session_id: Some("ses_downgrade".into()),
+    };
+
+    // 1. Fresh install 0.1.0 and forward upgrade to 0.2.0 both succeed under pre-authorization.
+    let out_v1 = mcp::call(
+        &p,
+        &store,
+        &cx,
+        mcp::INSTALL,
+        &json!({"store": store_id, "plugin": "echo", "version": "0.1.0"}),
+    )
+    .await
+    .expect("preauthorized install 0.1.0");
+    assert!(!out_v1.awaiting_approval);
+    let out_v2 = mcp::call(
+        &p,
+        &store,
+        &cx,
+        mcp::INSTALL,
+        &json!({"store": store_id, "plugin": "echo", "version": "0.2.0"}),
+    )
+    .await
+    .expect("preauthorized upgrade 0.2.0");
+    assert!(!out_v2.awaiting_approval);
+    assert_eq!(
+        p.installed(&store_id, "echo")
+            .unwrap()
+            .current
+            .version
+            .version,
+        "0.2.0"
+    );
+
+    // 2. Downgrade 0.2.0 -> 0.1.0 with plugin_install pre-authorization STILL ON must NOT execute
+    //    directly; it must fall back to an owner approval card and keep 0.2.0 installed.
+    let out_down = mcp::call(
+        &p,
+        &store,
+        &cx,
+        mcp::INSTALL,
+        &json!({"store": store_id, "plugin": "echo", "version": "0.1.0"}),
+    )
+    .await
+    .expect("downgrade opens approval card");
+    assert!(
+        out_down.awaiting_approval,
+        "SemVer downgrade must never execute silently under pre-authorization"
+    );
+    assert_eq!(
+        p.installed(&store_id, "echo")
+            .unwrap()
+            .current
+            .version
+            .version,
+        "0.2.0"
+    );
+    let dec_down = store
+        .decisions()
+        .open("default")
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == mcp::SUBJECT_TYPE)
+        .expect("downgrade approval card opened");
+    steve_modules::decisions::dispatch(&modules, &owner, &dec_down.id, "no", "")
+        .unwrap()
+        .expect("owner rejects downgrade");
+    assert_eq!(
+        mcp::drain_pending_decisions(&p, &store, &domain.core).await,
+        1
+    );
+    assert_eq!(
+        p.installed(&store_id, "echo")
+            .unwrap()
+            .current
+            .version
+            .version,
+        "0.2.0"
+    );
+
+    // 3. Corrupted InstallDraft cannot be approved ("yes" -> Conflict) but CAN be rejected ("no").
+    let bad_dec = store
+        .write(|tx| {
+            DecisionRows(tx).open(&NewDecision {
+                workspace_id: "default".into(),
+                kind: DecisionKind::Approve.code().into(),
+                subject_type: mcp::SUBJECT_TYPE.into(),
+                subject_id: format!("{store_id}/echo"),
+                item_id: Some(item_id.clone()),
+                session_id: Some("ses_corrupt".into()),
+                question: "Install echo?".into(),
+                draft: Some("{not-json".into()),
+                options: Some(vec!["yes".into(), "no".into()]),
+                requested_by: "steve".into(),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let bad_yes = steve_modules::decisions::dispatch(&modules, &owner, &bad_dec.id, "yes", "")
+        .unwrap()
+        .expect_err("corrupted draft must fail approval");
+    assert!(matches!(bad_yes, steve_modules::ApiError::Conflict(_)));
+    steve_modules::decisions::dispatch(&modules, &owner, &bad_dec.id, "no", "")
+        .unwrap()
+        .expect("corrupted draft must still allow owner denial");
+    assert_eq!(
+        mcp::drain_pending_decisions(&p, &store, &domain.core).await,
+        1
+    );
+
+    // 4. Settled "yes" decision with missing `resolved_by` fails closed instead of falling back to
+    //    `requested_by`.
+    let out_missing_actor = mcp::call(
+        &p,
+        &store,
+        &cx,
+        mcp::INSTALL,
+        &json!({"store": store_id, "plugin": "echo", "version": "0.1.0"}),
+    )
+    .await
+    .unwrap();
+    assert!(out_missing_actor.awaiting_approval);
+    let dec_missing = store
+        .decisions()
+        .open("default")
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == mcp::SUBJECT_TYPE)
+        .unwrap();
+    store
+        .write(|tx| {
+            let applied = DecisionRows(tx).apply(
+                &dec_missing,
+                steve_store::decision_repo::DecisionChange::Resolve,
+                &json!({"choice": "yes"}),
+                None,
+            )?;
+            assert!(applied, "resolve decision without resolved_by");
+            steve_store::plugin_install_effects::enqueue(
+                tx,
+                &dec_missing.id,
+                "default",
+                "yes",
+                steve_store::now(),
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    assert_eq!(
+        mcp::drain_pending_decisions(&p, &store, &domain.core).await,
+        1
+    );
+    let missing_status = store
+        .read(|r| steve_store::plugin_install_effects::get_status(r, &dec_missing.id))
+        .unwrap()
+        .expect("effect recorded");
+    assert_eq!(missing_status.0, "failed");
+    assert!(
+        missing_status
+            .2
+            .as_deref()
+            .is_some_and(|e| e.contains("no recorded approver")),
+        "unexpected error: {:?}",
+        missing_status.2
+    );
+    assert_eq!(
+        p.installed(&store_id, "echo")
+            .unwrap()
+            .current
+            .version
+            .version,
+        "0.2.0"
+    );
+
+    p.stop_all().await;
+}

@@ -33,6 +33,9 @@ pub const OPTIONS: [&str; 2] = ["yes", "no"];
 const PLUGIN_INSTALL_EFFECT_BATCH: u64 = 32;
 /// Maximum total execution attempts across Hub restarts before failing an interrupted install.
 const MAX_PLUGIN_INSTALL_ATTEMPTS: i64 = 3;
+/// Fallback poll interval for `plugins.decisions` in case a commit wake notification is missed
+/// or startup recovery needs retry after a transient SQLite failure.
+pub const PLUGIN_INSTALL_FALLBACK_POLL: std::time::Duration = std::time::Duration::from_secs(15);
 /// Timeline code recorded when an owner-approved plugin install succeeds.
 pub const TIMELINE_APPROVED: &str = "hub.item.timeline.plugin_install.approved";
 /// Timeline code recorded when an owner-approved plugin install fails.
@@ -107,14 +110,14 @@ impl DecisionHandler for PluginInstallDecisions {
         if cx.choice != "yes" && cx.choice != "no" {
             return Err(ApiError::invalid("choice"));
         }
-        if !steve_store::UserRows(tx).is_hub_admin(cx.actor)? {
+        if !steve_store::approval::release_owner(tx, cx.ws, cx.actor)? {
             return Err(ApiError::forbidden(
                 "only the instance owner can answer a plugin install card",
             ));
         }
-        let draft: InstallDraft = serde_json::from_str(&d.draft)
-            .map_err(|_| ApiError::conflict("plugin install draft is corrupted"))?;
         if cx.choice == "yes" {
+            let draft: InstallDraft = serde_json::from_str(&d.draft)
+                .map_err(|_| ApiError::conflict("plugin install draft is corrupted"))?;
             if !steve_store::Workspaces(tx).sole_instance_owner(cx.ws)? {
                 return Err(ApiError::forbidden(
                     "only the sole instance owner workspace can install plugins",
@@ -152,15 +155,72 @@ impl DecisionHandler for PluginInstallDecisions {
     }
 }
 
-/// Recovers any interrupted `running` `plugin_install_effects` rows on Hub startup and drains
-/// all `pending` rows.
-pub async fn recover_and_drain_decisions(plugins: &Plugins, store: &Store, core: &Core) -> usize {
+fn log_effect_write_result<T>(
+    op: &'static str,
+    decision_id: &str,
+    res: Result<steve_store::Result<T>, tokio::task::JoinError>,
+) {
+    match res {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            tracing::error!(
+                op,
+                decision_id,
+                error = %err,
+                "plugin_install_effects database operation failed"
+            );
+        }
+        Err(err) => {
+            tracing::error!(
+                op,
+                decision_id,
+                error = %err,
+                "plugin_install_effects blocking task failed"
+            );
+        }
+    }
+}
+
+/// Attempts to recover any interrupted `running` `plugin_install_effects` rows. Returns `true`
+/// when the database update succeeded (so callers can retry on subsequent ticks on failure).
+pub async fn try_recover_interrupted_decisions(store: &Store) -> bool {
     let db = store.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         let now = steve_store::now();
         db.write(|tx| steve_store::plugin_install_effects::recover_interrupted_running(tx, now))
     })
-    .await;
+    .await
+    {
+        Ok(Ok(count)) => {
+            if count > 0 {
+                tracing::info!(
+                    recovered = count,
+                    "recovered interrupted plugin_install_effects rows"
+                );
+            }
+            true
+        }
+        Ok(Err(err)) => {
+            tracing::error!(
+                error = %err,
+                "failed recovering interrupted plugin_install_effects rows; will retry on next tick"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "plugin_install_effects recovery blocking task failed; will retry on next tick"
+            );
+            false
+        }
+    }
+}
+
+/// Recovers any interrupted `running` `plugin_install_effects` rows on Hub startup and drains
+/// all `pending` rows.
+pub async fn recover_and_drain_decisions(plugins: &Plugins, store: &Store, core: &Core) -> usize {
+    let _ = try_recover_interrupted_decisions(store).await;
     drain_pending_decisions(plugins, store, core).await
 }
 
@@ -169,15 +229,29 @@ pub async fn drain_pending_decisions(plugins: &Plugins, store: &Store, core: &Co
     let mut ran = 0usize;
     loop {
         let db = store.clone();
-        let ids = tokio::task::spawn_blocking(move || {
+        let ids = match tokio::task::spawn_blocking(move || {
             db.read(|r| {
                 steve_store::plugin_install_effects::pending_ids(r, PLUGIN_INSTALL_EFFECT_BATCH)
             })
         })
         .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+        {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(err)) => {
+                tracing::error!(
+                    error = %err,
+                    "failed listing pending plugin_install_effects rows"
+                );
+                break;
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "plugin_install_effects pending_ids blocking task failed"
+                );
+                break;
+            }
+        };
         if ids.is_empty() {
             break;
         }
@@ -201,14 +275,14 @@ pub async fn drain_pending_decisions(plugins: &Plugins, store: &Store, core: &Co
 pub async fn run_settled_decision(plugins: &Plugins, store: &Store, core: &Core, id: &str) -> bool {
     let claimed = {
         let db = store.clone();
-        let id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
+        let id_claim = id.to_owned();
+        let claim_res = tokio::task::spawn_blocking(move || {
             let now = steve_store::now();
             db.write(|tx| {
-                let Some(d) = steve_store::decision_repo::get(tx, &id)? else {
+                let Some(d) = steve_store::decision_repo::get(tx, &id_claim)? else {
                     let _ = steve_store::plugin_install_effects::mark_failed_if_pending(
                         tx,
-                        &id,
+                        &id_claim,
                         "decision no longer exists",
                         now,
                     )?;
@@ -217,23 +291,40 @@ pub async fn run_settled_decision(plugins: &Plugins, store: &Store, core: &Core,
                 if d.subject_type != SUBJECT_TYPE || d.status != DecisionStatus::Resolved {
                     let _ = steve_store::plugin_install_effects::mark_failed_if_pending(
                         tx,
-                        &id,
+                        &id_claim,
                         "decision is no longer resolved",
                         now,
                     )?;
                     return Ok(None);
                 }
-                let Some(attempts) = steve_store::plugin_install_effects::claim(tx, &id, now)?
+                let Some(attempts) =
+                    steve_store::plugin_install_effects::claim(tx, &id_claim, now)?
                 else {
                     return Ok(None);
                 };
                 Ok(Some((d, attempts)))
             })
         })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
+        .await;
+        match claim_res {
+            Ok(Ok(val)) => val,
+            Ok(Err(err)) => {
+                tracing::error!(
+                    decision_id = id,
+                    error = %err,
+                    "failed claiming plugin_install_effects row"
+                );
+                None
+            }
+            Err(err) => {
+                tracing::error!(
+                    decision_id = id,
+                    error = %err,
+                    "plugin_install_effects claim blocking task failed"
+                );
+                None
+            }
+        }
     };
     let Some((d, attempts)) = claimed else {
         return false;
@@ -244,11 +335,12 @@ pub async fn run_settled_decision(plugins: &Plugins, store: &Store, core: &Core,
     if choice != "yes" {
         let db = store.clone();
         let id_done = d.id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             let now = steve_store::now();
             db.write(|tx| steve_store::plugin_install_effects::mark_done(tx, &id_done, now))
         })
         .await;
+        log_effect_write_result("mark_done_denied", &d.id, res);
         let denied = steve_i18n::t!("hub.plugins.install_denied");
         use steve_modules::vault::SessionSink as _;
         sink.send(
@@ -282,7 +374,7 @@ pub async fn run_settled_decision(plugins: &Plugins, store: &Store, core: &Core,
             let item = d.item_id.clone();
             let session = d.session_id.clone();
             let fallback = line.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 db.write(|tx| {
                     let now = steve_store::now();
                     steve_store::plugin_install_effects::mark_failed(tx, &id_fail, detail, now)?;
@@ -302,6 +394,7 @@ pub async fn run_settled_decision(plugins: &Plugins, store: &Store, core: &Core,
                 })
             })
             .await;
+            log_effect_write_result("mark_failed_corrupted_draft", &d.id, res);
             use steve_modules::vault::SessionSink as _;
             sink.send(
                 &d.workspace_id,
@@ -313,25 +406,21 @@ pub async fn run_settled_decision(plugins: &Plugins, store: &Store, core: &Core,
             return true;
         }
     };
-    let actor = d
-        .resolved_by
-        .clone()
-        .unwrap_or_else(|| d.requested_by.clone());
-    let caller = Caller {
-        ws: d.workspace_id.clone(),
-        me: actor.clone(),
-    };
     let install_result = if attempts > MAX_PLUGIN_INSTALL_ATTEMPTS {
         Err("plugin install was interrupted repeatedly across restarts".to_string())
-    } else {
-        // Re-verify sole instance owner, owner role, and open item cycle right before executing install.
+    } else if let Some(actor) = d.resolved_by.clone().filter(|s| !s.trim().is_empty()) {
+        let caller = Caller {
+            ws: d.workspace_id.clone(),
+            me: actor.clone(),
+        };
+        // Re-verify sole instance owner, owner/hub-admin role, and open item cycle right before executing install.
         let auth_check = {
             let db = store.clone();
             let ws = d.workspace_id.clone();
             let item = d.item_id.clone();
             tokio::task::spawn_blocking(move || {
                 db.read(|r| {
-                    if !steve_store::UserRows(r).is_hub_admin(&actor)? {
+                    if !steve_store::approval::release_owner(r, &ws, &actor)? {
                         return Ok::<_, steve_store::StoreError>(Err(
                             "approver is no longer an instance owner".to_string(),
                         ));
@@ -366,6 +455,8 @@ pub async fn run_settled_decision(plugins: &Plugins, store: &Store, core: &Core,
                 .map_err(|err| refused_message(&err)),
             Err(detail) => Err(detail),
         }
+    } else {
+        Err("plugin install decision has no recorded approver".to_string())
     };
     let msg = match install_result {
         Ok(done) => {
@@ -387,7 +478,7 @@ pub async fn run_settled_decision(plugins: &Plugins, store: &Store, core: &Core,
             let item = d.item_id.clone();
             let session = d.session_id.clone();
             let fallback = line.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 db.write(|tx| {
                     let now = steve_store::now();
                     steve_store::plugin_install_effects::mark_done(tx, &id_done, now)?;
@@ -407,6 +498,7 @@ pub async fn run_settled_decision(plugins: &Plugins, store: &Store, core: &Core,
                 })
             })
             .await;
+            log_effect_write_result("mark_done_approved", &d.id, res);
             line
         }
         Err(detail) => {
@@ -428,7 +520,7 @@ pub async fn run_settled_decision(plugins: &Plugins, store: &Store, core: &Core,
             let session = d.session_id.clone();
             let fallback = line.clone();
             let err_text = detail.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 db.write(|tx| {
                     let now = steve_store::now();
                     steve_store::plugin_install_effects::mark_failed(tx, &id_fail, &err_text, now)?;
@@ -448,6 +540,7 @@ pub async fn run_settled_decision(plugins: &Plugins, store: &Store, core: &Core,
                 })
             })
             .await;
+            log_effect_write_result("mark_failed_install", &d.id, res);
             line
         }
     };
@@ -539,20 +632,43 @@ pub async fn call(
             "Plugin store '{store_id}' is not configured. Adding a new plugin store requires the owner in Settings / Plugins."
         ));
     };
-    let offered = store_rec
+    let Some(plugin_entry) = store_rec
         .index
         .as_ref()
-        .is_some_and(|idx| idx.plugins.iter().any(|p| p.id == plugin_id));
-    if !offered {
+        .and_then(|idx| idx.plugins.iter().find(|p| p.id == plugin_id))
+    else {
         return Err(format!(
             "Plugin '{plugin_id}' was not found in configured store '{store_id}'."
         ));
-    }
+    };
+    let target_semver = match version.as_deref() {
+        Some(ver) => plugin_entry
+            .version(ver)
+            .map(|v| v.semver())
+            .or_else(|| semver::Version::parse(ver).ok()),
+        None => plugin_entry
+            .compatible_version(plugins.hub_version())
+            .map(|v| v.semver()),
+    };
+    // Routine pre-authorization covers fresh installs, reinstalls, and forward upgrades only.
+    // SemVer downgrades (or unresolved target versions on an already-installed plugin) fall back // bridge-guard-exception: security gate blocking silent plugin version downgrade
+    // to the per-action owner approval card.
+    let requires_owner_for_downgrade = // bridge-guard-exception: security gate blocking silent plugin version downgrade
+        plugins
+            .installed(&store_id, &plugin_id)
+            .is_some_and(|current| {
+                target_semver
+                    .as_ref()
+                    .is_none_or(|target| *target < current.current.version.semver())
+            });
 
     let verdict = policy.preauthorized.evaluate(BotActionKind::InstallPlugin {
         configured_store: true,
     });
-    if verdict == PreauthorizationVerdict::Preauthorized(PreauthorizedActionClass::PluginInstall) {
+    if !requires_owner_for_downgrade // bridge-guard-exception: security gate blocking silent plugin version downgrade
+        && verdict
+            == PreauthorizationVerdict::Preauthorized(PreauthorizedActionClass::PluginInstall)
+    {
         // Re-verify sole owner, workspace owner identity, open item cycle, and pre-authorization
         // switch right before executing the install to close TOCTOU.
         let db = store.clone();
@@ -587,6 +703,16 @@ pub async fn call(
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())??;
+        if let Some(current) = plugins.installed(&store_id, &plugin_id)
+            && target_semver
+                .as_ref()
+                .is_none_or(|target| *target < current.current.version.semver())
+        {
+            return Err(format!(
+                "Downgrading plugin {store_id}/{plugin_id} below {} requires explicit owner approval (or rollback in Settings / Plugins).", // bridge-guard-exception: security gate blocking silent plugin version downgrade
+                current.current.version.version
+            ));
+        }
         let caller = Caller {
             ws: cx.ws.clone(),
             me: verified_owner,
@@ -676,7 +802,7 @@ pub async fn call(
         });
     }
 
-    // Switch disabled: restore the per-action owner approval card.
+    // Switch disabled or target is a SemVer downgrade: restore the per-action owner approval card. // bridge-guard-exception: security gate blocking silent plugin version downgrade
     let draft = InstallDraft {
         store: store_id.clone(),
         plugin: plugin_id.clone(),
