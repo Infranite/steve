@@ -167,6 +167,13 @@ impl Kit {
                 model: None,
                 reasoning_effort: steve_types::ReasoningEffort::Default,
                 cwd: self.home().to_string_lossy().into(),
+                cycle: self
+                    .db()
+                    .item(item)
+                    .ok()
+                    .flatten()
+                    .map(|i| i.cycle)
+                    .unwrap_or(1),
                 title: "t".into(),
                 token: format!("tok-{item}-{}", crate::util::uid("x")),
             })
@@ -353,3 +360,4 @@ impl Kit {
 
 #[path = "../../tests/fixtures/thread_replay.rs"]
 mod thread_replay;
+mod unpushed_guard;

@@ -63,6 +63,7 @@ pub struct Route {
     pub explicit_no_project: bool,
     pub tag_ids: Vec<String>,
     pub new_tags: Vec<NewTag>,
+    pub relations: Vec<steve_core::gateway::RouteRelation>,
     pub reply: String,
 }
 
@@ -143,6 +144,10 @@ fn cerr(e: CoreError) -> BackendError {
             status: 403,
             message: steve_i18n::t!("hub.release.maintainer_workflow_required"),
         },
+        CoreError::DelegatedRedLineBlocked { rule_code, reason } => BackendError {
+            status: 400,
+            message: format!("delegated approval red-line blocked ({rule_code}): {reason}"),
+        },
         CoreError::Handoff(error) => BackendError {
             status: error.http_status(),
             message: handoff_error_text(error),
@@ -179,6 +184,10 @@ fn cerr(e: CoreError) -> BackendError {
         CoreError::Store(steve_store::StoreError::InvalidItemSource(error)) => BackendError {
             status: 400,
             message: error.to_string(),
+        },
+        CoreError::DepCycle | CoreError::Store(steve_store::StoreError::DepCycle) => BackendError {
+            status: 400,
+            message: CoreError::DepCycle.to_string(),
         },
         CoreError::NoNodeAvailable(message) => BackendError {
             status: 503,
@@ -1534,6 +1543,7 @@ impl CoreDomain {
             excluded_bots: vec![],
             deps: p.deps,
             project: p.project,
+            branch: None,
             source: Some((a, b)),
             parent: None,
             tag_ids: p.tag_ids,
@@ -1594,6 +1604,14 @@ impl CoreDomain {
         let r = self.core.disk_report_async().await.map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
     }
+    pub async fn closed_unsubmitted_report(&self) -> BResult<Value> {
+        let r = self
+            .core
+            .closed_unsubmitted_report_async()
+            .await
+            .map_err(cerr)?;
+        serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
+    }
     pub async fn reclaim_workspaces(&self) -> BResult<Value> {
         let r = self.core.reclaim_workspaces_async().await.map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
@@ -1638,6 +1656,7 @@ impl CoreDomain {
                     description: t.description,
                 })
                 .collect(),
+            relations: r.relations,
             reply: r.reply,
         }))
     }
@@ -2065,6 +2084,7 @@ impl CoreDomain {
         })
         .await
     }
+    #[allow(clippy::too_many_arguments)]
     pub async fn say_to(
         &self,
         ws: &str,
@@ -2074,6 +2094,7 @@ impl CoreDomain {
         mentions: Vec<steve_modules::contacts::item_people::Mention>,
         item: Option<String>,
         reply_to: Option<String>,
+        item_refs: Vec<steve_types::ThreadRef>,
         client_id: Option<String>,
     ) -> BResult<steve_core::thread::SayReceipt> {
         let files = refs(files)?;
@@ -2086,6 +2107,7 @@ impl CoreDomain {
         let to = steve_core::thread::SayTo {
             item: item.map(|i| i.trim().trim_start_matches('#').to_uppercase()),
             reply_to,
+            refs: item_refs,
         };
         blocking(move || {
             c.say_to_with_key_receipt(

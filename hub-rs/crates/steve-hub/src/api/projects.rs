@@ -21,12 +21,21 @@ use steve_types::{
 };
 
 use super::misc::FAST;
-use super::{ApiResult, AppState, Ctx, Noun, Patch, check_len, json_body, ok, own, own_bot};
+use super::{
+    ApiResult, AppState, Ctx, Noun, Patch, check_len, json_body, ok, own, own_bot, own_skill,
+};
 use crate::config::home_dir;
 use crate::error::ApiError;
 use crate::js;
 use crate::wire::store::{NewProject, Obj};
 use crate::wire::workspaces::PlacementError;
+
+const MAX_PRE_MERGE_RULES: usize = 20;
+const MAX_PRE_MERGE_RULE_NAME_LEN: usize = 80;
+const MAX_PRE_MERGE_PATH_LEN: usize = 300;
+const MAX_PRE_MERGE_GLOBS: usize = 20;
+const MAX_PRE_MERGE_GLOB_LEN: usize = 200;
+const MAX_PRE_MERGE_INSTRUCTION_LEN: usize = 2000;
 
 /// `path.normalize`: folds `.`/`..` and repeated slashes, keeps a trailing slash.
 pub fn normalize(p: &str) -> String {
@@ -201,9 +210,14 @@ struct PatchBody {
     worktree: Option<bool>,
     #[serde(default)]
     default_bot: Patch<String>,
+    #[serde(default)]
+    default_branch: Patch<String>,
     archived: Option<bool>,
     #[serde(default)]
     release: Patch<Value>,
+    #[serde(default)]
+    review_skill_id: Patch<String>,
+    pre_merge_checks: Option<Vec<steve_types::PreMergeCheckRule>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -289,22 +303,44 @@ pub async fn patch_one(
     Path(id): Path<String>,
     b: Bytes,
 ) -> ApiResult {
-    let (i, ws) = (id.clone(), c.ws.clone());
-    st.read(move |r| Ok(own(r.project_get(&i)?, &ws, Noun::Project)?))
-        .await?;
+    let (i, ws, me) = (id.clone(), c.ws.clone(), c.me.clone());
     let req: PatchBody = json_body(&b)?;
+    let touches_default_branch = !matches!(req.default_branch, Patch::Missing);
+    let (existing, is_ws_owner) = st
+        .read(move |r| {
+            let proj = own(r.project_get(&i)?, &ws, Noun::Project)?;
+            let owner = if touches_default_branch {
+                r.0.read::<_, StoreError>(|tx| Members::new(tx).is_owner(&ws, &me))
+                    .map_err(|e| ApiError::internal(e.to_string()))?
+            } else {
+                true
+            };
+            Ok((proj, owner))
+        })
+        .await?;
     let release_action: Option<&'static str> = match &req.release {
         Patch::Missing => None,
         Patch::Value(None) => Some("clear"),
         Patch::Value(Some(_)) => Some("update"),
     };
-    if let Some(action) = release_action
+    let review_config_changed =
+        !matches!(req.review_skill_id, Patch::Missing) || req.pre_merge_checks.is_some();
+    let owner_gated = release_action.is_some() || review_config_changed;
+    if owner_gated
         && (steve_store::base::Viewer::bare(&c.ws, &c.me).is_service() || !super::is_hub_admin(&c))
     {
-        record_release_config_metric(action, "forbidden");
+        if let Some(action) = release_action {
+            record_release_config_metric(action, "forbidden");
+        }
         return Err(ApiError::Json(
             403,
             steve_i18n::t!("hub.project.release_owner_only"),
+        ));
+    }
+    if touches_default_branch && !is_ws_owner {
+        return Err(ApiError::Json(
+            403,
+            steve_i18n::t!("hub.project.integration_branch_owner_only"),
         ));
     }
     let mut bad = Vec::new();
@@ -329,6 +365,36 @@ pub async fn patch_one(
     }
     if let Some(x) = req.default_bot.into_option() {
         p.insert("default_bot".into(), json!(x));
+    }
+    let mut default_branch_audit: Option<(&'static str, Value)> = None;
+    if let Some(opt_branch) = req.default_branch.into_option() {
+        let cleaned = opt_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match cleaned {
+            Some(_) if existing.get("kind").and_then(Value::as_str) != Some("git") => {
+                bad.push("default_branch (git projects only)".into());
+            }
+            Some(branch) => {
+                if let Err(err) = steve_types::validate_git_branch_name(branch) {
+                    bad.push(format!("default_branch ({err})"));
+                } else {
+                    p.insert("default_branch".into(), json!(branch));
+                    default_branch_audit = Some((
+                        "project.default_branch.update",
+                        json!({ "default_branch": branch }),
+                    ));
+                }
+            }
+            None => {
+                p.insert("default_branch".into(), Value::Null);
+                default_branch_audit = Some((
+                    "project.default_branch.clear",
+                    json!({ "default_branch": Value::Null }),
+                ));
+            }
+        }
     }
     if let Some(x) = req.archived {
         p.insert("archived".into(), json!(x));
@@ -358,36 +424,89 @@ pub async fn patch_one(
             _ => bad.push("release".into()),
         },
     }
+    match req.review_skill_id {
+        Patch::Missing => {}
+        Patch::Value(None) => {
+            p.insert("review_skill_id".into(), Value::Null);
+        }
+        Patch::Value(Some(sid)) => {
+            let trimmed = sid.trim().to_string();
+            if trimmed.is_empty() {
+                p.insert("review_skill_id".into(), Value::Null);
+            } else if !check_len(&trimmed, 1, 100) {
+                bad.push("review_skill_id".into());
+            } else {
+                p.insert("review_skill_id".into(), json!(trimmed));
+            }
+        }
+    }
+    if let Some(checks) = req.pre_merge_checks {
+        if checks.len() > MAX_PRE_MERGE_RULES || !validate_pre_merge_checks(&checks) {
+            bad.push("pre_merge_checks".into());
+        } else {
+            p.insert("pre_merge_checks".into(), json!(checks));
+        }
+    }
     if !bad.is_empty() {
         if let Some(action) = release_action {
             record_release_config_metric(action, "invalid");
         }
         return Err(ApiError::Invalid(bad));
     }
+    let review_detail = review_config_changed.then(|| {
+        json!({
+            "review_skill_id": p.get("review_skill_id").cloned().unwrap_or(Value::Null),
+            "pre_merge_checks_updated": p.contains_key("pre_merge_checks"),
+        })
+    });
     let resp = st
         .write(move |r| {
-            if let Some(action) = release_action {
+            if owner_gated {
                 let is_release_owner =
                     r.0.read::<_, StoreError>(|tx| {
                         steve_store::approval::release_owner(tx, &c.ws, &c.me)
                     })
                     .map_err(|e| ApiError::internal(e.to_string()))?;
                 if !is_release_owner {
-                    record_release_config_metric(action, "forbidden");
+                    if let Some(action) = release_action {
+                        record_release_config_metric(action, "forbidden");
+                    }
                     return Err(ApiError::Json(
                         403,
                         steve_i18n::t!("hub.project.release_owner_only"),
                     ));
                 }
             }
+            if touches_default_branch
+                && !r
+                    .0
+                    .read::<_, StoreError>(|tx| Members::new(tx).is_owner(&c.ws, &c.me))
+                    .map_err(|e| ApiError::internal(e.to_string()))?
+            {
+                return Err(ApiError::Json(
+                    403,
+                    steve_i18n::t!("hub.project.integration_branch_owner_only"),
+                ));
+            }
             if let Some(Value::String(bot)) = p.get("default_bot")
                 && !bot.is_empty()
             {
                 own_bot(r, bot, &c.ws)?;
             }
+            if let Some(Value::String(sid)) = p.get("review_skill_id")
+                && !sid.is_empty()
+            {
+                own_skill(r, sid, &c.ws)?;
+            }
             let updated = r.project_patch(&id, &p, &c.me)?;
+            if let Some((audit_action, detail)) = default_branch_audit {
+                r.audit(&c.me, audit_action, &id, &detail, &c.ws)?;
+            }
             if let Some((audit_action, detail)) = release_audit {
                 r.audit(&c.me, audit_action, &id, &detail, &c.ws)?;
+            }
+            if let Some(detail) = review_detail {
+                r.audit(&c.me, "project.review_config.update", &id, &detail, &c.ws)?;
             }
             if let Some(action) = release_action {
                 record_release_config_metric(action, "ok");
@@ -396,6 +515,35 @@ pub async fn patch_one(
         })
         .await?;
     Ok(resp)
+}
+
+fn validate_pre_merge_checks(rules: &[steve_types::PreMergeCheckRule]) -> bool {
+    rules.iter().all(|rule| match rule {
+        steve_types::PreMergeCheckRule::MonotonicLockFile {
+            name,
+            path,
+            line_regex,
+        } => {
+            check_len(name, 1, MAX_PRE_MERGE_RULE_NAME_LEN)
+                && check_len(path, 1, MAX_PRE_MERGE_PATH_LEN)
+                && !path.starts_with('/')
+                && !path.contains("..")
+                && steve_flow::change_request::pre_merge::compile_pre_merge_regex(name, line_regex)
+                    .is_ok()
+        }
+        steve_types::PreMergeCheckRule::ReviewRequirement {
+            name,
+            path_globs,
+            instruction,
+        } => {
+            check_len(name, 1, MAX_PRE_MERGE_RULE_NAME_LEN)
+                && path_globs.len() <= MAX_PRE_MERGE_GLOBS
+                && path_globs
+                    .iter()
+                    .all(|g| check_len(g, 1, MAX_PRE_MERGE_GLOB_LEN))
+                && check_len(instruction, 1, MAX_PRE_MERGE_INSTRUCTION_LEN)
+        }
+    })
 }
 
 /// Let Steve draft a description from what is in the directory (read on the colocated Node).

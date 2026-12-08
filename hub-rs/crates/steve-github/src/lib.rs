@@ -82,6 +82,7 @@ pub mod adapters;
 pub mod after;
 pub mod api;
 pub mod auth;
+pub mod change_request;
 pub mod ci_triage;
 pub mod comment;
 pub mod config;

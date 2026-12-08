@@ -332,6 +332,7 @@ impl Core {
                     path: c.identity.cwd.clone(),
                     repo: String::new(),
                     branch: String::new(),
+                    default_branch: None,
                 })
                 .collect();
             let inspected = self.inspect_worktrees_async(targets).await?;
@@ -445,6 +446,7 @@ impl Core {
                     path: c.identity.cwd.clone(),
                     repo: String::new(),
                     branch: String::new(),
+                    default_branch: None,
                 })
                 .collect();
             let inspected = self.inspect_worktrees(targets)?;

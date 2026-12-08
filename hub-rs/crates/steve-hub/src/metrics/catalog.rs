@@ -110,6 +110,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Session ACP permission requests received by Steve, by resolver and ingress outcome.",
     ),
+    MetricSpec::gauge(
+        "steve_attention_rows",
+        Count,
+        "Visible and total attention rows placed on the first screen by web client. Labels: slot.",
+    ),
+    MetricSpec::histogram(
+        "steve_attention_since_seconds",
+        Seconds,
+        Buckets::Default,
+        "Latency of GET /api/me/attention/since.",
+    ),
+    MetricSpec::counter(
+        "steve_auto_accept_blocked_total",
+        Count,
+        "Automatic acceptances blocked or converted to manual review by deterministic branch/PR verification. Labels: reason (unpushed_without_pr, unpushed_ahead_of_pr, verification_unavailable).",
+    ),
     MetricSpec::counter(
         "steve_auto_output_total",
         Count,
@@ -257,6 +273,21 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_calendar_sync_wake_reset_total",
         Count,
         "Calendar sync per-connection backoff fences reset due to recovery, reauth, or cal.read enablement. Labels: reason (recovery, reauth, cap_enabled).",
+    ),
+    MetricSpec::counter(
+        "steve_change_request_actions_total",
+        Count,
+        "Automated change-request flow action outcomes. Labels: action (admit, start_review, collect_verdict, merge, rework, escalate, decision), outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_change_request_head_claims_total",
+        Count,
+        "Atomic head commit claims for change-request review. Labels: outcome (claimed, in_flight, already_reviewed).",
+    ),
+    MetricSpec::counter(
+        "steve_change_request_merge_gates_total",
+        Count,
+        "Deterministic pre-merge gate evaluations before merging a change request. Labels: gate (head_match, head_ci, target_branch_ci, pre_merge_checks, merge_commit), outcome (passed, blocked, failed).",
     ),
     MetricSpec::counter(
         "steve_channel_audience_evaluation_total",
@@ -618,6 +649,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Unified fail-closed channel.v2 outbound write gate evaluations. Labels: path, result.",
     ),
     MetricSpec::counter(
+        "steve_closed_unsubmitted_scan_items_total",
+        Count,
+        "Closed items flagged by unsubmitted inventory scans. Labels: kind (unpushed_branch, dirty_worktree, both).",
+    ),
+    MetricSpec::histogram(
+        "steve_closed_unsubmitted_scan_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of closed-item unpushed/dirty workspace inventory scans.",
+    ),
+    MetricSpec::counter(
         "steve_connection_upstream_revoke_total",
         Count,
         "Upstream credential revocation outcomes on connection disconnect. Labels: status (skipped, revoked, unsupported, failed).",
@@ -884,6 +926,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "GitHub owned-PR CI-failure chat notice suppression outcomes. Labels: outcome (suppressed_owned, suppressed_assigned, suppressed_draft).",
     ),
     MetricSpec::counter(
+        "steve_github_cr_host_ops_total",
+        Count,
+        "GitHub hosting adapter operations behind ChangeRequestHost. Labels: op, outcome.",
+    ),
+    MetricSpec::counter(
         "steve_github_delivery_outcome_total",
         Count,
         "Processed GitHub delivery outcomes across webhooks and polling. Labels: source (app, conn, poll), status (ok, ignored, failed).",
@@ -897,6 +944,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_github_pr_link_total",
         Count,
         "GitHub PR item.link flow outcomes. Labels: outcome (linked, not_found, ignored_pr_merged, ignored_pr_closed, ignored_pr_missing, ignored_head_superseded, ignored_item_closed, ignored_recorded, proposed_item_closed, deduped_closed_proposal, deduped_closed_proposal_handled, failed).",
+    ),
+    MetricSpec::counter(
+        "steve_github_pr_open_errors_total",
+        Count,
+        "GitHub PR open and approval-request errors. Labels: error_kind (invalid_base, unknown_base, remote_check_failed, snapshot_invalid, push_failed, api_error).",
+    ),
+    MetricSpec::counter(
+        "steve_github_pr_open_total",
+        Count,
+        "GitHub pull requests opened through steve_github_open_pr / accept. Labels: base_source (explicit, project, repo_default).",
     ),
     MetricSpec::counter(
         "steve_github_repo_resolve_total",
@@ -2328,6 +2385,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Inline research routes that failed explicitly because no researcher runtime was mounted.",
     ),
     MetricSpec::counter(
+        "steve_thread_route_ref_rejected_total",
+        Count,
+        "Candidate item references rejected after workspace existence/ownership check. Labels: source (structured, model).",
+    ),
+    MetricSpec::histogram(
+        "steve_thread_route_split_tasks",
+        Count,
+        Buckets::Count,
+        "Number of distinct tasks produced when routing an item-creation message.",
+    ),
+    MetricSpec::counter(
+        "steve_thread_route_total",
+        Count,
+        "Thread routing decisions by reference source and deterministic delivery mode. Labels: ref_source (structured, model, none), delivery (inline, item_single, item_multi_offer, supplement_active, supplement_new_cycle, cancelled_prompt, status, config, ask, reroute).",
+    ),
+    MetricSpec::counter(
         "steve_thread_stop_requests_total",
         Count,
         "User stop requests for main and guest channel conversations. Labels: space_kind (main, guest), outcome (cancelling_active, stopped_queued, cleared_reaction, idle).",
@@ -2348,6 +2421,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Direct thread item title generation outcomes. Labels: outcome (generated, fallback_invalid, fallback_error, fallback_cancelled).",
     ),
     MetricSpec::counter(
+        "steve_todo_closed_total",
+        Count,
+        "Personal todos transitioned to done or dropped. Labels: by (you, agent), state (done, dropped).",
+    ),
+    MetricSpec::counter(
         "steve_todo_created_total",
         Count,
         "Todos created via Steve digest/owner paths. Labels: origin, source_kind.",
@@ -2355,7 +2433,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_todo_inferred_removed_total",
         Count,
-        "Inferred todos dismissed/undone by the owner. Label: source_kind.",
+        "Inferred todos dismissed with reason not_mine. Labels: source_kind (chat, mail, calendar, other).",
     ),
     MetricSpec::counter(
         "steve_tool_journal_resets_total",
@@ -2409,6 +2487,12 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_web_errors_total",
         Count,
         "Uncaught JS errors and unhandled promise rejections reported by the web client. Labels: page, kind.",
+    ),
+    MetricSpec::histogram(
+        "steve_web_first_action_seconds",
+        Seconds,
+        Buckets::Default,
+        "Time from opening the first screen to the owner's first attention action. Labels: page.",
     ),
     MetricSpec::histogram(
         "steve_web_interaction_seconds",

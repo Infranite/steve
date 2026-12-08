@@ -48,6 +48,8 @@ api GET /chan-messages/x/basis
 api GET /chan-messages/x/context
 api GET /chan-messages/x/open-url
 api GET /chan-messages/x/resources/x
+api GET /change-requests/x/state
+api GET /change-requests/x/timeline
 api GET /channels
 api GET /channels/cleanup/leftovers
 api GET /channels/feishu/device/x
@@ -90,6 +92,7 @@ api GET /github/available
 api GET /github/deliveries
 api GET /github/issues
 api GET /github/prs
+api GET /github/prs/x/timeline
 api GET /github/repos/x
 api GET /items/x/people
 api GET /kb/candidates
@@ -118,6 +121,7 @@ api GET /mail/threads/x
 api GET /match-rules
 api GET /me/attention
 api GET /me/attention/replies/x
+api GET /me/attention/since
 api GET /me/contact
 api GET /me/feed
 api GET /me/feed/x
@@ -335,6 +339,7 @@ api PUT /github/items/x/delivery
 api PUT /kb/notes/x
 api PUT /kb/steward
 api PUT /mail/drafts/x
+api PUT /me/attention/seen
 api PUT /me/notification-policy
 api PUT /permission-policy
 api PUT /permission-policy/delegated

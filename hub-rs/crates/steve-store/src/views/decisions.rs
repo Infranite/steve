@@ -80,7 +80,7 @@ fn is_decide_kind(d: &DecisionView) -> bool {
         | steve_types::GH_CI_RERUN
         | "release" => true,
         // Delivery acceptance, design gate, blocking item questions & effectful actions
-        "design_implementation" | "question" | "action" => true,
+        "design_implementation" | "question" | "action" | steve_types::UNPUSHED_COMMITS => true,
         "item" => matches!(d.kind.as_str(), "accept" | "ask" | "approve" | "propose"),
         steve_types::ITEM_PROPOSAL_SUBJECT_TYPE => {
             d.kind == "propose"
@@ -360,6 +360,18 @@ impl<C: Read> DecisionViews<'_, C> {
         )
     }
 
+    /// Open decisions in `ws` created strictly after `since`, oldest first.
+    pub fn open_in_workspace_since(&mut self, ws: &str, since: i64) -> Result<Vec<DecisionView>> {
+        self.read(
+            select()
+                .and_where(d(D::WorkspaceId).eq(ws))
+                .and_where(d(D::Status).eq("open"))
+                .and_where(d(D::Created).gt(since))
+                .order_by((D::Table, D::Created), Order::Asc)
+                .order_by((D::Table, D::Id), Order::Asc),
+        )
+    }
+
     /// The decisions `ids` of workspace `ws` that exist, in any status.
     pub fn of(&mut self, ws: &str, ids: &[String]) -> Result<Vec<DecisionView>> {
         let mut out = Vec::with_capacity(ids.len());
@@ -521,6 +533,7 @@ mod tests {
             ("approve", "release"),
             ("accept", "item"),
             ("ask", "design_implementation"),
+            ("ask", steve_types::UNPUSHED_COMMITS),
             ("ask", "question"),
             ("approve", "action"),
             ("propose", "item"),

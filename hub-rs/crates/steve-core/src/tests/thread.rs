@@ -4,6 +4,7 @@ use crate::Tier;
 use crate::error::msg;
 use crate::repo::WS;
 use crate::testkit::Kit;
+use crate::thread::SayTo;
 use serde_json::json;
 use std::time::Duration;
 
@@ -86,6 +87,7 @@ async fn an_explicit_target_supplements_the_item() {
             crate::thread::SayTo {
                 item: Some(i.clone()),
                 reply_to: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1020,10 +1022,10 @@ async fn a_contact_field_said_in_the_conversation_is_applied_at_once() {
     assert!(important);
 }
 
-/// #52: a plain question is researched without asking the router (`route_guard = "q"`); one that
-/// names an item or asks for work still goes to the router.
+/// Obvious greetings/acknowledgements skip the router (`route_guard = "obvious"`); questions and
+/// work go through the router without text pattern matching.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_plain_question_skips_the_router() {
+async fn obvious_reply_skips_the_router_while_questions_route_through_model() {
     let k = Kit::new();
     let routed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let r2 = routed.clone();
@@ -1035,12 +1037,12 @@ async fn a_plain_question_skips_the_router() {
             Ok("答好了".into())
         }
     });
-    let q = k.core.say(WS, "检索是怎么打分的？", &[]).unwrap();
+    let q = k.core.say(WS, "谢谢", &[]).unwrap();
     settle(&k, 2).await;
     assert_eq!(
         routed.load(std::sync::atomic::Ordering::SeqCst),
         0,
-        "no router"
+        "obvious reply skips the router"
     );
     let log = k
         .db()
@@ -1048,16 +1050,23 @@ async fn a_plain_question_skips_the_router() {
         .read(|r| steve_store::thread::receipt_by_origin(r, &q))
         .unwrap()
         .expect("reply receipt");
-    assert_eq!(log.route_guard.as_deref(), Some("q"));
+    assert_eq!(log.route_guard.as_deref(), Some("obvious"));
     assert_eq!(log.route_model, None);
     steve_runtime::testkit::eventually_sync("The main conversation is no longer busy.", || {
         !k.core.main_busy(WS).unwrap()
     })
     .await;
-    // asking for work: the router decides
-    k.core.say(WS, "把检索的打分改成按时间加权", &[]).unwrap();
+    k.core.say(WS, "检索是怎么打分的？", &[]).unwrap();
     settle(&k, 4).await;
     assert_eq!(routed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    steve_runtime::testkit::eventually_sync("The main conversation is idle again.", || {
+        !k.core.main_busy(WS).unwrap()
+    })
+    .await;
+    // asking for work: the router decides
+    k.core.say(WS, "把检索的打分改成按时间加权", &[]).unwrap();
+    settle(&k, 6).await;
+    assert_eq!(routed.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 /// In your own conversation a question whose answer reached for a tool it may not use is not
@@ -1138,6 +1147,7 @@ async fn receipts_record_dispatch_refs_for_create_append_and_plain_replies() {
             crate::thread::SayTo {
                 item: Some(created_item_id.clone()),
                 reply_to: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1463,4 +1473,88 @@ fn say_in_as_skips_inflight_dedup_when_actor_key_empty() {
         .unwrap();
     assert_ne!(anon_omitted_3.message_id, anon_null_1.message_id);
     assert_ne!(anon_omitted_3.message_id, anon_null_2.message_id);
+}
+
+#[test]
+fn inflight_dedup_includes_normalized_structured_refs() {
+    let k = Kit::new();
+    k.db().store().maintenance_set(true).unwrap();
+    let id_a = k.item("run", "Target A", None);
+    let id_b = k.item("run", "Target B", None);
+    let title_a = k.db().item(&id_a).unwrap().unwrap().title;
+    let user = k
+        .db()
+        .store()
+        .users()
+        .create("local:u_refs_dedup", "U", None, "owner")
+        .unwrap();
+
+    let first = k
+        .core
+        .say_to_with_key_receipt(
+            WS,
+            Some(&user),
+            "补充同样的话",
+            &[],
+            &[],
+            SayTo {
+                refs: vec![steve_types::ThreadRef::Item {
+                    id: format!("#{}", id_a.to_lowercase()).into(),
+                    title: None,
+                    relation: None,
+                    why: None,
+                }],
+                ..Default::default()
+            },
+            Some("cid_ref_1"),
+        )
+        .unwrap();
+    let same_normalized = k
+        .core
+        .say_to_with_key_receipt(
+            WS,
+            Some(&user),
+            "补充同样的话",
+            &[],
+            &[],
+            SayTo {
+                refs: vec![steve_types::ThreadRef::Item {
+                    id: id_a.clone().into(),
+                    title: Some(format!("  {title_a}  ")),
+                    relation: None,
+                    why: None,
+                }],
+                ..Default::default()
+            },
+            Some("cid_ref_2"),
+        )
+        .unwrap();
+    let different_ref = k
+        .core
+        .say_to_with_key_receipt(
+            WS,
+            Some(&user),
+            "补充同样的话",
+            &[],
+            &[],
+            SayTo {
+                refs: vec![steve_types::ThreadRef::Item {
+                    id: id_b.into(),
+                    title: None,
+                    relation: None,
+                    why: None,
+                }],
+                ..Default::default()
+            },
+            Some("cid_ref_3"),
+        )
+        .unwrap();
+
+    assert!(!first.duplicate);
+    assert_eq!(same_normalized.message_id, first.message_id);
+    assert!(same_normalized.duplicate);
+    assert!(same_normalized.in_flight_duplicate);
+    assert_ne!(different_ref.message_id, first.message_id);
+    assert!(!different_ref.duplicate);
+    assert!(!different_ref.in_flight_duplicate);
 }

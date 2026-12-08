@@ -113,6 +113,28 @@ fn foot(c: &mut impl steve_store::Read, pr: &PrRow, checks: &[&CheckRow]) -> Api
         }
         _ => {}
     }
+    if let Some(st) =
+        steve_store::change_requests::ChangeRequests(c).get(&pr.workspace_id, &pr.id)?
+    {
+        use steve_types::ChangeRequestStage as Stage;
+        let max = steve_flow::change_request::MAX_REWORK_ROUNDS;
+        let label = match st.stage {
+            Stage::WaitingCi => Some(steve_i18n::t!("github.panel.stage_waiting_ci")),
+            Stage::Reviewing => Some(steve_i18n::t!("github.panel.stage_reviewing")),
+            Stage::UpdatingBranch => Some(steve_i18n::t!("github.panel.stage_updating_branch")),
+            Stage::Reworking => Some(steve_i18n::t!(
+                "github.panel.stage_reworking",
+                round = st.rework_rounds,
+                max = max
+            )),
+            Stage::Escalated => Some(steve_i18n::t!("github.panel.stage_escalated")),
+            Stage::Commented => Some(steve_i18n::t!("github.panel.stage_commented")),
+            Stage::Merged | Stage::Closed => None,
+        };
+        if let Some(l) = label {
+            parts.push(l);
+        }
+    }
     Ok(parts.join(" · "))
 }
 

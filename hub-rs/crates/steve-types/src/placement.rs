@@ -1,6 +1,7 @@
 //! Recorded Bot selection. Execution identity is reported independently by the session.
 use serde::{Deserialize, Serialize};
 
+use crate::thread_routing::OfferRelation;
 use crate::{BotId, ItemId, Millis, NodeId};
 
 /// Decision `subject_type` for workspace-scoped "no eligible executor Bot" cards.
@@ -353,6 +354,9 @@ pub struct ThreadOffer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub deps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<OfferRelation>>", optional))]
+    pub relations: Vec<OfferRelation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub group: Option<String>,

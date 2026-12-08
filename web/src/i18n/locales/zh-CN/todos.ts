@@ -76,6 +76,7 @@ export default {
     doneNext: "完成：{{text}}，下一次已排好",
     reopened: "已重新打开",
     dropped: "已放下：{{text}}",
+    notMine: "已移除「{{text}}」（不是我的）",
     snoozed: "已推迟",
     unsnoozed: "不推迟了",
     linked: "已关联 {{id}}",

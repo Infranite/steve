@@ -71,3 +71,37 @@ pub fn branches(bare: &Path) -> Result<BTreeMap<String, String>, FakeError> {
 pub fn delete_branch(bare: &Path, branch: &str) -> Result<(), FakeError> {
     git(bare, &["update-ref", "-d", &format!("refs/heads/{branch}")]).map(|_| ())
 }
+
+/// Tree object SHA recorded by `commit_sha` in the bare repository.
+pub fn commit_tree(bare: &Path, commit_sha: &str) -> Result<String, FakeError> {
+    Ok(
+        git(bare, &["rev-parse", &format!("{commit_sha}^{{tree}}")])?
+            .trim()
+            .to_string(),
+    )
+}
+
+/// Recursive entries (`(mode, kind, sha, path)`) inside `tree_sha` in the bare repository.
+pub fn tree_entries(
+    bare: &Path,
+    tree_sha: &str,
+) -> Result<Vec<(String, String, String, String)>, FakeError> {
+    let out = git(bare, &["ls-tree", "-r", tree_sha])?;
+    let mut entries = Vec::new();
+    for line in out.lines() {
+        let Some((header, path)) = line.split_once('\t') else {
+            continue;
+        };
+        let mut parts = header.split_whitespace();
+        let (Some(mode), Some(kind), Some(sha)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        entries.push((
+            mode.to_string(),
+            kind.to_string(),
+            sha.to_string(),
+            path.to_string(),
+        ));
+    }
+    Ok(entries)
+}

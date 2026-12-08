@@ -320,6 +320,8 @@ try {
   assert.equal(await page.locator('[data-chat-todos] [href="#/items/ST-801"]').count(), 0)
   assert.equal(await page.locator('[data-chat-todos] [href="#/items/ST-802"]').count(), 0)
 
+  const idleToggle = page.locator('[data-chat-todos-group-toggle="idle"]')
+  if ((await idleToggle.getAttribute("aria-expanded")) === "false") await idleToggle.click()
   await page.locator('[data-chat-todo-row="item:ST-800"] a').click()
   await page.locator('[data-chat-right-panel="overview"]').waitFor()
   const parentOriginSec = page.locator('[data-chat-right-section="origin"]')
@@ -328,6 +330,8 @@ try {
   assert.match(await parentOriginSec.innerText(), /计划「对话整理」：12-07 当日汇总/)
   assert.equal(await page.locator('[data-chat-right-origin-link]').getAttribute("href"), "#/auto?flow=flw_digest")
 
+  const runningToggle = page.locator('[data-chat-todos-group-toggle="running"]')
+  if ((await runningToggle.getAttribute("aria-expanded")) === "false") await runningToggle.click()
   await page.locator('[data-chat-todo-row="item:ST-803"] a').click()
   const originSec = page.locator('[data-chat-right-section="origin"]')
   await originSec.waitFor()

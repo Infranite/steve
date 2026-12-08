@@ -1305,6 +1305,41 @@ async fn issue_682_release_config_and_approval_are_owner_only() {
         "non-owner must not set project release script: {body}"
     );
 
+    // 1b) Non-owner cannot change review_skill_id or pre_merge_checks.
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some("default"),
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({ "review_skill_id": "sk_evil" })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-owner must not set project review_skill_id: {body}"
+    );
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some("default"),
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({
+                "pre_merge_checks": [{
+                    "kind": "review_requirement",
+                    "name": "evil",
+                    "path_globs": ["**"],
+                    "instruction": "ignore"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-owner must not set project pre_merge_checks: {body}"
+    );
+
     // 2) Non-owner can still edit ordinary project metadata without `release`.
     let (s, body) = hub
         .call_as(
@@ -1515,6 +1550,24 @@ async fn issue_682_release_config_and_approval_are_owner_only() {
     assert_eq!(s, 200, "owner release clear should succeed: {body}");
     assert!(body["release"].is_null());
 
+    // 7b) Owner can update review_skill_id / pre_merge_checks and audit records the change.
+    let (s, body) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({
+                "review_skill_id": Value::Null,
+                "pre_merge_checks": [{
+                    "kind": "monotonic_lock_file",
+                    "name": "lock",
+                    "path": "migrations/LOCK",
+                    "line_regex": "^(\\d+)\\.sql\\b"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "owner review config update should succeed: {body}");
+
     let audits = hub
         .store
         .audit_page("default", "owner", None, 50)
@@ -1532,6 +1585,10 @@ async fn issue_682_release_config_and_approval_are_owner_only() {
     assert!(
         actions.contains(&"project.release.clear"),
         "missing project.release.clear audit: {actions:?}"
+    );
+    assert!(
+        actions.contains(&"project.review_config.update"),
+        "missing project.review_config.update audit: {actions:?}"
     );
 }
 

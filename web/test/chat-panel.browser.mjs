@@ -132,6 +132,7 @@ try {
       await page.locator("[data-jump-latest]").click()
       await page.locator("[data-rail-toggle]").click()
       await page.locator('[data-chat-right-panel="today"]').waitFor()
+      await page.locator('[data-chat-todos-group-toggle="running"]').click()
       await page.locator('[data-chat-todo-row="item:ST-2"]').click()
       await page.locator('[data-chat-right-panel="overview"]').waitFor()
       await page.locator('[data-chat-right-open-detail]').click()

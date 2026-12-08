@@ -47,6 +47,11 @@ pub enum CoreError {
     Msg(String),
     #[error("release.maintainer_workflow_required")]
     MaintainerWorkflowRequired,
+    #[error("delegated approval red-line blocked ({rule_code}): {reason}")]
+    DelegatedRedLineBlocked {
+        rule_code: &'static str,
+        reason: String,
+    },
     #[error("{0}")]
     Handoff(HandoffError),
     #[error("{0}")]
@@ -61,6 +66,9 @@ pub enum CoreError {
     Contract(#[from] steve_types::Error),
     #[error(transparent)]
     Store(#[from] steve_store::StoreError),
+    /// Adding an item blocking dependency would form a cycle.
+    #[error("{}", steve_i18n::t!("core.item.dep_cycle"))]
+    DepCycle,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

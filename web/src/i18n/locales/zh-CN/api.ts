@@ -130,6 +130,7 @@ export default {
     cal: "日程",
     im: "IM",
     github: "GitHub",
+    changeRequest: "PR 评审",
     webhook: "告警",
     time: "定时",
     item: "事项",

@@ -421,6 +421,7 @@ mod tests {
             required_specialties: vec!["release evidence".into()],
             excluded_bots: vec![],
             project: Some(None),
+            branch: None,
             source: None,
             parent: None,
             tag_ids: vec![],

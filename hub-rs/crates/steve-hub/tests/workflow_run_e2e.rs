@@ -736,6 +736,7 @@ impl Env {
                 cwd: self.dir.path().to_string_lossy().into(),
                 title: "Coordinator".into(),
                 token: format!("tok-{}", item.id),
+                ..Default::default()
             })
             .unwrap();
         self.store
@@ -4746,6 +4747,7 @@ async fn rework_05_reviewer_exclusion_no_reviewer_left_assign_reassign_dispatch_
             cwd: env.dir.path().to_string_lossy().into(),
             title: "Parent on coder".into(),
             token: "tok-third".into(),
+            ..Default::default()
         })
         .unwrap();
     env.store
@@ -4830,6 +4832,7 @@ async fn rework_06_verbatim_protocol_example_runs_end_to_end() {
             required_specialties: vec![],
             excluded_bots: vec![],
             project: Some(None),
+            branch: None,
             source: None,
             parent: None,
             tag_ids: vec![tag],

@@ -329,8 +329,14 @@ pub fn router(state: AppState) -> Router {
         .route("/repos/{o}/{r}/pulls/{n}", get(get_pull))
         .route("/repos/{o}/{r}/compare/{range}", get(get_compare))
         .route("/repos/{o}/{r}/pulls/{n}/merge", put(merge_pull))
+        .route(
+            "/repos/{o}/{r}/pulls/{n}/update-branch",
+            put(update_pull_branch),
+        )
         .route("/repos/{o}/{r}/git/refs/heads/{*b}", delete(delete_ref))
         .route("/repos/{o}/{r}/git/ref/heads/{*b}", get(get_ref))
+        .route("/repos/{o}/{r}/git/commits/{sha}", get(get_git_commit))
+        .route("/repos/{o}/{r}/git/trees/{sha}", get(get_git_tree))
         .route("/repos/{o}/{r}/issues", get(list_issues).post(create_issue))
         .route("/repos/{o}/{r}/issues/{n}", get(get_issue))
         .route("/repos/{o}/{r}/issues/{n}/timeline", get(issue_timeline))
@@ -529,11 +535,21 @@ async fn list_branches(
 async fn get_branch(
     State(s): State<AppState>,
     h: HeaderMap,
+    uri: axum::http::Uri,
     Path((o, r, b)): Path<(String, String, String)>,
 ) -> R {
     let w = s.lock();
     let p = principal(&s, &w, &h)?;
     let full = repo(&w, &p, &o, &r)?.full_name();
+    let raw_tail = uri
+        .path()
+        .strip_prefix(&format!("/repos/{o}/{r}/branches/"))
+        .unwrap_or(&b);
+    if let Some(prefix_branch) = raw_tail.strip_suffix("/protection")
+        && w.branches(&full).contains_key(prefix_branch)
+    {
+        return ok(200, json!({}));
+    }
     let sha = w
         .branches(&full)
         .get(&b)
@@ -633,6 +649,44 @@ async fn delete_ref(
     no_content()
 }
 
+async fn get_git_commit(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path((o, r, sha)): Path<(String, String, String)>,
+) -> R {
+    let w = s.lock();
+    let p = principal(&s, &w, &h)?;
+    let full = repo(&w, &p, &o, &r)?.full_name();
+    if !w.bare.contains(&full) {
+        return Err(ApiError::not_found());
+    }
+    let path = super::git::bare_path(&w.git_root, &full);
+    let tree_sha = super::git::commit_tree(&path, &sha).map_err(|_| ApiError::not_found())?;
+    ok(200, json!({"sha": sha, "tree": {"sha": tree_sha}}))
+}
+
+async fn get_git_tree(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path((o, r, sha)): Path<(String, String, String)>,
+) -> R {
+    let w = s.lock();
+    let p = principal(&s, &w, &h)?;
+    let full = repo(&w, &p, &o, &r)?.full_name();
+    if !w.bare.contains(&full) {
+        return Err(ApiError::not_found());
+    }
+    let path = super::git::bare_path(&w.git_root, &full);
+    let entries = super::git::tree_entries(&path, &sha).map_err(|_| ApiError::not_found())?;
+    let tree: Vec<Value> = entries
+        .into_iter()
+        .map(
+            |(mode, kind, sha, path)| json!({"mode": mode, "type": kind, "sha": sha, "path": path}),
+        )
+        .collect();
+    ok(200, json!({"sha": sha, "truncated": false, "tree": tree}))
+}
+
 // ---- Pull requests --------------------------------------------------------
 
 fn find_pull<'a>(w: &'a World, full: &str, n: u64) -> Result<&'a Pull, ApiError> {
@@ -696,12 +750,86 @@ async fn get_compare(
 ) -> R {
     let w = s.lock();
     let p = principal(&s, &w, &h)?;
+    let rp = repo(&w, &p, &o, &r)?;
+    let full = rp.full_name();
+    if let Some(comparison) = w.comparisons.get(&(full.clone(), range.clone())) {
+        return ok(200, comparison.clone());
+    }
+    if let Some((base, head)) = range.split_once("...")
+        && base == rp.default_branch
+        && (w
+            .pulls
+            .iter()
+            .any(|pr| pr.repo == full && (pr.head_sha == head || pr.head_ref == head))
+            || rp.branches.contains_key(head)
+            || rp.branches.values().any(|s| s == head))
+    {
+        return ok(
+            200,
+            json!({
+                "behind_by": 0,
+                "ahead_by": 1,
+                "status": "ahead",
+                "files": [],
+            }),
+        );
+    }
+    Err(ApiError::not_found())
+}
+
+async fn update_pull_branch(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path((o, r, n)): Path<(String, String, u64)>,
+    body: Option<axum::Json<Value>>,
+) -> R {
+    let body = body.map(|b| b.0).unwrap_or(Value::Null);
+    let mut w = s.lock();
+    let p = principal(&s, &w, &h)?;
     let full = repo(&w, &p, &o, &r)?.full_name();
-    let comparison = w
+    let pull = find_pull(&w, &full, n)?.clone();
+    if pull.state != "open" || pull.merged {
+        return Err(ApiError::new(422, "Pull Request is not open"));
+    }
+    if let Some(expected) = body["expected_head_sha"].as_str()
+        && expected != pull.head_sha
+    {
+        return Err(ApiError::new(422, "expected head sha does not match"));
+    }
+    let id = w.id();
+    let new_sha = fake_sha(&format!("{full}:update:{n}:{}:{id}", pull.head_sha));
+    let now = super::time::now();
+    let prev_files = w
         .comparisons
-        .get(&(full, range))
-        .ok_or_else(ApiError::not_found)?;
-    ok(200, comparison.clone())
+        .get(&(
+            full.clone(),
+            format!("{}...{}", pull.base_ref, pull.head_sha),
+        ))
+        .and_then(|c| c.get("files").cloned())
+        .unwrap_or_else(|| json!([]));
+    if let Some(x) = w.pulls.iter_mut().find(|x| x.repo == full && x.number == n) {
+        x.head_sha = new_sha.clone();
+        x.updated = now;
+    }
+    if let Some(rp) = w.repos.get_mut(&full) {
+        rp.branches.insert(pull.head_ref.clone(), new_sha.clone());
+    }
+    w.comparisons.insert(
+        (full.clone(), format!("{}...{new_sha}", pull.base_ref)),
+        json!({
+            "behind_by": 0,
+            "ahead_by": 1,
+            "status": "ahead",
+            "files": prev_files,
+        }),
+    );
+    ok(
+        202,
+        json!({
+            "message": "Updating pull request branch.",
+            "head_sha": new_sha,
+        }),
+    )
 }
 
 async fn create_pull(
@@ -772,6 +900,8 @@ async fn create_pull(
         base_ref: base,
         base_sha,
         user,
+        author_association: "NONE".into(),
+        head_repo_id: None,
         mergeable_state: "clean".into(),
         merge_commit_sha: None,
         created: t,
@@ -1064,11 +1194,17 @@ async fn check_runs(
 ) -> R {
     let w = s.lock();
     let p = principal(&s, &w, &h)?;
-    let full = repo(&w, &p, &o, &r)?.full_name();
+    let rp = repo(&w, &p, &o, &r)?;
+    let full = rp.full_name();
+    let resolved_sha = rp
+        .branches
+        .get(&sha)
+        .cloned()
+        .unwrap_or_else(|| sha.clone());
     let items = w
         .check_runs
         .iter()
-        .filter(|c| c.repo == full && c.head_sha == sha)
+        .filter(|c| c.repo == full && c.head_sha == resolved_sha)
         .filter(|c| q.get("check_name").is_none_or(|n| *n == c.name))
         .filter(|c| q.get("status").is_none_or(|st| *st == c.status))
         .map(|c| w.check_run_json(c))
@@ -1110,12 +1246,17 @@ async fn combined_status(
     let p = principal(&s, &w, &h)?;
     let rp = repo(&w, &p, &o, &r)?;
     let full = rp.full_name();
+    let resolved_sha = rp
+        .branches
+        .get(&sha)
+        .cloned()
+        .unwrap_or_else(|| sha.clone());
     // Latest status per context.
     let mut latest: Vec<&super::model::CommitStatus> = Vec::new();
     for st in w
         .statuses
         .iter()
-        .filter(|st| st.repo == full && st.sha == sha)
+        .filter(|st| st.repo == full && st.sha == resolved_sha)
         .rev()
     {
         if !latest.iter().any(|x| x.context == st.context) {
@@ -1134,7 +1275,7 @@ async fn combined_status(
     };
     ok(
         200,
-        json!({"state": state, "sha": sha, "total_count": latest.len(),
+        json!({"state": state, "sha": resolved_sha, "total_count": latest.len(),
                "statuses": latest.iter().map(|x| w.status_json(x)).collect::<Vec<_>>(),
                "repository": w.repo_json(rp),
                "commit_url": w.api(&format!("/repos/{full}/commits/{sha}")),
@@ -1217,9 +1358,15 @@ async fn get_contents(
         .or_else(|| repo_obj.branches.get(&repo_obj.default_branch).cloned())
         .ok_or_else(ApiError::not_found)?;
     let clean_path = path.trim_start_matches('/').to_owned();
+    let branch_sha = repo_obj.branches.get(&git_ref).cloned();
     let raw = w
         .repo_files
-        .get(&(full, git_ref, clean_path.clone()))
+        .get(&(full.clone(), git_ref, clean_path.clone()))
+        .or_else(|| {
+            branch_sha
+                .as_ref()
+                .and_then(|sha| w.repo_files.get(&(full, sha.clone(), clean_path.clone())))
+        })
         .ok_or_else(ApiError::not_found)?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
     let mut wrapped = String::with_capacity(encoded.len() + encoded.len() / 60 + 2);

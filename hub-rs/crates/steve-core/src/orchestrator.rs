@@ -144,6 +144,8 @@ pub struct CreateItem {
     pub excluded_bots: Vec<String>,
     /// `None`: not given (the bot's default project); `Some(None)`: explicitly no project.
     pub project: Option<Option<String>>,
+    /// Optional git branch to reuse or bind on the item's worktree (e.g., existing PR branch for rework).
+    pub branch: Option<String>,
     /// `[label, kind]`, e.g. `["对话", ItemSourceKind::Chat]`; `None` keeps `["对话", ItemSourceKind::Chat]`.
     pub source: Option<(String, steve_types::ItemSourceKind)>,
     pub parent: Option<Parent>,
@@ -192,6 +194,7 @@ impl CreateItem {
             required_specialties: Vec::new(),
             excluded_bots: Vec::new(),
             project: None,
+            branch: None,
             source: None,
             parent: None,
             tag_ids: Vec::new(),
@@ -223,6 +226,7 @@ pub(crate) struct MaterializeItemSpec {
     pub required_specialties: Vec<String>,
     pub excluded_bots: Vec<String>,
     pub project: Option<Option<String>>,
+    pub branch: Option<String>,
     pub source: Option<(String, steve_types::ItemSourceKind)>,
     pub parent: Option<Parent>,
     pub tag_ids: Vec<String>,
@@ -348,6 +352,10 @@ pub(crate) fn decides_on_result(kind: &str, subject_type: &str, choice: &str) ->
     match kind {
         "accept" => true,
         "approve" => subject_type == "release",
+        "ask" => {
+            subject_type == steve_types::UNPUSHED_COMMITS
+                && choice == steve_types::UnpushedCommitsChoice::Discard.as_str()
+        }
         "fail" => !matches!(choice, "continue" | "look" | "tosteve"),
         _ => false,
     }
@@ -420,7 +428,8 @@ pub(crate) fn validate_decision_choice(d: &Decision, choice: &str) -> Result<()>
     if (d.kind != "ask"
         || d.subject_type == steve_types::NO_EXECUTOR
         || d.subject_type == steve_types::HEALTH_ALERT
-        || d.subject_type == crate::workflow_run::WF_RUN_SUBJECT)
+        || d.subject_type == crate::workflow_run::WF_RUN_SUBJECT
+        || d.subject_type == steve_types::UNPUSHED_COMMITS)
         && !d.options.is_empty()
         && !d.options.iter().any(|option| {
             let code = if d.subject_type == "tool_call" {
@@ -566,6 +575,7 @@ impl Core {
             required_specialties: Vec::new(),
             excluded_bots: Vec::new(),
             project: req.project.clone().map(Some),
+            branch: None,
             source: Some(("定时整理".into(), steve_types::ItemSourceKind::DigestParent)),
             parent: None,
             tag_ids: req.tag_ids.clone(),
@@ -675,6 +685,7 @@ impl Core {
                 required_specialties: Vec::new(),
                 excluded_bots: Vec::new(),
                 project: req.project.clone().map(Some),
+                branch: None,
                 source: Some(("整理批次".into(), steve_types::ItemSourceKind::DigestBatch)),
                 parent: Some(Parent {
                     item: Some(Some(parent_id.clone())),
@@ -1039,6 +1050,7 @@ impl Core {
                 | steve_types::NO_EXECUTOR
                 | steve_types::HEALTH_ALERT
                 | crate::workflow_run::WF_RUN_SUBJECT
+                | steve_types::UNPUSHED_COMMITS
                 | steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
                 | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT
         ) && !self
@@ -1130,6 +1142,7 @@ impl Core {
                 | steve_types::HEALTH_ALERT
                 | steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
                 | crate::workflow_run::WF_RUN_SUBJECT
+                | steve_types::UNPUSHED_COMMITS
         ) && self
             .modules()
             .is_none_or(|m| !m.registry.handles_decision(&d.subject_type))
@@ -1170,6 +1183,39 @@ impl Core {
                 && row.decision_id.as_deref() == Some(d.id.as_str())
                 && matches!(row.status.as_str(), "failed" | "unknown")
         }))
+    }
+
+    /// Opens an owner decision card on behalf of an automated flow escalation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_flow_escalation_decision(
+        &self,
+        ws: &str,
+        subject_type: &str,
+        subject_id: &str,
+        item_id: Option<&str>,
+        question: &str,
+        draft: &str,
+        options: Vec<String>,
+    ) -> Result<String> {
+        let store = self.store().store().clone();
+        let d = store.write(|w| {
+            steve_store::DecisionRows(w).open(&steve_store::NewDecision {
+                workspace_id: ws.into(),
+                kind: "ask".into(),
+                subject_type: subject_type.into(),
+                subject_id: subject_id.into(),
+                item_id: item_id.map(str::to_string),
+                session_id: None,
+                question: question.into(),
+                draft: Some(draft.into()),
+                options: Some(options),
+                requested_by: "steve".into(),
+                question_template: None,
+                source: Some(steve_store::DecisionSource::Record),
+                wait: None,
+            })
+        })?;
+        Ok(d.id)
     }
 
     /// Settles an open owner decision on behalf of「替我审批」using the dedicated system actor,
@@ -2342,15 +2388,33 @@ impl Tx<'_> {
             }
             lines.push("If the work belongs to one of them, do not search the disk for code: use steve_ask to ask the user to attach it, with the project names as options (and “不需要”). When the user picks one, Steve moves the item into that project and a new session continues there.".into());
         }
+        let integration_base: Option<String> = p
+            .as_ref()
+            .and_then(|proj| proj.default_branch.as_deref())
+            .map(|raw| {
+                raw.chars()
+                    .filter(|ch| !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}'))
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(steve_types::MAX_GIT_BRANCH_NAME_LEN)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
         lines.push(format!(
             "Working directory: {}{}.",
             s.cwd,
             item.branch
                 .as_deref()
                 .filter(|b| !b.is_empty())
-                .map(|b| format!(
-                    " (git worktree on branch {b}; commit your work there, do not touch main)"
-                ))
+                .map(|b| match integration_base.as_deref() {
+                    Some(base) => format!(
+                        " (git worktree on branch {b} branched from origin/{base}; commit your work there, do not touch {base})"
+                    ),
+                    None => format!(
+                        " (git worktree on branch {b}; commit your work there, do not touch main)"
+                    ),
+                })
                 .unwrap_or_default()
         ));
         let outputs = if s.device_id == "hub" || s.device_id == "local" {
@@ -2814,12 +2878,19 @@ impl Tx<'_> {
                 origin: spec.origin.clone(),
             },
         )?;
-        if spec.accept_auto
+        let branch_patch = spec
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(str::to_owned);
+        if (spec.accept_auto || branch_patch.is_some())
             && let Some(patched) = steve_store::item_patch_in(
                 w,
                 &item.id,
                 &steve_store::ItemPatch {
-                    accept_mode: Some(Some("auto".into())),
+                    accept_mode: spec.accept_auto.then(|| Some("auto".into())),
+                    branch: branch_patch.map(Some),
                     ..Default::default()
                 },
             )?
@@ -2964,6 +3035,7 @@ impl Tx<'_> {
                 required_specialties: spec.required_specialties.clone(),
                 excluded_bots: spec.excluded_bots.clone(),
                 project: Some(mat.item.project_id.clone()),
+                branch: spec.branch.clone(),
                 source: spec.source.clone(),
                 parent: spec.parent.clone(),
                 tag_ids: spec.tag_ids.clone(),
@@ -3031,6 +3103,7 @@ impl Tx<'_> {
             required_specialties: n.required_specialties,
             excluded_bots: n.excluded_bots,
             project: n.project,
+            branch: n.branch,
             source: n.source,
             parent: n.parent,
             tag_ids: n.tag_ids,
@@ -4162,6 +4235,7 @@ impl Tx<'_> {
         let s = self.db().session_create(&NewSession {
             workspace_id: item.workspace_id.clone(),
             item_id: Some(item_id.into()),
+            cycle: item.cycle,
             bot_id: Some(bot.id.clone()),
             harness: choice.harness,
             model: choice.model,
@@ -4690,6 +4764,7 @@ impl Tx<'_> {
                 s,
                 &item,
                 summary,
+                result,
                 outputs,
                 checks,
                 unfinished,
@@ -4704,12 +4779,23 @@ impl Tx<'_> {
         s: &Session,
         item: &Item,
         summary: &str,
+        result: Option<&Value>,
         outputs: &[Output],
         checks: &[Check],
         unfinished: &[String],
         design_report: Option<(String, i64)>,
     ) -> Result<()> {
         let item_id = item.id.as_str();
+        self.db().store().write(|w| {
+            steve_store::item_delivery::record_payload(
+                w,
+                item_id,
+                item.cycle,
+                summary,
+                result,
+                crate::util::now(),
+            )
+        })?;
         /* a new delivery also replaces an older one still waiting for acceptance */
         supersede(
             self.db(),
@@ -4825,8 +4911,15 @@ impl Tx<'_> {
         let missing_proof = self.proof_missing(item, checks)?.is_some();
         let clean_for_auto =
             !has_failed_check && !missing_proof && left.is_empty() && unfinished.is_empty();
+        let branch_guard = if policy == crate::cycle::ClosePolicy::Waived {
+            crate::unpushed_guard::BranchDeliveryGuard::NotApplicable
+        } else {
+            self.branch_delivery_guard(item)?
+        };
         if policy == crate::cycle::ClosePolicy::Waived
-            || (policy == crate::cycle::ClosePolicy::Automatic && clean_for_auto)
+            || (policy == crate::cycle::ClosePolicy::Automatic
+                && clean_for_auto
+                && !branch_guard.is_blocked())
         {
             let flow_msg_id = flow_quiet(
                 self.db(),
@@ -4872,15 +4965,82 @@ impl Tx<'_> {
             }
             return Ok(());
         }
+        let has_open_pr_card = if branch_guard.is_blocked() {
+            self.has_open_gh_pr_open_decision(item)?
+        } else {
+            false
+        };
         if policy == crate::cycle::ClosePolicy::Automatic {
-            self.db().timeline_add(
-                item_id,
-                "steve",
-                "sys",
-                "自动验收转人工确认：有没通过的检查或没做完的步骤，请确认",
-                None,
-            )?;
+            if clean_for_auto && branch_guard.is_blocked() {
+                metrics::counter!(
+                    "steve_auto_accept_blocked_total",
+                    "reason" => branch_guard.reason_label()
+                )
+                .increment(1);
+                if matches!(
+                    branch_guard,
+                    crate::unpushed_guard::BranchDeliveryGuard::UnpushedWithoutPr(_)
+                        | crate::unpushed_guard::BranchDeliveryGuard::UnpushedAheadOfPr { .. }
+                ) && !has_open_pr_card
+                {
+                    let summary_info = branch_guard.summary().expect("unpushed summary");
+                    let tl_line = format!(
+                        "自动验收已阻止：分支 {} 有 {} 个未推送提交且无对应 PR，请决定是否开 PR 或放弃",
+                        summary_info.branch, summary_info.unpushed_commits
+                    );
+                    self.db()
+                        .timeline_add(item_id, "steve", "sys", &tl_line, None)?;
+                    self.invalidate_delivery(
+                        item_id,
+                        crate::cycle::void::REDELIVER,
+                        "有新的交付，上一次交付作废",
+                    )?;
+                    self.mark(&s.id, Mark::Asked);
+                    let d = self.open_unpushed_commits_decision(
+                        item,
+                        Some(&s.id),
+                        &Self::by(s),
+                        shown_summary,
+                        &branch_guard,
+                    )?;
+                    self.mark_deliver(&item.workspace_id, item_id, &Self::by(s), Some(&d.id));
+                    flow_quiet(
+                        self.db(),
+                        item_id,
+                        Update {
+                            kind: "deliver",
+                            text: back,
+                            decision: Some(d.id),
+                            full,
+                            ..Default::default()
+                        },
+                    );
+                    return Ok(());
+                }
+                let tl_line = match &branch_guard {
+                    crate::unpushed_guard::BranchDeliveryGuard::VerificationUnavailable {
+                        branch,
+                        reason,
+                    } => format!(
+                        "自动验收转人工确认：无法验证分支 {branch} 的推送/PR 状态（{reason}），请人工确认"
+                    ),
+                    _ => "自动验收转人工确认：已有待审批的开 PR 卡片，请确认".into(),
+                };
+                self.db()
+                    .timeline_add(item_id, "steve", "sys", &tl_line, None)?;
+            } else {
+                self.db().timeline_add(
+                    item_id,
+                    "steve",
+                    "sys",
+                    "自动验收转人工确认：有没通过的检查或没做完的步骤，请确认",
+                    None,
+                )?;
+            }
         }
+        let branch_warning =
+            crate::unpushed_guard::format_manual_accept_warning(&branch_guard, has_open_pr_card)
+                .unwrap_or_default();
         /* a delivery waiting for acceptance before this one is void */
         self.invalidate_delivery(
             item_id,
@@ -4896,7 +5056,7 @@ impl Tx<'_> {
             session_id: Some(s.id.clone()),
             question: "做完了，请验收".into(),
             draft: Some(format!(
-                "{shown_summary}{check_text}{left}{unfinished_note}"
+                "{shown_summary}{check_text}{left}{unfinished_note}{branch_warning}"
             )),
             options: Some(vec!["pass".into(), "rework".into()]),
             requested_by: Self::by(s),
@@ -6402,11 +6562,146 @@ impl Tx<'_> {
                 }
                 return reget(self);
             }
+            ("ask", steve_types::UNPUSHED_COMMITS) => {
+                let parsed = steve_types::UnpushedCommitsChoice::parse(choice)
+                    .ok_or_else(|| steve_modules::ApiError::invalid("choice"))?;
+                let i = iid()?;
+                let item_row = self.item(&i)?;
+                let (branch, head_sha) =
+                    crate::unpushed_guard::extract_unpushed_binding(&d, item_row.branch.as_deref());
+                let db = self.db().clone();
+                match parsed {
+                    steve_types::UnpushedCommitsChoice::OpenPr => {
+                        let open_pr = if let Some(pid) = item_row.project_id.as_deref()
+                            && !branch.is_empty()
+                        {
+                            self.prs_for_item_branch(&item_row, pid, &branch)?
+                                .into_iter()
+                                .find(|p| p.state == "open")
+                        } else {
+                            None
+                        };
+                        let trimmed = text.trim();
+                        let detail = if trimmed.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" 补充说明：{trimmed}")
+                        };
+                        let prompt = if let Some(pr) = open_pr {
+                            format!(
+                                "用户选择将未推送提交推送并更新 PR #{}（{}）：请把分支 {branch} 的本地提交推送到远程，确认 PR 检查就绪后再用 steve_deliver 交付。{detail}",
+                                pr.number, pr.url
+                            )
+                        } else {
+                            format!(
+                                "用户选择开 PR 提交代码：请把分支 {branch} 推送到远程，按仓库约定创建 PR，并在 PR 创建完成后重新用 steve_deliver 交付。{detail}"
+                            )
+                        };
+                        let line = if trimmed.is_empty() {
+                            format!("决定：开 PR 提交分支 {branch}")
+                        } else {
+                            format!("决定：开 PR 提交分支 {branch}；补充：{trimmed}")
+                        };
+                        let payload = crate::unpushed_guard::resolved_payload(
+                            steve_types::UnpushedCommitsChoice::OpenPr,
+                            trimmed,
+                            &branch,
+                            &head_sha,
+                        );
+                        let wake = store.write::<_, CoreError>(|w| {
+                            settle_answer(w, &d, &cx, payload, DecisionChange::Resolve, None)?;
+                            tl(self, &i, &line)?;
+                            self.stage_conversation_reply(w, &to, &prompt)
+                        })?;
+                        self.wake_conversation(wake, &prompt)?;
+                    }
+                    steve_types::UnpushedCommitsChoice::Discard => {
+                        let reason = text.trim();
+                        if reason.is_empty() {
+                            return Err(steve_modules::ApiError::invalid(
+                                "discard requires a non-empty reason",
+                            )
+                            .into());
+                        }
+                        if !branch.is_empty() {
+                            match self.branch_delivery_guard(&item_row)? {
+                                crate::unpushed_guard::BranchDeliveryGuard::UnpushedWithoutPr(s)
+                                | crate::unpushed_guard::BranchDeliveryGuard::UnpushedAheadOfPr {
+                                    summary: s,
+                                    ..
+                                } => {
+                                    if head_sha.is_empty()
+                                        || !crate::unpushed_guard::sha_matches(
+                                            &s.head_sha,
+                                            &head_sha,
+                                        )
+                                    {
+                                        let card_sha = if head_sha.is_empty() {
+                                            "未知"
+                                        } else {
+                                            crate::unpushed_guard::short_sha(&head_sha)
+                                        };
+                                        return Err(CoreError::Status(
+                                            409,
+                                            format!(
+                                                "分支 {branch} 已有新提交（当前 {}，决策卡记录为 {card_sha}），请重新确认后再放弃",
+                                                crate::unpushed_guard::short_sha(&s.head_sha),
+                                            ),
+                                        ));
+                                    }
+                                }
+                                crate::unpushed_guard::BranchDeliveryGuard::VerificationUnavailable {
+                                    branch,
+                                    reason,
+                                } => {
+                                    return Err(CoreError::Status(
+                                        409,
+                                        format!("无法校验分支 {branch} 当前提交（{reason}），请重试"),
+                                    ));
+                                }
+                                crate::unpushed_guard::BranchDeliveryGuard::NotApplicable
+                                | crate::unpushed_guard::BranchDeliveryGuard::Clear => {}
+                            }
+                        }
+                        let line = format!("决定：放弃未推送提交（分支 {branch}）：{reason}");
+                        let close_reason = format!("放弃未推送提交：{reason}");
+                        let evidence = format!("用户确认放弃未推送提交（分支 {branch}）：{reason}");
+                        let payload = crate::unpushed_guard::resolved_payload(
+                            steve_types::UnpushedCommitsChoice::Discard,
+                            reason,
+                            &branch,
+                            &head_sha,
+                        );
+                        self.request_delivery_close_in(
+                            &i,
+                            actor,
+                            crate::cycle::ClosePolicy::Human,
+                            true,
+                            &close_reason,
+                            None,
+                            vec![evidence],
+                            |w, _| {
+                                settle_answer(w, &d, &cx, payload, DecisionChange::Resolve, None)?;
+                                write_answer_line(&db, &i, actor, &line, sid.as_deref())
+                            },
+                        )?;
+                    }
+                }
+                return reget(self);
+            }
             ("accept", _) if choice == "pass" => {
                 let i = iid()?;
                 let before = self.item(&i)?;
                 let db = self.db().clone();
                 let is_delegated = actor == steve_types::DELEGATED_APPROVAL_ACTOR;
+                if is_delegated
+                    && let Some(reason) = self.branch_delivery_guard(&before)?.blocked_reason()
+                {
+                    return Err(CoreError::DelegatedRedLineBlocked {
+                        rule_code: "unpushed_branch_without_pr",
+                        reason,
+                    });
+                }
                 let (close_policy, evidence, tl_label) = if is_delegated {
                     (
                         crate::cycle::ClosePolicy::Delegated,
@@ -6738,6 +7033,7 @@ impl Tx<'_> {
                                     required_specialties: Vec::new(),
                                     excluded_bots: Vec::new(),
                                     project: Some(before.project_id.clone()),
+                                    branch: None,
                                     source: None,
                                     parent: None,
                                     tag_ids: Vec::new(),
@@ -7206,6 +7502,7 @@ impl Tx<'_> {
                         row.candidate.project_id.clone(),
                         row.candidate.explicit_no_project,
                     ),
+                    branch: None,
                     source: Some(row.candidate.source.clone()),
                     parent: None,
                     tag_ids: row.candidate.tags.clone(),
@@ -9080,6 +9377,7 @@ impl Tx<'_> {
             required_specialties: vec![],
             excluded_bots: vec![],
             project: Some(parent.as_ref().and_then(|p| p.project_id.clone())),
+            branch: None,
             source: Some(("派生".into(), steve_types::ItemSourceKind::Fork)),
             parent: Some(Parent {
                 item: Some(s.item_id.clone()),

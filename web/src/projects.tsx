@@ -3,8 +3,13 @@ import { excludeFoldedDigestChildren } from "@/items-hierarchy"
 import { useViewKinds } from "@/data/sync"
 /* 工作空间与项目：工作空间是数据边界，切换后所有页面只显示这个空间的内容；一个工作空间管理多个项目，每个项目一个独立目录 */
 import { api, type CloneProgress, type RBrowse, type RNode, type RProject } from "@/api"
+import { capsApi } from "@/api/caps"
 import { kb, type ProjectProposal } from "@/api/knowledge"
+import { Button as AffectButton } from "@/components/affect/button-clean"
 import { SegmentedControl } from "@/components/affect/segmented-control-clean"
+import { Select as AffectSelect } from "@/components/affect/select-clean"
+import { TextField as AffectTextField } from "@/components/affect/text-field-clean"
+import type { PreMergeCheckRule } from "@/gen"
 import { stats, statsSeed } from "@/api/stats"
 import type { GhOverview } from "@/api/github"
 import { Button } from "@/components/ui/button"
@@ -23,7 +28,7 @@ import { useHubQuery } from "@/data/use-hub-query"
 import { errMsg } from "@/knowledge/fields"
 import { MetaLink } from "@/knowledge/origin"
 import { fmtMs, fmtN, fmtPct, fmtUsd } from "@/stats/format"
-import { botName, closedSt, kindOf, newProject, newWorkspace, patchProject, refresh, st, tm, toast, type Item } from "@/store"
+import { botName, closedSt, isWorkspaceOwner, kindOf, newProject, newWorkspace, patchProject, refresh, st, tm, toast, type Item } from "@/store"
 import { Blank, BotName, Card, closeSheet, DiscChevron, DISC_TRIGGER, Empty, Fact, Figure, go, Group, Loading, Meta, openSheet, Page, Panel, Pill, Row, Section, Segmented } from "@/ui"
 import { itemShowsPlan, ItemRowExport as ItemRow, Select } from "@/view-shared"
 import { cn } from "cn"
@@ -232,6 +237,13 @@ function Where({ p, gh, ghError, onSettings }: Parts & { onSettings: () => void 
     git && gh && (repo
       ? <Fact key="gh" label="GitHub" testId="github" onClick={() => go("#/settings/connections/github/" + repo.id)}>{repo.full_name}<Meta className="mt-0.5"><Health r={repo} /><span>{t("github:shared.openPrs", { count: repo.open_prs })}</span></Meta></Fact>
       : <Fact key="gh" label="GitHub" testId="github" onClick={onSettings}><span className="text-muted-foreground">{t("pages:projects.ghNone")}</span></Fact>),
+    git && (
+      <Fact key="integration-branch" label={t("pages:projects.integrationBranch")} testId="integration-branch" onClick={onSettings}>
+        {p.default_branch
+          ? <span className={code}>{p.default_branch}</span>
+          : <span className="text-muted-foreground">{repo ? t("pages:projects.integrationBranchRepoDefault", { branch: repo.default_branch }) : t("pages:projects.integrationBranchRepoDefaultUnlinked")}</span>}
+      </Fact>
+    ),
     <Fact key="ship" label={t("pages:projects.release")} testId="ship">
       {cmd ?? <span className="text-muted-foreground">{t("pages:projects.releaseNone")}</span>}
     </Fact>,
@@ -243,11 +255,207 @@ function Where({ p, gh, ghError, onSettings }: Parts & { onSettings: () => void 
   )
 }
 
+function PreMergeChecksEditor({ p }: { p: RProject }) {
+  const t = useT()
+  const rules = p.pre_merge_checks ?? []
+  const canEdit = st.owner
+  const [adding, setAdding] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [kind, setKind] = useState<"monotonic_lock_file" | "review_requirement">("monotonic_lock_file")
+  const [name, setName] = useState("")
+  const [path, setPath] = useState("")
+  const [regex, setRegex] = useState("")
+  const [globs, setGlobs] = useState("")
+  const [instruction, setInstruction] = useState("")
+  const [err, setErr] = useState("")
+  const resetForm = () => {
+    setAdding(false); setName(""); setPath(""); setRegex(""); setGlobs(""); setInstruction(""); setErr("")
+  }
+  const saveRule = async () => {
+    if (!canEdit || saving) return
+    const ruleName = name.trim()
+    if (!ruleName) { setErr(t("pages:projects.preMergeInvalid")); return }
+    let rule: PreMergeCheckRule
+    if (kind === "monotonic_lock_file") {
+      const rulePath = path.trim(), ruleRegex = regex.trim()
+      if (!rulePath || !ruleRegex) { setErr(t("pages:projects.preMergeInvalid")); return }
+      rule = { kind: "monotonic_lock_file", name: ruleName, path: rulePath, line_regex: ruleRegex }
+    } else {
+      const ruleInstruction = instruction.trim()
+      if (!ruleInstruction) { setErr(t("pages:projects.preMergeInvalid")); return }
+      const path_globs = globs.split(",").map((g) => g.trim()).filter(Boolean)
+      rule = { kind: "review_requirement", name: ruleName, path_globs, instruction: ruleInstruction }
+    }
+    setSaving(true); setErr("")
+    try {
+      await api.patchProject(p.id, { pre_merge_checks: [...rules, rule] })
+      await refresh()
+      toast(t("common:state.saved"))
+      resetForm()
+    } catch (e) {
+      setErr(errMsg(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+  const removeRule = async (idx: number) => {
+    if (!canEdit || saving) return
+    setSaving(true); setErr("")
+    try {
+      await api.patchProject(p.id, { pre_merge_checks: rules.filter((_, j) => j !== idx) })
+      await refresh()
+      toast(t("common:state.saved"))
+    } catch (e) {
+      setErr(errMsg(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <Section label={t("pages:projects.preMergeTitle")} note={t("pages:projects.preMergeSub")} data-proj-pre-merge>
+      <Panel>
+        {rules.length === 0 && !adding && (
+          <div className="px-3 py-2.5 type-footnote text-muted-foreground">{t("pages:projects.preMergeEmpty")}</div>
+        )}
+        {rules.map((rule, idx) => (
+          <Row
+            key={rule.kind + ":" + rule.name + ":" + idx}
+            title={rule.name}
+            sub={
+              rule.kind === "monotonic_lock_file"
+                ? `${t("pages:projects.preMergeKindLock")} · ${rule.path} · ${rule.line_regex}`
+                : `${t("pages:projects.preMergeKindReview")} · ${rule.path_globs.join(", ") || "*"}`
+            }
+            data-proj-pre-merge-rule={idx}
+          >
+            <AffectButton
+              size="sm"
+              variant="ghost"
+              disabled={!canEdit || saving}
+              aria-label={t("pages:projects.preMergeRemove")}
+              data-proj-pre-merge-remove={idx}
+              onClick={() => void removeRule(idx)}
+            >
+              {t("pages:projects.preMergeRemove")}
+            </AffectButton>
+          </Row>
+        ))}
+        <div className="px-3 py-2.5">
+          {!adding && err && <div role="alert" className="mb-2 type-footnote text-destructive">{err}</div>}
+          {!adding ? (
+            <AffectButton size="sm" variant="ghost" disabled={!canEdit || saving} icon={<PlusIcon className="size-3.5" />} onClick={() => setAdding(true)} data-proj-pre-merge-add-toggle>
+              {t("pages:projects.preMergeAdd")}
+            </AffectButton>
+          ) : (
+            <div className="flex flex-col gap-3" data-proj-pre-merge-form>
+              <SegmentedControl
+                size="sm"
+                value={kind}
+                onChange={(v) => { setKind(v); setErr("") }}
+                options={[
+                  { value: "monotonic_lock_file", label: t("pages:projects.preMergeKindLock") },
+                  { value: "review_requirement", label: t("pages:projects.preMergeKindReview") },
+                ]}
+              />
+              <AffectTextField
+                size="sm"
+                label={t("pages:projects.preMergeName")}
+                placeholder={t("pages:projects.preMergeNamePh")}
+                value={name}
+                onChange={(e) => { setName(e.target.value); setErr("") }}
+                data-proj-pre-merge-name
+              />
+              {kind === "monotonic_lock_file" ? (
+                <>
+                  <AffectTextField
+                    size="sm"
+                    label={t("pages:projects.preMergePath")}
+                    placeholder={t("pages:projects.preMergePathPh")}
+                    value={path}
+                    onChange={(e) => { setPath(e.target.value); setErr("") }}
+                    data-proj-pre-merge-path
+                  />
+                  <AffectTextField
+                    size="sm"
+                    label={t("pages:projects.preMergeRegex")}
+                    placeholder={t("pages:projects.preMergeRegexPh")}
+                    value={regex}
+                    onChange={(e) => { setRegex(e.target.value); setErr("") }}
+                    data-proj-pre-merge-regex
+                  />
+                </>
+              ) : (
+                <>
+                  <AffectTextField
+                    size="sm"
+                    label={t("pages:projects.preMergeGlobs")}
+                    placeholder={t("pages:projects.preMergeGlobsPh")}
+                    value={globs}
+                    onChange={(e) => { setGlobs(e.target.value); setErr("") }}
+                    data-proj-pre-merge-globs
+                  />
+                  <AffectTextField
+                    size="sm"
+                    label={t("pages:projects.preMergeInstruction")}
+                    placeholder={t("pages:projects.preMergeInstructionPh")}
+                    value={instruction}
+                    onChange={(e) => { setInstruction(e.target.value); setErr("") }}
+                    data-proj-pre-merge-instruction
+                  />
+                </>
+              )}
+              {err && <div role="alert" className="type-footnote text-destructive">{err}</div>}
+              <div className="flex flex-wrap gap-2">
+                <AffectButton size="sm" variant="primary" disabled={!canEdit || saving} onClick={() => void saveRule()} data-proj-pre-merge-save>
+                  {t("common:action.save")}
+                </AffectButton>
+                <AffectButton size="sm" variant="ghost" disabled={saving} onClick={resetForm}>
+                  {t("common:action.cancel")}
+                </AffectButton>
+              </div>
+            </div>
+          )}
+        </div>
+      </Panel>
+    </Section>
+  )
+}
+
 function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => void }) {
   const t = useT()
+  const wsOwner = isWorkspaceOwner()
+  const repo = gh ? projectRepo(gh, p.id) : undefined
   const [n, setN] = useState(p.name), [d, setD] = useState(p.description)
+  const skills = useHubQuery(["caps", "skills"], () => capsApi.skills.list(), { events: ["bot"], debounceMs: 300 })
+  const [branch, setBranch] = useState(p.default_branch ?? "")
+  const [branchSaving, setBranchSaving] = useState(false)
+  const [branchErr, setBranchErr] = useState("")
   useEffect(() => { setN(p.name); setD(p.description) }, [p.updated])
+  useEffect(() => { setBranch(p.default_branch ?? ""); setBranchErr("") }, [p.id, p.default_branch])
   const dirty = n.trim() !== p.name || d.trim() !== p.description
+  const skillOpts = [
+    { value: "__none__", label: t("pages:projects.reviewSkillNone") },
+    ...(skills.data ?? []).map((sk) => ({ value: sk.id, label: sk.name })),
+    ...(p.review_skill_id && !(skills.data ?? []).some((sk) => sk.id === p.review_skill_id)
+      ? [{ value: p.review_skill_id, label: p.review_skill_id }]
+      : []),
+  ]
+  const trimmedBranch = branch.trim()
+  const branchDirty = trimmedBranch !== (p.default_branch ?? "")
+  const saveBranch = async (next: string | null) => {
+    setBranchSaving(true)
+    setBranchErr("")
+    try {
+      const updated = await api.patchProject(p.id, { default_branch: next })
+      setBranch(updated.default_branch ?? "")
+      await refresh()
+      toast(t("common:state.saved"))
+    } catch (e) {
+      setBranchErr(errMsg(e))
+    } finally {
+      setBranchSaving(false)
+    }
+  }
   return (
     <div className="flex flex-col gap-8 anim-in" data-proj-settings>
       <AskSteve key={p.id} ctx={{ kind: "project", id: p.id }} placeholder={t("pages:projects.askPh")} />
@@ -263,8 +471,80 @@ function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => v
         <Panel>
           <Row title={t("pages:projects.defaultBot")} sub={t("pages:projects.defaultBotSub")}><Select align="end" testId="proj-bot" value={p.default_bot ?? "none"} onChange={(v) => patchProject(p.id, { default_bot: v === "none" ? null : v })} options={[{ v: "none", l: t("pages:projects.bySteve") }, ...Object.keys(st.bots).filter((k) => st.bots[k].on).map((k) => ({ v: k, l: <BotName k={k} /> }))]} /></Row>
           {p.kind === "git" && <Row title={t("pages:projects.worktree")} sub={t("pages:projects.worktreeSub")}><Switch checked={p.worktree} onCheckedChange={(v) => patchProject(p.id, { worktree: v })} data-proj-worktree /></Row>}
+          {p.kind === "git" && (
+            <div className="flex flex-col gap-2.5 px-3 py-3">
+              <div className="min-w-0 space-y-0.5">
+                <FieldLabel htmlFor="proj-integration-branch" className="type-body font-normal">{t("pages:projects.integrationBranch")}</FieldLabel>
+                <p className="type-footnote text-muted-foreground">{t("pages:projects.integrationBranchSub")}</p>
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <Input
+                  id="proj-integration-branch"
+                  data-proj-integration-branch
+                  disabled={!wsOwner || branchSaving}
+                  className="min-w-0 flex-1 rounded-lg font-mono text-[13px] sm:max-w-72"
+                  value={branch}
+                  onChange={(e) => { setBranch(e.target.value); if (branchErr) setBranchErr("") }}
+                  placeholder={repo ? t("pages:projects.integrationBranchPhRepo", { branch: repo.default_branch }) : t("pages:projects.integrationBranchPh")}
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    disabled={!wsOwner || branchSaving || !branchDirty}
+                    onClick={() => void saveBranch(trimmedBranch || null)}
+                    data-proj-integration-branch-save
+                  >
+                    {t("common:action.save")}
+                  </Button>
+                  {(p.default_branch != null || branch !== "") && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={!wsOwner || branchSaving}
+                      onClick={() => {
+                        if (p.default_branch != null) {
+                          void saveBranch(null)
+                        } else {
+                          setBranch("")
+                          setBranchErr("")
+                        }
+                      }}
+                      data-proj-integration-branch-clear
+                    >
+                      {t("pages:projects.integrationBranchClear")}
+                    </Button>
+                  )}
+                </div>
+              </div>
+              {!wsOwner && (
+                <p className="type-footnote text-muted-foreground" data-proj-integration-branch-owner-only>
+                  {t("pages:projects.integrationBranchOwnerOnly")}
+                </p>
+              )}
+              {branchErr && (
+                <p role="alert" data-proj-integration-branch-error className="type-footnote text-destructive">
+                  {branchErr}
+                </p>
+              )}
+            </div>
+          )}
+          {p.kind === "git" && (
+            <Row title={t("pages:projects.reviewSkill")} sub={t("pages:projects.reviewSkillSub")}>
+              <AffectSelect
+                size="sm"
+                align="end"
+                disabled={!st.owner}
+                aria-label={t("pages:projects.reviewSkill")}
+                data-proj-review-skill=""
+                value={p.review_skill_id ?? "__none__"}
+                onChange={(v) => patchProject(p.id, { review_skill_id: v === "__none__" ? null : v })}
+                options={skillOpts}
+              />
+            </Row>
+          )}
         </Panel>
       </Section>
+      {p.kind === "git" && <PreMergeChecksEditor key={`pre-merge:${p.id}`} p={p} />}
       {p.kind === "git" && <Section label="GitHub">
         {ghError ? <p role="alert" className="type-callout text-destructive">{ghError}</p> : gh ? <Panel><GitHubLine project={p.id} ov={gh} onOv={onGh} /></Panel> : <Loading />}
       </Section>}
