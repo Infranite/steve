@@ -77,15 +77,92 @@ pub fn register(r: &mut Registry) -> Slot {
     slot
 }
 
-/// The question of an agent's `steve_github_open_pr`: `在验收前开一个草稿 PR（<repo>）：<标题>`.
-/// The PR is opened as a draft exactly when the question says so (the decision has no other
-/// place for the flag, and the schema is frozen).
-pub fn agent_question(full_name: &str, title: &str, draft: bool) -> String {
-    let kind = if draft { DRAFT_ASK } else { PLAIN_ASK };
-    format!("{kind}（{full_name}）：{title}")
+/// Bounded `error_kind` labels for `steve_github_pr_open_errors_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenPrErrorKind {
+    InvalidBase,
+    UnknownBase,
+    RemoteCheckFailed,
+    SnapshotInvalid,
+    PushFailed,
+    ApiError,
 }
-const DRAFT_ASK: &str = "在验收前开一个草稿 PR";
-const PLAIN_ASK: &str = "在验收前开一个 PR";
+
+impl OpenPrErrorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidBase => "invalid_base",
+            Self::UnknownBase => "unknown_base",
+            Self::RemoteCheckFailed => "remote_check_failed",
+            Self::SnapshotInvalid => "snapshot_invalid",
+            Self::PushFailed => "push_failed",
+            Self::ApiError => "api_error",
+        }
+    }
+}
+
+pub(crate) fn record_pr_open(base_source: steve_types::PullRequestBaseSource) {
+    metrics::counter!("steve_github_pr_open_total", "base_source" => base_source.as_str())
+        .increment(1);
+}
+
+pub(crate) fn record_pr_open_error(kind: OpenPrErrorKind) {
+    metrics::counter!("steve_github_pr_open_errors_total", "error_kind" => kind.as_str())
+        .increment(1);
+}
+
+/// Percent-encode a GitHub branch path segment-by-segment so slash-namespaced branches
+/// (`release/v2`) keep `'/'` path separators while reserved bytes (`#`, `?`, `%`) are escaped.
+pub(crate) fn encode_branch_path(branch: &str) -> String {
+    branch
+        .split('/')
+        .map(encode_uri_component)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Percent-encode an arbitrary query component (including `'/'`).
+pub(crate) fn encode_query_component(raw: &str) -> String {
+    encode_uri_component(raw)
+}
+
+fn encode_uri_component(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Outcome of verifying a target branch exists on GitHub (`GET /repos/{owner}/{repo}/branches/{branch}`).
+#[derive(Debug)]
+pub(crate) enum CheckRemoteBranchError {
+    NotFound,
+    Api(GhError),
+}
+
+pub(crate) async fn check_remote_branch_exists(
+    conn: &crate::api::GhConn,
+    full_name: &str,
+    branch: &str,
+) -> Result<(), CheckRemoteBranchError> {
+    let encoded = encode_branch_path(branch);
+    match conn
+        .get(&format!("/repos/{full_name}/branches/{encoded}"))
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(GhError::Status { status: 404, .. }) => Err(CheckRemoteBranchError::NotFound),
+        Err(err) => Err(CheckRemoteBranchError::Api(err)),
+    }
+}
 
 /// What a card about a write through a PAT connection adds: it goes out as your own account.
 pub fn pat_note(login: &str) -> String {
@@ -112,6 +189,41 @@ fn title_body(d: &Decision) -> (String, String) {
         .collect();
     let body = lines.next().unwrap_or("").trim().to_string();
     (title, body)
+}
+
+/// Verifies that the currently resolved repository still matches the approval card snapshot and
+/// carries a valid target base branch from the typed decision template.
+fn verify_pr_approval_snapshot(
+    d: &Decision,
+    r: &RepoRow,
+) -> Result<(String, steve_types::PullRequestBaseSource, bool), Fail> {
+    let Some(steve_types::DecisionPrompt::OpenGithubPullRequest {
+        repo: approved_repo,
+        base,
+        base_source,
+        draft,
+        ..
+    }) = &d.question_template
+    else {
+        record_pr_open_error(OpenPrErrorKind::SnapshotInvalid);
+        return Err(Fail::definite(
+            "PR 审批记录缺少目标仓库或目标分支快照，请重新发起审批",
+        ));
+    };
+    if !r.full_name.eq_ignore_ascii_case(approved_repo) {
+        record_pr_open_error(OpenPrErrorKind::SnapshotInvalid);
+        return Err(Fail::definite(format!(
+            "项目关联仓库已从 {approved_repo} 变更为 {}，原审批不再适用，请重新发起审批",
+            r.full_name
+        )));
+    }
+    if let Err(err) = steve_types::validate_git_branch_name(base) {
+        record_pr_open_error(OpenPrErrorKind::InvalidBase);
+        return Err(Fail::definite(format!(
+            "审批记录中的目标分支 {base:?} 无效（{err}），请重新发起审批"
+        )));
+    }
+    Ok((base.clone(), *base_source, *draft))
 }
 
 /// Verifies that the currently resolved repository still matches the approval card snapshot:
@@ -536,7 +648,9 @@ impl GitHub {
                 return Err(Fail::unknown("无法读取项目的 GitHub 仓库绑定，稍后重试"));
             }
         };
+        let (base, base_source, draft) = verify_pr_approval_snapshot(d, &r)?;
         let nodes = self.git_nodes().ok_or_else(|| {
+            record_pr_open_error(OpenPrErrorKind::PushFailed);
             push::PushError::NoNodeAvailable(steve_i18n::t!("github.push.no_git_nodes")).to_string()
         })?;
         let conn = self.effect_conn(&ws, &r.connection_id)?;
@@ -547,16 +661,19 @@ impl GitHub {
                     .head_of(item_id, &branch)
                     .await
                     .ok_or_else(|| {
+                        record_pr_open_error(OpenPrErrorKind::PushFailed);
                         push::PushError::NoNodeAvailable(steve_i18n::t!("github.push.no_node_head"))
                     })
-                    .and_then(|h| h)
+                    .and_then(|h| {
+                        h.inspect_err(|_| record_pr_open_error(OpenPrErrorKind::PushFailed))
+                    })
                     .map_err(|e| e.to_string())?;
                 self.effect_intent(&d.id, &json!({"sha": head, "branch": branch}))?;
                 head
             }
         };
         let existing = if reconcile {
-            self.find_opened_pull_request(&conn, &r, &branch, &sha)
+            self.find_opened_pull_request(&conn, &r, &branch, &base, &sha)
                 .await?
         } else {
             None
@@ -564,6 +681,20 @@ impl GitHub {
         let resp = match existing {
             Some(pr) => pr,
             None => {
+                match check_remote_branch_exists(&conn, &r.full_name, &base).await {
+                    Ok(()) => {}
+                    Err(CheckRemoteBranchError::NotFound) => {
+                        record_pr_open_error(OpenPrErrorKind::UnknownBase);
+                        return Err(Fail::definite(format!(
+                            "GitHub 仓库 {} 中不存在目标分支 {base}，已取消推送，请检查分支名称或项目集成分支设置后重试",
+                            r.full_name
+                        )));
+                    }
+                    Err(CheckRemoteBranchError::Api(err)) => {
+                        record_pr_open_error(OpenPrErrorKind::RemoteCheckFailed);
+                        return Err(err.into());
+                    }
+                }
                 let token = conn.cx().access_token().await.map_err(|e| e.to_string())?;
                 let (full, git_base, b, want) = (
                     r.full_name.clone(),
@@ -573,9 +704,13 @@ impl GitHub {
                 );
                 self.mark_pull_write(d, false)?;
                 if !push::branch_ok(&b) {
+                    record_pr_open_error(OpenPrErrorKind::PushFailed);
                     return Err(push::PushError::BadBranch(b).to_string().into());
                 }
-                push::check_git_base(&git_base).map_err(|e| e.to_string())?;
+                push::check_git_base(&git_base).map_err(|e| {
+                    record_pr_open_error(OpenPrErrorKind::PushFailed);
+                    e.to_string()
+                })?;
                 let url = format!("{}/{full}.git", git_base.trim_end_matches('/'));
                 let on_node = nodes
                     .push(&push::NodePush {
@@ -592,14 +727,21 @@ impl GitHub {
                     Some(Ok(_)) => {}
                     // whether it landed is what the branch on GitHub says now; never pushed again
                     Some(Err(push::PushError::Lost)) => {
-                        self.confirm_push(&conn, &r, &branch, &sha).await?;
+                        self.confirm_push(&conn, &r, &branch, &sha)
+                            .await
+                            .inspect_err(|_| record_pr_open_error(OpenPrErrorKind::PushFailed))?;
                     }
                     // it may still land: this run's end is unknown, the next one asks again
                     Some(Err(e @ push::PushError::Running)) => {
+                        record_pr_open_error(OpenPrErrorKind::PushFailed);
                         return Err(Fail::unknown(e.to_string()));
                     }
-                    Some(Err(e)) => return Err(e.to_string().into()),
+                    Some(Err(e)) => {
+                        record_pr_open_error(OpenPrErrorKind::PushFailed);
+                        return Err(e.to_string().into());
+                    }
                     None => {
+                        record_pr_open_error(OpenPrErrorKind::PushFailed);
                         return Err(push::PushError::NoNodeAvailable(steve_i18n::t!(
                             "github.push.no_node_push"
                         ))
@@ -608,27 +750,43 @@ impl GitHub {
                     }
                 }
                 let (title, body) = title_body(d);
-                let draft = !d.question.starts_with(PLAIN_ASK);
                 self.mark_pull_write(d, true)?;
                 let opened = conn
                     .post(
                         &format!("/repos/{}/pulls", r.full_name),
-                        &json!({"title": title, "head": branch, "base": r.default_branch, "body": body, "draft": draft}),
+                        &json!({"title": title, "head": branch, "base": base, "body": body, "draft": draft}),
                     )
                     .await;
                 match opened {
-                    Ok(v) if v["number"].as_i64().is_some() => v,
+                    Ok(v) if v["number"].as_i64().is_some() => {
+                        record_pr_open(base_source);
+                        v
+                    }
                     // GitHub said yes without a PR in it: it may be open
-                    Ok(_) => return Err(Fail::unknown("GitHub 的回答里没有 PR 编号")),
-                    // one is open from the branch (an earlier try's after all, or another): only
-                    // the one from this commit is ours
-                    Err(GhError::Status { status: 422, .. }) => self
-                        .find_opened_pull_request(&conn, &r, &branch, &sha)
+                    Ok(_) => {
+                        record_pr_open_error(OpenPrErrorKind::ApiError);
+                        return Err(Fail::unknown("GitHub 的回答里没有 PR 编号"));
+                    }
+                    // one is open from the branch targeting the same base: only the one from this commit is ours
+                    Err(GhError::Status { status: 422, .. }) => match self
+                        .find_opened_pull_request(&conn, &r, &branch, &base, &sha)
                         .await?
-                        .ok_or_else(|| {
-                            Fail::definite("GitHub 拒绝开 PR（422），这个提交也没有 PR")
-                        })?,
-                    Err(e) => return Err(e.into()),
+                    {
+                        Some(pr) => {
+                            record_pr_open(base_source);
+                            pr
+                        }
+                        None => {
+                            record_pr_open_error(OpenPrErrorKind::ApiError);
+                            return Err(Fail::definite(
+                                "GitHub 拒绝开 PR（422），这个提交也没有 PR",
+                            ));
+                        }
+                    },
+                    Err(e) => {
+                        record_pr_open_error(OpenPrErrorKind::ApiError);
+                        return Err(e.into());
+                    }
                 }
             }
         };
@@ -690,14 +848,17 @@ impl GitHub {
         conn: &crate::api::GhConn,
         r: &RepoRow,
         branch: &str,
+        base: &str,
         sha: &str,
     ) -> Result<Option<Value>, Fail> {
         let owner = r.full_name.split('/').next().unwrap_or_default();
+        let head_q = encode_query_component(&format!("{owner}:{branch}"));
+        let base_q = encode_query_component(base);
         let list = conn
             .get_all_complete(
                 &format!(
-                    "/repos/{}/pulls?state=all&head={owner}:{branch}&base={}&per_page=100",
-                    r.full_name, r.default_branch
+                    "/repos/{}/pulls?state=all&head={head_q}&base={base_q}&per_page=100",
+                    r.full_name
                 ),
                 None,
             )
@@ -1431,6 +1592,66 @@ mod tests {
         assert_eq!(
             verify_issue_approval_snapshot(&d, &private_repo).unwrap(),
             (true, vec!["enhancement".into()])
+        );
+    }
+
+    #[test]
+    fn encode_branch_path_preserves_slashes_and_escapes_reserved_bytes() {
+        assert_eq!(encode_branch_path("main"), "main");
+        assert_eq!(encode_branch_path("release/v2"), "release/v2");
+        assert_eq!(encode_branch_path("feat/a#1%2"), "feat/a%231%252");
+        assert_eq!(
+            encode_query_component("org:release/v2"),
+            "org%3Arelease%2Fv2"
+        );
+    }
+
+    #[test]
+    fn verify_pr_approval_snapshot_requires_matching_repo_and_valid_base() {
+        let mut d = decision("PR Title\n\nBody", json!({ "choice": "yes" }));
+        d.subject_type = PR_OPEN.into();
+        let repo = repo_row("acme/demo", true);
+
+        let missing = verify_pr_approval_snapshot(&d, &repo).unwrap_err();
+        assert_eq!(missing.why, crate::effects::Why::Refused);
+
+        d.question_template = Some(steve_types::DecisionPrompt::OpenGithubPullRequest {
+            repo: "acme/other".into(),
+            base: "staging".into(),
+            base_source: steve_types::PullRequestBaseSource::Project,
+            title: "PR Title".into(),
+            draft: true,
+            pat_login: None,
+        });
+        let wrong_repo = verify_pr_approval_snapshot(&d, &repo).unwrap_err();
+        assert_eq!(wrong_repo.why, crate::effects::Why::Refused);
+
+        d.question_template = Some(steve_types::DecisionPrompt::OpenGithubPullRequest {
+            repo: "acme/demo".into(),
+            base: "origin/staging".into(),
+            base_source: steve_types::PullRequestBaseSource::Explicit,
+            title: "PR Title".into(),
+            draft: false,
+            pat_login: Some("octocat".into()),
+        });
+        let bad_base = verify_pr_approval_snapshot(&d, &repo).unwrap_err();
+        assert_eq!(bad_base.why, crate::effects::Why::Refused);
+
+        d.question_template = Some(steve_types::DecisionPrompt::OpenGithubPullRequest {
+            repo: "acme/demo".into(),
+            base: "release/v2".into(),
+            base_source: steve_types::PullRequestBaseSource::Explicit,
+            title: "PR Title".into(),
+            draft: false,
+            pat_login: Some("octocat".into()),
+        });
+        assert_eq!(
+            verify_pr_approval_snapshot(&d, &repo).unwrap(),
+            (
+                "release/v2".to_string(),
+                steve_types::PullRequestBaseSource::Explicit,
+                false
+            )
         );
     }
 }

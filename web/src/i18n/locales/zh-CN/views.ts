@@ -49,6 +49,8 @@ export default {
       showingLatest: "仅显示最新 {{shown}} 条，共 {{total}} 条",
       silentExpiry24h: "24 小时后若未处理将自动过期",
     },
+    openGitHubPullRequestDraft: "在验收前开一个草稿 PR（{{repo}} → {{base}}）：{{title}}",
+    openGitHubPullRequest: "在验收前开一个 PR（{{repo}} → {{base}}）：{{title}}",
     openGitHubIssuePrivate: "在仓库 {{repo}} 开一个 Issue：{{title}}",
     openGitHubIssuePublic: "在公开仓库 {{repo}} 开一个 Issue：{{title}}（公开可见，请确认不含内部信息）",
     openGitHubIssueLabels: "（标签：{{labels}}）",

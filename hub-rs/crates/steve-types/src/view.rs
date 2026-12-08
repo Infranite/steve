@@ -668,6 +668,29 @@ pub enum OutboundDisclosureWarning {
     Unchecked,
 }
 
+/// Source that selected a pull request's target `base` branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum PullRequestBaseSource {
+    /// Explicit `base` argument passed by the caller or tool invocation.
+    Explicit,
+    /// Project integration branch (`projects.default_branch`).
+    Project,
+    /// Linked GitHub repository default branch (`gh_repos.default_branch`).
+    RepoDefault,
+}
+
+impl PullRequestBaseSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Project => "project",
+            Self::RepoDefault => "repo_default",
+        }
+    }
+}
+
 /// Machine-authored prompts carry their arguments separately from the UI text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -718,6 +741,16 @@ pub enum DecisionPrompt {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         disclosure_warning: Option<OutboundDisclosureWarning>,
+    },
+    OpenGithubPullRequest {
+        repo: String,
+        base: String,
+        base_source: PullRequestBaseSource,
+        title: String,
+        draft: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        pat_login: Option<String>,
     },
     NoExecutor {
         items: Vec<NoExecutorItem>,

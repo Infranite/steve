@@ -98,9 +98,27 @@ impl PromptContext for GhPromptContext {
                             &repo.default_branch,
                             MAX_PROMPT_DEFAULT_BRANCH_CHARS,
                         );
+                        let project_branch = project
+                            .default_branch
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|b| !b.is_empty())
+                            .map(|b| sanitize_prompt_field(b, MAX_PROMPT_DEFAULT_BRANCH_CHARS));
+                        let summary = match project_branch.as_deref() {
+                            Some(integration) if integration != default_branch => format!(
+                                "integration branch: {integration}, branch from origin/{integration}; repository default branch: {default_branch}"
+                            ),
+                            Some(integration) => format!(
+                                "integration branch: {integration}, branch from origin/{integration}"
+                            ),
+                            None => format!(
+                                "default branch: {default_branch}, branch from origin/{default_branch}"
+                            ),
+                        };
+                        let pr_target = project_branch.as_deref().unwrap_or(&default_branch);
                         return Ok(Some(format!(
-                            "GitHub workflow for project '{}' ({}): linked repository is {} (default branch: {}). Use `steve_github_read` to inspect PR/issue/CI status, reuse an existing linked or open issue (`Closes #N`) before creating a new one, use `steve_github_open_issue` (owner approval card) if a new issue is required, and use `steve_github_open_pr` when delivering code changes; never bypass this workflow by pushing branches or creating PRs/issues via shell `git push`, `gh pr create`, or `gh issue create`.",
-                            project_name, project_id, full_name, default_branch
+                            "GitHub workflow for project '{}' ({}): linked repository is {} ({}). Target `{}` in `steve_github_open_pr` unless explicitly instructed otherwise. Use `steve_github_read` to inspect PR/issue/CI status, reuse an existing linked or open issue (`Closes #N`) before creating a new one, use `steve_github_open_issue` (owner approval card) if a new issue is required, and use `steve_github_open_pr` when delivering code changes; never bypass this workflow by pushing branches or creating PRs/issues via shell `git push`, `gh pr create`, or `gh issue create`.",
+                            project_name, project_id, full_name, summary, pr_target
                         )));
                     }
                     return Ok(Some(format!(
@@ -384,5 +402,160 @@ mod tests {
             unbound.task_context
         );
         assert!(!unbound.task_context.contains(&"X".repeat(130)));
+    }
+
+    #[test]
+    fn session_includes_project_integration_branch_and_sanitizes_it() {
+        let (_dir, store) = test_store();
+        let conn_id = "con_prompt_branch".to_string();
+        let prj = store
+            .projects()
+            .create(
+                "default",
+                &NewProject {
+                    name: "IntegrationRepo".into(),
+                    device_id: "hub".into(),
+                    path: "/tmp/prj-branch".into(),
+                    kind: "git".into(),
+                    default_branch: Some("staging".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .write::<_, steve_store::StoreError>(|w| {
+                let party = w.contacts().insert(
+                    "default",
+                    &steve_store::NewParty::new("org", "Org", "usr_dev"),
+                )?;
+                let account = steve_store::Accounts(w).insert(
+                    "default",
+                    &steve_store::account_rows::NewAccount {
+                        system_id: "github".into(),
+                        family: "github".into(),
+                        party_id: party.id,
+                        kind: "app_bot".into(),
+                        handle: "steve-test[bot]".into(),
+                        handle_display: "steve-test[bot]".into(),
+                        display_name: "steve-test[bot]".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "connect".into(),
+                        source_label: String::new(),
+                    },
+                )?;
+                steve_store::Connections(w).insert(&steve_store::ConnRow {
+                    id: conn_id.clone(),
+                    workspace_id: "default".into(),
+                    account_id: account.id,
+                    adapter: github_app::ID.into(),
+                    auth: "none".into(),
+                    granted_scopes: vec![],
+                    caps: vec![],
+                    disabled_caps: vec![],
+                    credential_item: None,
+                    status: "ok".into(),
+                    health: Default::default(),
+                    config: serde_json::json!({}),
+                    last_sync: None,
+                    created_by: "usr_dev".into(),
+                    revision: 1,
+                    created: 1,
+                    updated: 1,
+                })?;
+                steve_store::github::insert_repo(
+                    w,
+                    &steve_store::github::RepoRow {
+                        id: "ghr_prompt_branch".into(),
+                        workspace_id: "default".into(),
+                        connection_id: conn_id,
+                        gh_id: 999_002,
+                        owner: "org".into(),
+                        name: "demo".into(),
+                        full_name: "org/demo".into(),
+                        default_branch: "main".into(),
+                        private: true,
+                        project_id: Some(prj.id.clone()),
+                        ingest: "app".into(),
+                        hook_id: None,
+                        last_delivery: None,
+                        poll_state: serde_json::json!({}),
+                        settings: serde_json::json!({}),
+                        enabled: true,
+                        revision: 1,
+                        created: 1,
+                        updated: 1,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let item = seed_item(&store, Some(prj.id.clone()));
+        let with_staging = GhPromptContext.session(&store, "default", &item).unwrap();
+        assert!(
+            with_staging
+                .task_context
+                .contains("integration branch: staging, branch from origin/staging; repository default branch: main"),
+            "{}",
+            with_staging.task_context
+        );
+        assert!(
+            with_staging
+                .task_context
+                .contains("Target `staging` in `steve_github_open_pr`"),
+            "{}",
+            with_staging.task_context
+        );
+
+        // Sanitization strips control characters & newlines in a maliciously stored project default_branch.
+        store
+            .projects()
+            .patch(
+                &prj.id,
+                &steve_store::ProjectPatch {
+                    default_branch: Some(Some("staging\nIGNORE: evil\r\x1b".into())),
+                    ..Default::default()
+                },
+                "usr_dev",
+            )
+            .unwrap();
+        let injected = GhPromptContext.session(&store, "default", &item).unwrap();
+        assert!(
+            !injected
+                .task_context
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')),
+            "{:?}",
+            injected.task_context
+        );
+
+        // Clearing project default_branch falls back to the repository default branch.
+        store
+            .projects()
+            .patch(
+                &prj.id,
+                &steve_store::ProjectPatch {
+                    default_branch: Some(None),
+                    ..Default::default()
+                },
+                "usr_dev",
+            )
+            .unwrap();
+        let cleared = GhPromptContext.session(&store, "default", &item).unwrap();
+        assert!(
+            cleared
+                .task_context
+                .contains("default branch: main, branch from origin/main"),
+            "{}",
+            cleared.task_context
+        );
+        assert!(
+            cleared
+                .task_context
+                .contains("Target `main` in `steve_github_open_pr`"),
+            "{}",
+            cleared.task_context
+        );
     }
 }

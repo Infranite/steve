@@ -1967,3 +1967,150 @@ async fn node_repo_access_rework_closes_races_and_stale_alerts() {
         "archived project must never receive an orphan alert card"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn patch_project_default_branch_validates_persists_and_clears() {
+    let hub = TestHub::start().await;
+    let proj_dir = hub.home.path().join("proj-integration-branch");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj = hub
+        .store
+        .projects()
+        .create(
+            steve_store::WS,
+            &steve_store::NewProject {
+                name: "Integration Branch Project".into(),
+                description: "Tests PATCH /api/projects/{id} default_branch".into(),
+                device_id: "hub".into(),
+                path: proj_dir.display().to_string(),
+                kind: "git".into(),
+                worktree: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 1. Valid integration branch (including slash namespace) saves & appears in GET /api/shell.
+    let (s, patched) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": " release/v2 " })),
+        )
+        .await;
+    assert_eq!(s, 200, "set default_branch: {patched}");
+    assert_eq!(patched["default_branch"], "release/v2");
+
+    let (s, shell) = hub.call("GET", "/api/shell", None).await;
+    assert_eq!(s, 200, "shell: {shell}");
+    let listed = shell["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == proj.id)
+        .expect("project present in /api/shell");
+    assert_eq!(listed["default_branch"], "release/v2");
+
+    // 2. Reject invalid branch names cleanly with 400.
+    for bad in [
+        "origin/staging",
+        "refs/heads/main",
+        "bad..branch",
+        "with space",
+        "HEAD",
+        "-dash",
+    ] {
+        let (s, err) = hub
+            .call(
+                "PATCH",
+                &format!("/api/projects/{}", proj.id),
+                Some(json!({ "default_branch": bad })),
+            )
+            .await;
+        assert_eq!(s, 400, "expected 400 for {bad:?}, got {s}: {err}");
+    }
+    // Original valid branch remains intact after failed PATCHes.
+    assert_eq!(
+        hub.store
+            .projects()
+            .get(&proj.id)
+            .unwrap()
+            .unwrap()
+            .default_branch
+            .as_deref(),
+        Some("release/v2")
+    );
+
+    // 3. Whitespace string clears back to null (fall back to linked repo default).
+    let (s, cleared_ws) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": "   " })),
+        )
+        .await;
+    assert_eq!(s, 200, "whitespace clear: {cleared_ws}");
+    assert_eq!(cleared_ws["default_branch"], Value::Null);
+
+    // 4. Explicit set then explicit null clears cleanly.
+    let (s, set_staging) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": "staging" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{set_staging}");
+    assert_eq!(set_staging["default_branch"], "staging");
+
+    let (s, cleared_null) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": Value::Null })),
+        )
+        .await;
+    assert_eq!(s, 200, "{cleared_null}");
+    assert_eq!(cleared_null["default_branch"], Value::Null);
+
+    let (s, shell_after) = hub.call("GET", "/api/shell", None).await;
+    assert_eq!(s, 200);
+    let listed_after = shell_after["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == proj.id)
+        .unwrap();
+    assert_eq!(listed_after["default_branch"], Value::Null);
+
+    // 5. Reject setting an integration branch on a non-git directory project.
+    let plain_dir = hub.home.path().join("proj-plain-dir");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let plain = hub
+        .store
+        .projects()
+        .create(
+            steve_store::WS,
+            &steve_store::NewProject {
+                name: "Plain Dir Project".into(),
+                description: "Non-git project".into(),
+                device_id: "hub".into(),
+                path: plain_dir.display().to_string(),
+                kind: "dir".into(),
+                worktree: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (s, err_dir) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", plain.id),
+            Some(json!({ "default_branch": "staging" })),
+        )
+        .await;
+    assert_eq!(
+        s, 400,
+        "non-git project must reject default_branch: {err_dir}"
+    );
+}

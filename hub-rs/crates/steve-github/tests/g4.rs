@@ -723,9 +723,26 @@ async fn an_agent_asks_for_a_draft_pr_and_hears_back() {
     assert!(o.awaiting_approval);
     assert!(o.text.starts_with("Approval requested. End your turn now."));
     let (dec, question, draft) = open_decision(&h, accept::PR_OPEN).expect("asked");
+    assert!(
+        question.is_empty(),
+        "question_template decisions leave raw question empty"
+    );
+    let stored = h
+        .env
+        .store()
+        .read(|r| steve_store::decision_repo::get(r, &dec))
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        question,
-        format!("在验收前开一个草稿 PR（{REPO}）：WIP: 保留 return_to")
+        stored.question_template,
+        Some(steve_types::DecisionPrompt::OpenGithubPullRequest {
+            repo: REPO.into(),
+            base: "main".into(),
+            base_source: steve_types::PullRequestBaseSource::RepoDefault,
+            title: "WIP: 保留 return_to".into(),
+            draft: true,
+            pat_login: None,
+        })
     );
     assert_eq!(draft, "WIP: 保留 return_to\n\n先跑一下 CI");
     // asked once at a time
@@ -778,7 +795,24 @@ async fn draft_false_and_no() {
     .await
     .expect("open_pr");
     let (dec, question, _) = open_decision(&h, accept::PR_OPEN).expect("asked");
-    assert_eq!(question, format!("在验收前开一个 PR（{REPO}）：修复"));
+    assert!(question.is_empty());
+    let stored = h
+        .env
+        .store()
+        .read(|r| steve_store::decision_repo::get(r, &dec))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.question_template,
+        Some(steve_types::DecisionPrompt::OpenGithubPullRequest {
+            repo: REPO.into(),
+            base: "main".into(),
+            base_source: steve_types::PullRequestBaseSource::RepoDefault,
+            title: "修复".into(),
+            draft: false,
+            pat_login: None,
+        })
+    );
     answer(&h, &dec, "no", "").await;
     assert!(
         h.fake
@@ -963,11 +997,15 @@ impl LocalMetrics {
     }
 
     fn count(&self, outcome: &str) -> u64 {
+        self.metric_count("steve_github_repo_resolve_total", "outcome", outcome)
+    }
+
+    fn metric_count(&self, name: &str, label_key: &str, label_value: &str) -> u64 {
         let guard = self.0.0.lock().expect("lock");
         guard
             .get(&(
-                "steve_github_repo_resolve_total".to_string(),
-                vec![("outcome".to_string(), outcome.to_string())],
+                name.to_string(),
+                vec![(label_key.to_string(), label_value.to_string())],
             ))
             .copied()
             .unwrap_or(0)
@@ -1603,11 +1641,21 @@ async fn open_pr_through_pat_notes_it_posts_as_your_account() {
     .await
     .expect("open_pr");
     assert!(o.awaiting_approval);
-    let (_, question, _) = open_decision(&h, accept::PR_OPEN).expect("asked");
-    assert!(
-        question.contains("（以你的 GitHub 账号"),
-        "expected PAT account note in question: {question}"
-    );
+    let (dec_id, question, _) = open_decision(&h, accept::PR_OPEN).expect("asked");
+    assert!(question.is_empty());
+    let stored = h
+        .env
+        .store()
+        .read(|r| steve_store::decision_repo::get(r, &dec_id))
+        .unwrap()
+        .unwrap();
+    match stored.question_template {
+        Some(steve_types::DecisionPrompt::OpenGithubPullRequest {
+            pat_login: Some(login),
+            ..
+        }) => assert!(!login.is_empty(), "expected non-empty PAT login"),
+        other => panic!("expected OpenGithubPullRequest with pat_login, got: {other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2940,5 +2988,342 @@ async fn open_issue_mark_write_refuses_when_item_cycle_closes_before_execution()
         h.fake
             .calls_to("POST", &format!("/repos/{REPO}/issues"))
             .is_empty()
+    );
+}
+
+fn seed_remote_branch(h: &H, remote_branch: &str) {
+    let bare = h.fake.bare_remote(REPO).expect("bare");
+    let main_sha = git(h.work.path(), &["rev-parse", "main"]);
+    git(
+        h.work.path(),
+        &[
+            "push",
+            "-q",
+            &bare.display().to_string(),
+            &format!("main:{remote_branch}"),
+        ],
+    );
+    h.fake.set_branch(REPO, remote_branch, &main_sha);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn open_pr_uses_project_integration_branch_and_delivery_verifies_it() {
+    let h = setup().await;
+    seed_remote_branch(&h, "staging");
+    h.env
+        .store()
+        .projects()
+        .patch(
+            PROJECT,
+            &steve_store::ProjectPatch {
+                default_branch: Some(Some("staging".into())),
+                ..Default::default()
+            },
+            ME,
+        )
+        .expect("patch project default_branch");
+
+    let metrics_rec = LocalMetrics::new();
+    let _guard = metrics::set_default_local_recorder(&metrics_rec);
+
+    let id = item(&h, 1, Some(PROJECT), Some(BRANCH));
+    let c = cx(Some(&id), BOT);
+    let out = tool(
+        &h,
+        &c,
+        mcp::OPEN_PR,
+        json!({"title": "feat: target project integration branch", "body": "Body"}),
+    )
+    .await
+    .expect("open_pr");
+    assert!(out.awaiting_approval);
+
+    let (dec_id, question, _) = open_decision(&h, accept::PR_OPEN).expect("asked");
+    assert!(question.is_empty());
+    let dec = h
+        .env
+        .store()
+        .read(|r| steve_store::decision_repo::get(r, &dec_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dec.question_template,
+        Some(steve_types::DecisionPrompt::OpenGithubPullRequest {
+            repo: REPO.into(),
+            base: "staging".into(),
+            base_source: steve_types::PullRequestBaseSource::Project,
+            title: "feat: target project integration branch".into(),
+            draft: true,
+            pat_login: None,
+        })
+    );
+
+    answer(&h, &dec_id, "yes", "").await;
+    let n = q(&h, Inspect::GhPrsNumber2, &[&id])
+        .as_i64()
+        .expect("PR opened") as u64;
+    let pull = h.fake.pull(REPO, n).expect("pull on fake github");
+    assert_eq!(pull.base_ref, "staging");
+    assert_eq!(
+        metrics_rec.metric_count("steve_github_pr_open_total", "base_source", "project"),
+        1
+    );
+
+    // Delivery freeze must accept PRs targeting the configured project integration branch ("staging"),
+    // even when gh_repos.default_branch is still "main".
+    let base_sha = git(h.work.path(), &["rev-parse", "main"]);
+    let head_sha = git(h.work.path(), &["rev-parse", BRANCH]);
+    h.fake.set_compare(
+        REPO,
+        &base_sha,
+        &head_sha,
+        json!({"status": "ahead", "merge_base_commit": {"sha": base_sha}}),
+    );
+    let pr_id = h
+        .env
+        .store()
+        .read(|r| steve_store::github::prs(r, WS, None, false, Some(&id)))
+        .unwrap()
+        .pop()
+        .expect("pr row")
+        .id;
+    let it = h.env.store().items().get(&id).unwrap().unwrap();
+    let me = caller(WS, ME);
+    let (s, refs) = call(
+        &h.api,
+        Some(&me),
+        "PUT",
+        &format!("/github/items/{id}/delivery"),
+        Some(&json!({
+            "cycle": it.cycle,
+            "revision": it.cas_revision,
+            "pulls": [pr_id],
+        })),
+    )
+    .await;
+    assert_eq!(
+        s, 200,
+        "delivery against integration branch must succeed: {refs}"
+    );
+    assert_eq!(refs[0]["target"], "staging");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn open_pr_explicit_base_overrides_project_branch_including_slash_branch() {
+    let h = setup().await;
+    seed_remote_branch(&h, "staging");
+    seed_remote_branch(&h, "release/v2");
+    h.env
+        .store()
+        .projects()
+        .patch(
+            PROJECT,
+            &steve_store::ProjectPatch {
+                default_branch: Some(Some("staging".into())),
+                ..Default::default()
+            },
+            ME,
+        )
+        .unwrap();
+
+    // Prepare a second branch in h.work for the slash-base test item.
+    git(
+        h.work.path(),
+        &["checkout", "-q", "-b", "steve/st-2", "main"],
+    );
+    commit(h.work.path(), "second.txt", "second\n");
+    git(h.work.path(), &["checkout", "-q", "main"]);
+
+    let metrics_rec = LocalMetrics::new();
+    let _guard = metrics::set_default_local_recorder(&metrics_rec);
+
+    // 1. Explicit "main" overrides project default "staging".
+    let id1 = item(&h, 1, Some(PROJECT), Some(BRANCH));
+    tool(
+        &h,
+        &cx(Some(&id1), BOT),
+        mcp::OPEN_PR,
+        json!({"title": "fix: hotfix to main", "body": "Hotfix", "base": "main", "draft": false}),
+    )
+    .await
+    .expect("explicit main");
+    let (dec1, q1, _) = open_decision(&h, accept::PR_OPEN).expect("asked 1");
+    assert!(q1.is_empty());
+    let d1 = h
+        .env
+        .store()
+        .read(|r| steve_store::decision_repo::get(r, &dec1))
+        .unwrap()
+        .unwrap();
+    match d1.question_template {
+        Some(steve_types::DecisionPrompt::OpenGithubPullRequest {
+            base,
+            base_source,
+            draft,
+            ..
+        }) => {
+            assert_eq!(base, "main");
+            assert_eq!(base_source, steve_types::PullRequestBaseSource::Explicit);
+            assert!(!draft);
+        }
+        other => panic!("unexpected template: {other:?}"),
+    }
+    answer(&h, &dec1, "yes", "").await;
+    let n1 = q(&h, Inspect::GhPrsNumber2, &[&id1]).as_i64().unwrap() as u64;
+    assert_eq!(h.fake.pull(REPO, n1).unwrap().base_ref, "main");
+
+    // 2. Explicit slash branch "release/v2" encodes cleanly and opens PR against release/v2.
+    let id2 = item(&h, 2, Some(PROJECT), Some("steve/st-2"));
+    tool(
+        &h,
+        &cx(Some(&id2), BOT),
+        mcp::OPEN_PR,
+        json!({"title": "chore: backport", "body": "Backport", "base": "release/v2"}),
+    )
+    .await
+    .expect("explicit slash branch");
+    let (dec2, q2, _) = open_decision(&h, accept::PR_OPEN).expect("asked 2");
+    assert!(q2.is_empty());
+    let d2 = h
+        .env
+        .store()
+        .read(|r| steve_store::decision_repo::get(r, &dec2))
+        .unwrap()
+        .unwrap();
+    match d2.question_template {
+        Some(steve_types::DecisionPrompt::OpenGithubPullRequest {
+            base, base_source, ..
+        }) => {
+            assert_eq!(base, "release/v2");
+            assert_eq!(base_source, steve_types::PullRequestBaseSource::Explicit);
+        }
+        other => panic!("unexpected template: {other:?}"),
+    }
+    answer(&h, &dec2, "yes", "").await;
+    let n2 = q(&h, Inspect::GhPrsNumber2, &[&id2]).as_i64().unwrap() as u64;
+    assert_eq!(h.fake.pull(REPO, n2).unwrap().base_ref, "release/v2");
+    assert_eq!(
+        metrics_rec.metric_count("steve_github_pr_open_total", "base_source", "explicit"),
+        2
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn open_pr_falls_back_to_repo_default_when_project_branch_unset() {
+    let h = setup().await;
+    let metrics_rec = LocalMetrics::new();
+    let _guard = metrics::set_default_local_recorder(&metrics_rec);
+
+    let id = item(&h, 1, Some(PROJECT), Some(BRANCH));
+    tool(
+        &h,
+        &cx(Some(&id), BOT),
+        mcp::OPEN_PR,
+        json!({"title": "feat: fallback", "body": "Fallback"}),
+    )
+    .await
+    .expect("fallback");
+    let (dec_id, _, _) = open_decision(&h, accept::PR_OPEN).expect("asked");
+    let dec = h
+        .env
+        .store()
+        .read(|r| steve_store::decision_repo::get(r, &dec_id))
+        .unwrap()
+        .unwrap();
+    match dec.question_template {
+        Some(steve_types::DecisionPrompt::OpenGithubPullRequest {
+            base, base_source, ..
+        }) => {
+            assert_eq!(base, "main");
+            assert_eq!(base_source, steve_types::PullRequestBaseSource::RepoDefault);
+        }
+        other => panic!("unexpected template: {other:?}"),
+    }
+    answer(&h, &dec_id, "yes", "").await;
+    let n = q(&h, Inspect::GhPrsNumber2, &[&id]).as_i64().unwrap() as u64;
+    assert_eq!(h.fake.pull(REPO, n).unwrap().base_ref, "main");
+    assert_eq!(
+        metrics_rec.metric_count("steve_github_pr_open_total", "base_source", "repo_default"),
+        1
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn open_pr_rejects_invalid_and_missing_base_branches_and_rechecks_before_push() {
+    let h = setup().await;
+    seed_remote_branch(&h, "staging");
+    let metrics_rec = LocalMetrics::new();
+    let _guard = metrics::set_default_local_recorder(&metrics_rec);
+
+    let id = item(&h, 1, Some(PROJECT), Some(BRANCH));
+    let c = cx(Some(&id), BOT);
+
+    // 1. Syntax-invalid bases must fail with InvalidBase without opening an approval card.
+    for bad in ["", "origin/main", "refs/heads/main", "bad..branch"] {
+        let err = tool(
+            &h,
+            &c,
+            mcp::OPEN_PR,
+            json!({"title": "bad", "body": "bad", "base": bad}),
+        )
+        .await
+        .expect_err("invalid base");
+        assert!(err.contains("Invalid base branch"), "{bad:?} => {err}");
+    }
+    assert!(open_decision(&h, accept::PR_OPEN).is_none());
+    assert_eq!(
+        metrics_rec.metric_count(
+            "steve_github_pr_open_errors_total",
+            "error_kind",
+            "invalid_base"
+        ),
+        4
+    );
+
+    // 2. Unknown remote base must fail with UnknownBase without opening an approval card.
+    let err = tool(
+        &h,
+        &c,
+        mcp::OPEN_PR,
+        json!({"title": "unknown", "body": "unknown", "base": "no-such-branch"}),
+    )
+    .await
+    .expect_err("unknown remote branch");
+    assert!(err.contains("does not exist"), "{err}");
+    assert!(open_decision(&h, accept::PR_OPEN).is_none());
+    assert_eq!(
+        metrics_rec.metric_count(
+            "steve_github_pr_open_errors_total",
+            "error_kind",
+            "unknown_base"
+        ),
+        1
+    );
+
+    // 3. Branch deleted after approval card is issued: clicking yes must abort BEFORE pushing.
+    tool(
+        &h,
+        &c,
+        mcp::OPEN_PR,
+        json!({"title": "deleted after approval", "body": "Body", "base": "staging"}),
+    )
+    .await
+    .expect("ask staging");
+    let (dec_id, _, _) = open_decision(&h, accept::PR_OPEN).expect("asked staging");
+    h.fake.remove_branch(REPO, "staging");
+
+    answer(&h, &dec_id, "yes", "").await;
+    assert_eq!(q(&h, Inspect::GhEffectsState, &[&dec_id]), json!("failed"));
+    assert!(
+        !h.fake.branches(REPO).contains_key(BRANCH),
+        "must not push head branch when target base was deleted on GitHub"
+    );
+    assert_eq!(
+        metrics_rec.metric_count(
+            "steve_github_pr_open_errors_total",
+            "error_kind",
+            "unknown_base"
+        ),
+        2
     );
 }

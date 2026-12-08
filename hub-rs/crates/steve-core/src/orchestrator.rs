@@ -2040,15 +2040,25 @@ impl Tx<'_> {
             }
             lines.push("If the work belongs to one of them, do not search the disk for code: use steve_ask to ask the user to attach it, with the project names as options (and “不需要”). When the user picks one, Steve moves the item into that project and a new session continues there.".into());
         }
+        let integration_base = p
+            .as_ref()
+            .and_then(|proj| proj.default_branch.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         lines.push(format!(
             "Working directory: {}{}.",
             s.cwd,
             item.branch
                 .as_deref()
                 .filter(|b| !b.is_empty())
-                .map(|b| format!(
-                    " (git worktree on branch {b}; commit your work there, do not touch main)"
-                ))
+                .map(|b| match integration_base {
+                    Some(base) => format!(
+                        " (git worktree on branch {b} branched from origin/{base}; commit your work there, do not touch {base})"
+                    ),
+                    None => format!(
+                        " (git worktree on branch {b}; commit your work there, do not touch main)"
+                    ),
+                })
                 .unwrap_or_default()
         ));
         let outputs = if s.device_id == "hub" || s.device_id == "local" {

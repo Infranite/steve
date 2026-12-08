@@ -231,6 +231,7 @@ export type { ProposeProjectNodeBindingRequest } from "./ProposeProjectNodeBindi
 export type { ProtectedAccess } from "./ProtectedAccess";
 export type { ProtectedLocation } from "./ProtectedLocation";
 export type { PruneProjectNodeBindingsResponse } from "./PruneProjectNodeBindingsResponse";
+export type { PullRequestBaseSource } from "./PullRequestBaseSource";
 export type { RawJson } from "./RawJson";
 export type { Reason } from "./Reason";
 export type { ReasoningEffort } from "./ReasoningEffort";

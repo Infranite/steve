@@ -201,6 +201,8 @@ struct PatchBody {
     worktree: Option<bool>,
     #[serde(default)]
     default_bot: Patch<String>,
+    #[serde(default)]
+    default_branch: Patch<String>,
     archived: Option<bool>,
     #[serde(default)]
     release: Patch<Value>,
@@ -290,7 +292,8 @@ pub async fn patch_one(
     b: Bytes,
 ) -> ApiResult {
     let (i, ws) = (id.clone(), c.ws.clone());
-    st.read(move |r| Ok(own(r.project_get(&i)?, &ws, Noun::Project)?))
+    let existing = st
+        .read(move |r| Ok(own(r.project_get(&i)?, &ws, Noun::Project)?))
         .await?;
     let req: PatchBody = json_body(&b)?;
     let release_action: Option<&'static str> = match &req.release {
@@ -329,6 +332,27 @@ pub async fn patch_one(
     }
     if let Some(x) = req.default_bot.into_option() {
         p.insert("default_bot".into(), json!(x));
+    }
+    if let Some(opt_branch) = req.default_branch.into_option() {
+        let cleaned = opt_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match cleaned {
+            Some(_) if existing.get("kind").and_then(Value::as_str) != Some("git") => {
+                bad.push("default_branch (git projects only)".into());
+            }
+            Some(branch) => {
+                if let Err(err) = steve_types::validate_git_branch_name(branch) {
+                    bad.push(format!("default_branch ({err})"));
+                } else {
+                    p.insert("default_branch".into(), json!(branch));
+                }
+            }
+            None => {
+                p.insert("default_branch".into(), Value::Null);
+            }
+        }
     }
     if let Some(x) = req.archived {
         p.insert("archived".into(), json!(x));
