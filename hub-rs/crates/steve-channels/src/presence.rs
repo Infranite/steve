@@ -796,9 +796,7 @@ pub(crate) fn has_pending_supersession(
     }
     let scope_key = format!("space:{space}");
     let proposals = steve_store::item_proposal_repo::find_open_for_scope(r, ws, &scope_key)?;
-    Ok(proposals
-        .iter()
-        .any(|p| p.item_id.is_none() && p.first_at < before))
+    Ok(proposals.iter().any(|p| p.item_id.is_none()))
 }
 
 /// Read-only phase of supersession: finds pending drafts, open hand-off cards, and open
@@ -847,7 +845,10 @@ pub fn plan_supersede(
     }
     let mut planned_proposals = Vec::new();
     for row in open_proposals {
-        if row.status != ProposalStatus::Open || row.item_id.is_some() {
+        if row.status != ProposalStatus::Open
+            || row.item_id.is_some()
+            || row.candidate.chat_origin.is_some()
+        {
             continue;
         }
         let source_messages = proposal_source_messages(&row.candidate.links);
@@ -1048,9 +1049,14 @@ pub fn apply_supersede(
         {
             continue;
         }
+        let prop_why = if prop.reason == REASON_REACTED {
+            BY_REACTED
+        } else {
+            why
+        };
         let result = json!({
             "reason": prop.reason,
-            "superseded": why,
+            "superseded": prop_why,
             "by": by,
         });
         if !steve_store::DecisionRows(tx).apply(
@@ -1082,7 +1088,7 @@ pub fn apply_supersede(
             "item_proposal.superseded",
             &prop.proposal_id,
             &json!({
-                "why": why,
+                "why": prop_why,
                 "reason": prop.reason,
                 "by": by,
                 "decision": prop.decision_id,

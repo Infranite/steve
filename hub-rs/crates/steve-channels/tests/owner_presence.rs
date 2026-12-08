@@ -2729,6 +2729,47 @@ mod item_proposal_supersede_tests {
         assert_eq!(st_fup, "superseded");
         assert_eq!(res_fup["reason"], "owner_replied");
         assert_eq!(res_fup["superseded"], BY_YOU);
+
+        // 5. PeerFollowUp (`msg.created <= prop.first_at`): when Hub wall-clock insert time of the
+        //    proposal is ahead of the channel provider's `msg.created` (e.g. slow LLM evaluation or
+        //    clock skew), `has_pending_supersession` must not skip `PeerFollowUp`; `plan_supersede`
+        //    gates accurately on `chan_messages.created < before`. Use clean group `C_BOT` with
+        //    provider timestamps anchored 120s behind real wall clock (`steve_store::now()`).
+        let t5 = steve_store::now().min(h.ch.now()) - 120_000;
+        let mut m_skew_q = msg(&h, "C_BOT", "g_skew_q", "ulilei", "接口报警请看下", 0);
+        m_skew_q.created = t5;
+        let p_skew = push(&h, &me, m_skew_q).await;
+        let space_bot = p_skew.space_id.clone();
+        let mut m_skew_blk = msg(&h, "C_BOT", "g_skew_blk", "uhan", "先喝口水", 0);
+        m_skew_blk.created = t5 + 5_000;
+        push(&h, &me, m_skew_blk).await;
+        let mut m_skew_y = msg(&h, "C_BOT", "g_skew_y", "upx", "我已在排查", 0);
+        m_skew_y.created = t5 + 10_000;
+        push(&h, &me, m_skew_y).await;
+        let (dec_skew, prop_skew) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &space_bot,
+            ItemIntakePath::ChannelRule,
+            &[&p_skew.message_id],
+            t5 + 70_000,
+        )
+        .await;
+        let prop_skew_row = h
+            .env
+            .store()
+            .read(|r| item_proposal_repo::get(r, WS, &prop_skew))
+            .unwrap()
+            .expect("skew proposal");
+        let mut back_skew = msg(&h, "C_BOT", "g_skew_back", "ulilei", "收到辛苦", 0);
+        back_skew.created = t5 + 25_000;
+        assert!(back_skew.created <= prop_skew_row.first_at);
+        push(&h, &me, back_skew).await;
+        let (st_skew, res_skew) = decision(&h, &dec_skew);
+        assert_eq!(st_skew, "superseded");
+        assert_eq!(res_skew["reason"], "owner_replied");
+        assert_eq!(res_skew["superseded"], BY_YOU);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2850,6 +2891,52 @@ mod item_proposal_supersede_tests {
         )
         .expect("automated reaction");
         assert_eq!(decision(&h, &dec_auto).0, "open");
+
+        // 4. `YouThere` closing a proposal whose only covering owner signal is a prior manual
+        //    reaction aligns `superseded` text with `BY_REACTED` (`reason == "owner_reacted"`).
+        let g_yt = push(
+            &h,
+            &me,
+            msg(&h, "C_DEV", "rx_yt", "ulilei", "请核对日志", 50),
+        )
+        .await;
+        let g_yt_blk = push(
+            &h,
+            &me,
+            msg(&h, "C_DEV", "rx_yt_blk", "uhan", "中午吃饭吗", 52),
+        )
+        .await;
+        h.ch.on_reaction(
+            WS,
+            &me,
+            reaction(
+                "C_DEV",
+                "rx_yt",
+                "upx",
+                "👍",
+                ReactionOrigin::Manual,
+                now + 55_000,
+                false,
+            ),
+        )
+        .expect("prior manual reaction");
+        let (dec_yt, _) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &g_yt.space_id,
+            ItemIntakePath::ChannelRule,
+            &[&g_yt.message_id],
+            now + 56_000,
+        )
+        .await;
+        let mut o_yt_other = msg(&h, "C_DEV", "o_rx_yt_other", "upx", "走啊", 58);
+        o_yt_other.reply_to = Some(g_yt_blk.message_id.clone());
+        push(&h, &me, o_yt_other).await;
+        let (st_yt, res_yt) = decision(&h, &dec_yt);
+        assert_eq!(st_yt, "superseded");
+        assert_eq!(res_yt["reason"], "owner_reacted");
+        assert_eq!(res_yt["superseded"], BY_REACTED);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2934,6 +3021,60 @@ mod item_proposal_supersede_tests {
         .expect("later turn supersede");
         assert_eq!(closed, 0);
         assert_eq!(decision(&h, &dec_grp).0, "open");
+
+        // Hybrid `ChatProposal` (`candidate.chat_origin.is_some()`) stays untouched even if the
+        // owner directly replies to its source message in the channel.
+        let m_chat = push(
+            &h,
+            &me,
+            msg(&h, "C_DEV", "p_chat_orig", "ulilei", "聊天发起的提案", 25),
+        )
+        .await;
+        let (dec_chat, prop_chat) = open_channel_proposal(
+            &h,
+            WS,
+            &me,
+            &m_chat.space_id,
+            ItemIntakePath::ChannelRule,
+            &[&m_chat.message_id],
+            now + 25_000,
+        )
+        .await;
+        h.env
+            .store()
+            .write(|w| {
+                let mut row = item_proposal_repo::get(w, WS, &prop_chat)?.expect("chat prop");
+                row.candidate.chat_origin = Some(steve_store::PendingChatOrigin {
+                    origin_message_id: "cm_chat_1".into(),
+                    space: m_chat.space_id.clone(),
+                    dispatch_slot: "slot_1".into(),
+                    from_question: false,
+                    announce_text: String::new(),
+                });
+                item_proposal_repo::fold_update(
+                    w,
+                    WS,
+                    &prop_chat,
+                    &row.candidate,
+                    now + 25_000,
+                    1,
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        let mut o_chat_reply = msg(&h, "C_DEV", "o_chat_reply", "upx", "我直接回了", 30);
+        o_chat_reply.reply_to = Some(m_chat.message_id.clone());
+        push(&h, &me, o_chat_reply).await;
+        assert_eq!(decision(&h, &dec_chat).0, "open");
+        assert_eq!(
+            h.env
+                .store()
+                .read(|r| item_proposal_repo::get(r, WS, &prop_chat))
+                .unwrap()
+                .unwrap()
+                .status,
+            ProposalStatus::Open
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
