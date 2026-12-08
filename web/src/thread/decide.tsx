@@ -428,13 +428,15 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
     const words = (WORDS_OPTIONS[w.subject] ?? []).find((o) => w.options.includes(o)), withWords = WITH_WORDS[w.subject] ?? []
     const [head, ...rest] = w.q.split("\n")
     const channel = w.subject === "chan_message"
+    const draftLabel = w.subject === "unpushed_commits" ? tr("core:card.unpushedChangesLabel") : tr("core:card.candidateDraft")
+    const ownPlaceholder = w.subject === "unpushed_commits" ? tr("core:card.unpushedDiscardPlaceholder") : tr("core:card.instructPlaceholder")
     const detail = <Detail w={{ ...w, draft: undefined }} ownChannelLinks={channel} extra={channel ? <HandoffPreview key={w.decision} question={w.q} draft={w.draft} subjectId={w.subjectId} spaceId={w.space} /> : <>
       {rest.length > 0 && <div className="whitespace-pre-line type-footnote text-muted-foreground" data-card-context>{rest.join("\n")}</div>}
-      {w.draft && <div className="flex flex-col gap-1" data-card-draft><span className="type-footnote text-muted-foreground">{tr("core:card.candidateDraft")}</span><div className="break-words whitespace-pre-line">{w.draft}</div></div>}
+      {w.draft && <div className="flex flex-col gap-1" data-card-draft><span className="type-footnote text-muted-foreground">{draftLabel}</span><div className="break-words whitespace-pre-line">{w.draft}</div></div>}
     </>} />
     return {
       d: { ...base, question: (channel && handoffContent(w.q)?.question) || head, detail, options: w.options.filter((o) => o !== words).map((o) => opt(o, optionLabel(w.subject, o), { "data-option": o })),
-        own: words ? { placeholder: tr("core:card.instructPlaceholder"), send: optionLabel(w.subject, words), attrs: { "data-option-words": words }, sendAttrs: { "data-option": words } } : false },
+        own: words ? { placeholder: ownPlaceholder, send: optionLabel(w.subject, words), attrs: { "data-option-words": words }, sendAttrs: { "data-option": words } } : false },
       answer: (a) => {
         if (typeof a !== "object") return
         if (a.option && withWords.includes(a.option)) { if (a.text?.trim()) act(a.option, a.text.trim()) }

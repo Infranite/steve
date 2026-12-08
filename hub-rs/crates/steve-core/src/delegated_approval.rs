@@ -78,6 +78,9 @@ pub fn classify_decision(d: &Decision) -> CandidateClassification {
         (_, steve_types::DISK_LOW) => CandidateClassification::SkipUnsupported(
             "low-disk cleanup cards require owner confirmation",
         ),
+        (_, steve_types::UNPUSHED_COMMITS) => CandidateClassification::SkipUnsupported(
+            "unpushed_commits cards require owner confirmation",
+        ),
         _ => CandidateClassification::SkipUnsupported("unsupported decision kind or subject_type"),
     }
 }

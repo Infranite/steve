@@ -122,6 +122,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Latency of GET /api/me/attention/since.",
     ),
     MetricSpec::counter(
+        "steve_auto_accept_blocked_total",
+        Count,
+        "Automatic acceptances blocked or converted to manual review by deterministic branch/PR verification. Labels: reason (unpushed_without_pr, unpushed_ahead_of_pr, verification_unavailable).",
+    ),
+    MetricSpec::counter(
         "steve_auto_output_total",
         Count,
         "Typed automated outputs persisted into auto_outputs. Labels: producer, audience, ask, severity.",
@@ -268,6 +273,21 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_calendar_sync_wake_reset_total",
         Count,
         "Calendar sync per-connection backoff fences reset due to recovery, reauth, or cal.read enablement. Labels: reason (recovery, reauth, cap_enabled).",
+    ),
+    MetricSpec::counter(
+        "steve_change_request_actions_total",
+        Count,
+        "Automated change-request flow action outcomes. Labels: action (admit, start_review, collect_verdict, merge, rework, escalate, decision), outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_change_request_head_claims_total",
+        Count,
+        "Atomic head commit claims for change-request review. Labels: outcome (claimed, in_flight, already_reviewed).",
+    ),
+    MetricSpec::counter(
+        "steve_change_request_merge_gates_total",
+        Count,
+        "Deterministic pre-merge gate evaluations before merging a change request. Labels: gate (head_match, head_ci, target_branch_ci, pre_merge_checks, merge_commit), outcome (passed, blocked, failed).",
     ),
     MetricSpec::counter(
         "steve_channel_audience_evaluation_total",
@@ -629,6 +649,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Unified fail-closed channel.v2 outbound write gate evaluations. Labels: path, result.",
     ),
     MetricSpec::counter(
+        "steve_closed_unsubmitted_scan_items_total",
+        Count,
+        "Closed items flagged by unsubmitted inventory scans. Labels: kind (unpushed_branch, dirty_worktree, both).",
+    ),
+    MetricSpec::histogram(
+        "steve_closed_unsubmitted_scan_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of closed-item unpushed/dirty workspace inventory scans.",
+    ),
+    MetricSpec::counter(
         "steve_connection_upstream_revoke_total",
         Count,
         "Upstream credential revocation outcomes on connection disconnect. Labels: status (skipped, revoked, unsupported, failed).",
@@ -898,6 +929,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_github_ci_owner_notice_total",
         Count,
         "GitHub owned-PR CI-failure chat notice suppression outcomes. Labels: outcome (suppressed_owned, suppressed_assigned, suppressed_draft).",
+    ),
+    MetricSpec::counter(
+        "steve_github_cr_host_ops_total",
+        Count,
+        "GitHub hosting adapter operations behind ChangeRequestHost. Labels: op, outcome.",
     ),
     MetricSpec::counter(
         "steve_github_delivery_outcome_total",

@@ -94,6 +94,7 @@ export default {
     diskLowOpenSettings: "前往工作区与磁盘设置",
     diskLowLater: "稍后处理",
     diskLowReclaimAll: "一键清理可回收编译产物",
+    unpushedCommits_other: "分支 {{branch}} 有 {{count}} 个未推送提交且无对应 PR（改动 {{files}} 个文件，+{{insertions}} / -{{deletions}} 行），怎么处理？",
     projectNodeAccessAlert: "{{node}} 无法访问项目 {{project}}（{{reason}}）。请处理后重新验证，或解绑该节点。",
     projectNodeAccessAlertUnauthorized: "{{node}} 已暂停或未授权用于项目 {{project}}。请恢复授权后重新验证，或解绑该节点。",
     projectNodeAccessAlertOutdated: "{{node}} 版本较旧，暂不支持核实项目 {{project}} 的访问权限。请升级后重新验证，或解绑该节点。",

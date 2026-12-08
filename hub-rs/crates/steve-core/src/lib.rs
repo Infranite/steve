@@ -51,6 +51,7 @@ pub mod takeover;
 pub mod thread;
 mod turn_receipts;
 mod turn_wait;
+pub mod unpushed_guard;
 pub mod upstream;
 pub mod util;
 pub mod workflow_run;
@@ -87,13 +88,17 @@ pub use runtime::{
 };
 pub use steve_modules::outbound::{strip_decision_prompt_fences, strip_untrusted_fences};
 pub use thread::ProjectCandidate;
+pub use unpushed_guard::{BranchDeliveryGuard, UnpushedBranchSummary};
 pub use workflow_run::{
     ChildResultError, MAX_BUDGET_ALLOWANCE_DELTA, MAX_CONCURRENT_WORKFLOW_STEPS,
     MAX_STEP_CAS_RETRIES, MAX_STEP_INFRA_RETRIES, WF_RUN_SUBJECT, WfBudget, WfDecisionChoice,
     WfDeliveryBlocker, WfRunAction, WfRunSnapshot, WfToolOutput, WorkflowStepExecutor,
     validate_child_result,
 };
-pub use workspace::{ItemDiskUsage, ReclaimTrigger};
+pub use workspace::{
+    ClosedUnsubmittedEntry, ClosedUnsubmittedPr, ClosedUnsubmittedReason, ClosedUnsubmittedReport,
+    ItemDiskUsage, ReclaimTrigger,
+};
 pub use worktrees::{
     ArtifactBackfillReport, CLOSED_ARTIFACTS_BACKFILL_KEY, CLOSED_WORKTREE_BACKFILL_KEY,
     WorkspaceFailure, WorktreeBackfillReport, render_worktree_timeline,
@@ -211,6 +216,8 @@ pub(crate) struct State {
     handoff_cards: HashMap<String, context_handoff::HandoffCardMeta>,
     /// Git facts of items on a Node, gathered off the lock (`node_git`).
     git: node_git::Slots,
+    /// Per-item `BranchUnpushed` fallback results gathered via project placement when item has no Node placement.
+    branch_unpushed: node_git::BranchUnpushedSlots,
     /// Critical sections entered so far (facts taken in one may be read again in the same one).
     tx_seq: u64,
     /// The periodic closing check is running: what it asks of a Node is no new event, so it

@@ -154,6 +154,13 @@ export function decisionText(said: Said): string {
       free: fmtAlertBytes(prompt.free_bytes),
       reclaimable: fmtAlertBytes(prompt.reclaimable_total_bytes),
     })
+    case "unpushed_commits": return t("views:decision.unpushedCommits", {
+      branch: prompt.branch,
+      count: prompt.unpushed_commits,
+      files: prompt.files_changed,
+      insertions: prompt.insertions,
+      deletions: prompt.deletions,
+    })
     case "project_node_access_alert": {
       const node = formatProjectNodeName(prompt.node_id, prompt.node_name)
       const reason = projectNodeAccessReasonText(prompt.reason)

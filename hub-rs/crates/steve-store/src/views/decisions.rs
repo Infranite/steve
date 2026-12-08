@@ -80,7 +80,7 @@ fn is_decide_kind(d: &DecisionView) -> bool {
         | steve_types::GH_CI_RERUN
         | "release" => true,
         // Delivery acceptance, design gate, blocking item questions & effectful actions
-        "design_implementation" | "question" | "action" => true,
+        "design_implementation" | "question" | "action" | steve_types::UNPUSHED_COMMITS => true,
         "item" => matches!(d.kind.as_str(), "accept" | "ask" | "approve" | "propose"),
         steve_types::ITEM_PROPOSAL_SUBJECT_TYPE => {
             d.kind == "propose"
@@ -535,6 +535,7 @@ mod tests {
             ("approve", "release"),
             ("accept", "item"),
             ("ask", "design_implementation"),
+            ("ask", steve_types::UNPUSHED_COMMITS),
             ("ask", "question"),
             ("approve", "action"),
             ("propose", "item"),

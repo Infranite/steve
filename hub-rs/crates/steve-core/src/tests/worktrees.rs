@@ -959,6 +959,7 @@ impl crate::workspace::NodeHousekeeping for RecordingHousekeeping {
                 } else {
                     Some("deadbeef".into())
                 },
+                ..Default::default()
             })
             .collect();
         Ok(steve_node_api::DiskInspectResponse {

@@ -18,7 +18,8 @@ use steve_store::uid;
 
 use crate::accept::Slot;
 use crate::repos::{
-    RepoPatch, Settings, check_project, own_github_connection_in_tx, patch_repo_tx, repo_snapshot,
+    OWNER_ONLY_SETTING_KEYS, RepoPatch, Settings, check_project, own_github_connection_in_tx,
+    patch_repo_tx, repo_snapshot,
 };
 use steve_store::github::RepoRow;
 use steve_store::grants::COMMENT_CAP;
@@ -547,10 +548,21 @@ impl ChangeOp for RepoPatchOp {
             check_project(tx, cx.ws, p, Some(&r.id))?;
         }
         r.project_id = project;
-        r.settings = before["settings"].clone();
-        if !r.settings.is_object() {
-            r.settings = json!({});
+        let next_settings = if before["settings"].is_object() {
+            before["settings"].clone()
+        } else {
+            json!({})
+        };
+        if OWNER_ONLY_SETTING_KEYS
+            .iter()
+            .any(|k| r.settings.get(k) != next_settings.get(k))
+            && !steve_store::approval::release_owner(tx, cx.ws, cx.actor)?
+        {
+            return Err(ApiError::forbidden(
+                "only hub admin/workspace owner can revert automated review settings",
+            ));
         }
+        r.settings = next_settings;
         let was_enabled = r.enabled;
         if let Some(e) = before["enabled"].as_bool() {
             if e && !r.enabled && conn.status == "revoked" {

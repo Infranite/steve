@@ -214,6 +214,21 @@ impl RawEvent {
     pub fn types(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.type_key.as_str()).chain(self.also.iter().map(String::as_str))
     }
+
+    /// Primary `source` plus distinct namespace prefixes from `also` (e.g. `change_request`
+    /// derived from `change_request.checks_passed`).
+    pub fn sources(&self) -> Vec<&str> {
+        let mut out = vec![self.source.as_str()];
+        for extra in &self.also {
+            if let Some((prefix, _)) = extra.split_once('.')
+                && !prefix.is_empty()
+                && !out.contains(&prefix)
+            {
+                out.push(prefix);
+            }
+        }
+        out
+    }
 }
 
 /// An event source. Extends the connection adapter of the accounts module: the same object is

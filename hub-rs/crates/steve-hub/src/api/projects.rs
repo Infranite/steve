@@ -21,12 +21,21 @@ use steve_types::{
 };
 
 use super::misc::FAST;
-use super::{ApiResult, AppState, Ctx, Noun, Patch, check_len, json_body, ok, own, own_bot};
+use super::{
+    ApiResult, AppState, Ctx, Noun, Patch, check_len, json_body, ok, own, own_bot, own_skill,
+};
 use crate::config::home_dir;
 use crate::error::ApiError;
 use crate::js;
 use crate::wire::store::{NewProject, Obj};
 use crate::wire::workspaces::PlacementError;
+
+const MAX_PRE_MERGE_RULES: usize = 20;
+const MAX_PRE_MERGE_RULE_NAME_LEN: usize = 80;
+const MAX_PRE_MERGE_PATH_LEN: usize = 300;
+const MAX_PRE_MERGE_GLOBS: usize = 20;
+const MAX_PRE_MERGE_GLOB_LEN: usize = 200;
+const MAX_PRE_MERGE_INSTRUCTION_LEN: usize = 2000;
 
 /// `path.normalize`: folds `.`/`..` and repeated slashes, keeps a trailing slash.
 pub fn normalize(p: &str) -> String {
@@ -217,6 +226,9 @@ struct PatchBody {
     #[serde(default)]
     release: Patch<Value>,
     build_artifact_paths: Option<Vec<String>>,
+    #[serde(default)]
+    review_skill_id: Patch<String>,
+    pre_merge_checks: Option<Vec<steve_types::PreMergeCheckRule>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -322,10 +334,15 @@ pub async fn patch_one(
         Patch::Value(None) => Some("clear"),
         Patch::Value(Some(_)) => Some("update"),
     };
-    if let Some(action) = release_action
+    let review_config_changed =
+        !matches!(req.review_skill_id, Patch::Missing) || req.pre_merge_checks.is_some();
+    let owner_gated = release_action.is_some() || review_config_changed;
+    if owner_gated
         && (steve_store::base::Viewer::bare(&c.ws, &c.me).is_service() || !super::is_hub_admin(&c))
     {
-        record_release_config_metric(action, "forbidden");
+        if let Some(action) = release_action {
+            record_release_config_metric(action, "forbidden");
+        }
         return Err(ApiError::Json(
             403,
             steve_i18n::t!("hub.project.release_owner_only"),
@@ -426,22 +443,53 @@ pub async fn patch_one(
             _ => bad.push("release".into()),
         },
     }
+    match req.review_skill_id {
+        Patch::Missing => {}
+        Patch::Value(None) => {
+            p.insert("review_skill_id".into(), Value::Null);
+        }
+        Patch::Value(Some(sid)) => {
+            let trimmed = sid.trim().to_string();
+            if trimmed.is_empty() {
+                p.insert("review_skill_id".into(), Value::Null);
+            } else if !check_len(&trimmed, 1, 100) {
+                bad.push("review_skill_id".into());
+            } else {
+                p.insert("review_skill_id".into(), json!(trimmed));
+            }
+        }
+    }
+    if let Some(checks) = req.pre_merge_checks {
+        if checks.len() > MAX_PRE_MERGE_RULES || !validate_pre_merge_checks(&checks) {
+            bad.push("pre_merge_checks".into());
+        } else {
+            p.insert("pre_merge_checks".into(), json!(checks));
+        }
+    }
     if !bad.is_empty() {
         if let Some(action) = release_action {
             record_release_config_metric(action, "invalid");
         }
         return Err(ApiError::Invalid(bad));
     }
+    let review_detail = review_config_changed.then(|| {
+        json!({
+            "review_skill_id": p.get("review_skill_id").cloned().unwrap_or(Value::Null),
+            "pre_merge_checks_updated": p.contains_key("pre_merge_checks"),
+        })
+    });
     let resp = st
         .write(move |r| {
-            if let Some(action) = release_action {
+            if owner_gated {
                 let is_release_owner =
                     r.0.read::<_, StoreError>(|tx| {
                         steve_store::approval::release_owner(tx, &c.ws, &c.me)
                     })
                     .map_err(|e| ApiError::internal(e.to_string()))?;
                 if !is_release_owner {
-                    record_release_config_metric(action, "forbidden");
+                    if let Some(action) = release_action {
+                        record_release_config_metric(action, "forbidden");
+                    }
                     return Err(ApiError::Json(
                         403,
                         steve_i18n::t!("hub.project.release_owner_only"),
@@ -464,12 +512,20 @@ pub async fn patch_one(
             {
                 own_bot(r, bot, &c.ws)?;
             }
+            if let Some(Value::String(sid)) = p.get("review_skill_id")
+                && !sid.is_empty()
+            {
+                own_skill(r, sid, &c.ws)?;
+            }
             let updated = r.project_patch(&id, &p, &c.me)?;
             if let Some((audit_action, detail)) = default_branch_audit {
                 r.audit(&c.me, audit_action, &id, &detail, &c.ws)?;
             }
             if let Some((audit_action, detail)) = release_audit {
                 r.audit(&c.me, audit_action, &id, &detail, &c.ws)?;
+            }
+            if let Some(detail) = review_detail {
+                r.audit(&c.me, "project.review_config.update", &id, &detail, &c.ws)?;
             }
             if let Some(action) = release_action {
                 record_release_config_metric(action, "ok");
@@ -478,6 +534,35 @@ pub async fn patch_one(
         })
         .await?;
     Ok(resp)
+}
+
+fn validate_pre_merge_checks(rules: &[steve_types::PreMergeCheckRule]) -> bool {
+    rules.iter().all(|rule| match rule {
+        steve_types::PreMergeCheckRule::MonotonicLockFile {
+            name,
+            path,
+            line_regex,
+        } => {
+            check_len(name, 1, MAX_PRE_MERGE_RULE_NAME_LEN)
+                && check_len(path, 1, MAX_PRE_MERGE_PATH_LEN)
+                && !path.starts_with('/')
+                && !path.contains("..")
+                && steve_flow::change_request::pre_merge::compile_pre_merge_regex(name, line_regex)
+                    .is_ok()
+        }
+        steve_types::PreMergeCheckRule::ReviewRequirement {
+            name,
+            path_globs,
+            instruction,
+        } => {
+            check_len(name, 1, MAX_PRE_MERGE_RULE_NAME_LEN)
+                && path_globs.len() <= MAX_PRE_MERGE_GLOBS
+                && path_globs
+                    .iter()
+                    .all(|g| check_len(g, 1, MAX_PRE_MERGE_GLOB_LEN))
+                && check_len(instruction, 1, MAX_PRE_MERGE_INSTRUCTION_LEN)
+        }
+    })
 }
 
 /// Let Steve draft a description from what is in the directory (read on the colocated Node).

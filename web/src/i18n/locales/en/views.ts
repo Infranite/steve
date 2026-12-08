@@ -98,6 +98,8 @@ export default {
     diskLowOpenSettings: "Open Workspaces & disk settings",
     diskLowLater: "Later",
     diskLowReclaimAll: "Clean reclaimable artifacts",
+    unpushedCommits_one: "Branch {{branch}} has {{count}} unpushed commit without a PR ({{files}} files, +{{insertions}} / -{{deletions}} lines). How should Steve proceed?",
+    unpushedCommits_other: "Branch {{branch}} has {{count}} unpushed commits without a PR ({{files}} files, +{{insertions}} / -{{deletions}} lines). How should Steve proceed?",
     projectNodeAccessAlert: "{{node}} can’t access project {{project}} ({{reason}}). Fix the issue and re-verify, or unbind it.",
     projectNodeAccessAlertUnauthorized: "{{node}} is paused or no longer authorized for project {{project}}. Restore authorization and re-verify, or unbind it.",
     projectNodeAccessAlertOutdated: "{{node}} needs an upgrade before it can verify access to project {{project}}. Upgrade it and re-verify, or unbind it.",
