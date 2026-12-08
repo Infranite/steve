@@ -387,6 +387,8 @@ fn sample_project(root: &Path, device: &str) -> steve_core::repo::Project {
         updated: 1,
         remote_url: None,
         default_branch: None,
+        review_skill_id: None,
+        pre_merge_checks: Vec::new(),
     }
 }
 

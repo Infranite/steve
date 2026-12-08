@@ -394,9 +394,11 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/189.sql"),
     // 190: per-member attention last-seen timestamp for cross-device away summary (#1205).
     include_str!("../migrations/190.sql"),
-    // 191: Steve's goals (#1206): todos.assignee, todo_waits, goal_proposals, goal_pending_ticks,
-    // thread_reply_tasks.turn_cause, goal time_alarms kinds, and dirty-subject triggers.
+    // 191: Change-request review/merge pipeline state & timeline, project review settings, and item delivery payloads (#728).
     include_str!("../migrations/191.sql"),
+    // 192: Steve's goals (#1206): todos.assignee, todo_waits, goal_proposals, goal_pending_ticks,
+    // thread_reply_tasks.turn_cause, goal time_alarms kinds, and dirty-subject triggers.
+    include_str!("../migrations/192.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

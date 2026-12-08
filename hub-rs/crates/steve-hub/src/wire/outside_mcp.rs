@@ -361,6 +361,7 @@ pub(super) async fn create_item_for(
             required_specialties: vec![],
             excluded_bots: vec![],
             project,
+            branch: None,
             source: Some((format!("MCP · {source}"), steve_types::ItemSourceKind::Mcp)),
             parent: None,
             tag_ids,

@@ -3237,6 +3237,7 @@ impl Tx<'_> {
             required_specialties: options.specialties.clone().unwrap_or_default(),
             excluded_bots,
             project: project_opt,
+            branch: None,
             source: Some(("workflow".into(), steve_types::ItemSourceKind::Script)),
             parent: Some(parent_ref(&parent.id)),
             tag_ids,

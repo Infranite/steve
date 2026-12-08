@@ -84,6 +84,9 @@ install! { install(reg, cx) [conns, declared, digest, gh, item_events, late, mai
         .action(Arc::new(steve_mail::nodes::WithMailLinks(
             steve_github::flow::GhItemLink,
         )))
+        .change_request_host(Arc::new(steve_github::change_request::GitHubHost::new(
+            gh.clone(),
+        )))
         .item_finder("gh_pr", Arc::new(steve_github::flow::GhPrFinder))
         // a todo's reminder and snooze wake-up, a member's morning brief (`time_alarms`)
         .alarm_source(Arc::new(steve_digest::todo_alarms::TodoAlarms))
