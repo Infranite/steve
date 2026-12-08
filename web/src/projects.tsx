@@ -167,7 +167,7 @@ function Overview({ p, gh, ghError, nodesQuery, onSettings, onManageNode }: Part
   const showKind = list.some((i) => !!kindOf(i)), showPlan = list.some(itemShowsPlan)
   return (
     <div className="flex flex-col gap-8 anim-in" data-proj-overview>
-      <ProjectBindingsBanner project={p} query={nodesQuery} onManageNode={onManageNode} />
+      <ProjectBindingsBanner key={p.id} project={p} query={nodesQuery} onManageNode={onManageNode} />
       <Section label={t("pages:projects.items")} data-proj-items
         right={open > 0 ? <Meta inline className="font-normal">{yours > 0 && <span className="text-attention" data-proj-yours>{t("pages:projects.yours", { count: yours })}</span>}<span>{t("pages:projects.running", { count: open })}</span></Meta> : undefined}>
         {list.length ? <Panel>{list.map((i) => <ItemRow key={i.id} i={i} proj={false} kind={showKind} plan={showPlan} />)}</Panel> : <Blank data-proj-none>{t("pages:projects.noItems")}</Blank>}
@@ -504,10 +504,11 @@ function Settings({
   const trimmedRemote = remoteUrl.trim()
   const remoteDirty = trimmedRemote !== (p.remote_url ?? "")
   const remoteHasCreds = hasHttpUrlUserinfo(trimmedRemote)
+  const nodesUnknown = nodesQuery.loading || !nodesQuery.data
   const hasLiveLocal = (Array.isArray(nodesQuery.data?.candidates) ? nodesQuery.data.candidates : []).some(
     (c) => c.local && (c.binding?.status === "active" || c.binding?.status === "invalid"),
   )
-  const canEditTarget = wsOwner && (!hasLiveLocal || st.owner)
+  const canEditTarget = wsOwner && (st.owner || (!nodesUnknown && !hasLiveLocal))
   const saveRemoteUrl = async () => {
     if (!canEditTarget || remoteSaving) return
     if (remoteHasCreds) {
@@ -553,7 +554,7 @@ function Settings({
   return (
     <div className="flex flex-col gap-8 anim-in" data-proj-settings>
       <AskSteve key={p.id} ctx={{ kind: "project", id: p.id }} placeholder={t("pages:projects.askPh")} />
-      <ProjectNodesSection project={p} query={nodesQuery} initialFocusNodeId={focusNodeId} onClearFocus={onClearFocus} />
+      <ProjectNodesSection key={p.id} project={p} query={nodesQuery} initialFocusNodeId={focusNodeId} onClearFocus={onClearFocus} />
       <Section label={t("pages:projects.basics")}>
         <FieldGroup className="gap-4 px-1">
           <Field className="gap-1.5"><FieldLabel className="type-label text-tertiary">{t("pages:projects.name")}</FieldLabel><Input className="rounded-lg" value={n} onChange={(e) => setN(e.target.value)} data-proj-name /></Field>
@@ -713,6 +714,7 @@ export function NewProjectDialog() {
   const [check, setCheck] = useState<TargetCheck>(), [revision, recheck] = useState(0), [error, setError] = useState("")
   const locked = useRef(false), mounted = useRef(false)
   const dispatchNodesQuery = useDispatchNodes(true)
+  const hasAdmissionData = !!dispatchNodesQuery.data
   const admittedIds = useMemo(
     () => (dispatchNodesQuery.data ? new Set(dispatchNodesQuery.data.nodes.map((x) => x.id)) : undefined),
     [dispatchNodesQuery.data],
@@ -720,7 +722,6 @@ export function NewProjectDialog() {
   const existing = mode === "existing", clone = mode === "clone", portable = mode === "portable"
   const needsDir = !portable
   const git = clone || portable || (existing && seenGit)
-  const canUseSelectedNode = canCreateOnNode(selectedNode, st.owner, wsOwner)
   const urlHasCreds = (clone || portable) && hasHttpUrlUserinfo(remoteUrl)
   const parent = path.trim(), dir = directory.trim()
   const checkKey = JSON.stringify([selectedNode, parent, dir, revision])
@@ -743,9 +744,8 @@ export function NewProjectDialog() {
     : t("pages:projects.nodeBuiltinAdminOnly", { name: hubName })
   const remoteEntries = remote.map((x) => {
     const avail = nodeSelectableForCreate(x, admittedIds)
-    const labelKey = avail.selectable
-      ? "nodeRemoteReady"
-      : avail.reason === "pending"
+    const labelKey = !avail.selectable
+      ? avail.reason === "pending"
         ? "nodeRemotePending"
         : avail.reason === "paused"
           ? "nodeRemotePaused"
@@ -756,43 +756,69 @@ export function NewProjectDialog() {
               : avail.reason === "not_in_workspace"
                 ? "nodeRemoteNotInWorkspace"
                 : "nodeRemoteNoExec"
+      : !hasAdmissionData
+        ? (dispatchNodesQuery.loading ? "nodeRemoteChecking" : "nodeRemoteAdmissionError")
+        : "nodeRemoteReady"
     return {
       v: x.node_id,
       l: t(`pages:projects.${labelKey}`, { name: x.name || t("pages:projects.nodes.remoteFallbackLabel") }),
-      disabled: !avail.selectable || !wsOwner,
+      disabled: !hasAdmissionData || !avail.selectable || !wsOwner,
       avail,
     }
   })
   const firstSelectableRemote = remoteEntries.find((x) => !x.disabled)?.v
+  const hasAnyDirNode = st.owner || (wsOwner && !!firstSelectableRemote)
+  const selectedRemoteEntry = selectedNode !== "hub" ? remoteEntries.find((x) => x.v === selectedNode) : undefined
+  const curSelectedDisabled =
+    selectedNode !== "hub" &&
+    (!hasAdmissionData || (nodesLoaded && (!selectedRemoteEntry || selectedRemoteEntry.disabled)))
+  const canUseSelectedNode = canCreateOnNode(selectedNode, st.owner, wsOwner) && !curSelectedDisabled
   const hasRepairableRemote = remoteEntries.some((x) => !x.avail.selectable && !!x.avail.repairHref)
   const hasUnadmittedRemote = remoteEntries.some((x) => !x.avail.selectable && x.avail.reason === "not_in_workspace")
+  const admissionFailed = remote.length > 0 && !hasAdmissionData && !dispatchNodesQuery.loading && !!dispatchNodesQuery.error
   const nodeOptions = [
     { v: "hub", l: here, disabled: !st.owner },
     ...remoteEntries.map(({ v, l, disabled }) => ({ v, l, disabled })),
   ]
 
+  const resetNodeDraft = () => {
+    setPath("")
+    setSeenGit(null)
+    setCheck(undefined)
+    setError("")
+    if (!named && existing) setN("")
+  }
+
   // For non-admin workspace owners, auto-pick an admitted remote Node only after both `/api/nodes`
-  // and `/api/dispatch-nodes` settle, avoiding a spurious browse against an unadmitted Node in a shared workspace.
-  const admissionReady = nodesLoaded && !dispatchNodesQuery.loading
+  // and `/api/dispatch-nodes` succeed, staying fail-closed while loading or when admission fails.
+  const admissionReady = nodesLoaded && hasAdmissionData
   useEffect(() => {
     if (st.owner || !wsOwner || !admissionReady || nodePickedByUser) return
     if (selectedNode === "hub" && firstSelectableRemote) {
       setSelectedNode(firstSelectableRemote)
+      resetNodeDraft()
       if (!modePickedByUser) setMode("existing")
     }
   }, [wsOwner, admissionReady, nodePickedByUser, modePickedByUser, selectedNode, firstSelectableRemote])
 
-  // If the currently selected remote Node becomes unavailable once workspace admission loads, switch cleanly.
-  const curSelectedDisabled = selectedNode !== "hub" && !!remoteEntries.find((x) => x.v === selectedNode)?.disabled
+  // If no directory-capable Node is available or the selected remote Node becomes disabled, switch cleanly.
   useEffect(() => {
-    if (!curSelectedDisabled || !nodesLoaded) return
-    if (st.owner) setSelectedNode("hub")
-    else if (firstSelectableRemote) setSelectedNode(firstSelectableRemote)
-    else {
-      setSelectedNode("hub")
+    if (needsDir && !hasAnyDirNode && wsOwner) {
+      if (selectedNode !== "hub") {
+        setSelectedNode("hub")
+        resetNodeDraft()
+      }
       setMode("portable")
+      return
     }
-  }, [curSelectedDisabled, nodesLoaded, firstSelectableRemote])
+    if (!curSelectedDisabled || !nodesLoaded) return
+    const next = st.owner ? "hub" : (firstSelectableRemote ?? "hub")
+    if (next !== selectedNode) {
+      setSelectedNode(next)
+      resetNodeDraft()
+    }
+    if (!st.owner && !firstSelectableRemote) setMode("portable")
+  }, [needsDir, hasAnyDirNode, wsOwner, curSelectedDisabled, nodesLoaded, selectedNode, firstSelectableRemote])
 
   useEffect(() => {
     if (existing || portable || !canUseSelectedNode || !parent || !dir) return
@@ -849,7 +875,7 @@ export function NewProjectDialog() {
       setSeenGit(r.git)
     } catch (e) { toast((e as Error).message) } finally { setDrafting(false) }
   }
-  const hasAnyDirNode = st.owner || (wsOwner && !!firstSelectableRemote)
+  const showNoDirAdminHint = wsOwner && !st.owner && !firstSelectableRemote
   const ready = !!n.trim() && !urlHasCreds && (
     portable
       ? wsOwner && !!remoteUrl.trim()
@@ -927,8 +953,11 @@ export function NewProjectDialog() {
               }))
             } />
             {!wsOwner && <FieldDescription className="type-footnote">{t("pages:projects.setupOwnerOnly")}</FieldDescription>}
-            {wsOwner && !st.owner && !firstSelectableRemote && (
+            {showNoDirAdminHint && (
               <FieldDescription className="type-footnote" data-setup-local-admin-hint>{t("pages:projects.setupLocalAdminOnly")}</FieldDescription>
+            )}
+            {admissionFailed && (
+              <FieldDescription className="type-footnote text-attention" data-dispatch-nodes-error>{t("pages:projects.nodeAdmissionErrorHint")}</FieldDescription>
             )}
           </Field>
 
@@ -959,7 +988,7 @@ export function NewProjectDialog() {
               {hasRepairableRemote && hasUnadmittedRemote && (
                 <FieldDescription className="type-footnote">{t("pages:projects.nodeSharedWorkspaceHint")}</FieldDescription>
               )}
-              {!canUseSelectedNode && wsOwner && (
+              {!showNoDirAdminHint && !canUseSelectedNode && wsOwner && selectedNode === "hub" && (
                 <FieldDescription className="type-footnote text-attention" data-setup-local-admin-hint>
                   {t("pages:projects.setupLocalAdminOnly")}
                 </FieldDescription>

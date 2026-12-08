@@ -141,6 +141,7 @@ export function DirBrowser({
       } catch (e) {
         if (!live) return
         setAt(null)
+        onSeenRef.current?.(null)
         setErr({
           message: e instanceof Error ? e.message : String(e),
           repair: browseErrorRepair(e, browseNode),
@@ -155,22 +156,35 @@ export function DirBrowser({
   }, [path, browseNode])
 
   if (err) {
+    const canResetToRoot = path.trim().length > 0
     return (
       <div className="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-muted/30 p-3" data-dir-browser-error>
         <FieldDescription className="type-footnote text-destructive">{err.message}</FieldDescription>
-        {err.repair && (
-          <div>
-            <button
-              type="button"
-              className="type-footnote font-medium text-foreground underline underline-offset-2 hover:text-primary"
-              data-dir-browser-repair={err.repair.kind}
-              onClick={() => {
-                onNavigate?.()
-                go(err.repair!.href)
-              }}
-            >
-              {t(`pages:projects.repairActions.${err.repair.kind}`)}
-            </button>
+        {(canResetToRoot || err.repair) && (
+          <div className="flex flex-wrap items-center gap-3">
+            {canResetToRoot && (
+              <button
+                type="button"
+                className="type-footnote font-medium text-foreground underline underline-offset-2 hover:text-primary"
+                data-dir-browser-reset
+                onClick={() => pickDir("")}
+              >
+                {t("pages:projects.browseReset")}
+              </button>
+            )}
+            {err.repair && (
+              <button
+                type="button"
+                className="type-footnote font-medium text-foreground underline underline-offset-2 hover:text-primary"
+                data-dir-browser-repair={err.repair.kind}
+                onClick={() => {
+                  onNavigate?.()
+                  go(err.repair!.href)
+                }}
+              >
+                {t(`pages:projects.repairActions.${err.repair.kind}`)}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -388,8 +402,15 @@ export function ProjectBindingsBanner({
   onManageNode: (nodeId?: string) => void
 }) {
   const t = useT()
-  const [busyNode, setBusyNode] = useState("")
+  const [busyNodes, setBusyNodes] = useState<Set<string>>(() => new Set())
   const [cardErrors, setCardErrors] = useState<Record<string, StructuredAccessFailure>>({})
+  const markBusy = (id: string, on: boolean) =>
+    setBusyNodes((prev) => {
+      const next = new Set(prev)
+      if (on) next.add(id)
+      else next.delete(id)
+      return next
+    })
   const summary = summarizeProjectBindings(query.data)
   if (!query.data || summary.attentionCount === 0) return null
 
@@ -398,7 +419,8 @@ export function ProjectBindingsBanner({
   const items = [...summary.invalid, ...summary.proposed]
 
   const recheck = async (c: ProjectNodeCandidate) => {
-    setBusyNode(c.id)
+    if (busyNodes.has(c.id)) return
+    markBusy(c.id, true)
     setCardErrors((prev) => {
       const next = { ...prev }
       delete next[c.id]
@@ -407,25 +429,18 @@ export function ProjectBindingsBanner({
     try {
       const updated = await projectNodesApi.verify(project.id, c.id, scope)
       await query.reload()
-      toast(
-        t(
-          updated.status === "active"
-            ? "pages:projects.nodes.toast.verified"
-            : "pages:projects.nodes.toast.stillInvalid",
-          { node: candidateName(t, c) },
-        ),
-      )
+      toast(verifyResultToast(t, candidateName(t, c), updated))
     } catch (e) {
       setCardErrors((prev) => ({ ...prev, [c.id]: extractProjectAccessFailure(e) }))
     } finally {
-      setBusyNode("")
+      markBusy(c.id, false)
     }
   }
 
   const settleProposal = async (c: ProjectNodeCandidate, choice: "confirm" | "reject") => {
     const b = c.binding
-    if (!b) return
-    setBusyNode(c.id)
+    if (!b || busyNodes.has(c.id)) return
+    markBusy(c.id, true)
     setCardErrors((prev) => {
       const next = { ...prev }
       delete next[c.id]
@@ -451,12 +466,18 @@ export function ProjectBindingsBanner({
     } catch (e) {
       setCardErrors((prev) => ({ ...prev, [c.id]: extractProjectAccessFailure(e) }))
     } finally {
-      setBusyNode("")
+      markBusy(c.id, false)
     }
   }
 
   const unbind = async (c: ProjectNodeCandidate) => {
-    setBusyNode(c.id)
+    if (busyNodes.has(c.id)) return
+    markBusy(c.id, true)
+    setCardErrors((prev) => {
+      const next = { ...prev }
+      delete next[c.id]
+      return next
+    })
     try {
       await projectNodesApi.unbind(project.id, c.id, scope)
       await Promise.all([query.reload(), refresh()])
@@ -464,7 +485,7 @@ export function ProjectBindingsBanner({
     } catch (e) {
       setCardErrors((prev) => ({ ...prev, [c.id]: extractProjectAccessFailure(e) }))
     } finally {
-      setBusyNode("")
+      markBusy(c.id, false)
     }
   }
 
@@ -488,7 +509,7 @@ export function ProjectBindingsBanner({
         {items.map((c) => {
           const b = c.binding!
           const name = candidateName(t, c)
-          const busy = busyNode === c.id
+          const busy = busyNodes.has(c.id)
           const err = cardErrors[c.id]
           const isProposal = b.status === "proposed"
           const rowEditable = canMutateCandidate(c, editable)
@@ -662,11 +683,29 @@ export function ProjectNodesSummaryFact({
 }
 
 /** Inline editor for binding or editing one Node on a project (directory + remote_git modes). */
+function verifyResultToast(
+  t: ReturnType<typeof useT>,
+  node: string,
+  updated: ProjectNodeBinding,
+): string {
+  if (updated.status === "active" && updated.access_status === "verified") {
+    return t("pages:projects.nodes.toast.verified", { node })
+  }
+  if (updated.access_reason) {
+    return t("pages:projects.nodes.toast.checkFailed", {
+      node,
+      reason: t(`pages:projects.accessReasons.${updated.access_reason}`),
+    })
+  }
+  return t("pages:projects.nodes.toast.stillInvalid", { node })
+}
+
 function NodeBindEditor({
   project,
   candidate,
   existing,
   hasLiveLocal,
+  onRemoteSaved,
   onDone,
   onCancel,
 }: {
@@ -674,6 +713,7 @@ function NodeBindEditor({
   candidate: ProjectNodeCandidate
   existing?: ProjectNodeBinding | null
   hasLiveLocal: boolean
+  onRemoteSaved?: () => Promise<void>
   onDone: () => Promise<void>
   onCancel: () => void
 }) {
@@ -703,9 +743,9 @@ function NodeBindEditor({
   const trimmedUrl = remoteUrlDraft.trim()
   const trimmedBranch = branchDraft.trim()
   const canEditBranch = project.kind === "git"
-  const remoteChanged =
-    trimmedUrl !== (project.remote_url ?? "").trim() ||
-    (canEditBranch && trimmedBranch !== (project.default_branch ?? "").trim())
+  const urlChanged = trimmedUrl !== (project.remote_url ?? "").trim()
+  const branchChanged = canEditBranch && trimmedBranch !== (project.default_branch ?? "").trim()
+  const remoteChanged = urlChanged || branchChanged
   const urlHasCreds = hasHttpUrlUserinfo(trimmedUrl)
   const blockedByLocalAdmin = hasLiveLocal && !st.owner && remoteChanged
 
@@ -715,13 +755,15 @@ function NodeBindEditor({
       setFailure({ message: t("pages:projects.remoteUrlCredentials") })
       return false
     }
+    const payload: Partial<RProject> = {}
+    if (urlChanged || !project.remote_url?.trim()) payload.remote_url = trimmedUrl
+    if (branchChanged) payload.default_branch = trimmedBranch || null
+    if (Object.keys(payload).length === 0) return true
     setSavingRemote(true)
     setFailure(null)
     try {
-      const payload: Partial<RProject> = { remote_url: trimmedUrl }
-      if (canEditBranch) payload.default_branch = trimmedBranch || null
       await api.patchProject(project.id, payload)
-      await refresh()
+      await Promise.all([refresh(), onRemoteSaved?.()])
       toast(t("common:state.saved"))
       return true
     } catch (e) {
@@ -919,10 +961,17 @@ export function ProjectNodesSection({
   const t = useT()
   const scope = activeScope()
   const [editingNode, setEditingNode] = useState<string | null>(null)
-  const [busyNode, setBusyNode] = useState("")
+  const [busyNodes, setBusyNodes] = useState<Set<string>>(() => new Set())
   const [pruning, setPruning] = useState(false)
   const [staleOpen, setStaleOpen] = useState(false)
   const [rowErrors, setRowErrors] = useState<Record<string, StructuredAccessFailure>>({})
+  const markBusy = (id: string, on: boolean) =>
+    setBusyNodes((prev) => {
+      const next = new Set(prev)
+      if (on) next.add(id)
+      else next.delete(id)
+      return next
+    })
 
   useEffect(() => {
     if (initialFocusNodeId) {
@@ -940,7 +989,8 @@ export function ProjectNodesSection({
   )
 
   const verify = async (c: ProjectNodeCandidate) => {
-    setBusyNode(c.id)
+    if (busyNodes.has(c.id)) return
+    markBusy(c.id, true)
     setRowErrors((prev) => {
       const next = { ...prev }
       delete next[c.id]
@@ -949,23 +999,17 @@ export function ProjectNodesSection({
     try {
       const updated = await projectNodesApi.verify(project.id, c.id, scope)
       await query.reload()
-      toast(
-        t(
-          updated.status === "active"
-            ? "pages:projects.nodes.toast.verified"
-            : "pages:projects.nodes.toast.stillInvalid",
-          { node: candidateName(t, c) },
-        ),
-      )
+      toast(verifyResultToast(t, candidateName(t, c), updated))
     } catch (e) {
       setRowErrors((prev) => ({ ...prev, [c.id]: extractProjectAccessFailure(e) }))
     } finally {
-      setBusyNode("")
+      markBusy(c.id, false)
     }
   }
 
   const unbind = async (c: ProjectNodeCandidate) => {
-    setBusyNode(c.id)
+    if (busyNodes.has(c.id)) return
+    markBusy(c.id, true)
     setRowErrors((prev) => {
       const next = { ...prev }
       delete next[c.id]
@@ -979,14 +1023,14 @@ export function ProjectNodesSection({
     } catch (e) {
       setRowErrors((prev) => ({ ...prev, [c.id]: extractProjectAccessFailure(e) }))
     } finally {
-      setBusyNode("")
+      markBusy(c.id, false)
     }
   }
 
   const settleProposal = async (c: ProjectNodeCandidate, choice: "confirm" | "reject") => {
     const b = c.binding
-    if (!b) return
-    setBusyNode(c.id)
+    if (!b || busyNodes.has(c.id)) return
+    markBusy(c.id, true)
     setRowErrors((prev) => {
       const next = { ...prev }
       delete next[c.id]
@@ -1012,7 +1056,7 @@ export function ProjectNodesSection({
     } catch (e) {
       setRowErrors((prev) => ({ ...prev, [c.id]: extractProjectAccessFailure(e) }))
     } finally {
-      setBusyNode("")
+      markBusy(c.id, false)
     }
   }
 
@@ -1119,7 +1163,7 @@ export function ProjectNodesSection({
           {ordered.map((c) => {
             const b = c.binding ?? null
             const name = candidateName(t, c)
-            const busy = busyNode === c.id
+            const busy = busyNodes.has(c.id)
             const rowEditable = canMutateCandidate(c, editable)
             const editing = rowEditable && editingNode === c.id
             const err = rowErrors[c.id]
@@ -1141,7 +1185,9 @@ export function ProjectNodesSection({
             const showNonInvalidNotice =
               (!b || b.status !== "invalid") &&
               !editing &&
-              (!!err || (b?.status === "proposed" && hasPersistedProposalFailure(b)))
+              (!!err ||
+                (b?.status === "proposed" && hasPersistedProposalFailure(b)) ||
+                (b?.status === "active" && b.access_status === "error" && !!b.access_reason))
 
             return (
               <div key={c.id} className="flex flex-col gap-2.5 p-4" data-proj-node-row={c.id}>
@@ -1294,6 +1340,7 @@ export function ProjectNodesSection({
                     candidate={c}
                     existing={b}
                     hasLiveLocal={hasLiveLocal}
+                    onRemoteSaved={query.reload}
                     onDone={async () => {
                       setEditingNode(null)
                       await query.reload()

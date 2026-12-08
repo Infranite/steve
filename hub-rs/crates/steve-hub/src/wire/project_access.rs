@@ -541,7 +541,6 @@ impl ProjectAccessService {
         }
     }
 
-    /// `PUT /api/projects/{id}/nodes/{node_id}`: verify live repository access before activating.
     /// Resolve `"~"` or `"~/..."` on the target Node itself (`describe_dir` with
     /// `with_readme: false`) so home-relative directory picks returned by `/api/fs/browse` bind
     /// cleanly on both colocated local and paired remote Nodes without assuming the Hub's `$HOME`.
@@ -551,19 +550,25 @@ impl ProjectAccessService {
         raw: &str,
     ) -> Result<String, ApiError> {
         let checked_at = now();
-        let res = if node_id == "local" {
+        let rpc_res = if node_id == "local" {
             let Some(local) = self.workspaces.as_ref().and_then(|w| w.local_node()) else {
                 return Err(offline_probe(checked_at, "local node is offline").into_api_error());
             };
-            local
-                .describe_dir(na::DescribeDirRequest {
+            tokio::time::timeout(
+                CHECK_RPC_TIMEOUT,
+                local.describe_dir(na::DescribeDirRequest {
                     path: raw.to_owned(),
                     with_readme: false,
-                })
-                .await
-                .map_err(map_remote_node_err)
+                }),
+            )
+            .await
         } else {
-            let (remote, caps) = self.resolve_remote_project_caps(node_id).await?;
+            let (remote, caps) = match self.resolve_remote_project_caps(node_id).await {
+                Ok(v) => v,
+                Err(err) => {
+                    return Err(register_root_error_to_probe(err, checked_at).into_api_error());
+                }
+            };
             if !caps.supports_project_ops() {
                 return Err(register_root_error_to_probe(
                     remote_project_ops_gate_error(&caps),
@@ -571,18 +576,29 @@ impl ProjectAccessService {
                 )
                 .into_api_error());
             }
-            remote
-                .describe_dir(na::DescribeDirRequest {
+            tokio::time::timeout(
+                CHECK_RPC_TIMEOUT,
+                remote.describe_dir(na::DescribeDirRequest {
                     path: raw.to_owned(),
                     with_readme: false,
-                })
-                .await
-                .map_err(map_remote_node_err)
+                }),
+            )
+            .await
         };
-        let info = match res {
-            Ok(info) => info,
-            Err(err) => {
-                return Err(register_root_error_to_probe(err, checked_at).into_api_error());
+        let info = match rpc_res {
+            Ok(Ok(info)) => info,
+            Ok(Err(err)) => {
+                return Err(map_node_rpc_error(err, checked_at).into_api_error());
+            }
+            Err(_) => {
+                return Err(AccessProbeResult {
+                    access_status: ProjectNodeAccessStatus::Error,
+                    access_reason: Some(ProjectNodeAccessReason::Timeout),
+                    access_detail: Some("node directory lookup timed out".into()),
+                    resolved_path: None,
+                    checked_at,
+                }
+                .into_api_error());
             }
         };
         if !info.exists || !info.is_dir {
@@ -603,6 +619,7 @@ impl ProjectAccessService {
         Ok(info.resolved_path)
     }
 
+    /// `PUT /api/projects/{id}/nodes/{node_id}`: verify live repository access before activating.
     pub async fn bind_node(
         &self,
         c: &Ctx,
@@ -2531,6 +2548,7 @@ fn require_unarchived_project_tx(
 fn map_remote_node_err(e: na::Error) -> ApiError {
     match e.code {
         na::Code::Unavailable => ApiError::Json(503, steve_i18n::t!("hub.workspaces.offline")),
+        na::Code::Timeout => ApiError::Json(504, e.safe_detail),
         na::Code::Forbidden => ApiError::Json(403, e.safe_detail),
         na::Code::Invalid => ApiError::bad_request(e.safe_detail),
         _ => ApiError::internal(e.safe_detail),
@@ -2548,6 +2566,13 @@ fn remote_project_ops_gate_error(caps: &na::Capabilities) -> ApiError {
 fn register_root_error_to_probe(err: ApiError, checked_at: i64) -> AccessProbeResult {
     match err {
         ApiError::Json(503, detail) => offline_probe(checked_at, &detail),
+        ApiError::Json(504, detail) => AccessProbeResult {
+            access_status: ProjectNodeAccessStatus::Error,
+            access_reason: Some(ProjectNodeAccessReason::Timeout),
+            access_detail: Some(detail),
+            resolved_path: None,
+            checked_at,
+        },
         ApiError::Json(409, detail) => AccessProbeResult {
             access_status: ProjectNodeAccessStatus::Error,
             access_reason: Some(ProjectNodeAccessReason::UnsupportedNode),
@@ -3162,5 +3187,54 @@ mod tests {
             is_tilde_dir_path(ProjectNodeBindingMode::RemoteGit, Some("~/code/app")),
             None
         );
+    }
+
+    #[test]
+    fn timeout_and_offline_errors_map_to_structured_project_access_errors() {
+        let checked_at = 1_700_000_000_000;
+        let rpc_timeout = map_node_rpc_error(
+            na::Error::new(na::Code::Timeout, "describe_dir timed out"),
+            checked_at,
+        )
+        .into_api_error();
+        assert!(matches!(
+            rpc_timeout,
+            ApiError::ProjectAccess {
+                status: 409,
+                access_status: ProjectNodeAccessStatus::Error,
+                access_reason: ProjectNodeAccessReason::Timeout,
+                ..
+            }
+        ));
+
+        let probe_timeout = register_root_error_to_probe(
+            map_remote_node_err(na::Error::new(na::Code::Timeout, "probe timed out")),
+            checked_at,
+        )
+        .into_api_error();
+        assert!(matches!(
+            probe_timeout,
+            ApiError::ProjectAccess {
+                status: 409,
+                access_status: ProjectNodeAccessStatus::Error,
+                access_reason: ProjectNodeAccessReason::Timeout,
+                ..
+            }
+        ));
+
+        let offline = register_root_error_to_probe(
+            map_remote_node_err(na::Error::new(na::Code::Unavailable, "link closed")),
+            checked_at,
+        )
+        .into_api_error();
+        assert!(matches!(
+            offline,
+            ApiError::ProjectAccess {
+                status: 503,
+                access_status: ProjectNodeAccessStatus::Error,
+                access_reason: ProjectNodeAccessReason::NodeOffline,
+                ..
+            }
+        ));
     }
 }

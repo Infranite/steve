@@ -259,7 +259,7 @@ export function hasHttpUrlUserinfo(raw: string): boolean {
   if (prefixLen === 0) return false
   const rest = trimmed.slice(prefixLen)
   let end = rest.length
-  for (const sep of ["/", "?", "#", "\\"]) {
+  for (const sep of ["/", "?", "#"]) {
     const idx = rest.indexOf(sep)
     if (idx !== -1 && idx < end) end = idx
   }

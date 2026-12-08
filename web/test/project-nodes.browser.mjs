@@ -139,6 +139,18 @@ async function runProjectFlow({ lang, theme, width, height }) {
       verifyAttempts += 1
       return json(route, { error: "gateway unreachable" }, 502)
     }
+    if (u.pathname === "/api/projects/prj_1/nodes/local/verify" && m === "POST") {
+      const degraded = makeBinding("local", "active", "directory", {
+        access_status: "error",
+        access_reason: "node_offline",
+        access_detail: "link disconnected",
+      })
+      nodesResp = {
+        ...nodesResp,
+        candidates: nodesResp.candidates.map((c) => (c.id === "local" ? { ...c, online: false, binding: degraded } : c)),
+      }
+      return json(route, degraded)
+    }
     if (u.pathname === "/api/projects/prj_1/nodes/nod_broken" && m === "PUT") {
       const body = req.postDataJSON()
       binds.push(["nod_broken", body])
@@ -289,16 +301,29 @@ async function runProjectFlow({ lang, theme, width, height }) {
     await page.waitForFunction(() => !document.querySelector('[data-node-bind-editor="nod_broken"]'))
     assert.equal(patches.length, 1)
     assert.equal(patches[0].remote_url, "https://github.com/example/fixed.git")
+    assert.equal("default_branch" in patches[0], false, "unchanged default_branch must not be sent in PATCH payload")
     assert.deepEqual(binds[0], ["nod_broken", { mode: "remote_git" }])
 
+    // Verifying an active binding that returns access_status="error" (node_offline) must NOT show a "verified" toast
+    // and must render an inline AccessRefusalNotice on the row.
+    const localRow = page.locator('[data-proj-node-row="local"]')
+    await localRow.locator('[data-proj-node-verify="local"]').click()
+    await localRow.locator('[data-access-refusal="node_offline"]').waitFor()
+    const afterVerifyText = await page.locator("body").innerText()
+    assert.ok(
+      !afterVerifyText.includes("access verified") && !afterVerifyText.includes("权限核实正常"),
+      "offline active verify must not show verified toast",
+    )
+
     // Directory browser on unbound remote Node: remote 403 maps to #/settings/mydevices/nodes/nod_free/settings,
-    // and picking ~/code/app submits it cleanly for backend Node-side ~ expansion.
+    // exposes a reset-to-default-folder button, and picking ~/code/app submits it cleanly for backend ~ expansion.
     await page.locator('[data-proj-node-bind="nod_free"]').click()
     const freeEditor = page.locator('[data-node-bind-editor="nod_free"]')
     await freeEditor.locator('[data-dir="app"]').waitFor()
     await freeEditor.locator("[data-bind-path-input]").fill("/denied")
     await freeEditor.locator('[data-dir-browser-repair="node_access"]').waitFor()
-    await freeEditor.locator("[data-bind-path-input]").fill("~/code")
+    await freeEditor.locator("[data-dir-browser-reset]").click()
+    await freeEditor.locator('[data-dir="app"]').waitFor()
     await freeEditor.locator('[data-dir="app"]').click()
     await freeEditor.locator("[data-bind-save]").click()
     await page.waitForFunction(() => !document.querySelector('[data-node-bind-editor="nod_free"]'))
@@ -312,7 +337,7 @@ async function runProjectFlow({ lang, theme, width, height }) {
   }
 }
 
-async function runDialogRoleFlow({ role, admittedIds }) {
+async function runDialogRoleFlow({ role, admittedIds, dispatchMode = "ok" }) {
   const page = await browser.newPage({ locale: "en", viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" })
   page.setDefaultTimeout(10_000)
   const errors = []
@@ -321,11 +346,20 @@ async function runDialogRoleFlow({ role, admittedIds }) {
 
   const created = []
   let browsedHub = false
+  let browsedRemote = false
+  let releaseDispatch = null
+  const dispatchGate = dispatchMode === "pending"
+    ? new Promise((resolve) => { releaseDispatch = resolve })
+    : null
+  let nodesServed = null
+  const nodesServedDone = new Promise((resolve) => { nodesServed = resolve })
+
   await page.route((u) => u.pathname.startsWith("/api/"), async (route) => {
     const req = route.request()
     const u = new URL(req.url())
     if (u.pathname === "/api/devices") return json(route, { devices: [] })
     if (u.pathname === "/api/nodes") {
+      nodesServed?.()
       return json(route, {
         nodes: [
           { node_id: "local", name: "Hub", fingerprint: "fp0", state: "active", linked: true, local: true },
@@ -335,6 +369,10 @@ async function runDialogRoleFlow({ role, admittedIds }) {
       })
     }
     if (u.pathname === "/api/dispatch-nodes") {
+      if (dispatchGate) await dispatchGate
+      if (dispatchMode === "error") {
+        return json(route, { error: "admission lookup unavailable" }, 500)
+      }
       return json(route, {
         nodes: admittedIds.map((id) => ({
           id,
@@ -349,7 +387,9 @@ async function runDialogRoleFlow({ role, admittedIds }) {
       })
     }
     if (u.pathname === "/api/fs/browse") {
-      if (u.searchParams.get("node") === "hub") browsedHub = true
+      const targetNode = u.searchParams.get("node")
+      if (targetNode === "hub") browsedHub = true
+      else browsedRemote = true
       return json(route, { path: "~/work", parent: "~", exists: true, denied: false, git: false, dirs: [], more: false })
     }
     if (u.pathname === "/api/projects" && req.method() === "POST") {
@@ -380,11 +420,36 @@ async function runDialogRoleFlow({ role, admittedIds }) {
   try {
     await page.goto(`${base}/test/fixtures/project-nodes.html?view=dialog&role=${role}`)
     await page.locator("[data-new-project-dialog]").waitFor()
-    if (role === "wsowner" && !admittedIds.includes("nod_ready")) {
+    if (dispatchMode === "error") {
+      await page.locator("[data-dispatch-nodes-error]").waitFor()
+      if (role === "wsowner") {
+        // Fail-closed: remote Nodes stay disabled on admission failure, portable remains selected, single admin hint.
+        await page.locator("[data-project-remote]").waitFor()
+        assert.equal(browsedHub, false, "must not browse Hub on admission error")
+        assert.equal(browsedRemote, false, "must not browse remote Node on admission error")
+        assert.equal(await page.locator("[data-setup-local-admin-hint]").count(), 1, "must not render duplicate admin hints")
+        assert.equal(await page.locator('[data-project-mode="existing"]').isDisabled(), true)
+      } else if (role === "admin") {
+        await page.locator('[data-dir-browser-node="hub"]').waitFor()
+        assert.equal(browsedRemote, false, "admin must not auto-browse unverified remote Node on admission error")
+      }
+    } else if (dispatchMode === "pending") {
+      await nodesServedDone
+      await page.locator("[data-project-remote]").waitFor()
+      assert.equal(await page.locator('[data-project-mode="existing"]').isDisabled(), true, "must fail-closed while dispatch-nodes is loading")
+      assert.equal(browsedHub, false, "must not browse Hub while dispatch-nodes is loading")
+      assert.equal(browsedRemote, false, "must not browse remote Node while dispatch-nodes is loading")
+      assert.equal(await page.locator("[data-setup-local-admin-hint]").count(), 1)
+      releaseDispatch?.()
+      await page.locator('[data-dir-browser-node="nod_ready"]').waitFor()
+      assert.equal(browsedHub, false)
+    } else if (role === "wsowner" && !admittedIds.includes("nod_ready")) {
       // Non-admin workspace owner in a shared workspace: never browses Hub local fs, defaults to portable mode.
       await page.locator("[data-project-remote]").waitFor()
       assert.equal(browsedHub, false, "non-admin workspace owner must not browse local Hub Node")
+      assert.equal(browsedRemote, false, "non-admin workspace owner must not browse unadmitted remote Node")
       await page.locator("[data-setup-local-admin-hint]").waitFor()
+      assert.equal(await page.locator("[data-setup-local-admin-hint]").count(), 1)
       await page.locator("[data-project-remote]").fill("https://tok@github.com/example/repo.git")
       await page.locator("[data-project-remote-creds-error]").waitFor()
       assert.equal(await page.locator('[data-testid="project-go"]').isDisabled(), true)
@@ -410,6 +475,9 @@ try {
   await runProjectFlow({ lang: "en", theme: "dark", width: 390, height: 844 })
   await runDialogRoleFlow({ role: "wsowner", admittedIds: ["local"] })
   await runDialogRoleFlow({ role: "wsowner", admittedIds: ["local", "nod_ready"] })
+  await runDialogRoleFlow({ role: "wsowner", admittedIds: ["local", "nod_ready"], dispatchMode: "pending" })
+  await runDialogRoleFlow({ role: "wsowner", admittedIds: ["local", "nod_ready"], dispatchMode: "error" })
+  await runDialogRoleFlow({ role: "admin", admittedIds: ["local", "nod_ready"], dispatchMode: "error" })
   console.log("project-nodes ok")
 } finally {
   await browser.close()
