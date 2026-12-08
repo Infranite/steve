@@ -79,6 +79,8 @@ pub struct Pull {
     pub base_ref: String,
     pub base_sha: String,
     pub user: String,
+    pub author_association: String,
+    pub head_repo_id: Option<u64>,
     /// `clean`, `dirty`, `blocked`, `unknown`… (`mergeable_state`).
     pub mergeable_state: String,
     pub merge_commit_sha: Option<String>,
@@ -401,13 +403,24 @@ impl World {
         })
     }
 
-    fn branch_ref_json(&self, repo: &str, r#ref: &str, sha: &str) -> Value {
+    fn branch_ref_json_with_repo(
+        &self,
+        repo: &str,
+        r#ref: &str,
+        sha: &str,
+        override_repo_id: Option<u64>,
+    ) -> Value {
         let owner = repo.split('/').next().unwrap_or_default();
-        let repo_json = self
+        let mut repo_json = self
             .repos
             .get(repo)
             .map(|r| self.repo_json(r))
             .unwrap_or(Value::Null);
+        if let Some(id) = override_repo_id
+            && let Some(obj) = repo_json.as_object_mut()
+        {
+            obj.insert("id".into(), json!(id));
+        }
         json!({
             "label": format!("{owner}:{}", r#ref),
             "ref": r#ref,
@@ -415,6 +428,10 @@ impl World {
             "user": self.user_json(owner),
             "repo": repo_json,
         })
+    }
+
+    fn branch_ref_json(&self, repo: &str, r#ref: &str, sha: &str) -> Value {
+        self.branch_ref_json_with_repo(repo, r#ref, sha, None)
     }
 
     pub fn pull_json(&self, p: &Pull) -> Value {
@@ -431,6 +448,7 @@ impl World {
             "locked": false,
             "title": p.title,
             "user": self.user_json(&p.user),
+            "author_association": p.author_association,
             "body": p.body,
             "created_at": iso(p.created),
             "updated_at": iso(p.updated),
@@ -438,7 +456,7 @@ impl World {
             "merged_at": p.merged_at.map(iso),
             "merge_commit_sha": p.merge_commit_sha,
             "draft": p.draft,
-            "head": self.branch_ref_json(&p.repo, &p.head_ref, &p.head_sha),
+            "head": self.branch_ref_json_with_repo(&p.repo, &p.head_ref, &p.head_sha, p.head_repo_id),
             "base": self.branch_ref_json(&p.repo, &p.base_ref, &p.base_sha),
             "merged": p.merged,
             "mergeable": match p.mergeable_state.as_str() { "unknown" => Value::Null, "dirty" => json!(false), _ => json!(true) },
@@ -561,7 +579,7 @@ impl World {
                     "url": self.api(&format!("/repos/{}/pulls/{}", p.repo, p.number)),
                     "id": p.id,
                     "number": p.number,
-                    "head": {"ref": p.head_ref, "sha": p.head_sha, "repo": {"id": self.repos.get(repo).map(|r| r.id), "url": self.api(&format!("/repos/{repo}")), "name": repo.split('/').nth(1)}},
+                    "head": {"ref": p.head_ref, "sha": p.head_sha, "repo": {"id": p.head_repo_id.or_else(|| self.repos.get(repo).map(|r| r.id)), "url": self.api(&format!("/repos/{repo}")), "name": repo.split('/').nth(1)}},
                     "base": {"ref": p.base_ref, "sha": p.base_sha, "repo": {"id": self.repos.get(repo).map(|r| r.id), "url": self.api(&format!("/repos/{repo}")), "name": repo.split('/').nth(1)}},
                 })
             })

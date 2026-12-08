@@ -42,6 +42,10 @@ pub struct NewProject {
     pub remote_url: Option<String>,
     #[serde(default)]
     pub default_branch: Option<String>,
+    #[serde(default)]
+    pub review_skill_id: Option<String>,
+    #[serde(default)]
+    pub pre_merge_checks: Vec<steve_types::PreMergeCheckRule>,
 }
 
 /// Fields of a project that may change; nullable columns use `Some(None)` for "set to null".
@@ -85,6 +89,14 @@ pub struct ProjectPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub default_branch: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "double",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_skill_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_merge_checks: Option<Vec<steve_types::PreMergeCheckRule>>,
 }
 
 pub struct Projects<'a>(&'a Store);
@@ -134,11 +146,17 @@ impl Projects<'_> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let review_skill_id = p
+                .review_skill_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let pre_merge_checks = to_json(&p.pre_merge_checks)?;
             let transaction = w.tx()?;
             let tx = transaction.connection();
             tx.run(
-                "INSERT INTO projects (id, workspace_id, name, description, device_id, path, kind, worktree, default_bot, release, remote_url, default_branch, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, ws, p.name, p.description, p.device_id, p.path, p.kind, p.worktree as i64, p.default_bot, release, remote_url, default_branch, t, t],
+                "INSERT INTO projects (id, workspace_id, name, description, device_id, path, kind, worktree, default_bot, release, remote_url, default_branch, review_skill_id, pre_merge_checks, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, ws, p.name, p.description, p.device_id, p.path, p.kind, p.worktree as i64, p.default_bot, release, remote_url, default_branch, review_skill_id, pre_merge_checks, t, t],
             )?;
             if !p.path.is_empty()
                 && let Some(node_id) = crate::types::project_checkout_node(&p.device_id)
@@ -184,6 +202,8 @@ impl Projects<'_> {
                 };
                 let remote_url = trimmed_opt(&p.remote_url);
                 let default_branch = trimmed_opt(&p.default_branch);
+                let review_skill_id = trimmed_opt(&p.review_skill_id);
+                let pre_merge_checks = p.pre_merge_checks.as_ref().map(to_json).transpose()?;
                 let mut s = Sets::default();
                 s.val("name", p.name.clone())
                     .val("description", p.description.clone())
@@ -195,7 +215,9 @@ impl Projects<'_> {
                     .null("release", release)
                     .val("archived", p.archived)
                     .null("remote_url", remote_url)
-                    .null("default_branch", default_branch);
+                    .null("default_branch", default_branch)
+                    .null("review_skill_id", review_skill_id)
+                    .val("pre_merge_checks", pre_merge_checks);
                 let ts = now();
                 let mut cleared_node_id: Option<String> = None;
                 if !s.is_empty() {

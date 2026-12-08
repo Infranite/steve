@@ -48,6 +48,7 @@ pub fn routes(cx: Arc<FlowCx>) -> Router<Modules> {
         .merge(crate::corrections::routes())
         .merge(crate::flow_drafts::routes())
         .merge(crate::bots::routes())
+        .merge(crate::change_request::api::routes())
         .layer(Extension(cx))
 }
 

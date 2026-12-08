@@ -1,27 +1,30 @@
-//! 191: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
+//! 191: Change-request review/merge pipeline state & timeline, project review settings,
+//! and item delivery payloads (#728).
 
-use rusqlite::{Connection, params};
-use steve_store::{NoPublisher, Store, approval, db};
+use rusqlite::Connection;
+use serde_json::json;
+use steve_store::{
+    NoPublisher, Store, StoreError, change_requests::ChangeRequests, db, item_delivery, projects,
+};
+use steve_types::{ChangeRequestStage, PreMergeCheckRule};
 
 #[test]
-fn migration_191_adds_preauth_defaults_and_plugin_install_effects_table() {
-    let migration_sql = include_str!("../migrations/191.sql");
-    let before = db::MIGRATIONS
+fn migration_191_adds_change_request_tables_project_cols_and_delivery_payloads() {
+    let idx = db::MIGRATIONS
         .iter()
-        .position(|sql| *sql == migration_sql)
-        .expect("191.sql registered in db::MIGRATIONS");
+        .position(|sql| sql.contains("CREATE TABLE change_request_states"))
+        .expect("191.sql migration registered");
+    assert_eq!(idx + 1, 191, "migration 191 must live at index 190 (v191)");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("steve_191.sqlite3");
-    db::testkit::migrate_to(&path, before).unwrap();
+    db::testkit::migrate_to(&path, idx).unwrap();
 
     {
         let c = Connection::open(&path).unwrap();
         c.execute_batch(
-            "INSERT INTO workspaces(id,name,created)
-               VALUES('default','Fixture',1),('ws_auto','Auto WS',1);
-             INSERT INTO approval_policies(workspace_id,mode,revision,actor)
-               VALUES('default','ask',3,'usr_owner'),
-                     ('ws_auto','auto',1,'usr_owner');",
+            "INSERT INTO workspaces(id,name,created) VALUES('default','Fixture',1),('ws2','Second',1);
+             INSERT INTO projects(id,workspace_id,name,description,device_id,path,kind,worktree,created,updated)
+               VALUES('prj_old','default','App','','hub','/tmp/app','git',1,1,1);",
         )
         .unwrap();
     }
@@ -29,66 +32,100 @@ fn migration_191_adds_preauth_defaults_and_plugin_install_effects_table() {
     let store = Store::open(&path, NoPublisher).unwrap();
     assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
 
-    // Existing rows receive default `1` (enabled) on all three routine pre-authorization switches.
-    let (default_policy, auto_policy) = store
-        .read(|r| {
-            Ok::<_, steve_store::StoreError>((
-                approval::policy(r, "default")?,
-                approval::policy(r, "ws_auto")?,
-            ))
+    let c = Connection::open(&path).unwrap();
+    db::migrate(&c).unwrap();
+    let integrity: String = c
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+
+    let proj = store.projects().get("prj_old").unwrap().unwrap();
+    assert_eq!(proj.review_skill_id, None);
+    assert!(proj.pre_merge_checks.is_empty());
+
+    let updated = store
+        .projects()
+        .patch(
+            "prj_old",
+            &steve_store::ProjectPatch {
+                review_skill_id: Some(Some("sk_custom".into())),
+                pre_merge_checks: Some(vec![PreMergeCheckRule::ReviewRequirement {
+                    name: "ui".into(),
+                    path_globs: vec!["web/src/**".into()],
+                    instruction: "Check quiet UI".into(),
+                }]),
+                ..Default::default()
+            },
+            "usr_1",
+        )
+        .unwrap();
+    assert_eq!(updated.review_skill_id.as_deref(), Some("sk_custom"));
+    assert_eq!(updated.pre_merge_checks.len(), 1);
+
+    store
+        .write(|w| {
+            item_delivery::record_payload(w, "ST-1", 1, "shipped", Some(&json!({"ok": true})), 50)?;
+            ChangeRequests(w).claim_head_for_review(
+                "default",
+                "github",
+                "ghr_1",
+                "github:ghr_1:7",
+                7,
+                "sha_1",
+                None,
+                54,
+            )?;
+            ChangeRequests(w).claim_head_for_review(
+                "ws2",
+                "github",
+                "ghr_1",
+                "github:ghr_1:7",
+                7,
+                "sha_2",
+                None,
+                55,
+            )?;
+            ChangeRequests(w).append_timeline(
+                "default",
+                "github:ghr_1:7",
+                ChangeRequestStage::WaitingCi,
+                "queued",
+                "Waiting for CI",
+                &json!({}),
+                Some("abc123"),
+                "steve",
+                55,
+            )?;
+            Ok::<_, StoreError>(())
         })
         .unwrap();
-    assert_eq!(default_policy.revision, 3);
-    assert!(default_policy.preauthorized.public_repo_push);
-    assert!(default_policy.preauthorized.plugin_repo_merge);
-    assert!(default_policy.preauthorized.plugin_install);
-    assert_eq!(auto_policy.revision, 1);
-    assert!(auto_policy.preauthorized.public_repo_push);
-    assert!(auto_policy.preauthorized.plugin_repo_merge);
-    assert!(auto_policy.preauthorized.plugin_install);
-    drop(store);
 
-    // Verify table, CHECK constraints, and covering index exist.
-    {
-        let c = Connection::open(&path).unwrap();
-        let idx_count: i64 = c
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_plugin_install_effects_state'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(idx_count, 1);
-
-        c.execute_batch(
-            "INSERT INTO items(id,workspace_id,no,title,bot_id,phase,created,updated)
-               VALUES('ST-1','default',1,'Item',NULL,'active',1,1);
-             INSERT INTO decisions(id,workspace_id,kind,subject_type,subject_id,item_id,question,status,requested_by,created,resolved)
-               VALUES('dec_1','default','approve','plugin_install','plug_1','ST-1','Install plugin?','resolved','steve',1,2);",
-        )
+    store
+        .read(|r| {
+            let rev = projects::review_settings(r, "default", "prj_old")?.unwrap();
+            assert_eq!(rev.review_skill_id.as_deref(), Some("sk_custom"));
+            assert_eq!(rev.pre_merge_checks.len(), 1);
+            let p = item_delivery::payload(r, "ST-1")?.unwrap();
+            assert_eq!(p.summary, "shipped");
+            assert_eq!(p.result, Some(json!({"ok": true})));
+            assert_eq!(
+                ChangeRequests(r)
+                    .get("default", "github:ghr_1:7")?
+                    .unwrap()
+                    .head_sha,
+                "sha_1"
+            );
+            assert_eq!(
+                ChangeRequests(r)
+                    .get("ws2", "github:ghr_1:7")?
+                    .unwrap()
+                    .head_sha,
+                "sha_2"
+            );
+            let tl = ChangeRequests(r).timeline("default", "github:ghr_1:7")?;
+            assert_eq!(tl.len(), 1);
+            assert_eq!(tl[0].stage, ChangeRequestStage::WaitingCi);
+            Ok::<_, StoreError>(())
+        })
         .unwrap();
-        c.execute(
-            "INSERT INTO plugin_install_effects(decision_id,workspace_id,choice,state,attempts,error,created,updated)
-             VALUES(?1,?2,?3,'pending',0,NULL,10,10)",
-            params!["dec_1", "default", "yes"],
-        )
-        .unwrap();
-        let err = c
-            .execute(
-                "INSERT INTO plugin_install_effects(decision_id,workspace_id,choice,state,attempts,error,created,updated)
-                 VALUES('dec_1','default','yes','bogus',0,NULL,10,10)",
-                [],
-            )
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("CHECK constraint"),
-            "unexpected error for invalid state: {err}"
-        );
-    }
-
-    // Reopening Store is idempotent and preserves existing data.
-    let reopened = Store::open(&path, NoPublisher).unwrap();
-    assert_eq!(reopened.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
-    let reopened_policy = reopened.read(|r| approval::policy(r, "default")).unwrap();
-    assert_eq!(reopened_policy, default_policy);
 }

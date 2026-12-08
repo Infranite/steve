@@ -340,6 +340,7 @@
   "hub.not_found.panel": "No such panel",
   "hub.not_found.project": "No such project",
   "hub.not_found.session": "No such conversation",
+  "hub.not_found.skill": "No such skill",
   "hub.not_found.tag": "No such tag",
   "hub.not_found.workspace": "No such space",
   "hub.notice.archived": "Archived %{n} items finished %{days} days ago or more: %{ids}",

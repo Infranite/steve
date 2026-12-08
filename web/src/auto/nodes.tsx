@@ -29,7 +29,21 @@ const isKind = (k: string): k is Kind => Object.hasOwn(KIND, k)
 /** [label, icon, group] of a node kind, in the current language */
 export const kindOf = (k: string): [string, LucideIcon, string] => (isKind(k) ? [t(`auto:kind.${k}`), KIND[k][0], t(`auto:group.${KIND[k][1]}`)] : [k, WorkflowIcon, t("auto:group.other")])
 /* an action's key in the hub → its label key */
-const ACTION_KEY = { "item.create": "itemCreate", "item.link": "itemLink", notify: "notify", digest: "digest", ignore: "ignore", reply_as: "replyAs", send_to_space: "sendToSpace" } as const
+const ACTION_KEY = {
+  "item.create": "itemCreate",
+  "item.link": "itemLink",
+  notify: "notify",
+  digest: "digest",
+  ignore: "ignore",
+  reply_as: "replyAs",
+  send_to_space: "sendToSpace",
+  "change_request.admit": "crAdmit",
+  "change_request.start_review": "crStartReview",
+  "change_request.collect_verdict": "crCollectVerdict",
+  "change_request.merge": "crMerge",
+  "change_request.rework": "crRework",
+  "change_request.escalate": "crEscalate",
+} as const
 /** an action's label in the current language; undefined for an unknown action */
 export const actionLabel = (a: string | null | undefined) => (a && Object.hasOwn(ACTION_KEY, a) ? t(`auto:action.${ACTION_KEY[a as keyof typeof ACTION_KEY]}`) : undefined)
 const EFFECT_ACTIONS = ["reply_as", "send_to_space"]
@@ -268,7 +282,7 @@ function ActionEditor({ c, set, allowItemMode }: Ed & { allowItemMode: boolean }
   const t = useT()
   return (
     <div className="flex flex-col gap-2" data-action-editor>
-      <F label={t("auto:actionEd.action")}><Pick label={t("auto:actionEd.action")} value={a} options={Object.keys(ACTION_KEY).map((v) => ({ v, l: actionLabel(v) }))} onChange={(v) => set((x) => { for (const k of Object.keys(x)) delete x[k]; Object.assign(x, palette().flatMap((p) => p.items).find((i) => i[3].action === v)?.[3] ?? {}, { action: v }) })} className="w-full" /></F>
+      <F label={t("auto:actionEd.action")}><Pick label={t("auto:actionEd.action")} value={a} options={Object.keys(ACTION_KEY).filter((v) => !v.startsWith("change_request.") || v === a).map((v) => ({ v, l: actionLabel(v) }))} onChange={(v) => set((x) => { for (const k of Object.keys(x)) delete x[k]; Object.assign(x, palette().flatMap((p) => p.items).find((i) => i[3].action === v)?.[3] ?? {}, { action: v }) })} className="w-full" /></F>
       {a === "item.create" && <>
         {allowItemMode && <F label={t("auto:actionEd.mode")}><Segmented size="sm" value={c.mode ?? "start"} onChange={(v) => set((x) => { x.mode = v })} options={[["start", t("auto:actionEd.start")], ["propose", t("auto:actionEd.propose")]] as const} /></F>}
         <F label={t("auto:node.handTo")}><Pick label={t("auto:node.handToAria")} value={c.bot || "_"} options={[{ v: "_", l: t("auto:node.sourceBot") }, ...botOptions()]} onChange={(v) => set((x) => { if (v === "_") delete x.bot; else x.bot = v })} className="w-full" /></F>

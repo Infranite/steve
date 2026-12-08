@@ -505,6 +505,61 @@ CREATE TABLE profile_source_exclusions (
     PRIMARY KEY (workspace_id, user_id, source_kind, source_id)
 );
 
+CREATE TABLE projects (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    review_skill_id TEXT,
+    pre_merge_checks TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE change_request_states (
+    cr_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    platform TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    number BIGINT NOT NULL,
+    stage TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    reviewed_head_sha TEXT,
+    in_flight_head_sha TEXT,
+    review_item_id TEXT,
+    reviewer_bot_id TEXT,
+    origin_item_id TEXT,
+    active_rework_item_id TEXT,
+    rework_rounds BIGINT NOT NULL DEFAULT 0,
+    last_verdict TEXT,
+    last_error TEXT,
+    updated BIGINT NOT NULL,
+    PRIMARY KEY (workspace_id, cr_id)
+);
+
+CREATE INDEX idx_cr_states_ws_repo
+    ON change_request_states(workspace_id, repo_id, updated DESC);
+
+CREATE TABLE change_request_timeline (
+    id TEXT PRIMARY KEY,
+    cr_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    stage TEXT NOT NULL,
+    event_code TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '{}',
+    head_sha TEXT,
+    actor TEXT NOT NULL,
+    created BIGINT NOT NULL
+);
+
+CREATE INDEX idx_cr_timeline_cr
+    ON change_request_timeline(cr_id, created ASC);
+
+CREATE TABLE item_delivery_payloads (
+    item_id TEXT PRIMARY KEY,
+    cycle BIGINT NOT NULL,
+    summary TEXT NOT NULL,
+    result TEXT,
+    updated BIGINT NOT NULL
+);
+
 CREATE TABLE approval_policies (
     workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id),
     mode TEXT NOT NULL CHECK (mode IN ('ask', 'auto', 'full_access')),

@@ -394,8 +394,10 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/189.sql"),
     // 190: per-member attention last-seen timestamp for cross-device away summary (#1205).
     include_str!("../migrations/190.sql"),
-    // 191: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
+    // 191: Change-request review/merge pipeline state & timeline, project review settings, and item delivery payloads (#728).
     include_str!("../migrations/191.sql"),
+    // 192: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
+    include_str!("../migrations/192.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

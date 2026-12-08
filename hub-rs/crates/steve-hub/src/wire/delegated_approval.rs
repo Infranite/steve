@@ -2479,6 +2479,8 @@ mod tests {
                     release: None,
                     remote_url: None,
                     default_branch: None,
+                    review_skill_id: None,
+                    pre_merge_checks: Vec::new(),
                 },
             )
             .unwrap();
@@ -2593,6 +2595,8 @@ mod tests {
                     release: None,
                     remote_url: None,
                     default_branch: None,
+                    review_skill_id: None,
+                    pre_merge_checks: Vec::new(),
                 },
             )
             .unwrap();
