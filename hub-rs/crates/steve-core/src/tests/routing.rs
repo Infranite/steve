@@ -7658,6 +7658,8 @@ async fn route_action_undo_progress_guard_cleanup_and_cancelled_actions() {
                     release: None,
                     remote_url: None,
                     default_branch: None,
+                    review_skill_id: None,
+                    pre_merge_checks: Vec::new(),
                 },
             )
             .unwrap();
@@ -8188,6 +8190,340 @@ async fn route_action_undo_with_open_blocks_preserves_prior_relations_and_retire
         assert!(
             prompts.contains("等前置完成后重开执行这段完整需求"),
             "expected deferred supplement in opening prompt, got: {prompts}"
+        );
+        assert!(
+            k.db()
+                .timeline(&cancelled)
+                .unwrap()
+                .iter()
+                .all(|e| e.kind != "deferred_supplement:2"),
+            "deferred_supplement:2 must be consumed once cycle-2 session starts"
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_item_with_live_session_defers_blocked_route_supplements_and_consumes_once() {
+    use crate::runtime::AgentRuntime;
+    use steve_types::{ItemRelationKind, ThreadRef, ThreadRouteAction};
+
+    let file_ids_for = |k: &Kit, sid: &str| -> Vec<String> {
+        k.rt.st()
+            .files
+            .iter()
+            .filter(|(s, _)| s == sid)
+            .flat_map(|(_, list)| list.iter().map(|f| f.id.clone()))
+            .collect()
+    };
+
+    // 1. Open item with a live session receives a routed supplement carrying an open `Blocks` dep
+    //    via `deliver_item_refs`: must defer cleanly (no DependencyWait 500), deliver once with
+    //    attachment on unblock, and never replay on a subsequent dependency wait in the same cycle.
+    {
+        let k = Kit::new();
+        let open = k
+            .core
+            .create_item(crate::CreateItem {
+                ws: WS.into(),
+                title: "已有活跃会话的开放事项".into(),
+                goal: "验证路由补充附带未完成前置时延后投递".into(),
+                ..crate::CreateItem::test_me("", "", "")
+            })
+            .unwrap();
+        let s1 = k
+            .core
+            .tx()
+            .active_session(&open.id)
+            .unwrap()
+            .expect("live cycle-1 session");
+        let prereq1 = k.item("run", "前置一", None);
+        let prereq2 = k.item("run", "前置二", None);
+        let before_prompts = k.rt.prompts_of(&s1.id).len();
+        let f1 = k.file("one.md", "text/markdown", b"one");
+
+        k.core
+            .say_to(
+                WS,
+                None,
+                "等前置一完成后继续",
+                std::slice::from_ref(&f1),
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![
+                        ThreadRef::Item {
+                            id: open.id.clone().into(),
+                            title: None,
+                            relation: None,
+                            why: None,
+                        },
+                        ThreadRef::Item {
+                            id: prereq1.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Blocks),
+                            why: Some("先完成前置一".into()),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms = settle(&k, 2).await;
+        assert!(
+            ms[1].meta.get("supplement_summaries").is_some(),
+            "expected supplement ack without error, got: {:?}",
+            ms[1]
+        );
+        if k.rt.running(&s1.id).is_some() {
+            k.rt.end_turn(&k.core, &s1.id, "cancelled", None);
+        }
+        assert_eq!(k.db().deps_of(&open.id).unwrap(), vec![prereq1.clone()]);
+        assert_eq!(
+            k.rt.prompts_of(&s1.id).len(),
+            before_prompts,
+            "blocked supplement must not prompt live session before prerequisite completes"
+        );
+        assert!(
+            k.db()
+                .store()
+                .dependency_waits()
+                .get(&open.id)
+                .unwrap()
+                .is_some_and(|w| w.cycle == 1 && w.state == "waiting")
+        );
+        assert!(
+            k.db()
+                .timeline(&open.id)
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "deferred_supplement:1"
+                    && e.text == "等前置一完成后继续"
+                    && e.files.iter().any(|f| f.id == f1.id))
+        );
+
+        k.finish(&prereq1).unwrap();
+        k.core.lifecycle_tick().unwrap();
+        let prompts_after_1 = k.rt.prompts_of(&s1.id);
+        assert_eq!(prompts_after_1.len(), before_prompts + 1);
+        let wake_1 = prompts_after_1.last().unwrap();
+        assert!(wake_1.contains("补充信息：等前置一完成后继续"), "{wake_1}");
+        assert_eq!(
+            file_ids_for(&k, &s1.id)
+                .iter()
+                .filter(|id| id.as_str() == f1.id)
+                .count(),
+            1
+        );
+        assert!(
+            k.db()
+                .timeline(&open.id)
+                .unwrap()
+                .iter()
+                .all(|e| e.kind != "deferred_supplement:1"),
+            "deferred_supplement:1 must be deleted after delivery"
+        );
+
+        // Second blocked supplement in the same cycle must NOT replay the first supplement/file.
+        k.core
+            .say_to(
+                WS,
+                None,
+                "等前置二完成后再补",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![
+                        ThreadRef::Item {
+                            id: open.id.clone().into(),
+                            title: None,
+                            relation: None,
+                            why: None,
+                        },
+                        ThreadRef::Item {
+                            id: prereq2.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Blocks),
+                            why: Some("先完成前置二".into()),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _ = settle(&k, 4).await;
+        if k.rt.running(&s1.id).is_some() {
+            k.rt.end_turn(&k.core, &s1.id, "cancelled", None);
+        }
+        k.finish(&prereq2).unwrap();
+        k.core.lifecycle_tick().unwrap();
+        let prompts_after_2 = k.rt.prompts_of(&s1.id);
+        assert_eq!(prompts_after_2.len(), before_prompts + 2);
+        let wake_2 = prompts_after_2.last().unwrap();
+        assert!(wake_2.contains("补充信息：等前置二完成后再补"), "{wake_2}");
+        assert!(
+            !wake_2.contains("等前置一完成后继续"),
+            "consumed supplement must not replay: {wake_2}"
+        );
+        assert_eq!(
+            file_ids_for(&k, &s1.id)
+                .iter()
+                .filter(|id| id.as_str() == f1.id)
+                .count(),
+            1,
+            "consumed attachment must not replay"
+        );
+        assert!(
+            k.db()
+                .timeline(&open.id)
+                .unwrap()
+                .iter()
+                .all(|e| e.kind != "deferred_supplement:1")
+        );
+    }
+
+    // 2. `CancelledRouteCards::Reopen` when target was already manually reopened with a live
+    //    session (`s.is_some()`), plus session-bound `wait_for_dependencies(automatic)` resume.
+    {
+        let k = Kit::new();
+        let cancelled = k.item("drop", "已手动重开的取消事项", None);
+        let prereq3 = k.item("run", "前置三", None);
+        let prereq4 = k.item("run", "前置四", None);
+        let f2 = k.file("two.md", "text/markdown", b"two");
+        let f3 = k.file("three.md", "text/markdown", b"three");
+
+        k.core
+            .say_to(
+                WS,
+                None,
+                "已手动重开后再点卡片重开",
+                std::slice::from_ref(&f2),
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![
+                        ThreadRef::Item {
+                            id: cancelled.clone().into(),
+                            title: None,
+                            relation: None,
+                            why: None,
+                        },
+                        ThreadRef::Item {
+                            id: prereq3.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Blocks),
+                            why: Some("先完成前置三".into()),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms = settle(&k, 2).await;
+
+        // Owner manually reopens and starts a live cycle-2 session before clicking card Reopen.
+        let reopened = k.core.tx().start_new_cycle(&cancelled, "me", None).unwrap();
+        assert_eq!(reopened.cycle, 2);
+        k.core
+            .supplement(
+                &cancelled,
+                "先手动开工",
+                crate::SupplementMode::Auto,
+                &[],
+                "me",
+            )
+            .unwrap();
+        let s2 = k
+            .core
+            .tx()
+            .active_session(&cancelled)
+            .unwrap()
+            .expect("live cycle-2 session");
+        assert_eq!(s2.cycle, 2);
+        if k.rt.running(&s2.id).is_some() {
+            k.rt.end_turn(&k.core, &s2.id, "cancelled", None);
+        }
+        let prompts_before = k.rt.prompts_of(&s2.id).len();
+
+        let res = k
+            .core
+            .thread_route_action(
+                WS,
+                &ms[1].id,
+                &cancelled,
+                ThreadRouteAction::Reopen,
+                Some("me"),
+            )
+            .unwrap();
+        assert_eq!(res.state, "reopened");
+        assert_eq!(k.db().deps_of(&cancelled).unwrap(), vec![prereq3.clone()]);
+        assert_eq!(k.rt.prompts_of(&s2.id).len(), prompts_before);
+        assert!(
+            k.db()
+                .store()
+                .dependency_waits()
+                .get(&cancelled)
+                .unwrap()
+                .is_some_and(|w| w.cycle == 2 && w.state == "waiting")
+        );
+
+        k.finish(&prereq3).unwrap();
+        k.core.lifecycle_tick().unwrap();
+        let prompts_after = k.rt.prompts_of(&s2.id);
+        assert_eq!(prompts_after.len(), prompts_before + 1);
+        let wake = prompts_after.last().unwrap();
+        assert!(
+            wake.contains("补充信息：已手动重开后再点卡片重开"),
+            "{wake}"
+        );
+        assert!(file_ids_for(&k, &s2.id).iter().any(|id| id == &f2.id));
+        assert!(
+            k.db()
+                .timeline(&cancelled)
+                .unwrap()
+                .iter()
+                .all(|e| e.kind != "deferred_supplement:2")
+        );
+
+        // Session-bound wait_for_dependencies(automatic) also delivers & clears deferred supplements.
+        if k.rt.running(&s2.id).is_some() {
+            k.rt.end_turn(&k.core, &s2.id, "cancelled", None);
+        }
+        let s2_fresh = k.db().session(&s2.id).unwrap().unwrap();
+        k.core
+            .tool_item_dependencies(
+                &s2_fresh,
+                serde_json::json!({
+                    "action": "wait",
+                    "deps": [prereq4.clone()],
+                    "resume": "automatic",
+                    "reason": "等四号前置"
+                }),
+            )
+            .unwrap();
+        k.core
+            .supplement(
+                &cancelled,
+                "登记等待期间补充",
+                crate::SupplementMode::Auto,
+                std::slice::from_ref(&f3),
+                "me",
+            )
+            .unwrap();
+        let before_dep_resume = k.rt.prompts_of(&s2.id).len();
+        k.finish(&prereq4).unwrap();
+        k.core.lifecycle_tick().unwrap();
+        let prompts_after_resume = k.rt.prompts_of(&s2.id);
+        assert_eq!(prompts_after_resume.len(), before_dep_resume + 1);
+        let wake_resume = prompts_after_resume.last().unwrap();
+        assert!(
+            wake_resume.contains("补充信息：登记等待期间补充"),
+            "{wake_resume}"
+        );
+        assert!(file_ids_for(&k, &s2.id).iter().any(|id| id == &f3.id));
+        assert!(
+            k.db()
+                .timeline(&cancelled)
+                .unwrap()
+                .iter()
+                .all(|e| e.kind != "deferred_supplement:2")
         );
     }
 }

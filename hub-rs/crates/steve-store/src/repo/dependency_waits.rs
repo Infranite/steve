@@ -285,7 +285,14 @@ impl DependencyWaits<'_> {
 
     /// Persist both the wake-up and the status change. `queued` is claimed by the existing runtime,
     /// whose Node command ledger already owns retries and attempt identity.
-    pub fn ready(&self, item: &str, automatic: bool, session: &str, text: &str) -> Result<bool> {
+    pub fn ready(
+        &self,
+        item: &str,
+        automatic: bool,
+        session: &str,
+        text: &str,
+        files: &[crate::FileRef],
+    ) -> Result<bool> {
         self.0.write(|w| {
             let tx = w.conn;
             let Some(wait) = get(tx,item)?.filter(|w| w.state=="waiting") else { return Ok(false); };
@@ -310,8 +317,12 @@ impl DependencyWaits<'_> {
                        WHERE b.id=s.bot_id AND b.enabled=1 AND b.deleted=0 AND m.workspace_id=s.workspace_id))",
                     params![session,item,i.cycle,i.bot_id,i.workspace_id,i.cycle], |r| r.get(0))?;
                 if !live { return Err(refuse("当前会话不可续跑")); }
-                tx.execute("INSERT INTO queued(id,session_id,text,via,created,files) VALUES(?,?,?,'steve',?,'[]')",
-                           params![crate::uid("q"),session,text,at])?;
+                let files_json = super::to_json(&files)?;
+                tx.execute(
+                    "INSERT INTO queued(id,session_id,text,via,created,files) VALUES(?,?,?,'steve',?,?)",
+                    params![crate::uid("q"), session, text, at, files_json],
+                )?;
+                super::items::delete_deferred_supplements_in(w, item, i.cycle)?;
                 w.emit(steve_types::DomainEvent::from(
                     steve_types::WorkEvent::Session {
                         ws: i.workspace_id.clone().into(),

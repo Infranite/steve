@@ -850,8 +850,7 @@ pub struct ItemRelations<'a>(&'a Store);
 
 impl ItemRelations<'_> {
     /// Inserts or updates a non-blocking item link (`Relates` or `From`) in `links`.
-    /// Symmetric `Relates` links are canonicalized to `(min(item, target), max(item, target))`,
-    /// while preserving any pre-existing uncanonicalized reverse row in place.
+    /// Symmetric `Relates` links are canonicalized to `(min(item, target), max(item, target))`.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_link(
         &self,
@@ -891,29 +890,18 @@ impl ItemRelations<'_> {
         let ts = now();
 
         self.0.write(|tx| {
-            let (mut subj, mut obj) = if kind == ItemRelationKind::Relates && target < item {
+            let (subj, obj) = if kind == ItemRelationKind::Relates && target < item {
                 (target, item)
             } else {
                 (item, target)
             };
 
-            let mut existing: Option<(String, String)> = one(
+            let existing: Option<(String, String)> = one(
                 tx.conn,
                 "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
                 [ws, subj, predicate, obj],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            if existing.is_none() && kind == ItemRelationKind::Relates && subj != obj {
-                existing = one(
-                    tx.conn,
-                    "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
-                    [ws, obj, subj],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                if existing.is_some() {
-                    std::mem::swap(&mut subj, &mut obj);
-                }
-            }
             let outcome = match existing {
                 None => {
                     tx.conn.execute(
@@ -1000,28 +988,21 @@ pub fn remove_link_in(
             ));
         }
     };
-    let mut removed = tx.exec(
+    let (subj, obj) = if kind == ItemRelationKind::Relates && target < item {
+        (target, item)
+    } else {
+        (item, target)
+    };
+    let removed = tx.exec(
         Query::delete()
             .from_table("links")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("subject_type").eq("item"))
-            .and_where(Expr::col("subject_id").eq(item))
+            .and_where(Expr::col("subject_id").eq(subj))
             .and_where(Expr::col("predicate").eq(predicate))
             .and_where(Expr::col("object_type").eq("item"))
-            .and_where(Expr::col("object_id").eq(target)),
+            .and_where(Expr::col("object_id").eq(obj)),
     )?;
-    if kind == ItemRelationKind::Relates {
-        removed += tx.exec(
-            Query::delete()
-                .from_table("links")
-                .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("subject_type").eq("item"))
-                .and_where(Expr::col("subject_id").eq(target))
-                .and_where(Expr::col("predicate").eq("related"))
-                .and_where(Expr::col("object_type").eq("item"))
-                .and_where(Expr::col("object_id").eq(item)),
-        )?;
-    }
     if removed > 0 {
         tx.emit(steve_types::DomainEvent::from(
             steve_types::WorkEvent::Item {
@@ -1579,6 +1560,24 @@ pub fn delete_deferred_openings_in(w: &mut crate::W<'_>, item_id: &str, cycle: i
     )
 }
 
+/// Removes consumed internal `deferred_supplement:{cycle}` entries so subsequent dependency wakes
+/// in the same cycle do not replay already-delivered supplements or attachments.
+pub fn delete_deferred_supplements_in(
+    w: &mut crate::W<'_>,
+    item_id: &str,
+    cycle: i64,
+) -> Result<u64> {
+    use sea_query::{Expr, ExprTrait, Query};
+
+    let supp_kind = format!("deferred_supplement:{cycle}");
+    w.exec(
+        Query::delete()
+            .from_table("timeline")
+            .and_where(Expr::col("item_id").eq(item_id))
+            .and_where(Expr::col("kind").eq(supp_kind)),
+    )
+}
+
 /// Reports whether `item_id` already has workflow runs or deliveries recorded for `cycle`.
 pub fn has_cycle_progress_in(r: &mut impl crate::Read, item_id: &str, cycle: i64) -> Result<bool> {
     let conn = r.connection();
@@ -1716,5 +1715,177 @@ impl Items<'_> {
     pub fn operations_with(&self, kind: &str, status: &str) -> Result<Vec<crate::ItemOperation>> {
         self.0
             .read(|r| crate::operation_repo::with_status(r, kind, status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LinkUpsert, NewItem, delete_deferred_supplements_in};
+    use crate::{NewBot, NoPublisher, Store, WS};
+    use steve_types::ItemRelationKind;
+
+    #[test]
+    fn relates_upsert_and_remove_use_canonical_order_and_clear_deferred_supplements() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.sqlite3"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let bot = store
+            .bots()
+            .create(
+                WS,
+                &NewBot {
+                    name: "Dev".into(),
+                    harness: "claude-code".into(),
+                    ..Default::default()
+                },
+                "owner",
+            )
+            .unwrap()
+            .unwrap();
+        let kind_tag = store
+            .tags()
+            .kinds(WS)
+            .unwrap()
+            .into_iter()
+            .find(|tag| tag.name == "feat")
+            .unwrap()
+            .id;
+        let mk = |title: &str| {
+            store
+                .items()
+                .create(
+                    WS,
+                    &NewItem {
+                        title: title.into(),
+                        goal: title.into(),
+                        bot_id: bot.id.clone(),
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
+                        tags: vec![kind_tag.clone()],
+                        requested_by: Some("owner".into()),
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member { id: "owner".into() },
+                        },
+                    },
+                )
+                .unwrap()
+                .unwrap()
+                .id
+        };
+        let a = mk("A");
+        let b = mk("B");
+        let (lo, hi) = if a < b {
+            (a.as_str(), b.as_str())
+        } else {
+            (b.as_str(), a.as_str())
+        };
+
+        assert_eq!(
+            store
+                .item_relations()
+                .upsert_link(WS, hi, lo, ItemRelationKind::Relates, "ctx", "manual", None)
+                .unwrap(),
+            LinkUpsert::Inserted
+        );
+        // Stored strictly under canonical (min, max).
+        let stored: (String, String) = store
+            .read_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT subject_id, object_id FROM links WHERE workspace_id=?1 AND predicate='related'",
+                    [WS],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(stored, (lo.to_owned(), hi.to_owned()));
+        assert_eq!(
+            store
+                .item_relations()
+                .upsert_link(WS, lo, hi, ItemRelationKind::Relates, "ctx", "manual", None)
+                .unwrap(),
+            LinkUpsert::Unchanged
+        );
+        assert_eq!(
+            store
+                .item_relations()
+                .upsert_link(
+                    WS,
+                    hi,
+                    lo,
+                    ItemRelationKind::Relates,
+                    "ctx2",
+                    "manual",
+                    None
+                )
+                .unwrap(),
+            LinkUpsert::Updated
+        );
+        // Single canonical DELETE removes regardless of argument order.
+        assert!(
+            store
+                .item_relations()
+                .remove_link(WS, hi, lo, ItemRelationKind::Relates)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .item_relations()
+                .remove_link(WS, lo, hi, ItemRelationKind::Relates)
+                .unwrap()
+        );
+
+        // delete_deferred_supplements_in clears only deferred_supplement:{cycle}.
+        store
+            .write(|w| {
+                crate::item_repo::store_timeline(
+                    w,
+                    &a,
+                    "me",
+                    "deferred_start:1",
+                    "open",
+                    None,
+                    None,
+                    1,
+                )?;
+                crate::item_repo::store_timeline(
+                    w,
+                    &a,
+                    "me",
+                    "deferred_supplement:1",
+                    "s1",
+                    None,
+                    None,
+                    2,
+                )?;
+                crate::item_repo::store_timeline(
+                    w,
+                    &a,
+                    "me",
+                    "deferred_supplement:2",
+                    "s2",
+                    None,
+                    None,
+                    3,
+                )?;
+                let deleted = delete_deferred_supplements_in(w, &a, 1)?;
+                assert_eq!(deleted, 1);
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+        let kinds: Vec<String> = store
+            .read_conn(|c| {
+                let mut st =
+                    c.prepare("SELECT kind FROM timeline WHERE item_id=?1 ORDER BY kind")?;
+                let rows = st.query_map([&a], |r| r.get(0))?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+        assert!(kinds.contains(&"deferred_start:1".to_owned()));
+        assert!(!kinds.contains(&"deferred_supplement:1".to_owned()));
+        assert!(kinds.contains(&"deferred_supplement:2".to_owned()));
     }
 }

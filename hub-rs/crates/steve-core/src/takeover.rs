@@ -206,7 +206,7 @@ impl Tx<'_> {
         at: i64,
     ) -> Result<Option<String>> {
         let current = self.item(&i.id)?;
-        let Some(s) = self.db().session(sid)?.filter(|s| s.status != "ended") else {
+        let Some(s) = self.db().session(sid)? else {
             self.diagnostic_item(
                 &current,
                 "takeover.evaluated",
@@ -226,6 +226,16 @@ impl Tx<'_> {
                 Default::default(),
             );
             return Ok(None);
+        }
+        if s.status == "ended" {
+            self.diagnostic_item(
+                &current,
+                "takeover.evaluated",
+                "session_unavailable",
+                true,
+                Default::default(),
+            );
+            return Ok(Some(why.into()));
         }
         /* the stop was answered already: a turn runs or a message waits for the session */
         if self.busy(&s.id) || !self.db().queued(&s.id)?.is_empty() {

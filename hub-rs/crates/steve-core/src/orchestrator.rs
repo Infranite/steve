@@ -3423,10 +3423,50 @@ impl Tx<'_> {
         Ok(((!parts.is_empty()).then(|| parts.join("\n\n")), files))
     }
 
+    /// Collects every `deferred_supplement:{cycle}` recorded while `item` waited on prerequisites
+    /// or async dispatch, returning `(has_entries, formatted_text, deduped_files)`.
+    pub(crate) fn collect_deferred_supplements(
+        &self,
+        item: &Item,
+    ) -> Result<(bool, Option<String>, Vec<FileRef>)> {
+        let supp_kind = format!("deferred_supplement:{}", item.cycle);
+        let timeline = self.db().timeline(&item.id)?;
+        let mut has_entries = false;
+        let mut parts = Vec::new();
+        let mut files: Vec<FileRef> = Vec::new();
+        for entry in timeline.iter().filter(|e| e.kind == supp_kind) {
+            has_entries = true;
+            if !entry.text.is_empty() {
+                parts.push(format!("补充信息：{}", entry.text));
+            }
+            for f in &entry.files {
+                if !files.iter().any(|existing| existing.id == f.id) {
+                    files.push(f.clone());
+                }
+            }
+        }
+        Ok((
+            has_entries,
+            (!parts.is_empty()).then(|| parts.join("\n\n")),
+            files,
+        ))
+    }
+
+    pub(crate) fn clear_deferred_supplements(&self, item: &Item) -> Result<()> {
+        self.db()
+            .store()
+            .write(|w| steve_store::delete_deferred_supplements_in(w, &item.id, item.cycle))?;
+        Ok(())
+    }
+
     pub(crate) fn start_waiting_item(&mut self, item_id: &str) -> Result<()> {
         let item = self.item(item_id)?;
         let (opening, files) = self.collect_deferred_opening(&item, true)?;
-        self.start_or_fail_files(item_id, opening.as_deref(), None, &files)
+        self.start_or_fail_files(item_id, opening.as_deref(), None, &files)?;
+        if self.active_session(item_id)?.is_some() {
+            self.clear_deferred_supplements(&item)?;
+        }
+        Ok(())
     }
 
     fn resolve_no_executor(
@@ -5880,7 +5920,21 @@ impl Tx<'_> {
             self.dependency_summary(item_id)?
         );
         match self.active_session(item_id)? {
-            Some(s) => self.prompt(&s.id, &m, "steve"),
+            Some(s) => {
+                let (has_supp, supp, files) = self.collect_deferred_supplements(&i)?;
+                let m = match supp {
+                    Some(text) => format!("{m}\n{text}"),
+                    None => m,
+                };
+                match self.rt_prompt(&s.id, &m, "steve", &files) {
+                    Ok(_) => {
+                        if has_supp {
+                            self.clear_deferred_supplements(&i)?;
+                        }
+                    }
+                    Err(e) => tracing::warn!("prompt {}: {e}", s.id),
+                }
+            }
             None => {
                 let (opening, files) = self.collect_deferred_opening(&i, false)?;
                 let m = match opening {
@@ -5888,6 +5942,9 @@ impl Tx<'_> {
                     None => m,
                 };
                 self.start_or_fail_files(item_id, Some(&m), None, &files)?;
+                if self.active_session(item_id)?.is_some() {
+                    self.clear_deferred_supplements(&i)?;
+                }
             }
         }
         Ok(())
@@ -8510,7 +8567,7 @@ impl Tx<'_> {
                 .read(|r| steve_store::bot_dispatch::is_dispatching(r, item_id))?;
         let waiting_deps =
             self.dependency_waiting(item_id)? || !deps_open(self.db(), item_id)?.is_empty();
-        let defer_for_deps = waiting_deps && s.is_none() && mode != SupplementMode::New;
+        let defer_for_deps = waiting_deps && mode != SupplementMode::New;
         let deferred = if dispatching || defer_for_deps {
             None
         } else {
@@ -8522,16 +8579,22 @@ impl Tx<'_> {
             Some(ref d) => format!("\n\n{}", d.prompt),
             None => String::new(),
         };
+        if defer_for_deps {
+            let kind = format!("deferred_supplement:{}", item.cycle);
+            self.db()
+                .timeline_add_files(item_id, actor, &kind, text, None, files)?;
+            if !self.dependency_waiting(item_id)? {
+                self.db().store().dependency_waits().arm(item_id)?;
+            }
+            return Ok(());
+        }
         let s = match s {
             Some(s) if mode != SupplementMode::New => s,
             _ => {
-                if dispatching || defer_for_deps {
+                if dispatching {
                     let kind = format!("deferred_supplement:{}", item.cycle);
                     self.db()
                         .timeline_add_files(item_id, actor, &kind, text, None, files)?;
-                    if defer_for_deps && !self.dependency_waiting(item_id)? {
-                        self.db().store().dependency_waits().arm(item_id)?;
-                    }
                     return Ok(());
                 }
                 self.start_session_files(
