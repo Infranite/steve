@@ -1,7 +1,7 @@
 //! Cross-context assembly for owner-voice replies (#275).
 //!
-//! Reuses #573's [`steve_knowledge::context::owner_personal_mems`] for personal `me` memories
-//! (never duplicating memory loading) and supplements it with bounded topic-relevant snippets from:
+//! Reuses #573's [`steve_knowledge::context::owner_personal_mem_hits`] for personal `me`
+//! memories (never duplicating memory loading) and supplements it with bounded topic-relevant snippets from:
 //! - other visible IM conversations in the same workspace,
 //! - the workspace's main Steve thread (`messages.space = 'steve'`), and
 //! - active/open work items matching the conversation's topic.
@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use steve_knowledge::Hit;
-use steve_knowledge::context::{level_label, owner_personal_mems};
+use steve_knowledge::context::{level_label, owner_personal_mem_hits};
 use steve_store::R;
 use steve_store::base::{Level, Viewer, Visibility};
 use steve_store::channel_message_repo::cross_context as repo;
@@ -165,8 +165,8 @@ pub fn gather(
     let mut out = CrossContext::default();
     let mut used_chars = 0usize;
 
-    // 1. Reuse #573 owner `me` personal memories (zero duplicate memory subsystem).
-    let (me_hits, _) = owner_personal_mems(r, viewer, now)
+    // 1. Reuse #573 owner `me` personal memories (zero duplicate memory subsystem, no profile header).
+    let me_hits = owner_personal_mem_hits(r, viewer, now)
         .map_err(|e| steve_modules::ApiError::Internal(e.to_string()))?;
     let mut me_lines = Vec::new();
     for h in me_hits {

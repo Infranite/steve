@@ -87,6 +87,7 @@ fn bindings_match() {
         TenantKind,
         TenantInfo,
         DepartmentRef,
+        WorkLocation,
         OrgMemberProfile,
         DirectorySpec,
         LiveTurnSpec,

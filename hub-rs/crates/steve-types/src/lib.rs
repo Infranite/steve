@@ -49,6 +49,7 @@ pub mod knowledge;
 pub mod orchestration;
 pub mod people;
 pub mod placement;
+pub mod profile;
 pub mod projects;
 pub mod raw;
 pub mod routes;
@@ -152,6 +153,7 @@ pub use people::{
     AvatarRef, MemberIdentity, MergePartyCard, MergeProposalReason, PartyMergePrompt, PeopleEvent,
     TimezoneSource, UserTimezone,
 };
+pub use profile::*;
 pub use stats::StatsEvent;
 pub use vault::{VaultEvent, VaultReason};
 pub use work::{
