@@ -1239,6 +1239,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Currently open item_proposal decisions in the workspace.",
     ),
     MetricSpec::counter(
+        "steve_item_relation_total",
+        Count,
+        "Typed item relationship mutations. Labels: action (add, remove, retype), kind (blocks, relates, from), source (structured, model, manual).",
+    ),
+    MetricSpec::counter(
         "steve_item_session_subtasks_queries_total",
         Count,
         "Item-page session-layer subtask batch lookups by outcome (ok, empty).",

@@ -334,7 +334,7 @@ impl Db {
             .deps()
             .add_checked_with_meta(item, dep, reason, source)?)
     }
-    pub fn dep_remove(&self, item: &str, dep: &str) -> Result<()> {
+    pub fn dep_remove(&self, item: &str, dep: &str) -> Result<bool> {
         Ok(self.s.deps().remove(item, dep)?)
     }
     pub fn item_relations(&self) -> steve_store::ItemRelations<'_> {

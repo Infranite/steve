@@ -83,6 +83,7 @@ const GitWorkbenchPane = lazyView(() => import("@/item-workbench/git-pane").then
 const OutputsWorkbenchPane = lazyView(() => import("@/item-workbench/outputs-pane").then((m) => ({ default: m.OutputsWorkbenchPane })))
 const EmbeddedOutputPreview = lazyView(() => import("@/item-workbench/outputs-pane").then((m) => ({ default: m.EmbeddedOutputPreview })))
 const DepsWorkbenchPane = lazyView(() => import("@/item-workbench/deps-pane").then((m) => ({ default: m.DepsWorkbenchPane })))
+import { totalItemRelations } from "@/item-workbench/relations-count"
 
 /* priority is stored as these ASCII codes; only its labels are translated (due presets: dueLabel in view-shared; acceptance modes: ACC in the store) */
 const PRI_LABEL = { high: "views:item.priHigh", medium: "views:item.priMid", low: "views:item.priLow" } as const
@@ -980,7 +981,7 @@ export function ItemView({ id }: { id: string }) {
     { id: "workflow", label: t("views:item.workbench.tabs.workflow"), badge: hasActiveWorkflow ? <span className="size-1.5 rounded-full bg-foreground" /> : undefined },
     { id: "git", label: t("views:item.workbench.tabs.git") },
     { id: "outputs", label: t("views:item.workbench.tabs.outputs"), badge: i.outs.length > 0 ? <span className="type-footnote tabular-nums text-tertiary" aria-hidden>{i.outs.length}</span> : undefined },
-    { id: "deps", label: t("views:item.workbench.tabs.deps"), badge: i.st === "block" ? <span className="size-1.5 rounded-full bg-attention" aria-hidden /> : undefined },
+    { id: "deps", label: t("views:item.workbench.tabs.deps"), badge: i.st === "block" ? <span className="size-1.5 rounded-full bg-attention" aria-hidden /> : totalItemRelations(i, dependents) > 0 ? <span className="type-footnote tabular-nums text-tertiary" aria-hidden>{totalItemRelations(i, dependents)}</span> : undefined },
   ]
 
   const leftPage = (

@@ -185,13 +185,14 @@ impl Core {
                     prev = prev_cycle,
                     next = reopened.cycle
                 );
-                self.tx().attach_routing_relation(
+                self.add_item_relation(
                     ws,
                     id,
                     id,
                     ItemRelationKind::From,
                     &reopen_reason,
                     ref_source.as_str(),
+                    actor,
                     Some(json!({
                         "prev_cycle": prev_cycle,
                         "new_cycle": reopened.cycle,

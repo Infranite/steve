@@ -103,6 +103,9 @@ pub struct ItemView {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(as = "Option<Vec<ItemId>>", optional))]
     pub deps: Vec<ItemId>,
+    #[serde(skip_serializing_if = "zero")]
+    #[cfg_attr(test, ts(as = "Option<u32>", optional))]
+    pub relations_count: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(as = "Option<Vec<ItemWait>>", optional))]
     pub waits: Vec<ItemWait>,
@@ -1199,6 +1202,11 @@ pub struct Patch {
     pub tag: PatchTag,
     pub ws: WorkspaceId,
     pub ops: Vec<PatchOp>,
+    /// True when more patch frames of the same workspace flush follow with the same envelope `rev`.
+    /// Omitted on single-frame patches and the final frame of a split flush.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub more: bool,
 }
 
 impl Patch {
@@ -1207,7 +1215,13 @@ impl Patch {
             tag: PatchTag::Patch,
             ws,
             ops,
+            more: false,
         }
+    }
+
+    pub fn with_more(mut self, more: bool) -> Self {
+        self.more = more;
+        self
     }
 }
 
