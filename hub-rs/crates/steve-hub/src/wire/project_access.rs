@@ -250,7 +250,7 @@ impl ProjectAccessService {
 
     /// Best-effort remote `host.unregister_root` when a directory binding is removed or archived,
     /// skipped if ANY unarchived project still references `(node_id, path)`.
-    pub(crate) async fn best_effort_remote_unregister_root(&self, node_id: &str, path: &str) {
+    pub async fn best_effort_remote_unregister_root(&self, node_id: &str, path: &str) {
         if node_id == "local" || !path.starts_with('/') {
             return;
         }
