@@ -128,6 +128,16 @@ impl TestHub {
     }
 
     fn attach_remote_fake(&self, node_id: &str, features: Vec<String>) -> AttachedFakeRemote {
+        self.attach_remote_fake_gen(node_id, 1, features)
+    }
+
+    fn attach_remote_fake_gen(
+        &self,
+        node_id: &str,
+        generation: u64,
+        features: Vec<String>,
+    ) -> AttachedFakeRemote {
+        let allow_project_ops = features.iter().any(|f| f == na::FEATURE_REMOTE_PROJECT_OPS);
         let fake = FakeNode::new(node_id);
         fake.set_features(features);
         let nid = na::NodeId::new(node_id).unwrap();
@@ -138,11 +148,14 @@ impl TestHub {
             files: Some(self.nodes.fleet.files_for(&nid)),
             secrets: None,
         });
-        let node_server = steve_node_wire::NodeServer::new(fake.clone());
+        let node_server =
+            steve_node_wire::NodeServer::with_project_ops_gate(fake.clone(), move || {
+                allow_project_ops
+            });
         let hub_conn = steve_node_wire::Conn::spawn(
             hub_end.sink,
             hub_end.stream,
-            1,
+            generation,
             hub_server,
             steve_node_wire::ConnOptions {
                 side: "h",
@@ -152,14 +165,18 @@ impl TestHub {
         let node_conn = steve_node_wire::Conn::spawn(
             node_end.sink,
             node_end.stream,
-            1,
+            generation,
             node_server,
             steve_node_wire::ConnOptions {
                 side: "n",
                 ..Default::default()
             },
         );
-        assert!(self.nodes.registry.install(node_id, 1, hub_conn.clone()));
+        assert!(
+            self.nodes
+                .registry
+                .install(node_id, generation, hub_conn.clone())
+        );
         assert!(
             self.nodes
                 .fleet
@@ -356,10 +373,10 @@ async fn project_node_bindings_crud_and_local_root_sync() {
         );
     }
 
-    // 3) Execution gate remains closed until remote execution lands:
+    // 3) Remote binding opens when the Node advertises `FEATURE_REMOTE_PROJECT_OPS`, while:
     //    - bad remote paths fail with 400
-    //    - Remote Node `Directory` and `RemoteGit` fail closed with 409 `binding_exec_unsupported`
-    //      while still checking `remote_url` first.
+    //    - older remote Nodes without `FEATURE_REMOTE_PROJECT_OPS` fail closed with 409 (no persisted binding)
+    //    - `RemoteGit` without `remote_url` still fails 409 `binding_remote_required`.
     hub.seed_node("nod_mbp", "Studio-Mac", &hub.owner_id, false);
     for bad_remote_path in ["/srv/../etc", "work/../etc", "//", "/.", "/.."] {
         let (s, err) = hub
@@ -374,7 +391,7 @@ async fn project_node_bindings_crud_and_local_root_sync() {
             "remote path `{bad_remote_path}` must fail validation: {err}"
         );
     }
-    let _mbp = hub.attach_remote_fake("nod_mbp", vec![na::FEATURE_REPO_ACCESS_CHECK.into()]);
+    let mbp_old = hub.attach_remote_fake("nod_mbp", vec![na::FEATURE_REPO_ACCESS_CHECK.into()]);
     let (s, remote_err) = hub
         .call(
             "PUT",
@@ -387,24 +404,14 @@ async fn project_node_bindings_crud_and_local_root_sync() {
         .await;
     assert_eq!(
         s, 409,
-        "execution gate must fail closed for remote Directory binding: {remote_err}"
-    );
-    assert!(
-        matches!(
-            remote_err["error"].as_str(),
-            Some(
-                "Only local directory project bindings can be activated right now; remote Node and Remote Git execution are not yet enabled."
-                    | "当前仅支持激活本机目录绑定；远端 Node 与 Remote Git 项目执行尚未启用。"
-            )
-        ),
-        "unexpected execution gate error payload: {remote_err}"
+        "remote node lacking project ops must fail closed (409): {remote_err}"
     );
     assert!(
         hub.store
             .read(|r| steve_store::projects::binding(r, steve_store::WS, &pid, "nod_mbp"))
             .unwrap()
             .is_none(),
-        "execution gate refusal must not persist a binding"
+        "409 refusal must not persist an active binding"
     );
 
     let (s, err) = hub
@@ -423,33 +430,41 @@ async fn project_node_bindings_crud_and_local_root_sync() {
             Some(json!({ "mode": "remote_git" })),
         )
         .await;
-    assert_eq!(s, 409, "local remote_git must fail closed: {err}");
+    assert_eq!(
+        s, 409,
+        "remote_git without remote_url must fail on local: {err}"
+    );
 
-    // Seed a remote binding directly in store to exercise listing/pruning/paused guards below.
-    hub.store
-        .write::<_, StoreError>(|tx| {
-            steve_store::projects::upsert_binding(
-                tx,
-                &steve_store::projects::UpsertProjectNodeBinding {
-                    project_id: &pid,
-                    workspace_id: steve_store::WS,
-                    node_id: "nod_mbp",
-                    status: steve_types::ProjectNodeBindingStatus::Active,
-                    mode: steve_types::ProjectNodeBindingMode::Directory,
-                    path: Some("/srv/work/alpha"),
-                    access_status: steve_types::ProjectNodeAccessStatus::Verified,
-                    access_reason: None,
-                    access_detail: None,
-                    verified_at: Some(100),
-                    next_check_at: Some(9_999_999_999_999),
-                    proposed_by: None,
-                    proposed_reason: None,
-                    decision_id: None,
-                },
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    // Upgrading `nod_mbp` to advertise `FEATURE_REMOTE_PROJECT_OPS` allows binding and registers root.
+    let mbp_nid = na::NodeId::new("nod_mbp").unwrap();
+    let gen1 = hub.nodes.fleet.remote(&mbp_nid).generation().unwrap();
+    hub.nodes.fleet.remote(&mbp_nid).detach(gen1);
+    drop(mbp_old);
+    let mbp = hub.attach_remote_fake_gen(
+        "nod_mbp",
+        2,
+        vec![
+            na::FEATURE_POLICY_CONTROL.into(),
+            na::FEATURE_REMOTE_PROJECT_OPS.into(),
+            na::FEATURE_REPO_ACCESS_CHECK.into(),
+            na::FEATURE_REMOTE_GIT_WORKSPACE.into(),
+        ],
+    );
+    let (s, remote_bound) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{pid}/nodes/nod_mbp"),
+            Some(json!({ "mode": "directory", "path": "/srv/work/alpha" })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "remote directory bind should succeed on capable Node: {remote_bound}"
+    );
+    assert_eq!(
+        mbp.fake.registered_roots(),
+        vec!["/srv/work/alpha".to_string()]
+    );
 
     let (s, err) = hub
         .call(
@@ -1015,8 +1030,9 @@ async fn node_repo_access_verification_periodic_alerts_and_proposals() {
         .await;
     assert!(ok_probe.is_verified());
 
-    // Proposing remote Node or RemoteGit fails closed with 409 execution gate.
-    let remote_prop_err = access_svc
+    // Proposing remote Directory binding now succeeds and can be rejected cleanly without
+    // disturbing `local`, while RemoteGit without `remote_url` still fails 409 `binding_remote_required`.
+    let (proposed_remote_binding, proposed_remote_dec_id) = access_svc
         .propose_binding(
             steve_store::WS,
             &hub.owner_id,
@@ -1026,15 +1042,26 @@ async fn node_repo_access_verification_periodic_alerts_and_proposals() {
             steve_types::ProposeProjectNodeBindingRequest {
                 mode: steve_types::ProjectNodeBindingMode::Directory,
                 path: Some("/srv/work/access".into()),
-                reason: Some("remote execution not open yet".into()),
+                reason: Some("remote execution available via proposal".into()),
             },
         )
         .await
-        .unwrap_err();
-    assert!(matches!(
-        remote_prop_err,
-        steve_hub::error::ApiError::Json(409, _)
-    ));
+        .expect("propose remote directory binding");
+    assert_eq!(
+        proposed_remote_binding.status,
+        steve_types::ProjectNodeBindingStatus::Proposed
+    );
+    let (s_rej_rem, rejected_rem) = hub
+        .call(
+            "POST",
+            &format!("/api/decisions/{proposed_remote_dec_id}"),
+            Some(json!({ "choice": "reject" })),
+        )
+        .await;
+    assert_eq!(
+        s_rej_rem, 200,
+        "reject remote proposal failed: {rejected_rem}"
+    );
 
     let rgit_prop_err = access_svc
         .propose_binding(
@@ -1046,7 +1073,7 @@ async fn node_repo_access_verification_periodic_alerts_and_proposals() {
             steve_types::ProposeProjectNodeBindingRequest {
                 mode: steve_types::ProjectNodeBindingMode::RemoteGit,
                 path: None,
-                reason: Some("remote git execution not open yet".into()),
+                reason: Some("missing remote_url".into()),
             },
         )
         .await
@@ -1969,6 +1996,740 @@ async fn node_repo_access_rework_closes_races_and_stale_alerts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn remote_node_project_ops_archive_restore_and_remote_dispatch() {
+    let hub = TestHub::start().await;
+
+    // Seed three remote Nodes owned by the workspace owner, plus one owned by another user.
+    hub.seed_node("nod_remote", "Workstation", &hub.owner_id, false);
+    hub.seed_node("nod_no_exec", "NoExecBox", &hub.owner_id, false);
+    hub.seed_node("nod_old", "OldBox", &hub.owner_id, false);
+
+    let other_token = "tok_other_pr4";
+    let other_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_other_pr4",
+        "OtherUser",
+        &[],
+        other_token,
+    )
+    .unwrap();
+    hub.seed_node("nod_foreign", "ForeignBox", &other_id, false);
+
+    let remote = hub.attach_remote_fake(
+        "nod_remote",
+        vec![
+            na::FEATURE_POLICY_CONTROL.into(),
+            na::FEATURE_REMOTE_PROJECT_OPS.into(),
+            na::FEATURE_REPO_ACCESS_CHECK.into(),
+            na::FEATURE_REMOTE_GIT_WORKSPACE.into(),
+        ],
+    );
+    let _no_exec = hub.attach_remote_fake(
+        "nod_no_exec",
+        vec![
+            na::FEATURE_POLICY_CONTROL.into(),
+            na::FEATURE_REPO_ACCESS_CHECK.into(),
+        ],
+    );
+    let _old = hub.attach_remote_fake("nod_old", vec![na::FEATURE_REPO_ACCESS_CHECK.into()]);
+
+    // 1) GET /api/fs/browse?node=... enforces anti-enumeration 404, 409 upgrade, 403 exec=false, and 200.
+    let (s_missing, b_missing) = hub
+        .call("GET", "/api/fs/browse?node=nod_nonexistent&path=/srv", None)
+        .await;
+    let (s_foreign, b_foreign) = hub
+        .call("GET", "/api/fs/browse?node=nod_foreign&path=/srv", None)
+        .await;
+    assert_eq!(s_missing, 404, "{b_missing}");
+    assert_eq!(s_foreign, 404, "{b_foreign}");
+    assert_eq!(
+        b_missing, b_foreign,
+        "anti-enumeration must return identical 404 for unknown vs foreign nodes"
+    );
+
+    let (s_old, b_old) = hub
+        .call("GET", "/api/fs/browse?node=nod_old&path=/srv", None)
+        .await;
+    assert_eq!(
+        s_old, 409,
+        "old node without project ops must be 409: {b_old}"
+    );
+
+    let (s_no_exec, b_no_exec) = hub
+        .call("GET", "/api/fs/browse?node=nod_no_exec&path=/srv", None)
+        .await;
+    assert_eq!(
+        s_no_exec, 403,
+        "node with policy control and exec=false must be 403: {b_no_exec}"
+    );
+
+    let (s_ok, b_ok) = hub
+        .call(
+            "GET",
+            "/api/fs/browse?node=nod_remote&path=/srv/remote",
+            None,
+        )
+        .await;
+    assert_eq!(s_ok, 200, "capable remote browse failed: {b_ok}");
+    assert_eq!(b_ok["path"], "/srv/remote");
+
+    // 2) POST /api/projects on a remote Node registers the remote root, creates a verified active
+    //    binding, and NEVER leaks the remote path into Hub local roots (#744-B6).
+    let (s, created_remote) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "RemoteApp",
+                "node": "nod_remote",
+                "path": "/srv/remote/app/",
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "remote dir project create failed: {created_remote}");
+    let remote_pid = created_remote["id"].as_str().unwrap().to_owned();
+    assert_eq!(created_remote["device_id"], "nod_remote");
+    assert_eq!(created_remote["path"], "/srv/remote/app");
+    assert_eq!(
+        remote.fake.registered_roots(),
+        vec!["/srv/remote/app".to_string()]
+    );
+
+    let remote_binding = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &remote_pid, "nod_remote"))
+        .unwrap()
+        .expect("remote binding exists");
+    assert_eq!(
+        remote_binding.status,
+        steve_types::ProjectNodeBindingStatus::Active
+    );
+    assert_eq!(
+        remote_binding.access_status,
+        steve_types::ProjectNodeAccessStatus::Verified
+    );
+
+    let (local_rw, _) = hub
+        .store
+        .read(|r| steve_store::node_sessions::placements::roots(r))
+        .unwrap();
+    assert!(
+        !local_rw.contains(&"/srv/remote/app".to_string()),
+        "remote project path must never enter Hub local roots: {local_rw:?}"
+    );
+
+    // Duplicate remote (node, path) is rejected with 400 and does NOT re-register root.
+    let (s_dup, dup_err) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "RemoteAppDup",
+                "node": "nod_remote",
+                "path": "/srv/remote/app",
+            })),
+        )
+        .await;
+    assert_eq!(
+        s_dup, 400,
+        "duplicate remote project must be 400: {dup_err}"
+    );
+    assert_eq!(remote.fake.registered_roots().len(), 1);
+
+    // 3) Portable RemoteGit project creation (`remote_url`, no local/remote directory path).
+    let (s, portable) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "PortableRepo",
+                "remote_url": "https://github.com/org/portable-pr4.git",
+                "default_branch": "main",
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "portable project create failed: {portable}");
+    let portable_pid = portable["id"].as_str().unwrap().to_owned();
+    assert_eq!(portable["device_id"], "");
+    assert_eq!(portable["path"], "");
+    assert_eq!(portable["kind"], "git");
+    assert_eq!(
+        portable["remote_url"],
+        "https://github.com/org/portable-pr4.git"
+    );
+
+    // Duplicate active remote_url is rejected with 400.
+    let (s_dup_r, dup_r_err) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "PortableRepoDup",
+                "remote_url": "https://github.com/org/portable-pr4.git",
+            })),
+        )
+        .await;
+    assert_eq!(
+        s_dup_r, 400,
+        "duplicate active remote_url must be 400: {dup_r_err}"
+    );
+
+    // Bind `nod_remote` (RemoteGit) and verify PUT succeeds when access check passes.
+    let (s_bind, bound_git) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{portable_pid}/nodes/nod_remote"),
+            Some(json!({ "mode": "remote_git" })),
+        )
+        .await;
+    assert_eq!(s_bind, 200, "remote_git bind failed: {bound_git}");
+    assert_eq!(bound_git["mode"], "remote_git");
+    assert_eq!(bound_git["status"], "active");
+
+    // 4) Archive unregisters remote root; restore while remote Node is offline fails 503 and
+    //    leaves project archived; reconnecting allows restore to re-register root and unarchive.
+    let (s_arch, archived) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{remote_pid}"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+    assert_eq!(s_arch, 200, "archive remote project failed: {archived}");
+    assert_eq!(archived["archived"], true);
+    assert_eq!(
+        remote.fake.unregistered_roots(),
+        vec!["/srv/remote/app".to_string()]
+    );
+
+    // Detach nod_remote -> restore must fail closed (503) without clearing `archived`.
+    let remote_nid = na::NodeId::new("nod_remote").unwrap();
+    let gen1 = hub.nodes.fleet.remote(&remote_nid).generation().unwrap();
+    hub.nodes.fleet.remote(&remote_nid).detach(gen1);
+    drop(remote);
+
+    let (s_rest_off, rest_off) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{remote_pid}"),
+            Some(json!({ "archived": false })),
+        )
+        .await;
+    assert_eq!(
+        s_rest_off, 503,
+        "restore while remote Node is offline must fail 503: {rest_off}"
+    );
+    let still_archived = hub
+        .store
+        .projects()
+        .get(&remote_pid)
+        .unwrap()
+        .expect("project exists");
+    assert!(
+        still_archived.archived,
+        "failed remote restore must keep project archived"
+    );
+
+    // Reconnect nod_remote (gen 2) -> restore re-registers root BEFORE unarchiving and succeeds.
+    let remote2 = hub.attach_remote_fake_gen(
+        "nod_remote",
+        2,
+        vec![
+            na::FEATURE_POLICY_CONTROL.into(),
+            na::FEATURE_REMOTE_PROJECT_OPS.into(),
+            na::FEATURE_REPO_ACCESS_CHECK.into(),
+            na::FEATURE_REMOTE_GIT_WORKSPACE.into(),
+        ],
+    );
+    let (s_rest_ok, restored) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{remote_pid}"),
+            Some(json!({ "archived": false })),
+        )
+        .await;
+    assert_eq!(s_rest_ok, 200, "restore after reconnect failed: {restored}");
+    assert_eq!(restored["archived"], false);
+    assert_eq!(
+        remote2.fake.registered_roots(),
+        vec!["/srv/remote/app".to_string()]
+    );
+
+    // 5) Non-owner member cannot archive a project (403).
+    let member_token = "tok_member_archive_guard";
+    steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_member_archive",
+        "MemberArchive",
+        &[steve_store::WS],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+    let (s_forbid, err_forbid) = hub
+        .call_as(
+            &member_cookie,
+            Some(steve_store::WS),
+            "PATCH",
+            &format!("/api/projects/{remote_pid}"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+    assert_eq!(
+        s_forbid, 403,
+        "non-owner member must not archive projects: {err_forbid}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_project_security_and_consistency_guards() {
+    use steve_hub::wire::project_access::ProjectAccessService;
+    use steve_types::{
+        DecisionStatus, ProjectNodeAccessReason, ProjectNodeAccessStatus, ProjectNodeBindingMode,
+        ProjectNodeBindingStatus, ProposeProjectNodeBindingRequest,
+    };
+
+    let hub = TestHub::start().await;
+    hub.seed_node("nod_remote", "RemoteBox", &hub.owner_id, false);
+    hub.seed_node("nod_alt", "AltBox", &hub.owner_id, false);
+    hub.seed_node("nod_old", "OldBox", &hub.owner_id, false);
+    hub.seed_node("nod_no_exec", "NoExec", &hub.owner_id, false);
+    hub.seed_node("nod_no_rgit", "NoRemoteGit", &hub.owner_id, false);
+
+    let full_features = vec![
+        na::FEATURE_POLICY_CONTROL.into(),
+        na::FEATURE_REMOTE_PROJECT_OPS.into(),
+        na::FEATURE_REPO_ACCESS_CHECK.into(),
+        na::FEATURE_REMOTE_GIT_WORKSPACE.into(),
+    ];
+    let remote = hub.attach_remote_fake("nod_remote", full_features.clone());
+    let alt = hub.attach_remote_fake("nod_alt", full_features);
+    let _old = hub.attach_remote_fake("nod_old", vec![na::FEATURE_REPO_ACCESS_CHECK.into()]);
+    let _no_exec = hub.attach_remote_fake(
+        "nod_no_exec",
+        vec![
+            na::FEATURE_POLICY_CONTROL.into(),
+            na::FEATURE_REPO_ACCESS_CHECK.into(),
+        ],
+    );
+    let _no_rgit = hub.attach_remote_fake(
+        "nod_no_rgit",
+        vec![
+            na::FEATURE_POLICY_CONTROL.into(),
+            na::FEATURE_REMOTE_PROJECT_OPS.into(),
+            na::FEATURE_REPO_ACCESS_CHECK.into(),
+        ],
+    );
+    let access_svc = ProjectAccessService::from_workspaces(hub.workspaces.clone());
+
+    // --- Copilot #1: owner-only PATCH on remote_url/default_branch, dup guard, RemoteGit invalidation ---
+    let (s, p1) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "P1",
+                "remote_url": "https://github.com/org/c1-p1.git",
+                "default_branch": "main",
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{p1}");
+    let p1_id = p1["id"].as_str().unwrap().to_owned();
+    let (s, p2) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "P2",
+                "remote_url": "https://github.com/org/c1-p2.git",
+                "default_branch": "main",
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{p2}");
+
+    let (s, b_ok) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{p1_id}/nodes/nod_remote"),
+            Some(json!({ "mode": "remote_git" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{b_ok}");
+
+    // Insert a Proposed RemoteGit binding on `nod_alt` for P1.
+    let (prop_alt_dec, _) = {
+        let (_, dec_id) = access_svc
+            .propose_binding(
+                steve_store::WS,
+                &hub.owner_id,
+                "bot:steve",
+                &p1_id,
+                "nod_alt",
+                ProposeProjectNodeBindingRequest {
+                    mode: ProjectNodeBindingMode::RemoteGit,
+                    path: None,
+                    reason: Some("proposed before target change".into()),
+                },
+            )
+            .await
+            .unwrap();
+        (dec_id, ())
+    };
+
+    // Member cannot PATCH remote_url or default_branch (403); remove temporary member afterwards
+    // so the workspace returns to solo-owner mode for single-owner remote Node tests below.
+    let member_token = "tok_member_cop1";
+    let member_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_member_cop1",
+        "MemberCop1",
+        &[steve_store::WS],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+    for body in [
+        json!({ "remote_url": "https://evil.example/repo.git" }),
+        json!({ "default_branch": "evil" }),
+    ] {
+        let (s_mem, err_mem) = hub
+            .call_as(
+                &member_cookie,
+                Some(steve_store::WS),
+                "PATCH",
+                &format!("/api/projects/{p1_id}"),
+                Some(body),
+            )
+            .await;
+        assert_eq!(s_mem, 403, "member must not edit git target: {err_mem}");
+    }
+    steve_store::testkit::hub::authority::remove_member(&hub.store, steve_store::WS, &member_id)
+        .unwrap();
+
+    // Owner cannot set duplicate active remote_url (400), and Active binding remains Active.
+    let (s_dup, dup_err) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{p1_id}"),
+            Some(json!({ "remote_url": "https://github.com/org/c1-p2.git" })),
+        )
+        .await;
+    assert_eq!(s_dup, 400, "dup remote_url PATCH must fail 400: {dup_err}");
+
+    // Owner changing `default_branch` invalidates Active RemoteGit & supersedes/removes Proposed.
+    let (s_br, br_res) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{p1_id}"),
+            Some(json!({ "default_branch": "release" })),
+        )
+        .await;
+    assert_eq!(s_br, 200, "{br_res}");
+    let remote_after_br = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &p1_id, "nod_remote"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(remote_after_br.status, ProjectNodeBindingStatus::Invalid);
+    assert_eq!(
+        remote_after_br.access_status,
+        ProjectNodeAccessStatus::Unknown
+    );
+    assert_eq!(
+        remote_after_br.access_reason,
+        Some(ProjectNodeAccessReason::InvalidTarget)
+    );
+    assert!(
+        hub.store
+            .read(|r| steve_store::projects::binding(r, steve_store::WS, &p1_id, "nod_alt"))
+            .unwrap()
+            .is_none(),
+        "proposed RemoteGit binding must be removed on target change"
+    );
+    let alt_dec = hub
+        .store
+        .read(|r| steve_store::decision_repo::get(r, &prop_alt_dec))
+        .unwrap()
+        .unwrap();
+    assert_eq!(alt_dec.status, DecisionStatus::Superseded);
+
+    // Owner clearing `remote_url` sets Invalid + Denied + RemoteMissing.
+    let (s_clr, _) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{p1_id}"),
+            Some(json!({ "remote_url": Value::Null })),
+        )
+        .await;
+    assert_eq!(s_clr, 200);
+    let remote_after_clr = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &p1_id, "nod_remote"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(remote_after_clr.status, ProjectNodeBindingStatus::Invalid);
+    assert_eq!(
+        remote_after_clr.access_status,
+        ProjectNodeAccessStatus::Denied
+    );
+    assert_eq!(
+        remote_after_clr.access_reason,
+        Some(ProjectNodeAccessReason::RemoteMissing)
+    );
+
+    // --- Copilot #8: fail-closed remote bind/confirm on unsupported or exec-disabled Nodes ---
+    let (s, local_p) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "LocalGate",
+                "remote_url": "https://github.com/org/local-gate.git",
+                "path": hub.home.path().to_str().unwrap(),
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{local_p}");
+    let lp_id = local_p["id"].as_str().unwrap().to_owned();
+
+    // PUT on nod_old (409), nod_no_exec (403), and nod_no_rgit for RemoteGit (409).
+    let (s, _) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{lp_id}/nodes/nod_old"),
+            Some(json!({ "mode": "directory", "path": "/srv/old" })),
+        )
+        .await;
+    assert_eq!(s, 409);
+    let (s, _) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{lp_id}/nodes/nod_no_exec"),
+            Some(json!({ "mode": "directory", "path": "/srv/noexec" })),
+        )
+        .await;
+    assert_eq!(s, 403);
+    let (s, _) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{lp_id}/nodes/nod_no_rgit"),
+            Some(json!({ "mode": "remote_git" })),
+        )
+        .await;
+    assert_eq!(s, 409);
+    for nid in ["nod_old", "nod_no_exec", "nod_no_rgit"] {
+        assert!(
+            hub.store
+                .read(|r| steve_store::projects::binding(r, steve_store::WS, &lp_id, nid))
+                .unwrap()
+                .is_none(),
+            "refused PUT on {nid} must not save binding"
+        );
+    }
+    // Proposal confirm on `nod_no_rgit` for `RemoteGit` also fails closed 409.
+    let (_, rgit_dec) = access_svc
+        .propose_binding(
+            steve_store::WS,
+            &hub.owner_id,
+            "bot:steve",
+            &lp_id,
+            "nod_no_rgit",
+            ProposeProjectNodeBindingRequest {
+                mode: ProjectNodeBindingMode::RemoteGit,
+                path: None,
+                reason: Some("needs upgrade".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let (s_conf_rgit, _) = hub
+        .call(
+            "POST",
+            &format!("/api/decisions/{rgit_dec}"),
+            Some(json!({ "choice": "confirm" })),
+        )
+        .await;
+    assert_eq!(s_conf_rgit, 409);
+
+    // --- Copilot #3: rollback / unregister must NEVER exclude a surviving Active binding on SAME project ---
+    let (s, shared_p) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "SharedRoot",
+                "node": "nod_remote",
+                "path": "/srv/remote/shared-cop3",
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{shared_p}");
+    let unreg_before = remote.fake.unregistered_roots().len();
+    access_svc
+        .best_effort_remote_unregister_root(&hub.owner_id, "nod_remote", "/srv/remote/shared-cop3")
+        .await;
+    assert_eq!(
+        remote.fake.unregistered_roots().len(),
+        unreg_before,
+        "surviving active binding on same project must protect registered root"
+    );
+
+    // --- Copilot #7: restore symlink canonical drift returns 409 + compensates + allows Invalid binding restore ---
+    let (s, link_p) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "LinkDrift",
+                "node": "nod_remote",
+                "path": "/srv/remote/link-proj",
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{link_p}");
+    let link_pid = link_p["id"].as_str().unwrap().to_owned();
+    let (s, _) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{link_pid}"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+    assert_eq!(s, 200);
+
+    // Also attach a secondary Active binding on `nod_alt` so we test full rollback of earlier nodes too!
+    remote
+        .fake
+        .set_register_root_canonical("/srv/remote/link-proj", "/srv/remote/drifted-v2");
+    let (s_drift, drift_res) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{link_pid}"),
+            Some(json!({ "archived": false })),
+        )
+        .await;
+    assert_eq!(
+        s_drift, 409,
+        "canonical drift on restore must 409: {drift_res}"
+    );
+    assert!(
+        hub.store
+            .projects()
+            .get(&link_pid)
+            .unwrap()
+            .unwrap()
+            .archived,
+        "drifted restore must remain archived"
+    );
+    assert!(
+        remote
+            .fake
+            .unregistered_roots()
+            .contains(&"/srv/remote/drifted-v2".to_string()),
+        "drifted canonical root written by register_root must be compensated immediately"
+    );
+
+    // An archived project with an Invalid remote binding still restores cleanly (only Active roots required).
+    hub.store
+        .write::<_, StoreError>(|tx| {
+            steve_store::projects::upsert_binding(
+                tx,
+                &steve_store::projects::UpsertProjectNodeBinding {
+                    project_id: &link_pid,
+                    workspace_id: steve_store::WS,
+                    node_id: "nod_remote",
+                    status: ProjectNodeBindingStatus::Invalid,
+                    mode: ProjectNodeBindingMode::Directory,
+                    path: Some("/srv/remote/link-proj"),
+                    access_status: ProjectNodeAccessStatus::Denied,
+                    access_reason: Some(ProjectNodeAccessReason::DirMissing),
+                    access_detail: None,
+                    verified_at: None,
+                    next_check_at: None,
+                    proposed_by: None,
+                    proposed_reason: None,
+                    decision_id: None,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (s_rest_inv, rest_inv) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{link_pid}"),
+            Some(json!({ "archived": false })),
+        )
+        .await;
+    assert_eq!(
+        s_rest_inv, 200,
+        "archived project with Invalid remote binding must still restore: {rest_inv}"
+    );
+
+    // --- Copilot #2: cold-cache probe on unbind + offline unbind succeeds 200 ---
+    let (s, cold_p) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "ColdUnbind",
+                "node": "nod_alt",
+                "path": "/srv/alt/cold",
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{cold_p}");
+    let cold_pid = cold_p["id"].as_str().unwrap().to_owned();
+    // Re-attach nod_alt on gen 2 so Hub's cached_capabilities() is None (cold cache).
+    let alt_nid = na::NodeId::new("nod_alt").unwrap();
+    let alt_g1 = hub.nodes.fleet.remote(&alt_nid).generation().unwrap();
+    hub.nodes.fleet.remote(&alt_nid).detach(alt_g1);
+    drop(alt);
+    let alt2 = hub.attach_remote_fake_gen(
+        "nod_alt",
+        2,
+        vec![
+            na::FEATURE_POLICY_CONTROL.into(),
+            na::FEATURE_REMOTE_PROJECT_OPS.into(),
+            na::FEATURE_REPO_ACCESS_CHECK.into(),
+        ],
+    );
+    let (s_unb, unb_res) = hub
+        .call(
+            "DELETE",
+            &format!("/api/projects/{cold_pid}/nodes/nod_alt"),
+            None,
+        )
+        .await;
+    assert_eq!(s_unb, 200, "cold-cache unbind failed: {unb_res}");
+    assert_eq!(
+        alt2.fake.unregistered_roots(),
+        vec!["/srv/alt/cold".to_string()],
+        "best_effort_remote_unregister_root must probe on cold capability cache"
+    );
+
+    // Offline unbind still succeeds 200 instead of failing closed.
+    let remote_nid = na::NodeId::new("nod_remote").unwrap();
+    let remote_g1 = hub.nodes.fleet.remote(&remote_nid).generation().unwrap();
+    hub.nodes.fleet.remote(&remote_nid).detach(remote_g1);
+    drop(remote);
+    let shared_pid = shared_p["id"].as_str().unwrap().to_owned();
+    let (s_off_unb, off_res) = hub
+        .call(
+            "DELETE",
+            &format!("/api/projects/{shared_pid}/nodes/nod_remote"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        s_off_unb, 200,
+        "offline remote unbind must not fail closed: {off_res}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn patch_project_default_branch_validates_persists_and_clears() {
     let hub = TestHub::start().await;
     let proj_dir = hub.home.path().join("proj-integration-branch");
@@ -2180,4 +2941,968 @@ async fn patch_project_default_branch_validates_persists_and_clears() {
             .any(|a| a["action"] == "project.default_branch.clear" && a["target"] == proj.id),
         "missing project.default_branch.clear audit: {audit_page}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r2_review_regressions_admin_gate_atomic_recovery_dedupe_and_credential_rejection() {
+    use steve_types::{
+        ProjectNodeAccessReason, ProjectNodeAccessStatus, ProjectNodeBindingMode,
+        ProjectNodeBindingStatus,
+    };
+    let hub = TestHub::start().await;
+    let full_features = vec![
+        na::FEATURE_POLICY_CONTROL.into(),
+        na::FEATURE_REMOTE_PROJECT_OPS.into(),
+        na::FEATURE_REPO_ACCESS_CHECK.into(),
+        na::FEATURE_REMOTE_GIT_WORKSPACE.into(),
+    ];
+    hub.seed_node("nod_remote", "RemoteBox", &hub.owner_id, false);
+    let remote = hub.attach_remote_fake("nod_remote", full_features.clone());
+    let access_svc = ProjectAccessService::new(
+        hub.store.clone(),
+        Some(hub.workspaces.clone()),
+        Some(hub.nodes.fleet.clone()),
+    );
+
+    // --- P0-1: non-Hub-admin workspace Owner cannot PATCH remote_url / default_branch / restore
+    //     on a project with a live `local` binding, and target changes clear `next_check_at` so
+    //     background `run_due_checks` never silently probes or reactivates `RemoteGit`. ---
+    let non_admin_token = "tok_non_admin_owner_r2";
+    let non_admin_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_non_admin_owner_r2",
+        "WorkspaceOwner",
+        &[],
+        non_admin_token,
+    )
+    .unwrap();
+    let non_admin_cookie = format!("steve_session={non_admin_token}");
+    let ws_na = hub
+        .store
+        .workspaces()
+        .create(
+            &steve_store::NewWorkspace {
+                name: "NonAdminWS".into(),
+                description: None,
+                item_prefix: None,
+            },
+            &non_admin_id,
+        )
+        .unwrap();
+    let local_rgit_proj = hub
+        .store
+        .projects()
+        .create(
+            &ws_na.id,
+            &steve_store::NewProject {
+                name: "LocalRGit".into(),
+                description: String::new(),
+                device_id: String::new(),
+                path: String::new(),
+                kind: "git".into(),
+                worktree: true,
+                remote_url: Some("https://github.com/org/trusted.git".into()),
+                default_branch: Some("main".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    hub.store
+        .write::<_, StoreError>(|tx| {
+            steve_store::projects::upsert_binding(
+                tx,
+                &steve_store::projects::UpsertProjectNodeBinding {
+                    project_id: &local_rgit_proj.id,
+                    workspace_id: &ws_na.id,
+                    node_id: "local",
+                    status: ProjectNodeBindingStatus::Active,
+                    mode: ProjectNodeBindingMode::RemoteGit,
+                    path: None,
+                    access_status: ProjectNodeAccessStatus::Verified,
+                    access_reason: None,
+                    access_detail: None,
+                    verified_at: Some(1_000),
+                    next_check_at: Some(9_999_999_999_999),
+                    proposed_by: None,
+                    proposed_reason: None,
+                    decision_id: None,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for payload in [
+        json!({ "remote_url": "file:///etc/passwd" }),
+        json!({ "default_branch": "evil" }),
+        json!({ "archived": false }),
+    ] {
+        let (s, err) = hub
+            .call_as(
+                &non_admin_cookie,
+                Some(&ws_na.id),
+                "PATCH",
+                &format!("/api/projects/{}", local_rgit_proj.id),
+                Some(payload.clone()),
+            )
+            .await;
+        assert_eq!(
+            s, 403,
+            "non-Hub-admin workspace owner must get 403 for {payload}: {err}"
+        );
+    }
+    let unchanged = hub
+        .store
+        .projects()
+        .get(&local_rgit_proj.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        unchanged.remote_url.as_deref(),
+        Some("https://github.com/org/trusted.git")
+    );
+    assert_eq!(unchanged.default_branch.as_deref(), Some("main"));
+
+    // Hub admin changing `remote_url` on a portable project invalidates RemoteGit with
+    // `next_check_at == None`; `run_due_checks` must NOT auto-probe or re-activate it.
+    let (s, p_port) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "NoAutoReactivate",
+                "remote_url": "https://github.com/org/no-auto-v1.git",
+                "default_branch": "main",
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{p_port}");
+    let port_id = p_port["id"].as_str().unwrap().to_owned();
+    let (s, _) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{port_id}/nodes/nod_remote"),
+            Some(json!({ "mode": "remote_git" })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (s, _) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{port_id}"),
+            Some(json!({ "remote_url": "https://github.com/org/no-auto-v2.git" })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let inv_after_patch = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &port_id, "nod_remote"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(inv_after_patch.status, ProjectNodeBindingStatus::Invalid);
+    assert_eq!(inv_after_patch.next_check_at, None);
+    let _ = access_svc.run_due_checks(i64::MAX / 2).await.unwrap();
+    let still_inv = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &port_id, "nod_remote"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still_inv.status,
+        ProjectNodeBindingStatus::Invalid,
+        "run_due_checks must not silently reactivate target-changed RemoteGit binding"
+    );
+    // Explicit POST /verify re-activates it.
+    let (s, verified_again) = hub
+        .call(
+            "POST",
+            &format!("/api/projects/{port_id}/nodes/nod_remote/verify"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{verified_again}");
+    assert_eq!(verified_again["status"], "active");
+
+    // --- P1-4: embedded HTTP(S) credentials rejected 400 across create / patch / setup, and
+    //     POST /api/projects/setup rejects duplicate active remote_url BEFORE clone starts. ---
+    for bad_url in [
+        "https://user:pass@github.com/org/secret.git",
+        "https://inline-token@github.com/org/secret.git",
+        "http://user:pass@example.com/secret.git",
+    ] {
+        let (s_c, _) = hub
+            .call(
+                "POST",
+                "/api/projects",
+                Some(json!({ "name": "BadCred", "remote_url": bad_url })),
+            )
+            .await;
+        assert_eq!(
+            s_c, 400,
+            "create must reject embedded credentials: {bad_url}"
+        );
+        let (s_p, _) = hub
+            .call(
+                "PATCH",
+                &format!("/api/projects/{port_id}"),
+                Some(json!({ "remote_url": bad_url })),
+            )
+            .await;
+        assert_eq!(
+            s_p, 400,
+            "patch must reject embedded credentials: {bad_url}"
+        );
+        let (s_s, _) = hub
+            .call(
+                "POST",
+                "/api/projects/setup",
+                Some(json!({
+                    "name": "BadSetup",
+                    "node": "nod_remote",
+                    "parent": "/srv/remote",
+                    "directory": "bad-cred",
+                    "preview": "/srv/remote/bad-cred",
+                    "mode": "clone",
+                    "remote": bad_url,
+                })),
+            )
+            .await;
+        assert_eq!(
+            s_s, 400,
+            "setup must reject embedded credentials: {bad_url}"
+        );
+    }
+    // Audit log must never contain the rejected credentialed URL.
+    let (s_a, audit_page) = hub.call("GET", "/api/audit?limit=100", None).await;
+    assert_eq!(s_a, 200);
+    assert!(
+        !audit_page.to_string().contains("user:pass@"),
+        "rejected credentials must not reach audit log"
+    );
+
+    // Duplicate remote_url in setup is rejected with 400 before project_setup_start.
+    let (s_dup_setup, dup_setup_body) = hub
+        .call(
+            "POST",
+            "/api/projects/setup",
+            Some(json!({
+                "name": "DupClone",
+                "node": "nod_remote",
+                "parent": "/srv/remote",
+                "directory": "dup-clone",
+                "preview": "/srv/remote/dup-clone",
+                "mode": "clone",
+                "remote": "https://github.com/org/no-auto-v2.git",
+            })),
+        )
+        .await;
+    assert_eq!(
+        s_dup_setup, 400,
+        "setup must reject duplicate active remote_url before clone: {dup_setup_body}"
+    );
+    let (s_dup_create, dup_create_body) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "DupCreate",
+                "remote_url": "https://github.com/org/no-auto-v2.git",
+            })),
+        )
+        .await;
+    assert_eq!(s_dup_create, 400);
+    assert_eq!(
+        dup_setup_body["error"], dup_create_body["error"],
+        "setup duplicate remote_url error must match already_remote"
+    );
+    assert!(
+        remote
+            .fake
+            .log()
+            .iter()
+            .all(|(m, _)| *m != "project_setup_start"),
+        "project_setup_start must not run on duplicate remote_url"
+    );
+
+    // Non-git directory create rejects `default_branch` with 400.
+    let plain_dir = hub.home.path().join("plain-dir-r2");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let (s_ng, err_ng) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "PlainDir",
+                "path": plain_dir.to_str().unwrap(),
+                "default_branch": "main",
+            })),
+        )
+        .await;
+    assert_eq!(
+        s_ng, 400,
+        "non-git dir create with default_branch must return 400: {err_ng}"
+    );
+
+    // --- P1-1: remote directory Invalid -> Active calls register_root & rejects/compensates
+    //     canonical drift; restore downgrades paused remote Active directory to Invalid. ---
+    let (s, rem_p) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "RemRecover",
+                "node": "nod_remote",
+                "path": "/srv/remote/recover",
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{rem_p}");
+    let rem_pid = rem_p["id"].as_str().unwrap().to_owned();
+
+    // Archive, pause nod_remote, restore -> 200 AND binding downgraded to Invalid(InvalidTarget).
+    let (s, _) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{rem_pid}"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    hub.store
+        .write::<_, StoreError>(|tx| {
+            assert!(steve_store::nodes::set_state(
+                tx,
+                "nod_remote",
+                &hub.owner_id,
+                "active",
+                "paused"
+            )?);
+            Ok(())
+        })
+        .unwrap();
+    let regs_before_restore = remote.fake.registered_roots().len();
+    let (s, _) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{rem_pid}"),
+            Some(json!({ "archived": false })),
+        )
+        .await;
+    assert_eq!(s, 200, "restore with paused remote node must succeed");
+    assert_eq!(
+        remote.fake.registered_roots().len(),
+        regs_before_restore,
+        "restore must not call register_root on paused node"
+    );
+    let downgraded = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &rem_pid, "nod_remote"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(downgraded.status, ProjectNodeBindingStatus::Invalid);
+    assert_eq!(
+        downgraded.access_reason,
+        Some(ProjectNodeAccessReason::InvalidTarget)
+    );
+    assert_eq!(downgraded.next_check_at, None);
+
+    // Unpause nod_remote, inject canonical drift -> POST /verify keeps Invalid & compensates root.
+    hub.store
+        .write::<_, StoreError>(|tx| {
+            assert!(steve_store::nodes::set_state(
+                tx,
+                "nod_remote",
+                &hub.owner_id,
+                "paused",
+                "active"
+            )?);
+            Ok(())
+        })
+        .unwrap();
+    remote
+        .fake
+        .set_register_root_canonical("/srv/remote/recover", "/srv/remote/drifted-recover");
+    let (s, verify_drift) = hub
+        .call(
+            "POST",
+            &format!("/api/projects/{rem_pid}/nodes/nod_remote/verify"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{verify_drift}");
+    assert_eq!(verify_drift["status"], "invalid");
+    assert_eq!(verify_drift["access_reason"], "invalid_target");
+    assert!(
+        remote
+            .fake
+            .unregistered_roots()
+            .contains(&"/srv/remote/drifted-recover".to_string()),
+        "drifted canonical root during verify recovery must be compensated"
+    );
+
+    // Fix canonical path -> alert `recheck` calls register_root and promotes back to Active.
+    remote
+        .fake
+        .set_register_root_canonical("/srv/remote/recover", "/srv/remote/recover");
+    let alert_id = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &rem_pid, "nod_remote"))
+        .unwrap()
+        .unwrap()
+        .decision_id
+        .expect("alert decision opened after drifted verify")
+        .to_string();
+    let regs_before_recheck = remote.fake.registered_roots().len();
+    let (s, recheck_res) = hub
+        .call(
+            "POST",
+            &format!("/api/decisions/{alert_id}"),
+            Some(json!({ "choice": "recheck" })),
+        )
+        .await;
+    assert_eq!(s, 200, "alert recheck must succeed: {recheck_res}");
+    assert_eq!(
+        remote.fake.registered_roots().len(),
+        regs_before_recheck + 1,
+        "alert recheck Invalid -> Active must call register_root"
+    );
+    let recovered = hub
+        .store
+        .read(|r| steve_store::projects::binding(r, steve_store::WS, &rem_pid, "nod_remote"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.status, ProjectNodeBindingStatus::Active);
+
+    // --- P1-2: remote duplicate directory check in bind_node, Proposed non-blocking & skipped
+    //     on DELETE unregister, non-owner actor skipped on best_effort_remote_unregister_root,
+    //     and prune triggers unregister_root for owned paused remote Node. ---
+    let (s, other_p) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "OtherRem",
+                "remote_url": "https://github.com/org/other-rem.git",
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{other_p}");
+    let other_pid = other_p["id"].as_str().unwrap().to_owned();
+    let unreg_before_dup_bind = remote.fake.unregistered_roots().len();
+    let (s_dup_bind, err_dup_bind) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{other_pid}/nodes/nod_remote"),
+            Some(json!({ "mode": "directory", "path": "/srv/remote/recover" })),
+        )
+        .await;
+    assert_eq!(
+        s_dup_bind, 400,
+        "bind_node must reject duplicate remote directory path: {err_dup_bind}"
+    );
+    assert_eq!(
+        remote.fake.unregistered_roots().len(),
+        unreg_before_dup_bind,
+        "failed duplicate bind compensation must not unregister the surviving project's root"
+    );
+
+    // Proposing a directory on `other_pid` and deleting it must NOT call unregister_root.
+    let _ = access_svc
+        .propose_binding(
+            steve_store::WS,
+            &hub.owner_id,
+            "bot:steve",
+            &other_pid,
+            "nod_remote",
+            steve_types::ProposeProjectNodeBindingRequest {
+                mode: ProjectNodeBindingMode::Directory,
+                path: Some("/srv/remote/proposed-only".into()),
+                reason: Some("suggest".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let unreg_before_del = remote.fake.unregistered_roots().len();
+    let (s_del_prop, _) = hub
+        .call(
+            "DELETE",
+            &format!("/api/projects/{other_pid}/nodes/nod_remote"),
+            None,
+        )
+        .await;
+    assert_eq!(s_del_prop, 200);
+    assert_eq!(
+        remote.fake.unregistered_roots().len(),
+        unreg_before_del,
+        "unbinding a Proposed remote directory must not send unregister_root"
+    );
+
+    // Non-owner actor calling best_effort_remote_unregister_root must send zero RPCs.
+    let unreg_before_foreign = remote.fake.unregistered_roots().len();
+    access_svc
+        .best_effort_remote_unregister_root(&non_admin_id, "nod_remote", "/srv/remote/unused")
+        .await;
+    assert_eq!(
+        remote.fake.unregistered_roots().len(),
+        unreg_before_foreign,
+        "non-owner actor must not trigger unregister_root on another user's Node"
+    );
+
+    // Pausing nod_remote and calling POST /nodes/prune removes binding AND unregisters root.
+    hub.store
+        .write::<_, StoreError>(|tx| {
+            assert!(steve_store::nodes::set_state(
+                tx,
+                "nod_remote",
+                &hub.owner_id,
+                "active",
+                "paused"
+            )?);
+            Ok(())
+        })
+        .unwrap();
+    let unreg_before_prune = remote.fake.unregistered_roots().len();
+    let (s_prune, prune_body) = hub
+        .call(
+            "POST",
+            &format!("/api/projects/{rem_pid}/nodes/prune"),
+            None,
+        )
+        .await;
+    assert_eq!(s_prune, 200, "{prune_body}");
+    assert_eq!(prune_body["removed"], json!(["nod_remote"]));
+    assert_eq!(
+        remote.fake.unregistered_roots().len(),
+        unreg_before_prune + 1,
+        "prune must call unregister_root for owned remote directory binding"
+    );
+    assert_eq!(
+        remote.fake.unregistered_roots().last().map(String::as_str),
+        Some("/srv/remote/recover")
+    );
+}
+
+struct DescribeDirIntercept {
+    inner: Arc<steve_node_wire::NodeServer<FakeNode>>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    handler:
+        Arc<dyn Fn(na::DescribeDirRequest) -> na::ApiResult<na::DescribeDirResponse> + Send + Sync>,
+}
+
+#[async_trait::async_trait]
+impl steve_node_wire::Handler for DescribeDirIntercept {
+    async fn handle(&self, method: &str, p: Value) -> na::ApiResult<Value> {
+        if method == "host.describe_dir" {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let req: na::DescribeDirRequest = serde_json::from_value(p)
+                .map_err(|e| na::Error::new(na::Code::Invalid, e.to_string()))?;
+            let resp = (self.handler)(req)?;
+            return serde_json::to_value(resp)
+                .map_err(|e| na::Error::new(na::Code::Internal, e.to_string()));
+        }
+        self.inner.handle(method, p).await
+    }
+}
+
+fn attach_remote_with_describe_dir(
+    hub: &TestHub,
+    node_id: &str,
+    features: Vec<String>,
+    handler: impl Fn(na::DescribeDirRequest) -> na::ApiResult<na::DescribeDirResponse>
+    + Send
+    + Sync
+    + 'static,
+) -> (AttachedFakeRemote, Arc<std::sync::atomic::AtomicUsize>) {
+    let allow_project_ops = features.iter().any(|f| f == na::FEATURE_REMOTE_PROJECT_OPS);
+    let fake = FakeNode::new(node_id);
+    fake.set_features(features);
+    let nid = na::NodeId::new(node_id).unwrap();
+    let (hub_end, node_end) = steve_node_wire::testkit::pair();
+    let hub_server = Arc::new(steve_node_wire::ServeHub {
+        sink: hub.nodes.fleet.sink_for(&nid),
+        tools: hub.nodes.fleet.tools_for(&nid),
+        files: Some(hub.nodes.fleet.files_for(&nid)),
+        secrets: None,
+    });
+    let inner =
+        steve_node_wire::NodeServer::with_project_ops_gate(fake.clone(), move || allow_project_ops);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let intercept = Arc::new(DescribeDirIntercept {
+        inner,
+        calls: calls.clone(),
+        handler: Arc::new(handler),
+    });
+    let hub_conn = steve_node_wire::Conn::spawn(
+        hub_end.sink,
+        hub_end.stream,
+        1,
+        hub_server,
+        steve_node_wire::ConnOptions {
+            side: "h",
+            ..Default::default()
+        },
+    );
+    let node_conn = steve_node_wire::Conn::spawn(
+        node_end.sink,
+        node_end.stream,
+        1,
+        intercept,
+        steve_node_wire::ConnOptions {
+            side: "n",
+            ..Default::default()
+        },
+    );
+    assert!(hub.nodes.registry.install(node_id, 1, hub_conn.clone()));
+    assert!(
+        hub.nodes
+            .fleet
+            .attach_link(&nid, hub_conn.clone(), false, na::PROTOCOL)
+    );
+    (
+        AttachedFakeRemote {
+            fake,
+            _hub_conn: hub_conn,
+            _node_conn: node_conn,
+        },
+        calls,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bind_node_tilde_resolution_enforces_auth_validation_capabilities_and_dedupe() {
+    use std::sync::atomic::Ordering;
+
+    let hub = TestHub::start().await;
+    let full_features = vec![
+        na::FEATURE_POLICY_CONTROL.into(),
+        na::FEATURE_REMOTE_PROJECT_OPS.into(),
+        na::FEATURE_REPO_ACCESS_CHECK.into(),
+        na::FEATURE_REMOTE_GIT_WORKSPACE.into(),
+    ];
+
+    let p_alpha = hub
+        .store
+        .projects()
+        .create(
+            steve_store::WS,
+            &steve_store::NewProject {
+                name: "TildeAlpha".into(),
+                description: String::new(),
+                device_id: String::new(),
+                path: String::new(),
+                kind: "git".into(),
+                worktree: true,
+                remote_url: Some("https://github.com/example/tilde-alpha.git".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let p_beta = hub
+        .store
+        .projects()
+        .create(
+            steve_store::WS,
+            &steve_store::NewProject {
+                name: "TildeBeta".into(),
+                description: String::new(),
+                device_id: String::new(),
+                path: String::new(),
+                kind: "git".into(),
+                worktree: true,
+                remote_url: Some("https://github.com/example/tilde-beta.git".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let other_token = "tok_tilde_other_user";
+    let other_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_tilde_other_user",
+        "OtherOwner",
+        &[],
+        other_token,
+    )
+    .unwrap();
+    let other_cookie = format!("steve_session={other_token}");
+    let other_ws = hub
+        .store
+        .workspaces()
+        .create(
+            &steve_store::NewWorkspace {
+                name: "OtherTildeWS".into(),
+                description: None,
+                item_prefix: None,
+            },
+            &other_id,
+        )
+        .unwrap();
+    let other_proj = hub
+        .store
+        .projects()
+        .create(
+            &other_ws.id,
+            &steve_store::NewProject {
+                name: "OtherProj".into(),
+                description: String::new(),
+                device_id: String::new(),
+                path: String::new(),
+                kind: "git".into(),
+                worktree: true,
+                remote_url: Some("https://github.com/example/other.git".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 1) Anti-enumeration: unowned remote Node returns 404 both offline and online,
+    //    and sends ZERO `host.describe_dir` RPCs.
+    hub.seed_node("nod_foreign_off", "ForeignOff", &other_id, false);
+    let (s_for_off, b_for_off) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_foreign_off", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/secret" })),
+        )
+        .await;
+    assert_eq!(
+        s_for_off, 404,
+        "offline unowned node must return 404: {b_for_off}"
+    );
+
+    hub.seed_node("nod_foreign_on", "ForeignOn", &other_id, false);
+    let (_foreign_on, foreign_calls) =
+        attach_remote_with_describe_dir(&hub, "nod_foreign_on", full_features.clone(), |_| {
+            panic!("unowned node must never receive describe_dir")
+        });
+    let (s_for_on, b_for_on) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_foreign_on", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/secret" })),
+        )
+        .await;
+    assert_eq!(
+        s_for_on, 404,
+        "online unowned node must return 404: {b_for_on}"
+    );
+    assert_eq!(foreign_calls.load(Ordering::SeqCst), 0);
+
+    // 2) Non-Hub-admin workspace owner cannot probe/bind `local` with `~/...` (403).
+    let (s_na_local, b_na_local) = hub
+        .call_as(
+            &other_cookie,
+            Some(&other_ws.id),
+            "PUT",
+            &format!("/api/projects/{}/nodes/local", other_proj.id),
+            Some(json!({ "mode": "directory", "path": "~/repos/alpha" })),
+        )
+        .await;
+    assert_eq!(
+        s_na_local, 403,
+        "non-admin local tilde bind must be 403: {b_na_local}"
+    );
+
+    // 3) Owned remote Node wired with deterministic `host.describe_dir` responses over real wire.
+    hub.seed_node("nod_tilde_ok", "TildeBox", &hub.owner_id, false);
+    let (_remote_ok, ok_calls) =
+        attach_remote_with_describe_dir(&hub, "nod_tilde_ok", full_features, |req| {
+            assert!(
+                !req.with_readme,
+                "tilde expansion must pass with_readme=false"
+            );
+            let mk = |resolved_path: &str, exists: bool, is_dir: bool| na::DescribeDirResponse {
+                resolved_path: resolved_path.into(),
+                exists,
+                is_dir,
+                git: is_dir,
+                files: vec![],
+                readmes: vec![],
+            };
+            match req.path.as_str() {
+                "~/missing" => Ok(mk("/srv/remote/missing", false, false)),
+                "~/plain.txt" => Ok(mk("/srv/remote/plain.txt", true, false)),
+                "~/forbidden" => Err(na::Error::new(
+                    na::Code::Forbidden,
+                    "path is outside configured roots on this node",
+                )),
+                "~/slow" => Err(na::Error::new(
+                    na::Code::Timeout,
+                    "node directory lookup timed out",
+                )),
+                "~/echoed" => Ok(mk("~/echoed", true, true)),
+                "~/repos/alpha" | "~/repos/alpha-alias" => Ok(mk("/srv/remote/alpha", true, true)),
+                other => Err(na::Error::new(
+                    na::Code::Invalid,
+                    format!("unexpected: {other}"),
+                )),
+            }
+        });
+
+    // Malformed tilde inputs (`~/..`, traversal segments, control chars, `~other`) return 400 with 0 RPCs.
+    for bad in [
+        "~/..",
+        "~/foo/../bar",
+        "~/foo\nbar",
+        "~/foo\0bar",
+        "~other/repo",
+    ] {
+        let (st, body) = hub
+            .call(
+                "PUT",
+                &format!("/api/projects/{}/nodes/nod_tilde_ok", p_alpha.id),
+                Some(json!({ "mode": "directory", "path": bad })),
+            )
+            .await;
+        assert_eq!(st, 400, "bad tilde input {bad:?} must return 400: {body}");
+    }
+    assert_eq!(
+        ok_calls.load(Ordering::SeqCst),
+        0,
+        "invalid tilde paths must be rejected before describe_dir RPC"
+    );
+
+    // 4) Owned offline remote Node returns structured 503 + access_reason=node_offline.
+    hub.seed_node("nod_tilde_offline", "OfflineBox", &hub.owner_id, false);
+    let (s_off, b_off) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_offline", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/repos/alpha" })),
+        )
+        .await;
+    assert_eq!(
+        s_off, 503,
+        "offline remote tilde bind must return 503: {b_off}"
+    );
+    assert_eq!(b_off["access_reason"], json!("node_offline"), "{b_off}");
+    assert_eq!(b_off["access_status"], json!("error"), "{b_off}");
+
+    // 5) Owned remote Node missing `project_ops` capability:
+    //    - policy_control present => 409 + node_exec_disabled (0 describe_dir RPCs)
+    //    - policy_control absent  => 409 + unsupported_node (0 describe_dir RPCs)
+    hub.seed_node("nod_tilde_noexec", "NoExecBox", &hub.owner_id, false);
+    let (_no_exec, noexec_calls) = attach_remote_with_describe_dir(
+        &hub,
+        "nod_tilde_noexec",
+        vec![
+            na::FEATURE_POLICY_CONTROL.into(),
+            na::FEATURE_REPO_ACCESS_CHECK.into(),
+        ],
+        |_| panic!("node without project_ops must not receive describe_dir"),
+    );
+    let (s_noexec, b_noexec) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_noexec", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/repos/alpha" })),
+        )
+        .await;
+    assert_eq!(s_noexec, 409, "{b_noexec}");
+    assert_eq!(
+        b_noexec["access_reason"],
+        json!("node_exec_disabled"),
+        "{b_noexec}"
+    );
+    assert_eq!(b_noexec["access_status"], json!("denied"), "{b_noexec}");
+    assert_eq!(noexec_calls.load(Ordering::SeqCst), 0);
+
+    hub.seed_node("nod_tilde_old", "OldBox", &hub.owner_id, false);
+    let (_old, old_calls) = attach_remote_with_describe_dir(
+        &hub,
+        "nod_tilde_old",
+        vec![na::FEATURE_REPO_ACCESS_CHECK.into()],
+        |_| panic!("outdated node without project_ops must not receive describe_dir"),
+    );
+    let (s_old, b_old) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_old", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/repos/alpha" })),
+        )
+        .await;
+    assert_eq!(s_old, 409, "{b_old}");
+    assert_eq!(b_old["access_reason"], json!("unsupported_node"), "{b_old}");
+    assert_eq!(b_old["access_status"], json!("error"), "{b_old}");
+    assert_eq!(old_calls.load(Ordering::SeqCst), 0);
+
+    // 6) Structured error mappings from `host.describe_dir`:
+    //    missing dir / regular file => 409 dir_missing; forbidden => 409 outside_roots;
+    //    RPC timeout => 409 timeout (access_status=error); non-absolute echo => 400.
+    for path in ["~/missing", "~/plain.txt"] {
+        let (st, body) = hub
+            .call(
+                "PUT",
+                &format!("/api/projects/{}/nodes/nod_tilde_ok", p_alpha.id),
+                Some(json!({ "mode": "directory", "path": path })),
+            )
+            .await;
+        assert_eq!(st, 409, "{path}: {body}");
+        assert_eq!(
+            body["access_reason"],
+            json!("dir_missing"),
+            "{path}: {body}"
+        );
+        assert_eq!(body["access_status"], json!("denied"), "{path}: {body}");
+    }
+
+    let (s_out, b_out) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_ok", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/forbidden" })),
+        )
+        .await;
+    assert_eq!(s_out, 409, "{b_out}");
+    assert_eq!(b_out["access_reason"], json!("outside_roots"), "{b_out}");
+    assert_eq!(b_out["access_status"], json!("denied"), "{b_out}");
+
+    let (s_to, b_to) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_ok", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/slow" })),
+        )
+        .await;
+    assert_eq!(s_to, 409, "{b_to}");
+    assert_eq!(b_to["access_reason"], json!("timeout"), "{b_to}");
+    assert_eq!(b_to["access_status"], json!("error"), "{b_to}");
+
+    let (s_echo, b_echo) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_ok", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/echoed" })),
+        )
+        .await;
+    assert_eq!(
+        s_echo, 400,
+        "non-absolute resolved_path must return 400: {b_echo}"
+    );
+
+    // 7) Valid `~/repos/alpha` expands to `/srv/remote/alpha`, binds active, and a second project
+    //    whose tilde alias expands to `/srv/remote/alpha` is rejected by `node_path_owner` dedupe.
+    let (s_ok, b_ok) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_ok", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/repos/alpha" })),
+        )
+        .await;
+    assert_eq!(s_ok, 200, "valid remote tilde bind must succeed: {b_ok}");
+    assert_eq!(b_ok["status"], json!("active"), "{b_ok}");
+    assert_eq!(b_ok["access_status"], json!("verified"), "{b_ok}");
+    assert_eq!(b_ok["path"], json!("/srv/remote/alpha"), "{b_ok}");
+
+    let (s_dup, b_dup) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_ok", p_beta.id),
+            Some(json!({ "mode": "directory", "path": "~/repos/alpha-alias" })),
+        )
+        .await;
+    assert_eq!(
+        s_dup, 400,
+        "duplicate tilde directory after canonicalization must be rejected: {b_dup}"
+    );
+    assert_eq!(b_dup["code"], json!("invalid"), "{b_dup}");
 }

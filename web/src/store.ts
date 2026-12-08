@@ -24,7 +24,7 @@ import type { Cite } from "./api/knowledge"
 import { nextNoticeSeen, reconcileReadNotificationsAck, reconcileReadNotificationsError, sameNoticeScope, scopeOfShell, type NoticeCursorScope } from "./notify-cursor"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
-import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemReleaseStatus, ItemSourceKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadSupplementSummary, UserTimezone, ViewKind } from "./gen"
+import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemRelation, ItemRelationDirection, ItemRelationInput, ItemRelationKind, ItemReleaseStatus, ItemSourceKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadSupplementSummary, UserTimezone, ViewKind } from "./gen"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, clearAllSpaceLive, setSpaceLive, spaceLive, updateChat } from "./data/live"
 import { EMPTY_SPACE_LIVE, SPACE_LIVE_CLEAR_DELAY_MS, isChannelLiveSpace, reduceSpaceLiveState } from "./channels/live-state"
@@ -57,7 +57,7 @@ export type Rel = { tone: "run" | "fail" | "ok"; text: string; /** the Hub's out
 export type Out = [string, string, string | null, string, number?, ("record" | "result")?, (string | null)?]
 export type PlanRound = { n: number; steps: [string, number][]; end: "done" | "replaced"; at: string }
 export type Item = {
-  id: string; t: string; b: string; st: "prop" | "run" | "wait" | "pause" | "done" | "drop" | "block" | "fail"; phase?: ItemView["state"]["kind"]; cycle?: number; deps?: string[]; source: ItemSourceKind; src: [string, ItemSourceKind]; ws: string; project: string | null; up: string; star?: boolean; acc: string
+  id: string; t: string; b: string; st: "prop" | "run" | "wait" | "pause" | "done" | "drop" | "block" | "fail"; phase?: ItemView["state"]["kind"]; closingKind?: Extract<ItemView["state"], { kind: "closing" }>["request"]; cycle?: number; deps?: string[]; relations?: ItemRelation[]; relationsCount?: number; source: ItemSourceKind; src: [string, ItemSourceKind]; ws: string; project: string | null; up: string; star?: boolean; acc: string
   /** the design gate (Q1): a delivery waits for the owner to confirm the design; off unless the owner turned it on */
   designGate?: boolean
   /** true when title was produced deterministically by fallback and should be renamed (#671) */
@@ -400,7 +400,7 @@ function orphanOf(d: DecisionView): Orphan {
   const cached = orphansByView.get(d)
   if (cached) return cached
   const s = d.session_id ? sessionView(d.session_id) : undefined, w = waitOf(d)
-  const i = { id: "", t: s?.title || t("core:orphan.title"), b: s?.bot_id ?? d.requested_by, st: "wait", awaitingDecision: true, hasQueued: false, waits: [w], wait: w, ss: s ? [s.id] : [], tags: [], deps: [], tl: [], outs: [], anns: [], q: [], goals: [], rounds: [], now: "", source: "chat" as ItemSourceKind, src: [t("core:orphan.source"), "chat"] as [string, ItemSourceKind], ws: "—", project: null, up: "", acc: ACC.inherit, branch: null, cwd: null, projNext: false, detail: false, dependents: [], created: d.created, updated: d.created } as unknown as Item
+  const i = { id: "", t: s?.title || t("core:orphan.title"), b: s?.bot_id ?? d.requested_by, st: "wait", awaitingDecision: true, hasQueued: false, waits: [w], wait: w, ss: s ? [s.id] : [], tags: [], deps: [], relations: [], relationsCount: 0, tl: [], outs: [], anns: [], q: [], goals: [], rounds: [], now: "", source: "chat" as ItemSourceKind, src: [t("core:orphan.source"), "chat"] as [string, ItemSourceKind], ws: "—", project: null, up: "", acc: ACC.inherit, branch: null, cwd: null, projNext: false, detail: false, dependents: [], created: d.created, updated: d.created } as unknown as Item
   const card = { i, w }; orphansByView.set(d, card); return card
 }
 /* what was chosen on a module card (signals, flows, vault, connections); a flow_step choice is its own label */
@@ -626,7 +626,7 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
       }
     : undefined
   return {
-    id: i.id, t: i.title, b: i.bot_id ?? "", get st() { return itemStatus(i) }, phase: i.state.kind, cycle: i.cycle, deps: i.deps ?? [], source: i.source, src: [det?.source?.[0] ?? i.source, i.source], get ws() { return st.projects.find((p) => p.id === i.project_id)?.name ?? "—" }, project: i.project_id ?? null, get up() { return tm(i.updated) }, star: !!i.star, get acc() { return ACC[i.accept_mode ?? "inherit"] ?? ACC.inherit }, designGate: !!i.design_gate, titleFallback: !!i.title_fallback,
+    id: i.id, t: i.title, b: i.bot_id ?? "", get st() { return itemStatus(i) }, phase: i.state.kind, closingKind: i.state.kind === "closing" ? i.state.request : undefined, cycle: i.cycle, deps: i.deps ?? [], relations: det?.relations ?? [], relationsCount: det ? det.relations?.length ?? i.relations_count ?? 0 : i.relations_count ?? 0, source: i.source, src: [det?.source?.[0] ?? i.source, i.source], get ws() { return st.projects.find((p) => p.id === i.project_id)?.name ?? "—" }, project: i.project_id ?? null, get up() { return tm(i.updated) }, star: !!i.star, get acc() { return ACC[i.accept_mode ?? "inherit"] ?? ACC.inherit }, designGate: !!i.design_gate, titleFallback: !!i.title_fallback,
     goals: det?.goalsList.map((g) => g.text) ?? [], goalTrust, progress: det?.timeline.findLast((entry) => entry.kind === "progress")?.text ?? "", plan: det?.plan.length ? steps(det.plan) : undefined, planDone: i.plan_done, planTotal: i.plan_total,
     rounds: (det?.planRounds ?? []).map((r) => ({ n: r.round, steps: steps(r.steps), end: r.end, at: tm(r.created) })),
     dependencyWait: det?.dependency_wait,
@@ -927,7 +927,8 @@ async function itemDetails(id: string, signal: AbortSignal) {
   if (scope !== scopeKey() || signal.aborted) return detail
   const missing = detail.dependents.filter((x) => !itemView(x))
   const deps = itemView(id)?.deps?.filter((x) => !itemView(x)) ?? []
-  if (missing.length || deps.length) void readViews("item", [...new Set([...missing, ...deps])]).catch(fail)
+  const rels = (detail.relations ?? []).map((r) => r.item_id).filter((x) => !itemView(x))
+  if (missing.length || deps.length || rels.length) void readViews("item", [...new Set([...missing, ...deps, ...rels])]).catch(fail)
   return detail
 }
 export function useItemDetail(id: string, enabled = true) {
@@ -1819,8 +1820,37 @@ export function bulk(ids: string[], op: "pause" | "run" | "drop" | "arch") {
   if (op === "arch") return archive(ids)
   void call(api.bulk(ids, op === "run" ? "resume" : op).then((r) => { toast(t(({ pause: "core:toast.bulkPaused", run: "core:toast.bulkResumed", drop: "core:toast.bulkDropped" } as const)[op], { count: r.n })); return r }))
 }
-export function addDep(id: string, dep: string) { void itemCall(id, api.addDep(id, dep), t("core:toast.depAdded", { id: dep })) }
-export function rmDep(id: string, dep: string) { void itemCall(id, api.rmDep(id, dep)) }
+async function relationCall<T>(id: string, target: string, p: Promise<T>) {
+  try {
+    const r = await p
+    const endpoints = id === target ? [id] : [id, target]
+    await settle(r, "item", endpoints, { allowStreamRev: true })
+    for (const itemId of endpoints) void qc.invalidateQueries({ queryKey: detailKey(itemId) })
+    return r
+  } catch (e) { fail(e); return undefined }
+}
+export function addDep(id: string, dep: string) { void relationCall(id, dep, api.addDep(id, dep)).then((r) => { if (r) toast(t("core:toast.depAdded", { id: dep })) }) }
+export function rmDep(id: string, dep: string) { void relationCall(id, dep, api.rmDep(id, dep)) }
+export async function addItemRelation(id: string, body: ItemRelationInput) {
+  return relationCall(id, body.target, api.addItemRelation(id, body))
+}
+export async function removeItemRelation(id: string, target: string, kind: ItemRelationKind, direction: ItemRelationDirection = "outgoing") {
+  return relationCall(id, target, api.rmItemRelation(id, target, kind, direction))
+}
+export async function retypeItemRelation(
+  id: string,
+  target: string,
+  fromKind: ItemRelationKind,
+  toKind: ItemRelationKind,
+  direction: ItemRelationDirection = "outgoing",
+  reason?: string,
+) {
+  return relationCall(
+    id,
+    target,
+    api.retypeItemRelation(id, target, { from_kind: fromKind, to_kind: toKind, direction, reason }),
+  )
+}
 
 /* ───────── actions: sessions ───────── */
 export async function doFork(k: string, seq: number, goal: string, asSess: boolean): Promise<string> {
@@ -1913,8 +1943,8 @@ export async function switchWorkspace(id: string) {
   try { await api.switchWs(id); setPageWorkspace(id); st.ready = false; emit(); resetTranscripts(); pendingNoticeReads.clear(); confirmedNoticeSeen = 0; st.noticeSeen = 0; st.hold = null; st.localNodeUpdating = undefined; resetViews(); updateChat({}); clearAllSpaceLive(); closeStream(); await loadReadSide(); connect(); location.hash = "#/"; toast(t("core:toast.switchedWorkspace", { name: st.workspace?.name ?? "" })); return st.ready && st.workspace?.id === id } catch (e) { fail(e); return false }
 }
 export async function newWorkspace(name: string, description: string, item_prefix?: string) { const w = await call(api.newWs({ name, description, item_prefix })); if (w) await switchWorkspace(w.id) }
-export async function newProject(p: { name: string; path: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string }) { const r = await shellCall(api.newProject(p), t("core:toast.projectAdded", { name: p.name })); return r?.id }
-export function patchProject(id: string, p: Partial<RProject>, msg = t("common:state.saved")) { void shellCall(api.patchProject(id, p), msg) }
+export async function newProject(p: Parameters<typeof api.newProject>[0]) { const r = await shellCall(api.newProject(p), t("core:toast.projectAdded", { name: p.name })); return r?.id }
+export function patchProject(id: string, p: Partial<RProject>, msg = t("common:state.saved")) { return shellCall(api.patchProject(id, p), msg) }
 
 /* ───────── tags ───────── */
 export const tag = (id: string) => st.tags.find((t) => t.id === id)

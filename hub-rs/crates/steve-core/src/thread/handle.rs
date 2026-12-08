@@ -285,7 +285,7 @@ impl Core {
         let is_goal_tick = task.turn_cause == steve_types::TurnCause::GoalTick.as_str();
         let t0 = now();
         let is_main = !conv.guest() && space == super::MAIN && !is_goal_tick;
-        let live_space = (!conv.guest() && space != super::MAIN).then_some(space);
+        let live_space = (!is_goal_tick && (conv.guest() || space != super::MAIN)).then_some(space);
         if is_main {
             self.begin_live_main(ws, &task.id, Some(&task.origin_message_id), t0);
         }

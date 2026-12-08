@@ -487,12 +487,15 @@ pub struct NewSpace<'a> {
 }
 
 /// Finds or creates the space and ensures its `space_settings` row exists (`configured=0`,
-/// `participation_mode=n.participation_mode`). Rejoining an abandoned historical space (whose settings were deleted and
-/// `spaces.connection_id` cleared when its prior connection disconnected) backfills
-/// `spaces.connection_id` when NULL, restores default settings, resets stale non-DM membership
-/// counts to unknown (fail-closed), and reactivates `left` spaces so inbound messages, outbound
-/// routing, and space views continue without losing history. Returns the current row and whether
-/// a new space row was created now.
+/// `participation_mode=n.participation_mode`). Rejoining an abandoned historical space (whose
+/// settings were deleted and `spaces.connection_id` cleared when its prior connection disconnected)
+/// backfills `spaces.connection_id` when NULL, restores default settings, resets stale non-DM
+/// membership counts to unknown (fail-closed), and reactivates `left` spaces only when an
+/// un-departed connection newly sees the space, re-attaches `spaces.connection_id`, or restores
+/// missing `space_settings` (`!identity_left && (newly_seen || attached || restored)`) — so
+/// delayed or backfilled messages after `SpaceEvent::Left` keep both `space_identities.left_at`
+/// and `spaces.status = "left"` intact while disconnect/reinstall recovery continues without
+/// losing history. Returns the current row and whether a new space row was created now.
 pub fn locate_or_create(
     w: &mut steve_store::W<'_>,
     n: &NewSpace,
@@ -516,8 +519,15 @@ fn locate_or_create_inner(
     emit_existing_event: bool,
 ) -> ChannelResult<(SpaceRow, bool)> {
     if let Some(s) = find_as(w, n.ws, n.connection_id, n.external_id, n.platform)? {
-        let saw = registration::see(w, n.ws, &s.id, n.connection_id, n.platform, n.now)?;
-        let attached = s.via.is_empty()
+        let sighting = registration::see(w, n.ws, &s.id, n.connection_id, n.platform, n.now)?;
+        let newly_seen = sighting == registration::Sighting::Inserted;
+        let identity_changed = matches!(
+            sighting,
+            registration::Sighting::Inserted | registration::Sighting::MetadataUpdated
+        );
+        let identity_left = sighting == registration::Sighting::Left;
+        let attached = !identity_left
+            && s.via.is_empty()
             && registration::restore_connection(
                 w,
                 n.ws,
@@ -540,7 +550,9 @@ fn locate_or_create_inner(
             participation_mode,
             n.now,
         )?;
-        let reactivated = s.status == "left"
+        let reactivated = !identity_left
+            && (newly_seen || attached || restored)
+            && s.status == "left"
             && registration::set_state(w, &s.id, registration::State::Active, n.now)?;
         // Rejoining an abandoned or left non-DM space invalidates pre-disconnect membership counts
         // until the active adapter refreshes them (fail-closed).
@@ -551,14 +563,16 @@ fn locate_or_create_inner(
         if restored && participation_mode != ParticipationMode::Active {
             metrics::counter!("steve_channel_new_group_silent_total").increment(1);
         }
-        if emit_existing_event && (saw || attached || restored || reactivated || reset_counts) {
+        if emit_existing_event
+            && (identity_changed || attached || restored || reactivated || reset_counts)
+        {
             w.emit(steve_types::ChannelsEvent::Space {
                 ws: n.ws.into(),
                 id: s.id.clone().into(),
                 kind: steve_types::SpaceEventKind::Config,
             });
         }
-        let space = if saw || attached || reactivated || reset_counts {
+        let space = if identity_changed || attached || reactivated || reset_counts {
             steve_store::channel_spaces::rows::get(w, &s.id)?
                 .ok_or_else(|| ApiError::not_found("空间"))?
         } else {

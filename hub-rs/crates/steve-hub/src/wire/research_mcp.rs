@@ -512,7 +512,7 @@ pub fn nodes_list(
     facts: Option<&DispatchFacts>,
     ws: &str,
 ) -> Result<NodesListResponse, String> {
-    let (visible, tags_by_node, projects_by_node) = store
+    let (visible, tags_by_node, projects_by_node, project_remotes) = store
         .read(|r| {
             let local_name =
                 steve_store::node_directory::name(r, "local")?.unwrap_or_else(|| "Hub".to_string());
@@ -521,22 +521,18 @@ pub fn nodes_list(
                 list.push((n.id, n.name));
             }
             let tags = steve_store::nodes::all_tags(r)?;
-            let raw_projects = steve_store::projects::active_projects_by_node(r, ws)?;
-            let mut projects = std::collections::BTreeMap::new();
-            for (node_id, items) in raw_projects {
-                let mut eligible = Vec::new();
-                for (pid, pname) in items {
-                    if crate::wire::bot_dispatch::can_execute_project_binding(
-                        r, ws, &pid, false, ws, &node_id,
-                    )? {
-                        eligible.push((pid, pname));
+            let projects = steve_store::projects::active_projects_by_node(r, ws)?;
+            let mut project_remotes = std::collections::HashMap::new();
+            for items in projects.values() {
+                for (pid, _) in items {
+                    if !project_remotes.contains_key(pid) {
+                        let remote_url =
+                            steve_store::projects::project(r, ws, pid)?.and_then(|p| p.remote_url);
+                        project_remotes.insert(pid.clone(), remote_url);
                     }
                 }
-                if !eligible.is_empty() {
-                    projects.insert(node_id, eligible);
-                }
             }
-            Ok::<_, steve_store::StoreError>((list, tags, projects))
+            Ok::<_, steve_store::StoreError>((list, tags, projects, project_remotes))
         })
         .map_err(|e| e.to_string())?;
     let since = crate::nodes::now() - NODE_VITALS_MAX_AGE_MS;
@@ -619,6 +615,38 @@ pub fn nodes_list(
                     vec![],
                 ),
             };
+            let bound_projects = projects_by_node
+                .get(&id)
+                .map(|items| {
+                    let check_caps = facts.is_some();
+                    store
+                        .read::<_, steve_store::StoreError>(|r| {
+                            let mut out = Vec::with_capacity(items.len());
+                            for (pid, pname) in items {
+                                let remote_url =
+                                    project_remotes.get(pid).and_then(|u| u.as_deref());
+                                if crate::wire::bot_dispatch::can_execute_project_binding(
+                                    r,
+                                    ws,
+                                    pid,
+                                    false,
+                                    ws,
+                                    remote_url,
+                                    &id,
+                                    cached_caps.as_ref(),
+                                    check_caps,
+                                )? {
+                                    out.push(NamedRef {
+                                        id: pid.clone(),
+                                        name: pname.clone(),
+                                    });
+                                }
+                            }
+                            Ok(out)
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
             let capacity = if online {
                 cached_caps.map(|c| NodeCapacityInfo {
                     sessions: c.capacity.sessions,
@@ -630,15 +658,7 @@ pub fn nodes_list(
             };
             NodeInfo {
                 tags: tags_by_node.get(&id).cloned().unwrap_or_default(),
-                bound_projects: projects_by_node
-                    .get(&id)
-                    .into_iter()
-                    .flatten()
-                    .map(|(pid, pname)| NamedRef {
-                        id: pid.clone(),
-                        name: pname.clone(),
-                    })
-                    .collect(),
+                bound_projects,
                 id,
                 name,
                 online,

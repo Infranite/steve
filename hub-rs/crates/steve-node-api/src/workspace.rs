@@ -32,6 +32,15 @@ pub enum PrepareKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<RootPath>,
     },
+    /// A standalone Git checkout created on the Node from a protected bare mirror of `remote_url`,
+    /// checked out on `branch` (created from `base` or the remote default branch).
+    /// Capability-gated behind [`crate::FEATURE_REMOTE_GIT_WORKSPACE`].
+    RemoteGit {
+        remote_url: String,
+        branch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -844,12 +853,17 @@ pub const MAX_GIT_REMOTE_LEN: usize = 4096;
 /// Maximum accepted Git branch name length (bytes).
 pub const MAX_GIT_BRANCH_LEN: usize = 255;
 
-/// Deterministic [`RootId`] for a canonical absolute project directory path.
+/// Deterministic [`RootId`] for a canonical absolute project directory path (trailing slashes
+/// stripped; filesystem root `"/"` is rejected).
 pub fn host_root_id(path: &str) -> Option<RootId> {
     if !path.starts_with('/') {
         return None;
     }
-    RootId::new(derived_id("host-root", path)).ok()
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    RootId::new(derived_id("host-root", trimmed)).ok()
 }
 
 fn is_ext_git_remote(trimmed: &str) -> bool {
@@ -861,9 +875,33 @@ fn is_ext_git_remote(trimmed: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ext://"))
 }
 
+/// True when an `http://` or `https://` URL (case-insensitive) carries an RFC 3986 `userinfo@`
+/// segment inside its authority component (for example `https://user:pass@host/repo.git` or
+/// `https://token@host/repo.git`). SSH URLs (`ssh://git@...`, `git@host:...`) and `@` characters
+/// in the path/query/fragment are not matched.
+pub fn has_http_userinfo(trimmed: &str) -> bool {
+    let rest = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[7..]
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed[8..]
+    } else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest[..authority_end].contains('@')
+}
+
 /// Validate a Git remote URL or local filesystem path before invoking host-side Git.
-/// Rejects empty, oversized, option-like (`-...`), or control-character values and blocks
-/// Git's `ext::` external command transport helper (case-insensitive after trimming).
+/// Rejects empty, oversized, option-like (`-...`), or control-character values, blocks Git's
+/// `ext::` external command transport helper (case-insensitive after trimming), and refuses
+/// `http://` / `https://` URLs with embedded `userinfo@` segments so plaintext credentials are
+/// never persisted to the database or audit trail.
 /// Allows `https://`, `http://` (including non-loopback), `ssh://`, SCP `host:path`,
 /// `git://`, `file://`, and local paths.
 pub fn validate_git_remote(raw: &str) -> Result<String, ProjectSetupError> {
@@ -873,6 +911,7 @@ pub fn validate_git_remote(raw: &str) -> Result<String, ProjectSetupError> {
         || trimmed.starts_with('-')
         || trimmed.chars().any(char::is_control)
         || is_ext_git_remote(trimmed)
+        || has_http_userinfo(trimmed)
     {
         return Err(ProjectSetupError::Remote);
     }
@@ -1361,11 +1400,39 @@ mod tests {
     #[test]
     fn host_root_id_requires_absolute_path_and_is_deterministic() {
         assert!(host_root_id("relative/path").is_none());
+        assert!(host_root_id("/").is_none());
+        assert!(host_root_id("///").is_none());
         let a = host_root_id("/srv/repos/demo").unwrap();
-        let b = host_root_id("/srv/repos/demo").unwrap();
+        let b = host_root_id("/srv/repos/demo/").unwrap();
         let c = host_root_id("/srv/repos/other").unwrap();
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn remote_git_prepare_kind_serde_round_trips() {
+        let with_base = PrepareKind::RemoteGit {
+            remote_url: "https://github.com/org/repo.git".into(),
+            branch: "steve/st-1".into(),
+            base: Some("main".into()),
+        };
+        let encoded = serde_json::to_string(&with_base).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PrepareKind>(&encoded).unwrap(),
+            with_base
+        );
+
+        let no_base = PrepareKind::RemoteGit {
+            remote_url: "file:///srv/repos/demo.git".into(),
+            branch: "steve/st-2".into(),
+            base: None,
+        };
+        let encoded_no_base = serde_json::to_string(&no_base).unwrap();
+        assert!(!encoded_no_base.contains("\"base\""));
+        assert_eq!(
+            serde_json::from_str::<PrepareKind>(&encoded_no_base).unwrap(),
+            no_base
+        );
     }
 
     #[test]
@@ -1376,6 +1443,7 @@ mod tests {
         );
         for ok in [
             "HTTPS://github.com/org/repo.git",
+            "https://github.com/org/@scope/repo.git",
             "http://example.com/repo.git",
             "http://127.0.0.1:8080/repo.git",
             "http://[::1]:8080/repo.git",
@@ -1403,6 +1471,14 @@ mod tests {
             "ExT::cmd",
             "ext::",
             "ext://helper",
+            "https://user:pass@github.com/org/repo.git",
+            "HTTPS://user:pass@github.com/org/repo.git",
+            "http://user:pass@example.com/repo.git",
+            "https://inline-auth@github.com/org/repo.git",
+            "https://:pass@github.com/org/repo.git",
+            "https://@github.com/org/repo.git",
+            "http://user:pass@[::1]:8080/repo.git",
+            "https://user:pass\\@github.com/org/repo.git",
             "https://example.com/\nrepo",
             "a\0b",
             oversized.as_str(),

@@ -16,6 +16,10 @@ import type {
   InstallNodeHarnessResponse,
   ItemGitFileDiffResponse,
   ItemGitResponse,
+  ItemRelation,
+  ItemRelationDirection,
+  ItemRelationInput,
+  ItemRelationKind,
   ItemReleaseStatus,
   ItemWorkflowResponse,
   LocalNodeUpdating,
@@ -43,6 +47,8 @@ import type {
   NodeUpgradeTransientError,
   Params,
   PreMergeCheckRule,
+  ProjectNodeAccessReason,
+  ProjectNodeAccessStatus,
   Reason,
   ReasoningEffort,
   ResumeCapability,
@@ -104,7 +110,7 @@ export type DependencyWait = {
   waiting: boolean; wait_state: string | null; reason: string | null; active_turn: boolean
   can_register: boolean; register_blocker: string | null
 }
-export type RItemDetail = { id: string; source?: [string, string]; cwd?: string | null; branch?: string | null; plan: PlanStep[]; goalsList: { version: number; text: string; created: number; has_untrusted?: boolean; editable_text?: string; untrusted_context?: string }[]; planRounds?: { round: number; steps: PlanStep[]; end: "done" | "replaced"; created: number }[]; timeline: { id: number; ts: number; actor: string; kind: string; text: string; session_id: string | null; files?: RFile[]; via?: string }[]; artifacts: { id: string; kind: string; title: string; location: string | null; created: number; delivery_id: string | null }[]; decisions: DecisionView[]; dependents: string[]
+export type RItemDetail = { id: string; source?: [string, string]; cwd?: string | null; branch?: string | null; plan: PlanStep[]; goalsList: { version: number; text: string; created: number; has_untrusted?: boolean; editable_text?: string; untrusted_context?: string }[]; planRounds?: { round: number; steps: PlanStep[]; end: "done" | "replaced"; created: number }[]; timeline: { id: number; ts: number; actor: string; kind: string; text: string; session_id: string | null; files?: RFile[]; via?: string }[]; artifacts: { id: string; kind: string; title: string; location: string | null; created: number; delivery_id: string | null }[]; decisions: DecisionView[]; dependents: string[]; relations?: ItemRelation[]
   dependency_wait?: DependencyWait | null
   dispatch?: ItemDispatch
   /** outputs delivered as records of the work (self-check screenshots, logs): `{artifact id: "record"}` */
@@ -123,9 +129,9 @@ export type RExecutionSurface = { harness: string; model?: string | null; reason
 export type RBot = { selection_validation?: "supported" | "unsupported" | "unknown" | "default"; id: string; owner?: string | null; name: string; role: string; specialties?: string[]; main: boolean; harness: string; model: string | null; reasoning_effort?: ReasoningEffort | null; fallback_surfaces?: RExecutionSurface[]; rules: string; persona: string; proactive: number; accept_mode: string; perm_mode: string; avatar: { color?: string; round?: number; accessory?: BotAccessory | null }; default_project: string | null; prompt: string | null; device: string | null; enabled: boolean; revision: number; updated: number; workspaces: string[] }
 /** GET /sessions/:id/resume: the harness's own session, how to resume it there, and whether its transcript is on the Hub's machine */
 export type RResume = { harness: string; id: string | null; cwd: string; cwd_exists: boolean; command: string | null; fork_command?: string | null; transcript_checked?: boolean; transcript: { path: string; updated: number | null; id: string | null; cwd: string | null; matches: boolean } | null }
-export type RProject = { id: string; workspace_id: string; name: string; description: string; device_id: string; path: string; kind: "git" | "dir"; worktree: boolean; default_bot: string | null; default_branch?: string | null; release: { kind: string; cmd: string } | null; review_skill_id?: string | null; pre_merge_checks?: PreMergeCheckRule[]; archived: boolean; created: number; updated: number }
-export type NewProjectInput = { name: string; path: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string }
-export type ProjectDestination = { parent: string; directory: string; node: "hub" }
+export type RProject = { id: string; workspace_id: string; name: string; description: string; device_id: string; path: string; kind: "git" | "dir"; worktree: boolean; default_bot: string | null; remote_url?: string | null; default_branch?: string | null; release: { kind: string; cmd: string } | null; review_skill_id?: string | null; pre_merge_checks?: PreMergeCheckRule[]; archived: boolean; created: number; updated: number }
+export type NewProjectInput = { name: string; path?: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string; remote_url?: string; default_branch?: string }
+export type ProjectDestination = { parent: string; directory: string; node: string }
 export type ProjectSetup = Omit<NewProjectInput, "path"> & ProjectDestination & { preview: string } & (
   { mode: "empty" } | { mode: "clone"; remote: string; branch?: string }
 )
@@ -434,6 +440,27 @@ export class BotPlacementError extends Error {
   }
 }
 
+/** Structured per-Node repository/directory access refusal returned by binding endpoints. */
+export class ProjectAccessError extends Error {
+  readonly status: number
+  readonly accessStatus: ProjectNodeAccessStatus
+  readonly accessReason: ProjectNodeAccessReason
+  readonly accessDetail?: string | null
+  constructor(
+    status: number,
+    message: string,
+    accessStatus: ProjectNodeAccessStatus,
+    accessReason: ProjectNodeAccessReason,
+    accessDetail?: string | null,
+  ) {
+    super(message)
+    this.status = status
+    this.accessStatus = accessStatus
+    this.accessReason = accessReason
+    this.accessDetail = accessDetail
+  }
+}
+
 /** A Hub HTTP failure, including a missing resource or route. */
 export class HubError extends Error {
   status: number
@@ -463,6 +490,15 @@ export async function modReq<T>(method: string, path: string, body?: unknown, si
   }
   if (!r.ok) {
     if (j?.placement) throw new BotPlacementError(j.error, j.placement, j.proposal, j.offer_id)
+    if (typeof j?.access_reason === "string") {
+      throw new ProjectAccessError(
+        r.status,
+        j.error ?? t("shell:http.failed", { status: r.status }),
+        (j.access_status as ProjectNodeAccessStatus | undefined) ?? "denied",
+        j.access_reason as ProjectNodeAccessReason,
+        j.access_detail ?? null,
+      )
+    }
     throw new HubError(r.status, j?.error ?? t("shell:http.failed", { status: r.status }), j?.code, j?.reason, j?.params)
   }
   if (!json && method !== "GET" && (await r.text()) === "") return {} as T
@@ -552,6 +588,11 @@ export const api = {
   dependencyWait: (id: string) => get<DependencyWait>(`/items/${id}/dependency-wait`),
   saveDependencyWait: (id: string, body: { expected_cycle: number; resume: DependencyWait["resume_override"]; reason: string }) => post<DependencyWait>(`/items/${id}/dependency-wait`, body),
   addDep: (id: string, dep: string) => post(`/items/${id}/deps`, { dep }), rmDep: (id: string, dep: string) => del(`/items/${id}/deps/${dep}`),
+  addItemRelation: (id: string, body: ItemRelationInput) => post(`/items/${encodeURIComponent(id)}/relations`, body),
+  retypeItemRelation: (id: string, target: string, body: { from_kind: ItemRelationKind; to_kind: ItemRelationKind; direction?: ItemRelationDirection; reason?: string }) =>
+    patch(`/items/${encodeURIComponent(id)}/relations/${encodeURIComponent(target)}`, body),
+  rmItemRelation: (id: string, target: string, kind: ItemRelationKind, direction: ItemRelationDirection = "outgoing") =>
+    del(`/items/${encodeURIComponent(id)}/relations/${encodeURIComponent(target)}?kind=${encodeURIComponent(kind)}&direction=${encodeURIComponent(direction)}`),
   snooze: (id: string, label: string | null, until: number | null) => post(`/items/${id}/snooze`, { label, until }),
   transcript: (id: string, before?: number, signal?: AbortSignal) =>
     get<RTranscriptPage>(`/sessions/${encodeURIComponent(id)}/events?align=turn${before == null ? "" : "&before=" + before}`, signal),
@@ -579,7 +620,7 @@ export const api = {
   projectDestination: (p: ProjectDestination, signal: AbortSignal) => post<{ path: string }>("/projects/setup/preview", p, signal),
   setupProject,
    patchProject: (id: string, p: Partial<RProject>) => patch<RProject>("/projects/" + id, p),
-  describeProject: (path: string) => post<{ name: string; description: string; git: boolean }>("/projects/describe", { path }),
+  describeProject: (path: string, node?: string) => post<{ name: string; description: string; git: boolean }>("/projects/describe", { path, ...(node ? { node } : {}) }),
   browse: (path: string, node = "hub") => get<RBrowse>(`/fs/browse?path=${encodeURIComponent(path)}&node=${encodeURIComponent(node)}`),
   newTag: (p: { name: string; cat: string; description: string }) => post<RTag>("/tags", p), patchTag: (id: string, p: Partial<RTag>) => patch("/tags/" + id, p), deleteTag: (id: string) => del("/tags/" + id), mergeTag: (id: string, into: string) => post(`/tags/${id}/merge`, { into }),
   settings: (p: Record<string, string>) => patch("/settings", p),

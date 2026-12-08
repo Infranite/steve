@@ -1280,6 +1280,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Currently open item_proposal decisions in the workspace.",
     ),
     MetricSpec::counter(
+        "steve_item_relation_total",
+        Count,
+        "Typed item relationship mutations. Labels: action (add, remove, retype), kind (blocks, relates, from), source (structured, model, manual).",
+    ),
+    MetricSpec::counter(
         "steve_item_stale_delivery_total",
         Count,
         "Delivery verification rejected because its item cycle or scope changed.",
@@ -2139,7 +2144,12 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_project_node_binding_total",
         Count,
-        "Project <-> Node binding API mutations. Labels: op (bind, unbind, prune, verify), outcome (ok, error).",
+        "Project <-> Node binding API mutations and remote root cleanups. Labels: op (bind, unbind, prune, verify, unregister), outcome (ok, error, skipped_offline, skipped_unsupported).",
+    ),
+    MetricSpec::counter(
+        "steve_project_register_total",
+        Count,
+        "Project registration and setup requests by target scope and outcome. Labels: scope (local, remote, portable), outcome (ok, error).",
     ),
     MetricSpec::gauge(
         "steve_projection_bytes",
