@@ -389,12 +389,12 @@ impl Owner {
             bail!("signed Hub service ownership is ambiguous")
         }
         let direct_entry = json!([home.join("current/bin/steve-hub")]);
-        let legacy_entry = json!(["/bin/zsh", home.join("current/ops/run.sh")]);
-        let valid_entry = definition["ProgramArguments"] == direct_entry
-            || (definition["ProgramArguments"] == legacy_entry
-                && home.join("current/ops/run.sh").is_file());
-        if !valid_entry {
-            bail!("signed Hub service does not use its installed entry point")
+        if definition["ProgramArguments"] != direct_entry {
+            bail!(
+                "signed Hub service must invoke {}/current/bin/steve-hub directly; reinstall the service with `steve setup` or `steve hub install --home {} --release <bundle>`",
+                home.display(),
+                home.display()
+            );
         }
         let environment = definition
             .get("EnvironmentVariables")
@@ -1387,6 +1387,20 @@ mod tests {
         foreign["Program"] = json!("/foreign/executable");
         atomic(&plist, &foreign).unwrap();
         assert!(Owner::inspect(&home, account.clone(), uid, Some(execute.clone())).is_err());
+        // Shell-wrapper entry points (e.g. v0.12/v0.13 ops/run.sh) are rejected even when present.
+        directory(&release.join("ops"), uid).unwrap();
+        fs::write(release.join("ops/run.sh"), b"#!/bin/zsh\n").unwrap();
+        let mut wrapper = definition.clone();
+        wrapper["ProgramArguments"] = json!(["/bin/zsh", home.join("current/ops/run.sh")]);
+        atomic(&plist, &wrapper).unwrap();
+        let wrapper_err = Owner::inspect(&home, account.clone(), uid, Some(execute.clone()))
+            .err()
+            .expect("wrapper script LaunchAgent must be rejected");
+        assert!(
+            wrapper_err.to_string().contains("reinstall"),
+            "unexpected error: {wrapper_err:#}"
+        );
+        fs::remove_dir_all(release.join("ops")).unwrap();
         atomic(&plist, &definition).unwrap();
         atomic(
             &release.join("release.json"),

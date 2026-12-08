@@ -932,11 +932,6 @@ async fn apply(
     match wait_health(cfg, client, child, &op.version, None).await {
         Ok(()) => {
             release_maintenance(cfg, client).await?;
-            if let Err(error) =
-                steve_install::service::sync_hub_service_definition(&cfg.home, &target)
-            {
-                tracing::warn!("sync hub service definition after managed upgrade: {error:#}");
-            }
             u.phase(op, "succeeded", None)?;
         }
         Err(e) => u.fail_committed(
