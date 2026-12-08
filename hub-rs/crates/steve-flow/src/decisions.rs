@@ -240,6 +240,10 @@ async fn retry_change_request(
         .find_linked_item(ws, cr_id)
         .await
         .map_err(|e| ApiError::rule(e.to_string()))?;
+    let linked = (!live.is_fork)
+        .then_some(linked)
+        .flatten()
+        .filter(crate::change_request::LinkedItemInfo::is_trusted_for_automation);
     let mut ev = RawEvent::new(
         crate::change_request::SOURCE,
         crate::change_request::CHECKS_PASSED,
@@ -412,6 +416,11 @@ impl ChangeRequestDecisions {
 
 impl DecisionHandler for ChangeRequestDecisions {
     fn resolve(&self, tx: &mut W<'_>, cx: &DecisionCx, d: &Decision) -> ApiResult<DecisionOutcome> {
+        if !steve_store::approval::release_owner(tx, cx.ws, cx.actor)? {
+            return Err(ApiError::forbidden(
+                "only hub admin/workspace owner can resolve change request decisions",
+            ));
+        }
         let (cr_id, expected_sha) = parse_cr_subject(&d.subject_id);
         let mut repo = ChangeRequests(tx);
         let row = repo
@@ -481,5 +490,10 @@ impl DecisionHandler for ChangeRequestDecisions {
             _ => return Err(ApiError::invalid("choice")),
         }
         Ok(choice_result(cx).into())
+    }
+
+    /// Once resolved, a change-request escalation decision cannot be taken back.
+    fn before_undo(&self, _tx: &mut W<'_>, _d: &Decision) -> ApiResult<()> {
+        Err(ApiError::rule(steve_i18n::t!("flow.decision.no_undo")))
     }
 }

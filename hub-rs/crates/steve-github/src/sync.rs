@@ -2084,6 +2084,12 @@ impl GitHub {
             Some("closed") => "closed",
             _ => "open",
         };
+        if let Some(p) = &prev
+            && p.state == "merged"
+            && state != "merged"
+        {
+            return Ok(Some(p.clone()));
+        }
         let author = s(&v["user"]["login"]);
         let (adapter, bot) = self.conn_login(tx, repo);
         let opened_by = match &prev {
@@ -2252,6 +2258,13 @@ impl GitHub {
             }
             if head_changed && (tracked || auto_rm) {
                 let mut cr_repo = steve_store::change_requests::ChangeRequests(tx);
+                let trusted_origin_item_id = (!is_fork
+                    && matches!(
+                        row.link_source.as_deref(),
+                        Some("steve" | "rework" | "branch" | "manual")
+                    ))
+                .then_some(row.item_id.as_deref())
+                .flatten();
                 cr_repo.reset_for_new_head(
                     &repo.workspace_id,
                     "github",
@@ -2259,7 +2272,7 @@ impl GitHub {
                     &row.id,
                     row.number,
                     &row.head_sha,
-                    row.item_id.as_deref(),
+                    trusted_origin_item_id,
                     now,
                 )?;
                 let short_sha: String = row.head_sha.chars().take(8).collect();

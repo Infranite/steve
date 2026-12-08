@@ -836,12 +836,6 @@ impl Action for CollectVerdictAction {
                 "done",
             );
         }
-        let is_steve_pr = state_row
-            .as_ref()
-            .is_some_and(|s| s.origin_item_id.is_some())
-            || find_step_value(cx, "admit", "is_steve_pr")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
         let round = state_row.as_ref().map_or(0, |s| s.rework_rounds);
 
         let host = match cx.flow.change_request_hosts.get(&platform) {
@@ -906,6 +900,15 @@ impl Action for CollectVerdictAction {
                 "done",
             );
         }
+
+        let linked = match host.find_linked_item(&ws, &cr_id).await {
+            Ok(v) => v,
+            Err(e) => return release_on_fail(e.to_string()),
+        };
+        let is_steve_pr = !live.is_fork
+            && linked
+                .as_ref()
+                .is_some_and(LinkedItemInfo::is_trusted_for_automation);
 
         let item = match cx.flow.core.item_info(&ws, &review_item_id).await {
             Ok(Some(i)) => i,

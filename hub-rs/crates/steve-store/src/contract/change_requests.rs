@@ -332,7 +332,7 @@ impl ChangeRequests<'_, W<'_>> {
             Self::record_claim_metric(platform, HeadClaimOutcome::InFlight);
             return Ok(HeadClaimOutcome::InFlight);
         }
-        let origin = origin_item_id.map(str::to_string).or(cur.origin_item_id);
+        let origin = origin_item_id.map(str::to_string);
         let updated = self.0.exec(
             Query::update()
                 .table("change_request_states")
@@ -395,7 +395,7 @@ impl ChangeRequests<'_, W<'_>> {
         {
             return Ok(false);
         }
-        let origin = origin_item_id.map(str::to_string).or(cur.origin_item_id);
+        let origin = origin_item_id.map(str::to_string);
         let updated = self.0.exec(
             Query::update()
                 .table("change_request_states")
@@ -552,7 +552,7 @@ impl ChangeRequests<'_, W<'_>> {
         if cur.head_sha == new_head_sha || is_terminal_stage(cur.stage) {
             return Ok(false);
         }
-        let origin = origin_item_id.map(str::to_string).or(cur.origin_item_id);
+        let origin = origin_item_id.map(str::to_string);
         let updated = self.0.exec(
             Query::update()
                 .table("change_request_states")
@@ -594,7 +594,7 @@ impl ChangeRequests<'_, W<'_>> {
             if is_terminal_stage(cur.stage) {
                 return Ok(());
             }
-            let origin = origin_item_id.map(str::to_string).or(cur.origin_item_id);
+            let origin = origin_item_id.map(str::to_string);
             let updated = self.0.exec(
                 Query::update()
                     .table("change_request_states")
@@ -755,6 +755,9 @@ impl ChangeRequests<'_, W<'_>> {
         let Some(cur) = self.get(ws, cr_id)? else {
             return Ok(false);
         };
+        if cur.stage == ChangeRequestStage::Merged || cur.stage == stage {
+            return Ok(false);
+        }
         let updated = self.0.exec(
             Query::update()
                 .table("change_request_states")
@@ -763,7 +766,8 @@ impl ChangeRequests<'_, W<'_>> {
                 .value("active_rework_item_id", Option::<String>::None)
                 .value("updated", now)
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("cr_id").eq(cr_id)),
+                .and_where(Expr::col("cr_id").eq(cr_id))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Merged.as_str())),
         )?;
         if updated == 1 {
             emit_cr_event(self.0, ws, &cur.platform, cr_id);
@@ -861,6 +865,11 @@ mod tests {
             assert!(
                 cr.mark_review_started("default", "cr_1", "sha_a", "ST-rev", "bot_rev", None, 101)?
             );
+            assert_eq!(
+                cr.get("default", "cr_1")?.unwrap().origin_item_id,
+                None,
+                "mark_review_started must overwrite origin_item_id when passed None"
+            );
             assert!(!cr.mark_review_started(
                 "default",
                 "cr_1",
@@ -908,19 +917,32 @@ mod tests {
             assert_eq!(round, 1);
 
             assert!(cr.reset_for_new_head(
-                "default", "github", "repo_1", "cr_1", 10, "sha_b", None, 105,
+                "default",
+                "github",
+                "repo_1",
+                "cr_1",
+                10,
+                "sha_b",
+                Some("ST-1"),
+                105,
             )?);
             let row = cr.get("default", "cr_1")?.unwrap();
             assert_eq!(row.stage, ChangeRequestStage::WaitingCi);
             assert_eq!(row.head_sha, "sha_b");
             assert_eq!(row.rework_rounds, 1);
             assert_eq!(row.in_flight_head_sha, None);
+            assert_eq!(row.origin_item_id.as_deref(), Some("ST-1"));
 
             assert_eq!(
                 cr.claim_head_for_review(
                     "default", "github", "repo_1", "cr_1", 10, "sha_b", None, 106,
                 )?,
                 HeadClaimOutcome::Claimed
+            );
+            assert_eq!(
+                cr.get("default", "cr_1")?.unwrap().origin_item_id,
+                None,
+                "claim_head_for_review must overwrite origin_item_id when passed None"
             );
             // Stale head release/stage mutation must be rejected without touching state.
             assert!(!cr.release_in_flight(
@@ -968,8 +990,15 @@ mod tests {
             assert_eq!(reset.reviewed_head_sha, None);
             assert_eq!(reset.in_flight_head_sha, None);
 
-            // Terminal PRs refuse non-terminal transitions and head claims.
+            // Terminal PRs refuse non-terminal transitions, duplicate terminal writes,
+            // downgrades from Merged -> Closed, and head claims.
             assert!(cr.mark_terminal("default", "cr_1", ChangeRequestStage::Merged, 109)?);
+            assert!(!cr.mark_terminal("default", "cr_1", ChangeRequestStage::Merged, 109)?);
+            assert!(!cr.mark_terminal("default", "cr_1", ChangeRequestStage::Closed, 109)?);
+            assert_eq!(
+                cr.get("default", "cr_1")?.unwrap().stage,
+                ChangeRequestStage::Merged
+            );
             assert_eq!(
                 cr.claim_head_for_review(
                     "default", "github", "repo_1", "cr_1", 10, "sha_c", None, 110,

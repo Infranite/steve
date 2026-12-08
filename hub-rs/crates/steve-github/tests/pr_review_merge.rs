@@ -989,6 +989,27 @@ async fn external_non_steve_pr_comments_only_without_merging_or_reworking() {
         s.stage == ChangeRequestStage::Reviewing && s.review_item_id.is_some()
     })
     .await;
+    // Even if `change_request_states.origin_item_id` were pre-populated, `CollectVerdictAction`
+    // must recompute `is_steve_pr` from live PR + trusted link source instead of trusting the cache.
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::change_requests::ChangeRequests(w).ensure_waiting_ci(
+                WS,
+                "github",
+                &h.repo_id,
+                &id,
+                n as i64,
+                sha,
+                Some("ST-poisoned"),
+                steve_store::now(),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        cr_state(&h, &id).unwrap().origin_item_id.as_deref(),
+        Some("ST-poisoned")
+    );
     complete_review_item(
         &h,
         &st.review_item_id.unwrap(),
@@ -1690,6 +1711,10 @@ async fn escalation_decision_retry_resets_state_to_waiting_ci() {
 
     steve_modules::decisions::resolve(&h.env.modules, &me, &dec.id, dec.revision, "retry", "")
         .expect("resolve retry decision");
+    let undo_err = steve_modules::decisions::undo(&h.env.modules, &dec.id, ME, |_| true)
+        .expect("change_request handler registered")
+        .unwrap_err();
+    assert_eq!(undo_err.status(), 400, "undo must be refused: {undo_err}");
 
     let reset = cr_state(&h, &id).expect("cr state");
     assert_eq!(reset.stage, ChangeRequestStage::WaitingCi);

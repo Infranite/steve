@@ -1756,6 +1756,16 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         assert_refused_cleanly(
             &h.w,
             store,
+            &member,
+            &d.id,
+            d.revision,
+            "retry",
+            "",
+            "change_request non-owner",
+        );
+        assert_refused_cleanly(
+            &h.w,
+            store,
             &owner,
             &d.id,
             d.revision,
