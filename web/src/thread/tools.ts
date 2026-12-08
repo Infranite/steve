@@ -1,7 +1,7 @@
 /* What one tool call of a research run did, for its label and for the run's summary. Told by the
  * unified category the harness adapter reports (ACP `kind`) and, for Steve's own canonical tools,
  * by their name. */
-import { stripStevePrefix } from "../data/steve-tool-display"
+import { stripStevePrefix } from "../data/steve-tool-display.ts"
 
 export type ToolClass = "read" | "search" | "exec" | "edit" | "fetch" | "kb" | "item" | "meet" | "other"
 export type ToolLike = { name: string; kind?: string; args?: Record<string, unknown> }
