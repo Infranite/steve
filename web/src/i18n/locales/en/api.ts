@@ -124,6 +124,7 @@ export default {
     cal: "Calendar",
     im: "IM",
     github: "GitHub",
+    changeRequest: "PR review",
     webhook: "Alert",
     time: "Scheduled",
     item: "Item",

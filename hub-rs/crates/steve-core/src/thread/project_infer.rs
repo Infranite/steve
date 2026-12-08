@@ -844,6 +844,8 @@ mod tests {
             archived: false,
             created: 0,
             updated: 0,
+            review_skill_id: None,
+            pre_merge_checks: Vec::new(),
         }
     }
 

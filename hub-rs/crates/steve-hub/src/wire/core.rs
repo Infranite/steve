@@ -1531,6 +1531,7 @@ impl CoreDomain {
             excluded_bots: vec![],
             deps: p.deps,
             project: p.project,
+            branch: None,
             source: Some((a, b)),
             parent: None,
             tag_ids: p.tag_ids,

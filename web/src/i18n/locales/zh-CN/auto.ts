@@ -315,6 +315,12 @@ export default {
     ignore: "忽略",
     replyAs: "回复",
     sendToSpace: "发到群里",
+    crAdmit: "准入变更请求",
+    crStartReview: "发起 PR 评审",
+    crCollectVerdict: "收集评审结论",
+    crMerge: "合并变更请求",
+    crRework: "派发 PR 返工",
+    crEscalate: "上报阻塞变更请求",
   },
   palette: {
     filter: "按字段判断，走不同分支",

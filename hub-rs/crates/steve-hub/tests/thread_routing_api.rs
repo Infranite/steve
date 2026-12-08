@@ -2119,6 +2119,8 @@ async fn project_needed_offer_requires_project_and_rename_clears_title_fallback(
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();
@@ -2138,6 +2140,8 @@ async fn project_needed_offer_requires_project_and_rename_clears_title_fallback(
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();
@@ -2281,6 +2285,8 @@ async fn a2a_message_send_respects_bot_default_project_and_explicit_no_project()
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();

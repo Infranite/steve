@@ -33,6 +33,7 @@ pub mod automation;
 pub mod autonomy;
 pub mod backup;
 pub mod bot_accessory;
+pub mod change_request;
 pub mod channels;
 pub mod config;
 pub mod devices;
@@ -139,6 +140,11 @@ pub use autonomy::{
     PermissionHarnessSupport, PermissionPolicyView, SessionPermissionStatus, SessionPermissionView,
 };
 pub use bot_accessory::BotAccessory;
+pub use change_request::{
+    ChangeRequestPipelineView, ChangeRequestStage, ChangeRequestTimelineEntry,
+    ChangeRequestTimelineResponse, PreMergeCheckResult, PreMergeCheckRule, PriorItemCheck,
+    PriorItemStatus, ReviewFinding, ReviewSeverity, ReviewVerdict,
+};
 pub use channels::{ChannelsEvent, SpaceEventKind};
 pub use config::{ConfigEvent, ConfigReason};
 pub use devices::{
