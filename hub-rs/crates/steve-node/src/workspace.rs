@@ -2014,32 +2014,101 @@ pub fn still_valid(path: &Path, roots: &[Root], under_root: bool) -> ApiResult<P
     Ok(real)
 }
 
-/// Writable: a file of a fresh random name can be created and removed in it. Nothing that was there
-/// is touched (create-new, never following an existing name).
+/// Whether `path` is an existing non-symlink directory that this process can open, search, and
+/// write into, checked without creating temporary probe files inside the directory.
+///
+/// On Unix, opening a pinned descriptor with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+/// (after trimming trailing slashes while preserving `"/"`) and checking `fstatvfs` (`ST_RDONLY`)
+/// plus `faccessat(fd, ".", W_OK | X_OK, ...)` avoids mutating bound Git working trees, linked
+/// worktrees, `.git` metadata directories, or plain directories, leaving directory `mtime`
+/// untouched and never traversing untrusted `.git` symlinks or `gitdir:` pointers.
+///
+/// Kernel access checks cover POSIX mode bits, supplementary groups, POSIX/Darwin ACLs, read-only
+/// mounts/bind mounts, immutable flags (`uchg` / `chattr +i`), LSMs, and macOS Seatbelt. Matching
+/// `open(O_CREAT)`, a root process (`euid == 0`) still sees `0555` directories as writable unless
+/// the filesystem is mounted read-only or marked immutable. Unlike creating a probe file, this
+/// check does not detect `ENOSPC`/`EDQUOT` (tracked separately by `space.rs`) or FUSE mounts that
+/// omit both `access` callbacks and `default_permissions`.
 pub(crate) fn usable(path: &Path) -> bool {
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let name = format!(
-        ".steve-node-probe-{}",
-        &hex::encode(sha2::Sha256::digest(format!(
-            "{n}{:?}",
-            std::thread::current().id()
-        )))[..16]
-    );
-    let probe = path.join(name);
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
+    usable_impl(path)
+}
+
+#[cfg(unix)]
+fn usable_impl(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw = path.as_os_str().as_bytes();
+    if raw.is_empty() {
+        return false;
     }
+    // Strip trailing slashes (preserving `"/"`) so `O_NOFOLLOW` rejects `"/path/to/symlink/"`
+    // rather than resolving it as `symlink/.`.
+    let trimmed = match raw.iter().rposition(|&b| b != b'/') {
+        Some(last) => &raw[..=last],
+        None => b"/",
+    };
+    let Ok(c_path) = CString::new(trimmed) else {
+        return false;
+    };
+    let fd = loop {
+        // SAFETY: `c_path` is a NUL-terminated path slice valid for the duration of `open`.
+        let raw_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd >= 0 {
+            // SAFETY: `raw_fd` is a newly opened descriptor owned exclusively here.
+            break unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return false;
+        }
+    };
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `fd` is an open directory descriptor and `fstatvfs` initializes `st` when returning 0.
+    if unsafe { libc::fstatvfs(fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `fstatvfs` returned 0, so `st` is initialized.
+    let st = unsafe { st.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    // `f_flag` and `ST_RDONLY` integer widths vary across Unix targets.
+    if (st.f_flag as u64) & (libc::ST_RDONLY as u64) != 0 {
+        return false;
+    }
+    // Pass `AT_EACCESS` only when effective credentials differ from real ones so ordinary
+    // non-setuid processes use the standard `faccessat` syscall without triggering `faccessat2`
+    // under strict container seccomp profiles.
+    // SAFETY: `getuid`/`geteuid`/`getgid`/`getegid` are thread-safe, side-effect-free queries.
+    let flags = unsafe {
+        if libc::geteuid() != libc::getuid() || libc::getegid() != libc::getgid() {
+            libc::AT_EACCESS
+        } else {
+            0
+        }
+    };
+    // SAFETY: `fd` is an open directory descriptor and `c"."` is a static NUL-terminated string.
+    unsafe {
+        libc::faccessat(
+            fd.as_raw_fd(),
+            c".".as_ptr(),
+            libc::W_OK | libc::X_OK,
+            flags,
+        ) == 0
+    }
+}
+
+#[cfg(not(unix))]
+fn usable_impl(path: &Path) -> bool {
+    // Non-Unix targets check `symlink_metadata` without writing probe files (Steve Node targets
+    // Unix hosts; Windows NTFS directory ACLs are not reflected by `Permissions::readonly()`).
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        !meta.file_type().is_symlink() && meta.is_dir() && !meta.permissions().readonly()
+    })
 }
 
 /// How a path is shown: with `~` for the home directory.
@@ -5534,5 +5603,194 @@ mod tests {
             kept.and_then(|(_, v)| v),
             Some(std::ffi::OsStr::new("ssh -i /tmp/key"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usable_checks_git_worktree_plain_dir_and_symlinks_without_creating_files() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        struct ModeGuard(PathBuf, u32);
+        impl Drop for ModeGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let pinned = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let pin_mtime = |dir: &Path| {
+            std::fs::File::open(dir)
+                .unwrap()
+                .set_modified(pinned)
+                .unwrap();
+        };
+        let mtime =
+            |dir: &Path| -> SystemTime { std::fs::metadata(dir).unwrap().modified().unwrap() };
+        let sorted_entries = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        // SAFETY: `geteuid` is thread-safe and side-effect-free.
+        let is_root = unsafe { libc::geteuid() == 0 };
+
+        // 1) Plain non-git directory: writable, zero probe files, mtime preserved.
+        let plain = base.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        pin_mtime(&plain);
+        assert!(usable(&plain));
+        assert!(sorted_entries(&plain).is_empty());
+        assert_eq!(mtime(&plain), pinned);
+
+        // 2) Normal git repository (`.git` directory): neither worktree nor `.git` is mutated.
+        let repo = base.join("repo");
+        let repo_git = repo.join(".git");
+        std::fs::create_dir_all(&repo_git).unwrap();
+        std::fs::write(repo_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        pin_mtime(&repo_git);
+        pin_mtime(&repo);
+        assert!(usable(&repo));
+        assert_eq!(sorted_entries(&repo), vec![".git"]);
+        assert_eq!(sorted_entries(&repo_git), vec!["HEAD"]);
+        assert_eq!(mtime(&repo), pinned);
+        assert_eq!(mtime(&repo_git), pinned);
+
+        // 3) Read-only git working tree (`0555`) with writable `.git` (`0755`): must return false
+        //    for non-root processes (must not be masked by writable `.git`).
+        if !is_root {
+            let _guard = ModeGuard(repo.clone(), 0o755);
+            std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(!usable(&repo));
+            assert_eq!(mtime(&repo), pinned);
+            assert_eq!(mtime(&repo_git), pinned);
+        }
+
+        // 4) Git linked worktrees (absolute and relative `gitdir:`): neither worktree nor target
+        //    gitdir is mutated, and a `0555` linked worktree returns false even with writable gitdir.
+        let main_wt_gitdir = base.join("main-git/worktrees/wt");
+        std::fs::create_dir_all(&main_wt_gitdir).unwrap();
+        let wt_abs = base.join("wt-abs");
+        std::fs::create_dir(&wt_abs).unwrap();
+        std::fs::write(
+            wt_abs.join(".git"),
+            format!("gitdir: {}\n", main_wt_gitdir.display()),
+        )
+        .unwrap();
+        let wt_rel = base.join("wt-rel");
+        std::fs::create_dir(&wt_rel).unwrap();
+        std::fs::write(wt_rel.join(".git"), "gitdir: ../main-git/worktrees/wt\n").unwrap();
+        pin_mtime(&main_wt_gitdir);
+        pin_mtime(&wt_abs);
+        pin_mtime(&wt_rel);
+        assert!(usable(&wt_abs));
+        assert!(usable(&wt_rel));
+        assert_eq!(sorted_entries(&wt_abs), vec![".git"]);
+        assert_eq!(sorted_entries(&wt_rel), vec![".git"]);
+        assert!(sorted_entries(&main_wt_gitdir).is_empty());
+        assert_eq!(mtime(&wt_abs), pinned);
+        assert_eq!(mtime(&wt_rel), pinned);
+        assert_eq!(mtime(&main_wt_gitdir), pinned);
+        if !is_root {
+            let _guard = ModeGuard(wt_abs.clone(), 0o755);
+            std::fs::set_permissions(&wt_abs, std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(!usable(&wt_abs));
+            assert_eq!(mtime(&main_wt_gitdir), pinned);
+        }
+
+        // 5) Malicious `.git` symlink or escaping `gitdir:` never writes outside the repo.
+        let outside = base.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let sym_git_repo = base.join("sym-git-repo");
+        std::fs::create_dir(&sym_git_repo).unwrap();
+        symlink(&outside, sym_git_repo.join(".git")).unwrap();
+        let escape_gitdir_repo = base.join("escape-gitdir-repo");
+        std::fs::create_dir(&escape_gitdir_repo).unwrap();
+        std::fs::write(
+            escape_gitdir_repo.join(".git"),
+            format!("gitdir: {}\n", outside.display()),
+        )
+        .unwrap();
+        pin_mtime(&outside);
+        pin_mtime(&sym_git_repo);
+        pin_mtime(&escape_gitdir_repo);
+        assert!(usable(&sym_git_repo));
+        assert!(usable(&escape_gitdir_repo));
+        assert!(sorted_entries(&outside).is_empty());
+        assert_eq!(mtime(&outside), pinned);
+        assert_eq!(mtime(&sym_git_repo), pinned);
+        assert_eq!(mtime(&escape_gitdir_repo), pinned);
+
+        // 6) Permission bits: 0555, 0600 (no +x), 0300 (no +r) denied; 0555 parent + 0755 child ok.
+        if !is_root {
+            for mode in [0o555, 0o600, 0o300] {
+                let restricted = base.join(format!("mode-{mode:o}"));
+                std::fs::create_dir(&restricted).unwrap();
+                let _guard = ModeGuard(restricted.clone(), 0o755);
+                std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+                assert!(!usable(&restricted), "mode {mode:o} must not be usable");
+            }
+            let ro_parent = base.join("ro-parent");
+            let rw_child = ro_parent.join("rw-child");
+            std::fs::create_dir_all(&rw_child).unwrap();
+            let _parent_guard = ModeGuard(ro_parent.clone(), 0o755);
+            std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+            pin_mtime(&rw_child);
+            assert!(usable(&rw_child));
+            assert_eq!(mtime(&rw_child), pinned);
+        }
+
+        // 7) Leaf symlink (with and without trailing slash), regular file, missing, empty, NUL.
+        let dir_link = base.join("dir-link");
+        symlink(&plain, &dir_link).unwrap();
+        let dir_link_slash = PathBuf::from(format!("{}/", dir_link.display()));
+        assert!(!usable(&dir_link));
+        assert!(!usable(&dir_link_slash));
+        assert_eq!(mtime(&plain), pinned);
+
+        let reg_file = base.join("file.txt");
+        std::fs::write(&reg_file, "x").unwrap();
+        assert!(!usable(&reg_file));
+        assert!(!usable(&base.join("does-not-exist")));
+        assert!(!usable(Path::new("")));
+        assert!(!usable(Path::new(OsStr::from_bytes(b"/tmp/bad\0path"))));
+
+        // 8) Trailing slash on a real writable directory still succeeds.
+        let plain_slash = PathBuf::from(format!("{}/", plain.display()));
+        assert!(usable(&plain_slash));
+        assert_eq!(mtime(&plain), pinned);
+
+        // 9) macOS immutable flag (`chflags uchg`) is reported non-usable without mutating dir.
+        #[cfg(target_os = "macos")]
+        {
+            struct ImmutableGuard(PathBuf);
+            impl Drop for ImmutableGuard {
+                fn drop(&mut self) {
+                    let _ = std::process::Command::new("chflags")
+                        .args(["nouchg"])
+                        .arg(&self.0)
+                        .status();
+                }
+            }
+            let imm = base.join("immutable");
+            std::fs::create_dir(&imm).unwrap();
+            let status = std::process::Command::new("chflags")
+                .args(["uchg"])
+                .arg(&imm)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let _imm_guard = ImmutableGuard(imm.clone());
+            assert!(!usable(&imm));
+        }
     }
 }

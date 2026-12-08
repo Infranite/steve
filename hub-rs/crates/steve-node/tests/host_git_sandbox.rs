@@ -2459,6 +2459,181 @@ async fn forged_cross_repo_and_steve_home_dot_git_pointers_are_refused() {
     node.shutdown().await;
 }
 
+#[tokio::test]
+async fn repo_access_check_does_not_mutate_git_working_tree_and_rejects_readonly_dir() {
+    struct ModeGuard(PathBuf, u32);
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    let pinned = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let pin_mtime = |dir: &Path| {
+        std::fs::File::open(dir)
+            .unwrap()
+            .set_modified(pinned)
+            .unwrap();
+    };
+    let mtime = |dir: &Path| std::fs::metadata(dir).unwrap().modified().unwrap();
+    let has_probe_file = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".steve-node-probe")
+            })
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let steve_home = base.join("steve");
+    let node_home = base.join("node");
+    let user_home = base.join("user");
+    let rw_root = base.join("rw");
+    let outside = base.join("outside");
+    for d in [&steve_home, &node_home, &user_home, &rw_root, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let git_repo = rw_root.join("repo");
+    init_repo(&git_repo);
+    let linked_wt = rw_root.join("linked-wt");
+    git_ok(
+        &git_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-probe",
+            linked_wt.to_str().unwrap(),
+        ],
+    );
+    let plain_dir = rw_root.join("plain");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let ro_wt_repo = rw_root.join("ro-wt-repo");
+    init_repo(&ro_wt_repo);
+    let sym_git_repo = rw_root.join("sym-git-repo");
+    std::fs::create_dir_all(&sym_git_repo).unwrap();
+    symlink(&outside, sym_git_repo.join(".git")).unwrap();
+
+    for d in [
+        git_repo.as_path(),
+        &git_repo.join(".git"),
+        linked_wt.as_path(),
+        plain_dir.as_path(),
+        ro_wt_repo.as_path(),
+        &ro_wt_repo.join(".git"),
+        sym_git_repo.as_path(),
+        outside.as_path(),
+    ] {
+        pin_mtime(d);
+    }
+
+    let cfg = make_node_config(
+        steve_home,
+        node_home,
+        user_home,
+        vec![Root {
+            id: RootId::new("rw").unwrap(),
+            display: "RW".into(),
+            path: rw_root.clone(),
+            access: RootAccess::ReadWrite,
+        }],
+        PolicyCeiling::unlimited(),
+    );
+    let node = LocalNode::open(cfg).expect("open node");
+
+    let ok_git = node
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::Directory {
+                path: git_repo.display().to_string(),
+                require_git: true,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_git.outcome, RepoAccessOutcome::Verified);
+    assert!(ok_git.is_git);
+    assert_eq!(mtime(&git_repo), pinned);
+    assert_eq!(mtime(&git_repo.join(".git")), pinned);
+    assert!(!has_probe_file(&git_repo));
+    let status_out = StdCommand::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&git_repo)
+        .output()
+        .expect("git status");
+    assert!(status_out.status.success());
+    assert!(status_out.stdout.is_empty());
+
+    let ok_wt = node
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::Directory {
+                path: linked_wt.display().to_string(),
+                require_git: true,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_wt.outcome, RepoAccessOutcome::Verified);
+    assert!(ok_wt.is_git);
+    assert_eq!(mtime(&linked_wt), pinned);
+    assert!(!has_probe_file(&linked_wt));
+
+    let ok_plain = node
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::Directory {
+                path: plain_dir.display().to_string(),
+                require_git: false,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_plain.outcome, RepoAccessOutcome::Verified);
+    assert!(!ok_plain.is_git);
+    assert_eq!(mtime(&plain_dir), pinned);
+    assert!(!has_probe_file(&plain_dir));
+
+    // SAFETY: `geteuid` is thread-safe and side-effect-free.
+    if unsafe { libc::geteuid() != 0 } {
+        let _guard = ModeGuard(ro_wt_repo.clone(), 0o755);
+        std::fs::set_permissions(&ro_wt_repo, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_resp = node
+            .check_repo_access(CheckRepoAccessRequest {
+                target: RepoAccessTarget::Directory {
+                    path: ro_wt_repo.display().to_string(),
+                    require_git: true,
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(ro_resp.outcome, RepoAccessOutcome::Denied);
+        assert_eq!(ro_resp.reason, Some(RepoAccessFailureCode::AuthFailed));
+        assert_eq!(mtime(&ro_wt_repo), pinned);
+        assert_eq!(mtime(&ro_wt_repo.join(".git")), pinned);
+    }
+
+    // Symlinked `.git -> outside` stays classified as OutsideRoots and never mutates `outside`.
+    let sym_resp = node
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::Directory {
+                path: sym_git_repo.display().to_string(),
+                require_git: true,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(sym_resp.outcome, RepoAccessOutcome::Denied);
+    assert_eq!(sym_resp.reason, Some(RepoAccessFailureCode::OutsideRoots));
+    assert_eq!(mtime(&outside), pinned);
+    assert!(!has_probe_file(&outside));
+
+    node.shutdown().await;
+}
+
 /// `LocalNode::check_repo_access` enforces `DirBoundary`, read-only `.git` verification
 /// (confined in an OS sandbox when available and falling back unconfined with metrics/warning
 /// when unavailable, always refusing symlinked `.git` and preventing RCE from poisoned
