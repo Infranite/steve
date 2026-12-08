@@ -1,6 +1,6 @@
 use super::*;
 
-install! { install(reg, cx) [built, core, db, fleet, harnesses, mut jobs, node_host, nodes, workspaces] => [built, core, db, harnesses, jobs, local_runtime, mcp, nodes, tool_service, workspaces] {
+install! { install(reg, cx) [built, core, db, fleet, harnesses, mut jobs, node_host, node_ops, nodes, workspaces] => [built, core, db, harnesses, jobs, local_runtime, mcp, node_ops, nodes, tool_service, workspaces] {
     let HubEnv { cfg, vars, .. } = *cx;
     let local_node = node_host.as_ref().map(|h| h.node.node());
     let extra = mcp_extra::Extra {
@@ -20,6 +20,7 @@ install! { install(reg, cx) [built, core, db, fleet, harnesses, mut jobs, node_h
                 .map(|n| n as Arc<dyn steve_node_api::Discovery>),
         }),
         workspaces: workspaces.clone(),
+        node_ops: Some(node_ops.clone()),
     };
     // Periodic cleanup is an every callback, so each pass has its own run/duration metrics.
     {

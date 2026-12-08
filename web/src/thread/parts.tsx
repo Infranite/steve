@@ -15,7 +15,8 @@ import { recoveredCalls } from "@/thread/chat-progress"
 import { SteveModelControl } from "@/steve-model"
 import type { BotPlacementError, OfferActionReq, OfferOverrideReq } from "@/api"
 import { api } from "@/api"
-import { BlockedPlacement, NodeTargetPicker, useDispatchNodes } from "@/bot-dispatch"
+import { BlockedPlacement, NodeTargetPicker, noExecutorWaitForItem, useDispatchNodes } from "@/bot-dispatch"
+import { useOpenDecisions } from "@/data/sync"
 import { newClientId } from "@/composer-draft"
 import { chatBusy, refresh } from "@/store"
 import { Markdown } from "@/components/markdown"
@@ -300,7 +301,7 @@ function botMetaForOffer(o: Offer, picked: string, enabledBots: string[], t: Ret
 
 const isOfferBlockedUnchanged = (o: Offer, d: OfferDraft, meta: ReturnType<typeof botMetaForOffer>, enabledBots: string[]) => {
   if (!o.rejected || !meta.usingAuto) return false
-  const botOnly = o.rejected === "bot" || o.rejected === "no_candidates" || o.rejected === "outside_team" || o.rejected === "specialty"
+  const botOnly = o.rejected === "bot" || o.rejected === "no_candidates" || o.rejected === "outside_team" || o.rejected === "specialty" || (o.rejected === "no_bindings" && Boolean(d.node || o.node))
   if (botOnly) return Boolean(o.bot)
   return Object.keys(buildOfferOverride(o, d, enabledBots)).length === 0
 }
@@ -1033,8 +1034,9 @@ function AcceptRow({ i, decision }: { i: Item; decision: string }) {
  * last sent it, and whatever it needs from you — answerable right here. Lifecycle events update it; they are not messages. */
 export function ItemCard({ c }: { c: ItemCardState }) {
   const i = useItemDetail(c.item, st.ready && (!!c.delivery || c.state === "deliver" || c.state === "done")), t = useT()
+  const openDecs = useOpenDecisions()
   if (!i) return null
-  const look = cardLook(i, c), w = i.waits[0]
+  const look = cardLook(i, c), w = i.waits[0] ?? (!i.b ? noExecutorWaitForItem(i.id, openDecs, i.waits) : undefined)
   /* what it is doing now, only while it does something: a stale line under a fresh status contradicts it */
   const doing = look.tone === "run" && itemDisplayState(i).kind === "working" ? i.progress : ""
   const accept = w?.type === "accept" ? w : undefined

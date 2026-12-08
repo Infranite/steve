@@ -121,6 +121,18 @@ pub fn readonly_profile(writable: &[PathBuf]) -> Option<String> {
         ..Default::default()
     })
 }
+pub fn seatbelt_readonly_exec(
+    rules: &str,
+    readable: &[PathBuf],
+    writable: &[PathBuf],
+) -> Option<String> {
+    render_seatbelt(SeatbeltPolicy {
+        writes: Writes::ReadOnly(writable),
+        control: Control::Fragment(rules),
+        readable,
+        ..Default::default()
+    })
+}
 pub fn seatbelt_rules(steve: &Path, node: &Path) -> Option<String> {
     render_seatbelt(SeatbeltPolicy {
         header: Header::None,

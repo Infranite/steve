@@ -755,6 +755,52 @@ async fn a_command_cannot_reach_the_control_plane() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readonly_exec_rejects_unknown_guarantees_and_denies_workspace_writes() {
+    let t = T::new();
+    let n = t.node();
+    let w = workspace(&n).await;
+
+    // Unknown sandbox guarantees are rejected rather than downgraded.
+    let mut bad = spec(&w, "true", Duration::from_secs(5));
+    bad.policy.sandbox = SandboxRequirement::Required {
+        guarantees: vec!["no-network".into()],
+    };
+    let err = n.exec(now_cmd("op_bad_sb", bad)).await.unwrap_err();
+    assert_eq!(err.code, Code::Unsupported);
+
+    if cfg!(target_os = "macos") && !steve_confine::seatbelt_works() {
+        eprintln!("skipped: no seatbelt here");
+        return;
+    }
+    if cfg!(target_os = "linux") && !steve_confine::bwrap_works() {
+        eprintln!("skipped: no bwrap here");
+        return;
+    }
+
+    let caps = n.probe(false).await.unwrap();
+    assert!(caps.supports_exec_readonly_sandbox());
+
+    std::fs::write(t.root.join("work/proj/hello.txt"), "readonly-ok\n").unwrap();
+
+    let mut ro_read = spec(&w, "cat hello.txt", Duration::from_secs(10));
+    ro_read.policy.sandbox = SandboxRequirement::Required {
+        guarantees: vec![SANDBOX_FS_READONLY.into()],
+    };
+    let (outcome, read_res) = run(&n, "op_ro_read", ro_read).await;
+    assert_eq!(outcome, Outcome::Succeeded);
+    assert_eq!(read_res.exit_code, Some(0));
+    assert_eq!(read_res.stdout, "readonly-ok\n");
+
+    let mut ro_write = spec(&w, "touch blocked_write.txt", Duration::from_secs(10));
+    ro_write.policy.sandbox = SandboxRequirement::Required {
+        guarantees: vec![SANDBOX_FS_READONLY.into()],
+    };
+    let (_, write_res) = run(&n, "op_ro_write", ro_write).await;
+    assert_ne!(write_res.exit_code, Some(0));
+    assert!(!t.root.join("work/proj/blocked_write.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn minimal_env_and_unsandboxed_policy_contract_are_enforced_by_node() {
     let t = T::new();
     let n = t.node();
@@ -809,7 +855,7 @@ async fn minimal_env_and_unsandboxed_policy_contract_are_enforced_by_node() {
         "ExecSpec JSON omitting env_mode must fail deserialization"
     );
 
-    // 2. unsandboxed=true with SandboxRequirement::Required is refused.
+    // 2. unsandboxed=true with SandboxRequirement::Required is refused with Code::Invalid.
     let mut bad_sbx = spec(&w, "true", Duration::from_secs(5));
     bad_sbx.unsandboxed = true;
     bad_sbx.env_mode = ExecEnvMode::Minimal;
@@ -821,7 +867,7 @@ async fn minimal_env_and_unsandboxed_policy_contract_are_enforced_by_node() {
         .exec(now_cmd("op_unsbx_bad_sbx", bad_sbx))
         .await
         .unwrap_err();
-    assert_eq!(err.code, Code::Unsupported, "{err:?}");
+    assert_eq!(err.code, Code::Invalid, "{err:?}");
 
     // 3. A Node whose ceiling caps permissions at Auto refuses FullAccess unsandboxed exec.
     let t_cap = T::new();

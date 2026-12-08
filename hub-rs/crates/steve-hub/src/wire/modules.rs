@@ -401,6 +401,8 @@ pub struct Env<'a> {
     /// Whether a schedule's principal and Bot can run ([`super::preflight::Preflight`]);
     /// `None`: not asked.
     pub preflight: Option<Arc<super::preflight::Preflight>>,
+    /// Owner-approved Node action executor + decision handler (`subject_type = "node_action"`).
+    pub node_action_handler: Option<Arc<crate::nodes::ops::NodeOpsService>>,
 }
 
 /// Registers every module, builds [`Modules`] and the flow context, and collects the routes.

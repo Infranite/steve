@@ -174,6 +174,8 @@ struct State {
     git: HashMap<WorkspaceId, GitFacts>,
     /// What the next execs print, in order (then: exit 0, no output).
     exec_answers: std::collections::VecDeque<ExecResult>,
+    /// Recorded exec specs in admission order, for test assertions.
+    exec_requests: Vec<ExecSpec>,
     history: Vec<(HistoryEntry, HistoryLocation)>,
     /// Optional custom responder for [`WorkspaceExecutor::check_repo_access`].
     repo_access: Option<
@@ -438,6 +440,11 @@ impl FakeNode {
     /// What the next exec prints and exits with.
     pub fn answer_exec(&self, r: ExecResult) {
         self.st().exec_answers.push_back(r);
+    }
+
+    /// Recorded exec specs in admission order.
+    pub fn exec_requests(&self) -> Vec<ExecSpec> {
+        self.st().exec_requests.clone()
     }
 
     /// Snapshot page requests received by this Node, in order.
@@ -1142,6 +1149,21 @@ impl FakeNode {
             0 => id(format!("r{n}")),
             j => id(format!("r{j}_{n}")),
         }
+    }
+
+    /// What this Node can enforce: optional `fs-readonly` exec sandbox when advertised, or none.
+    fn check_exec_policy(st: &State, p: &ExecutionPolicy) -> ApiResult<()> {
+        if let SandboxRequirement::Required { guarantees } = &p.sandbox
+            && !guarantees.is_empty()
+            && guarantees.iter().all(|g| g == SANDBOX_FS_READONLY)
+            && st
+                .features
+                .iter()
+                .any(|f| f == FEATURE_EXEC_READONLY_SANDBOX)
+        {
+            return Ok(());
+        }
+        Self::check_policy(p)
     }
 
     /// What this Node can enforce: no sandbox guarantee at all.
@@ -2112,13 +2134,14 @@ impl WorkspaceExecutor for FakeNode {
         }
         let check = |st: &State| -> ApiResult<()> {
             Self::writable(st, &c.body.workspace)?;
-            Self::check_policy(&c.body.policy)?;
+            Self::check_exec_policy(st, &c.body.policy)?;
             if c.body.limits.deadline.0 <= st.now {
                 return Err(Error::new(Code::Stale, "deadline already passed"));
             }
             Ok(())
         };
         self.accept_taking("exec", &c, &c.body.secrets, check, |st, _secrets| {
+            st.exec_requests.push(c.body.clone());
             let r = st.exec_answers.pop_front().unwrap_or(ExecResult {
                 exit_code: Some(0),
                 stdout: String::new(),

@@ -1047,6 +1047,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Owner reads of the merged Node maintenance log. Label: outcome (ok, forbidden, error).",
     ),
+    MetricSpec::histogram(
+        "steve_hub_node_ops_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of direct Node-channel coordinator and HTTP operations. Label: op.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_ops_total",
+        Count,
+        "Direct Node-channel coordinator and HTTP operations by op and outcome. Labels: op, outcome.",
+    ),
     MetricSpec::counter(
         "steve_hub_node_policy_requests_total",
         Count,
@@ -1381,7 +1392,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_no_executor_decisions_settled_total",
         Count,
-        "Workspace-scoped no-executor decision cards settled. Label: choice (assign_bot, confirm_proposal, retry_dispatch, later, dismiss, supersede).",
+        "Workspace-scoped no-executor decision cards settled. Label: choice (assign_bot, join_bot, confirm_proposal, retry_dispatch, later, dismiss, supersede).",
     ),
     MetricSpec::gauge(
         "steve_node_adapter_cpu_seconds",

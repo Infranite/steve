@@ -41,7 +41,7 @@ use profile::*;
 pub use profile::{
     HostGitShadowAccess, pure_compute_bwrap_args, pure_compute_seatbelt_profile,
     readonly_host_git_bwrap_args, readonly_host_git_seatbelt_profile, readonly_profile,
-    seatbelt_rules,
+    seatbelt_readonly_exec, seatbelt_rules,
 };
 /// Home-relative secrets denied to read-only jobs, shared with Research's tool guard.
 pub const SENSITIVE_HOME_DIRS: [&str; 5] =
@@ -292,6 +292,57 @@ impl Confine {
             Backend::Off(_) => false,
             Backend::Seatbelt { .. } => true,
             Backend::Bwrap { .. } => scope == LoginStoreScope::SubdirsOnly,
+        }
+    }
+
+    /// Whether this host has an active OS sandbox backend capable of fail-closed read-only `exec`.
+    pub fn has_readonly_backend(&self) -> bool {
+        matches!(
+            self.sandbox,
+            Backend::Seatbelt { .. } | Backend::Bwrap { .. }
+        )
+    }
+
+    /// Wraps `program args` in a fail-closed read-only OS sandbox where only `writable_tmp`
+    /// (plus explicit `readable` paths when needed) is accessible for temp/secret I/O.
+    pub fn wrap_readonly_exec(
+        &self,
+        program: PathBuf,
+        args: Vec<OsString>,
+        readable: &[PathBuf],
+        writable_tmp: &Path,
+        chdir: Option<&Path>,
+        user_home: &Path,
+    ) -> Result<(PathBuf, Vec<OsString>), String> {
+        let real_tmp =
+            std::fs::canonicalize(writable_tmp).unwrap_or_else(|_| writable_tmp.to_path_buf());
+        let writable = if real_tmp != writable_tmp {
+            vec![writable_tmp.to_path_buf(), real_tmp.clone()]
+        } else {
+            vec![real_tmp.clone()]
+        };
+        match &self.sandbox {
+            Backend::Off(why) => Err(format!("read-only exec sandbox unavailable: {why}")),
+            Backend::Seatbelt { rules, .. } => {
+                let profile = profile::seatbelt_readonly_exec(rules, readable, &writable)
+                    .ok_or_else(|| "unusable read-only sandbox path".to_owned())?;
+                let mut a = vec!["-p".into(), profile.into(), program.into()];
+                a.extend(args);
+                Ok((SANDBOX_EXEC.into(), a))
+            }
+            Backend::Bwrap {
+                bwrap,
+                steve_home,
+                node_home,
+            } => Ok(bwrap_readonly_with_plan(
+                bwrap,
+                Some((steve_home, node_home)),
+                program,
+                args,
+                &writable,
+                chdir,
+                user_home,
+            )),
         }
     }
 

@@ -1111,3 +1111,158 @@ pub fn workspace_bot_facts(
     }
     result
 }
+
+#[derive(Debug, Clone)]
+pub struct JoinableBotRow {
+    pub bot: crate::Bot,
+    /// Other workspaces `(id, name)` where `owner_id` is a member and this Bot participates.
+    pub workspaces: Vec<(String, String)>,
+    /// Unique bound nodes across the Bot's other workspaces filtered to nodes visible in `ws`.
+    pub bound_nodes: Vec<String>,
+}
+
+/// Check whether `actor` is allowed to join `bot_id` into another workspace they own:
+/// `b.owner == actor`, or (`b.owner IS NULL` and `actor` owns one of `bot_id`'s workspaces).
+pub fn bot_owned_by(r: &mut impl crate::Read, bot_id: &str, actor: &str) -> Result<bool> {
+    let owned: i64 = r.connection().query_row(
+        "SELECT EXISTS(
+            SELECT 1
+              FROM bots b
+             WHERE b.id = ?1
+               AND b.deleted = 0
+               AND (
+                    b.owner = ?2
+                    OR (
+                        b.owner IS NULL
+                        AND EXISTS(
+                            SELECT 1
+                              FROM bot_workspaces bw
+                              JOIN workspace_members wm
+                                ON wm.workspace_id = bw.workspace_id
+                             WHERE bw.bot_id = b.id
+                               AND wm.user_id = ?2
+                               AND wm.role = 'owner'
+                        )
+                    )
+               )
+        )",
+        params![bot_id, actor],
+        |row| row.get(0),
+    )?;
+    Ok(owned != 0)
+}
+
+/// List enabled non-main Bots owned by `owner_id` that are not yet members of `ws`.
+pub fn joinable_bots_for_workspace(
+    r: &mut impl crate::Read,
+    ws: &str,
+    owner_id: &str,
+) -> Result<Vec<JoinableBotRow>> {
+    let mut visible_nodes = std::collections::BTreeSet::from(["local".to_string()]);
+    for n in crate::node_directory::workspace_candidates(r, ws)? {
+        visible_nodes.insert(n.id);
+    }
+    let c = r.connection();
+    let bots: Vec<crate::Bot> = {
+        let mut stmt = c.prepare(
+            "SELECT b.*
+               FROM bots b
+              WHERE b.deleted = 0
+                AND b.enabled = 1
+                AND b.main = 0
+                AND NOT EXISTS(
+                    SELECT 1
+                      FROM bot_workspaces bw
+                     WHERE bw.bot_id = b.id
+                       AND bw.workspace_id = ?1
+                )
+                AND (
+                    b.owner = ?2
+                    OR (
+                        b.owner IS NULL
+                        AND EXISTS(
+                            SELECT 1
+                              FROM bot_workspaces bw
+                              JOIN workspace_members wm
+                                ON wm.workspace_id = bw.workspace_id
+                             WHERE bw.bot_id = b.id
+                               AND wm.user_id = ?2
+                               AND wm.role = 'owner'
+                        )
+                    )
+                )
+              ORDER BY b.name ASC, b.id ASC",
+        )?;
+        let rows = stmt.query_map(params![ws, owner_id], crate::Bot::from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut out = Vec::with_capacity(bots.len());
+    for bot in bots {
+        let workspaces: Vec<(String, String)> = {
+            let mut stmt = c.prepare(
+                "SELECT w.id, w.name
+                   FROM bot_workspaces bw
+                   JOIN workspaces w ON w.id = bw.workspace_id
+                   JOIN workspace_members wm ON wm.workspace_id = w.id
+                  WHERE bw.bot_id = ?1
+                    AND wm.user_id = ?2
+                  ORDER BY w.name ASC, w.id ASC",
+            )?;
+            let rows = stmt.query_map(params![bot.id, owner_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut bound_nodes = Vec::new();
+        {
+            let mut stmt = c.prepare(
+                "SELECT bnb.nodes
+                   FROM bot_node_bindings bnb
+                   JOIN bot_workspaces bw
+                     ON bw.workspace_id = bnb.workspace_id
+                    AND bw.bot_id = bnb.bot_id
+                  WHERE bnb.bot_id = ?1
+                  ORDER BY bw.created ASC, bnb.workspace_id ASC",
+            )?;
+            let rows = stmt.query_map([&bot.id], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let raw = row?;
+                let nodes: Vec<String> = serde_json::from_str(&raw)?;
+                for n in nodes {
+                    if visible_nodes.contains(&n) && !bound_nodes.contains(&n) {
+                        bound_nodes.push(n);
+                    }
+                }
+            }
+        }
+        out.push(JoinableBotRow {
+            bot,
+            workspaces,
+            bound_nodes,
+        });
+    }
+    Ok(out)
+}
+
+/// Add an existing Bot into `ws` and configure its workspace-scoped node bindings without
+/// disturbing memberships or bindings in any other workspace.
+pub fn join_bot_to_workspace(
+    w: &mut W<'_>,
+    ws: &str,
+    bot_id: &str,
+    nodes: &[String],
+) -> Result<()> {
+    w.exec(
+        Query::insert()
+            .into_table("bot_workspaces")
+            .columns(["bot_id", "workspace_id", "created"])
+            .values_panic([bot_id.into(), ws.into(), crate::now().into()])
+            .on_conflict(
+                OnConflict::columns(["bot_id", "workspace_id"])
+                    .do_nothing()
+                    .to_owned(),
+            ),
+    )?;
+    crate::contract::bot_admin::set_bindings(w, ws, bot_id, nodes)?;
+    Ok(())
+}

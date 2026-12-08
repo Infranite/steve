@@ -563,6 +563,10 @@ impl Capabilities {
     pub fn supports_project_ops(&self) -> bool {
         self.has_feature(FEATURE_COLOCATED_HOST) || self.has_feature(FEATURE_REMOTE_PROJECT_OPS)
     }
+
+    pub fn supports_exec_readonly_sandbox(&self) -> bool {
+        self.has_feature(FEATURE_EXEC_READONLY_SANDBOX)
+    }
 }
 
 /// The Node writes a secret to a temporary file for a command ([`crate::SecretDelivery::File`]).
@@ -595,6 +599,8 @@ pub const FEATURE_EXEC_POLICY_CONTRACT: &str = "exec-policy-contract-v1";
 /// The Node implements deterministic per-Node repository/directory access verification
 /// (`workspace.check_repo_access`).
 pub const FEATURE_REPO_ACCESS_CHECK: &str = "repo-access-check-v1";
+/// The Node enforces fail-closed read-only OS confinement for `exec` (`fs-readonly`).
+pub const FEATURE_EXEC_READONLY_SANDBOX: &str = "exec-readonly-sandbox-v1";
 /// Stage a release on the Node (H→N upgrade-v1 `upgrade_stage`), under `operation`: the Node pulls the archive
 /// `artifact` from the Hub over its link (`blob.fetch`, [`crate::FileAccess::Operation`]), checks
 /// its size and SHA256 and the build identity of what it unpacks, and keeps it next to its current
