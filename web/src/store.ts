@@ -75,6 +75,9 @@ export type Item = {
   waitingSubtasks?: boolean
   placement?: PlacementExplanation
   thread?: { follow: boolean; origin_msg: string } | null
+  originView?: import("./gen").ItemOriginView | null
+  digestRollup?: import("./gen").DigestRollup | null
+  digestBatch?: import("./gen").DigestBatchSummary | null
 }
 export type Tag = { id: string; name: string; cat: string; desc: string; by: "Steve" | "user"; created: string }
 export type ExecutionSurface = RExecutionSurface
@@ -637,6 +640,9 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
     parent: i.parent?.item || i.parent?.session ? { item: i.parent.item ?? undefined, s: i.parent.session ?? undefined, at: i.parent.at ?? undefined } : null, due: i.due ?? undefined, pri: (i.priority as Item["pri"]) ?? "medium", arch: i.archived, get snooze() { return snooze()?.label }, get snoozeUntil() { return snooze()?.until }, tags: i.tags,
     branch: det?.branch ?? null, hasBranch: !!i.has_branch, cwd: det?.cwd ?? null, projNext: !!i.project_pending_next_session, detail: !!det, dependents: det?.dependents ?? [], created: i.created, updated: i.updated,
     thread: det?.thread ?? null,
+    originView: det?.origin_view ?? null,
+    digestRollup: det?.digest_rollup ?? null,
+    digestBatch: det?.digest_batch ?? null,
     get rel() { return i.release_status ? formatReleaseStatus(i.release_status) : undefined },
   }
 }

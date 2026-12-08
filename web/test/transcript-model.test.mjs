@@ -4,6 +4,13 @@ import { readFileSync } from "node:fs"
 import { runInNewContext } from "node:vm"
 import ts from "typescript"
 
+const displaySrc = readFileSync(new URL("../src/data/steve-tool-display.ts", import.meta.url), "utf8")
+const displayCode = ts.transpileModule(displaySrc, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2023 },
+}).outputText
+const displayMod = {}
+runInNewContext(displayCode, { exports: displayMod })
+
 const src = readFileSync(new URL("../src/data/transcript-model.ts", import.meta.url), "utf8")
 const code = ts.transpileModule(src, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2023 },
@@ -13,6 +20,7 @@ runInNewContext(code, {
   exports: tm,
   require: (id) => {
     if (id === "../i18n") return { __esModule: true, default: { language: "en", getResource: () => undefined, t: (k) => k }, t: (k) => k }
+    if (id === "./steve-tool-display" || id === "./steve-tool-display.ts") return displayMod
     throw new Error(`Unexpected require(${id})`)
   },
 })
@@ -239,4 +247,35 @@ test("a folded turn names at most two counts: changed files, failures, then comm
   assert.deepEqual(tm.workSummaryOf([["failed", "2 failed"]]), ["2 failed"])
   assert.deepEqual(tm.workSummaryOf([]), [])
   assert.equal(tm.WORK_SUMMARY_MAX, 2)
+})
+
+test("steve_tool_call gateway tool events unwrap to real tool and description without Steve · Steve", () => {
+  const t0 = 1_700_000_000_000
+  const turns = tm.mapTurns([
+    { seq: 1, ts: t0, kind: "user", data: { text: "Run digest", via: "me" } },
+    {
+      seq: 2,
+      ts: t0 + 10,
+      kind: "tool",
+      data: {
+        tool: {
+          id: "sg1",
+          origin: "steve",
+          name: "steve_tool_call",
+          category: "read",
+          target: "Steve",
+          action: { type: "tool", args: { name: "mcp_steve_steve_digest_read", arguments: { packet: "pkt_55", chunk: 3 } } },
+          phase: "succeeded",
+        },
+      },
+    },
+    { seq: 3, ts: t0 + 20, kind: "turn_end", data: { stopReason: "end_turn" } },
+  ])
+  const tuple = turns[0].ev.find((e) => e[0] === "tool")
+  assert.ok(tuple, "tool tuple must be emitted")
+  assert.equal(tuple[0], "tool")
+  assert.equal(tuple[1], "steve")
+  assert.notEqual(tuple[2], "Steve")
+  assert.equal(tuple[3], "pkt_55 #3")
+  assert.equal(tuple[9], "steve_digest_read")
 })

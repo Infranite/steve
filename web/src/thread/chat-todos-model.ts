@@ -49,6 +49,7 @@ export type ChatTodoItemInput = {
   planTotal?: number
   arch?: boolean
   snoozeUntil?: number
+  parent?: { item?: string | null; s?: string | null; at?: number } | null
   waits?: { q: string }[]
   awaitingDecision?: boolean
   hasQueued?: boolean
@@ -241,6 +242,8 @@ const ITEM_SOURCE_BUCKET: Record<ItemSourceKind, ChatTodoSourceKind> = {
   chan: "chat",
   mail: "mail",
   sched: "calendar",
+  digest_parent: "calendar",
+  digest_batch: "calendar",
   manual: "personal",
   fork: "session",
   script: "session",
@@ -261,6 +264,8 @@ export function sourceKindForItem(source: ItemSourceKind): ChatTodoSourceKind {
     case "chan":
     case "mail":
     case "sched":
+    case "digest_parent":
+    case "digest_batch":
     case "manual":
     case "fork":
     case "script":
@@ -363,6 +368,17 @@ function indexSessionsByItem(sessions: readonly SessionView[]): {
   return { bestActiveByItem, runningItemIds }
 }
 
+function isFoldedDigestItem(
+  item: Pick<ChatTodoItemInput, "id" | "source" | "src" | "parent">,
+  byId: ReadonlyMap<string, Pick<ChatTodoItemInput, "id" | "source" | "src">>,
+): boolean {
+  if (item.source === "digest_batch" || item.src?.[1] === "digest_batch") return true
+  const pid = item.parent?.item
+  if (!pid || pid === item.id) return false
+  const parent = byId.get(pid)
+  return parent?.source === "digest_parent" || parent?.src?.[1] === "digest_parent"
+}
+
 /** Shared active-work counter powering the sidebar 事项 badge so it always equals running + idle in C1. */
 export function countActiveItemWork(params: {
   items: readonly ChatTodoItemInput[]
@@ -391,6 +407,7 @@ export function countActiveItemWork(params: {
 
   for (const item of items) {
     if (item.arch || (item.snoozeUntil ?? 0) > now) continue
+    if (isFoldedDigestItem(item, itemById)) continue
     if (decideItemIds.has(item.id)) {
       waiting++
       continue
@@ -599,6 +616,7 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
 
   for (const item of items) {
     if (item.arch) continue
+    if (isFoldedDigestItem(item, itemById)) continue
     const live = isItemRunning ? isItemRunning(item.id) : runningItemIds.has(item.id)
     const state = itemState(item, live)
     if (state.kind === "done" && item.updated && todayKeyIn(item.updated, resolvedTz) === today) {

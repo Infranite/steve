@@ -2912,6 +2912,20 @@ pub fn close_notice(
     Ok(inserted > 0)
 }
 
+/// Returns true if any `thread_notices` row (open or closed) already exists for `(workspace_id, causal_key)`.
+pub fn has_notice_with_causal_key(r: &mut impl Read, ws: &str, causal_key: &str) -> Result<bool> {
+    Ok(r.one(
+        Query::select()
+            .column("id")
+            .from("thread_notices")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("causal_key").eq(causal_key))
+            .limit(1),
+        |_| Ok(()),
+    )?
+    .is_some())
+}
+
 /// Closes every open `thread_notices` row matching `(workspace_id, causal_key)` with a typed
 /// [`crate::notify::NoticeCloseReason`], emitting events and metrics in the same transaction.
 pub fn close_open_notices_by_causal_key(
