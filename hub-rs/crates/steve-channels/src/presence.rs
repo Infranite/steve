@@ -45,9 +45,15 @@
 //! The window lengths were swept with the offline reply eval (`examples/reply_eval.rs sweep`) on the
 //! operator's cases; see the constants. They are provisional: one day of cases.
 
+use std::collections::{HashMap, HashSet};
+
 use serde::Serialize;
 use serde_json::json;
-use steve_store::{Read, W, channel_message_repo::presence as repo};
+use steve_store::decision_repo::DecisionChange;
+use steve_store::{ProposalStatus, Read, StoreError, W, channel_message_repo::presence as repo};
+use steve_types::{
+    DecisionStatus, ITEM_PROPOSAL_SUBJECT_TYPE, ItemIntakePath, ItemProposalSettledChoice,
+};
 
 use crate::ChannelResult;
 use crate::respond::SUBJECT_MESSAGE;
@@ -582,6 +588,9 @@ pub enum Answering<'a> {
     YouThere { before: i64, now: i64 },
     /// The answers to these messages (a turn answered as one).
     Messages(&'a [String]),
+    /// The answers and open `item_proposal` cards covered by a qualifying owner reaction on these
+    /// messages at `now`.
+    ReactedMessages { ids: &'a [String], now: i64 },
     /// Every answer in the space (it no longer lets Steve reply for you).
     All,
 }
@@ -662,22 +671,113 @@ impl Drop for WriteLockTimer {
     }
 }
 
-/// Pending drafts and hand-off cards selected by [`plan_supersede`] to close.
+/// Open `item_proposal` decision card in a channel space selected by [`plan_supersede`] to close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingProposal {
+    pub proposal_id: String,
+    pub decision_id: String,
+    pub path: ItemIntakePath,
+    pub first_at: i64,
+    pub last_at: i64,
+    pub total_count: i64,
+    pub reason: &'static str,
+    pub source_messages: Vec<String>,
+}
+
+/// Pending drafts, hand-off cards, and `item_proposal` cards selected by [`plan_supersede`] to close.
 #[derive(Default)]
 pub struct SupersessionPlan {
     pub drafts: Vec<repo::PendingAnswer>,
     pub asks: Vec<repo::PendingHandoff>,
+    pub proposals: Vec<PendingProposal>,
 }
 
 impl SupersessionPlan {
     pub fn is_empty(&self) -> bool {
-        self.drafts.is_empty() && self.asks.is_empty()
+        self.drafts.is_empty() && self.asks.is_empty() && self.proposals.is_empty()
     }
 }
 
-/// Read-only check for whether `space` has any pending draft/failed reply or open `ask`
-/// hand-off card for an inbound message written before `before`. Uses the same partial indexes
-/// as [`plan_supersede`] without loading message history or acquiring the writer lock.
+fn proposal_source_messages(links: &[steve_store::PendingLinkSpec]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for link in links {
+        if link.predicate == "from" && link.object_kind == "chan_message" {
+            let id = link.object_id.trim();
+            if !id.is_empty() && seen.insert(id.to_owned()) {
+                out.push(id.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn cached_owner_engaged<'a>(
+    r: &mut impl Read,
+    ws: &str,
+    src: &str,
+    now: i64,
+    cache: &'a mut HashMap<String, Option<Engaged>>,
+) -> ChannelResult<&'a Option<Engaged>> {
+    if !cache.contains_key(src) {
+        let e = owner_engaged(r, ws, src, now)?;
+        cache.insert(src.to_owned(), e);
+    }
+    Ok(cache.get(src).expect("inserted above"))
+}
+
+fn direct_handled_reason(
+    r: &mut impl Read,
+    ws: &str,
+    src: &str,
+    now: i64,
+    cache: &mut HashMap<String, Option<Engaged>>,
+) -> ChannelResult<Option<&'static str>> {
+    let engaged = cached_owner_engaged(r, ws, src, now, cache)?.clone();
+    match engaged {
+        Some(Engaged::Replied { .. }) => Ok(Some(REASON_REPLIED)),
+        Some(Engaged::Reacted { .. }) => Ok(Some(REASON_REACTED)),
+        // `Engaged::Live` reflects owner speech *before* `src` and must not supersede proposals on
+        // its own, but still re-check reactions in case `engaged` short-circuited on `Live`.
+        Some(Engaged::Live { .. }) => Ok(crate::incoming_reactions::owner_reacted(r, ws, src)?
+            .is_some()
+            .then_some(REASON_REACTED)),
+        None => Ok(None),
+    }
+}
+
+fn owner_handled_proposal_source_with_cache(
+    r: &mut impl Read,
+    ws: &str,
+    src: &str,
+    now: i64,
+    cache: &mut HashMap<String, Option<Engaged>>,
+) -> ChannelResult<Option<&'static str>> {
+    if let Some(reason) = direct_handled_reason(r, ws, src, now, cache)? {
+        return Ok(Some(reason));
+    }
+    if let Some(into) = merged_into(r, src)? {
+        return direct_handled_reason(r, ws, &into, now, cache);
+    }
+    Ok(None)
+}
+
+/// Returns `Some("owner_replied" | "owner_reacted")` when the owner explicitly replied to or
+/// manually reacted to inbound channel message `src` (or the merged turn holding it). Never
+/// treats pre-message [`Engaged::Live`] presence alone as handling an `item_proposal`.
+pub(crate) fn owner_handled_proposal_source(
+    r: &mut impl Read,
+    ws: &str,
+    src: &str,
+    now: i64,
+) -> ChannelResult<Option<&'static str>> {
+    let mut cache = HashMap::new();
+    owner_handled_proposal_source_with_cache(r, ws, src, now, &mut cache)
+}
+
+/// Read-only check for whether `space` has any pending draft/failed reply, open `ask` hand-off
+/// card, or open `item_proposal` card for an inbound message written before `before`. Uses indexed
+/// read queries without loading message history or acquiring the writer lock.
 pub(crate) fn has_pending_supersession(
     r: &mut impl Read,
     ws: &str,
@@ -691,11 +791,16 @@ pub(crate) fn has_pending_supersession(
         repo::Supersede::Before(before),
         SUBJECT_MESSAGE,
     )?;
-    Ok(!drafts.is_empty() || !asks.is_empty())
+    if !drafts.is_empty() || !asks.is_empty() {
+        return Ok(true);
+    }
+    let scope_key = format!("space:{space}");
+    let proposals = steve_store::item_proposal_repo::find_open_for_scope(r, ws, &scope_key)?;
+    Ok(proposals.iter().any(|p| p.item_id.is_none()))
 }
 
-/// Read-only phase of supersession: finds pending drafts and open hand-off cards in `space`
-/// covered by `what` without acquiring the SQLite writer lock.
+/// Read-only phase of supersession: finds pending drafts, open hand-off cards, and open
+/// `item_proposal` cards in `space` covered by `what` without acquiring the SQLite writer lock.
 pub fn plan_supersede(
     r: &mut impl Read,
     ws: &str,
@@ -704,25 +809,27 @@ pub fn plan_supersede(
 ) -> ChannelResult<SupersessionPlan> {
     let filter = match &what {
         Answering::YouThere { before, .. } => repo::Supersede::Before(*before),
-        Answering::Messages(ids) => repo::Supersede::Messages(ids),
+        Answering::Messages(ids) | Answering::ReactedMessages { ids, .. } => {
+            repo::Supersede::Messages(ids)
+        }
         Answering::All => repo::Supersede::All,
     };
     let (drafts, asks) = repo::supersession(r, ws, space, filter, SUBJECT_MESSAGE)?;
-    if drafts.is_empty() && asks.is_empty() {
+    let open_proposals = match &what {
+        Answering::YouThere { .. } | Answering::ReactedMessages { .. } => {
+            steve_store::item_proposal_repo::find_open_for_scope(r, ws, &format!("space:{space}"))?
+        }
+        Answering::Messages(_) | Answering::All => Vec::new(),
+    };
+    if drafts.is_empty() && asks.is_empty() && open_proposals.is_empty() {
         return Ok(SupersessionPlan::default());
     }
-    // after your message: only what you are there for now (in a group, what you said is about it)
-    let mut there = std::collections::HashMap::new();
+    let mut engagement: HashMap<String, Option<Engaged>> = HashMap::new();
     let mut closes = |r: &mut _, src: &str| -> ChannelResult<bool> {
         let Answering::YouThere { now, .. } = &what else {
             return Ok(true);
         };
-        if let Some(v) = there.get(src) {
-            return Ok(*v);
-        }
-        let v = owner_engaged(r, ws, src, *now)?.is_some();
-        there.insert(src.to_string(), v);
-        Ok(v)
+        Ok(cached_owner_engaged(r, ws, src, *now, &mut engagement)?.is_some())
     };
     let mut planned_drafts = Vec::new();
     for row in drafts {
@@ -736,28 +843,137 @@ pub fn plan_supersede(
             planned_asks.push(row);
         }
     }
+    let mut planned_proposals = Vec::new();
+    for row in open_proposals {
+        if row.status != ProposalStatus::Open
+            || row.item_id.is_some()
+            || row.candidate.chat_origin.is_some()
+        {
+            continue;
+        }
+        let source_messages = proposal_source_messages(&row.candidate.links);
+        if source_messages.is_empty() {
+            continue;
+        }
+        let mut src_ats = Vec::with_capacity(source_messages.len());
+        let mut valid_sources = true;
+        for src in &source_messages {
+            let Some((s, msg_space, _)) = said(r, ws, src)? else {
+                valid_sources = false;
+                break;
+            };
+            if msg_space != space || s.owner {
+                valid_sources = false;
+                break;
+            }
+            src_ats.push((src.clone(), s.at));
+        }
+        if !valid_sources {
+            continue;
+        }
+        let Some(decision) = steve_store::DecisionRows(r).get(&row.decision_id)? else {
+            continue;
+        };
+        if decision.workspace_id != ws
+            || decision.status != DecisionStatus::Open
+            || decision.subject_type != ITEM_PROPOSAL_SUBJECT_TYPE
+            || decision.item_id.is_some()
+        {
+            continue;
+        }
+        let reason = match &what {
+            Answering::YouThere { before, now } => {
+                if !src_ats.iter().any(|(_, at)| *at < *before) {
+                    continue;
+                }
+                let mut any_replied = false;
+                let mut all_covered = true;
+                for (src, _) in &src_ats {
+                    match owner_handled_proposal_source_with_cache(
+                        r,
+                        ws,
+                        src,
+                        *now,
+                        &mut engagement,
+                    )? {
+                        Some(REASON_REPLIED) => any_replied = true,
+                        Some(_) => {}
+                        None => {
+                            all_covered = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_covered {
+                    continue;
+                }
+                if any_replied {
+                    REASON_REPLIED
+                } else {
+                    REASON_REACTED
+                }
+            }
+            Answering::ReactedMessages { ids, now } => {
+                let mut touched_by_reaction = false;
+                let mut all_covered = true;
+                for (src, _) in &src_ats {
+                    let in_reacted_ids = ids.iter().any(|id| id == src)
+                        || merged_into(r, src)?
+                            .is_some_and(|into| ids.iter().any(|id| id == &into));
+                    if in_reacted_ids {
+                        touched_by_reaction = true;
+                        continue;
+                    }
+                    if owner_handled_proposal_source_with_cache(r, ws, src, *now, &mut engagement)?
+                        .is_none()
+                    {
+                        all_covered = false;
+                        break;
+                    }
+                }
+                if !touched_by_reaction || !all_covered {
+                    continue;
+                }
+                REASON_REACTED
+            }
+            Answering::Messages(_) | Answering::All => continue,
+        };
+        planned_proposals.push(PendingProposal {
+            proposal_id: row.id,
+            decision_id: row.decision_id,
+            path: row.path,
+            first_at: row.first_at,
+            last_at: row.last_at,
+            total_count: row.total_count,
+            reason,
+            source_messages,
+        });
+    }
     Ok(SupersessionPlan {
         drafts: planned_drafts,
         asks: planned_asks,
+        proposals: planned_proposals,
     })
 }
 
-/// Counts of drafts discarded and hand-off/approval decisions closed by [`apply_supersede`].
+/// Counts of drafts discarded, hand-off/approval/proposal decisions closed by [`apply_supersede`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AppliedSupersession {
     pub discarded: usize,
     pub closed: usize,
+    pub proposals_closed: usize,
 }
 
 impl AppliedSupersession {
     pub fn any(self) -> bool {
-        self.discarded > 0 || self.closed > 0
+        self.discarded > 0 || self.closed > 0 || self.proposals_closed > 0
     }
 }
 
-/// Write phase of supersession: discards planned drafts and expires planned hand-off cards inside
-/// an active write transaction. Every target is re-checked atomically (`delivery::transition` /
-/// [`settle`]) so concurrent state changes between [`plan_supersede`] and this write stay safe.
+/// Write phase of supersession: discards planned drafts and closes planned hand-off and
+/// `item_proposal` cards inside an active write transaction. Every target is re-checked atomically
+/// (`delivery::transition`, `item_proposals` state/fold identity, and [`DecisionRows::apply`]) so
+/// concurrent state changes between [`plan_supersede`] and this write stay safe.
 pub fn apply_supersede(
     tx: &mut W<'_>,
     ws: &str,
@@ -809,6 +1025,96 @@ pub fn apply_supersede(
             )?;
             steve_store::channel_message_repo::emit(tx, ws, space, src);
         }
+    }
+    let mut settled_proposals: Vec<(ItemIntakePath, i64)> = Vec::new();
+    for prop in &plan.proposals {
+        let Some(current) = steve_store::item_proposal_repo::get(tx, ws, &prop.proposal_id)? else {
+            continue;
+        };
+        if current.status != ProposalStatus::Open
+            || current.item_id.is_some()
+            || current.decision_id != prop.decision_id
+            || current.last_at != prop.last_at
+            || current.total_count != prop.total_count
+        {
+            continue;
+        }
+        let Some(decision) = steve_store::DecisionRows(tx).get(&prop.decision_id)? else {
+            continue;
+        };
+        if decision.workspace_id != ws
+            || decision.status != DecisionStatus::Open
+            || decision.subject_type != ITEM_PROPOSAL_SUBJECT_TYPE
+            || decision.item_id.is_some()
+        {
+            continue;
+        }
+        let prop_why = if prop.reason == REASON_REACTED {
+            BY_REACTED
+        } else {
+            why
+        };
+        let result = json!({
+            "reason": prop.reason,
+            "superseded": prop_why,
+            "by": by,
+        });
+        if !steve_store::DecisionRows(tx).apply(
+            &decision,
+            DecisionChange::Supersede,
+            &result,
+            None,
+        )? {
+            continue;
+        }
+        if !steve_store::item_proposal_repo::mark_status(
+            tx,
+            ws,
+            &prop.proposal_id,
+            ProposalStatus::Superseded,
+        )? {
+            return Err(StoreError::Rejected(format!(
+                "item_proposal {} state changed during supersession",
+                prop.proposal_id
+            ))
+            .into());
+        }
+        applied.closed += 1;
+        applied.proposals_closed += 1;
+        steve_store::audit_repo::record(
+            tx,
+            ws,
+            "steve",
+            "item_proposal.superseded",
+            &prop.proposal_id,
+            &json!({
+                "why": prop_why,
+                "reason": prop.reason,
+                "by": by,
+                "decision": prop.decision_id,
+                "space": space,
+                "messages": prop.source_messages,
+            }),
+        )?;
+        for src in &prop.source_messages {
+            steve_store::channel_message_repo::emit(tx, ws, space, src);
+        }
+        settled_proposals.push((current.path, current.first_at));
+    }
+    if !settled_proposals.is_empty() {
+        let open_count = steve_store::item_proposal_repo::count_open(tx, ws)?;
+        let now = steve_store::now();
+        for (path, first_at) in settled_proposals {
+            metrics::counter!(
+                "steve_item_proposal_settled_total",
+                "path" => path.as_str(),
+                "choice" => ItemProposalSettledChoice::Superseded.as_str(),
+            )
+            .increment(1);
+            metrics::histogram!("steve_item_proposal_age_seconds")
+                .record(((now - first_at).max(0) as f64) / 1000.0);
+        }
+        metrics::gauge!("steve_item_proposals_open").set(open_count as f64);
     }
     Ok(applied)
 }

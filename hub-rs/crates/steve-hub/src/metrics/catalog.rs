@@ -2007,6 +2007,28 @@ pub(super) const METRICS: &[MetricSpec] = &[
     ),
     MetricSpec::gauge("steve_process_threads", Count, "Threads."),
     MetricSpec::histogram(
+        "steve_profile_facts_compute_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of deterministic per-member private profile fact computation.",
+    ),
+    MetricSpec::counter(
+        "steve_profile_field_updates_total",
+        Count,
+        "Private profile field updates across sync, compute, synthesis, and owner edits. Labels: class (deterministic, computed, synthesized, derived, owner_written), writer (directory_sync, compute_job, synthesis, owner).",
+    ),
+    MetricSpec::histogram(
+        "steve_profile_header_chars",
+        Count,
+        Buckets::Count,
+        "Character length of the deterministic owner profile header injected into Bot prompts.",
+    ),
+    MetricSpec::counter(
+        "steve_profile_owner_overrides_total",
+        Count,
+        "Owner-explicit overrides written over deterministic or computed private profile fields.",
+    ),
+    MetricSpec::histogram(
         "steve_project_access_check_seconds",
         Seconds,
         Buckets::Default,

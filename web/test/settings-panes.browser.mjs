@@ -216,6 +216,32 @@ try {
       if (p === "/api/shell") return
       if (p === "/api/me") return json({ user: { id: "usr_1", name: "Morgan", login: "morgan", email: "me@example.com", role: "owner" } })
       if (p === "/api/contacts/me") return json({ id: "me1", name: "Morgan", is_me: true, kind: "real", aliases: [], rels: ["me"], tags: [], org: null, avatar: null, note: "", status: "active", visibility: "private", profile: { checked: 1, next_check: null, source: null, fields: {} }, jobs: [], attrs: [], teams: [], merges: [], reports_to: [] })
+      if (p === "/api/me/profile") {
+        return json({
+          user_id: "usr_1",
+          has_directory_plugin: false,
+          name: { value: "Morgan", directory_value: null, origin: null, overridden: false, source_label: null, updated_at: null },
+          title: { value: null, directory_value: null, origin: null, overridden: false, source_label: null, updated_at: null },
+          department: { chain: [], directory_chain: [], origin: null, overridden: false, source_label: null, updated_at: null },
+          manager: { value: null, directory_value: null, origin: null, overridden: false, source_label: null, updated_at: null },
+          work_location: { value: null, directory_value: null, origin: null, overridden: false, directory_provides_location: false, source_label: null, updated_at: null },
+          timezone: { iana: "UTC", configured: false, local_time: "12:00" },
+          online_hours: { status: "not_enough_data", windows: null, origin: null, overridden: false, sample_days: 0, min_active_days: 10, window_days: 28, computed_at: null },
+          languages: { shares: [], origin: null, overridden: false, sample_days: 0, computed_at: null },
+          who_i_am: [],
+          how_i_communicate: [],
+          rules: [],
+          can_edit_memory: true,
+          current_focus: [],
+          recent_results: { items: [], computed_at: null, window_days: 28 },
+          help_with: [],
+          interests: [],
+          data_sources: [],
+          prompt_header_preview: null,
+          prompt_header_chars: 0,
+          prompt_header_max_chars: 300,
+        })
+      }
       if (p === "/api/vault/status") return json({ initialized: true, keychain: "ok", kek_version: 1, rotating: false, passkeys: 1 })
       if (p === "/api/passkeys") return json([{ id: "pk_1", name: "Touch ID", rp_id: "localhost", created: now }])
       if (p === "/api/vault/items") return json([vaultItem])

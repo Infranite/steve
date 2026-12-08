@@ -7187,6 +7187,7 @@ async fn m2_abort_during_configure_capabilities_rolls_back_driver() {
         supports_department_members: false,
         supports_search: false,
         provides_reporting_line: false,
+        provides_work_location: false,
         max_page_limit: 50,
     });
     fake_a.set_capabilities(caps);
