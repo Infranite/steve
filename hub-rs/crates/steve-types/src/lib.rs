@@ -25,7 +25,7 @@
 mod item_delivery;
 pub use item_delivery::{
     ClosePolicy, CloseRequest, DeliveryBaseline, DeliveryProof, DeliveryRef, DeliveryVersion,
-    PullProof,
+    PullProof, UNPUSHED_COMMITS, UnpushedCommitsChoice,
 };
 pub mod attention;
 pub mod auto_output;

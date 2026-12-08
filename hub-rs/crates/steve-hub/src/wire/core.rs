@@ -144,6 +144,10 @@ fn cerr(e: CoreError) -> BackendError {
             status: 403,
             message: steve_i18n::t!("hub.release.maintainer_workflow_required"),
         },
+        CoreError::DelegatedRedLineBlocked { rule_code, reason } => BackendError {
+            status: 400,
+            message: format!("delegated approval red-line blocked ({rule_code}): {reason}"),
+        },
         CoreError::Handoff(error) => BackendError {
             status: error.http_status(),
             message: handoff_error_text(error),
@@ -1585,6 +1589,14 @@ impl CoreDomain {
 
     pub async fn disk_report(&self) -> BResult<Value> {
         let r = self.core.disk_report_async().await.map_err(cerr)?;
+        serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
+    }
+    pub async fn closed_unsubmitted_report(&self) -> BResult<Value> {
+        let r = self
+            .core
+            .closed_unsubmitted_report_async()
+            .await
+            .map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
     }
     pub async fn reclaim_workspaces(&self) -> BResult<Value> {

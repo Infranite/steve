@@ -122,6 +122,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Latency of GET /api/me/attention/since.",
     ),
     MetricSpec::counter(
+        "steve_auto_accept_blocked_total",
+        Count,
+        "Automatic acceptances blocked or converted to manual review by deterministic branch/PR verification. Labels: reason (unpushed_without_pr, unpushed_ahead_of_pr, verification_unavailable).",
+    ),
+    MetricSpec::counter(
         "steve_auto_output_total",
         Count,
         "Typed automated outputs persisted into auto_outputs. Labels: producer, audience, ask, severity.",
@@ -627,6 +632,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_v2_write_gate_total",
         Count,
         "Unified fail-closed channel.v2 outbound write gate evaluations. Labels: path, result.",
+    ),
+    MetricSpec::counter(
+        "steve_closed_unsubmitted_scan_items_total",
+        Count,
+        "Closed items flagged by unsubmitted inventory scans. Labels: kind (unpushed_branch, dirty_worktree, both).",
+    ),
+    MetricSpec::histogram(
+        "steve_closed_unsubmitted_scan_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of closed-item unpushed/dirty workspace inventory scans.",
     ),
     MetricSpec::counter(
         "steve_connection_upstream_revoke_total",
