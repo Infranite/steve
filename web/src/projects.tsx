@@ -40,13 +40,20 @@ import { useT } from "@/i18n"
 
 export const projectIcon = (kind: string) => (kind === "git" ? FolderGit2Icon : FolderIcon)
 
+const MAX_PROJECT_ARTIFACT_PATHS = 32
+const MAX_ARTIFACT_PATH_LEN = 128
+
 function validateBuildArtifactPath(raw: string, t: ReturnType<typeof useT>): true | string {
   const s = raw.trim().replace(/\/+$/, "")
-  if (!s) return t("pages:projects.artifactPathInvalid")
-  if (s.startsWith("/") || s.includes("\\")) return t("pages:projects.artifactPathInvalid")
-  const parts = s.split("/").filter(Boolean)
-  if (parts.some((seg) => seg === "." || seg === "..")) return t("pages:projects.artifactPathInvalid")
-  if (parts[0] === ".git" || parts[0] === "outputs" || (parts[0] === ".steve" && parts[1] === "outputs")) {
+  if (!s || s.length > MAX_ARTIFACT_PATH_LEN) return t("pages:projects.artifactPathInvalid")
+  if (s.startsWith("/") || s.includes("\\") || s.length >= 2 && s[1] === ":" || /[\u0000-\u001f\u007f]/.test(s)) {
+    return t("pages:projects.artifactPathInvalid")
+  }
+  const parts = s.split("/")
+  if (parts.some((seg) => !seg || seg === "." || seg === "..")) return t("pages:projects.artifactPathInvalid")
+  if (parts.some((seg) => seg.toLowerCase() === ".git")) return t("pages:projects.artifactPathReserved")
+  const first = parts[0].toLowerCase()
+  if (first === "outputs" || first === ".steve") {
     return t("pages:projects.artifactPathReserved")
   }
   return true
@@ -127,7 +134,7 @@ export function ProjectView({ id }: { id: string }) {
       <div className="mb-8"><Segmented value={tab} onChange={setTab} label={p.name} options={[["overview", t("pages:projects.tabOverview")], ["settings", t("pages:projects.settings")]] as const} /></div>
       {tab === "overview"
         ? <Overview p={p} gh={gh} ghError={ghError} onSettings={() => setTab("settings")} />
-        : <Settings p={p} gh={gh} ghError={ghError} onGh={setGh} />}
+        : <Settings key={p.id} p={p} gh={gh} ghError={ghError} onGh={setGh} />}
     </Page>
   )
 }
@@ -439,12 +446,38 @@ function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => v
   const wsOwner = isWorkspaceOwner()
   const repo = gh ? projectRepo(gh, p.id) : undefined
   const [n, setN] = useState(p.name), [d, setD] = useState(p.description), [artifacts, setArtifacts] = useState<string[]>(p.build_artifact_paths ?? [])
+  const [artifactSaving, setArtifactSaving] = useState(false)
+  const [artifactErr, setArtifactErr] = useState("")
   const skills = useHubQuery(["caps", "skills"], () => capsApi.skills.list(), { events: ["bot"], debounceMs: 300 })
   const [branch, setBranch] = useState(p.default_branch ?? "")
   const [branchSaving, setBranchSaving] = useState(false)
   const [branchErr, setBranchErr] = useState("")
-  useEffect(() => { setN(p.name); setD(p.description); setArtifacts(p.build_artifact_paths ?? []) }, [p.updated])
+  useEffect(() => {
+    setN(p.name)
+    setD(p.description)
+    setArtifacts(p.build_artifact_paths ?? [])
+    setArtifactErr("")
+  }, [p.id, p.updated])
   useEffect(() => { setBranch(p.default_branch ?? ""); setBranchErr("") }, [p.id, p.default_branch])
+  const saveArtifacts = async (tags: string[]) => {
+    const prev = artifacts
+    setArtifacts(tags)
+    setArtifactSaving(true)
+    setArtifactErr("")
+    try {
+      const updated = await api.patchProject(p.id, { build_artifact_paths: tags })
+      setArtifacts(updated.build_artifact_paths ?? tags)
+      await refresh()
+      toast(t("common:state.saved"))
+    } catch (e) {
+      setArtifacts(prev)
+      const message = errMsg(e)
+      setArtifactErr(message)
+      toast(message)
+    } finally {
+      setArtifactSaving(false)
+    }
+  }
   const dirty = n.trim() !== p.name || d.trim() !== p.description
   const skillOpts = [
     { value: "__none__", label: t("pages:projects.reviewSkillNone") },
@@ -558,8 +591,12 @@ function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => v
         </Panel>
         <div className="mt-4 px-1" data-proj-artifact-paths>
           <TagInput
+            key={`artifact-paths:${p.id}`}
             value={artifacts}
-            onChange={(tags) => { setArtifacts(tags); patchProject(p.id, { build_artifact_paths: tags }) }}
+            onChange={(tags) => { void saveArtifacts(tags) }}
+            disabled={!st.owner || artifactSaving}
+            max={MAX_PROJECT_ARTIFACT_PATHS}
+            error={artifactErr || undefined}
             label={t("pages:projects.artifactPaths")}
             hint={t("pages:projects.artifactPathsSub")}
             placeholder={t("pages:projects.artifactPathsPh")}
@@ -768,6 +805,7 @@ export function NewProjectDialog() {
             <TagInput
               value={artifacts}
               onChange={setArtifacts}
+              max={MAX_PROJECT_ARTIFACT_PATHS}
               label={t("pages:projects.artifactPaths")}
               hint={t("pages:projects.artifactPathsSub")}
               placeholder={t("pages:projects.artifactPathsPh")}

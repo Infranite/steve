@@ -1941,12 +1941,37 @@ pub async fn git_diff(
 }
 
 /// Reclaim build artifacts inside one item's worktree and/or scratch directory while keeping source and deliverables.
+#[allow(clippy::result_large_err)]
 pub async fn reclaim_artifacts(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
     Path(id): Path<String>,
 ) -> ApiResult {
     own_item(&st, &c.ws, &id).await?;
+    if steve_store::base::Viewer::bare(&c.ws, &c.me).is_service() {
+        return Err(ApiError::Json(
+            403,
+            steve_i18n::t!("hub.item.reclaim_owner_only"),
+        ));
+    }
+    let (ws, me) = (c.ws.clone(), c.me.clone());
+    let allowed = st
+        .read(move |r| {
+            r.0.read(|tx| {
+                Ok::<_, steve_store::StoreError>(
+                    steve_store::Members::new(tx).is_owner(&ws, &me)?
+                        || super::is_hub_admin_in_db(tx, &me)?,
+                )
+            })
+            .map_err(|e| ApiError::internal(e.to_string()))
+        })
+        .await?;
+    if !allowed {
+        return Err(ApiError::Json(
+            403,
+            steve_i18n::t!("hub.item.reclaim_owner_only"),
+        ));
+    }
     ok(st.domain.reclaim_item_artifacts(&id, &c.me).await?)
 }
 

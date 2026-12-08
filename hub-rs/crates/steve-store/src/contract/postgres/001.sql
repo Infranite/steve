@@ -509,7 +509,8 @@ CREATE TABLE projects (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
     review_skill_id TEXT,
-    pre_merge_checks TEXT NOT NULL DEFAULT '[]'
+    pre_merge_checks TEXT NOT NULL DEFAULT '[]',
+    build_artifact_paths TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE change_request_states (

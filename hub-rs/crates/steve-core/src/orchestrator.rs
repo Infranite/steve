@@ -1436,16 +1436,30 @@ impl Core {
                     .collect(),
                 _ => vec![],
             };
-            let reclaimed = self.reclaim_workspaces_as(
-                crate::workspace::ReclaimTrigger::AlertCard,
-                actor,
-                (!item_ids.is_empty()).then_some(item_ids.as_slice()),
-                false,
-            )?;
+            // Never fall back to an unscoped instance-wide reclaim when `items` is empty, and
+            // always scope targeted reclaim strictly to this decision's `workspace_id`.
+            let (freed_bytes, removed_count) = if item_ids.is_empty() {
+                (0_u64, 0_usize)
+            } else {
+                let reclaimed = self.reclaim_workspaces_as(
+                    crate::workspace::ReclaimTrigger::AlertCard,
+                    actor,
+                    Some(&d.workspace_id),
+                    Some(item_ids.as_slice()),
+                    false,
+                )?;
+                if reclaimed.skipped {
+                    return Err(CoreError::Status(
+                        409,
+                        steve_i18n::t!("core.workspace.reclaim_in_progress"),
+                    ));
+                }
+                (reclaimed.freed_bytes(), reclaimed.removed.len())
+            };
             json!({
                 "choice": "reclaim_all",
-                "freed_bytes": reclaimed.freed_bytes(),
-                "removed_count": reclaimed.removed.len(),
+                "freed_bytes": freed_bytes,
+                "removed_count": removed_count,
                 "text": text,
             })
         } else {
@@ -1467,7 +1481,7 @@ impl Core {
                         "disk_low reclaim completed before decision changed concurrently"
                     );
                 }
-                msg(steve_i18n::t!("core.decision.handled"))
+                CoreError::Status(409, steve_i18n::t!("core.decision.handled"))
             })?;
         let cx = steve_modules::decisions::DecisionCx {
             ws: &current.workspace_id,
@@ -1487,7 +1501,7 @@ impl Core {
             )
         })?;
         db.decision(&d.id)?
-            .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))
+            .ok_or_else(|| CoreError::Status(409, steve_i18n::t!("core.decision.handled")))
     }
     pub fn undo_decision(&self, id: &str, actor: &str) -> Result<Decision> {
         let d = self
@@ -2008,6 +2022,12 @@ impl Core {
             }
         }
         if !plan.local_reclaimable {
+            if let Some(scratch_target) = plan.scratch_target.clone() {
+                let resp = self.reclaim_single_closed(None, Some(scratch_target))?;
+                return self
+                    .tx()
+                    .apply_tidy_scratch_only_response(item_id, &plan, &resp);
+            }
             return Ok(crate::worktrees::TidyOutcome::Noop);
         }
 
@@ -2120,6 +2140,19 @@ impl Core {
             plan
         };
         if !plan.local_reclaimable {
+            if let Some(scratch_target) = plan.scratch_target.clone() {
+                let resp = self
+                    .reclaim_single_closed_async(None, Some(scratch_target))
+                    .await?;
+                let this = self.clone();
+                let item_owned = item_id.to_string();
+                return tokio::task::spawn_blocking(steve_i18n::carry(move || {
+                    this.tx()
+                        .apply_tidy_scratch_only_response(&item_owned, &plan, &resp)
+                }))
+                .await
+                .map_err(|e| CoreError::Msg(format!("tidy_branch scratch apply task: {e}")))?;
+            }
             return Ok(crate::worktrees::TidyOutcome::Noop);
         }
 
@@ -5728,15 +5761,16 @@ impl Tx<'_> {
         if !i.is_closed() {
             return Ok(TidyPrep::Immediate(TidyOutcome::Noop));
         }
+        // Shared review checkouts keep their working copy directory (`local_reclaimable = false`),
+        // but preserve `backend_id` so Node `remove(review: true)` still detaches (when on the
+        // item's branch) and deletes the merged review branch.
         let local_id = self
             .item_worktree_identity(&i)?
             .filter(|id| !self.is_review_checkout(&id.cwd));
         let local_reclaimable = local_id.as_ref().is_some_and(|id| {
             self.under_worktrees(&id.cwd) && (i.project_id.is_none() || !id.repo.is_empty())
         });
-        let backend_id = self
-            .backend_tidy_identity(&i)?
-            .filter(|id| !self.is_review_checkout(&id.cwd));
+        let backend_id = self.backend_tidy_identity(&i)?;
         let ss = self.db().sessions_of_item(item_id)?;
         let remote_only_sessions = !ss.is_empty()
             && self.db().store().read(|r| {
@@ -5748,7 +5782,9 @@ impl Tx<'_> {
                 }
                 Ok(true)
             })?;
-        let has_local_scratch = !remote_only_sessions
+        let had_local_execution = i.cwd.as_deref().is_some_and(|c| !c.is_empty()) || !ss.is_empty();
+        let has_local_scratch = had_local_execution
+            && !remote_only_sessions
             && (i.project_id.is_none()
                 || !self.local_project_repo(i.project_id.as_deref())?.is_empty()
                 || i.cwd.as_deref().is_some_and(|c| self.under_root(c)));

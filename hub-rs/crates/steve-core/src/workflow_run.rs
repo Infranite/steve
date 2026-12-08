@@ -2937,13 +2937,11 @@ impl Tx<'_> {
                         .as_ref()
                         .map(serde_json::to_string)
                         .transpose()?;
-                    let mutex_key = options.mutex_key.as_deref().or_else(|| {
-                        if options.is_review() {
-                            review_mutex_key.as_deref()
-                        } else {
-                            None
-                        }
-                    });
+                    let mutex_key = if options.is_review() {
+                        review_mutex_key.as_deref().or(options.mutex_key.as_deref())
+                    } else {
+                        options.mutex_key.as_deref()
+                    };
                     repo.ensure_call(&NewWfCall {
                         run_id: &run.id,
                         workspace_id: &run.workspace_id,

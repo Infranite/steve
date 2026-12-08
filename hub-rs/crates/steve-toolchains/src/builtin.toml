@@ -25,7 +25,7 @@ detect = ["Cargo.toml"]
 key = ["Cargo.lock", "rust-toolchain", "rust-toolchain.toml"]
 lockfiles = ["Cargo.lock"]
 dirs = [
-  { name = "target", scope = "seed", env = "CARGO_TARGET_DIR", value = "{item}/target", default_in_tree = "target", reclaimable = true },
+  { name = "target", scope = "seed", env = "CARGO_TARGET_DIR", value = "{item}/target", default_in_tree = "target", reclaimable = true, requires_marker = true },
 ]
 # lighter debug builds for agents, on by default (path model v2, decision 4)
 options = { light = { default = true, env = { CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "line-tables-only" } } }
@@ -128,7 +128,7 @@ id = "maven"
 detect = ["pom.xml"]
 key = ["pom.xml"]
 dirs = [
-  { name = "target", scope = "item", in_tree = "target", reclaimable = true },
+  { name = "target", scope = "item", in_tree = "target", reclaimable = true, requires_marker = true },
 ]
 
 [[toolchain]]
@@ -150,7 +150,7 @@ id = "cocoapods"
 detect = ["Podfile"]
 key = ["Podfile.lock"]
 dirs = [
-  { name = "pods", scope = "seed", in_tree = "Pods", reclaimable = true },
+  { name = "pods", scope = "seed", in_tree = "Pods", reclaimable = true, requires_marker = true },
 ]
 
 [[toolchain]]
@@ -199,7 +199,7 @@ detect = ["mix.exs"]
 key = ["mix.lock"]
 dirs = [
   { name = "build", scope = "seed", in_tree = "_build", reclaimable = true },
-  { name = "deps", scope = "seed", in_tree = "deps", reclaimable = true },
+  { name = "deps", scope = "seed", in_tree = "deps", reclaimable = true, requires_marker = true },
 ]
 
 [[toolchain]]

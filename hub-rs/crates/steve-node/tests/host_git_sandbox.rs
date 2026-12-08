@@ -2549,6 +2549,7 @@ async fn repo_access_check_does_not_mutate_git_working_tree_and_rejects_readonly
             display: "RW".into(),
             path: rw_root.clone(),
             access: RootAccess::ReadWrite,
+            category: None,
         }],
         PolicyCeiling::unlimited(),
     );

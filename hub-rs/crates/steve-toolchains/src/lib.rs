@@ -630,7 +630,13 @@ mod tests {
         for entry in cargo.directory_plan(Path::new("/w"), &at) {
             assert!(entry.path.is_ok(), "unexpected error: {:?}", entry.path);
         }
-        assert!(t.is_non_git_reclaimable("target", &[]));
+        assert!(!t.is_non_git_reclaimable("target", &[]));
+        assert!(t.is_non_git_reclaimable("target", &["Cargo.toml"]));
+        assert!(t.is_non_git_reclaimable("target", &["pom.xml"]));
+        assert!(!t.is_non_git_reclaimable("deps", &[]));
+        assert!(t.is_non_git_reclaimable("deps", &["mix.exs"]));
+        assert!(!t.is_non_git_reclaimable("Pods", &[]));
+        assert!(t.is_non_git_reclaimable("Pods", &["Podfile"]));
         assert!(t.is_non_git_reclaimable("node_modules", &[]));
         assert!(t.is_non_git_reclaimable(".venv", &[]));
         assert!(!t.is_non_git_reclaimable("build", &["README.md"]));

@@ -886,7 +886,8 @@ pub async fn patch_one(
     };
     let review_config_changed =
         !matches!(req.review_skill_id, Patch::Missing) || req.pre_merge_checks.is_some();
-    let owner_gated = release_action.is_some() || review_config_changed;
+    let artifact_paths_changed = req.build_artifact_paths.is_some();
+    let owner_gated = release_action.is_some() || review_config_changed || artifact_paths_changed;
     let (before, is_owner, has_live_local, is_hub_admin) = st
         .read(move |r| {
             let out: Result<_, BindingWriteError> = r.0.read(|tx| {
@@ -1003,7 +1004,7 @@ pub async fn patch_one(
     if let Some(paths) = req.build_artifact_paths {
         match steve_store::validate_build_artifact_paths(&paths) {
             Ok(cleaned) => {
-                p.insert("build_artifact_paths".into(), json!(cleaned));
+                patch.build_artifact_paths = Some(cleaned);
             }
             Err(_) => bad.push("build_artifact_paths".into()),
         }
@@ -1223,7 +1224,10 @@ pub async fn patch_one(
                         )
                         .into());
                     }
-                    if owner_gated && !steve_store::approval::release_owner(tx, &c.ws, &c.me)? {
+                    if owner_gated
+                        && (!steve_store::approval::release_owner(tx, &c.ws, &c.me)?
+                            || !super::is_hub_admin_in_db(tx, &c.me)?)
+                    {
                         if let Some(action) = release_action {
                             record_release_config_metric(action, "forbidden");
                         }

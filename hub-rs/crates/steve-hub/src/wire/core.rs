@@ -1624,7 +1624,7 @@ impl CoreDomain {
         // reconciles `disk_low` alerts periodically).
         let r = self
             .core
-            .reclaim_workspaces_as_async(trigger, actor, None, false)
+            .reclaim_workspaces_as_async(trigger, actor, None, None, false)
             .await
             .map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
@@ -1636,6 +1636,12 @@ impl CoreDomain {
             .await
             .map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
+    }
+    pub async fn sync_disk_alert_decision(&self) -> BResult<()> {
+        self.core
+            .sync_disk_alert_decision_async()
+            .await
+            .map_err(cerr)
     }
     pub fn item_disk_usage(&self, id: &str) -> Option<steve_core::ItemDiskUsage> {
         self.core.item_disk_usage(id)

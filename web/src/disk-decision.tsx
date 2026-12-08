@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { decisionView } from "@/data/sync"
 import { useT } from "@/i18n"
 import { fmtBytes } from "@/stats/format"
-import type { Wait } from "@/store"
+import { st, type Wait } from "@/store"
 
 /** Body for `disk_low` decisions: shows the low-space volume, per-item reclaimable build artifacts, and one-click cleanup. */
 export function DiskLowDecisionBody({
@@ -93,10 +93,12 @@ export function DiskLowDecisionBody({
     </div>
     {foot(
       <div className="flex w-full flex-wrap items-center justify-between gap-2">
-        <a href="#/settings/storage" className="type-footnote text-muted-foreground hover:text-foreground hover:underline">
-          {t("views:decision.diskLowOpenSettings")}
-        </a>
-        <div className="flex flex-wrap gap-2">
+        {st.owner && (
+          <a href="#/settings/storage" className="type-footnote text-muted-foreground hover:text-foreground hover:underline">
+            {t("views:decision.diskLowOpenSettings")}
+          </a>
+        )}
+        <div className="ml-auto flex flex-wrap gap-2">
           <Button size="sm" variant="outline" disabled={busy} data-disk-low-later onClick={() => void act("later")}>
             {t("views:decision.diskLowLater")}
           </Button>

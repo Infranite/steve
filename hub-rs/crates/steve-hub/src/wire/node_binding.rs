@@ -7,8 +7,14 @@ use std::path::{Path, PathBuf};
 use steve_node_api::*;
 use steve_store::{Store, StoreError};
 
-fn lexical_repo_bucket(repo_path: &str) -> String {
-    let h = hex::encode(sha2::Sha256::digest(repo_path.as_bytes()));
+fn lexical_review_bucket(workspace_id: &str, project_id: &str, repo_path: &str) -> String {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(workspace_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(project_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(repo_path.trim_end_matches('/').as_bytes());
+    let h = hex::encode(hasher.finalize());
     h[..16].to_string()
 }
 
@@ -244,7 +250,7 @@ pub fn plan(
                     let rel_path = if is_review {
                         format!(
                             "{REVIEW_WORKTREES_SUBDIR}/{}/checkout",
-                            lexical_repo_bucket(local_path)
+                            lexical_review_bucket(&s.workspace_id, pid, local_path)
                         )
                     } else {
                         item.id.clone()
@@ -345,7 +351,7 @@ fn item_worktree(
         .read(|r| steve_store::WorkflowRuns(r).is_review_item(&item.id))
         .unwrap_or(false);
     let (expected_cwd, rel_str) = if is_review {
-        let bucket = lexical_repo_bucket(local_path);
+        let bucket = lexical_review_bucket(workspace, pid, local_path);
         (
             worktrees
                 .join(REVIEW_WORKTREES_SUBDIR)
@@ -914,9 +920,19 @@ mod tests {
             .unwrap();
 
         let b1 = binding_with(&h.store, "s1", None, &|_| true, Some(&worktrees)).unwrap();
+        assert_ne!(
+            lexical_review_bucket("default", "p1", project.to_str().unwrap()),
+            lexical_review_bucket("other-ws", "p1", project.to_str().unwrap()),
+            "different workspaces must never share a review checkout bucket"
+        );
+        assert_ne!(
+            lexical_review_bucket("default", "p1", project.to_str().unwrap()),
+            lexical_review_bucket("default", "p2", project.to_str().unwrap()),
+            "different projects must never share a review checkout bucket"
+        );
         let expected_rel = format!(
             "{REVIEW_WORKTREES_SUBDIR}/{}/checkout",
-            lexical_repo_bucket(project.to_str().unwrap())
+            lexical_review_bucket("default", "p1", project.to_str().unwrap())
         );
         assert!(
             matches!(

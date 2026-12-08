@@ -1787,6 +1787,7 @@ fn backfill_closed_artifacts_reclaims_once_keeps_outputs_and_retries_when_node_u
     let closed_id = k.item("done", "收尾", Some(&p.id));
     let closed_sc = k.core.config().scratch.join(&closed_id);
     std::fs::create_dir_all(closed_sc.join("target/debug")).unwrap();
+    std::fs::write(closed_sc.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
     std::fs::write(closed_sc.join("target/debug/bin"), vec![9u8; 512 * 1024]).unwrap();
     std::fs::create_dir_all(closed_sc.join("custom-dist")).unwrap();
     std::fs::write(

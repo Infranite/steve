@@ -40,12 +40,28 @@ fn resolve_mount_point_from_mountinfo(
     let mut best_by_prefix: Option<(usize, String)> = None;
     let dir_str = dir.to_string_lossy();
     for line in data.lines() {
+        if line.is_empty() {
+            continue;
+        }
         let mut fields = line.split(' ');
-        let _id = fields.next()?;
-        let _parent = fields.next()?;
-        let dev = fields.next()?;
-        let _root = fields.next()?;
-        let mount = fields.next()?;
+        let Some(_id) = fields.next() else {
+            continue;
+        };
+        let Some(_parent) = fields.next() else {
+            continue;
+        };
+        let Some(dev) = fields.next() else {
+            continue;
+        };
+        let Some(_root) = fields.next() else {
+            continue;
+        };
+        let Some(mount) = fields.next() else {
+            continue;
+        };
+        if mount.is_empty() {
+            continue;
+        }
         let unescaped = mount.replace("\\040", " ").replace("\\011", "\t");
         if dev == target_dev
             && best_by_dev
@@ -54,7 +70,12 @@ fn resolve_mount_point_from_mountinfo(
         {
             best_by_dev = Some(unescaped.clone());
         }
-        if (unescaped == "/" || dir_str.starts_with(&unescaped))
+        let prefix_matches = unescaped == "/"
+            || dir_str == unescaped
+            || dir_str
+                .strip_prefix(&unescaped)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if prefix_matches
             && best_by_prefix
                 .as_ref()
                 .is_none_or(|(len, _)| unescaped.len() > *len)
@@ -155,5 +176,32 @@ mod tests {
         );
         assert_eq!(friendly_volume_name("/mnt/data"), "/mnt/data");
         assert_eq!(friendly_volume_name("/"), "/");
+    }
+
+    #[test]
+    fn mountinfo_parser_skips_blank_lines_and_enforces_slash_boundary() {
+        let data = "\n\
+10 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+short line\n\
+11 10 8:2 / /mnt/data rw - ext4 /dev/sdb1 rw\n\
+12 10 8:3 / /mnt/database rw - ext4 /dev/sdc1 rw\n";
+        assert_eq!(
+            resolve_mount_point_from_mountinfo(data, 99, 99, Path::new("/mnt/database/sub")),
+            Some("/mnt/database".into())
+        );
+        // `/mnt/data` must NOT match `/mnt/data2/file` when falling back to prefix match.
+        assert_eq!(
+            resolve_mount_point_from_mountinfo(data, 99, 99, Path::new("/mnt/data2/file")),
+            Some("/".into())
+        );
+        assert_eq!(
+            resolve_mount_point_from_mountinfo(data, 99, 99, Path::new("/mnt/data/file")),
+            Some("/mnt/data".into())
+        );
+        // Exact device match still works even after blank/short lines.
+        assert_eq!(
+            resolve_mount_point_from_mountinfo(data, 8, 2, Path::new("/anywhere")),
+            Some("/mnt/data".into())
+        );
     }
 }

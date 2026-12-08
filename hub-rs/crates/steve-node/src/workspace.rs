@@ -24,23 +24,43 @@ pub(crate) fn review_checkout_dir(worktrees_root: &Path, repo: &Path) -> PathBuf
         .join("checkout")
 }
 
-/// Returns the shared build directory sibling (`<worktrees>/.review/<repo_hash>/build`) when
-/// `checkout` is a shared review working copy.
-pub(crate) fn review_build_dir(checkout: &Path) -> Option<PathBuf> {
+/// Returns the shared build directory sibling (`<worktrees>/.review/<bucket>/build`) only when
+/// `checkout` is a real (non-symlink) shared review working copy inside one of `worktrees_roots`'s
+/// `.review` directories.
+pub(crate) fn review_build_dir(checkout: &Path, worktrees_roots: &[PathBuf]) -> Option<PathBuf> {
     if checkout.file_name().and_then(|n| n.to_str()) != Some("checkout") {
         return None;
     }
-    let bucket = checkout.parent()?;
-    let review_root = bucket.parent()?;
-    if review_root.file_name().and_then(|n| n.to_str()) == Some(REVIEW_WORKTREES_SUBDIR) {
-        Some(bucket.join("build"))
-    } else {
-        None
+    if std::fs::symlink_metadata(checkout).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
     }
+    let bucket = checkout.parent()?;
+    if std::fs::symlink_metadata(bucket).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let review_root = bucket.parent()?;
+    if review_root.file_name().and_then(|n| n.to_str()) != Some(REVIEW_WORKTREES_SUBDIR) {
+        return None;
+    }
+    if std::fs::symlink_metadata(review_root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let review_canon = review_root.canonicalize().ok();
+    let under_known_root = worktrees_roots.iter().any(|root| {
+        let expected = root.join(REVIEW_WORKTREES_SUBDIR);
+        if review_root == expected {
+            return true;
+        }
+        if let (Some(actual), Ok(exp_canon)) = (review_canon.as_ref(), expected.canonicalize()) {
+            return actual == &exp_canon;
+        }
+        false
+    });
+    under_known_root.then(|| bucket.join("build"))
 }
 
 /// Where a review checkout directory goes under `at`: allows missing intermediate directories
-/// (such as `.review/<repo_hash>/`) to be validated and created safely inside `at.root`.
+/// (such as `.review/<bucket>/`) to be validated and created safely inside `at.root`.
 pub(crate) fn target_with_parents(roots: &[Root], at: &RootPath) -> ApiResult<PathBuf> {
     let root_path = RootPath {
         root: at.root.clone(),
@@ -67,24 +87,38 @@ pub(crate) fn target_with_parents(roots: &[Root], at: &RootPath) -> ApiResult<Pa
                 continue;
             };
             cur = cur.join(seg);
-            if cur.exists() {
-                let real = cur
-                    .canonicalize()
-                    .map_err(|e| Error::new(Code::Invalid, e.to_string()))?;
-                if real != cur || !real.starts_with(&base) {
-                    return Err(Error::new(Code::Forbidden, "outside the root"));
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(Error::new(Code::Forbidden, "outside the root"));
+                    }
+                    let real = cur
+                        .canonicalize()
+                        .map_err(|e| Error::new(Code::Invalid, e.to_string()))?;
+                    if real != cur || !real.starts_with(&base) {
+                        return Err(Error::new(Code::Forbidden, "outside the root"));
+                    }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::new(Code::Invalid, e.to_string())),
             }
         }
     }
     let p = cur.join(name);
-    if p.exists() {
-        let real = p
-            .canonicalize()
-            .map_err(|e| Error::new(Code::Invalid, e.to_string()))?;
-        if real != p || !real.starts_with(&base) {
-            return Err(Error::new(Code::Forbidden, "outside the root"));
+    match std::fs::symlink_metadata(&p) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Error::new(Code::Forbidden, "outside the root"));
+            }
+            let real = p
+                .canonicalize()
+                .map_err(|e| Error::new(Code::Invalid, e.to_string()))?;
+            if real != p || !real.starts_with(&base) {
+                return Err(Error::new(Code::Forbidden, "outside the root"));
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::new(Code::Invalid, e.to_string())),
     }
     Ok(p)
 }
@@ -2084,7 +2118,61 @@ pub(crate) fn add_worktree_above(
     add_worktree(commands, repo, path, &actual_branch, base)
 }
 
-/// Prepares or reuses the single shared review working copy (`<worktrees>/.review/<repo_hash>/checkout`)
+/// Non-blocking exclusive lock guard held on `<bucket>/.review.lock` while switching a shared
+/// review checkout so concurrent cross-process prepare calls fail closed with [`Code::Busy`].
+struct ReviewBucketLock(std::fs::File);
+
+impl ReviewBucketLock {
+    fn try_acquire(checkout: &Path) -> ApiResult<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let Some(bucket) = checkout.parent() else {
+            return Err(Error::new(Code::Invalid, "review checkout missing parent"));
+        };
+        if std::fs::symlink_metadata(bucket).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(Error::new(Code::Forbidden, "review bucket is a symlink"));
+        }
+        std::fs::create_dir_all(bucket)
+            .map_err(|e| Error::new(Code::Invalid, format!("git worktree: {e}")))?;
+        let lock_path = bucket.join(".review.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&lock_path)
+            .map_err(|e| Error::new(Code::Invalid, format!("review lock: {e}")))?;
+        // SAFETY: `file` holds a valid open file descriptor until `Self` drops.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            {
+                return Err(Error::new(
+                    Code::Busy,
+                    format!(
+                        "shared review worktree {} is locked by another prepare operation",
+                        display(checkout)
+                    ),
+                ));
+            }
+            return Err(Error::new(Code::Invalid, format!("review lock: {err}")));
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ReviewBucketLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `self.0` is an open locked descriptor.
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// Prepares or reuses the single shared review working copy (`<worktrees>/.review/<bucket>/checkout`)
 /// so base and PR reviews switch branches in-place and share incremental build artifacts under full
 /// [`AuditedShadowGitDir`] confinement.
 pub(crate) fn prepare_review_worktree(
@@ -2096,12 +2184,19 @@ pub(crate) fn prepare_review_worktree(
     floor: Option<(u64, FreeBytes)>,
     max_worktrees: usize,
 ) -> ApiResult<String> {
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| Error::new(Code::Invalid, format!("git worktree: {e}")))?;
+    let _bucket_lock = ReviewBucketLock::try_acquire(path)?;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return add_worktree_above(commands, repo, path, branch, base, floor, max_worktrees);
         }
-        return add_worktree_above(commands, repo, path, branch, base, floor, max_worktrees);
+        Err(e) => return Err(Error::new(Code::Invalid, format!("git worktree: {e}"))),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(Error::new(
+                Code::Forbidden,
+                format!("{} is not a real directory", display(path)),
+            ));
+        }
+        Ok(_) => {}
     }
 
     let path_canon = path
@@ -2109,7 +2204,7 @@ pub(crate) fn prepare_review_worktree(
         .map_err(|e| Error::new(Code::Invalid, format!("git worktree: {e}")))?;
     let homes = commands.host_git_homes();
     let user_home = commands.user_home();
-    let (wt_root, _, wt_common) = resolve_audited_repo_dirs(&path_canon, homes, user_home)?;
+    let (wt_root, wt_gitdir, wt_common) = resolve_audited_repo_dirs(&path_canon, homes, user_home)?;
     let (_, _, repo_common) = resolve_audited_repo_dirs(repo, homes, user_home)?;
     if wt_common != repo_common || wt_root != path_canon {
         return Err(Error::new(
@@ -2118,6 +2213,25 @@ pub(crate) fn prepare_review_worktree(
                 "{} is not a review worktree of {}",
                 display(path),
                 display(repo)
+            ),
+        ));
+    }
+    if is_worktree_locked(&path_canon)
+        || std::fs::symlink_metadata(wt_gitdir.join("index.lock")).is_ok()
+    {
+        return Err(Error::new(
+            Code::Busy,
+            format!("shared review worktree {} is locked", display(path)),
+        ));
+    }
+    if crate::housekeeping::process_dirs()
+        .is_none_or(|procs| crate::housekeeping::in_use(&path_canon, &procs))
+    {
+        return Err(Error::new(
+            Code::Busy,
+            format!(
+                "shared review worktree {} is currently in use",
+                display(path)
             ),
         ));
     }
@@ -2226,18 +2340,29 @@ pub(crate) fn remove(
         }
         PrepareKind::Worktree { review: true, .. } => {
             let repo = repo.ok_or("no repository")?;
-            if path.exists()
-                && !keep_branch
-                && branch.is_some()
-                && commands
-                    .read_text(path, &["status", "--porcelain"])
-                    .is_ok_and(|s| s.is_empty())
+            let is_real_dir = std::fs::symlink_metadata(path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+            if let (false, Some(target_branch)) = (keep_branch, branch)
+                && is_real_dir
             {
-                let _ = checkout_on_shadow(
-                    commands,
-                    path,
-                    &["checkout", "--quiet", "--detach", "HEAD"],
-                );
+                let on_target_branch = commands
+                    .read_text(path, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .is_ok_and(|head| head.trim() == target_branch);
+                if on_target_branch {
+                    let idle = crate::housekeeping::process_dirs()
+                        .is_some_and(|procs| !crate::housekeeping::in_use(path, &procs));
+                    if idle
+                        && commands
+                            .read_text(path, &["status", "--porcelain"])
+                            .is_ok_and(|s| s.is_empty())
+                    {
+                        let _ = checkout_on_shadow(
+                            commands,
+                            path,
+                            &["checkout", "--quiet", "--detach", "HEAD"],
+                        );
+                    }
+                }
             }
             match (keep_branch, branch) {
                 (false, Some(b)) => Ok(commands
@@ -2257,30 +2382,38 @@ pub(crate) fn remove(
                 user_home,
                 roots: None,
             };
-            if path.exists() {
-                // Shed build artifacts before removing the worktree so even dirty/kept worktrees
-                // release multi-GB build directories immediately.
-                let trash = path
-                    .parent()
-                    .map(crate::housekeeping::trash_dir)
-                    .unwrap_or_else(|| crate::housekeeping::trash_dir(&commands.inner.cfg.home));
-                let item = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("worktree");
-                let _ = crate::housekeeping::reclaim_workspace_artifacts_in(
-                    &trash,
-                    item,
-                    path,
-                    &[],
-                    ctx,
-                );
-            }
-            match verify_and_remove_linked_worktree(repo, path, ctx, |_common| {
-                commands.worktree_prune(repo)
-            }) {
-                LinkedWorktreeRemoval::Absent | LinkedWorktreeRemoval::Removed => {}
-                LinkedWorktreeRemoval::Dirty(msg) | LinkedWorktreeRemoval::Failed(msg) => {
+            // Verify non-symlink, unlocked linked-worktree identity belonging to `repo` BEFORE
+            // touching any build artifact directory.
+            match verify_linked_worktree_identity(repo, path, ctx) {
+                Ok((wt_canon, repo_common)) => {
+                    let trash = path
+                        .parent()
+                        .map(crate::housekeeping::trash_dir)
+                        .unwrap_or_else(|| {
+                            crate::housekeeping::trash_dir(&commands.inner.cfg.home)
+                        });
+                    let item = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("worktree");
+                    let _ = crate::housekeeping::reclaim_workspace_artifacts_in(
+                        &trash,
+                        item,
+                        &wt_canon,
+                        &[],
+                        ctx,
+                    );
+                    match remove_verified_linked_worktree(&wt_canon, repo_common, ctx, |_common| {
+                        commands.worktree_prune(repo)
+                    }) {
+                        LinkedWorktreeRemoval::Absent | LinkedWorktreeRemoval::Removed => {}
+                        LinkedWorktreeRemoval::Dirty(msg) | LinkedWorktreeRemoval::Failed(msg) => {
+                            return Err(msg);
+                        }
+                    }
+                }
+                Err(LinkedWorktreeRemoval::Absent | LinkedWorktreeRemoval::Removed) => {}
+                Err(LinkedWorktreeRemoval::Dirty(msg) | LinkedWorktreeRemoval::Failed(msg)) => {
                     return Err(msg);
                 }
             }
@@ -3157,6 +3290,115 @@ pub(crate) enum LinkedWorktreeRemoval {
     Failed(String),
 }
 
+/// Verifies that `worktree` is an existing, non-symlink, unlocked linked worktree belonging to
+/// `repo` (never the main repository checkout, another repo, or a protected directory), returning
+/// `(wt_canon, repo_common)`. Callers run this BEFORE reclaiming artifacts so invalid targets are
+/// never modified.
+pub(crate) fn verify_linked_worktree_identity(
+    repo: &Path,
+    worktree: &Path,
+    ctx: HostGitContext<'_>,
+) -> std::result::Result<(PathBuf, PathBuf), LinkedWorktreeRemoval> {
+    match std::fs::symlink_metadata(worktree) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(LinkedWorktreeRemoval::Absent);
+        }
+        Err(e) => return Err(LinkedWorktreeRemoval::Failed(e.to_string())),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(LinkedWorktreeRemoval::Failed(
+                "worktree path is not a real directory".into(),
+            ));
+        }
+        Ok(_) => {}
+    }
+    if is_worktree_locked(worktree) {
+        return Err(LinkedWorktreeRemoval::Failed("worktree is locked".into()));
+    }
+    let Ok(repo_canon) = repo.canonicalize() else {
+        return Err(LinkedWorktreeRemoval::Failed(
+            "repository directory unavailable".into(),
+        ));
+    };
+    let Ok(wt_canon) = worktree.canonicalize() else {
+        return Err(LinkedWorktreeRemoval::Failed(
+            "worktree directory unavailable".into(),
+        ));
+    };
+    if wt_canon == repo_canon {
+        return Err(LinkedWorktreeRemoval::Failed(
+            "cannot remove main repository worktree".into(),
+        ));
+    }
+    let Some(repo_common) = common_git_dir(repo) else {
+        return Err(LinkedWorktreeRemoval::Failed(
+            "repository git directory unavailable".into(),
+        ));
+    };
+    if !steve_confine::is_safe_linked_worktree_metadata_dir(&repo_common, ctx.homes, ctx.user_home)
+        || !steve_confine::is_safe_host_git_metadata_dir(&wt_canon, ctx.homes, ctx.user_home)
+    {
+        return Err(LinkedWorktreeRemoval::Failed(
+            "worktree or repository points into a protected, sensitive, or workspace-managed directory"
+                .into(),
+        ));
+    }
+    let dot_git = wt_canon.join(".git");
+    match std::fs::symlink_metadata(&dot_git) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => {}
+        _ => {
+            return Err(LinkedWorktreeRemoval::Failed(
+                "worktree .git must be a regular gitdir pointer file".into(),
+            ));
+        }
+    }
+    let (real_gitdir, wt_common) = match parse_linked_gitdir(&wt_canon) {
+        Ok(pair) => pair,
+        Err(err) => return Err(LinkedWorktreeRemoval::Failed(err.to_string())),
+    };
+    if !steve_confine::is_safe_linked_worktree_metadata_dir(&real_gitdir, ctx.homes, ctx.user_home)
+        || !steve_confine::is_safe_linked_worktree_metadata_dir(
+            &wt_common,
+            ctx.homes,
+            ctx.user_home,
+        )
+    {
+        return Err(LinkedWorktreeRemoval::Failed(
+            "git metadata points into a protected, sensitive, or workspace-managed directory"
+                .into(),
+        ));
+    }
+    if wt_common != repo_common
+        || real_gitdir.parent() != Some(repo_common.join("worktrees").as_path())
+    {
+        return Err(LinkedWorktreeRemoval::Failed(
+            "path is not a linked worktree of repository".into(),
+        ));
+    }
+    Ok((wt_canon, repo_common))
+}
+
+fn remove_verified_linked_worktree(
+    wt_canon: &Path,
+    repo_common: PathBuf,
+    ctx: HostGitContext<'_>,
+    prune: impl FnOnce(PathBuf) -> Result<(), String>,
+) -> LinkedWorktreeRemoval {
+    match untrusted_dirty_check_mode(wt_canon, false, ctx.confine, ctx.homes, ctx.user_home) {
+        Ok(true) => {
+            return LinkedWorktreeRemoval::Dirty("worktree has modified or untracked files".into());
+        }
+        Err(err) => return LinkedWorktreeRemoval::Failed(err.to_string()),
+        Ok(false) => {}
+    }
+    if let Err(err) = std::fs::remove_dir_all(wt_canon) {
+        return LinkedWorktreeRemoval::Failed(err.to_string());
+    }
+    match prune(repo_common) {
+        Ok(()) => LinkedWorktreeRemoval::Removed,
+        Err(err) => LinkedWorktreeRemoval::Failed(err),
+    }
+}
+
 /// Inspects cleanliness inside [`AuditedShadowGitDir`] + read-only OS sandbox, validates that
 /// `worktree` is genuinely a non-symlink linked worktree belonging to `repo` (and never the main
 /// checkout or any protected path), removes `worktree` directly without mounting it inside
@@ -3167,82 +3409,11 @@ pub(crate) fn verify_and_remove_linked_worktree(
     ctx: HostGitContext<'_>,
     prune: impl FnOnce(PathBuf) -> Result<(), String>,
 ) -> LinkedWorktreeRemoval {
-    match std::fs::symlink_metadata(worktree) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return LinkedWorktreeRemoval::Absent;
+    match verify_linked_worktree_identity(repo, worktree, ctx) {
+        Ok((wt_canon, repo_common)) => {
+            remove_verified_linked_worktree(&wt_canon, repo_common, ctx, prune)
         }
-        Err(e) => return LinkedWorktreeRemoval::Failed(e.to_string()),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-            return LinkedWorktreeRemoval::Failed("worktree path is not a real directory".into());
-        }
-        Ok(_) => {}
-    }
-    if is_worktree_locked(worktree) {
-        return LinkedWorktreeRemoval::Failed("worktree is locked".into());
-    }
-    match untrusted_dirty_check_mode(worktree, false, ctx.confine, ctx.homes, ctx.user_home) {
-        Ok(true) => {
-            return LinkedWorktreeRemoval::Dirty("worktree has modified or untracked files".into());
-        }
-        Err(err) => return LinkedWorktreeRemoval::Failed(err.to_string()),
-        Ok(false) => {}
-    }
-    let Ok(repo_canon) = repo.canonicalize() else {
-        return LinkedWorktreeRemoval::Failed("repository directory unavailable".into());
-    };
-    let Ok(wt_canon) = worktree.canonicalize() else {
-        return LinkedWorktreeRemoval::Failed("worktree directory unavailable".into());
-    };
-    if wt_canon == repo_canon {
-        return LinkedWorktreeRemoval::Failed("cannot remove main repository worktree".into());
-    }
-    let Some(repo_common) = common_git_dir(repo) else {
-        return LinkedWorktreeRemoval::Failed("repository git directory unavailable".into());
-    };
-    if !steve_confine::is_safe_linked_worktree_metadata_dir(&repo_common, ctx.homes, ctx.user_home)
-        || !steve_confine::is_safe_host_git_metadata_dir(&wt_canon, ctx.homes, ctx.user_home)
-    {
-        return LinkedWorktreeRemoval::Failed(
-            "worktree or repository points into a protected, sensitive, or workspace-managed directory"
-                .into(),
-        );
-    }
-    let dot_git = wt_canon.join(".git");
-    match std::fs::symlink_metadata(&dot_git) {
-        Ok(m) if !m.file_type().is_symlink() && m.is_file() => {}
-        _ => {
-            return LinkedWorktreeRemoval::Failed(
-                "worktree .git must be a regular gitdir pointer file".into(),
-            );
-        }
-    }
-    let (real_gitdir, wt_common) = match parse_linked_gitdir(&wt_canon) {
-        Ok(pair) => pair,
-        Err(err) => return LinkedWorktreeRemoval::Failed(err.to_string()),
-    };
-    if !steve_confine::is_safe_linked_worktree_metadata_dir(&real_gitdir, ctx.homes, ctx.user_home)
-        || !steve_confine::is_safe_linked_worktree_metadata_dir(
-            &wt_common,
-            ctx.homes,
-            ctx.user_home,
-        )
-    {
-        return LinkedWorktreeRemoval::Failed(
-            "git metadata points into a protected, sensitive, or workspace-managed directory"
-                .into(),
-        );
-    }
-    if wt_common != repo_common
-        || real_gitdir.parent() != Some(repo_common.join("worktrees").as_path())
-    {
-        return LinkedWorktreeRemoval::Failed("path is not a linked worktree of repository".into());
-    }
-    if let Err(err) = std::fs::remove_dir_all(&wt_canon) {
-        return LinkedWorktreeRemoval::Failed(err.to_string());
-    }
-    match prune(repo_common) {
-        Ok(()) => LinkedWorktreeRemoval::Removed,
-        Err(err) => LinkedWorktreeRemoval::Failed(err),
+        Err(outcome) => outcome,
     }
 }
 
@@ -5647,8 +5818,12 @@ mod tests {
         assert_eq!(review_branch_b, "steve/rev-b");
         assert!(review_wt.exists());
         assert_eq!(
-            review_build_dir(&review_wt).unwrap(),
+            review_build_dir(&review_wt, &[tmp.path().join("worktrees")]).unwrap(),
             review_wt.parent().unwrap().join("build")
+        );
+        assert!(
+            review_build_dir(&review_wt, &[tmp.path().join("other-worktrees")]).is_none(),
+            "review_build_dir must reject checkouts outside configured worktrees roots"
         );
 
         // Concurrent worktree cap rejects creating a new worktree beyond max_worktrees.
@@ -6866,5 +7041,183 @@ mod tests {
             let _imm_guard = ImmutableGuard(imm.clone());
             assert!(!usable(&imm));
         }
+    }
+
+    #[test]
+    fn target_with_parents_rejects_dangling_symlinks_and_remove_validates_before_reclaim() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root_dir = tmp.path().join("wts");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root_id = host_root_id(root_dir.to_str().unwrap()).unwrap();
+        let roots = vec![Root {
+            id: root_id.clone(),
+            path: root_dir.clone(),
+            display: "wts".into(),
+            access: RootAccess::ReadWrite,
+            category: Some(RootCategory::Worktrees),
+        }];
+        // Dangling intermediate symlink `.review -> /nonexistent` must fail Forbidden.
+        symlink(tmp.path().join("missing-parent"), root_dir.join(".review")).unwrap();
+        let err = target_with_parents(
+            &roots,
+            &RootPath {
+                root: root_id.clone(),
+                rel: RelPath::new(".review/bucket/checkout").unwrap(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::Forbidden, "{err:?}");
+        std::fs::remove_file(root_dir.join(".review")).unwrap();
+
+        // Dangling leaf symlink `.review/bucket/checkout -> /nonexistent` must fail Forbidden.
+        std::fs::create_dir_all(root_dir.join(".review/bucket")).unwrap();
+        symlink(
+            tmp.path().join("missing-leaf"),
+            root_dir.join(".review/bucket/checkout"),
+        )
+        .unwrap();
+        let err = target_with_parents(
+            &roots,
+            &RootPath {
+                root: root_id.clone(),
+                rel: RelPath::new(".review/bucket/checkout").unwrap(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::Forbidden, "{err:?}");
+
+        // `remove(review: false)` on main repo must fail BEFORE deleting its build artifacts.
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let node_cfg = crate::NodeConfig {
+            ceiling: crate::PolicyCeiling::unlimited(),
+            node: NodeId::new("n1").unwrap(),
+            home: tmp.path().join("node-home"),
+            acp: steve_acp::AcpConfig {
+                declared: Default::default(),
+                adapters: Default::default(),
+                node: "node".into(),
+                claude_executable: PathBuf::from("/usr/bin/false"),
+                claude_config_dir: None,
+                steve_home: tmp.path().join("steve"),
+                codex_home: tmp.path().join("codex"),
+                user_home: tmp.path().to_path_buf(),
+                version: "0.0.0".into(),
+            },
+            roots: vec![],
+            capacity: Capacity {
+                sessions: Capacity::SESSIONS_DEFAULT,
+                jobs: 0,
+                execs: 4,
+            },
+            storage: crate::Storage::default(),
+        };
+        let node = crate::LocalNode::open(node_cfg).unwrap();
+        let commands = Commands {
+            inner: node.0.clone(),
+            op: OperationId::new("op_wt_sec").unwrap(),
+        };
+        std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        for args in [
+            &["add", ".gitignore"][..],
+            &["commit", "-q", "-m", "ignore target"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        }
+        std::fs::create_dir_all(repo.join("target/debug")).unwrap();
+        std::fs::write(repo.join("target/debug/main.bin"), vec![7u8; 4096]).unwrap();
+        let kind = PrepareKind::Worktree {
+            repository: RootPath {
+                root: root_id.clone(),
+                rel: RelPath::new("").unwrap(),
+            },
+            branch: "steve/main-attack".into(),
+            base: Some("main".into()),
+            at: None,
+            review: false,
+        };
+        assert!(remove(&commands, &kind, &repo, Some(&repo), None, true).is_err());
+        assert!(
+            repo.join("target/debug/main.bin").exists(),
+            "main repo build artifacts must survive rejected remove"
+        );
+
+        // `prepare_review_worktree` rejects busy bucket lock, and `remove(review: true)` only
+        // detaches HEAD when checked out on the target branch.
+        let rev_wt = review_checkout_dir(&tmp.path().join("worktrees"), &repo);
+        prepare_review_worktree(
+            &commands,
+            &repo,
+            &rev_wt,
+            "steve/rev-1",
+            Some("main"),
+            None,
+            8,
+        )
+        .unwrap();
+        prepare_review_worktree(
+            &commands,
+            &repo,
+            &rev_wt,
+            "steve/rev-2",
+            Some("main"),
+            None,
+            8,
+        )
+        .unwrap();
+        {
+            let _held = ReviewBucketLock::try_acquire(&rev_wt).unwrap();
+            let busy = prepare_review_worktree(
+                &commands,
+                &repo,
+                &rev_wt,
+                "steve/rev-3",
+                Some("main"),
+                None,
+                8,
+            )
+            .unwrap_err();
+            assert_eq!(busy.code, Code::Busy, "{busy:?}");
+        }
+        let rev_kind = PrepareKind::Worktree {
+            repository: RootPath {
+                root: root_id,
+                rel: RelPath::new("").unwrap(),
+            },
+            branch: "steve/rev-1".into(),
+            base: Some("main".into()),
+            at: None,
+            review: true,
+        };
+        let res = remove(
+            &commands,
+            &rev_kind,
+            &rev_wt,
+            Some(&repo),
+            Some("steve/rev-1"),
+            false,
+        );
+        assert_eq!(res.unwrap(), None);
+        // Active review branch `steve/rev-2` must remain checked out (NOT detached).
+        let head = commands
+            .read_text(&rev_wt, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap();
+        assert_eq!(head.trim(), "steve/rev-2");
+        assert!(
+            commands
+                .read_text(
+                    &repo,
+                    &["rev-parse", "--verify", "--quiet", "refs/heads/steve/rev-1"]
+                )
+                .is_err(),
+            "merged inactive review branch steve/rev-1 should be deleted"
+        );
     }
 }

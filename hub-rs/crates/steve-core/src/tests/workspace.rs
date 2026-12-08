@@ -520,6 +520,7 @@ fn scratch_item(k: &Kit, status: &str) -> (String, PathBuf) {
         .item_patch(&id, patch![cwd: dir.to_string_lossy().to_string()])
         .unwrap();
     caches(&dir);
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
     fs::write(dir.join("report.md"), "结论\n").unwrap();
     fs::create_dir_all(dir.join("build")).unwrap();
     fs::write(dir.join("build/out.bin"), vec![3u8; 4096]).unwrap();
@@ -950,7 +951,20 @@ fn disk_low_alert_opens_updates_handles_error_reclaims_defers_and_expires() {
     fs::create_dir_all(dir1.join("outputs")).unwrap();
     fs::write(dir1.join("outputs/keep.txt"), "keep\n").unwrap();
 
-    let _rep = k.core.disk_report().unwrap();
+    // `disk_report()` is strictly read-only and must NOT open a `disk_low` card.
+    let _ro_rep = k.core.disk_report().unwrap();
+    assert!(
+        k.db()
+            .store()
+            .decisions()
+            .open(crate::repo::WS)
+            .unwrap()
+            .into_iter()
+            .all(|d| d.subject_type != steve_types::DISK_LOW),
+        "disk_report must remain strictly read-only"
+    );
+
+    k.core.sync_disk_alert_decision().unwrap();
     let open1 = k.db().store().decisions().open(crate::repo::WS).unwrap();
     let disk_cards: Vec<_> = open1
         .into_iter()
@@ -969,7 +983,7 @@ fn disk_low_alert_opens_updates_handles_error_reclaims_defers_and_expires() {
 
     // Adding a second item updates the open card in place without creating duplicates.
     let (id2, dir2) = scratch_item(&k, "run");
-    let _rep2 = k.core.disk_report().unwrap();
+    k.core.sync_disk_alert_decision().unwrap();
     let open2 = k.db().store().decisions().open(crate::repo::WS).unwrap();
     let disk_cards2: Vec<_> = open2
         .into_iter()
@@ -1062,7 +1076,7 @@ fn disk_low_alert_opens_updates_handles_error_reclaims_defers_and_expires() {
 
     // Selecting "later" defers re-opening during cooldown.
     let (_id3, dir3) = scratch_item(&k, "run");
-    let _ = k.core.disk_report().unwrap();
+    k.core.sync_disk_alert_decision().unwrap();
     let deferred_card = k
         .db()
         .store()
@@ -1083,7 +1097,7 @@ fn disk_low_alert_opens_updates_handles_error_reclaims_defers_and_expires() {
             },
         )
         .unwrap();
-    let _ = k.core.disk_report().unwrap();
+    k.core.sync_disk_alert_decision().unwrap();
     assert!(
         k.db()
             .store()
@@ -1110,6 +1124,7 @@ fn disk_low_alert_auto_expires_when_pressure_drops() {
     });
     let (_id, _dir) = scratch_item(&k, "run");
     let mut rep = k.core.disk_report().unwrap();
+    k.core.sync_disk_alert_from_report(&rep).unwrap();
     assert!(
         k.db()
             .store()
@@ -1160,6 +1175,7 @@ fn item_close_reclaims_scratch_artifacts_without_worktree_and_preserves_review_c
     fs::write(shared_co.join("target/debug/shared.bin"), vec![1u8; 4096]).unwrap();
     let review_sc = k.core.config().scratch.join(&review_id);
     fs::create_dir_all(review_sc.join("target/debug")).unwrap();
+    fs::write(review_sc.join("Cargo.toml"), "[package]\nname = \"rev\"\n").unwrap();
     fs::write(review_sc.join("target/debug/sc.bin"), vec![2u8; 4096]).unwrap();
     k.db()
         .item_patch(
@@ -1398,4 +1414,476 @@ fn closed_unsubmitted_report_lists_unpushed_and_dirty_and_excludes_landed_and_wa
     );
     assert_eq!(e_dirty.dirty_untracked, 1);
     assert!(rep.entries.iter().all(|e| e.item != id_active));
+}
+
+#[test]
+fn disk_low_isolates_workspaces_handles_empty_items_skipped_409_dismiss_cooldown_and_truncation() {
+    use steve_store::decision_repo::DecisionChange;
+    use steve_store::{DecisionRows, DecisionSource, NewDecision, NewWorkspace};
+    use steve_types::{DecisionPrompt, DecisionStatus, DiskReclaimCandidate};
+
+    let k = Kit::with(|c| {
+        c.disk = DiskPolicy {
+            floor: 0,
+            low: 0,
+            idle_ms: i64::MAX,
+            alert_bytes: Some(u64::MAX),
+            item_warn_bytes: 0, // P2-1: 0 disables item disk warnings.
+        };
+    });
+    steve_store::testkit::hub::mutations::seed_users(k.db().store()).unwrap();
+    let ws_b = k
+        .db()
+        .store()
+        .workspaces()
+        .create(
+            &NewWorkspace {
+                name: "Other".into(),
+                description: None,
+                item_prefix: Some("OB".into()),
+            },
+            "u",
+        )
+        .unwrap()
+        .id;
+    let owner_a = steve_modules::Caller {
+        ws: WS.into(),
+        me: "u".into(),
+    };
+
+    let (id_a, dir_a) = scratch_item(&k, "run");
+    let id_b = k
+        .db()
+        .store()
+        .items()
+        .create(
+            &ws_b,
+            &steve_store::NewItem {
+                title: "OtherWS".into(),
+                goal: "OtherWS".into(),
+                bot_id: String::new(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "u".into() },
+                },
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+    let dir_b = k.core.config().scratch.join(&id_b);
+    fs::create_dir_all(dir_b.join("target/debug")).unwrap();
+    fs::write(dir_b.join("Cargo.toml"), "[package]\nname = \"b\"\n").unwrap();
+    fs::write(dir_b.join("target/debug/b.bin"), vec![5u8; 64 * 1024]).unwrap();
+
+    // P2-1: item_warn_bytes == 0 must never flag `exceeds_warn`.
+    let _rep = k.core.disk_report().unwrap();
+    assert!(!k.core.item_disk_usage(&id_a).unwrap().exceeds_warn);
+
+    // P0-3a: Empty `items` must return 0 freed without touching any workspace's items.
+    let (empty_card, _) = k
+        .db()
+        .store()
+        .write(|w| {
+            DecisionRows(w).open_in(&NewDecision {
+                workspace_id: WS.into(),
+                kind: "ask".into(),
+                subject_type: steve_types::DISK_LOW.into(),
+                subject_id: "dev:empty".into(),
+                question: String::new(),
+                question_template: Some(DecisionPrompt::DiskLow {
+                    volume: "/".into(),
+                    mount_point: "/".into(),
+                    free_bytes: 1,
+                    total_bytes: 100,
+                    threshold_bytes: 50,
+                    reclaimable_total_bytes: 0,
+                    items: vec![],
+                }),
+                options: Some(vec!["reclaim_all".into(), "later".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "disk_low:empty".into(),
+                }),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let settled_empty = k
+        .core
+        .decision_command(
+            &owner_a,
+            &empty_card.id,
+            Some(empty_card.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "reclaim_all".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(settled_empty.result["freed_bytes"], 0);
+    assert!(
+        dir_a.join("target").exists(),
+        "empty disk_low must not reclaim ws_a"
+    );
+    assert!(
+        dir_b.join("target").exists(),
+        "empty disk_low must not reclaim ws_b"
+    );
+
+    // P0-3b: Cross-workspace item id embedded in ws_a's card must NOT reclaim ws_b's artifacts.
+    let (xws_card, _) = k
+        .db()
+        .store()
+        .write(|w| {
+            DecisionRows(w).open_in(&NewDecision {
+                workspace_id: WS.into(),
+                kind: "ask".into(),
+                subject_type: steve_types::DISK_LOW.into(),
+                subject_id: "dev:xws".into(),
+                question: String::new(),
+                question_template: Some(DecisionPrompt::DiskLow {
+                    volume: "/".into(),
+                    mount_point: "/".into(),
+                    free_bytes: 1,
+                    total_bytes: 100,
+                    threshold_bytes: 50,
+                    reclaimable_total_bytes: 64 * 1024,
+                    items: vec![DiskReclaimCandidate {
+                        item_id: id_b.clone().into(),
+                        title: "OtherWS".into(),
+                        phase: "run".into(),
+                        location: "scratch".into(),
+                        reclaimable_bytes: 64 * 1024,
+                        paths: vec!["target".into()],
+                    }],
+                }),
+                options: Some(vec!["reclaim_all".into(), "later".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "disk_low:xws".into(),
+                }),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+
+    // P1-5: When `reclaiming == true` (skipped pass), return 409 and keep decision `Open`.
+    k.core
+        .0
+        .reclaiming
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let busy_err = k
+        .core
+        .decision_command(
+            &owner_a,
+            &xws_card.id,
+            Some(xws_card.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "reclaim_all".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap_err();
+    k.core
+        .0
+        .reclaiming
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(busy_err, crate::error::CoreError::Status(409, _)));
+    assert_eq!(
+        k.db().decision(&xws_card.id).unwrap().unwrap().status,
+        DecisionStatus::Open
+    );
+
+    let settled_xws = k
+        .core
+        .decision_command(
+            &owner_a,
+            &xws_card.id,
+            Some(xws_card.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "reclaim_all".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(settled_xws.status, DecisionStatus::Resolved);
+    assert_eq!(settled_xws.result["freed_bytes"], 0);
+    assert!(
+        dir_b.join("target/debug/b.bin").exists(),
+        "ws_b item must stay untouched"
+    );
+
+    // P1-5: Dismiss enters 6h cooldown so next sync does not immediately reopen the alert.
+    k.core.sync_disk_alert_decision().unwrap();
+    let opened = k
+        .db()
+        .store()
+        .decisions()
+        .open(WS)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == steve_types::DISK_LOW)
+        .expect("disk_low opened");
+    k.db()
+        .store()
+        .write(|w| {
+            DecisionRows(w).apply(
+                &opened,
+                DecisionChange::Dismiss,
+                &serde_json::json!({ "reason": "operator_dismissed" }),
+                None,
+            )
+        })
+        .unwrap();
+    k.core.sync_disk_alert_decision().unwrap();
+    assert!(
+        k.db()
+            .store()
+            .decisions()
+            .open(WS)
+            .unwrap()
+            .into_iter()
+            .all(|d| d.subject_type != steve_types::DISK_LOW),
+        "dismissed disk_low card must stay suppressed during cooldown"
+    );
+
+    // P1-5: >20 candidates truncate BEFORE summing `reclaimable_total_bytes`, and multi-volume
+    // primary volumes do not mix worktree and scratch bytes across distinct volumes.
+    let make_entry = |idx: usize, cache_bytes: u64| workspace::Entry {
+        item: format!("IT-{idx:02}"),
+        title: format!("Item {idx}"),
+        workspace: WS.into(),
+        phase: "执行".into(),
+        archived: false,
+        path: format!("/srv/wt/IT-{idx:02}"),
+        branch: None,
+        exists: true,
+        busy: false,
+        in_use: Some(false),
+        bytes: cache_bytes,
+        cache_bytes,
+        caches: vec!["target".into()],
+        updated: 0,
+    };
+    let wt_entries: Vec<_> = (0..25)
+        .map(|i| make_entry(i, (i as u64 + 1) * 1000))
+        .collect();
+    let sc_entry = make_entry(99, 777_000);
+    let synth = workspace::DiskReport {
+        root: "/srv/wt".into(),
+        free: Some(100),
+        total: Some(100_000),
+        pressure: Some(workspace::Pressure::Low),
+        policy: DiskPolicy {
+            floor: 0,
+            low: 0,
+            idle_ms: i64::MAX,
+            alert_bytes: Some(500),
+            item_warn_bytes: u64::MAX,
+        },
+        git: None,
+        trash: 0,
+        entries: wt_entries,
+        scratch: vec![sc_entry],
+        orphans: vec![],
+        measured_at: 0,
+        volume_id: Some("dev:wt".into()),
+        mount_point: Some("/mnt/wt".into()),
+        volume_name: Some("wt".into()),
+        volumes: vec![
+            steve_node_api::VolumeVitals {
+                volume_id: "dev:wt".into(),
+                name: "wt".into(),
+                mount_point: "/mnt/wt".into(),
+                free: 100,
+                total: 100_000,
+                inodes_free: None,
+                is_primary: true,
+                locations: vec![steve_node_api::VolumeLocation {
+                    kind: steve_node_api::RootCategory::Worktrees,
+                    path: Some("/srv/wt".into()),
+                    count: 25,
+                    bytes: Some(325_000),
+                    reclaimable_bytes: Some(325_000),
+                }],
+            },
+            steve_node_api::VolumeVitals {
+                volume_id: "dev:sc".into(),
+                name: "sc".into(),
+                mount_point: "/mnt/sc".into(),
+                free: 200,
+                total: 100_000,
+                inodes_free: None,
+                is_primary: true,
+                locations: vec![steve_node_api::VolumeLocation {
+                    kind: steve_node_api::RootCategory::Scratch,
+                    path: Some("/srv/sc".into()),
+                    count: 1,
+                    bytes: Some(777_000),
+                    reclaimable_bytes: Some(777_000),
+                }],
+            },
+        ],
+        alert_threshold: Some(500),
+    };
+    k.core.sync_disk_alert_from_report(&synth).unwrap();
+    let cards: Vec<_> = k
+        .db()
+        .store()
+        .decisions()
+        .open(WS)
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.subject_type == steve_types::DISK_LOW)
+        .collect();
+    let wt_card = cards
+        .iter()
+        .find(|d| d.subject_id == "dev:wt")
+        .expect("dev:wt card");
+    let sc_card = cards
+        .iter()
+        .find(|d| d.subject_id == "dev:sc")
+        .expect("dev:sc card");
+    match wt_card.question_template.as_ref() {
+        Some(DecisionPrompt::DiskLow {
+            reclaimable_total_bytes,
+            items,
+            ..
+        }) => {
+            assert_eq!(items.len(), 20);
+            let sum: u64 = items.iter().map(|c| c.reclaimable_bytes).sum();
+            assert_eq!(
+                *reclaimable_total_bytes, sum,
+                "total must match truncated top-20 sum"
+            );
+            assert!(
+                items.iter().all(|c| c.item_id.as_str() != "IT-99"),
+                "scratch volume must not mix into wt volume"
+            );
+        }
+        other => panic!("unexpected wt card: {other:?}"),
+    }
+    match sc_card.question_template.as_ref() {
+        Some(DecisionPrompt::DiskLow {
+            reclaimable_total_bytes,
+            items,
+            ..
+        }) => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].item_id.as_str(), "IT-99");
+            assert_eq!(*reclaimable_total_bytes, 777_000);
+        }
+        other => panic!("unexpected sc card: {other:?}"),
+    }
+}
+
+#[test]
+fn review_checkout_close_dispatches_backend_branch_tidy_and_reclaim_item_uses_single_rpc() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct CountingHk {
+        inspects: Mutex<usize>,
+        reclaims: Mutex<usize>,
+    }
+    #[async_trait::async_trait]
+    impl crate::workspace::NodeHousekeeping for CountingHk {
+        async fn disk_inspect(
+            &self,
+            _req: steve_node_api::DiskInspectRequest,
+        ) -> steve_node_api::ApiResult<steve_node_api::DiskInspectResponse> {
+            *self.inspects.lock().unwrap() += 1;
+            Ok(steve_node_api::DiskInspectResponse {
+                free: Some(100),
+                total: Some(1000),
+                git: None,
+                trash: 0,
+                entries: vec![],
+                scratch: vec![],
+                orphans: vec![],
+                volume_id: None,
+                mount_point: None,
+                volume_name: None,
+                volumes: vec![],
+            })
+        }
+        async fn disk_reclaim(
+            &self,
+            _req: steve_node_api::DiskReclaimRequest,
+        ) -> steve_node_api::ApiResult<steve_node_api::DiskReclaimResponse> {
+            *self.reclaims.lock().unwrap() += 1;
+            Ok(steve_node_api::DiskReclaimResponse {
+                free_before: None,
+                free_after: None,
+                freed: vec![],
+                removed: vec![],
+                kept: vec![],
+                deleted_branches: vec![],
+                kept_branches: vec![],
+                branch_delete_failed: vec![],
+                absent_deleted_branches: vec![],
+                absent_branch_delete_failed: vec![],
+            })
+        }
+    }
+
+    let hk = Arc::new(CountingHk::default());
+    let k = Kit::with_housekeeping(hk.clone(), |_| {});
+    let (id, _dir) = scratch_item(&k, "run");
+
+    // P1-3: reclaim_item_artifacts must run a single disk_reclaim RPC with zero disk_inspect follow-up.
+    let _ = k.core.reclaim_item_artifacts(&id, "u").unwrap();
+    assert_eq!(*hk.reclaims.lock().unwrap(), 1);
+    assert_eq!(*hk.inspects.lock().unwrap(), 0);
+
+    // P1-1: closed review checkout with backend workspace dispatches tidy_workspace for branch cleanup.
+    {
+        let mut st = k.rt.st();
+        st.makes_worktrees = true;
+    }
+    let repo_dir = k.dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let proj = k
+        .db()
+        .project_create(
+            WS,
+            "RevProj",
+            "",
+            repo_dir.to_str().unwrap(),
+            "git",
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+    let rev_item = k.item("done", "收尾", Some(&proj.id));
+    let shared_co = k
+        .core
+        .config()
+        .worktrees
+        .join(steve_node_api::REVIEW_WORKTREES_SUBDIR)
+        .join("bucket123")
+        .join("checkout");
+    k.db()
+        .item_patch(
+            &rev_item,
+            patch![cwd: shared_co.to_string_lossy().to_string(), branch: "steve/rev-branch"],
+        )
+        .unwrap();
+    let sid = k.session(&rev_item, "ended");
+    k.rt.st().node_made.insert(sid.clone());
+    let outcome = k.core.tidy_branch_outcome(&rev_item).unwrap();
+    assert_eq!(outcome, crate::worktrees::TidyOutcome::Dispatched);
+    assert!(
+        k.rt.st().tidies.iter().any(|(s, _)| s == &sid),
+        "backend tidy must be dispatched for review checkout branch cleanup"
+    );
 }

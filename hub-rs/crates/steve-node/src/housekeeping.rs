@@ -6,8 +6,11 @@
 //! filesystem inspection, process detection, and git worktree operations stay on the Node.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, OnceLock};
@@ -24,7 +27,8 @@ use crate::workspace::{
     LOCAL_ISOLATED_SAFE_CONFIG, LinkedWorktreeRemoval, REVIEW_WORKTREES_SUBDIR, ShadowBuildOptions,
     common_git_dir, discover_git_root_within, ensure_protected_node_subdir,
     record_host_git_metrics, record_host_git_security_refusal, run_untrusted_readonly_git_raw,
-    sync_shadow_packed_refs, verify_and_remove_linked_worktree, warn_if_host_git_unconfined,
+    sync_shadow_packed_refs, verify_and_remove_linked_worktree, verify_linked_worktree_identity,
+    warn_if_host_git_unconfined,
 };
 
 /// Confined host context for standalone/test callers of [`cache_dirs_in`],
@@ -132,7 +136,7 @@ fn has_cachedir_tag(dir: &Path) -> bool {
 fn enclosing_git_root(dir: &Path, workspace_root: &Path) -> Option<PathBuf> {
     let mut cur = dir.parent();
     while let Some(c) = cur {
-        if c.join(".git").exists() {
+        if fs::symlink_metadata(c.join(".git")).is_ok() {
             return Some(c.to_path_buf());
         }
         if c == workspace_root {
@@ -141,6 +145,58 @@ fn enclosing_git_root(dir: &Path, workspace_root: &Path) -> Option<PathBuf> {
         cur = c.parent();
     }
     None
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
+fn dir_contains_git_entry(dir: &Path) -> bool {
+    if fs::symlink_metadata(dir.join(".git")).is_ok() {
+        return true;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return true;
+    };
+    rd.flatten()
+        .any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(".git"))
+}
+
+/// Returns `true` when `rel` targets a protected directory (`.git` at any depth, case-insensitive,
+/// or depth-0 `outputs`, `.trash`, `.review`, or `.steve` — with exact `.steve/build/<tool>`
+/// allowed only when `allow_item_build_child` is `true` for built-in reclamation).
+fn is_protected_artifact_rel(rel: &Path, allow_item_build_child: bool) -> bool {
+    let mut segments: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return true;
+        };
+        let s = seg.to_string_lossy().into_owned();
+        if s.eq_ignore_ascii_case(".git") {
+            return true;
+        }
+        segments.push(s);
+    }
+    let Some(first) = segments.first() else {
+        return true;
+    };
+    if first.eq_ignore_ascii_case(OUTPUTS_DIR)
+        || first.eq_ignore_ascii_case(TRASH)
+        || first.eq_ignore_ascii_case(REVIEW_WORKTREES_SUBDIR)
+    {
+        return true;
+    }
+    if first.eq_ignore_ascii_case(".steve") {
+        if allow_item_build_child
+            && segments.len() >= 3
+            && segments[0] == ".steve"
+            && segments[1] == "build"
+        {
+            return false;
+        }
+        return true;
+    }
+    false
 }
 
 fn is_reclaimable_candidate(
@@ -175,36 +231,91 @@ fn is_reclaimable_candidate(
     }
 }
 
-fn resolve_extra_artifact_paths(workspace_root: &Path, extra_paths: &[String]) -> Vec<PathBuf> {
+fn resolve_extra_artifact_paths(
+    workspace_root: &Path,
+    extra_paths: &[String],
+    ctx: HostGitContext<'_>,
+) -> Vec<PathBuf> {
+    if !is_real_dir(workspace_root) {
+        return Vec::new();
+    }
     let Ok(base) = workspace_root.canonicalize() else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for raw in extra_paths {
-        let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
-        if trimmed.is_empty() {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.contains('\\')
+            || trimmed.chars().any(char::is_control)
+            || trimmed.as_bytes().get(1) == Some(&b':')
+        {
+            continue;
+        }
+        let segs: Vec<&str> = trimmed.split('/').collect();
+        if segs
+            .iter()
+            .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+        {
             continue;
         }
         let rel = Path::new(trimmed);
-        if rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        if is_protected_artifact_rel(rel, false) {
             continue;
         }
-        if matches!(
-            rel.components().next(),
-            Some(Component::Normal(first))
-                if first == std::ffi::OsStr::new(".git")
-                    || first == std::ffi::OsStr::new(OUTPUTS_DIR)
-        ) {
+        // Walk every segment with `symlink_metadata` so intermediate and leaf symlinks
+        // (including dangling symlinks and aliases into `outputs`/`.git`) are refused.
+        let mut cur = workspace_root.to_path_buf();
+        let mut symlink_free = true;
+        for seg in &segs {
+            cur.push(seg);
+            if !is_real_dir(&cur) {
+                symlink_free = false;
+                break;
+            }
+        }
+        if !symlink_free {
             continue;
         }
-        let candidate = base.join(rel);
-        let Ok(real) = candidate.canonicalize() else {
+        let Ok(real) = cur.canonicalize() else {
             continue;
         };
-        if real != base && real.starts_with(&base) && real.is_dir() {
-            // Preserve mapping under `workspace_root` when symlink-normalized bases differ (e.g. /var vs /private/var).
-            out.push(workspace_root.join(rel));
+        let Ok(real_rel) = real.strip_prefix(&base) else {
+            continue;
+        };
+        if real == base
+            || real_rel.as_os_str().is_empty()
+            || is_protected_artifact_rel(real_rel, false)
+        {
+            continue;
         }
+        if dir_contains_git_entry(&cur) {
+            tracing::warn!(
+                path = %cur.display(),
+                "skipping custom build_artifact_path that directly contains .git metadata"
+            );
+            continue;
+        }
+        if let Some(git_root) = enclosing_git_root(&cur, workspace_root) {
+            let Ok(git_rel) = cur.strip_prefix(&git_root) else {
+                continue;
+            };
+            let git_rel_str = git_rel.to_string_lossy();
+            // Fail-closed inside git repos: refuse to delete custom paths with tracked files
+            // or when read-only git inspection fails.
+            let tracked_empty = git_read(&git_root, &["ls-files", "--", &git_rel_str], ctx)
+                .is_ok_and(|o| o.trim().is_empty());
+            if !tracked_empty {
+                tracing::warn!(
+                    path = %cur.display(),
+                    "skipping custom build_artifact_path with git-tracked files or unreadable index"
+                );
+                continue;
+            }
+        }
+        // Preserve mapping under `workspace_root` when symlink-normalized bases differ (e.g. /var vs /private/var).
+        out.push(cur);
     }
     out
 }
@@ -484,9 +595,12 @@ fn reclaimable_dirs_counted(
     stats: &mut WalkStats,
     ctx: HostGitContext<'_>,
 ) -> Vec<PathBuf> {
+    if !is_real_dir(workspace_root) {
+        return Vec::new();
+    }
     let item_build_dir = workspace_root.join(ITEM_BUILD_DIR);
     let mut found = BTreeSet::new();
-    for p in resolve_extra_artifact_paths(workspace_root, extra_paths) {
+    for p in resolve_extra_artifact_paths(workspace_root, extra_paths, ctx) {
         found.insert(p);
     }
 
@@ -502,11 +616,14 @@ fn reclaimable_dirs_counted(
             let name = e.file_name();
             let name_str = name.to_string_lossy().into_owned();
             all_names.push(name_str.clone());
-            if e.file_type().is_ok_and(|t| t.is_dir())
-                && name_str != ".git"
-                && name_str != TRASH
-                && name_str != REVIEW_WORKTREES_SUBDIR
-                && !(depth == 0 && name_str == OUTPUTS_DIR)
+            let skip_steve_case_alias =
+                depth == 0 && name_str.eq_ignore_ascii_case(".steve") && name_str != ".steve";
+            if e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
+                && !name_str.eq_ignore_ascii_case(".git")
+                && !name_str.eq_ignore_ascii_case(TRASH)
+                && !name_str.eq_ignore_ascii_case(REVIEW_WORKTREES_SUBDIR)
+                && !(depth == 0 && name_str.eq_ignore_ascii_case(OUTPUTS_DIR))
+                && !skip_steve_case_alias
             {
                 child_dirs.push(e.path());
             }
@@ -562,20 +679,19 @@ pub(crate) fn reclaim_workspace_artifacts_in(
     extra_paths: &[String],
     ctx: HostGitContext<'_>,
 ) -> Vec<DiskFreed> {
-    if !dir.is_dir() {
+    if !is_real_dir(dir) {
         return Vec::new();
     }
     let targets = reclaimable_dirs_in(dir, extra_paths, ctx);
     if targets.is_empty() {
         return Vec::new();
     }
-    let moved = to_trash(trash, item, dir, &targets);
+    let (moved, mut freed) = to_trash_or_remove(trash, item, dir, &targets);
     invalidate_cache_for_path(dir);
-    if moved.is_empty() {
-        return Vec::new();
+    if !moved.is_empty() {
+        merge_freed(&mut freed, purge(trash));
+        invalidate_cache_for_path(trash);
     }
-    let freed = purge(trash);
-    invalidate_cache_for_path(trash);
     freed
 }
 
@@ -931,36 +1047,309 @@ pub fn trash_dir(worktrees: &Path) -> PathBuf {
     worktrees.join(TRASH)
 }
 
-pub fn to_trash(trash: &Path, item: &str, wt: &Path, dirs: &[PathBuf]) -> Vec<String> {
-    if dirs.is_empty() {
-        return vec![];
+fn os_str_to_cstring(s: &OsStr) -> io::Result<CString> {
+    CString::new(s.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))
+}
+
+fn open_dir_nofollow(parent_fd: libc::c_int, name: &CStr) -> io::Result<OwnedFd> {
+    // SAFETY: `name` is a valid NUL-terminated C string; `openat` returns `-1` on error or a new
+    // owned file descriptor on success.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: `fd` was returned by `openat` and is exclusively owned here.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
-    let folder = trash.join(format!("{item}@{}", crate::now()));
-    if let Err(e) = fs::create_dir_all(&folder) {
-        tracing::warn!("trash {}: {e}", folder.display());
-        return vec![];
+}
+
+fn fstatat_nofollow(parent_fd: libc::c_int, name: &CStr) -> io::Result<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `name` is NUL-terminated and `st` is initialized by `fstatat` on `0` return.
+    let rc = unsafe {
+        libc::fstatat(
+            parent_fd,
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: `fstatat` returned `0` and populated `st`.
+        Ok(unsafe { st.assume_init() })
     }
-    let mut moved = vec![];
-    for (n, d) in dirs.iter().enumerate() {
-        let rel = d
-            .strip_prefix(wt)
-            .unwrap_or(d)
-            .to_string_lossy()
-            .to_string();
-        let to = folder.join(format!("{n}-{}", rel.replace('/', "__")));
-        match fs::rename(d, &to) {
-            Ok(()) => moved.push(rel),
-            Err(e) => tracing::warn!("move {} to trash: {e}", d.display()),
+}
+
+/// Walks `rel` under `root` one segment at a time with `O_NOFOLLOW | O_DIRECTORY`, returning the
+/// verified parent directory fd and final leaf name (confirmed to be a non-symlink directory).
+fn open_parent_dir_nofollow(root: &Path, rel: &Path) -> io::Result<(OwnedFd, CString)> {
+    if is_protected_artifact_rel(rel, true) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "protected artifact path",
+        ));
+    }
+    let mut parts: Vec<CString> = Vec::new();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-normal path component",
+            ));
+        };
+        parts.push(os_str_to_cstring(seg)?);
+    }
+    let leaf = parts
+        .pop()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty relative path"))?;
+    let root_c = os_str_to_cstring(root.as_os_str())?;
+    let mut cur = open_dir_nofollow(libc::AT_FDCWD, &root_c)?;
+    for seg in parts {
+        cur = open_dir_nofollow(cur.as_raw_fd(), &seg)?;
+    }
+    let leaf_st = fstatat_nofollow(cur.as_raw_fd(), &leaf)?;
+    if (leaf_st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target is not a real directory",
+        ));
+    }
+    Ok((cur, leaf))
+}
+
+struct DirGuard(*mut libc::DIR);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `fdopendir` and is closed exactly once on drop.
+            unsafe {
+                libc::closedir(self.0);
+            }
         }
     }
+}
+
+fn read_dir_names_fd(dir_fd: libc::c_int) -> io::Result<Vec<CString>> {
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` returns a new fd or `-1` on error.
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `dup_fd` is exclusively transferred to `fdopendir` on success.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so we still own `dup_fd`.
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(err);
+    }
+    let _guard = DirGuard(dirp);
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: `dirp` is a valid `DIR*` guarded until end of function.
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: `d_name` is a NUL-terminated entry name returned by `readdir`.
+        let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = c_name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(c_name.to_owned());
+    }
+    Ok(names)
+}
+
+/// Iteratively deletes directory `leaf` relative to `root_parent_fd` without ever following a
+/// symlink (using `openat(O_NOFOLLOW | O_DIRECTORY)`, `fstatat(AT_SYMLINK_NOFOLLOW)`, and
+/// `unlinkat`), returning freed disk blocks converted to bytes. Used as the cross-volume `EXDEV`
+/// fallback when `renameat` into `.trash` crosses filesystem boundaries.
+fn remove_dir_nofollow_at(root_parent_fd: libc::c_int, leaf: &CStr) -> io::Result<u64> {
+    struct Frame {
+        dir_fd: OwnedFd,
+        name: CString,
+        children: Vec<CString>,
+        bytes: u64,
+    }
+
+    let first_fd = open_dir_nofollow(root_parent_fd, leaf)?;
+    let first_st = fstatat_nofollow(root_parent_fd, leaf)?;
+    let first_children = read_dir_names_fd(first_fd.as_raw_fd())?;
+    let mut stack = vec![Frame {
+        dir_fd: first_fd,
+        name: leaf.to_owned(),
+        children: first_children,
+        bytes: u64::try_from(first_st.st_blocks)
+            .unwrap_or(0)
+            .saturating_mul(512),
+    }];
+    let mut total_bytes: u64 = 0;
+
+    while let Some(top) = stack.last_mut() {
+        if let Some(child) = top.children.pop() {
+            let st = match fstatat_nofollow(top.dir_fd.as_raw_fd(), &child) {
+                Ok(st) => st,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let entry_bytes = u64::try_from(st.st_blocks).unwrap_or(0).saturating_mul(512);
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                let sub_fd = open_dir_nofollow(top.dir_fd.as_raw_fd(), &child)?;
+                let sub_children = read_dir_names_fd(sub_fd.as_raw_fd())?;
+                stack.push(Frame {
+                    dir_fd: sub_fd,
+                    name: child,
+                    children: sub_children,
+                    bytes: entry_bytes,
+                });
+            } else {
+                // SAFETY: `top.dir_fd` is open and `child` is NUL-terminated; unlinks file/symlink
+                // without following symlinks.
+                let rc = unsafe { libc::unlinkat(top.dir_fd.as_raw_fd(), child.as_ptr(), 0) };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::NotFound {
+                        return Err(err);
+                    }
+                } else {
+                    total_bytes = total_bytes.saturating_add(entry_bytes);
+                }
+            }
+        } else {
+            let done = stack.pop().expect("non-empty stack");
+            drop(done.dir_fd);
+            let parent_fd = stack
+                .last()
+                .map_or(root_parent_fd, |parent| parent.dir_fd.as_raw_fd());
+            // SAFETY: `parent_fd` is open and `done.name` is NUL-terminated.
+            let rc = unsafe { libc::unlinkat(parent_fd, done.name.as_ptr(), libc::AT_REMOVEDIR) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+            } else {
+                total_bytes = total_bytes.saturating_add(done.bytes);
+            }
+        }
+    }
+    Ok(total_bytes)
+}
+
+/// Moves verified non-symlink directories under `wt` into `trash` via `openat(O_NOFOLLOW)` +
+/// `renameat`. When `renameat` crosses filesystems (`EXDEV`), safely removes the directory in place
+/// via [`remove_dir_nofollow_at`] (never following symlinks) and records freed bytes directly.
+fn to_trash_or_remove(
+    trash: &Path,
+    item: &str,
+    wt: &Path,
+    dirs: &[PathBuf],
+) -> (Vec<String>, Vec<DiskFreed>) {
+    if dirs.is_empty() {
+        return (vec![], vec![]);
+    }
+    let folder = trash.join(format!("{item}@{}", crate::now()));
+    let dst_fd = fs::create_dir_all(&folder)
+        .and_then(|()| os_str_to_cstring(folder.as_os_str()))
+        .and_then(|c| open_dir_nofollow(libc::AT_FDCWD, &c));
+    let Ok(dst_fd) = dst_fd else {
+        tracing::warn!("trash {}: unable to open trash folder", folder.display());
+        return (vec![], vec![]);
+    };
+    let mut moved = vec![];
+    let mut direct_caches = vec![];
+    let mut direct_bytes: u64 = 0;
+    for (n, d) in dirs.iter().enumerate() {
+        let Ok(rel_path) = d.strip_prefix(wt) else {
+            tracing::warn!(
+                "skipping {} outside workspace {}",
+                d.display(),
+                wt.display()
+            );
+            continue;
+        };
+        let rel = rel_path.to_string_lossy().to_string();
+        let (parent_fd, leaf_c) = match open_parent_dir_nofollow(wt, rel_path) {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!("refusing move {} to trash: {e}", d.display());
+                continue;
+            }
+        };
+        let Ok(dst_name) = CString::new(format!("{n}-{}", rel.replace('/', "__"))) else {
+            continue;
+        };
+        // SAFETY: `parent_fd` and `dst_fd` are verified directory fds; `leaf_c` and `dst_name` are
+        // single-component NUL-terminated names. `renameat` does not follow symlinks.
+        let rc = unsafe {
+            libc::renameat(
+                parent_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+                dst_fd.as_raw_fd(),
+                dst_name.as_ptr(),
+            )
+        };
+        if rc == 0 {
+            moved.push(rel);
+            continue;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EXDEV) {
+            match remove_dir_nofollow_at(parent_fd.as_raw_fd(), &leaf_c) {
+                Ok(bytes) => {
+                    direct_caches.push(rel);
+                    direct_bytes = direct_bytes.saturating_add(bytes);
+                }
+                Err(rm_err) => {
+                    tracing::warn!("cross-volume EXDEV remove {} failed: {rm_err}", d.display());
+                }
+            }
+        } else {
+            tracing::warn!("move {} to trash: {err}", d.display());
+        }
+    }
+    drop(dst_fd);
     if moved.is_empty() {
         let _ = fs::remove_dir(&folder);
-    } else {
+    }
+    if !moved.is_empty() || !direct_caches.is_empty() {
         invalidate_cache_for_path(wt);
         invalidate_cache_for_path(trash);
         for d in dirs {
             invalidate_cache_for_path(d);
         }
+    }
+    let direct_freed = if direct_caches.is_empty() {
+        vec![]
+    } else {
+        direct_caches.sort();
+        vec![DiskFreed {
+            item: item.to_string(),
+            caches: direct_caches,
+            bytes: direct_bytes,
+        }]
+    };
+    (moved, direct_freed)
+}
+
+pub fn to_trash(trash: &Path, item: &str, wt: &Path, dirs: &[PathBuf]) -> Vec<String> {
+    let (mut moved, direct) = to_trash_or_remove(trash, item, wt, dirs);
+    for f in direct {
+        moved.extend(f.caches);
     }
     moved
 }
@@ -1017,7 +1406,7 @@ pub fn purge(trash: &Path) -> Vec<DiskFreed> {
                 })
                 .unwrap_or_default();
             let bytes = dir_bytes_unbounded(&folder);
-            let gone = if folder.is_dir() {
+            let gone = if is_real_dir(&folder) {
                 fs::remove_dir_all(&folder)
             } else {
                 fs::remove_file(&folder)
@@ -2590,6 +2979,50 @@ fn cached_procs(slot: &mut Option<Option<Vec<PathBuf>>>) -> Option<&[PathBuf]> {
     slot.get_or_insert_with(process_dirs).as_deref()
 }
 
+/// Fail-closed artifact reclamation helper for explicit `closed_scratch` / `artifact_targets`:
+/// refuses to reclaim any target when `procs` is `None` (process listing failed) or reports an
+/// active process with `cwd` under `dir`. Returns `(freed, freed_bytes_by_volume_id)`.
+fn reclaim_artifact_targets_with_procs(
+    trash: &Path,
+    targets: &[ReclaimCacheTarget],
+    procs: Option<&[PathBuf]>,
+    ctx: HostGitContext<'_>,
+) -> (Vec<DiskFreed>, BTreeMap<String, u64>) {
+    let mut freed = Vec::new();
+    let mut by_vol: BTreeMap<String, u64> = BTreeMap::new();
+    let Some(procs) = procs else {
+        return (freed, by_vol);
+    };
+    for c in targets {
+        let dir = Path::new(&c.path);
+        if !is_real_dir(dir) || in_use(dir, procs) {
+            continue;
+        }
+        let dirs = reclaimable_dirs_in(dir, &c.extra_artifact_paths, ctx);
+        if dirs.is_empty() {
+            continue;
+        }
+        let (moved, direct) = to_trash_or_remove(trash, &c.item, dir, &dirs);
+        let mut delta: u64 = direct.iter().map(|f| f.bytes).sum();
+        merge_freed(&mut freed, direct);
+        if !moved.is_empty() {
+            let purged = purge(trash);
+            delta = delta.saturating_add(purged.iter().map(|f| f.bytes).sum::<u64>());
+            merge_freed(&mut freed, purged);
+            invalidate_cache_for_path(dir);
+        } else if delta > 0 {
+            invalidate_cache_for_path(dir);
+        }
+        if delta > 0
+            && let Some(sp) = space::measure(dir).or_else(|| space::measure(trash))
+        {
+            let entry = by_vol.entry(sp.volume_id).or_insert(0);
+            *entry = entry.saturating_add(delta);
+        }
+    }
+    (freed, by_vol)
+}
+
 pub fn disk_reclaim_in(req: &DiskReclaimRequest, ctx: HostGitContext<'_>) -> DiskReclaimResponse {
     let started = Instant::now();
     let root = PathBuf::from(&req.worktrees_root);
@@ -2616,27 +3049,34 @@ pub fn disk_reclaim_in(req: &DiskReclaimRequest, ctx: HostGitContext<'_>) -> Dis
         }
     }
 
+    let mut freed_by_volume: BTreeMap<String, u64> = BTreeMap::new();
+    let record_volume_freed =
+        |target_dir: &Path, added: &[DiskFreed], by_vol: &mut BTreeMap<String, u64>| {
+            let delta: u64 = added.iter().map(|f| f.bytes).sum();
+            if delta == 0 {
+                return;
+            }
+            if let Some(sp) = space::measure(target_dir).or_else(measure_root) {
+                let entry = by_vol.entry(sp.volume_id).or_insert(0);
+                *entry = entry.saturating_add(delta);
+            }
+        };
+    record_volume_freed(&trash, &freed, &mut freed_by_volume);
+
     for c in &req.closed_worktrees {
         let wt = Path::new(&c.path);
-        let wt_exists = wt.exists();
-        if wt_exists && cached_procs(&mut procs_slot).is_some_and(|p| in_use(wt, p)) {
+        let wt_meta = fs::symlink_metadata(wt);
+        let wt_exists = wt_meta.is_ok();
+        if wt_meta
+            .as_ref()
+            .is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir())
+        {
             kept.push(DiskKept {
                 item: c.item.clone(),
-                reason: REASON_IN_USE.into(),
-                detail: None,
+                reason: REASON_REMOVE_FAILED.into(),
+                detail: Some("worktree path is not a real directory".into()),
             });
             continue;
-        }
-        // Reclaim build artifacts first so even dirty/unmerged/kept worktrees shed multi-GB build outputs.
-        if wt_exists {
-            let _ = to_trash(
-                &trash,
-                &c.item,
-                wt,
-                &reclaimable_dirs_in(wt, &c.extra_artifact_paths, ctx),
-            );
-            merge_freed(&mut freed, purge(&trash));
-            invalidate_cache_for_path(wt);
         }
         if c.repo.is_empty() {
             if wt_exists {
@@ -2658,6 +3098,51 @@ pub fn disk_reclaim_in(req: &DiskReclaimRequest, ctx: HostGitContext<'_>) -> Dis
                 });
             }
             continue;
+        }
+        if wt_exists && cached_procs(&mut procs_slot).is_none_or(|p| in_use(wt, p)) {
+            kept.push(DiskKept {
+                item: c.item.clone(),
+                reason: REASON_IN_USE.into(),
+                detail: None,
+            });
+            continue;
+        }
+        // Reclaim build artifacts ONLY after `repo` and linked-worktree identity pass validation,
+        // so invalid/symlink/locked/main-repo paths are never modified while genuine dirty
+        // worktrees still shed multi-GB build outputs.
+        if wt_exists {
+            match verify_linked_worktree_identity(repo, wt, ctx) {
+                Ok((wt_canon, _)) => {
+                    let targets = reclaimable_dirs_in(&wt_canon, &c.extra_artifact_paths, ctx);
+                    let (moved, direct) = to_trash_or_remove(&trash, &c.item, &wt_canon, &targets);
+                    record_volume_freed(&wt_canon, &direct, &mut freed_by_volume);
+                    merge_freed(&mut freed, direct);
+                    if !moved.is_empty() {
+                        let purged = purge(&trash);
+                        record_volume_freed(&wt_canon, &purged, &mut freed_by_volume);
+                        merge_freed(&mut freed, purged);
+                    }
+                    invalidate_cache_for_path(wt);
+                }
+                Err(LinkedWorktreeRemoval::Absent) => {}
+                Err(LinkedWorktreeRemoval::Dirty(err)) => {
+                    kept.push(DiskKept {
+                        item: c.item.clone(),
+                        reason: REASON_DIRTY.into(),
+                        detail: Some(err),
+                    });
+                    continue;
+                }
+                Err(LinkedWorktreeRemoval::Failed(err)) => {
+                    kept.push(DiskKept {
+                        item: c.item.clone(),
+                        reason: REASON_REMOVE_FAILED.into(),
+                        detail: Some(err),
+                    });
+                    continue;
+                }
+                Err(LinkedWorktreeRemoval::Removed) => {}
+            }
         }
         let branch = if !c.branch.is_empty() {
             Some(c.branch.clone())
@@ -2715,20 +3200,24 @@ pub fn disk_reclaim_in(req: &DiskReclaimRequest, ctx: HostGitContext<'_>) -> Dis
             (WorktreeTidy::Absent, _) => {}
         }
     }
-    merge_freed(&mut freed, purge(&trash));
+    let leftover_purged = purge(&trash);
+    record_volume_freed(&trash, &leftover_purged, &mut freed_by_volume);
+    merge_freed(&mut freed, leftover_purged);
 
     let mut reclaim_artifacts_for = |targets: &[ReclaimCacheTarget]| {
-        for c in targets {
-            let dir = Path::new(&c.path);
-            if !dir.is_dir() || cached_procs(&mut procs_slot).is_some_and(|p| in_use(dir, p)) {
-                continue;
-            }
-            let dirs = reclaimable_dirs_in(dir, &c.extra_artifact_paths, ctx);
-            let moved = to_trash(&trash, &c.item, dir, &dirs);
-            if !moved.is_empty() {
-                merge_freed(&mut freed, purge(&trash));
-                invalidate_cache_for_path(dir);
-            }
+        if !targets.iter().any(|c| is_real_dir(Path::new(&c.path))) {
+            return;
+        }
+        let (added, by_vol) = reclaim_artifact_targets_with_procs(
+            &trash,
+            targets,
+            cached_procs(&mut procs_slot),
+            ctx,
+        );
+        merge_freed(&mut freed, added);
+        for (vol_id, delta) in by_vol {
+            let entry = freed_by_volume.entry(vol_id).or_insert(0);
+            *entry = entry.saturating_add(delta);
         }
     };
 
@@ -2742,17 +3231,17 @@ pub fn disk_reclaim_in(req: &DiskReclaimRequest, ctx: HostGitContext<'_>) -> Dis
             break;
         }
         let wt = Path::new(&c.path);
-        if !wt.is_dir() || cached_procs(&mut procs_slot).is_none_or(|p| in_use(wt, p)) {
+        if !is_real_dir(wt) || cached_procs(&mut procs_slot).is_none_or(|p| in_use(wt, p)) {
             continue;
         }
-        let moved = to_trash(
-            &trash,
-            &c.item,
-            wt,
-            &reclaimable_dirs_in(wt, &c.extra_artifact_paths, ctx),
-        );
+        let dirs = reclaimable_dirs_in(wt, &c.extra_artifact_paths, ctx);
+        let (moved, direct) = to_trash_or_remove(&trash, &c.item, wt, &dirs);
+        record_volume_freed(wt, &direct, &mut freed_by_volume);
+        merge_freed(&mut freed, direct);
         if !moved.is_empty() {
-            merge_freed(&mut freed, purge(&trash));
+            let purged = purge(&trash);
+            record_volume_freed(wt, &purged, &mut freed_by_volume);
+            merge_freed(&mut freed, purged);
             invalidate_cache_for_path(wt);
         }
     }
@@ -2763,17 +3252,17 @@ pub fn disk_reclaim_in(req: &DiskReclaimRequest, ctx: HostGitContext<'_>) -> Dis
                 break;
             }
             let dir = Path::new(&c.path);
-            if !dir.is_dir() || cached_procs(&mut procs_slot).is_none_or(|p| in_use(dir, p)) {
+            if !is_real_dir(dir) || cached_procs(&mut procs_slot).is_none_or(|p| in_use(dir, p)) {
                 continue;
             }
-            let moved = to_trash(
-                &trash,
-                &c.item,
-                dir,
-                &reclaimable_dirs_in(dir, &c.extra_artifact_paths, ctx),
-            );
+            let dirs = reclaimable_dirs_in(dir, &c.extra_artifact_paths, ctx);
+            let (moved, direct) = to_trash_or_remove(&trash, &c.item, dir, &dirs);
+            record_volume_freed(dir, &direct, &mut freed_by_volume);
+            merge_freed(&mut freed, direct);
             if !moved.is_empty() {
-                merge_freed(&mut freed, purge(&trash));
+                let purged = purge(&trash);
+                record_volume_freed(dir, &purged, &mut freed_by_volume);
+                merge_freed(&mut freed, purged);
                 invalidate_cache_for_path(dir);
             }
         }
@@ -2782,8 +3271,16 @@ pub fn disk_reclaim_in(req: &DiskReclaimRequest, ctx: HostGitContext<'_>) -> Dis
     invalidate_cache_for_path(&trash);
     let freed_bytes: u64 = freed.iter().map(|f| f.bytes).sum();
     let sp_after = measure_root();
-    if let Some(ref sp) = sp_after {
-        adjust_after_reclaim(&sp.volume_id, freed_bytes);
+    let mut adjusted_volumes: BTreeSet<String> = BTreeSet::new();
+    for (vol_id, vol_freed) in &freed_by_volume {
+        if adjusted_volumes.insert(vol_id.clone()) {
+            adjust_after_reclaim(vol_id, *vol_freed);
+        }
+    }
+    if let Some(ref sp) = sp_after
+        && adjusted_volumes.insert(sp.volume_id.clone())
+    {
+        adjust_after_reclaim(&sp.volume_id, 0);
     }
     if let Some(sc_sp) = req
         .scratch_root
@@ -2791,8 +3288,9 @@ pub fn disk_reclaim_in(req: &DiskReclaimRequest, ctx: HostGitContext<'_>) -> Dis
         .filter(|p| !p.is_empty())
         .map(Path::new)
         .and_then(space::measure)
+        && adjusted_volumes.insert(sc_sp.volume_id.clone())
     {
-        adjust_after_reclaim(&sc_sp.volume_id, freed_bytes);
+        adjust_after_reclaim(&sc_sp.volume_id, 0);
     }
     if freed_bytes > 0 {
         metrics::counter!("steve_node_disk_reclaim_bytes_total").increment(freed_bytes);
@@ -3781,5 +4279,210 @@ mod tests {
         assert!(resp_pre.entries[0].unpushed_subjects.is_empty());
         assert_eq!(resp_pre.entries[1].unpushed_commits, None);
         assert_eq!(resp_pre.entries[1].branch_head, None);
+    }
+
+    #[test]
+    fn artifact_reclaim_blocks_git_tracked_case_aliases_symlinks_and_missing_markers() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hk_ctx = test_housekeeping_ctx(tmp.path());
+        let ctx = hk_ctx.host_git_context();
+
+        // 1. Non-git scratch: generic `target`/`deps`/`Pods` without build markers stay intact.
+        let scratch = tmp.path().join("scratch");
+        for dir in [
+            "target",
+            "deps",
+            "Pods",
+            "outputs",
+            "OUTPUTS",
+            ".steve",
+            "sub/.git",
+            "nested_repo/.git",
+        ] {
+            let p = scratch.join(dir);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("keep.txt"), "keep").unwrap();
+        }
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        symlink(scratch.join("outputs"), scratch.join("foo")).unwrap();
+        symlink(&outside, scratch.join("escape_leaf")).unwrap();
+        symlink(tmp.path().join("missing_target"), scratch.join("dangling")).unwrap();
+        fs::create_dir_all(scratch.join("ok_dist")).unwrap();
+        fs::write(scratch.join("ok_dist/bundle.js"), vec![1u8; 8192]).unwrap();
+
+        let extras: Vec<String> = [
+            ".git",
+            ".GIT",
+            "sub/.git",
+            "sub/.GIT",
+            "outputs",
+            "OUTPUTS",
+            ".steve",
+            ".STEVE",
+            "a//b",
+            "foo",
+            "foo/keep",
+            "escape_leaf",
+            "dangling",
+            "nested_repo",
+            "ok_dist",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let found = reclaimable_dirs_in(&scratch, &extras, ctx);
+        assert_eq!(found, vec![scratch.join("ok_dist")], "found={found:?}");
+
+        // Symlinked workspace root must yield nothing and refuse reclamation.
+        let root_link = tmp.path().join("scratch_link");
+        symlink(&scratch, &root_link).unwrap();
+        let trash = tmp.path().join("worktrees/.trash");
+        assert!(
+            reclaim_workspace_artifacts_in(&trash, "ST-L", &root_link, &["ok_dist".into()], ctx)
+                .is_empty()
+        );
+        assert!(scratch.join("ok_dist/bundle.js").exists());
+
+        // 2. Git repo: extra_paths with tracked files are refused; untracked extra_paths are allowed.
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        run_git_checked(&repo, &["init", "-q", "-b", "main"]);
+        run_git_checked(&repo, &["config", "user.email", "t@example.com"]);
+        run_git_checked(&repo, &["config", "user.name", "t"]);
+        run_git_checked(&repo, &["add", "."]);
+        run_git_checked(&repo, &["commit", "-q", "-m", "init"]);
+        fs::create_dir_all(repo.join("untracked_out")).unwrap();
+        fs::write(repo.join("untracked_out/a.bin"), vec![2u8; 8192]).unwrap();
+        let git_found = reclaimable_dirs_in(
+            &repo,
+            &["src".into(), ".GIT".into(), "untracked_out".into()],
+            ctx,
+        );
+        assert_eq!(
+            git_found,
+            vec![repo.join("untracked_out")],
+            "git_found={git_found:?}"
+        );
+
+        // 3. Fail-closed procs=None leaves explicit artifact targets untouched.
+        let target_req = vec![ReclaimCacheTarget {
+            item: "ST-FC".into(),
+            path: scratch.to_string_lossy().into_owned(),
+            extra_artifact_paths: vec!["ok_dist".into()],
+        }];
+        let (freed_none, by_vol_none) =
+            reclaim_artifact_targets_with_procs(&trash, &target_req, None, ctx);
+        assert!(freed_none.is_empty() && by_vol_none.is_empty());
+        assert!(scratch.join("ok_dist/bundle.js").exists());
+
+        // 4. Non-following EXDEV removal deletes dir tree without following nested symlink.
+        let exdev_dir = scratch.join("exdev_cache");
+        fs::create_dir_all(exdev_dir.join("sub")).unwrap();
+        fs::write(exdev_dir.join("sub/blob"), vec![3u8; 4096]).unwrap();
+        symlink(&outside, exdev_dir.join("link_out")).unwrap();
+        let (parent_fd, leaf_c) =
+            open_parent_dir_nofollow(&scratch, Path::new("exdev_cache")).unwrap();
+        let removed_bytes = remove_dir_nofollow_at(parent_fd.as_raw_fd(), &leaf_c).unwrap();
+        assert!(removed_bytes > 0);
+        assert!(fs::symlink_metadata(&exdev_dir).is_err());
+        assert!(
+            outside.join("secret.txt").exists(),
+            "symlink target must remain untouched"
+        );
+    }
+
+    #[test]
+    fn disk_reclaim_validates_repo_before_reclaim_and_dedups_same_volume_adjust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hk_ctx = test_housekeeping_ctx(tmp.path());
+        let ctx = hk_ctx.host_git_context();
+        let wts = tmp.path().join("worktrees");
+        let sc_root = tmp.path().join("scratch");
+        fs::create_dir_all(&wts).unwrap();
+        fs::create_dir_all(&sc_root).unwrap();
+
+        // Main repo passed as `closed_worktrees` with empty/non-git repo must keep its build dir.
+        let fake_wt = wts.join("ST-FAKE");
+        fs::create_dir_all(fake_wt.join("dist")).unwrap();
+        fs::write(fake_wt.join("dist/app.js"), vec![9u8; 64 * 1024]).unwrap();
+        let bad_resp = disk_reclaim_in(
+            &DiskReclaimRequest {
+                worktrees_root: wts.to_string_lossy().into_owned(),
+                scratch_root: Some(sc_root.to_string_lossy().into_owned()),
+                low_bytes: 0,
+                git_projects: vec![],
+                closed_worktrees: vec![ReclaimClosedTarget {
+                    item: "ST-FAKE".into(),
+                    path: fake_wt.to_string_lossy().into_owned(),
+                    repo: tmp.path().join("not-a-repo").to_string_lossy().into_owned(),
+                    branch: "steve/fake".into(),
+                    keep_unmerged: false,
+                    extra_artifact_paths: vec!["dist".into()],
+                }],
+                idle_worktrees: vec![],
+                ended_scratch: vec![],
+                closed_scratch: vec![],
+                artifact_targets: vec![],
+            },
+            ctx,
+        );
+        assert!(
+            fake_wt.join("dist/app.js").exists(),
+            "artifacts must not be deleted before repo validation"
+        );
+        assert_eq!(bad_resp.kept.len(), 1);
+
+        // Same-volume `worktrees_root` + `scratch_root` must subtract `freed_bytes` only once.
+        let sc_item = sc_root.join("ST-VOL");
+        fs::create_dir_all(sc_item.join("dist")).unwrap();
+        fs::write(sc_item.join("dist/big.bin"), vec![4u8; 256 * 1024]).unwrap();
+        let sp = space::measure(&sc_root).unwrap();
+        {
+            let mut guard = volume_buckets().lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                sp.volume_id.clone(),
+                VolumeBucketMetrics {
+                    worktree_bytes: 0,
+                    worktree_reclaimable: 0,
+                    scratch_bytes: 2 * 1024 * 1024,
+                    scratch_reclaimable: 2 * 1024 * 1024,
+                    trash_bytes: 0,
+                    has_worktrees: true,
+                    has_scratch: true,
+                    has_trash: false,
+                },
+            );
+        }
+        let resp = disk_reclaim_in(
+            &DiskReclaimRequest {
+                worktrees_root: wts.to_string_lossy().into_owned(),
+                scratch_root: Some(sc_root.to_string_lossy().into_owned()),
+                low_bytes: 0,
+                git_projects: vec![],
+                closed_worktrees: vec![],
+                idle_worktrees: vec![],
+                ended_scratch: vec![],
+                closed_scratch: vec![ReclaimCacheTarget {
+                    item: "ST-VOL".into(),
+                    path: sc_item.to_string_lossy().into_owned(),
+                    extra_artifact_paths: vec!["dist".into()],
+                }],
+                artifact_targets: vec![],
+            },
+            ctx,
+        );
+        let freed: u64 = resp.freed.iter().map(|f| f.bytes).sum();
+        assert!(freed > 0);
+        let after = volume_bucket(&sp.volume_id).unwrap();
+        assert_eq!(
+            after.scratch_reclaimable,
+            (2 * 1024 * 1024_u64).saturating_sub(freed),
+            "same-volume bucket must subtract freed_bytes once, not twice"
+        );
     }
 }

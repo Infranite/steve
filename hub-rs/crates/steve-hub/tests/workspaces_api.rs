@@ -18,6 +18,7 @@ struct Env {
     _home: tempfile::TempDir,
     _local_node: Option<local_node::AttachedLocalNode>,
     store: steve_store::Store,
+    domain: Arc<steve_hub::wire::core::CoreDomain>,
     base: String,
     http: reqwest::Client,
     cookie: String,
@@ -100,6 +101,7 @@ async fn start_with(local: bool, extra_vars: &[(&str, &str)]) -> Env {
     )));
     let w = steve_hub::wire::wire_with(&cfg, &bus, Arc::new(get.clone())).expect("wire");
     let store = w.backend.0.clone();
+    let domain = w.domain.clone();
     let local_node = local_node::attach(&w, &cfg, &vars).await;
     let st = AppState::new(cfg.clone(), w.backend, w.domain, bus)
         .with_nodes(w.nodes.clone())
@@ -137,6 +139,7 @@ async fn start_with(local: bool, extra_vars: &[(&str, &str)]) -> Env {
         _home: home,
         _local_node: local_node,
         store,
+        domain,
         base,
         http,
         cookie,
@@ -285,6 +288,7 @@ async fn project_artifact_paths_item_reclaim_and_disk_low_decision_http() {
     let item_id = item["id"].as_str().unwrap().to_string();
     let sc = e.scratch.join(&item_id);
     std::fs::create_dir_all(sc.join("target/debug")).unwrap();
+    std::fs::write(sc.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
     std::fs::write(sc.join("target/debug/app"), vec![1u8; 700 * 1024]).unwrap();
     std::fs::create_dir_all(sc.join("dist-cache")).unwrap();
     std::fs::write(sc.join("dist-cache/bundle.js"), vec![2u8; 100 * 1024]).unwrap();
@@ -292,7 +296,36 @@ async fn project_artifact_paths_item_reclaim_and_disk_low_decision_http() {
     std::fs::create_dir_all(sc.join("outputs")).unwrap();
     std::fs::write(sc.join("outputs/report.md"), "# Report\n").unwrap();
 
-    // 3. `GET /api/system/workspaces` populates volumes, alert_threshold, `disk_usage`, & opens `disk_low` card.
+    // Non-owner member cannot PATCH build_artifact_paths (P0-1) or POST reclaim-artifacts (P1-3).
+    steve_store::testkit::hub::api::seed_member_session(
+        &e.store,
+        "sub_non_owner",
+        "NonOwner",
+        &["default"],
+        "tok_non_owner_disk",
+    )
+    .expect("seed non-owner member");
+    let patch_forbidden = e
+        .http
+        .patch(format!("{}/api/projects/{pid}", e.base))
+        .header("cookie", "steve_session=tok_non_owner_disk")
+        .json(&serde_json::json!({ "build_artifact_paths": ["src"] }))
+        .send()
+        .await
+        .expect("non-owner patch");
+    assert_eq!(patch_forbidden.status().as_u16(), 403);
+    let reclaim_forbidden = e
+        .http
+        .post(format!("{}/api/items/{item_id}/reclaim-artifacts", e.base))
+        .header("cookie", "steve_session=tok_non_owner_disk")
+        .send()
+        .await
+        .expect("non-owner reclaim");
+    assert_eq!(reclaim_forbidden.status().as_u16(), 403);
+    assert!(sc.join("dist-cache/bundle.js").exists());
+
+    // 3. `GET /api/system/workspaces` is strictly read-only (does NOT open `disk_low` card),
+    //    while populating volumes, alert_threshold, and cached `disk_usage`.
     let (s, ws_rep) = e.call("GET", "/api/system/workspaces", None).await;
     assert_eq!(s, 200, "{ws_rep}");
     assert!(
@@ -300,6 +333,15 @@ async fn project_artifact_paths_item_reclaim_and_disk_low_decision_http() {
         "{ws_rep}"
     );
     assert!(ws_rep["alert_threshold"].as_u64().unwrap() > 0, "{ws_rep}");
+    assert!(
+        e.store
+            .decisions()
+            .open("default")
+            .unwrap()
+            .into_iter()
+            .all(|d| d.subject_type != "disk_low"),
+        "GET /api/system/workspaces must stay read-only and never open decisions"
+    );
 
     let (s, got_item) = e.call("GET", &format!("/api/items/{item_id}"), None).await;
     assert_eq!(s, 200, "{got_item}");
@@ -309,7 +351,11 @@ async fn project_artifact_paths_item_reclaim_and_disk_low_decision_http() {
         "{got_item}"
     );
 
-    // 4. Inbox `DISK_LOW` card exists and one-click `reclaim_all` via `/api/decisions/:id` cleans & settles.
+    // 4. Explicit background alert sync opens `DISK_LOW` card, and one-click `reclaim_all` cleans & settles.
+    e.domain
+        .sync_disk_alert_decision()
+        .await
+        .expect("sync disk alert");
     let found_card: std::sync::Mutex<Option<(String, i64)>> = std::sync::Mutex::new(None);
     steve_runtime::testkit::eventually("open disk_low card appears in snapshot", || async {
         let (s, snap) = e.call("GET", "/api/snapshot?kinds=decision", None).await;

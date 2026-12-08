@@ -175,6 +175,7 @@
   "hub.item.origin.subitem": "子事项",
   "hub.item.origin.thread": "主对话消息",
   "hub.item.project_none": "无",
+  "hub.item.reclaim_owner_only": "只有工作空间主人或实例管理员可以清理构建产物",
   "hub.item.source_manual": "手动新建",
   "hub.item.timeline.design_gate_off": "关闭设计确认",
   "hub.item.timeline.design_gate_on": "开启设计确认：交付后先由你确认设计，再决定是否实现",
