@@ -921,3 +921,250 @@ async fn rejoining_disconnected_spaces_restores_default_settings_by_kind_and_mod
         "rejoining a DM as a bot must not mute it"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delayed_or_backfill_messages_after_space_left_keep_space_left() {
+    use steve_channels::SpaceEvent;
+    use steve_store::channel_spaces::{self, registration, rows};
+
+    let h = setup(1000, json!({ "platform": FakeChannel::SYSTEM }));
+    let first =
+        h.ch.on_message(
+            WS,
+            &h.mine,
+            own_copy("退群前消息", T, Some("ev_before_left")),
+        )
+        .await
+        .expect("initial message");
+    let space_id = first.space_id.clone();
+    assert!(
+        h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap()
+    );
+
+    let left =
+        h.ch.on_space_event(
+            WS,
+            &h.mine,
+            SpaceEvent::Left {
+                space_ext_id: "G1".into(),
+                archived: false,
+            },
+        )
+        .await
+        .expect("space left event")
+        .expect("space change");
+    assert_eq!(left.space_id, space_id);
+    assert_eq!(left.status, "left");
+    let row_after_left = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row after left");
+    assert_eq!(row_after_left.status, "left");
+    assert!(
+        !h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap(),
+        "SpaceEvent::Left must stamp space_identities.left_at"
+    );
+
+    // A delayed live message arriving after SpaceEvent::Left must keep both the space `left`
+    // and this connection's `space_identities.left_at` intact.
+    let delayed =
+        h.ch.on_message(
+            WS,
+            &h.mine,
+            own_copy(
+                "退群前延迟到达的消息",
+                T + 1_000,
+                Some("ev_delayed_after_left"),
+            ),
+        )
+        .await
+        .expect("delayed message after left");
+    assert_eq!(delayed.space_id, space_id);
+    let row_after_delayed = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row after delayed message");
+    assert_eq!(
+        row_after_delayed.status, "left",
+        "delayed message after SpaceEvent::Left must keep space left"
+    );
+    assert!(
+        !h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap(),
+        "delayed message must not clear space_identities.left_at"
+    );
+
+    // A backfill message arriving after SpaceEvent::Left must also keep the space & identity left.
+    let backfilled =
+        h.ch.on_message(
+            WS,
+            &h.mine,
+            own_copy("退群后的回填消息", T + 500, Some("ev_backfill_after_left")).backfill(),
+        )
+        .await
+        .expect("backfill message after left");
+    assert_eq!(backfilled.space_id, space_id);
+    let row_after_backfill = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row after backfill message");
+    assert_eq!(
+        row_after_backfill.status, "left",
+        "backfill message after SpaceEvent::Left must keep space left"
+    );
+    assert!(
+        !h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap(),
+        "backfill message must not clear space_identities.left_at"
+    );
+
+    // Explicit SpaceEvent::Joined reactivates both the space and the connection's identity row.
+    let rejoined =
+        h.ch.on_space_event(
+            WS,
+            &h.mine,
+            SpaceEvent::Joined {
+                space_ext_id: "G1".into(),
+                name: Some("运维群".into()),
+                has_external: Some(false),
+            },
+        )
+        .await
+        .expect("space joined event")
+        .expect("rejoin change");
+    assert_eq!(rejoined.space_id, space_id);
+    assert_eq!(rejoined.status, "active");
+    let row_after_join = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row after rejoin");
+    assert_eq!(row_after_join.status, "active");
+    assert!(
+        h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap(),
+        "explicit SpaceEvent::Joined must clear space_identities.left_at"
+    );
+
+    // Even when `space_identities.left_at` is NULL (e.g. direct `status = "left"` row), a delayed
+    // message on an already-seen connection does not reactivate the space.
+    h.env
+        .store()
+        .write(|w| registration::set_state(w, &space_id, registration::State::Left, T + 2_000))
+        .unwrap();
+    let legacy_delayed =
+        h.ch.on_message(
+            WS,
+            &h.mine,
+            own_copy("旧态退群延迟消息", T + 2_100, Some("ev_legacy_left")),
+        )
+        .await
+        .expect("legacy left delayed message");
+    assert_eq!(legacy_delayed.space_id, space_id);
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| rows::get(r, &space_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        "left",
+        "delayed message on already-seen identity must keep legacy left space left"
+    );
+
+    // Dual-connection case: `h.bot` remains active while `h.mine` leaves; a delayed message on
+    // `h.mine` must NOT restore `h.mine` as an active identity, and explicit `Joined` restores it.
+    let bot_msg = FakeChannel::message("G1", "om_bot_join_g1", "ualice", "机器人加入");
+    let bot_seen =
+        h.ch.on_message(WS, &h.bot, bot_msg)
+            .await
+            .expect("bot sees G1");
+    assert_eq!(bot_seen.space_id, space_id);
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| rows::get(r, &space_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        "active",
+        "a newly-seeing connection must still reactivate a left space"
+    );
+    h.ch.on_space_event(
+        WS,
+        &h.mine,
+        SpaceEvent::Left {
+            space_ext_id: "G1".into(),
+            archived: false,
+        },
+    )
+    .await
+    .expect("mine leaves shared G1");
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| rows::get(r, &space_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        "active",
+        "shared space remains active via h.bot"
+    );
+    h.ch.on_message(
+        WS,
+        &h.mine,
+        own_copy("双连接退群后延迟消息", T + 3_000, Some("ev_dual_delayed")),
+    )
+    .await
+    .expect("dual delayed message");
+    assert!(
+        !h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap(),
+        "delayed message on departed identity in shared space must keep left_at set"
+    );
+    assert!(
+        h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.bot))
+            .unwrap()
+    );
+    h.ch.on_space_event(
+        WS,
+        &h.mine,
+        SpaceEvent::Joined {
+            space_ext_id: "G1".into(),
+            name: Some("运维群".into()),
+            has_external: Some(false),
+        },
+    )
+    .await
+    .expect("mine rejoins shared G1");
+    assert!(
+        h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap(),
+        "explicit Joined in shared space must restore active identity"
+    );
+}

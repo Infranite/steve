@@ -233,6 +233,20 @@ pub fn restore_connection(
     )? > 0)
 }
 
+/// Outcome of recording a passive connection sighting in `space_identities`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sighting {
+    /// No prior row existed for `(space, connection)`; inserted a new active identity row.
+    Inserted,
+    /// An active row already existed and its `owner_user` or `platform` metadata was updated.
+    MetadataUpdated,
+    /// An active row already existed with matching metadata.
+    Unchanged,
+    /// A departed row (`left_at IS NOT NULL`) already existed; `left_at` was kept intact so
+    /// delayed or backfilled messages do not reactivate a connection that left the space.
+    Left,
+}
+
 pub fn see(
     w: &mut W<'_>,
     ws: &str,
@@ -240,7 +254,7 @@ pub fn see(
     connection: &str,
     platform: Option<&str>,
     now: i64,
-) -> Result<bool> {
+) -> Result<Sighting> {
     let owner = connections::lifecycle::personal_user(w, ws, connection)?;
     let existing = w.one(
         Query::select()
@@ -258,19 +272,24 @@ pub fn see(
     )?;
     if let Some((left_at, old_owner, old_platform)) = existing {
         let platform = platform.or(old_platform.as_deref());
-        if left_at.is_none() && old_owner == owner && platform == old_platform.as_deref() {
-            return Ok(false);
+        let meta_changed = old_owner != owner || platform != old_platform.as_deref();
+        if meta_changed {
+            w.exec(
+                Query::update()
+                    .table("space_identities")
+                    .value("owner_user", owner)
+                    .value("platform", platform)
+                    .and_where(Expr::col("space_id").eq(space))
+                    .and_where(Expr::col("connection_id").eq(connection)),
+            )?;
         }
-        w.exec(
-            Query::update()
-                .table("space_identities")
-                .value("left_at", Option::<i64>::None)
-                .value("owner_user", owner)
-                .value("platform", platform)
-                .and_where(Expr::col("space_id").eq(space))
-                .and_where(Expr::col("connection_id").eq(connection)),
-        )?;
-        return Ok(true);
+        return Ok(if left_at.is_some() {
+            Sighting::Left
+        } else if meta_changed {
+            Sighting::MetadataUpdated
+        } else {
+            Sighting::Unchanged
+        });
     }
     let (count, last): (i64, Option<i64>) = w
         .one(
@@ -305,7 +324,7 @@ pub fn see(
                 platform.into(),
             ]),
     )?;
-    Ok(true)
+    Ok(Sighting::Inserted)
 }
 
 pub fn describe(
@@ -508,6 +527,19 @@ pub fn leave_identity(w: &mut W<'_>, space: &str, conn: &str, now: i64) -> Resul
             .and_where(Expr::col("space_id").eq(space))
             .and_where(Expr::col("connection_id").eq(conn))
             .and_where(Expr::col("left_at").is_null()),
+    )? != 0)
+}
+
+/// Clears `space_identities.left_at` when `conn` explicitly rejoins `space`
+/// (e.g. `SpaceEvent::Joined` or unarchiving an archived space).
+pub fn rejoin_identity(w: &mut W<'_>, space: &str, conn: &str) -> Result<bool> {
+    Ok(w.exec(
+        Query::update()
+            .table("space_identities")
+            .value("left_at", Option::<i64>::None)
+            .and_where(Expr::col("space_id").eq(space))
+            .and_where(Expr::col("connection_id").eq(conn))
+            .and_where(Expr::col("left_at").is_not_null()),
     )? != 0)
 }
 

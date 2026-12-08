@@ -1084,6 +1084,10 @@ impl Channels {
         )?;
         if !created {
             // added back after leaving (or a space first seen through a message): refresh it
+            registration::rejoin_identity(w, &space.id, conn)?;
+            if space.via.is_empty() {
+                registration::restore_connection(w, ws, &space.id, conn, &space.external_id, now)?;
+            }
             registration::set_state(w, &space.id, registration::State::Active, now)?;
             if !fresh_info && space.kind != "dm" {
                 registration::reset_membership(w, &space.id, now)?;
