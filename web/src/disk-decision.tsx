@@ -92,7 +92,7 @@ export function DiskLowDecisionBody({
     </div>
     {foot(
       <div className="flex w-full flex-wrap items-center justify-between gap-2">
-        <a href="#/settings/data" className="type-footnote text-muted-foreground hover:text-foreground hover:underline">
+        <a href="#/settings/storage" className="type-footnote text-muted-foreground hover:text-foreground hover:underline">
           {t("views:decision.diskLowOpenSettings")}
         </a>
         <div className="flex flex-wrap gap-2">

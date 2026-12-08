@@ -1347,6 +1347,7 @@ impl Core {
         if delegated.is_none()
             && let Ok(Some(d)) = self.store().decision(id)
             && d.revision == revision
+            && d.status == steve_types::DecisionStatus::Open
             && d.subject_type == steve_types::DISK_LOW
             && !self
                 .store()
@@ -1380,6 +1381,7 @@ impl Core {
         text: &str,
         actor: &str,
     ) -> Result<Decision> {
+        validate_decision_choice(d, choice)?;
         let result = if choice == "reclaim_all" {
             let item_ids: Vec<String> = match d.question_template.as_ref() {
                 Some(steve_types::DecisionPrompt::DiskLow { items, .. }) => items
@@ -1407,8 +1409,20 @@ impl Core {
         let db = tx.db();
         let current = db
             .decision(&d.id)?
-            .filter(|cur| cur.revision == revision)
-            .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))?;
+            .filter(|cur| {
+                cur.revision == revision && cur.status == steve_types::DecisionStatus::Open
+            })
+            .ok_or_else(|| {
+                if choice == "reclaim_all" {
+                    tracing::warn!(
+                        decision = %d.id,
+                        expected_revision = revision,
+                        actor,
+                        "disk_low reclaim completed before decision changed concurrently"
+                    );
+                }
+                msg(steve_i18n::t!("core.decision.handled"))
+            })?;
         let cx = steve_modules::decisions::DecisionCx {
             ws: &current.workspace_id,
             actor,
@@ -1914,15 +1928,29 @@ impl Core {
                     .inspect_branch(&wt_identity.repo, b)
                     .is_some_and(|(merged, _)| merged)
             });
-            if let Some(outcome) =
+            // Bind the result before `if let` so the temporary `Tx` guard is dropped before any
+            // off-lock housekeeping RPC or follow-up `self.tx()` call (avoids self-deadlock).
+            let dispatched =
                 self.tx()
-                    .dispatch_tidy_by_backend(item_id, &plan, keep_branch, started)?
-            {
+                    .dispatch_tidy_by_backend(item_id, &plan, keep_branch, started)?;
+            if let Some(outcome) = dispatched {
                 if outcome == TidyOutcome::Dispatched {
-                    let scratch_resp =
-                        self.reclaim_single_closed(None, Some(plan.scratch_target.clone()))?;
-                    self.tx()
-                        .apply_tidy_scratch_only_response(item_id, &plan, &scratch_resp)?;
+                    match self.reclaim_single_closed(None, Some(plan.scratch_target.clone())) {
+                        Ok(scratch_resp) => {
+                            self.tx().apply_tidy_scratch_only_response(
+                                item_id,
+                                &plan,
+                                &scratch_resp,
+                            )?;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                item = item_id,
+                                error = %err,
+                                "backend worktree tidy dispatched, but follow-up scratch artifact reclaim failed"
+                            );
+                        }
+                    }
                 }
                 return Ok(outcome);
             }
@@ -1995,22 +2023,35 @@ impl Core {
             .map_err(|e| CoreError::Msg(format!("tidy_branch dispatch task: {e}")))??;
             if let Some(outcome) = outcome {
                 if outcome == TidyOutcome::Dispatched {
-                    let scratch_resp = self
+                    match self
                         .reclaim_single_closed_async(None, Some(plan.scratch_target.clone()))
-                        .await?;
-                    let this = self.clone();
-                    let item_owned = item_id.to_string();
-                    tokio::task::spawn_blocking(steve_i18n::carry(move || {
-                        this.tx().apply_tidy_scratch_only_response(
-                            &item_owned,
-                            &plan,
-                            &scratch_resp,
-                        )
-                    }))
-                    .await
-                    .map_err(|e| {
-                        CoreError::Msg(format!("tidy_branch backend scratch apply task: {e}"))
-                    })??;
+                        .await
+                    {
+                        Ok(scratch_resp) => {
+                            let this = self.clone();
+                            let item_owned = item_id.to_string();
+                            tokio::task::spawn_blocking(steve_i18n::carry(move || {
+                                this.tx().apply_tidy_scratch_only_response(
+                                    &item_owned,
+                                    &plan,
+                                    &scratch_resp,
+                                )
+                            }))
+                            .await
+                            .map_err(|e| {
+                                CoreError::Msg(format!(
+                                    "tidy_branch backend scratch apply task: {e}"
+                                ))
+                            })??;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                item = item_id,
+                                error = %err,
+                                "backend worktree tidy dispatched, but follow-up scratch artifact reclaim failed"
+                            );
+                        }
+                    }
                 }
                 return Ok(outcome);
             }

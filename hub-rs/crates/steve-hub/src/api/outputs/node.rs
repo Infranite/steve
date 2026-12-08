@@ -2707,7 +2707,6 @@ mod tests {
             id: na::RootId::new("work").unwrap(),
             display: "~/work".into(),
             access: na::RootAccess::ReadWrite,
-            category: None,
         }]);
         n.put_file("work", "far/docs/a.md", b"# A");
         n.put_file("work", "far/docs/b.png", b"png");

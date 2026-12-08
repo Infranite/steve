@@ -2147,10 +2147,7 @@ pub(crate) fn prepare_review_worktree(
         )?;
         Ok(actual_branch)
     } else {
-        let start_point = match base {
-            Some(b) => b.to_string(),
-            None => fresh_base(commands, repo)?,
-        };
+        let start_point = fresh_base_for(commands, repo, base)?;
         checkout_on_shadow(
             commands,
             &path_canon,

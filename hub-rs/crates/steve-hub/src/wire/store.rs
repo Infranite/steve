@@ -466,6 +466,7 @@ impl StoreBackend {
             default_bot: p.default_bot.clone(),
             release,
             build_artifact_paths: p.build_artifact_paths.clone(),
+            ..Default::default()
         };
         obj(self.0.projects().create(ws, &np).map_err(err)?)
     }

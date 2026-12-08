@@ -1003,19 +1003,22 @@ impl Core {
 
     /// Reclaims build artifacts for one item (worktree and/or scratch) on explicit user request.
     pub fn reclaim_item_artifacts(&self, item_id: &str, actor: &str) -> Result<Reclaimed> {
-        let item = self
-            .tx()
-            .db()
-            .item(item_id)?
-            .ok_or_else(|| steve_modules::ApiError::not_found(item_id))?;
-        let sessions = self.tx().db().sessions_of_item(&item.id)?;
-        if sessions.iter().any(|s| self.tx().busy(&s.id)) {
-            return Err(CoreError::Status(
-                409,
-                steve_i18n::t!("core.workspace.item_busy"),
-            ));
-        }
-        let ids = [item.id];
+        let resolved_id = {
+            let t = self.tx();
+            let item = t
+                .db()
+                .item(item_id)?
+                .ok_or_else(|| steve_modules::ApiError::not_found(item_id))?;
+            let sessions = t.db().sessions_of_item(&item.id)?;
+            if sessions.iter().any(|s| t.busy(&s.id)) {
+                return Err(CoreError::Status(
+                    409,
+                    steve_i18n::t!("core.workspace.item_busy"),
+                ));
+            }
+            item.id
+        };
+        let ids = [resolved_id];
         self.reclaim_workspaces_as(ReclaimTrigger::ItemAction, actor, Some(&ids), true)
     }
 
@@ -1277,14 +1280,60 @@ impl Core {
         Ok(report)
     }
 
+    /// Expires any still-open `DISK_LOW` alerts without asking the Node for a full `disk_inspect`
+    /// walk when `STEVE_DISK_ALERT_GB=0` disables low-disk alert cards (`free < 0` is impossible).
+    fn expire_all_disk_low_alerts(&self) -> Result<()> {
+        let (workspaces, store) = {
+            let t = self.tx();
+            (t.db().workspace_ids()?, t.db().store().clone())
+        };
+        for ws in workspaces {
+            let open: Vec<_> = store
+                .decisions()
+                .open(&ws)?
+                .into_iter()
+                .filter(|d| d.subject_type == steve_types::DISK_LOW)
+                .collect();
+            if open.is_empty() {
+                continue;
+            }
+            store.write::<_, CoreError>(|w| {
+                let mut rows = steve_store::DecisionRows(w);
+                for existing in &open {
+                    if let Some(cur) =
+                        rows.open_for(&ws, steve_types::DISK_LOW, &existing.subject_id)?
+                    {
+                        rows.apply(
+                            &cur,
+                            DecisionChange::Expire,
+                            &json!({ "reason": "disk_recovered" }),
+                            None,
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// Native async counterpart to [`Self::sync_disk_alert_decision`].
     pub async fn sync_disk_alert_decision_async(&self) -> Result<()> {
+        if self.config().disk.alert_bytes == Some(0) {
+            let this = self.clone();
+            return tokio::task::spawn_blocking(move || this.expire_all_disk_low_alerts())
+                .await
+                .map_err(|e| CoreError::Msg(format!("disk alert expire task: {e}")))?;
+        }
         self.disk_report_async().await.map(|_| ())
     }
 
     /// Inspects disk state on the colocated Node and reconciles `DecisionPrompt::DiskLow` alert cards
     /// across workspaces.
     pub fn sync_disk_alert_decision(&self) -> Result<()> {
+        if self.config().disk.alert_bytes == Some(0) {
+            return self.expire_all_disk_low_alerts();
+        }
         self.disk_report().map(|_| ())
     }
 
@@ -1535,6 +1584,12 @@ impl Core {
                     };
                     if r.freed_bytes() > 0 {
                         tracing::info!("reclaimed {}", human(r.freed_bytes()));
+                    }
+                    if this.config().disk.alert_bytes == Some(0)
+                        && this.config().disk.item_warn_bytes < u64::MAX
+                        && let Err(e) = this.disk_report_async().await
+                    {
+                        tracing::warn!(error = %e, "periodic disk usage refresh failed");
                     }
                 }
             },

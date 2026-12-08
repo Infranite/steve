@@ -114,8 +114,7 @@ pub use view::{
     ItemParent, ItemPhase, ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView,
     ItemWait, MessageView, Op, OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp,
     PatchTag, PullRequestBaseSource, ReleaseOutcome, ReleaseTargetKind, Said, SessionLiveVitals,
-    SessionView,
-    SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
+    SessionView, SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
 };
 /// Subject type for owner-actionable low-disk reclaim decision cards in Inbox ("需要处理").
 pub const DISK_LOW: &str = "disk_low";
