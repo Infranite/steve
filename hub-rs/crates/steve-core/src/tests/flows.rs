@@ -4452,26 +4452,30 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
         .unwrap();
 
     // Simulate runtime placement binding the created session onto remote "nod_mbp".
-    let store_hook = k.db().store().clone();
-    k.rt.st().on_created = Some(Arc::new(move |sid| {
-        let ws_val = json!({"root": "root_mbp", "rel": ""});
-        store_hook
-            .write(|w| {
-                bind_session_in(
-                    w,
-                    &SessionBinding {
-                        session: sid,
-                        node: "nod_mbp",
-                        workspace: &ws_val,
-                        node_session: "ns_remote_1",
-                        config_revision: "1",
-                    },
-                    now(),
-                )
-                .map_err(crate::CoreError::from)
-            })
-            .unwrap();
-    }));
+    let install_remote_bind = |node_session_prefix: &'static str| {
+        let store_hook = k.db().store().clone();
+        k.rt.st().on_created = Some(Arc::new(move |sid| {
+            let ws_val = json!({"root": "root_mbp", "rel": ""});
+            let node_session = format!("{node_session_prefix}_{sid}");
+            store_hook
+                .write(|w| {
+                    bind_session_in(
+                        w,
+                        &SessionBinding {
+                            session: sid,
+                            node: "nod_mbp",
+                            workspace: &ws_val,
+                            node_session: &node_session,
+                            config_revision: "1",
+                        },
+                        now(),
+                    )
+                    .map_err(crate::CoreError::from)
+                })
+                .unwrap();
+        }));
+    };
+    install_remote_bind("ns_remote");
 
     let dual_item = k
         .core
@@ -4572,26 +4576,7 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
     assert_eq!(s_local.cwd, expected_local_wt);
     k.rt.end_turn(&k.core, &s_local.id, "cancelled", None);
 
-    let store_hook = k.db().store().clone();
-    k.rt.st().on_created = Some(Arc::new(move |sid| {
-        let ws_val = json!({"root": "root_mbp", "rel": ""});
-        store_hook
-            .write(|w| {
-                bind_session_in(
-                    w,
-                    &SessionBinding {
-                        session: sid,
-                        node: "nod_mbp",
-                        workspace: &ws_val,
-                        node_session: "ns_remote_2",
-                        config_revision: "1",
-                    },
-                    now(),
-                )
-                .map_err(crate::CoreError::from)
-            })
-            .unwrap();
-    }));
+    install_remote_bind("ns_handoff");
     k.core
         .handoff_item(
             &handoff_item.id,
