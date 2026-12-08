@@ -181,9 +181,10 @@ pub use people::{
 pub use profile::*;
 pub use stats::StatsEvent;
 pub use thread_routing::{
-    ItemRelationKind, MAX_THREAD_REFS, OfferRelation, ThreadCancelledChoice, ThreadCancelledRoute,
-    ThreadCycleReopen, ThreadCycleReopenState, ThreadRef, ThreadRouteDelivery,
-    ThreadRouteRefSource, ThreadSupplementSummary,
+    ItemRelation, ItemRelationDirection, ItemRelationInput, ItemRelationKind, MAX_ITEM_RELATIONS,
+    MAX_THREAD_REFS, OfferRelation, ThreadCancelledChoice, ThreadCancelledRoute, ThreadCycleReopen,
+    ThreadCycleReopenState, ThreadRef, ThreadRouteDelivery, ThreadRouteRefSource,
+    ThreadSupplementSummary,
 };
 pub use vault::{VaultEvent, VaultReason};
 pub use work::{
