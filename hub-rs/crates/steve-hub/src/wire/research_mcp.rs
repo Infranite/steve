@@ -786,7 +786,7 @@ pub fn nodes_list(
         last_seen: Option<i64>,
     }
 
-    let (visible, tags_by_node, projects_by_node) = store
+    let (visible, tags_by_node, projects_by_node, project_remotes) = store
         .read(|r| {
             let local_name =
                 steve_store::node_directory::name(r, "local")?.unwrap_or_else(|| "Hub".to_string());
@@ -812,22 +812,18 @@ pub fn nodes_list(
                 });
             }
             let tags = steve_store::nodes::all_tags(r)?;
-            let raw_projects = steve_store::projects::active_projects_by_node(r, ws)?;
-            let mut projects = std::collections::BTreeMap::new();
-            for (node_id, items) in raw_projects {
-                let mut eligible = Vec::new();
-                for (pid, pname) in items {
-                    if crate::wire::bot_dispatch::can_execute_project_binding(
-                        r, ws, &pid, false, ws, &node_id,
-                    )? {
-                        eligible.push((pid, pname));
+            let projects = steve_store::projects::active_projects_by_node(r, ws)?;
+            let mut project_remotes = std::collections::HashMap::new();
+            for items in projects.values() {
+                for (pid, _) in items {
+                    if !project_remotes.contains_key(pid) {
+                        let remote_url =
+                            steve_store::projects::project(r, ws, pid)?.and_then(|p| p.remote_url);
+                        project_remotes.insert(pid.clone(), remote_url);
                     }
                 }
-                if !eligible.is_empty() {
-                    projects.insert(node_id, eligible);
-                }
             }
-            Ok::<_, steve_store::StoreError>((list, tags, projects))
+            Ok::<_, steve_store::StoreError>((list, tags, projects, project_remotes))
         })
         .map_err(|e| e.to_string())?;
     let since = crate::nodes::now() - NODE_VITALS_MAX_AGE_MS;
@@ -866,7 +862,7 @@ pub fn nodes_list(
                     vec![],
                 ),
             };
-            let remote = if entry.local {
+            let (remote, cached_caps) = if entry.local {
                 let (online, upgrade_only, generation, cached_caps, rtt_ms, link_failure) =
                     match facts {
                         Some(f) => {
@@ -907,7 +903,7 @@ pub fn nodes_list(
                 };
                 let (exec_allowed, capacity) = if online {
                     let exec_allowed = cached_caps.as_ref().map(|c| c.capacity.execs > 0);
-                    let capacity = cached_caps.map(|c| NodeCapacityInfo {
+                    let capacity = cached_caps.as_ref().map(|c| NodeCapacityInfo {
                         sessions: c.capacity.sessions,
                         jobs: c.capacity.jobs,
                         execs: c.capacity.execs,
@@ -916,7 +912,7 @@ pub fn nodes_list(
                 } else {
                     (None, None)
                 };
-                RemoteFacts {
+                let remote = RemoteFacts {
                     online,
                     paused: false,
                     upgrade_only,
@@ -934,14 +930,19 @@ pub fn nodes_list(
                     harnesses,
                     unavailable_harnesses,
                     capacity,
-                }
+                };
+                (remote, cached_caps)
             } else {
                 let fleet = facts.and_then(|f| f.nodes.as_ref().map(|svc| svc.fleet.as_ref()));
+                let cached_caps = match (fleet, NodeId::new(id.clone()).ok()) {
+                    (Some(fleet), Some(nid)) => fleet.remote(&nid).cached_capabilities(),
+                    _ => None,
+                };
                 let rtt = facts
                     .and_then(|f| f.nodes.as_ref())
                     .and_then(|svc| svc.registry.rtt(&id).map(|r| r.0));
                 let harnesses_svc = facts.map(|f| f.harnesses.as_ref());
-                inspect_remote_node_facts(
+                let remote = inspect_remote_node_facts(
                     &id,
                     &entry.state,
                     entry.host.as_deref(),
@@ -950,8 +951,41 @@ pub fn nodes_list(
                     fleet,
                     rtt,
                     harnesses_svc,
-                )
+                );
+                (remote, cached_caps)
             };
+            let bound_projects = projects_by_node
+                .get(&id)
+                .map(|items| {
+                    let check_caps = facts.is_some();
+                    store
+                        .read::<_, steve_store::StoreError>(|r| {
+                            let mut out = Vec::with_capacity(items.len());
+                            for (pid, pname) in items {
+                                let remote_url =
+                                    project_remotes.get(pid).and_then(|u| u.as_deref());
+                                if crate::wire::bot_dispatch::can_execute_project_binding(
+                                    r,
+                                    ws,
+                                    pid,
+                                    false,
+                                    ws,
+                                    remote_url,
+                                    &id,
+                                    cached_caps.as_ref(),
+                                    check_caps,
+                                )? {
+                                    out.push(NamedRef {
+                                        id: pid.clone(),
+                                        name: pname.clone(),
+                                    });
+                                }
+                            }
+                            Ok(out)
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
             let link_mode = if remote.upgrade_only {
                 Some(steve_types::devices::NodeLinkMode::UpgradeOnly)
             } else if remote.online {
@@ -961,15 +995,7 @@ pub fn nodes_list(
             };
             NodeInfo {
                 tags: tags_by_node.get(&id).cloned().unwrap_or_default(),
-                bound_projects: projects_by_node
-                    .get(&id)
-                    .into_iter()
-                    .flatten()
-                    .map(|(pid, pname)| NamedRef {
-                        id: pid.clone(),
-                        name: pname.clone(),
-                    })
-                    .collect(),
+                bound_projects,
                 id,
                 name,
                 online: remote.online,
