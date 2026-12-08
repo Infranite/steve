@@ -541,6 +541,84 @@ impl ProjectAccessService {
         }
     }
 
+    /// Resolve `"~"` or `"~/..."` on the target Node itself (`describe_dir` with
+    /// `with_readme: false`) so home-relative directory picks returned by `/api/fs/browse` bind
+    /// cleanly on both colocated local and paired remote Nodes without assuming the Hub's `$HOME`.
+    async fn resolve_tilde_binding_path(
+        &self,
+        node_id: &str,
+        raw: &str,
+    ) -> Result<String, ApiError> {
+        let checked_at = now();
+        let rpc_res = if node_id == "local" {
+            let Some(local) = self.workspaces.as_ref().and_then(|w| w.local_node()) else {
+                return Err(offline_probe(checked_at, "local node is offline").into_api_error());
+            };
+            tokio::time::timeout(
+                CHECK_RPC_TIMEOUT,
+                local.describe_dir(na::DescribeDirRequest {
+                    path: raw.to_owned(),
+                    with_readme: false,
+                }),
+            )
+            .await
+        } else {
+            let (remote, caps) = match self.resolve_remote_project_caps(node_id).await {
+                Ok(v) => v,
+                Err(err) => {
+                    return Err(register_root_error_to_probe(err, checked_at).into_api_error());
+                }
+            };
+            if !caps.supports_project_ops() {
+                return Err(register_root_error_to_probe(
+                    remote_project_ops_gate_error(&caps),
+                    checked_at,
+                )
+                .into_api_error());
+            }
+            tokio::time::timeout(
+                CHECK_RPC_TIMEOUT,
+                remote.describe_dir(na::DescribeDirRequest {
+                    path: raw.to_owned(),
+                    with_readme: false,
+                }),
+            )
+            .await
+        };
+        let info = match rpc_res {
+            Ok(Ok(info)) => info,
+            Ok(Err(err)) => {
+                return Err(map_node_rpc_error(err, checked_at).into_api_error());
+            }
+            Err(_) => {
+                return Err(AccessProbeResult {
+                    access_status: ProjectNodeAccessStatus::Error,
+                    access_reason: Some(ProjectNodeAccessReason::Timeout),
+                    access_detail: Some("node directory lookup timed out".into()),
+                    resolved_path: None,
+                    checked_at,
+                }
+                .into_api_error());
+            }
+        };
+        if !info.exists || !info.is_dir {
+            return Err(AccessProbeResult {
+                access_status: ProjectNodeAccessStatus::Denied,
+                access_reason: Some(ProjectNodeAccessReason::DirMissing),
+                access_detail: Some(format!("project directory not found: {raw}")),
+                resolved_path: None,
+                checked_at,
+            }
+            .into_api_error());
+        }
+        if !info.resolved_path.starts_with('/') {
+            return Err(ApiError::bad_request(steve_i18n::t!(
+                "hub.project.binding_invalid_path"
+            )));
+        }
+        Ok(info.resolved_path)
+    }
+
     /// `PUT /api/projects/{id}/nodes/{node_id}`: verify live repository access before activating.
     pub async fn bind_node(
         &self,
@@ -555,7 +633,20 @@ impl ProjectAccessService {
         if node_id == "local" {
             require_fs_owner(c)?;
         }
-        let validated_path = validate_binding_path(node_id, req.mode, req.path.as_deref())?;
+        let tilde_raw = is_tilde_dir_path(req.mode, req.path.as_deref());
+        let mut validated_path = if let Some(raw) = tilde_raw {
+            if raw.len() > MAX_PROJECT_PATH_LEN
+                || raw.chars().any(char::is_control)
+                || raw.split('/').any(|seg| seg == "..")
+            {
+                return Err(ApiError::bad_request(steve_i18n::t!(
+                    "hub.project.binding_invalid_path"
+                )));
+            }
+            None
+        } else {
+            validate_binding_path(node_id, req.mode, req.path.as_deref())?
+        };
         let mode = req.mode;
 
         // Pre-validate workspace authorization, project state, and Node ownership
@@ -563,6 +654,11 @@ impl ProjectAccessService {
         let proj = self
             .authorize_owner_bind_target(&c.ws, &c.me, project_id, node_id, mode)
             .await?;
+
+        if let Some(raw) = tilde_raw {
+            let expanded = self.resolve_tilde_binding_path(node_id, raw).await?;
+            validated_path = validate_binding_path(node_id, mode, Some(&expanded))?;
+        }
 
         let expected_remote_url = proj.remote_url.clone();
         let expected_default_branch = proj.default_branch.clone();
@@ -2317,6 +2413,18 @@ impl DueSource for ProjectBindingCheckSource {
     }
 }
 
+fn is_tilde_dir_path(mode: ProjectNodeBindingMode, raw_path: Option<&str>) -> Option<&str> {
+    if mode != ProjectNodeBindingMode::Directory {
+        return None;
+    }
+    let raw = raw_path?.trim();
+    if raw == "~" || raw.starts_with("~/") {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
 /// Validate a binding's `path` according to `mode` and whether it targets the colocated local Node.
 pub fn validate_binding_path(
     node_id: &str,
@@ -2440,6 +2548,7 @@ fn require_unarchived_project_tx(
 fn map_remote_node_err(e: na::Error) -> ApiError {
     match e.code {
         na::Code::Unavailable => ApiError::Json(503, steve_i18n::t!("hub.workspaces.offline")),
+        na::Code::Timeout => ApiError::Json(504, e.safe_detail),
         na::Code::Forbidden => ApiError::Json(403, e.safe_detail),
         na::Code::Invalid => ApiError::bad_request(e.safe_detail),
         _ => ApiError::internal(e.safe_detail),
@@ -2457,6 +2566,13 @@ fn remote_project_ops_gate_error(caps: &na::Capabilities) -> ApiError {
 fn register_root_error_to_probe(err: ApiError, checked_at: i64) -> AccessProbeResult {
     match err {
         ApiError::Json(503, detail) => offline_probe(checked_at, &detail),
+        ApiError::Json(504, detail) => AccessProbeResult {
+            access_status: ProjectNodeAccessStatus::Error,
+            access_reason: Some(ProjectNodeAccessReason::Timeout),
+            access_detail: Some(detail),
+            resolved_path: None,
+            checked_at,
+        },
         ApiError::Json(409, detail) => AccessProbeResult {
             access_status: ProjectNodeAccessStatus::Error,
             access_reason: Some(ProjectNodeAccessReason::UnsupportedNode),
@@ -3047,5 +3163,78 @@ mod tests {
             res.is_err(),
             "persistence error must propagate so due_loop applies backoff"
         );
+    }
+
+    #[test]
+    fn is_tilde_dir_path_matches_only_home_relative_directory_inputs() {
+        assert_eq!(
+            is_tilde_dir_path(ProjectNodeBindingMode::Directory, Some("~")),
+            Some("~")
+        );
+        assert_eq!(
+            is_tilde_dir_path(ProjectNodeBindingMode::Directory, Some("  ~/code/app  ")),
+            Some("~/code/app")
+        );
+        assert_eq!(
+            is_tilde_dir_path(ProjectNodeBindingMode::Directory, Some("~other/app")),
+            None
+        );
+        assert_eq!(
+            is_tilde_dir_path(ProjectNodeBindingMode::Directory, Some("/abs/app")),
+            None
+        );
+        assert_eq!(
+            is_tilde_dir_path(ProjectNodeBindingMode::RemoteGit, Some("~/code/app")),
+            None
+        );
+    }
+
+    #[test]
+    fn timeout_and_offline_errors_map_to_structured_project_access_errors() {
+        let checked_at = 1_700_000_000_000;
+        let rpc_timeout = map_node_rpc_error(
+            na::Error::new(na::Code::Timeout, "describe_dir timed out"),
+            checked_at,
+        )
+        .into_api_error();
+        assert!(matches!(
+            rpc_timeout,
+            ApiError::ProjectAccess {
+                status: 409,
+                access_status: ProjectNodeAccessStatus::Error,
+                access_reason: ProjectNodeAccessReason::Timeout,
+                ..
+            }
+        ));
+
+        let probe_timeout = register_root_error_to_probe(
+            map_remote_node_err(na::Error::new(na::Code::Timeout, "probe timed out")),
+            checked_at,
+        )
+        .into_api_error();
+        assert!(matches!(
+            probe_timeout,
+            ApiError::ProjectAccess {
+                status: 409,
+                access_status: ProjectNodeAccessStatus::Error,
+                access_reason: ProjectNodeAccessReason::Timeout,
+                ..
+            }
+        ));
+
+        let offline = register_root_error_to_probe(
+            map_remote_node_err(na::Error::new(na::Code::Unavailable, "link closed")),
+            checked_at,
+        )
+        .into_api_error();
+        assert!(matches!(
+            offline,
+            ApiError::ProjectAccess {
+                status: 503,
+                access_status: ProjectNodeAccessStatus::Error,
+                access_reason: ProjectNodeAccessReason::NodeOffline,
+                ..
+            }
+        ));
     }
 }

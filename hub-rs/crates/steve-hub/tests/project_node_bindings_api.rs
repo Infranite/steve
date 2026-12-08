@@ -3480,3 +3480,429 @@ async fn r2_review_regressions_admin_gate_atomic_recovery_dedupe_and_credential_
         Some("/srv/remote/recover")
     );
 }
+
+struct DescribeDirIntercept {
+    inner: Arc<steve_node_wire::NodeServer<FakeNode>>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    handler:
+        Arc<dyn Fn(na::DescribeDirRequest) -> na::ApiResult<na::DescribeDirResponse> + Send + Sync>,
+}
+
+#[async_trait::async_trait]
+impl steve_node_wire::Handler for DescribeDirIntercept {
+    async fn handle(&self, method: &str, p: Value) -> na::ApiResult<Value> {
+        if method == "host.describe_dir" {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let req: na::DescribeDirRequest = serde_json::from_value(p)
+                .map_err(|e| na::Error::new(na::Code::Invalid, e.to_string()))?;
+            let resp = (self.handler)(req)?;
+            return serde_json::to_value(resp)
+                .map_err(|e| na::Error::new(na::Code::Internal, e.to_string()));
+        }
+        self.inner.handle(method, p).await
+    }
+}
+
+fn attach_remote_with_describe_dir(
+    hub: &TestHub,
+    node_id: &str,
+    features: Vec<String>,
+    handler: impl Fn(na::DescribeDirRequest) -> na::ApiResult<na::DescribeDirResponse>
+    + Send
+    + Sync
+    + 'static,
+) -> (AttachedFakeRemote, Arc<std::sync::atomic::AtomicUsize>) {
+    let allow_project_ops = features.iter().any(|f| f == na::FEATURE_REMOTE_PROJECT_OPS);
+    let fake = FakeNode::new(node_id);
+    fake.set_features(features);
+    let nid = na::NodeId::new(node_id).unwrap();
+    let (hub_end, node_end) = steve_node_wire::testkit::pair();
+    let hub_server = Arc::new(steve_node_wire::ServeHub {
+        sink: hub.nodes.fleet.sink_for(&nid),
+        tools: hub.nodes.fleet.tools_for(&nid),
+        files: Some(hub.nodes.fleet.files_for(&nid)),
+        secrets: None,
+    });
+    let inner =
+        steve_node_wire::NodeServer::with_project_ops_gate(fake.clone(), move || allow_project_ops);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let intercept = Arc::new(DescribeDirIntercept {
+        inner,
+        calls: calls.clone(),
+        handler: Arc::new(handler),
+    });
+    let hub_conn = steve_node_wire::Conn::spawn(
+        hub_end.sink,
+        hub_end.stream,
+        1,
+        hub_server,
+        steve_node_wire::ConnOptions {
+            side: "h",
+            ..Default::default()
+        },
+    );
+    let node_conn = steve_node_wire::Conn::spawn(
+        node_end.sink,
+        node_end.stream,
+        1,
+        intercept,
+        steve_node_wire::ConnOptions {
+            side: "n",
+            ..Default::default()
+        },
+    );
+    assert!(hub.nodes.registry.install(node_id, 1, hub_conn.clone()));
+    assert!(
+        hub.nodes
+            .fleet
+            .attach_link(&nid, hub_conn.clone(), false, na::PROTOCOL)
+    );
+    (
+        AttachedFakeRemote {
+            fake,
+            _hub_conn: hub_conn,
+            _node_conn: node_conn,
+        },
+        calls,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bind_node_tilde_resolution_enforces_auth_validation_capabilities_and_dedupe() {
+    use std::sync::atomic::Ordering;
+
+    let hub = TestHub::start().await;
+    let full_features = vec![
+        na::FEATURE_POLICY_CONTROL.into(),
+        na::FEATURE_REMOTE_PROJECT_OPS.into(),
+        na::FEATURE_REPO_ACCESS_CHECK.into(),
+        na::FEATURE_REMOTE_GIT_WORKSPACE.into(),
+    ];
+
+    let p_alpha = hub
+        .store
+        .projects()
+        .create(
+            steve_store::WS,
+            &steve_store::NewProject {
+                name: "TildeAlpha".into(),
+                description: String::new(),
+                device_id: String::new(),
+                path: String::new(),
+                kind: "git".into(),
+                worktree: true,
+                remote_url: Some("https://github.com/example/tilde-alpha.git".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let p_beta = hub
+        .store
+        .projects()
+        .create(
+            steve_store::WS,
+            &steve_store::NewProject {
+                name: "TildeBeta".into(),
+                description: String::new(),
+                device_id: String::new(),
+                path: String::new(),
+                kind: "git".into(),
+                worktree: true,
+                remote_url: Some("https://github.com/example/tilde-beta.git".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let other_token = "tok_tilde_other_user";
+    let other_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_tilde_other_user",
+        "OtherOwner",
+        &[],
+        other_token,
+    )
+    .unwrap();
+    let other_cookie = format!("steve_session={other_token}");
+    let other_ws = hub
+        .store
+        .workspaces()
+        .create(
+            &steve_store::NewWorkspace {
+                name: "OtherTildeWS".into(),
+                description: None,
+                item_prefix: None,
+            },
+            &other_id,
+        )
+        .unwrap();
+    let other_proj = hub
+        .store
+        .projects()
+        .create(
+            &other_ws.id,
+            &steve_store::NewProject {
+                name: "OtherProj".into(),
+                description: String::new(),
+                device_id: String::new(),
+                path: String::new(),
+                kind: "git".into(),
+                worktree: true,
+                remote_url: Some("https://github.com/example/other.git".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 1) Anti-enumeration: unowned remote Node returns 404 both offline and online,
+    //    and sends ZERO `host.describe_dir` RPCs.
+    hub.seed_node("nod_foreign_off", "ForeignOff", &other_id, false);
+    let (s_for_off, b_for_off) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_foreign_off", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/secret" })),
+        )
+        .await;
+    assert_eq!(
+        s_for_off, 404,
+        "offline unowned node must return 404: {b_for_off}"
+    );
+
+    hub.seed_node("nod_foreign_on", "ForeignOn", &other_id, false);
+    let (_foreign_on, foreign_calls) =
+        attach_remote_with_describe_dir(&hub, "nod_foreign_on", full_features.clone(), |_| {
+            panic!("unowned node must never receive describe_dir")
+        });
+    let (s_for_on, b_for_on) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_foreign_on", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/secret" })),
+        )
+        .await;
+    assert_eq!(
+        s_for_on, 404,
+        "online unowned node must return 404: {b_for_on}"
+    );
+    assert_eq!(foreign_calls.load(Ordering::SeqCst), 0);
+
+    // 2) Non-Hub-admin workspace owner cannot probe/bind `local` with `~/...` (403).
+    let (s_na_local, b_na_local) = hub
+        .call_as(
+            &other_cookie,
+            Some(&other_ws.id),
+            "PUT",
+            &format!("/api/projects/{}/nodes/local", other_proj.id),
+            Some(json!({ "mode": "directory", "path": "~/repos/alpha" })),
+        )
+        .await;
+    assert_eq!(
+        s_na_local, 403,
+        "non-admin local tilde bind must be 403: {b_na_local}"
+    );
+
+    // 3) Owned remote Node wired with deterministic `host.describe_dir` responses over real wire.
+    hub.seed_node("nod_tilde_ok", "TildeBox", &hub.owner_id, false);
+    let (_remote_ok, ok_calls) =
+        attach_remote_with_describe_dir(&hub, "nod_tilde_ok", full_features, |req| {
+            assert!(
+                !req.with_readme,
+                "tilde expansion must pass with_readme=false"
+            );
+            let mk = |resolved_path: &str, exists: bool, is_dir: bool| na::DescribeDirResponse {
+                resolved_path: resolved_path.into(),
+                exists,
+                is_dir,
+                git: is_dir,
+                files: vec![],
+                readmes: vec![],
+            };
+            match req.path.as_str() {
+                "~/missing" => Ok(mk("/srv/remote/missing", false, false)),
+                "~/plain.txt" => Ok(mk("/srv/remote/plain.txt", true, false)),
+                "~/forbidden" => Err(na::Error::new(
+                    na::Code::Forbidden,
+                    "path is outside configured roots on this node",
+                )),
+                "~/slow" => Err(na::Error::new(
+                    na::Code::Timeout,
+                    "node directory lookup timed out",
+                )),
+                "~/echoed" => Ok(mk("~/echoed", true, true)),
+                "~/repos/alpha" | "~/repos/alpha-alias" => Ok(mk("/srv/remote/alpha", true, true)),
+                other => Err(na::Error::new(
+                    na::Code::Invalid,
+                    format!("unexpected: {other}"),
+                )),
+            }
+        });
+
+    // Malformed tilde inputs (`~/..`, traversal segments, control chars, `~other`) return 400 with 0 RPCs.
+    for bad in [
+        "~/..",
+        "~/foo/../bar",
+        "~/foo\nbar",
+        "~/foo\0bar",
+        "~other/repo",
+    ] {
+        let (st, body) = hub
+            .call(
+                "PUT",
+                &format!("/api/projects/{}/nodes/nod_tilde_ok", p_alpha.id),
+                Some(json!({ "mode": "directory", "path": bad })),
+            )
+            .await;
+        assert_eq!(st, 400, "bad tilde input {bad:?} must return 400: {body}");
+    }
+    assert_eq!(
+        ok_calls.load(Ordering::SeqCst),
+        0,
+        "invalid tilde paths must be rejected before describe_dir RPC"
+    );
+
+    // 4) Owned offline remote Node returns structured 503 + access_reason=node_offline.
+    hub.seed_node("nod_tilde_offline", "OfflineBox", &hub.owner_id, false);
+    let (s_off, b_off) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_offline", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/repos/alpha" })),
+        )
+        .await;
+    assert_eq!(
+        s_off, 503,
+        "offline remote tilde bind must return 503: {b_off}"
+    );
+    assert_eq!(b_off["access_reason"], json!("node_offline"), "{b_off}");
+    assert_eq!(b_off["access_status"], json!("error"), "{b_off}");
+
+    // 5) Owned remote Node missing `project_ops` capability:
+    //    - policy_control present => 409 + node_exec_disabled (0 describe_dir RPCs)
+    //    - policy_control absent  => 409 + unsupported_node (0 describe_dir RPCs)
+    hub.seed_node("nod_tilde_noexec", "NoExecBox", &hub.owner_id, false);
+    let (_no_exec, noexec_calls) = attach_remote_with_describe_dir(
+        &hub,
+        "nod_tilde_noexec",
+        vec![
+            na::FEATURE_POLICY_CONTROL.into(),
+            na::FEATURE_REPO_ACCESS_CHECK.into(),
+        ],
+        |_| panic!("node without project_ops must not receive describe_dir"),
+    );
+    let (s_noexec, b_noexec) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_noexec", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/repos/alpha" })),
+        )
+        .await;
+    assert_eq!(s_noexec, 409, "{b_noexec}");
+    assert_eq!(
+        b_noexec["access_reason"],
+        json!("node_exec_disabled"),
+        "{b_noexec}"
+    );
+    assert_eq!(b_noexec["access_status"], json!("denied"), "{b_noexec}");
+    assert_eq!(noexec_calls.load(Ordering::SeqCst), 0);
+
+    hub.seed_node("nod_tilde_old", "OldBox", &hub.owner_id, false);
+    let (_old, old_calls) = attach_remote_with_describe_dir(
+        &hub,
+        "nod_tilde_old",
+        vec![na::FEATURE_REPO_ACCESS_CHECK.into()],
+        |_| panic!("outdated node without project_ops must not receive describe_dir"),
+    );
+    let (s_old, b_old) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_old", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/repos/alpha" })),
+        )
+        .await;
+    assert_eq!(s_old, 409, "{b_old}");
+    assert_eq!(b_old["access_reason"], json!("unsupported_node"), "{b_old}");
+    assert_eq!(b_old["access_status"], json!("error"), "{b_old}");
+    assert_eq!(old_calls.load(Ordering::SeqCst), 0);
+
+    // 6) Structured error mappings from `host.describe_dir`:
+    //    missing dir / regular file => 409 dir_missing; forbidden => 409 outside_roots;
+    //    RPC timeout => 409 timeout (access_status=error); non-absolute echo => 400.
+    for path in ["~/missing", "~/plain.txt"] {
+        let (st, body) = hub
+            .call(
+                "PUT",
+                &format!("/api/projects/{}/nodes/nod_tilde_ok", p_alpha.id),
+                Some(json!({ "mode": "directory", "path": path })),
+            )
+            .await;
+        assert_eq!(st, 409, "{path}: {body}");
+        assert_eq!(
+            body["access_reason"],
+            json!("dir_missing"),
+            "{path}: {body}"
+        );
+        assert_eq!(body["access_status"], json!("denied"), "{path}: {body}");
+    }
+
+    let (s_out, b_out) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_ok", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/forbidden" })),
+        )
+        .await;
+    assert_eq!(s_out, 409, "{b_out}");
+    assert_eq!(b_out["access_reason"], json!("outside_roots"), "{b_out}");
+    assert_eq!(b_out["access_status"], json!("denied"), "{b_out}");
+
+    let (s_to, b_to) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_ok", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/slow" })),
+        )
+        .await;
+    assert_eq!(s_to, 409, "{b_to}");
+    assert_eq!(b_to["access_reason"], json!("timeout"), "{b_to}");
+    assert_eq!(b_to["access_status"], json!("error"), "{b_to}");
+
+    let (s_echo, b_echo) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_ok", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/echoed" })),
+        )
+        .await;
+    assert_eq!(
+        s_echo, 400,
+        "non-absolute resolved_path must return 400: {b_echo}"
+    );
+
+    // 7) Valid `~/repos/alpha` expands to `/srv/remote/alpha`, binds active, and a second project
+    //    whose tilde alias expands to `/srv/remote/alpha` is rejected by `node_path_owner` dedupe.
+    let (s_ok, b_ok) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_ok", p_alpha.id),
+            Some(json!({ "mode": "directory", "path": "~/repos/alpha" })),
+        )
+        .await;
+    assert_eq!(s_ok, 200, "valid remote tilde bind must succeed: {b_ok}");
+    assert_eq!(b_ok["status"], json!("active"), "{b_ok}");
+    assert_eq!(b_ok["access_status"], json!("verified"), "{b_ok}");
+    assert_eq!(b_ok["path"], json!("/srv/remote/alpha"), "{b_ok}");
+
+    let (s_dup, b_dup) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_tilde_ok", p_beta.id),
+            Some(json!({ "mode": "directory", "path": "~/repos/alpha-alias" })),
+        )
+        .await;
+    assert_eq!(
+        s_dup, 400,
+        "duplicate tilde directory after canonicalization must be rejected: {b_dup}"
+    );
+    assert_eq!(b_dup["code"], json!("invalid"), "{b_dup}");
+}
