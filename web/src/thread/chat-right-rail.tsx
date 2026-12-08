@@ -30,6 +30,7 @@ import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { Spinner } from "@/components/ui/spinner"
 import { renderUnifiedDiffLines } from "@/components/unified-diff"
 import { SubSteps } from "@/components/work-trail"
+import { formatSteveToolFallback } from "@/data/steve-tool-display"
 import { useTranscripts } from "@/data/transcript"
 import type { Transcript } from "@/data/transcript-model"
 import { itemView, settled, useDecisionView, useOpenDecisions, useSettledVersion, useViewKinds } from "@/data/sync"
@@ -42,10 +43,13 @@ import {
 } from "@/item-workbench/session-files"
 
 type SessionFileSummary = ReturnType<typeof aggregateSessionFiles>[number]
+import { DigestBatchCard, DigestRollupCard, inferredTodoBadgeLabel } from "@/digest/digest-rollup-card"
 import { useItemGit, useItemGitDiff } from "@/item-workbench/state"
+import { drop } from "@/todos/parts"
 import { isEditableKeyboardTarget } from "@/lib/keyboard"
 import { reducedMotion } from "@/lib/motion"
 import {
+  STEVE_TOOL,
   botName,
   decisionCard,
   getSession,
@@ -473,6 +477,19 @@ function actionVerbText(
         return t("pages:chatRight.timelineVerb.sys")
     }
   }
+  if (a.kind === "steve") {
+    const mapped = a.tool ? STEVE_TOOL[a.tool] : undefined
+    if (mapped && mapped !== a.tool && mapped !== "Steve") return mapped
+    if (a.verb) {
+      const verbMapped = STEVE_TOOL[a.verb]
+      if (verbMapped && verbMapped !== a.verb && verbMapped !== "Steve") return verbMapped
+      if (a.verb !== "Steve" && a.verb !== "steve_tool_call") {
+        if (a.tool && a.verb === a.tool) return formatSteveToolFallback(a.tool)
+        return a.verb
+      }
+    }
+    return a.tool ? formatSteveToolFallback(a.tool) : t("pages:chatRight.actionVerb.steve")
+  }
   if (a.kind !== "other" && KNOWN_TOOL_KINDS.has(a.kind)) {
     return t(`pages:chatRight.actionVerb.${a.kind}` as "pages:chatRight.actionVerb.run")
   }
@@ -533,7 +550,7 @@ function RecentActionsSection({
 
   const shown = expanded ? actions : actions.slice(0, visibleLimit)
   const canExpand = actions.length > visibleLimit
-  const verbColClass = currentLang === "zh-CN" ? "w-11" : "w-16"
+  const verbColClass = currentLang === "zh-CN" ? "min-w-11 max-w-28" : "min-w-16 max-w-36"
 
   return (
     <section className="min-w-0 py-3 last:pb-0" data-chat-right-section="actions">
@@ -647,8 +664,9 @@ function ItemOverviewView({
       extractItemOrigin({
         originMsgId: item.thread?.origin_msg,
         messages,
+        serverOrigin: item.originView ?? null,
       }),
-    [item.thread?.origin_msg, messages],
+    [item.thread?.origin_msg, messages, item.originView],
   )
 
   const { prs, others: nonPrOutputs, release } = useMemo(
@@ -749,10 +767,20 @@ function ItemOverviewView({
             <div className="py-0.5 type-callout text-foreground">
               {item.progress}
             </div>
-          ) : (
+          ) : !item.digestRollup && !item.digestBatch ? (
             <Blank className="px-2 py-2 type-footnote">
               {t("pages:chatRight.noProgress")}
             </Blank>
+          ) : null}
+          {item.digestRollup && (
+            <div className="mt-2">
+              <DigestRollupCard rollup={item.digestRollup} compact />
+            </div>
+          )}
+          {item.digestBatch && (
+            <div className="mt-2">
+              <DigestBatchCard batch={item.digestBatch} compact />
+            </div>
           )}
         </section>
 
@@ -769,7 +797,18 @@ function ItemOverviewView({
                   {originMeta}
                 </span>
               )}
-              <span>{origin.text}</span>
+              {origin.label && (
+                <Badge variant="secondary" size="sm" className="mr-1.5 align-baseline">
+                  {origin.label}
+                </Badge>
+              )}
+              {origin.href ? (
+                <a href={origin.href} className="hover:underline" data-chat-right-origin-link>
+                  {origin.text}
+                </a>
+              ) : (
+                <span>{origin.text}</span>
+              )}
             </div>
           ) : (
             <div className="type-footnote text-muted-foreground">
@@ -781,12 +820,28 @@ function ItemOverviewView({
         {/* 3. 产出 */}
         <section className="min-w-0 py-3" data-chat-right-section="outputs">
           <SectionLabel>{t("pages:chatRight.section.outputs")}</SectionLabel>
-          {!branch && prs.length === 0 && !release && totalFiles === 0 && nonPrOutputs.length === 0 ? (
+          {!branch && prs.length === 0 && !release && totalFiles === 0 && nonPrOutputs.length === 0 && !item.digestRollup && !item.digestBatch ? (
             <Blank className="px-2 py-2 type-footnote">
               {t("pages:chatRight.noOutputs")}
             </Blank>
           ) : (
             <div className="flex flex-col gap-0.5">
+              {item.digestRollup && !branch && prs.length === 0 && !release && totalFiles === 0 && nonPrOutputs.length === 0 && (
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 py-1 type-footnote text-muted-foreground" data-chat-right-digest-outputs>
+                  <span>{t("views:digest.recordedTodos", { count: item.digestRollup.recorded.todos_count })}</span>
+                  <span>·</span>
+                  <span>{t("views:digest.recordedMemories", { count: item.digestRollup.recorded.memories_count })}</span>
+                  <span>·</span>
+                  <span>{t("views:digest.recordedSummaries", { count: item.digestRollup.recorded.summaries_count })}</span>
+                </div>
+              )}
+              {item.digestBatch && !branch && prs.length === 0 && !release && totalFiles === 0 && nonPrOutputs.length === 0 && (
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 py-1 type-footnote text-muted-foreground" data-chat-right-digest-outputs>
+                  <span>{t("views:digest.recordedTodos", { count: item.digestBatch.todos_count })}</span>
+                  <span>·</span>
+                  <span>{t("views:digest.recordedChanges", { count: item.digestBatch.changes_count })}</span>
+                </div>
+              )}
               {branch && (
                 <div
                   className="flex min-w-0 items-center gap-2 py-1"
@@ -921,20 +976,56 @@ function SessionOrTodoFallbackOverview({
           <div className="flex flex-col gap-1.5" data-chat-right-summary>
             <div className="flex items-start justify-between gap-2">
               <h2 className="type-headline text-foreground">{todo.text}</h2>
-              <Badge tone={todo.state === "done" ? "success" : "info"} size="sm">
-                {t("pages:chatRight.todoMeta")}
-              </Badge>
+              <div className="flex shrink-0 items-center gap-1">
+                <Badge tone={todo.state === "done" ? "success" : "info"} size="sm">
+                  {todo.source !== "you"
+                    ? inferredTodoBadgeLabel(t, todo.inferred_kind, todo.source)
+                    : t("pages:chatRight.todoMeta")}
+                </Badge>
+                {todo.state === "open" && todo.source === "steve" && (
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    className="size-7 text-muted-foreground hover:text-destructive"
+                    aria-label={t("todos:action.removeInferred")}
+                    title={t("todos:action.removeInferred")}
+                    data-todo-remove={todo.id}
+                    onClick={() => void drop(todo)}
+                  >
+                    <XIcon className="size-3.5" />
+                  </Button>
+                )}
+              </div>
             </div>
             {todo.matter?.title && (
               <div className="type-footnote text-muted-foreground">{todo.matter.title}</div>
             )}
           </div>
-          {excerpt && (
-            <section>
+          {(excerpt || (todo.sources?.length ?? 0) > 0) && (
+            <section className="flex flex-col gap-2">
               <SectionLabel>{t("pages:chatRight.section.origin")}</SectionLabel>
-              <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 type-callout whitespace-pre-wrap text-foreground/90">
-                {excerpt}
-              </div>
+              {excerpt && (
+                <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 type-callout whitespace-pre-wrap text-foreground/90">
+                  {excerpt}
+                </div>
+              )}
+              {todo.sources?.length > 0 && (
+                <div className="flex flex-col gap-1">
+                  {todo.sources.map((s) => (
+                    <div key={s.conv + s.message} className="type-footnote text-muted-foreground">
+                      {s.href ? (
+                        <a href={s.href} className="inline-flex items-center gap-1 hover:text-foreground hover:underline" data-todo-source-link>
+                          <span>{s.name ?? s.conv}</span>
+                          <ExternalLinkIcon className="size-3" aria-hidden />
+                        </a>
+                      ) : (
+                        <span>{s.name ?? s.conv}</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </section>
           )}
         </div>

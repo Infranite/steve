@@ -18,6 +18,7 @@ pub(crate) mod alarms;
 pub mod approval;
 mod attribute_rows;
 pub mod audit;
+pub mod auto_outputs;
 pub(crate) mod automation;
 mod backend;
 pub mod backup_policy;

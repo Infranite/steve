@@ -36,7 +36,7 @@ export function LocalNodeBanner() {
       <RefreshCwIcon className="size-3.5 shrink-0 animate-spin text-orange" aria-hidden />
       <span className="min-w-0 flex-1">{t("shell:queue.localNodeUpdating", { wait })}</span>
       {owner && !updating.switching && updating.running > 0 && (
-        <a href="#/settings/mydevices/nodes/local/version" className="shrink-0 font-medium steve-link" data-local-node-banner-switch>
+        <a href="#/settings/mydevices/nodes/local/settings" className="shrink-0 font-medium steve-link" data-local-node-banner-switch>
           {t("shell:queue.localNodeManage")}
         </a>
       )}

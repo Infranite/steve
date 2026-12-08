@@ -1191,6 +1191,7 @@ async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
                 source: "you",
                 writer: "you",
                 packet: None,
+                inferred_kind: None,
                 now,
             })?;
             let _m2_open_goal = Todos(w).insert(TodoInput {
@@ -1204,6 +1205,7 @@ async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
                 source: "you",
                 writer: "you",
                 packet: None,
+                inferred_kind: None,
                 now,
             })?;
             let owner_done_goal = Todos(w).insert(TodoInput {
@@ -1217,6 +1219,7 @@ async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
                 source: "you",
                 writer: "you",
                 packet: None,
+                inferred_kind: None,
                 now,
             })?;
             Todos(w).set_state(WS, &owner_done_goal, "done", None, now)?;
@@ -1231,6 +1234,7 @@ async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
                 source: "you",
                 writer: "you",
                 packet: None,
+                inferred_kind: None,
                 now,
             })?;
             Todos(w).set_state(WS, &m2_done_goal, "done", None, now)?;

@@ -50,6 +50,7 @@ resume_cli = "claude --resume {id}"
 fork_cli = "claude --resume {id} --fork-session"
 outer_sandbox_args = []
 append_system_context = {"kind" = "acp_system_prompt"}
+login_cli = {"manual_command" = "claude auth login"}
 [[adapters.components]]
 id = "adapter"
 name = "Claude Code"
@@ -102,6 +103,7 @@ resume_cli = "codex resume {id}"
 fork_cli = "codex fork {id}"
 outer_sandbox_args = []
 append_system_context = {"kind" = "acp_system_prompt"}
+login_cli = {"manual_command" = "codex login --device-auth"}
 [[adapters.components]]
 id = "adapter"
 name = "Codex"
@@ -200,6 +202,7 @@ model_fallback = false
 fast_models = ["flash-lite", "flash"]
 resume_cli = "gemini --resume {id}"
 outer_sandbox_args = []
+login_cli = {"manual_command" = "gemini"}
 [[adapters.components]]
 id = "adapter"
 name = "Gemini CLI"
@@ -245,6 +248,7 @@ model_fallback = false
 fast_models = ["haiku", "flash", "mini"]
 resume_cli = "copilot --resume={id}"
 outer_sandbox_args = ["--no-sandbox"]
+login_cli = {"manual_command" = "copilot login"}
 [[adapters.components]]
 id = "adapter"
 name = "GitHub Copilot CLI"
@@ -291,6 +295,7 @@ fast_models = ["haiku", "mini", "flash", "nano", "lite"]
 resume_cli = "opencode -s {id}"
 fork_cli = "opencode -s {id} --fork"
 outer_sandbox_args = []
+login_cli = {"manual_command" = "opencode auth login"}
 [[adapters.components]]
 id = "adapter"
 name = "OpenCode"
@@ -336,6 +341,7 @@ model_fallback = false
 fast_models = ["flash", "turbo", "mini", "haiku", "lite"]
 resume_cli = "qwen --resume {id}"
 outer_sandbox_args = []
+login_cli = {"manual_command" = "qwen"}
 [[adapters.components]]
 id = "adapter"
 name = "Qwen Code"
@@ -429,6 +435,7 @@ model_fallback = false
 fast_models = []
 resume_cli = "kimi --session {id}"
 outer_sandbox_args = []
+login_cli = {"manual_command" = "kimi login"}
 [[adapters.components]]
 id = "adapter"
 name = "Kimi Code"
@@ -647,6 +654,7 @@ model_fallback = false
 fast_models = ["composer", "flash", "mini", "nano", "haiku", "luna"]
 resume_cli = "cursor-agent --resume {id}"
 outer_sandbox_args = []
+login_cli = {"manual_command" = "cursor-agent login"}
 
 [[adapters]]
 id = "kiro"
@@ -799,6 +807,7 @@ fast_models = ["flash-lite", "flash"]
 resume_cli = "agy --resume {id}"
 outer_sandbox_args = []
 append_system_context = {"kind" = "meta_append", "namespace" = "antigravity"}
+login_cli = {"manual_command" = "agy"}
 
 [ui]
 

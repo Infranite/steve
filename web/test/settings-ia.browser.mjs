@@ -475,6 +475,8 @@ function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner"
     if (p === "/api/node-harnesses") return json({ harnesses: {} })
     if (p === "/api/nodes/vitals" || p === "/api/vitals") return json({ vitals: {}, nodes: {} })
     if (p === "/api/nodes/harnesses") return json({ harnesses: {} })
+    if (p === "/api/nodes/maintenance-log") return json({ entries: [] })
+    if (/^\/api\/nodes\/[^/]+\/dispatch$/.test(p)) return json({ node_id: p.split("/")[3], bots: [] })
     if (p === "/api/nodes/tailcat") return json({ available: true, enabled: false, running: false })
     if (p === "/api/nodes/upgrade-default") return json({ policy: "auto" })
     if (p === "/api/nodes/context-default") return json({ load_owner_context: true })

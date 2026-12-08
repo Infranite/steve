@@ -125,7 +125,8 @@ pub use link::ItemFinder;
 pub use nodes::action::Action;
 pub use nodes::{NodeKind, NodeOutcome, RunCx};
 pub use ports::{
-    Core, ItemCandidateRequest, ItemRequest, ScheduleGate, ScheduleGuard, SupplementError,
+    Core, DigestBatchCreated, DigestBatchRequest, ItemCandidateRequest, ItemRequest, ScheduleGate,
+    ScheduleGuard, SupplementError,
 };
 pub use scheduler::Scheduler;
 

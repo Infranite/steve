@@ -58,6 +58,7 @@ export default {
     more: "“{{text}}”的更多操作",
     open: "打开",
     hand: "交给 Bot",
+    removeInferred: "移除这条推断待办",
     star: "加星标",
     unstar: "去掉星标",
     drop: "放下",
@@ -94,7 +95,12 @@ export default {
     rules: "按规则识别，不用模型",
   },
   due: { tomorrow: "明天" },
-  origin: { you: "你记的", steve: "Steve 记的", agent: "Agent 记的", from: "{{who}} · 来自 {{from}}" },
+  origin: { you: "你记的", steve: "Steve 记的", agent: "Agent 记的" },
+  inferred: {
+    self_commitment: "推断 · 你的承诺",
+    request_to_owner: "推断 · 请你处理",
+    approval_waiting: "推断 · 等你审批",
+  },
   row: {
     openItem: "打开事项 {{id}}",
     handed: "{{id}} · {{title}}",

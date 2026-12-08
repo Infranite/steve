@@ -135,7 +135,7 @@ pub struct UpdateComponent {
 /// Whether built-in harness `id` runs through a separate ACP wrapper around an independent CLI
 /// executable (so `agentInfo.version` is the adapter version rather than the CLI version).
 pub fn has_separate_cli(id: &str) -> bool {
-    matches!(id, "claude-code" | "codex")
+    steve_harness_spec::has_separate_adapter_component(id)
 }
 
 /// Official self-update subcommand verified for a harness CLI.
