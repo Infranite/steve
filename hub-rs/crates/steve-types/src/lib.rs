@@ -158,8 +158,8 @@ pub use profile::*;
 pub use stats::StatsEvent;
 pub use thread_routing::{
     ItemRelationKind, MAX_THREAD_REFS, OfferRelation, ThreadCancelledChoice, ThreadCancelledRoute,
-    ThreadCycleReopen, ThreadCycleReopenState, ThreadRef, ThreadRouteDelivery,
-    ThreadRouteRefSource, ThreadSupplementSummary,
+    ThreadCycleReopen, ThreadCycleReopenState, ThreadRef, ThreadRouteAction,
+    ThreadRouteActionResponse, ThreadRouteDelivery, ThreadRouteRefSource, ThreadSupplementSummary,
 };
 pub use vault::{VaultEvent, VaultReason};
 pub use work::{

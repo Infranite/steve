@@ -357,6 +357,8 @@ export type { ThreadPlanStatus } from "./ThreadPlanStatus";
 export type { ThreadProgressKind } from "./ThreadProgressKind";
 export type { ThreadRef } from "./ThreadRef";
 export type { ThreadResearchStage } from "./ThreadResearchStage";
+export type { ThreadRouteAction } from "./ThreadRouteAction";
+export type { ThreadRouteActionResponse } from "./ThreadRouteActionResponse";
 export type { ThreadRouteDelivery } from "./ThreadRouteDelivery";
 export type { ThreadRouteRefSource } from "./ThreadRouteRefSource";
 export type { ThreadSubtask } from "./ThreadSubtask";

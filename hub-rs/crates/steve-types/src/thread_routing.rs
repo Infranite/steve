@@ -206,3 +206,25 @@ pub struct ThreadSupplementSummary {
     pub summary: String,
     pub truncated: bool,
 }
+
+/// Action sent to `POST /api/thread/:id/route-action`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ThreadRouteAction {
+    UndoReopen,
+    Reopen,
+    CreateNew,
+}
+
+/// Typed response returned by `POST /api/thread/:id/route-action`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ThreadRouteActionResponse {
+    pub ok: bool,
+    pub item_id: ItemId,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub result_item_id: Option<ItemId>,
+}

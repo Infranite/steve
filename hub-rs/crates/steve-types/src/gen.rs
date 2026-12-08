@@ -417,6 +417,8 @@ fn bindings_match() {
         ThreadCancelledChoice,
         ThreadCancelledRoute,
         ThreadSupplementSummary,
+        ThreadRouteAction,
+        ThreadRouteActionResponse,
     );
     let index = files
         .keys()

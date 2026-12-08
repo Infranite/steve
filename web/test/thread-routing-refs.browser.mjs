@@ -43,6 +43,7 @@ function buildState() {
     itemView({ id: "ST-240", title: "已归档旧事项", bot_id: "dev", state: { kind: "closed", outcome: "completed" }, archived: true, cycle: 1, revision: 1, created: now - 95_000, updated: now - 30_000 }),
     itemView({ id: "ST-251", title: "已关闭事项", bot_id: "dev", state: { kind: "active" }, cycle: 2, revision: 2, created: now - 90_000, updated: now - 10_000 }),
     itemView({ id: "ST-260", title: "已取消事项甲", bot_id: "dev", state: { kind: "closed", outcome: "cancelled" }, cycle: 1, revision: 1, created: now - 85_000, updated: now - 20_000 }),
+    itemView({ id: "ST-261", title: "已取消事项乙", bot_id: "dev", state: { kind: "closed", outcome: "cancelled" }, cycle: 1, revision: 1, created: now - 84_000, updated: now - 19_000 }),
     itemView({ id: "ST-270", title: "提议池设计", bot_id: "dev", state: { kind: "active" }, created: now - 60_000, updated: now - 10_000 }),
     itemView({ id: "ST-282", title: "会话隔离设计", bot_id: "dev", state: { kind: "active" }, created: now - 55_000, updated: now - 10_000 }),
     itemView({ id: "ST-299", title: LONG_ITEM_TITLE, bot_id: "dev", state: { kind: "active" }, created: now - 50_000, updated: now - 10_000 }),
@@ -58,6 +59,18 @@ function buildState() {
       created: now - 29_000,
       meta: {
         origin: "u_reopen",
+        steps: {
+          route: {
+            kind: "supplement",
+            modelKind: "supplement",
+            confidence: 1.0,
+            signals: ["structured"],
+            guard: "structured",
+            refItems: ["ST-251"],
+            ms: 5,
+          },
+          tools: [],
+        },
         cycle_reopens: [{
           item_id: "ST-251",
           item_title: "已关闭事项",
@@ -81,14 +94,24 @@ function buildState() {
       created: now - 24_000,
       meta: {
         origin: "u_cancel_1",
-        cancelled_routes: [{
-          item_id: "ST-260",
-          item_title: "已取消事项甲",
-          origin_message_id: "u_cancel_1",
-          summary: "补充给 ST-260 的重启需求",
-          truncated: false,
-          state: "open",
-        }],
+        cancelled_routes: [
+          {
+            item_id: "ST-260",
+            item_title: "已取消事项甲",
+            origin_message_id: "u_cancel_1",
+            summary: "补充给 ST-260 的重启需求",
+            truncated: false,
+            state: "open",
+          },
+          {
+            item_id: "ST-261",
+            item_title: "已取消事项乙",
+            origin_message_id: "u_cancel_1",
+            summary: "为 ST-261 新建事项",
+            truncated: false,
+            state: "open",
+          },
+        ],
       },
     }),
     messageView({ id: "u_offer", ws: "default", author: "me", text: "拆两件事做", created: now - 15_000 }),
@@ -145,6 +168,7 @@ try {
 
     const state = buildState()
     const sentPayloads = []
+    const routeActions = []
     let rev = 1
     sseHead = rev
 
@@ -221,6 +245,40 @@ try {
         return route.fulfill({ status: 200, headers: { "x-steve-rev": String(rev) }, json: { id: newMsg.id } })
       }
 
+      const routeActionMatch = p.match(/^\/api\/thread\/([^/]+)\/route-action$/)
+      if (routeActionMatch && method === "POST") {
+        const msgId = routeActionMatch[1]
+        const body = route.request().postDataJSON()
+        routeActions.push({ msgId, ...body })
+        rev += 1
+        const msg = state.messages.find((m) => m.id === msgId)
+        if (body.action === "undo_reopen") {
+          const entry = msg.meta.cycle_reopens.find((c) => c.item_id === body.item_id)
+          entry.state = "undone"
+          publish(patchFrame([{ type: "message", op: "upsert", id: msg.id, view: msg }], rev))
+          return route.fulfill({ status: 200, headers: { "x-steve-rev": String(rev) }, json: { ok: true, item_id: body.item_id, state: "undone" } })
+        }
+        if (body.action === "reopen") {
+          const entry = msg.meta.cancelled_routes.find((r) => r.item_id === body.item_id)
+          entry.state = "reopened"
+          entry.result_item_id = body.item_id
+          publish(patchFrame([{ type: "message", op: "upsert", id: msg.id, view: msg }], rev))
+          return route.fulfill({ status: 200, headers: { "x-steve-rev": String(rev) }, json: { ok: true, item_id: body.item_id, state: "reopened", result_item_id: body.item_id } })
+        }
+        if (body.action === "create_new") {
+          const newItem = itemView({ id: "ST-290", title: "为 ST-261 新建事项", bot_id: "dev", state: { kind: "active" }, created: now, updated: now })
+          state.items.push(newItem)
+          const entry = msg.meta.cancelled_routes.find((r) => r.item_id === body.item_id)
+          entry.state = "created_new"
+          entry.result_item_id = "ST-290"
+          publish(patchFrame([
+            { type: "item", op: "upsert", id: "ST-290", view: newItem },
+            { type: "message", op: "upsert", id: msg.id, view: msg },
+          ], rev))
+          return route.fulfill({ status: 200, headers: { "x-steve-rev": String(rev) }, json: { ok: true, item_id: body.item_id, state: "created_new", result_item_id: "ST-290" } })
+        }
+      }
+
       return route.fulfill({ json: {} })
     })
 
@@ -233,7 +291,7 @@ try {
     await page.goto(base + "/#/chat")
     await shellDone
     await page.waitForSelector("[data-chat-page]")
-    await page.locator('[data-cycle-reopen="ST-251"]').waitFor()
+    await page.locator('[data-supplement-summary="ST-270"]').waitFor()
     await page.waitForTimeout(50)
 
     // 0. Async `@` menu shrink while highlighted beyond new tail must clamp on Enter (no TypeError).
@@ -295,11 +353,29 @@ try {
     ])
     assert.equal(Array.from(sentPayloads[0].refs[2].title).length, 200)
 
-    // 2. Render OfferRelations, CycleReopenCards (read-only), CancelledRouteCards (read-only), and SupplementSummaries
+    // 2. Render OfferRelations, CycleReopenCards (interactive Undo), CancelledRouteCards (interactive Reopen/CreateNew), and SupplementSummaries
+    await page.locator('[data-supplement-summary="ST-270"] [data-supplement-timeline="ST-270"]').waitFor()
+    await page.evaluate(() => {
+      let sc = document.querySelector("[data-chat-messages]")
+      while (sc && sc.scrollHeight <= sc.clientHeight) sc = sc.parentElement
+      if (sc) sc.scrollTop = 0
+    })
     await page.locator('[data-offer-relations]').waitFor()
     await page.locator('[data-cycle-reopen="ST-251"] [data-cycle-reopen-timeline="ST-251"]').waitFor()
-    await page.locator('[data-cancelled-route="ST-260"]').waitFor()
-    await page.locator('[data-supplement-summary="ST-270"] [data-supplement-timeline="ST-270"]').waitFor()
+
+    await page.locator('[data-cycle-reopen-undo="ST-251"]').click()
+    await page.locator('[data-cycle-reopen="ST-251"][data-cycle-reopen-state="undone"]').waitFor()
+
+    await page.locator('[data-cancelled-reopen="ST-260"]').click()
+    await page.locator('[data-cancelled-route="ST-260"][data-cancelled-route-state="reopened"]').waitFor()
+
+    await page.locator('[data-cancelled-create="ST-261"]').click()
+    await page.locator('[data-cancelled-route="ST-261"][data-cancelled-route-state="created_new"]').waitFor()
+    assert.deepEqual(routeActions, [
+      { msgId: "m_reopen", item_id: "ST-251", action: "undo_reopen" },
+      { msgId: "m_cancel_1", item_id: "ST-260", action: "reopen" },
+      { msgId: "m_cancel_1", item_id: "ST-261", action: "create_new" },
+    ])
 
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
     await page.close()

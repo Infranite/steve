@@ -7433,3 +7433,323 @@ async fn offer_flowback_relocation_preserves_offer_reply_to_for_single_batch_and
     assert_eq!(moved_direct.meta["card_only"], true);
     assert_eq!(moved_direct.meta["reply_to"], json!(direct_origin));
 }
+
+#[tokio::test]
+async fn route_action_undo_progress_guard_cleanup_and_cancelled_actions() {
+    use steve_types::{ItemRelationKind, ThreadRef, ThreadRouteAction};
+
+    // 1. UndoReopen cleans up cycle 2 sessions, queued rows, item_dispatch_jobs, open decisions,
+    //    self-From link, and extra_relations; and restores closed/archived state.
+    {
+        let k = Kit::new();
+        let closed_id = k.item("done", "已完成且归档", None);
+        k.db()
+            .item_patch(&closed_id, crate::patch![archived: true])
+            .unwrap();
+        let ctx_id = k.item("run", "补充关联事项", None);
+        let req_text = "补充重新打开并携带额外关系";
+        k.core
+            .say_to(
+                WS,
+                None,
+                req_text,
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![
+                        ThreadRef::Item {
+                            id: closed_id.clone().into(),
+                            title: None,
+                            relation: None,
+                            why: None,
+                        },
+                        ThreadRef::Item {
+                            id: ctx_id.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Relates),
+                            why: Some("上下文关联".into()),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms = settle(&k, 2).await;
+        let reply = &ms[1];
+        assert_eq!(reply.meta["cycle_reopens"][0]["new_cycle"], 2);
+        let s2 = k
+            .core
+            .tx()
+            .active_session(&closed_id)
+            .unwrap()
+            .expect("cycle 2 session");
+        k.db()
+            .queue_add(&s2.id, "待清理排队消息", "me", &[])
+            .unwrap();
+        k.db()
+            .decision_create(steve_store::NewDecision {
+                workspace_id: WS.into(),
+                item_id: Some(closed_id.clone()),
+                session_id: Some(s2.id.clone()),
+                kind: "ask".into(),
+                question: "测试未决问题".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let undone = k
+            .core
+            .thread_route_action(
+                WS,
+                &reply.id,
+                &closed_id,
+                ThreadRouteAction::UndoReopen,
+                Some("me"),
+            )
+            .unwrap();
+        assert_eq!(undone.state, "undone");
+        // Double click returns 409 already.
+        assert!(matches!(
+            k.core.thread_route_action(
+                WS,
+                &reply.id,
+                &closed_id,
+                ThreadRouteAction::UndoReopen,
+                Some("me"),
+            ),
+            Err(crate::CoreError::Status(409, _))
+        ));
+        let restored = k.db().item(&closed_id).unwrap().unwrap();
+        assert!(restored.is_closed());
+        assert_eq!(restored.cycle, 1);
+        assert!(restored.archived);
+        assert_eq!(k.db().session(&s2.id).unwrap().unwrap().status, "ended");
+        assert!(k.db().queued(&s2.id).unwrap().is_empty());
+        assert!(
+            k.db()
+                .decisions_of_item(&closed_id)
+                .unwrap()
+                .into_iter()
+                .all(|d| d.status != steve_types::DecisionStatus::Open)
+        );
+        assert!(
+            k.db()
+                .store()
+                .links()
+                .from(WS, "item", &closed_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // 2. UndoReopen refuses when new cycle already has delivery_revision > 0 or wf_runs or closed.
+    {
+        let k = Kit::new();
+        let closed_id = k.item("done", "已交付后不能撤销", None);
+        k.core
+            .say_to(
+                WS,
+                None,
+                "打开第二轮",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![ThreadRef::Item {
+                        id: closed_id.clone().into(),
+                        title: None,
+                        relation: None,
+                        why: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms = settle(&k, 2).await;
+        let reply = &ms[1];
+        let s2 = k
+            .core
+            .tx()
+            .active_session(&closed_id)
+            .unwrap()
+            .expect("cycle 2 session");
+        k.core
+            .tool_deliver(&s2, "第二轮已交付", &[], &[], &[])
+            .unwrap();
+        assert!(matches!(
+            k.core.thread_route_action(
+                WS,
+                &reply.id,
+                &closed_id,
+                ThreadRouteAction::UndoReopen,
+                Some("me"),
+            ),
+            Err(crate::CoreError::Status(409, _))
+        ));
+    }
+
+    // 3. Reopen rejects CLOSING(Cancel); CreateNew drops archived project, merges Blocks before launch, attaches From + extra_relations.
+    {
+        let k = Kit::new();
+        let closing_cancel = k.item("run", "取消收尾中", None);
+        let closing_json = serde_json::to_string(&steve_types::CloseRequest {
+            kind: steve_types::CloseKind::Cancel,
+            reason: "cancel".into(),
+            by: "me".into(),
+            at: steve_store::now(),
+            frozen_revision: 1,
+            scope_revision: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        steve_store::core_fixture::item(
+            k.db().store(),
+            &closing_cancel,
+            steve_store::core_fixture::ItemState::Phase("closing"),
+        );
+        steve_store::core_fixture::item(
+            k.db().store(),
+            &closing_cancel,
+            steve_store::core_fixture::ItemState::Closing(&closing_json),
+        );
+        k.core
+            .say_to(
+                WS,
+                None,
+                "取消关闭中点重开应拒绝",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![ThreadRef::Item {
+                        id: closing_cancel.clone().into(),
+                        title: None,
+                        relation: None,
+                        why: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms1 = settle(&k, 2).await;
+        assert!(matches!(
+            k.core.thread_route_action(
+                WS,
+                &ms1[1].id,
+                &closing_cancel,
+                ThreadRouteAction::Reopen,
+                Some("me"),
+            ),
+            Err(crate::CoreError::Status(409, _))
+        ));
+
+        let proj = k
+            .db()
+            .store()
+            .projects()
+            .create(
+                WS,
+                &steve_store::NewProject {
+                    name: "旧项目".into(),
+                    description: String::new(),
+                    device_id: String::new(),
+                    path: "/tmp/old-proj".into(),
+                    kind: "git".into(),
+                    worktree: true,
+                    default_bot: None,
+                    release: None,
+                    remote_url: None,
+                    default_branch: None,
+                },
+            )
+            .unwrap();
+        k.db()
+            .store()
+            .projects()
+            .patch(
+                &proj.id,
+                &steve_store::ProjectPatch {
+                    archived: Some(true),
+                    ..Default::default()
+                },
+                "me",
+            )
+            .unwrap();
+        let cancelled = k.item("drop", "带归档项目的取消项", None);
+        k.db()
+            .item_patch(&cancelled, crate::patch![project_id: proj.id.as_str()])
+            .unwrap();
+        let dep_item = k.item("run", "前置事项", None);
+        let rel_item = k.item("run", "关联事项", None);
+        k.core
+            .say_to(
+                WS,
+                None,
+                "基于已取消事项新建并带上前后置关系",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![
+                        ThreadRef::Item {
+                            id: cancelled.clone().into(),
+                            title: None,
+                            relation: None,
+                            why: None,
+                        },
+                        ThreadRef::Item {
+                            id: dep_item.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Blocks),
+                            why: Some("先完成前置".into()),
+                        },
+                        ThreadRef::Item {
+                            id: rel_item.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Relates),
+                            why: Some("背景参考".into()),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms2 = settle(&k, 4).await;
+        let res = k
+            .core
+            .thread_route_action(
+                WS,
+                &ms2[3].id,
+                &cancelled,
+                ThreadRouteAction::CreateNew,
+                Some("me"),
+            )
+            .unwrap();
+        assert_eq!(res.state, "created_new");
+        let created_id = res.result_item_id.as_ref().unwrap().as_str();
+        let created_item = k.db().item(created_id).unwrap().unwrap();
+        assert_eq!(
+            created_item.project_id, None,
+            "archived project must not be inherited"
+        );
+        assert_eq!(k.db().deps_of(created_id).unwrap(), vec![dep_item.clone()]);
+        assert!(
+            k.db().sessions_of_item(created_id).unwrap().is_empty(),
+            "Blocks relation merged pre-creation must prevent session launch"
+        );
+        let links = k.db().store().links().from(WS, "item", created_id).unwrap();
+        assert!(
+            links
+                .iter()
+                .any(|l| l.predicate == "from" && l.object_id == cancelled)
+        );
+        // Double CreateNew returns 409 already.
+        assert!(matches!(
+            k.core.thread_route_action(
+                WS,
+                &ms2[3].id,
+                &cancelled,
+                ThreadRouteAction::CreateNew,
+                Some("me"),
+            ),
+            Err(crate::CoreError::Status(409, _))
+        ));
+    }
+}

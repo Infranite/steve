@@ -48,8 +48,8 @@ export function stepsSummary(s: Steps): string {
   if (s.research) return researchSummary(s)
   if (s.answer?.thought) return firstSentence(s.answer.thought)
   if (r?.why) return r.why
-  if (r) return `${kindLabel(r.kind)}${r.kind === "item" ? " · " + botName(r.picked ?? r.bot) : ""}`
-  const tool = s.tools[0]; return tool ? TOOL[tool.name]?.[0]() ?? tool.name : ""
+  if (r) { const who = r.kind === "item" ? botName(r.picked ?? r.bot ?? null) : ""; return who ? `${kindLabel(r.kind)} · ${who}` : kindLabel(r.kind) }
+  const tool = s.tools?.[0]; return tool ? TOOL[tool.name]?.[0]() ?? tool.name : ""
 }
 const OPEN_EV = "steve-open-steps"
 /** scroll the conversation to a message's steps and unfold them */
@@ -100,9 +100,10 @@ export function StepsBlock({ m, memory }: { m: Msg; memory: ProcessMemory }) {
     }
     window.addEventListener(OPEN_EV, h); return () => window.removeEventListener(OPEN_EV, h)
   }, [m.id, openFromRail])
-  if (!s || (!s.route && !s.tools.length && !s.answer && !s.research && !s.plan?.length && !s.thoughts?.length && !s.subtasks?.length && !m.stopped)) return null
+  const tools = s?.tools ?? []
+  if (!s || (!s.route && !tools.length && !s.answer && !s.research && !s.plan?.length && !s.thoughts?.length && !s.subtasks?.length && !m.stopped)) return null
   const r = s.route
-  const routeDesc = r && [kindLabel(r.kind), r.kind === "item" && botName(r.picked ?? r.bot), r.project && projectName(r.project), ...r.tags.map(tagName), ...r.newTags.map((tag) => t("shell:chat.newTag", { tag }))].filter(Boolean).join(" · ")
+  const routeDesc = r && [kindLabel(r.kind), r.kind === "item" && botName(r.picked ?? r.bot ?? null), r.project && projectName(r.project), ...(r.tags ?? []).map(tagName), ...(r.newTags ?? []).map((tag) => t("shell:chat.newTag", { tag }))].filter(Boolean).join(" · ")
   const items: TrailItem[] = []
   if (r) items.push({ t: "line", key: "route", state: "done", label: <span className="shrink-0">{t("shell:chat.triage")}</span>, detail: <span className="min-w-0 truncate text-foreground/85">{routeDesc}</span>, attrs: { "step-route": "" },
     body: <div className="pb-1 type-callout text-muted-foreground">{r.picked ? t("shell:chat.picked", { bot: botName(r.picked) }) : ""}{r.why}{r.guard && r.modelKind && r.modelKind !== r.kind ? t("shell:chat.guarded", { model: kindLabel(r.modelKind), kind: kindLabel(r.kind) }) : ""}<span className="ml-1.5 type-footnote tabular-nums text-tertiary">{[r.model, secs(r.ms)].filter(Boolean).join(" · ")}</span></div> })
@@ -119,8 +120,8 @@ export function StepsBlock({ m, memory }: { m: Msg; memory: ProcessMemory }) {
       attrs: { "step-thought": th.id },
     })
   }
-  const recovered = recoveredCalls(s.tools, step => step.status === "ok")
-  s.tools.forEach((tool, n) => {
+  const recovered = recoveredCalls(tools, step => step.status === "ok")
+  tools.forEach((tool, n) => {
     const brief = typeof tool.args?.brief === "string" ? tool.args.brief : undefined
     const desc = typeof tool.description === "string" && tool.description.trim() ? tool.description : brief
     const excerpt = typeof tool.excerpt === "string" && tool.excerpt.trim() ? tool.excerpt : undefined

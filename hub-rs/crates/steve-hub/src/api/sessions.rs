@@ -379,9 +379,17 @@ pub async fn link(
     let req: LinkBody = json_body(&b)?;
     st.write(move |r| {
         let i = own(r.item_get(&req.item)?, &c.ws, Noun::Item)?;
+        if i.get("phase").and_then(Value::as_str) == Some("closed") {
+            return Err(ApiError::Json(
+                409,
+                steve_i18n::t!("hub.item_gate.item_closed"),
+            ));
+        }
         let iid = str_of(&i, "id");
+        let item_cycle = i.get("cycle").and_then(Value::as_i64).unwrap_or(1);
         let mut p = Obj::new();
         p.insert("item_id".into(), json!(iid));
+        p.insert("cycle".into(), json!(item_cycle));
         p.insert("no".into(), json!(r.sessions_of_item(&iid)?.len() + 1));
         r.session_patch(&id, &p)?;
         super::items::add_coded_timeline(

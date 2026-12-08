@@ -73,9 +73,9 @@ impl Core {
             (self.origin_of(ws, &m)?, Some(m.clone()))
         };
         let targeted_item = (m.author != "me").then(|| m.item_id.as_deref()).flatten();
-        match to {
+        let res = match to {
             RerouteTo::Inline => self.to_inline(ws, &origin, reply.as_ref(), targeted_item, by),
-            RerouteTo::Supplement(item) => self.to_supplement(ws, &origin, &item),
+            RerouteTo::Supplement(ref item) => self.to_supplement(ws, &origin, item),
             RerouteTo::Item => {
                 self.fence_origin(ws, &origin, "reroute")?;
                 match reply {
@@ -140,7 +140,16 @@ impl Core {
                     _ => self.user_message_to_item(ws, &origin, by).await,
                 }
             }
+        }?;
+        if !res.already {
+            let label = match &to {
+                RerouteTo::Inline => "reroute_inline",
+                RerouteTo::Item => "reroute_item",
+                RerouteTo::Supplement(_) => "reroute_supplement",
+            };
+            super::record_route_override(label);
         }
+        Ok(res)
     }
 
     /// “改成在这里回答”: drop undelivered item(s) and enqueue a durable inline research revision.
