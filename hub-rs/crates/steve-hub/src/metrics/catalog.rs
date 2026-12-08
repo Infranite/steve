@@ -512,18 +512,18 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_supersession_seconds",
         Seconds,
         Buckets::Default,
-        "Duration of channel presence supersession checks and updates. Labels: caller (owner_message, reaction, later_turn, setting), outcome (skipped_history, empty, applied, error).",
+        "Duration of channel presence supersession checks and updates. Labels: caller (owner_message, peer_follow_up, reaction, later_turn, setting), outcome (skipped_history, empty, applied, error).",
     ),
     MetricSpec::counter(
         "steve_channel_supersession_total",
         Count,
-        "Channel presence supersession passes by caller and outcome. Labels: caller (owner_message, reaction, later_turn, setting), outcome (skipped_history, empty, applied, error).",
+        "Channel presence supersession passes by caller and outcome. Labels: caller (owner_message, peer_follow_up, reaction, later_turn, setting), outcome (skipped_history, empty, applied, error).",
     ),
     MetricSpec::histogram(
         "steve_channel_supersession_write_lock_seconds",
         Seconds,
         Buckets::Default,
-        "Time spent holding the SQLite write lock while applying channel presence supersession. Labels: caller (owner_message, reaction, later_turn, setting).",
+        "Time spent holding the SQLite write lock while applying channel presence supersession. Labels: caller (owner_message, peer_follow_up, reaction, later_turn, setting).",
     ),
     MetricSpec::counter(
         "steve_channel_task_bind_total",
@@ -832,11 +832,6 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_gateway_timeout_total",
         Count,
         "Gateway calls that timed out. Labels: phase (queue, first_byte, execution, unknown).",
-    ),
-    MetricSpec::counter(
-        "steve_github_analysis_blocked_total",
-        Count,
-        "GitHub PR review / issue triage analyses blocked by an unavailable or outdated harness. Labels: reason (cli_too_old, component_too_old, auth_required, adapter_missing, not_installed, installing, initialize_failed, session_probe_failed, setup_unavailable).",
     ),
     MetricSpec::counter(
         "steve_github_app_manifest_total",

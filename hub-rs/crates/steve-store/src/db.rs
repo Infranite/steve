@@ -382,8 +382,10 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/183.sql"),
     // 184: unify space participation/intake switches, add `item_proposals` + `items.origin`, and strip flow/rule `mode`.
     include_str!("../migrations/184.sql"),
-    // 185: per-member attention last-seen timestamp for cross-device away summary (#1205).
+    // 185: remove automatic GitHub PR review and issue triage analysis settings, links, template flows, source types, open approvals, pending comment effects, and gh_deliveries.automation (#1204).
     include_str!("../migrations/185.sql"),
+    // 186: per-member attention last-seen timestamp for cross-device away summary (#1205).
+    include_str!("../migrations/186.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

@@ -500,7 +500,6 @@ export default {
     hiddenOther_other: "另 {{total}} 条没显示：其他项目\u00A0{{other}}",
     hiddenNone_other: "另 {{total}} 条没显示：不属于项目\u00A0{{none}}",
     allItems: "全部事项",
-    autoReports_other: "自动生成 {{count}} 份报告",
     emptyFiltered: "该筛选下暂无待办",
     draftReady: "回复已拟好",
     planStep: "{{done}}/{{total}}",

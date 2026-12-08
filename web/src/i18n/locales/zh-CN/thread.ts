@@ -170,6 +170,7 @@ export default {
   quote: {
     me: "你 {{time}} 说的「{{text}}」",
     steve: "Steve {{time}} 说的「{{text}}」",
+    offer: "Steve {{time}} 推荐的「{{text}}」",
   },
   /* what an item sent back to the conversation */
   update: {

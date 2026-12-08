@@ -516,8 +516,6 @@ export default {
     hiddenNone_one: "{{total}} hidden: {{none}} with no project",
     hiddenNone_other: "{{total}} hidden: {{none}} with no project",
     allItems: "All items",
-    autoReports_one: "{{count}} auto-generated report",
-    autoReports_other: "{{count}} auto-generated reports",
     emptyFiltered: "No open todos in this filter",
     draftReady: "Draft ready",
     planStep: "{{done}}/{{total}}",

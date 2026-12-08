@@ -57,7 +57,6 @@ const item = (extra = {}) => ({
   src: ["chat", "chat"],
   project: null,
   progress: "",
-  isAnalysisReport: false,
   created: NOW - 30 * MIN,
   updated: NOW - 5 * MIN,
   ...extra,
@@ -604,7 +603,7 @@ test("buildChatTodoRows excludes folded bot notices and expired channel fail dec
   assert.deepEqual(built.decide.map((r) => r.entityId), ["dec_bot_item"])
 })
 
-test("applyProjectFilterAndCap excludes analysis reports from doneToday and aligns todayDay across timezones", () => {
+test("buildChatTodoRows aligns todayDay across timezones for done items", () => {
   const tzLA = "America/Los_Angeles"
   const tzSH = "Asia/Shanghai"
   // 2026-12-06T20:00:00Z = 2026-12-07 04:00 in Asia/Shanghai, 2026-12-06 12:00 in America/Los_Angeles.
@@ -614,37 +613,7 @@ test("applyProjectFilterAndCap excludes analysis reports from doneToday and alig
 
   const items = [
     item({ id: "ST-DONE-1", t: "普通已办", st: "done", updated: NOW - 20 * MIN }),
-    item({
-      id: "ST-MEETING-NOTE",
-      t: "PR 评审会议纪要",
-      st: "done",
-      updated: NOW - 15 * MIN,
-      isAnalysisReport: false,
-      analysisReport: { kind: "pr_review", state: "done" },
-    }),
-    item({
-      id: "ST-RPT-1",
-      t: "PR 评审 #1",
-      st: "done",
-      updated: NOW - 10 * MIN,
-      isAnalysisReport: true,
-      analysisReport: { kind: "pr_review", state: "available" },
-    }),
-    item({
-      id: "ST-RPT-2",
-      t: "PR 评审 #2",
-      st: "done",
-      updated: NOW - 5 * MIN,
-      isAnalysisReport: true,
-      analysisReport: { kind: "pr_review", state: "done", url: "https://example.test/pr/2" },
-    }),
-    item({
-      id: "ST-RPT-CORRUPT",
-      t: "PR 评审损坏元数据 #3",
-      st: "done",
-      updated: NOW - 2 * MIN,
-      isAnalysisReport: true,
-    }),
+    item({ id: "ST-MEETING-NOTE", t: "评审会议纪要", st: "done", updated: NOW - 15 * MIN }),
   ]
   const built = buildChatTodoRows({
     now: NOW,
@@ -660,17 +629,9 @@ test("applyProjectFilterAndCap excludes analysis reports from doneToday and alig
   assert.deepEqual(
     built.doneToday.map((r) => r.entityId),
     ["ST-MEETING-NOTE", "ST-DONE-1"],
-    "ordinary closed items including items with stray metadata must stay in doneToday when isAnalysisReport is false",
   )
-  assert.deepEqual(
-    built.reportsToday?.map((r) => r.entityId),
-    ["ST-RPT-CORRUPT", "ST-RPT-2", "ST-RPT-1"],
-    "analysis reports including links without decoded analysisReport must be separated into reportsToday",
-  )
-  assert.equal(snap.doneToday.length, 2, "snap.doneToday must exclude analysis reports")
-  assert.equal(snap.reportsToday?.length, 3, "snap.reportsToday must contain all Hub-classified reports")
+  assert.equal(snap.doneToday.length, 2)
   assert.equal(snap.doneTodayCount, 2)
-  assert.equal(snap.reportsTodayCount, 3)
 
   // Timezone parity check across UTC midnight:
   const crossItems = [item({ id: "ST-TZ", t: "跨时区已办", st: "done", updated: dec6Utc15 })]

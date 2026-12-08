@@ -23,12 +23,8 @@ import {
   type ReactNode,
 } from "react"
 import { cn } from "cn"
-import {
-  closedAnalysisReportDisplay,
-} from "@/analysis-report"
 import { browserTz, dateForName, dayIn, hmIn, safeUrl, type Agenda } from "@/calendar/model"
 import { HarnessMark } from "@/components/harness-mark"
-import { AnalysisReportActions, AnalysisReportBadge, AnalysisReportUnreadableBadge } from "@/github/analysis-report-actions"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
@@ -56,7 +52,6 @@ import {
   decisionCard,
   getSession,
   itemDecisionCards,
-  itemDisplayState,
   itemDisplayStatus,
   st,
   useItemDetail,
@@ -660,9 +655,6 @@ function ItemOverviewView({
       : ""
   const originMeta = [originAuthor, originTime].filter(Boolean).join(" · ")
 
-  const itemStateKind = itemDisplayState(item).kind
-  const reportDisplay = closedAnalysisReportDisplay(itemStateKind, item.isAnalysisReport, item.analysisReport)
-  const closedReport = reportDisplay?.kind === "report" ? reportDisplay.report : undefined
   return (
     <ScrollPane onScrollEl={setScrollEl} testAttr={{ "data-chat-right-panel": "overview" }}>
       <div className="flex min-w-0 flex-col divide-y divide-border/55 px-4 pb-5 pt-3.5">
@@ -675,18 +667,8 @@ function ItemOverviewView({
                 {item.t}
               </h2>
             </div>
-            {!reportDisplay && <Status s={itemDisplayStatus(item)} />}
+            <Status s={itemDisplayStatus(item)} />
           </div>
-          {closedReport && (
-            <div className="flex flex-wrap items-center gap-2 pt-0.5">
-              <AnalysisReportBadge report={closedReport} pill />
-            </div>
-          )}
-          {reportDisplay?.kind === "unreadable" && (
-            <div className="flex flex-wrap items-center gap-2 pt-0.5">
-              <AnalysisReportUnreadableBadge pill />
-            </div>
-          )}
           {metaParts.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 type-footnote text-muted-foreground">
               {metaParts.map((part, idx) => (
@@ -699,9 +681,6 @@ function ItemOverviewView({
                 </span>
               ))}
             </div>
-          )}
-          {closedReport && (
-            <AnalysisReportActions itemId={item.id} report={closedReport} compact />
           )}
           {decisionCards.length > 0 && (
             <div className="mt-2 flex min-w-0 flex-col gap-2.5" data-chat-right-decision>

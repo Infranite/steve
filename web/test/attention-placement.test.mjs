@@ -295,7 +295,6 @@ test("property: every randomly generated thing maps to at most one slot, omits e
         arch: rng() < 0.1,
         snoozeUntil: rng() < 0.1 ? now + HOUR : undefined,
         waits: st === "wait" ? [{ q: "Need answer" }] : [],
-        isAnalysisReport: false,
         created: now - 2 * DAY,
         updated: closedYesterday ? now - DAY : now - 10 * MIN,
       })

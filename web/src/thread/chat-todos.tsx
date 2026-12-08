@@ -23,13 +23,6 @@ import {
   SquareTerminalIcon,
   XIcon,
 } from "lucide-react"
-import {
-  ANALYSIS_REPORT_UNREADABLE_KEY,
-  analysisReportLabelKey,
-  analysisReportShortKey,
-  analysisReportTone,
-  type AnalysisReportTone,
-} from "@/analysis-report"
 import { dateForName, hmIn, resolveTodayTz } from "@/calendar/model"
 import { HarnessMark } from "@/components/harness-mark"
 import { Button } from "@/components/ui/button"
@@ -114,14 +107,6 @@ function SourceBadge({ row }: { row: ChatTodoRow }) {
       <span className="max-w-[7.5rem] truncate">{label}</span>
     </span>
   )
-}
-
-const REPORT_TONE_CLASS: Record<AnalysisReportTone, string> = {
-  done: "text-success",
-  fail: "text-destructive",
-  wait: "text-attention",
-  run: "text-blue",
-  neutral: "text-muted-foreground",
 }
 
 function useRowTimeFormatter(tz: string) {
@@ -406,17 +391,10 @@ function AttentionRowItem({
 }) {
   const t = useT()
   const selected = activeSelected === row.key
-  const isDoneReport = variant === "done" && Boolean(row.isAnalysisReport)
-  const report = isDoneReport ? row.analysisReport : undefined
-  const isUnreadableReport = isDoneReport && !report
-  const reportTone = report ? analysisReportTone(report.state) : "neutral"
   const timeText = row.goalProgress
     ? `${row.goalProgress.done}/${row.goalProgress.total}`
     : formatTime(row.time, now)
-  const reportLabel = report
-    ? t(analysisReportShortKey(report.state))
-    : t(ANALYSIS_REPORT_UNREADABLE_KEY)
-  const rowLabel = [row.title, isDoneReport ? reportLabel : (row.projectName ?? row.sourceLabel), timeText]
+  const rowLabel = [row.title, row.projectName ?? row.sourceLabel, timeText]
     .filter(Boolean)
     .join(" · ")
   const hasSourceLink = Boolean(row.sourceHref) && row.group === "todo"
@@ -432,16 +410,11 @@ function AttentionRowItem({
       data-chat-todo-group={row.group}
       data-chat-todo-project-id={row.projectId ?? ""}
       data-chat-todo-folded={variant === "folded" ? "true" : undefined}
-      data-analysis-report-state={variant === "done" ? (report?.state ?? (isUnreadableReport ? "unreadable" : undefined)) : undefined}
       data-selected={selected ? "true" : undefined}
     >
       {variant === "done" ? (
         <span className="flex h-5 items-center justify-center" aria-hidden>
-          {isUnreadableReport || (report && report.state !== "done") ? (
-            <FileTextIcon className={cn("size-3.5", REPORT_TONE_CLASS[reportTone])} strokeWidth={2} />
-          ) : (
-            <CircleCheckIcon className="size-3.5 text-success" strokeWidth={2} />
-          )}
+          <CircleCheckIcon className="size-3.5 text-success" strokeWidth={2} />
         </span>
       ) : row.group === "todo" && row.todo ? (
         <TodoCheckButton
@@ -502,30 +475,10 @@ function AttentionRowItem({
       <span aria-hidden />
       <span className="flex min-w-0 items-center gap-1 type-footnote text-muted-foreground">
         {variant === "done" ? (
-          isDoneReport ? (
-            report ? (
-              <span
-                className={cn("min-w-0 truncate", REPORT_TONE_CLASS[reportTone])}
-                title={t(analysisReportLabelKey(report))}
-                data-chat-todo-report-status={report.state}
-              >
-                {t(analysisReportShortKey(report.state))}
-              </span>
-            ) : (
-              <span
-                className="inline-flex min-w-0 items-center truncate rounded bg-muted/80 px-1.5 py-px type-label text-muted-foreground"
-                title={t(ANALYSIS_REPORT_UNREADABLE_KEY)}
-                data-chat-todo-report-status="unreadable"
-              >
-                {t(ANALYSIS_REPORT_UNREADABLE_KEY)}
-              </span>
-            )
-          ) : (
-            <span className="min-w-0 truncate" data-chat-todo-done-by={row.doneBy ?? "item"}>
-              ✓ {row.doneBy === "you" ? t("pages:chatTodos.doneByYou") : t("pages:chatTodos.doneByItem")}
-              {row.projectName && ` · ${row.projectName}`}
-            </span>
-          )
+          <span className="min-w-0 truncate" data-chat-todo-done-by={row.doneBy ?? "item"}>
+            ✓ {row.doneBy === "you" ? t("pages:chatTodos.doneByYou") : t("pages:chatTodos.doneByItem")}
+            {row.projectName && ` · ${row.projectName}`}
+          </span>
         ) : (
           <>
             {row.isInferred && (
@@ -606,14 +559,12 @@ function AttentionSectionsList({
   collapsedGroups,
   expandedGroups,
   expandedUrgent,
-  reportsOpen,
   activeSelected,
   now,
   formatTime,
   onToggleCollapseGroup,
   onToggleExpandGroup,
   onToggleUrgentFold,
-  onToggleReports,
   onSelectRow,
   onOpenToday,
   onAddTodo,
@@ -628,21 +579,19 @@ function AttentionSectionsList({
   collapsedGroups: ReadonlySet<ChatTodoGroupId>
   expandedGroups: ReadonlySet<ChatTodoGroupId>
   expandedUrgent: ReadonlySet<ChatTodoGroupId>
-  reportsOpen: boolean
   activeSelected: string | null
   now: number
   formatTime: (time: ChatTodoTime, now: number) => string
   onToggleCollapseGroup: (id: ChatTodoGroupId) => void
   onToggleExpandGroup: (id: ChatTodoGroupId) => void
   onToggleUrgentFold: (id: ChatTodoGroupId) => void
-  onToggleReports: () => void
   onSelectRow: (row: ChatTodoRow) => void
   onOpenToday?: () => void
   onAddTodo?: () => void
   onFirstAction?: () => void
 }) {
   const t = useT()
-  const hasDone = snapshot.doneTodayCount > 0 || snapshot.reportsTodayCount > 0
+  const hasDone = snapshot.doneTodayCount > 0
   const doneCollapsed = collapsedGroups.has("done")
   const doneExpanded = expandedGroups.has("done")
   const showDoneOverflowToggle =
@@ -840,43 +789,6 @@ function AttentionSectionsList({
                   </span>
                 </button>
               )}
-
-              {snapshot.reportsToday.length > 0 && (
-                <div className="mt-1 border-t border-sidebar-border/60 pt-1">
-                  <button
-                    type="button"
-                    onClick={onToggleReports}
-                    aria-expanded={reportsOpen}
-                    data-chat-todos-reports-toggle
-                    data-chat-todos-report-count={snapshot.reportsTodayCount}
-                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left type-footnote text-muted-foreground transition-colors hover:bg-sidebar-accent/70 hover:text-foreground"
-                  >
-                    <FileTextIcon className="size-3.5 shrink-0 text-tertiary" strokeWidth={1.75} aria-hidden />
-                    <span className="min-w-0 flex-1 truncate">
-                      {t("pages:chatTodos.autoReports", { count: snapshot.reportsTodayCount })}
-                    </span>
-                    <ChevronRightIcon
-                      className={cn("size-3 shrink-0 text-tertiary transition-transform duration-150", reportsOpen && "rotate-90")}
-                    />
-                  </button>
-                  {reportsOpen && (
-                    <div className="mt-0.5 flex flex-col" data-chat-todos-reports-list>
-                      {snapshot.reportsToday.map((row) => (
-                        <AttentionRowItem
-                          key={row.key}
-                          row={row}
-                          variant="done"
-                          activeSelected={activeSelected}
-                          now={now}
-                          formatTime={formatTime}
-                          onSelect={onSelectRow}
-                          onFirstAction={onFirstAction}
-                        />
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
           )}
         </section>
@@ -950,7 +862,6 @@ export function ChatTodosPane({
 
   const [menuOpen, setMenuOpen] = useState(false)
   const [addingTodo, setAddingTodo] = useState(false)
-  const [reportsOpen, setReportsOpen] = useState(false)
   const [internalSelected, setInternalSelected] = useState<string | null>(null)
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(
     () => new Set(DEFAULT_COLLAPSED_GROUPS),
@@ -984,10 +895,6 @@ export function ChatTodosPane({
     document.addEventListener("visibilitychange", onVis)
     return () => document.removeEventListener("visibilitychange", onVis)
   }, [now, filter.kind, storage, wsId])
-
-  useEffect(() => {
-    if (collapsedGroups.has("done")) setReportsOpen(false)
-  }, [collapsedGroups, wsId])
 
   const activeSelected = controlledSelected !== undefined ? controlledSelected : internalSelected
 
@@ -1476,14 +1383,12 @@ export function ChatTodosPane({
           collapsedGroups={collapsedGroups}
           expandedGroups={expandedGroups}
           expandedUrgent={expandedUrgent}
-          reportsOpen={reportsOpen}
           activeSelected={activeSelected}
           now={now}
           formatTime={formatTime}
           onToggleCollapseGroup={toggleCollapseGroup}
           onToggleExpandGroup={toggleExpandGroup}
           onToggleUrgentFold={toggleUrgentFold}
-          onToggleReports={() => setReportsOpen((o) => !o)}
           onSelectRow={handleSelectRow}
           onOpenToday={() => {
             onFirstAction?.()
@@ -1565,7 +1470,6 @@ export function MobileAttentionStack({
   )
   const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
   const [expandedUrgent, setExpandedUrgent] = useState<ReadonlySet<ChatTodoGroupId>>(() => new Set())
-  const [reportsOpen, setReportsOpen] = useState(false)
   const [addingTodo, setAddingTodo] = useState(false)
 
   const built = useMemo(
@@ -1668,7 +1572,6 @@ export function MobileAttentionStack({
         collapsedGroups={collapsedGroups}
         expandedGroups={expandedGroups}
         expandedUrgent={expandedUrgent}
-        reportsOpen={reportsOpen}
         activeSelected={selectedKey ?? null}
         now={now}
         formatTime={formatTime}
@@ -1696,7 +1599,6 @@ export function MobileAttentionStack({
             return next
           })
         }
-        onToggleReports={() => setReportsOpen((o) => !o)}
         onSelectRow={(row) => {
           onFirstAction?.()
           onSelectRow?.(row)

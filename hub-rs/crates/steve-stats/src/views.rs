@@ -947,8 +947,7 @@ pub struct ItemRow {
 /// `sort` of `GET /stats/items`.
 pub const ITEM_SORTS: &[&str] = &["est", "tokens", "lead", "wait", "reworks", "done_at"];
 /// `only` of `GET /stats/items`: the items behind `throughput.done` / `throughput.created`, for the drill-down
-/// lists of the stats page (the same marks and the same `created` window, with `only="done"` also excluding
-/// GitHub analysis report items carrying a `github_analysis` link, so counts agree).
+/// lists of the stats page (the same marks and the same `created` window, so counts agree).
 pub const ITEM_ONLY: &[&str] = &["done", "created"];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -961,8 +960,7 @@ pub struct ItemPage {
 
 /// Items done in the range or with activity in it (created, a turn, a mark), sorted descending by `sort`
 /// (missing values last), `limit` from `cursor` (an offset). `only` (one of [`ITEM_ONLY`]) narrows them to
-/// the items done (a status mark to `completed`, excluding GitHub analysis report items with a
-/// `github_analysis` link) or created in the range. `hour` (0–23, a one-day range) narrows the range to that
+/// the items done (a status mark to `completed`) or created in the range. `hour` (0–23, a one-day range) narrows the range to that
 /// local hour, the span the hourly series counts in.
 pub fn items(
     c: &mut impl Read,
