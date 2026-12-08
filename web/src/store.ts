@@ -57,7 +57,7 @@ export type Rel = { tone: "run" | "fail" | "ok"; text: string; /** the Hub's out
 export type Out = [string, string, string | null, string, number?, ("record" | "result")?, (string | null)?]
 export type PlanRound = { n: number; steps: [string, number][]; end: "done" | "replaced"; at: string }
 export type Item = {
-  id: string; t: string; b: string; st: "prop" | "run" | "wait" | "pause" | "done" | "drop" | "block" | "fail"; phase?: ItemView["state"]["kind"]; cycle?: number; deps?: string[]; relations?: ItemRelation[]; relationsCount?: number; source: ItemSourceKind; src: [string, ItemSourceKind]; ws: string; project: string | null; up: string; star?: boolean; acc: string
+  id: string; t: string; b: string; st: "prop" | "run" | "wait" | "pause" | "done" | "drop" | "block" | "fail"; phase?: ItemView["state"]["kind"]; closingKind?: Extract<ItemView["state"], { kind: "closing" }>["request"]; cycle?: number; deps?: string[]; relations?: ItemRelation[]; relationsCount?: number; source: ItemSourceKind; src: [string, ItemSourceKind]; ws: string; project: string | null; up: string; star?: boolean; acc: string
   /** the design gate (Q1): a delivery waits for the owner to confirm the design; off unless the owner turned it on */
   designGate?: boolean
   /** true when title was produced deterministically by fallback and should be renamed (#671) */
@@ -626,7 +626,7 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
       }
     : undefined
   return {
-    id: i.id, t: i.title, b: i.bot_id ?? "", get st() { return itemStatus(i) }, phase: i.state.kind, cycle: i.cycle, deps: i.deps ?? [], relations: det?.relations ?? [], relationsCount: det ? det.relations?.length ?? i.relations_count ?? 0 : i.relations_count ?? 0, source: i.source, src: [det?.source?.[0] ?? i.source, i.source], get ws() { return st.projects.find((p) => p.id === i.project_id)?.name ?? "—" }, project: i.project_id ?? null, get up() { return tm(i.updated) }, star: !!i.star, get acc() { return ACC[i.accept_mode ?? "inherit"] ?? ACC.inherit }, designGate: !!i.design_gate, titleFallback: !!i.title_fallback,
+    id: i.id, t: i.title, b: i.bot_id ?? "", get st() { return itemStatus(i) }, phase: i.state.kind, closingKind: i.state.kind === "closing" ? i.state.request : undefined, cycle: i.cycle, deps: i.deps ?? [], relations: det?.relations ?? [], relationsCount: det ? det.relations?.length ?? i.relations_count ?? 0 : i.relations_count ?? 0, source: i.source, src: [det?.source?.[0] ?? i.source, i.source], get ws() { return st.projects.find((p) => p.id === i.project_id)?.name ?? "—" }, project: i.project_id ?? null, get up() { return tm(i.updated) }, star: !!i.star, get acc() { return ACC[i.accept_mode ?? "inherit"] ?? ACC.inherit }, designGate: !!i.design_gate, titleFallback: !!i.title_fallback,
     goals: det?.goalsList.map((g) => g.text) ?? [], goalTrust, progress: det?.timeline.findLast((entry) => entry.kind === "progress")?.text ?? "", plan: det?.plan.length ? steps(det.plan) : undefined, planDone: i.plan_done, planTotal: i.plan_total,
     rounds: (det?.planRounds ?? []).map((r) => ({ n: r.round, steps: steps(r.steps), end: r.end, at: tm(r.created) })),
     dependencyWait: det?.dependency_wait,
@@ -1820,17 +1820,22 @@ export function bulk(ids: string[], op: "pause" | "run" | "drop" | "arch") {
   if (op === "arch") return archive(ids)
   void call(api.bulk(ids, op === "run" ? "resume" : op).then((r) => { toast(t(({ pause: "core:toast.bulkPaused", run: "core:toast.bulkResumed", drop: "core:toast.bulkDropped" } as const)[op], { count: r.n })); return r }))
 }
-export function addDep(id: string, dep: string) { void itemCall(id, api.addDep(id, dep), t("core:toast.depAdded", { id: dep })) }
-export function rmDep(id: string, dep: string) { void itemCall(id, api.rmDep(id, dep)) }
+async function relationCall<T>(id: string, target: string, p: Promise<T>) {
+  try {
+    const r = await p
+    const endpoints = id === target ? [id] : [id, target]
+    await settle(r, "item", endpoints)
+    for (const itemId of endpoints) void qc.invalidateQueries({ queryKey: detailKey(itemId) })
+    return r
+  } catch (e) { fail(e); return undefined }
+}
+export function addDep(id: string, dep: string) { void relationCall(id, dep, api.addDep(id, dep)).then((r) => { if (r) toast(t("core:toast.depAdded", { id: dep })) }) }
+export function rmDep(id: string, dep: string) { void relationCall(id, dep, api.rmDep(id, dep)) }
 export async function addItemRelation(id: string, body: ItemRelationInput) {
-  const r = await itemCall(id, api.addItemRelation(id, body))
-  if (r) void qc.invalidateQueries({ queryKey: detailKey(body.target) })
-  return r
+  return relationCall(id, body.target, api.addItemRelation(id, body))
 }
 export async function removeItemRelation(id: string, target: string, kind: ItemRelationKind, direction: ItemRelationDirection = "outgoing") {
-  const r = await itemCall(id, api.rmItemRelation(id, target, kind, direction))
-  if (r) void qc.invalidateQueries({ queryKey: detailKey(target) })
-  return r
+  return relationCall(id, target, api.rmItemRelation(id, target, kind, direction))
 }
 export async function retypeItemRelation(
   id: string,
@@ -1840,9 +1845,11 @@ export async function retypeItemRelation(
   direction: ItemRelationDirection = "outgoing",
   reason?: string,
 ) {
-  const r = await itemCall(id, api.retypeItemRelation(id, target, { from_kind: fromKind, to_kind: toKind, direction, reason }))
-  if (r) void qc.invalidateQueries({ queryKey: detailKey(target) })
-  return r
+  return relationCall(
+    id,
+    target,
+    api.retypeItemRelation(id, target, { from_kind: fromKind, to_kind: toKind, direction, reason }),
+  )
 }
 
 /* ───────── actions: sessions ───────── */

@@ -787,6 +787,7 @@ impl Deps<'_> {
                 [item, dep],
             )?;
             if removed > 0 {
+                super::dependency_waits::clear_closing_wait_if_unblocked_in(tx, item)?;
                 emit_items_in(tx, &[item, dep])?;
             }
             Ok(removed > 0)
@@ -957,6 +958,8 @@ fn upsert_link_in(
     reason: &str,
     source: &str,
     extra_props: Option<Value>,
+    override_reason: bool,
+    emit: bool,
 ) -> Result<bool> {
     let predicate = match kind {
         ItemRelationKind::Relates => "related",
@@ -967,17 +970,11 @@ fn upsert_link_in(
             ));
         }
     };
-    let has_extra = matches!(&extra_props, Some(Value::Object(m)) if !m.is_empty());
-    let mut props_map = match extra_props {
+    let extra_map = match extra_props {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     };
     let reason = reason.trim();
-    if !reason.is_empty() {
-        props_map.insert("reason".into(), Value::String(reason.to_owned()));
-    }
-    let update_props = !reason.is_empty() || has_extra;
-    let props_json = to_json(&Value::Object(props_map))?;
     let source = if source.trim().is_empty() {
         "manual"
     } else {
@@ -985,20 +982,36 @@ fn upsert_link_in(
     };
     let ts = now();
 
-    let (subj, obj) = if kind == ItemRelationKind::Relates && target < item {
+    let (mut subj, mut obj) = if kind == ItemRelationKind::Relates && target < item {
         (target, item)
     } else {
         (item, target)
     };
 
-    let existing: Option<(String, String)> = one(
+    let mut existing: Option<(String, String)> = one(
         tx.conn,
         "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
         [ws, subj, predicate, obj],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    if existing.is_none() && kind == ItemRelationKind::Relates && subj != obj {
+        existing = one(
+            tx.conn,
+            "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
+            [ws, obj, subj],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if existing.is_some() {
+            std::mem::swap(&mut subj, &mut obj);
+        }
+    }
     let changed = match existing {
         None => {
+            let mut props_map = extra_map;
+            if !reason.is_empty() {
+                props_map.insert("reason".into(), Value::String(reason.to_owned()));
+            }
+            let props_json = to_json(&Value::Object(props_map))?;
             tx.conn.execute(
                 "INSERT INTO links (workspace_id, subject_type, subject_id, predicate, object_type, object_id, props, source, confidence, created)
                  VALUES (?1, 'item', ?2, ?3, 'item', ?4, ?5, ?6, 1.0, ?7)",
@@ -1007,14 +1020,30 @@ fn upsert_link_in(
             true
         }
         Some((old_props, old_source)) => {
-            let next_props = if update_props {
-                props_json.as_str()
-            } else {
-                old_props.as_str()
-            };
-            if next_props == old_props && source == old_source {
+            let old_map = serde_json::from_str::<Value>(&old_props)
+                .ok()
+                .and_then(|v| match v {
+                    Value::Object(m) => Some(m),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let mut next_map = old_map.clone();
+            for (k, v) in extra_map {
+                next_map.insert(k, v);
+            }
+            if override_reason {
+                if reason.is_empty() {
+                    next_map.remove("reason");
+                } else {
+                    next_map.insert("reason".into(), Value::String(reason.to_owned()));
+                }
+            } else if !reason.is_empty() {
+                next_map.insert("reason".into(), Value::String(reason.to_owned()));
+            }
+            if next_map == old_map && source == old_source {
                 false
             } else {
+                let next_props = to_json(&Value::Object(next_map))?;
                 tx.conn.execute(
                     "UPDATE links SET props = ?5, source = ?6, created = ?7
                      WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
@@ -1025,7 +1054,7 @@ fn upsert_link_in(
         }
     };
 
-    if changed {
+    if changed && emit {
         emit_items_in(tx, &[item, target])?;
     }
     Ok(changed)
@@ -1298,6 +1327,8 @@ impl ItemRelations<'_> {
                         (item_id, target)
                     }
                 }
+                // Retyping an incoming `blocks` edge (`target blocks item_id`) to `blocks`
+                // intentionally flips edge direction into outgoing (`item_id blocks target`).
                 ItemRelationKind::Blocks
                     if direction == ItemRelationDirection::Incoming
                         && from_kind == ItemRelationKind::Blocks =>
@@ -1317,26 +1348,32 @@ impl ItemRelations<'_> {
                 if reason_override.is_none() || effective_reason == existing_reason.trim() {
                     return Ok(RetypeRelationOutcome::Noop);
                 }
-                match to_kind {
+                let changed = match to_kind {
                     ItemRelationKind::Blocks => {
-                        tx.conn.execute(
-                            "UPDATE item_deps SET reason = ?3 WHERE item_id = ?1 AND dep_id = ?2",
+                        let n = tx.conn.execute(
+                            "UPDATE item_deps SET reason = ?3 WHERE item_id = ?1 AND dep_id = ?2 AND reason <> ?3",
                             params![new_subj, new_obj, effective_reason],
                         )?;
-                        emit_items_in(tx, &[new_subj, new_obj])?;
+                        if n > 0 {
+                            emit_items_in(tx, &[new_subj, new_obj])?;
+                        }
+                        n > 0
                     }
-                    ItemRelationKind::Relates | ItemRelationKind::From => {
-                        upsert_link_in(
-                            tx,
-                            ws,
-                            new_subj,
-                            new_obj,
-                            to_kind,
-                            effective_reason,
-                            &effective_source,
-                            None,
-                        )?;
-                    }
+                    ItemRelationKind::Relates | ItemRelationKind::From => upsert_link_in(
+                        tx,
+                        ws,
+                        new_subj,
+                        new_obj,
+                        to_kind,
+                        effective_reason,
+                        &effective_source,
+                        None,
+                        true,
+                        true,
+                    )?,
+                };
+                if !changed {
+                    return Ok(RetypeRelationOutcome::Noop);
                 }
                 let (subject_item, object_item) = if to_kind == ItemRelationKind::Relates {
                     (item_id.to_owned(), target.to_owned())
@@ -1361,6 +1398,7 @@ impl ItemRelations<'_> {
                         "DELETE FROM item_deps WHERE item_id = ?1 AND dep_id = ?2",
                         params![old_subj, old_obj],
                     )?;
+                    super::dependency_waits::clear_closing_wait_if_unblocked_in(tx, old_subj)?;
                 }
                 ItemRelationKind::Relates | ItemRelationKind::From => {
                     delete_link_in(tx, ws, old_subj, old_obj, from_kind)?;
@@ -1386,15 +1424,19 @@ impl ItemRelations<'_> {
                             params![new_subj, new_obj, now(), effective_reason, effective_source],
                         )?;
                         super::dependency_waits::rearm_in(tx, new_subj)?;
-                    } else if !effective_reason.is_empty() {
+                    } else if reason_override.is_some() || !effective_reason.is_empty() {
+                        // Preserve higher-provenance source (`structured`/`model`) when retyping a `manual` edge.
                         tx.conn.execute(
-                            "UPDATE item_deps SET reason = ?3, source = ?4 WHERE item_id = ?1 AND dep_id = ?2",
+                            "UPDATE item_deps \
+                             SET reason = ?3, \
+                                 source = CASE WHEN ?4 = 'manual' THEN source ELSE ?4 END \
+                             WHERE item_id = ?1 AND dep_id = ?2",
                             params![new_subj, new_obj, effective_reason, effective_source],
                         )?;
                     }
                 }
                 ItemRelationKind::Relates | ItemRelationKind::From => {
-                    upsert_link_in(
+                    let _ = upsert_link_in(
                         tx,
                         ws,
                         new_subj,
@@ -1403,6 +1445,8 @@ impl ItemRelations<'_> {
                         effective_reason,
                         &effective_source,
                         None,
+                        reason_override.is_some(),
+                        false,
                     )?;
                 }
             }
@@ -1446,8 +1490,22 @@ impl ItemRelations<'_> {
         source: &str,
         extra_props: Option<Value>,
     ) -> Result<bool> {
-        self.0
-            .write(|tx| upsert_link_in(tx, ws, item, target, kind, reason, source, extra_props))
+        self.0.write(|tx| {
+            ensure_task_in(tx.conn, ws, item)?;
+            ensure_task_in(tx.conn, ws, target)?;
+            upsert_link_in(
+                tx,
+                ws,
+                item,
+                target,
+                kind,
+                reason,
+                source,
+                extra_props,
+                false,
+                true,
+            )
+        })
     }
 
     /// Removes a non-blocking relation row (`Relates` or `From`) from `links`.
@@ -2342,5 +2400,265 @@ mod tests {
                 .relations_count;
             assert_eq!(got, expected, "relations_count mismatch for {task_id}");
         }
+
+        // 7. upsert_link rejects non-task items (no orphan links).
+        assert!(
+            store
+                .item_relations()
+                .upsert_link(WS, &a, &chat, ItemRelationKind::Relates, "", "manual", None)
+                .is_err()
+        );
+
+        // 8. detail_stamp tracks incoming `item_deps` changes and same-millisecond `links.props`/`source` updates.
+        let stamp_of = |id: &str| -> u64 {
+            store
+                .read(|r| r.item_views().of(WS, &[id.to_owned()]))
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .detail_stamp
+        };
+        let b_stamp_0 = stamp_of(&b);
+        assert_eq!(
+            store
+                .item_relations()
+                .add_blocks_checked(WS, &c, &b, "incoming dep", "structured")
+                .unwrap(),
+            AddBlocksOutcome::Added
+        );
+        let b_stamp_1 = stamp_of(&b);
+        assert_ne!(
+            b_stamp_0, b_stamp_1,
+            "adding incoming dep C->B must change B detail_stamp"
+        );
+        assert!(store.deps().remove(&c, &b).unwrap());
+        let b_stamp_2 = stamp_of(&b);
+        assert_ne!(
+            b_stamp_1, b_stamp_2,
+            "removing incoming dep C->B must change B detail_stamp"
+        );
+
+        // Same-millisecond `links` props clear (preserving non-reason keys) & source change update both endpoints' detail_stamp.
+        store
+            .item_relations()
+            .upsert_link(
+                WS,
+                &a,
+                &c,
+                ItemRelationKind::Relates,
+                "initial",
+                "manual",
+                Some(serde_json::json!({"keep_flag": 42})),
+            )
+            .unwrap();
+        store
+            .write(|w| {
+                w.conn.execute(
+                    "UPDATE links SET created = 1000 WHERE workspace_id=?1 AND predicate='related' AND ((subject_id=?2 AND object_id=?3) OR (subject_id=?3 AND object_id=?2))",
+                    [WS, &a, &c],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+        let (a_rel_0, c_rel_0) = (stamp_of(&a), stamp_of(&c));
+        let cleared = store
+            .item_relations()
+            .retype(
+                WS,
+                &a,
+                &c,
+                ItemRelationKind::Relates,
+                ItemRelationKind::Relates,
+                ItemRelationDirection::Outgoing,
+                Some(""),
+            )
+            .unwrap();
+        assert!(matches!(cleared, RetypeRelationOutcome::Retyped { .. }));
+        // Force identical `created` timestamp to prove hash reflects `props`, not just `max(created)`.
+        store
+            .write(|w| {
+                w.conn.execute(
+                    "UPDATE links SET created = 1000 WHERE workspace_id=?1 AND predicate='related' AND ((subject_id=?2 AND object_id=?3) OR (subject_id=?3 AND object_id=?2))",
+                    [WS, &a, &c],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+        let raw_props: String = store
+            .read_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT props FROM links WHERE workspace_id=?1 AND predicate='related' AND ((subject_id=?2 AND object_id=?3) OR (subject_id=?3 AND object_id=?2))",
+                    [WS, &a, &c],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&raw_props).unwrap();
+        assert!(
+            parsed.get("reason").is_none(),
+            "reason must be cleared: {raw_props}"
+        );
+        assert_eq!(
+            parsed["keep_flag"], 42,
+            "non-reason props must stay: {raw_props}"
+        );
+        let (a_rel_1, c_rel_1) = (stamp_of(&a), stamp_of(&c));
+        assert_ne!(a_rel_0, a_rel_1);
+        assert_ne!(c_rel_0, c_rel_1);
+        // Repeating clear returns Noop.
+        assert_eq!(
+            store
+                .item_relations()
+                .retype(
+                    WS,
+                    &a,
+                    &c,
+                    ItemRelationKind::Relates,
+                    ItemRelationKind::Relates,
+                    ItemRelationDirection::Outgoing,
+                    Some(""),
+                )
+                .unwrap(),
+            RetypeRelationOutcome::Noop
+        );
+
+        // Clear earlier `a -> b` edge so `b -> a` does not trigger a cycle.
+        assert!(store.deps().remove(&a, &b).unwrap());
+        // Retyping a `manual` edge onto an existing `structured` `Blocks` edge preserves `structured` source.
+        assert_eq!(
+            store
+                .item_relations()
+                .add_blocks_checked(WS, &b, &a, "orig", "structured")
+                .unwrap(),
+            AddBlocksOutcome::Added
+        );
+        store
+            .item_relations()
+            .upsert_link(
+                WS,
+                &b,
+                &a,
+                ItemRelationKind::From,
+                "updated",
+                "manual",
+                None,
+            )
+            .unwrap();
+        let merged = store
+            .item_relations()
+            .retype(
+                WS,
+                &b,
+                &a,
+                ItemRelationKind::From,
+                ItemRelationKind::Blocks,
+                ItemRelationDirection::Outgoing,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(merged, RetypeRelationOutcome::Retyped { .. }));
+        let block_meta = store
+            .item_relations()
+            .list(WS, &b)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.item_id.as_str() == a && r.kind == ItemRelationKind::Blocks)
+            .unwrap();
+        assert_eq!(block_meta.source, "structured");
+        assert_eq!(block_meta.reason.as_deref(), Some("updated"));
+
+        // 9. Closing item: adding/removing/retyping Blocks never leaves a stuck `waiting` row
+        //    that would wedge `item_dependencies_completion_gate`.
+        store.deps().remove(&b, &a).unwrap();
+        store
+            .write(|w| {
+                // Drop waits armed during earlier active-phase subtests before testing closing.
+                w.conn
+                    .execute("DELETE FROM item_dependency_waits WHERE item_id=?1", [&c])?;
+                w.conn.execute(
+                    "UPDATE items SET phase='closing', acceptance=NULL WHERE id=?1",
+                    [&c],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+        assert!(store.dependency_waits().get(&c).unwrap().is_none());
+        assert_eq!(
+            store
+                .item_relations()
+                .add_blocks_checked(WS, &c, &a, "late dep while closing", "manual")
+                .unwrap(),
+            AddBlocksOutcome::Added
+        );
+        assert!(
+            store.dependency_waits().get(&c).unwrap().is_none(),
+            "rearm_in must not arm a waiting row while item is closing"
+        );
+        // Simulate a pre-existing waiting row during closing; removing last open dep clears it.
+        let insert_waiting = |id: &str| {
+            store
+                .write(|w| {
+                    w.conn.execute(
+                        "INSERT INTO item_dependency_waits(item_id,cycle,session_id,resume,reason,state,created,updated,wait_owner,wait_started_at,wait_deadline,wait_on_timeout)
+                         VALUES(?1,1,NULL,'workspace','','waiting',1,1,'system:dependencies',1,2,'escalate_to_owner')",
+                        [id],
+                    )?;
+                    Ok::<_, StoreError>(())
+                })
+                .unwrap();
+        };
+        insert_waiting(&c);
+        assert!(store.dependency_waits().get(&c).unwrap().is_some());
+        assert!(store.deps().remove(&c, &a).unwrap());
+        assert!(
+            store.dependency_waits().get(&c).unwrap().is_none(),
+            "removing last open dep on closing item must clear waiting row"
+        );
+        // Retyping the last open Blocks dep on a closing item also clears any pre-existing waiting row.
+        assert_eq!(
+            store
+                .item_relations()
+                .add_blocks_checked(WS, &c, &a, "retype while closing", "manual")
+                .unwrap(),
+            AddBlocksOutcome::Added
+        );
+        insert_waiting(&c);
+        assert!(matches!(
+            store
+                .item_relations()
+                .retype(
+                    WS,
+                    &c,
+                    &a,
+                    ItemRelationKind::Blocks,
+                    ItemRelationKind::Relates,
+                    ItemRelationDirection::Outgoing,
+                    None,
+                )
+                .unwrap(),
+            RetypeRelationOutcome::Retyped { .. }
+        ));
+        assert!(
+            store.dependency_waits().get(&c).unwrap().is_none(),
+            "retyping last open dep on closing item must clear waiting row"
+        );
+        // Completion gate allows transitioning `c` to closed(completed).
+        store
+            .write(|w| {
+                lifecycle_write_in(
+                    w,
+                    &c,
+                    &LifecycleWrite {
+                        phase: ItemPhase::Closed,
+                        cycle: 1,
+                        delivery_revision: 1,
+                        outcome: Some("completed".into()),
+                        acceptance: None,
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
     }
 }

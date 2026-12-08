@@ -353,12 +353,37 @@ async fn create_now(
         }
     }
     if let Some(ref route) = r {
-        for rel in &route.relations {
-            if rel.kind == steve_types::ItemRelationKind::Blocks
-                && !relations.iter().any(|x| x.target.as_str() == rel.item)
-                && !deps.iter().any(|d| d == &rel.item)
-            {
-                deps.push(rel.item.clone());
+        let model_block_targets: Vec<String> = route
+            .relations
+            .iter()
+            .filter(|rel| {
+                rel.kind == steve_types::ItemRelationKind::Blocks
+                    && !relations.iter().any(|x| x.target.as_str() == rel.item)
+                    && !deps.iter().any(|d| d == &rel.item)
+            })
+            .map(|rel| rel.item.clone())
+            .collect();
+        if !model_block_targets.is_empty() {
+            let ws_check = c.ws.clone();
+            let live_targets = st
+                .read(move |rd| {
+                    let mut valid = Vec::new();
+                    for id in model_block_targets {
+                        if let Some(row) = rd.item_get(&id)?
+                            && row.get("workspace_id").and_then(Value::as_str)
+                                == Some(ws_check.as_str())
+                            && row.get("kind").and_then(Value::as_str) == Some("task")
+                        {
+                            valid.push(id);
+                        }
+                    }
+                    Ok(valid)
+                })
+                .await?;
+            for target in live_targets {
+                if !deps.iter().any(|d| d == &target) {
+                    deps.push(target);
+                }
             }
         }
     }

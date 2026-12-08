@@ -42,20 +42,28 @@ function buildState() {
     itemView({ id: "ST-261", title: "已取消事项乙", bot_id: "dev", state: { kind: "closed", outcome: "cancelled" }, cycle: 1, revision: 1, created: now - 84_000, updated: now - 19_000 }),
     itemView({ id: "ST-270", title: "提议池设计", bot_id: "dev", state: { kind: "active" }, cycle: 2, revision: 2, relations_count: 3, created: now - 60_000, updated: now - 10_000 }),
     itemView({ id: "ST-282", title: "会话隔离设计", bot_id: "dev", state: { kind: "active" }, relations_count: 1, created: now - 55_000, updated: now - 10_000 }),
-    itemView({ id: "ST-290", title: "下游跟进事项", bot_id: "dev", state: { kind: "active" }, deps: ["ST-270"], relations_count: 1, created: now - 50_000, updated: now - 9_000 }),
+    itemView({ id: "ST-290", title: "下游跟进事项甲", bot_id: "dev", state: { kind: "active" }, deps: ["ST-270"], relations_count: 1, created: now - 50_000, updated: now - 9_000 }),
+    itemView({ id: "ST-291", title: "下游跟进事项乙", bot_id: "dev", state: { kind: "active" }, deps: ["ST-270"], relations_count: 1, created: now - 49_000, updated: now - 8_000 }),
+    itemView({ id: "ST-292", title: "下游跟进事项丙", bot_id: "dev", state: { kind: "active" }, deps: ["ST-270"], relations_count: 1, created: now - 48_000, updated: now - 7_000 }),
   ]
 
   const relationsByItem = {
     "ST-270": [
-      { item_id: "ST-282", kind: "relates", source: "manual", created: now - 40_000 },
+      { item_id: "ST-282", kind: "relates", reason: "保留旧理由", source: "manual", created: now - 40_000 },
       { item_id: "ST-251", kind: "from", source: "structured", created: now - 35_000 },
       { item_id: "ST-270", kind: "from", source: "structured", created: now - 30_000, prev_cycle: 1, new_cycle: 2 },
     ],
     "ST-282": [
-      { item_id: "ST-270", kind: "relates", source: "manual", created: now - 40_000 },
+      { item_id: "ST-270", kind: "relates", reason: "保留旧理由", source: "manual", created: now - 40_000 },
     ],
     "ST-290": [
-      { item_id: "ST-270", kind: "blocks", reason: "downstream", source: "structured", created: now - 20_000 },
+      { item_id: "ST-270", kind: "blocks", reason: "downstream-a", source: "structured", created: now - 20_000 },
+    ],
+    "ST-291": [
+      { item_id: "ST-270", kind: "blocks", reason: "downstream-b", source: "structured", created: now - 19_000 },
+    ],
+    "ST-292": [
+      { item_id: "ST-270", kind: "blocks", reason: "downstream-c", source: "structured", created: now - 18_000 },
     ],
   }
 
@@ -72,16 +80,69 @@ try {
 
     const state = buildState()
     const relationCalls = []
+    const fallbackViewFetches = []
     let rev = 1
     sseHead = rev
 
     const relationsOf = (id) => (state.relationsByItem[id] ??= [])
+    // Mirror real `views/items.rs` `detail_stamp` (including incoming `item_deps` & ordered links props/source)
+    // and `projection/flush.rs` hot-view JSON hash deduplication so missed stamp changes fail fast.
+    const hashU53 = (s) => {
+      let h1 = 0xdeadbeef ^ s.length, h2 = 0x41c6ce57 ^ s.length
+      for (let i = 0; i < s.length; i++) {
+        const ch = s.charCodeAt(i)
+        h1 = Math.imul(h1 ^ ch, 2654435761)
+        h2 = Math.imul(h2 ^ ch, 1597334677)
+      }
+      h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+      h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+      return 4294967296 * (2097151 & h2) + (h1 >>> 0)
+    }
+    const computeStamp = (id) => {
+      const outDeps = relationsOf(id)
+        .filter((r) => r.kind === "blocks")
+        .sort((a, b) => a.item_id.localeCompare(b.item_id))
+        .map((r) => [r.item_id, r.reason ?? "", r.source ?? "manual"])
+      const inDeps = state.items
+        .filter((x) => (x.deps ?? []).includes(id))
+        .map((x) => x.id)
+        .sort()
+      const outLinks = relationsOf(id)
+        .filter((r) => r.kind === "relates" || r.kind === "from")
+        .sort((a, b) => a.kind.localeCompare(b.kind) || a.item_id.localeCompare(b.item_id))
+        .map((r) => [r.kind, r.item_id, r.reason ?? "", r.source ?? "manual"])
+      return hashU53(JSON.stringify([outDeps, inDeps, outLinks]))
+    }
+    const lastSentHash = new Map()
     const syncCount = (id) => {
       const iv = state.items.find((x) => x.id === id)
       if (!iv) return
       const nonBlocks = relationsOf(id).filter((r) => r.kind !== "blocks")
       const depSet = new Set(iv.deps ?? [])
       iv.relations_count = depSet.size + nonBlocks.length
+      iv.detail_stamp = computeStamp(id)
+    }
+    for (const iv of state.items) {
+      syncCount(iv.id)
+      lastSentHash.set(iv.id, JSON.stringify(iv))
+    }
+    const publishedBatches = []
+    const publishDeduped = (ids) => {
+      const ops = []
+      for (const x of [...new Set(ids)]) {
+        const iv = state.items.find((i) => i.id === x)
+        if (!iv) continue
+        const hash = JSON.stringify(iv)
+        if (lastSentHash.get(x) === hash) continue
+        lastSentHash.set(x, hash)
+        ops.push({ type: "item", op: "upsert", id: x, view: structuredClone(iv) })
+      }
+      publishedBatches.push(ops.map((o) => o.id))
+      if (ops.length > 0) {
+        rev += 1
+        publish(patchFrame(ops, rev))
+      }
+      return rev
     }
     const upsertRel = (id, entry) => {
       const list = relationsOf(id)
@@ -154,6 +215,9 @@ try {
       if (p === "/api/summary") return route.fulfill({ json: { ws: "default", workspace_name: "默认", thinking: false, hold: null } })
       if (p === "/api/views") {
         const ids = (u.searchParams.get("ids") ?? "").split(",").filter(Boolean)
+        if (u.searchParams.get("kind") === "item" && ids.length > 0) {
+          fallbackViewFetches.push(ids)
+        }
         const views = ids.flatMap((id) => {
           const iv = state.items.find((x) => x.id === id)
           return iv ? [{ type: "item", id, view: iv }] : []
@@ -202,13 +266,8 @@ try {
         const body = route.request().postDataJSON()
         relationCalls.push({ op: "add", id, body })
         addEdge(id, body.target, body.kind, body.reason)
-        rev += 1
-        const ops = [id, body.target].flatMap((x) => {
-          const iv = state.items.find((i) => i.id === x)
-          return iv ? [{ type: "item", op: "upsert", id: x, view: iv }] : []
-        })
-        publish(patchFrame(ops, rev))
-        return route.fulfill({ status: 200, headers: { "x-steve-rev": String(rev) }, json: { ok: true } })
+        const curRev = publishDeduped([id, body.target])
+        return route.fulfill({ status: 200, headers: { "x-steve-rev": String(curRev) }, json: { ok: true } })
       }
 
       const relTargetMatch = p.match(/^\/api\/items\/([^/]+)\/relations\/([^/]+)$/)
@@ -230,13 +289,8 @@ try {
         } else {
           addEdge(id, target, body.to_kind, body.reason)
         }
-        rev += 1
-        const ops = [id, target].flatMap((x) => {
-          const iv = state.items.find((i) => i.id === x)
-          return iv ? [{ type: "item", op: "upsert", id: x, view: iv }] : []
-        })
-        publish(patchFrame(ops, rev))
-        return route.fulfill({ status: 200, headers: { "x-steve-rev": String(rev) }, json: { ok: true } })
+        const curRev = publishDeduped([id, target])
+        return route.fulfill({ status: 200, headers: { "x-steve-rev": String(curRev) }, json: { ok: true } })
       }
 
       if (relTargetMatch && method === "DELETE") {
@@ -246,13 +300,8 @@ try {
         const direction = u.searchParams.get("direction") ?? "outgoing"
         relationCalls.push({ op: "remove", id, target, kind, direction })
         removeEdge(id, target, kind, direction)
-        rev += 1
-        const ops = [id, target].flatMap((x) => {
-          const iv = state.items.find((i) => i.id === x)
-          return iv ? [{ type: "item", op: "upsert", id: x, view: iv }] : []
-        })
-        publish(patchFrame(ops, rev))
-        return route.fulfill({ status: 200, headers: { "x-steve-rev": String(rev) }, json: { ok: true } })
+        const curRev = publishDeduped([id, target])
+        return route.fulfill({ status: 200, headers: { "x-steve-rev": String(curRev) }, json: { ok: true } })
       }
 
       const itemDetailMatch = p.match(/^\/api\/items\/([^/]+)$/)
@@ -316,29 +365,54 @@ try {
     await page.locator('[data-from-opt="ST-261"]').click()
     await page.locator('[data-relation-row="from:ST-261"]').waitFor()
 
-    // Outgoing relates -> blocks via affectUI <Select>
+    // Cancelled item ST-261 is also excluded from outgoing retype -> `blocks` (前置依赖).
+    await page.locator('[data-relation-retype="from:ST-261"]').click()
+    assert.equal(await page.getByRole("option", { name: "前置依赖" }).count(), 0)
+    await page.getByRole("option", { name: "相关事项" }).waitFor()
+    await page.keyboard.press("Escape")
+
+    // Outgoing relates -> blocks via affectUI <Select> (must NOT resend old `reason`).
     const retypeOut = page.locator('[data-relation-retype="relates:ST-282"]')
     assert.equal(await retypeOut.evaluate((el) => el.tagName), "BUTTON")
     await retypeOut.click()
     await page.getByRole("option", { name: "前置依赖" }).click()
     await page.locator('[data-relation-row="blocks:ST-282"]').waitFor()
 
-    // Incoming dependent (ST-290 depends on ST-270) -> from preserves direction (`ST-290 from ST-270`, NOT added to ST-270's `from`)
+    // Incoming dependent (ST-290 depends on ST-270) shows directional label `被依赖`, NOT `前置依赖`.
     const retypeIn = page.locator('[data-relation-retype="dependents:ST-290"]')
+    assert.equal((await retypeIn.textContent())?.trim(), "被依赖")
     await retypeIn.click()
-    await page.getByRole("option", { name: "来源" }).click()
+    await page.getByRole("option", { name: "对方源自当前" }).click()
     await page.locator('[data-relation-row="dependents:ST-290"]').waitFor({ state: "detached" })
     assert.equal(await page.locator('[data-relation-row="from:ST-290"]').count(), 0)
+    assert.deepEqual(publishedBatches.at(-1)?.sort(), ["ST-270", "ST-290"], "incoming retype must emit deduplicated SSE for both ST-270 and ST-290")
 
-    // Remove added `from:ST-261`
+    // Incoming dependent ST-291 flipped into outgoing prerequisite via `改为前置依赖` (`flip_blocks`).
+    const flipIn = page.locator('[data-relation-retype="dependents:ST-291"]')
+    await flipIn.click()
+    await page.getByRole("option", { name: "改为前置依赖" }).click()
+    await page.locator('[data-relation-row="dependents:ST-291"]').waitFor({ state: "detached" })
+    await page.locator('[data-relation-row="blocks:ST-291"]').waitFor()
+    assert.deepEqual(publishedBatches.at(-1)?.sort(), ["ST-270", "ST-291"])
+
+    // Incoming dependent ST-292 deleted immediately without ghost row or 1s fallback poll.
+    await page.locator('[data-relation-row="dependents:ST-292"]').hover()
+    await page.locator('[data-relation-remove="dependents:ST-292"]').click({ force: true })
+    await page.locator('[data-relation-row="dependents:ST-292"]').waitFor({ state: "detached" })
+    assert.deepEqual(publishedBatches.at(-1)?.sort(), ["ST-270", "ST-292"], "incoming delete must emit deduplicated SSE for both ST-270 and ST-292")
+
+    // Remove added `from:ST-261` (hot/pure-from target does not stall settle).
     await page.locator('[data-relation-row="from:ST-261"]').hover()
     await page.locator('[data-relation-remove="from:ST-261"]').click({ force: true })
     await page.locator('[data-relation-row="from:ST-261"]').waitFor({ state: "detached" })
 
+    assert.deepEqual(fallbackViewFetches, [], `settle must not hit 1s fallback /api/views poll: ${JSON.stringify(fallbackViewFetches)}`)
     assert.deepEqual(relationCalls, [
       { op: "add", id: "ST-270", body: { target: "ST-261", kind: "from" } },
       { op: "retype", id: "ST-270", target: "ST-282", body: { from_kind: "relates", to_kind: "blocks", direction: "outgoing" } },
       { op: "retype", id: "ST-270", target: "ST-290", body: { from_kind: "blocks", to_kind: "from", direction: "incoming" } },
+      { op: "retype", id: "ST-270", target: "ST-291", body: { from_kind: "blocks", to_kind: "blocks", direction: "incoming" } },
+      { op: "remove", id: "ST-270", target: "ST-292", kind: "blocks", direction: "incoming" },
       { op: "remove", id: "ST-270", target: "ST-261", kind: "from", direction: "outgoing" },
     ])
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)

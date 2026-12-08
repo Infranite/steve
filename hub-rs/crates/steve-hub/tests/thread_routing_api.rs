@@ -2663,4 +2663,89 @@ async fn item_relations_http_crud_precreation_blocks_and_retype_safety() {
             .unwrap_or(0) as usize,
         expected_a
     );
+
+    // 6. DELETE self-loop relation returns 400 (protects cycle-reopen self-From links).
+    let (s, self_del) = e
+        .call(
+            "DELETE",
+            &format!("/api/items/{id_a}/relations/{id_a}?kind=from"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 400, "{self_del}");
+
+    // 7. PATCH same-kind with `reason: ""` clears stored reason; repeating is a Noop (no extra timeline).
+    let (s, _) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{id_a}/relations/{id_b}"),
+            Some(json!({"from_kind": "relates", "to_kind": "relates", "reason": ""})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (_, det_a_cleared) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    let rel_ab = det_a_cleared["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["item_id"] == id_b && r["kind"] == "relates")
+        .unwrap();
+    assert!(
+        rel_ab.get("reason").is_none() || rel_ab["reason"].is_null(),
+        "{rel_ab}"
+    );
+    let tl_len = det_a_cleared["timeline"].as_array().unwrap().len();
+    let (s, _) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{id_a}/relations/{id_b}"),
+            Some(json!({"from_kind": "relates", "to_kind": "relates", "reason": ""})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (_, det_a_repeat) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    assert_eq!(det_a_repeat["timeline"].as_array().unwrap().len(), tl_len);
+
+    // 8. Cross-workspace relation CRUD endpoints return 404 without mutating state.
+    let (s, other_ws) = e
+        .call("POST", "/api/workspaces", Some(json!({"name": "隔离空间"})))
+        .await;
+    assert_eq!(s, 200, "{other_ws}");
+    let other_ws_id = other_ws["id"].as_str().unwrap();
+    let (s, _) = e
+        .call_ws(
+            "GET",
+            &format!("/api/items/{id_a}/relations"),
+            other_ws_id,
+            None,
+        )
+        .await;
+    assert_eq!(s, 404);
+    let (s, _) = e
+        .call_ws(
+            "POST",
+            &format!("/api/items/{id_a}/relations"),
+            other_ws_id,
+            Some(json!({"target": id_b, "kind": "from"})),
+        )
+        .await;
+    assert_eq!(s, 404);
+    let (s, _) = e
+        .call_ws(
+            "PATCH",
+            &format!("/api/items/{id_a}/relations/{id_b}"),
+            other_ws_id,
+            Some(json!({"from_kind": "relates", "to_kind": "from"})),
+        )
+        .await;
+    assert_eq!(s, 404);
+    let (s, _) = e
+        .call_ws(
+            "DELETE",
+            &format!("/api/items/{id_a}/relations/{id_b}?kind=relates"),
+            other_ws_id,
+            None,
+        )
+        .await;
+    assert_eq!(s, 404);
 }

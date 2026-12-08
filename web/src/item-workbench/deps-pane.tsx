@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useMemo, useRef, useState } from "react"
 import { cn } from "cn"
 import { ArrowUpRightIcon, Link2Icon, NetworkIcon, XIcon } from "lucide-react"
 import { AgentMetroMap, type MetroLine, type MetroStation } from "@/components/affect/agent-metro-map-clean"
@@ -31,6 +31,8 @@ const TONE_ATTENTION = "var(--attention)"
 const TONE_BLUE = "var(--blue)"
 const TONE_MUTED = "var(--muted-foreground)"
 
+const isCancelledItem = (x?: Item) => x?.st === "drop" || x?.closingKind === "cancel"
+
 type LinkedRow = {
   id: string
   item?: Item
@@ -51,6 +53,7 @@ function RelationAddMenu({
   optAttr,
   addLabel,
   emptyLabel,
+  noCandidatesLabel,
   onPick,
 }: {
   kind: ItemRelationKind
@@ -61,10 +64,11 @@ function RelationAddMenu({
   optAttr: "data-dep-opt" | "data-relates-opt" | "data-from-opt"
   addLabel: string
   emptyLabel: string
+  noCandidatesLabel: string
   onPick: (target: string, kind: ItemRelationKind) => void
 }) {
-  // Cancelled items cannot block active work, but remain valid targets for `relates` and `from` links.
-  const candidates = getItems().filter((x) => !excludedIds.has(x.id) && (kind !== "blocks" || x.st !== "drop"))
+  // Cancelled or cancelling items cannot block active work, but remain valid targets for `relates` and `from` links.
+  const candidates = getItems().filter((x) => !excludedIds.has(x.id) && (kind !== "blocks" || !isCancelledItem(x)))
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -80,12 +84,16 @@ function RelationAddMenu({
         {hasRows ? addLabel : emptyLabel}
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="max-h-72 min-w-64">
-        {candidates.map((x) => (
-          <DropdownMenuItem key={x.id} onClick={() => onPick(x.id, kind)} {...{ [optAttr]: x.id }}>
-            <ItemNo id={x.id} />
-            <span className="truncate">{x.t}</span>
-          </DropdownMenuItem>
-        ))}
+        {candidates.length === 0 ? (
+          <DropdownMenuItem disabled>{noCandidatesLabel}</DropdownMenuItem>
+        ) : (
+          candidates.map((x) => (
+            <DropdownMenuItem key={x.id} onClick={() => onPick(x.id, kind)} {...{ [optAttr]: x.id }}>
+              <ItemNo id={x.id} />
+              <span className="truncate">{x.t}</span>
+            </DropdownMenuItem>
+          ))
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   )
@@ -101,13 +109,16 @@ export function DepsWorkbenchPane({
   const t = useT()
   const [mode, setMode] = useState<"route" | "lanes">("route")
   const [busyKey, setBusyKey] = useState<string | null>(null)
+  const busyRef = useRef(false)
 
   const mutate = async (key: string, fn: () => Promise<unknown>) => {
-    if (busyKey) return
+    if (busyRef.current || busyKey) return
+    busyRef.current = true
     setBusyKey(key)
     try {
       await fn()
     } finally {
+      busyRef.current = false
       setBusyKey(null)
     }
   }
@@ -199,11 +210,21 @@ export function DepsWorkbenchPane({
   const hasFlow = upstream.length > 0 || dependents.length > 0
   const hasAny = upstreamRows.length > 0 || dependentRows.length > 0 || relatesRows.length > 0 || fromRows.length > 0
 
-  const relationTypeOptions: SelectOption[] = useMemo(
+  const outgoingTypeOptions: SelectOption[] = useMemo(
     () => [
       { value: "blocks", label: t("views:item.workbench.deps.typeBlocks") },
       { value: "relates", label: t("views:item.workbench.deps.typeRelates") },
       { value: "from", label: t("views:item.workbench.deps.typeFrom") },
+    ],
+    [t],
+  )
+
+  const incomingTypeOptions: SelectOption[] = useMemo(
+    () => [
+      { value: "blocks", label: t("views:item.workbench.deps.typeDependent") },
+      { value: "flip_blocks", label: t("views:item.workbench.deps.typeFlipBlocks") },
+      { value: "relates", label: t("views:item.workbench.deps.typeRelates") },
+      { value: "from", label: t("views:item.workbench.deps.typeIncomingFrom") },
     ],
     [t],
   )
@@ -344,15 +365,23 @@ export function DepsWorkbenchPane({
               size="sm"
               align="end"
               value={row.fromKind}
-              options={relationTypeOptions}
+              options={
+                row.direction === "incoming"
+                  ? isCancelledItem(linked)
+                    ? incomingTypeOptions.filter((o) => o.value !== "flip_blocks")
+                    : incomingTypeOptions
+                  : isCancelledItem(linked) && row.fromKind !== "blocks"
+                    ? outgoingTypeOptions.filter((o) => o.value !== "blocks")
+                    : outgoingTypeOptions
+              }
               disabled={isBusy}
               aria-label={t("views:item.workbench.deps.changeType")}
               data-relation-retype={`${row.section}:${row.id}`}
               onChange={(next) => {
-                const toKind = next as ItemRelationKind
-                if (toKind === row.fromKind) return
+                if (next === row.fromKind) return
+                const toKind: ItemRelationKind = next === "flip_blocks" ? "blocks" : (next as ItemRelationKind)
                 void mutate(`retype:${key}`, () =>
-                  retypeItemRelation(item.id, row.id, row.fromKind, toKind, row.direction, row.reason),
+                  retypeItemRelation(item.id, row.id, row.fromKind, toKind, row.direction),
                 )
               }}
             />
@@ -364,7 +393,7 @@ export function DepsWorkbenchPane({
               onClick={() =>
                 void mutate(`rm:${key}`, () => removeItemRelation(item.id, row.id, row.fromKind, row.direction))
               }
-              className="cursor-pointer rounded p-1 text-tertiary opacity-0 transition-opacity hover:bg-muted hover:text-foreground group-hover/dep:opacity-100 [@media(hover:none)]:opacity-100 disabled:opacity-40"
+              className="cursor-pointer rounded p-1 text-tertiary opacity-0 transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 group-hover/dep:opacity-100 [@media(hover:none)]:opacity-100 disabled:opacity-40"
             >
               <XIcon className="size-3.5" />
             </button>
@@ -398,6 +427,7 @@ export function DepsWorkbenchPane({
               optAttr="data-dep-opt"
               addLabel={t("views:item.addMore")}
               emptyLabel={t("views:item.addNone")}
+              noCandidatesLabel={t("views:item.workbench.deps.noCandidates")}
               onPick={addFor}
             />
           </div>
@@ -436,6 +466,7 @@ export function DepsWorkbenchPane({
               optAttr="data-relates-opt"
               addLabel={t("views:item.addMore")}
               emptyLabel={t("views:item.workbench.deps.addRelates")}
+              noCandidatesLabel={t("views:item.workbench.deps.noCandidates")}
               onPick={addFor}
             />
           </div>
@@ -460,6 +491,7 @@ export function DepsWorkbenchPane({
               optAttr="data-from-opt"
               addLabel={t("views:item.addMore")}
               emptyLabel={t("views:item.workbench.deps.addFrom")}
+              noCandidatesLabel={t("views:item.workbench.deps.noCandidates")}
               onPick={addFor}
             />
           </div>

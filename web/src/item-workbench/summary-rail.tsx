@@ -46,8 +46,12 @@ export function CollapsedSummaryRail({
   const del = git?.status === "ready" ? git.total_removed : files.reduce((s, f) => s + f.removed, 0)
   const branch = git?.branch ?? item.branch
   const depsCount = totalItemRelations(item, dependents)
+  const blocksCount = item.detail
+    ? new Set([...(item.deps ?? []), ...(item.relations ?? []).filter((r) => r.kind === "blocks").map((r) => r.item_id)]).size
+    : (item.deps?.length ?? 0)
   const relatesCount = (item.relations ?? []).filter((r) => r.kind === "relates").length
   const fromCount = (item.relations ?? []).filter((r) => r.kind === "from").length
+  const unhydratedOtherCount = item.detail ? 0 : Math.max(0, (item.relationsCount ?? 0) - blocksCount)
 
   const firstOpen = plan.findIndex((p) => !p[1])
   const running = item.st === "run"
@@ -122,10 +126,11 @@ export function CollapsedSummaryRail({
         <RailSection label={t("views:item.workbench.tabs.deps")} launch="deps" onLaunch={onExpandToTab} attention={isBlocked}>
           <p className={cn("type-footnote", isBlocked ? "text-attention" : "text-muted-foreground")}>
             {[
-              `${t("views:item.workbench.deps.blockedBy")} ${item.deps?.length ?? 0}`,
+              `${t("views:item.workbench.deps.blockedBy")} ${blocksCount}`,
               `${t("views:item.workbench.deps.blocks")} ${dependents.length}`,
               relatesCount > 0 ? `${t("views:item.workbench.deps.relates")} ${relatesCount}` : "",
               fromCount > 0 ? `${t("views:item.workbench.deps.from")} ${fromCount}` : "",
+              unhydratedOtherCount > 0 ? `${t("views:item.workbench.deps.otherRelations")} ${unhydratedOtherCount}` : "",
             ].filter(Boolean).join(" · ")}
           </p>
         </RailSection>

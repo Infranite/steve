@@ -281,6 +281,14 @@ impl Tx<'_> {
         direction: ItemRelationDirection,
         actor: &str,
     ) -> Result<()> {
+        if item_id == target {
+            let msg_text = if kind == ItemRelationKind::From {
+                steve_i18n::t!("core.relation.reopen_remove_forbidden")
+            } else {
+                steve_i18n::t!("core.relation.self_forbidden")
+            };
+            return Err(CoreError::Status(400, msg_text));
+        }
         let _ = self.own_task(ws, item_id)?;
         let _ = self.own_task(ws, target)?;
         let (subject, object) = match direction {
@@ -384,24 +392,26 @@ impl Tx<'_> {
                 subject_item,
                 object_item,
             } => {
-                if let Some(unblocked) = unblocked_item {
-                    self.check_blocked(&unblocked)?;
-                }
+                let target_id = object_item.as_str();
+                let tl_msg = match to_kind {
+                    ItemRelationKind::Blocks => {
+                        steve_i18n::t!("core.relation.retyped_blocks", target = target_id)
+                    }
+                    ItemRelationKind::Relates => {
+                        steve_i18n::t!("core.relation.retyped_relates", target = target_id)
+                    }
+                    ItemRelationKind::From => {
+                        steve_i18n::t!("core.relation.retyped_from", target = target_id)
+                    }
+                };
+                db.timeline_add(&subject_item, actor, "sys", &tl_msg, None)?;
+                record_relation_metric("retype", to_kind, &effective_source);
                 if let Some(blocked) = blocked_item {
                     self.apply_block_side_effects(&blocked)?;
                 }
-                db.timeline_add(
-                    &subject_item,
-                    actor,
-                    "sys",
-                    &steve_i18n::t!(
-                        "core.relation.retyped",
-                        target = object_item.as_str(),
-                        kind = to_kind.as_str()
-                    ),
-                    None,
-                )?;
-                record_relation_metric("retype", to_kind, &effective_source);
+                if let Some(unblocked) = unblocked_item {
+                    self.check_blocked(&unblocked)?;
+                }
                 Ok(())
             }
         }
