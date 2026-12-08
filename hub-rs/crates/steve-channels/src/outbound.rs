@@ -2277,7 +2277,7 @@ fn claim_permission(
         &row.space_id,
         row.sender_account_id.as_deref(),
     )?
-    .is_some_and(|route| route.space_status != "left" && route.connection_status != "revoked");
+    .is_some_and(|route| route.space_status == "active" && route.connection_status != "revoked");
     if !live {
         fail_orphaned_message(w, &row)?;
         return Ok(Some(SendOutcome::Skipped));
