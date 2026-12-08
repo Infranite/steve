@@ -89,7 +89,6 @@ pub(super) fn exclude_digest_batches(q: &mut SelectStatement, item_alias: &'stat
     );
 }
 
-
 pub(super) fn token_sum(table: &'static str) -> Expr {
     Expr::col((table, "input"))
         .add(Expr::col((table, "output")))
@@ -140,6 +139,7 @@ impl<C: Read> MarkReads<'_, C> {
         .order_by(("m", "ts"), Order::Asc)
         .order_by(("m", "id"), Order::Asc);
         join_items(&mut q, "m", scope);
+        exclude_digest_batches(&mut q, "i");
         q
     }
 
@@ -230,6 +230,7 @@ impl<C: Read> DecisionReads<'_, C> {
             .and_where(range(Expr::col(("d", "resolved")), scope))
             .and_where(choice.eq("rework"));
         join_items(&mut q, "d", scope);
+        exclude_digest_batches(&mut q, "i");
         q
     }
 
@@ -249,6 +250,7 @@ impl<C: Read> TimelineReads<'_, C> {
             .and_where(Expr::col(("t", "actor")).eq("me"))
             .and_where(range(Expr::col(("t", "ts")), scope));
         join_items(&mut q, "t", scope);
+        exclude_digest_batches(&mut q, "i");
         q
     }
 
@@ -440,14 +442,6 @@ mod tests {
         let parent_created = parent.created;
         let child_created = child.created;
         let created_lo = std::cmp::min(std::cmp::min(parent_created, child_created), lo) - 10;
-        let created_hi = std::cmp::max(std::cmp::max(parent_created, child_created), hi) + 10_000;
-        let scope = ReportScope {
-            ws: WS,
-            lo: created_lo,
-            hi: created_hi,
-            project: None,
-            bot: None,
-        };
 
         store
             .write(|w| -> crate::Result<()> {
@@ -488,9 +482,16 @@ mod tests {
             })
             .unwrap();
 
+        let pre_scope = ReportScope {
+            ws: WS,
+            lo: created_lo,
+            hi: std::cmp::max(std::cmp::max(parent_created, child_created), hi) + 10_000,
+            project: None,
+            bot: None,
+        };
         assert_eq!(
             store
-                .read(|r| ItemHistory(r).open_tasks(scope, &["active"]))
+                .read(|r| ItemHistory(r).open_tasks(pre_scope, &["active"]))
                 .unwrap(),
             1
         );
@@ -532,10 +533,42 @@ mod tests {
                         },
                         done_at,
                     )?;
+                    let dec = crate::DecisionRows(w).open(&crate::NewDecision {
+                        workspace_id: WS.into(),
+                        kind: "accept".into(),
+                        subject_type: "item".into(),
+                        subject_id: id.clone(),
+                        item_id: Some(id.clone()),
+                        question: "Accept?".into(),
+                        requested_by: "steve".into(),
+                        ..Default::default()
+                    })?;
+                    crate::DecisionRows(w).resolve_choice(
+                        &dec,
+                        "me",
+                        "rework",
+                        "",
+                        &serde_json::json!({"choice": "rework"}),
+                        None,
+                    )?;
+                    crate::timeline_add_in(w, id, "me", "me", "owner follow-up", None)?;
                 }
                 Ok(())
             })
             .unwrap();
+
+        for id in [&parent.id, &child.id] {
+            store
+                .sessions()
+                .create(&crate::NewSession {
+                    workspace_id: WS.into(),
+                    item_id: Some(id.clone()),
+                    harness: "fixture".into(),
+                    cwd: "/tmp".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
 
         for (id, done_at) in [(&parent.id, lo + 5_000), (&child.id, lo + 4_000)] {
             store
@@ -554,11 +587,43 @@ mod tests {
                 .unwrap();
         }
 
+        let scope = ReportScope {
+            ws: WS,
+            lo: created_lo,
+            hi: std::cmp::max(
+                std::cmp::max(crate::now(), hi),
+                std::cmp::max(parent_created, child_created),
+            ) + 10_000,
+            project: None,
+            bot: None,
+        };
+
         store
             .read(|r| -> crate::Result<()> {
                 let sources = ItemHistory(r).created_sources(scope)?;
                 assert_eq!(sources.len(), 1);
                 assert_eq!(sources[0][1], "digest_parent");
+
+                let changes = MarkReads(r).changes(scope, "status")?;
+                assert!(!changes.is_empty());
+                assert!(
+                    changes.iter().all(|c| c.0 == parent.id),
+                    "MarkReads::changes must exclude digest batch child marks: {changes:?}"
+                );
+                let mark_scope = ReportScope {
+                    ws: WS,
+                    lo: lo + 3_500,
+                    hi: lo + 5_500,
+                    project: None,
+                    bot: None,
+                };
+                let explicit_changes = MarkReads(r).changes(mark_scope, "status")?;
+                assert_eq!(explicit_changes.len(), 1);
+                assert_eq!(explicit_changes[0].0, parent.id);
+
+                assert_eq!(DecisionReads(r).reworks(scope)?, 1);
+                assert_eq!(TimelineReads(r).owner_messages(scope)?, 1);
+                assert_eq!(SessionReads(r).by_completed_item(scope)?, vec![1]);
 
                 let completed = ItemStats(r).completed(scope)?;
                 assert_eq!(completed.len(), 1);

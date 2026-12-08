@@ -95,6 +95,7 @@ const notifyCursorCode = compile("notify-cursor.ts")
 const channelLiveCode = compile("channels/live-state.ts")
 const liveCode = compile("data/live.ts")
 const transcriptCode = compile("data/transcript.ts")
+const steveToolDisplayCode = compile("data/steve-tool-display.ts")
 const transcriptModelCode = compile("data/transcript-model.ts")
 const page = (events = [], next = null) => ({ events, next })
 const chunk = (seq, text = "ABC"[seq - 1]) => ({ seq, ts: seq, kind: "text", data: { role: "assistant", text } })
@@ -115,6 +116,7 @@ function harness(local = { getItem: () => "1" }, doc = { querySelector: () => nu
       if (id === "./api" || id === "../api") return { api, setPageWorkspace: (ws) => { pageWs.push(ws) }, stream: (event, open, cursor) => { onEvent = event; onOpen = open; cursorFn = cursor; opens++; return () => { closes++ } }, Unauthenticated: class extends Error {} }
       if (id === "./data/live") return chat
       if (id === "./data/transcript") return transcript
+      if (id === "./steve-tool-display" || id === "./data/steve-tool-display") return steveToolDisplay
       if (id === "./data/transcript-model" || id === "./transcript-model") return model
       if (id === "./data/sync" || id === "./sync") return views
       if (id === "./stream-cursor") return streamCursor
@@ -141,6 +143,7 @@ function harness(local = { getItem: () => "1" }, doc = { querySelector: () => nu
     AbortController, AbortSignal,
   }
   const load = (code) => { const exports = {}; runInNewContext(code, { ...env, exports }); return exports }
+  const steveToolDisplay = load(steveToolDisplayCode)
   const model = load(transcriptModelCode), transcript = load(transcriptCode), notifyCursor = load(notifyCursorCode), channelLive = load(channelLiveCode), chat = load(liveCode), exports = load(code)
   const open = async (id) => { const release = transcript.observeTranscript(id); await flush(); return release }
   const tuples = (id) => transcript.getTranscript(id)?.turns.flatMap((turn) => turn.ev) ?? []

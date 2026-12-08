@@ -720,8 +720,7 @@ impl Core {
                     ..Default::default()
                 })?;
             }
-            let prior =
-                steve_store::digest::batches_on(w).batches_for_parent(ws, &parent_id)?;
+            let prior = steve_store::digest::batches_on(w).batches_for_parent(ws, &parent_id)?;
             let done_so_far: i64 = prior.iter().map(|b| b.packets_done).sum();
             let failed_so_far: i64 = prior.iter().map(|b| b.packets_failed).sum();
             steve_store::digest::batches_on(w).insert_batch_run(
@@ -2618,7 +2617,11 @@ impl Tx<'_> {
                         && steve_store::digest::packets_on(r)
                             .due(ws, now, &batching)?
                             .is_some();
-                    bound_matches && schedule_active && same_day && (leased > 0 || due_now)
+                    bound_matches
+                        && schedule_active
+                        && batching.enabled
+                        && same_day
+                        && (leased > 0 || due_now)
                 } else {
                     false
                 };
@@ -2667,7 +2670,9 @@ impl Tx<'_> {
             policy: Some(crate::cycle::ClosePolicy::Automatic),
             ..crate::cycle::CloseRequest::default()
         };
-        self.commit_cycle(&item, &close, None, None)
+        self.commit_cycle_with_guard(&item, &close, None, None, |tx| {
+            Ok(!steve_store::digest::batches_on(tx).has_open_batches(ws, item_id)?)
+        })
     }
 
     pub(crate) fn materialize_item_in_tx(
@@ -2798,7 +2803,9 @@ impl Tx<'_> {
                 bot_id: bot.as_ref().map(|b| b.id.clone()).unwrap_or_default(),
                 project_id: project.as_ref().map(|p| p.id.clone()),
                 kind: None,
-                phase: spec.container_only.then_some(steve_types::ItemPhase::Active),
+                phase: spec
+                    .container_only
+                    .then_some(steve_types::ItemPhase::Active),
                 source: spec.source.clone(),
                 parent: spec.parent.clone(),
                 tags,

@@ -21,7 +21,9 @@ use crate::adapter::{
     AdapterError, Batch, EventAdapter, EventTypeDef, IngestMode, PushRequest, RawEvent, ScopeDef,
 };
 use crate::nodes::{Grant, NodeOutcome, RunCx};
-use crate::ports::{Core, DigestBatchCreated, DigestBatchRequest, ItemCandidateRequest, ItemRequest};
+use crate::ports::{
+    Core, DigestBatchCreated, DigestBatchRequest, ItemCandidateRequest, ItemRequest,
+};
 use crate::{Action, FlowCx, FlowSetup, GraphEngine, NodeKind};
 
 /// One call to [`FakeCore`].
