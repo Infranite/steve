@@ -147,6 +147,8 @@ async function openChat({
   extraItems = [],
   sessionsSeed = baseSessions,
   digestBot = { schedule_id: "sched_digest", digest_state: { state: "running" } },
+  workspaceRole = "owner",
+  shellOwner = true,
   attentionSince = {
     seen_at: NOW,
     now: NOW,
@@ -157,6 +159,7 @@ async function openChat({
     inferred_todos_count: 0,
     new_decisions_count: 0,
   },
+  onSinceRoute = null,
   calendarEvents = [],
   calendarConnected = true,
   enableSse = false,
@@ -169,6 +172,7 @@ async function openChat({
   const addedTodos = []
   const todoStateRequests = []
   const seenRequests = []
+  const digestBotRequests = []
   const context = await browser.newContext({
     viewport: { width, height },
     colorScheme: theme,
@@ -198,10 +202,10 @@ async function openChat({
       return json({
         version: "0.4.12",
         web_version: "0.4.12",
-        owner: true,
+        owner: shellOwner,
         update: null,
-        workspace: ws,
-        workspaces: [ws],
+        workspace: { ...ws, role: workspaceRole },
+        workspaces: [{ ...ws, role: workspaceRole }],
         bots,
         allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: ["ws_1"] })),
         projects,
@@ -247,8 +251,14 @@ async function openChat({
         calendars: calendarConnected ? [{ id: "cal_work", name: "Work", scope: "mine", color: "#3b82f6", state: "ok", as_of: null, error: null }] : [],
       })
     }
-    if (path === "/api/digest/bot") return json({ template: "", diagnostics: [], ...digestBot })
-    if (path === "/api/me/attention/since") return json(attentionSince)
+    if (path === "/api/digest/bot") {
+      digestBotRequests.push({ method: req.method() })
+      return json({ template: "", diagnostics: [], ...digestBot })
+    }
+    if (path === "/api/me/attention/since") {
+      if (onSinceRoute) return onSinceRoute(route, json)
+      return json(attentionSince)
+    }
     if (path === "/api/me/attention/seen" && req.method() === "PUT") {
       seenRequests.push({ method: req.method() })
       return json({ seen_at: NOW })
@@ -316,7 +326,7 @@ async function openChat({
   await page.goto(base + hash)
   if (hash === "/#/") await page.locator("[data-chat-page]").waitFor()
   else await page.locator("[data-slot=sidebar]").waitFor()
-  return { context, page, addedTodos, todoStateRequests, seenRequests }
+  return { context, page, addedTodos, todoStateRequests, seenRequests, digestBotRequests }
 }
 
 try {
@@ -1071,6 +1081,135 @@ try {
       await page.locator('[data-rail-overlay="true"] [data-chat-right-panel="today"]').waitFor()
     } finally {
       await ctx1066.context.close()
+    }
+
+    // Away seen lifecycle:
+    // 1) Leave before /since finishes -> 0 PUT /seen;
+    // 2) Dismiss + leave fires visibilitychange(hidden) + pagehide -> deduped to 1 PUT /seen with keepalive:true and no signal;
+    // 3) Return (visibilitychange -> visible) re-queries /since and re-shows away banner.
+    let currentSince = {
+      seen_at: NOW - 45 * 60_000,
+      now: NOW,
+      away_ms: 45 * 60_000,
+      show: true,
+      done_count: 2,
+      new_todos_count: 1,
+      inferred_todos_count: 0,
+      new_decisions_count: 0,
+    }
+    let releaseInitialSince = null
+    const initialSinceHeld = new Promise((resolve) => {
+      releaseInitialSince = resolve
+    })
+    let sinceCall = 0
+    const awayCtx = await openChat({
+      width: 1512,
+      height: 982,
+      onSinceRoute: async (route, json) => {
+        sinceCall++
+        if (sinceCall === 1) await initialSinceHeld
+        return json(currentSince)
+      },
+      initScript: () => {
+        let visState = "visible"
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          get: () => visState,
+        })
+        window.__setDocVis = (next) => {
+          visState = next
+          document.dispatchEvent(new Event("visibilitychange"))
+        }
+        window.__seenFetchOpts = []
+        const origFetch = window.fetch.bind(window)
+        window.fetch = (input, init) => {
+          const u = typeof input === "string" ? input : input instanceof Request ? input.url : String(input)
+          if (u.includes("/api/me/attention/seen")) {
+            window.__seenFetchOpts.push({
+              method: init?.method ?? "GET",
+              keepalive: Boolean(init?.keepalive),
+              hasSignal: init?.signal != null,
+            })
+          }
+          return origFetch(input, init)
+        }
+      },
+    })
+    try {
+      const { page, seenRequests } = awayCtx
+      const pane = page.locator("[data-chat-todos]")
+      await pane.waitFor()
+      // Leave before /since finishes -> must not clobber away cursor.
+      await page.evaluate(() => {
+        window.__setDocVis("hidden")
+        window.dispatchEvent(new Event("pagehide"))
+      })
+      await page.waitForTimeout(100)
+      assert.equal(seenRequests.length, 0, "leave before /since finishes must not PUT /seen")
+
+      // Leave while still hidden before /since finishes, then release /since -> still unread, so still 0 PUT /seen.
+      releaseInitialSince()
+      const banner = pane.locator("[data-attention-away]")
+      await banner.waitFor()
+      // Dispatch pagehide while unread away banner is visible -> still must not PUT /seen.
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event("pagehide"))
+      })
+      await page.waitForTimeout(100)
+      assert.equal(seenRequests.length, 0, "leave while away banner unread must not PUT /seen")
+
+      await page.evaluate(() => window.__setDocVis("visible"))
+      await banner.locator("[data-attention-away-dismiss]").click()
+      await banner.waitFor({ state: "detached" })
+      assert.equal(seenRequests.length, 1, "dismiss sends one PUT /seen")
+
+      // Dismissed, now leave with paired visibilitychange(hidden) + pagehide -> deduped to 1 PUT with keepalive:true.
+      await page.evaluate(() => {
+        window.__setDocVis("hidden")
+        window.dispatchEvent(new Event("pagehide"))
+      })
+      await page.waitForFunction(() => window.__seenFetchOpts.length >= 2)
+      await page.waitForTimeout(100)
+      assert.equal(seenRequests.length, 2, "hidden + pagehide within dedupe window must send only 1 leave PUT /seen")
+      const fetchOpts = await page.evaluate(() => window.__seenFetchOpts)
+      assert.equal(fetchOpts[1].keepalive, true, "leave PUT /seen must set keepalive: true")
+      assert.equal(fetchOpts[1].hasSignal, false, "keepalive leave PUT /seen must omit aborting timeout signal")
+
+      // Switch tab back -> re-fetches /since and re-shows banner.
+      currentSince = {
+        seen_at: NOW - 60 * 60_000,
+        now: NOW,
+        away_ms: 60 * 60_000,
+        show: true,
+        done_count: 4,
+        new_todos_count: 1,
+        inferred_todos_count: 0,
+        new_decisions_count: 1,
+      }
+      await page.evaluate(() => window.__setDocVis("visible"))
+      await banner.waitFor()
+      assert.ok((await banner.innerText()).includes("4 件完成"), "visible return must refresh away summary")
+    } finally {
+      await awayCtx.context.close()
+    }
+
+    // Non-owner workspace must not probe /api/digest/bot or show unbound notice
+    const memberCtx = await openChat({
+      width: 1512,
+      height: 982,
+      workspaceRole: "member",
+      shellOwner: false,
+      digestBot: { schedule_id: null, digest_state: { state: "unbound" } },
+      todosSeed: [],
+    })
+    try {
+      const { page, digestBotRequests } = memberCtx
+      await page.locator("[data-chat-todos]").waitFor()
+      await page.waitForTimeout(100)
+      assert.equal(digestBotRequests.length, 0, "non-owner must not call /api/digest/bot")
+      assert.equal(await page.locator("[data-chat-todos-unbound]").count(), 0, "non-owner must not render unbound link")
+    } finally {
+      await memberCtx.context.close()
     }
   }
 

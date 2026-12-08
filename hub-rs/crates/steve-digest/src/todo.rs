@@ -749,12 +749,34 @@ pub fn parent_of_any(c: &mut impl Read, id: &str) -> Result<bool> {
     has_children(c, id)
 }
 
+struct WorkspaceConns {
+    by_id: HashMap<String, (String, String)>,
+    adapter_counts: HashMap<String, usize>,
+}
+
+impl WorkspaceConns {
+    fn load(c: &mut impl Read, ws: &str) -> Result<Self> {
+        let mut by_id = HashMap::new();
+        let mut adapter_counts = HashMap::new();
+        for conn in steve_store::connections::workspace_sources(c, ws)? {
+            if conn.status == "revoked" {
+                continue;
+            }
+            *adapter_counts.entry(conn.adapter.clone()).or_insert(0) += 1;
+            by_id.insert(conn.id, (conn.adapter, conn.account_id));
+        }
+        Ok(Self {
+            by_id,
+            adapter_counts,
+        })
+    }
+}
+
 fn source_account(
     c: &mut impl Read,
     ws: &str,
     cv: &ConvRef,
-    connections_by_id: &HashMap<&str, (&str, &str)>,
-    adapter_counts: &HashMap<&str, usize>,
+    conns: &WorkspaceConns,
 ) -> Result<Option<Value>> {
     let conn_id = match cv.kind.as_str() {
         "space" => ChannelSources(c)
@@ -768,17 +790,23 @@ fn source_account(
     let Some(conn_id) = conn_id else {
         return Ok(None);
     };
-    let Some(&(adapter, account_id)) = connections_by_id.get(conn_id.as_str()) else {
+    let Some((adapter, account_id)) = conns.by_id.get(conn_id.as_str()) else {
         return Ok(None);
     };
-    if adapter_counts.get(adapter).copied().unwrap_or(0) <= 1 {
+    if conns
+        .adapter_counts
+        .get(adapter.as_str())
+        .copied()
+        .unwrap_or(0)
+        <= 1
+    {
         return Ok(None);
     }
     let label = steve_store::account_rows::Accounts(c)
         .display(ws, account_id)?
         .map(|(_, name)| name.trim().to_string())
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| adapter.to_string());
+        .unwrap_or_else(|| adapter.clone());
     Ok(Some(json!({
         "id": conn_id,
         "label": label,
@@ -787,26 +815,25 @@ fn source_account(
 }
 
 fn json_of(c: &mut impl Read, ws: &str, row: Todo) -> Result<Value> {
-    let id = row.id.as_str();
     let full = digest_owner(c, ws, &row.owner)?;
+    json_of_with(c, ws, row, full, None)
+}
+
+fn json_of_with(
+    c: &mut impl Read,
+    ws: &str,
+    row: Todo,
+    full: bool,
+    preloaded: Option<&WorkspaceConns>,
+) -> Result<Value> {
+    let id = row.id.as_str();
     let refs = Todos(c).sources(id)?;
-    let ws_conns = if full && !refs.is_empty() {
-        steve_store::connections::workspace_sources(c, ws)?
+    let loaded_conns = if full && !refs.is_empty() && preloaded.is_none() {
+        Some(WorkspaceConns::load(c, ws)?)
     } else {
-        Vec::new()
+        None
     };
-    let mut connections_by_id: HashMap<&str, (&str, &str)> = HashMap::new();
-    let mut adapter_counts: HashMap<&str, usize> = HashMap::new();
-    for conn in &ws_conns {
-        if conn.status == "revoked" {
-            continue;
-        }
-        connections_by_id.insert(
-            conn.id.as_str(),
-            (conn.adapter.as_str(), conn.account_id.as_str()),
-        );
-        *adapter_counts.entry(conn.adapter.as_str()).or_insert(0) += 1;
-    }
+    let conns = preloaded.or(loaded_conns.as_ref());
     let mut sources = Vec::new();
     for (key, message) in refs {
         let conv = ConvRef::parse(&key);
@@ -819,7 +846,10 @@ fn json_of(c: &mut impl Read, ws: &str, row: Todo) -> Result<Value> {
                     _ => None,
                 }
                 .map(|text| crate::cut(&text, 80));
-                let account = source_account(c, ws, cv, &connections_by_id, &adapter_counts)?;
+                let account = match conns {
+                    Some(conns) => source_account(c, ws, cv, conns)?,
+                    None => None,
+                };
                 (name, excerpt, account)
             }
             None => (None, None, None),
@@ -896,10 +926,25 @@ pub fn list(
 }
 
 pub fn list_by(c: &mut impl Read, ws: &str, owner: &str, f: &Filter) -> Result<Vec<Value>> {
-    Todos(c)
-        .list(ws, owner, f)?
-        .into_iter()
-        .map(|row| json_of(c, ws, row))
+    let rows = Todos(c).list(ws, owner, f)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owner_full = digest_owner(c, ws, owner)?;
+    let conns = if owner_full {
+        Some(WorkspaceConns::load(c, ws)?)
+    } else {
+        None
+    };
+    rows.into_iter()
+        .map(|row| {
+            let full = if row.owner == owner {
+                owner_full
+            } else {
+                digest_owner(c, ws, &row.owner)?
+            };
+            json_of_with(c, ws, row, full, conns.as_ref())
+        })
         .collect()
 }
 

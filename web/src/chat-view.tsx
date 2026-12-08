@@ -2,7 +2,7 @@ import { messageViews, openDecisions, sessionViews, useItemView, useViewKinds } 
 import { VirtualList } from "@/components/virtual-list"
 import type { Virtualizer } from "@tanstack/react-virtual"
 import { observeChatLive, presentedChatLive, useChatLive } from "@/data/live"
-import { getItem, getItems } from "@/store"
+import { getItem, getItems, isWorkspaceOwner } from "@/store"
 import type { RFile } from "@/api"
 import { attentionApi } from "@/api/attention"
 import { digestBotApi } from "@/api/digest"
@@ -292,32 +292,56 @@ function DigestBotStateReader({
   return null
 }
 
+/** Deduplicate paired visibilitychange(hidden) + pagehide leave signals into one PUT /seen. */
+const LEAVE_SEEN_DEDUPE_MS = 2_000
+
 function AttentionSinceReader({
   wsId,
+  onLoadStart,
   onSince,
 }: {
   wsId: string
+  onLoadStart?: () => void
   onSince: (since: AttentionSinceResponse | null) => void
 }) {
   useEffect(() => {
     let cancelled = false
+    let controller: AbortController | null = null
+    let seq = 0
     const client = attentionApi.forWorkspace(wsId)
-    client.since().then(
-      (res) => {
-        if (cancelled) return
-        onSince(res)
-        if (res.seen_at == null) {
-          void client.seen().catch(() => {})
-        }
-      },
-      () => {
-        if (!cancelled) onSince(null)
-      },
-    )
+
+    const load = () => {
+      onLoadStart?.()
+      controller?.abort()
+      const nextController = new AbortController()
+      controller = nextController
+      const mySeq = ++seq
+      client.since(nextController.signal).then(
+        (res) => {
+          if (cancelled || nextController.signal.aborted || mySeq !== seq) return
+          onSince(res)
+          if (res.seen_at == null) {
+            void client.seen().catch(() => {})
+          }
+        },
+        () => {
+          if (cancelled || nextController.signal.aborted || mySeq !== seq) return
+          onSince(null)
+        },
+      )
+    }
+
+    load()
+    const onVis = () => {
+      if (document.visibilityState === "visible") load()
+    }
+    document.addEventListener("visibilitychange", onVis)
     return () => {
       cancelled = true
+      controller?.abort()
+      document.removeEventListener("visibilitychange", onVis)
     }
-  }, [wsId, onSince])
+  }, [wsId, onLoadStart, onSince])
   return null
 }
 
@@ -450,6 +474,9 @@ export const ChatView = memo(function ChatView() {
   const [awaySince, setAwaySince] = useState<AttentionSinceResponse | null>(null)
   const [awayDismissed, setAwayDismissed] = useState(false)
   const [expandedUpcoming, setExpandedUpcoming] = useState(false)
+  const isWsOwner = useShellSelector(isWorkspaceOwner)
+  const awayLoadedRef = useRef(false)
+  const lastLeaveSeenAtRef = useRef(0)
 
   useEffect(() => {
     setAgenda(null)
@@ -458,8 +485,26 @@ export const ChatView = memo(function ChatView() {
     setDigestState(null)
     setAwaySince(null)
     setAwayDismissed(false)
+    awayLoadedRef.current = false
+    lastLeaveSeenAtRef.current = 0
     setExpandedUpcoming(false)
   }, [wsId])
+
+  useEffect(() => {
+    if (!isWsOwner) setDigestState(null)
+  }, [isWsOwner])
+
+  const handleAwayLoadStart = useCallback(() => {
+    awayLoadedRef.current = false
+  }, [])
+
+  const handleAwaySince = useCallback((res: AttentionSinceResponse | null) => {
+    setAwaySince(res)
+    if (res !== null) {
+      awayLoadedRef.current = true
+      if (res.show) setAwayDismissed(false)
+    }
+  }, [])
 
   const todayModel = useMemo(
     () =>
@@ -509,12 +554,15 @@ export const ChatView = memo(function ChatView() {
     if (!wsId) return
     const client = attentionApi.forWorkspace(wsId)
     const markOnLeave = () => {
-      if (!awayUnreadRef.current) {
-        void client.seen().catch(() => {})
-      }
+      if (!awayLoadedRef.current || awayUnreadRef.current) return
+      const at = Date.now()
+      if (at - lastLeaveSeenAtRef.current < LEAVE_SEEN_DEDUPE_MS) return
+      lastLeaveSeenAtRef.current = at
+      void client.seen(undefined, { keepalive: true }).catch(() => {})
     }
     const onVis = () => {
       if (document.visibilityState === "hidden") markOnLeave()
+      else if (document.visibilityState === "visible") lastLeaveSeenAtRef.current = 0
     }
     document.addEventListener("visibilitychange", onVis)
     window.addEventListener("pagehide", markOnLeave)
@@ -922,8 +970,13 @@ export const ChatView = memo(function ChatView() {
             onError={setCalError}
             onLoaded={setCalLoaded}
           />
-          <DigestBotStateReader key={`bot:${wsId}`} wsId={wsId} onState={setDigestState} />
-          <AttentionSinceReader key={`since:${wsId}`} wsId={wsId} onSince={setAwaySince} />
+          {isWsOwner && <DigestBotStateReader key={`bot:${wsId}`} wsId={wsId} onState={setDigestState} />}
+          <AttentionSinceReader
+            key={`since:${wsId}`}
+            wsId={wsId}
+            onLoadStart={handleAwayLoadStart}
+            onSince={handleAwaySince}
+          />
         </>
       )}
       {isWide && (

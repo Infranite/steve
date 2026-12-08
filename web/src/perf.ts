@@ -80,9 +80,9 @@ export function recordTranscriptOpen(ms: number) {
 
 const firstActionSamples: number[] = []
 export function recordFirstActionMs(ms: number) {
-  if (!Number.isFinite(ms) || ms < 0) return
+  if (!Number.isFinite(ms) || ms < 0 || ms > MAX_FIRST_ACTION_MS) return
   if (firstActionSamples.length < MAX_SAMPLES) {
-    firstActionSamples.push(Math.min(Math.round(ms), MAX_FIRST_ACTION_MS))
+    firstActionSamples.push(Math.round(ms))
   }
 }
 

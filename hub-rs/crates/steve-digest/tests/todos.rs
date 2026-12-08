@@ -857,6 +857,27 @@ async fn not_mine_drop_records_reason_supports_undo_and_rejects_non_dropped_reas
     .await;
     assert_eq!(bad_s, 400);
 
+    // Rejects `reason = "not_mine"` on a non-Steve user todo.
+    let mine_id = add(&e, ME, "User own todo", |_| {});
+    let (own_bad_s, _) = call(
+        &app,
+        Some(&me),
+        "POST",
+        &format!("/digest/todos/{mine_id}"),
+        Some(&json!({"state": "dropped", "reason": "not_mine"})),
+    )
+    .await;
+    assert_eq!(own_bad_s, 400);
+    let (_, mine_after) = call(
+        &app,
+        Some(&me),
+        "GET",
+        &format!("/digest/todos/{mine_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(mine_after["state"], "open");
+
     // Dropping with `reason = "not_mine"` records `not_mine` on the undoable change.
     let (s, drop_res) = call(
         &app,

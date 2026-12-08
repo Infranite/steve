@@ -202,22 +202,37 @@ test("unit: item states surface stuck/failed/paused/blocked in Left.Decide while
 
 test("property: every randomly generated thing maps to at most one slot, omits ended meetings, and hides prior-day closures", () => {
   const rng = makeRng()
-  const tz = "Asia/Shanghai"
-  const now = Date.UTC(2026, 11, 6, 14 - 8, 30, 0)
-  const today = todayKeyIn(now, tz)
+  const tzPool = ["Asia/Shanghai", "UTC", "America/Los_Angeles", "Pacific/Auckland"]
+  const nowPool = [
+    Date.UTC(2026, 11, 6, 6, 30, 0),
+    Date.UTC(2026, 11, 6, 8, 5, 0),
+    Date.UTC(2026, 11, 6, 15, 55, 0),
+    Date.UTC(2026, 11, 6, 23, 55, 0),
+    Date.UTC(2026, 11, 7, 0, 5, 0),
+  ]
 
   for (let round = 0; round < 60; round++) {
+    const tz = tzPool[round % tzPool.length]
+    const now = nowPool[Math.floor(round / tzPool.length) % nowPool.length]
+    const today = todayKeyIn(now, tz)
     const decisions = []
     const events = []
     const todos = []
     const items = []
     const sessions = []
 
-    const dayChoices = ["2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07", "2026-12-10", null]
+    const dayChoices = [
+      todayKeyIn(now - 2 * DAY, tz),
+      todayKeyIn(now - DAY, tz),
+      today,
+      todayKeyIn(now + DAY, tz),
+      todayKeyIn(now + 4 * DAY, tz),
+      null,
+    ]
     for (let i = 0; i < 6; i++) {
-      const startH = Math.floor(rng() * 20)
-      const startMs = Date.UTC(2026, 11, 6, startH - 8, 0, 0) + (rng() < 0.25 ? DAY : 0)
-      const endMs = startMs + HOUR
+      const allDay = rng() < 0.15
+      const startMs = now + (Math.floor(rng() * 36) - 6) * HOUR
+      const endMs = allDay ? startMs + DAY : startMs + HOUR
       events.push({
         id: `ev_${round}_${i}`,
         meeting_id: `m_${i}`,
@@ -227,10 +242,10 @@ test("property: every randomly generated thing maps to at most one slot, omits e
           scope: rng() < 0.2 ? "subscribed" : "mine",
         },
         title: `Meeting ${i}`,
-        all_day: rng() < 0.15,
+        all_day: allDay,
         start_ms: startMs,
         end_ms: endMs,
-        start: "",
+        start: allDay ? todayKeyIn(startMs, tz) : "",
         end: null,
         status: rng() < 0.15 ? "cancelled" : "confirmed",
         busy_only: false,
@@ -245,10 +260,10 @@ test("property: every randomly generated thing maps to at most one slot, omits e
       const dd = dayChoices[Math.floor(rng() * dayChoices.length)]
       const useMoment = rng() < 0.5 && dd != null
       const momentMs = dd
-        ? Date.UTC(Number(dd.slice(0, 4)), Number(dd.slice(5, 7)) - 1, Number(dd.slice(8, 10)), Math.floor(rng() * 23) - 8, 0, 0)
+        ? Date.parse(`${dd}T12:00:00Z`) + (Math.floor(rng() * 19) - 9) * HOUR
         : null
       const closedDayOffset = rng() < 0.5 ? 0 : -1
-      const closedAt = state === "done" ? now + closedDayOffset * DAY - HOUR : null
+      const closedAt = state === "done" ? now + closedDayOffset * DAY - 2 * MIN : null
       todos.push({
         id: `td_${round}_${i}`,
         text: `Todo ${i}`,
@@ -296,7 +311,7 @@ test("property: every randomly generated thing maps to at most one slot, omits e
         snoozeUntil: rng() < 0.1 ? now + HOUR : undefined,
         waits: st === "wait" ? [{ q: "Need answer" }] : [],
         created: now - 2 * DAY,
-        updated: closedYesterday ? now - DAY : now - 10 * MIN,
+        updated: closedYesterday ? now - DAY : now - 2 * MIN,
       })
     }
 

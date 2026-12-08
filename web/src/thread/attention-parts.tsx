@@ -183,7 +183,7 @@ export function NotMineButton({
 export function ActorTag({ actor }: { actor: "you" | "steve" }) {
   const t = useT()
   return (
-    <span data-actor={actor} className="shrink-0 pl-1 type-footnote text-tertiary">
+    <span data-actor={actor} className="shrink-0 justify-self-end pl-1 text-right type-footnote text-tertiary">
       {t(actor === "steve" ? "pages:chatTodos.actorSteve" : "pages:chatTodos.actorYou")}
     </span>
   )

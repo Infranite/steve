@@ -199,13 +199,17 @@ export function AwayBanner({
   if (parts.length === 0) return null
 
   const prefix = t("pages:chatTodos.awayPrefix", { duration: span(awaySince.away_ms) })
+  const summaryText = `${prefix}${prefix.endsWith(":") ? " " : ""}${parts.join(" · ")}`
 
   return (
     <div
       data-attention-away
-      className="mx-2 mb-1.5 flex shrink-0 items-center gap-1.5 rounded-lg border border-sidebar-border/70 bg-background px-2.5 py-1.5 type-footnote text-muted-foreground shadow-[var(--sh-xs)]"
+      className="mx-2 mb-1.5 flex shrink-0 items-start gap-1.5 rounded-lg border border-sidebar-border/70 bg-background px-2.5 py-1.5 type-footnote text-muted-foreground shadow-[var(--sh-xs)]"
     >
-      <span className="min-w-0 flex-1 truncate">
+      <span
+        className="min-w-0 flex-1 line-clamp-2 break-words leading-snug"
+        title={summaryText}
+      >
         <span className="font-medium text-foreground">{prefix}</span>
         {prefix.endsWith(":") ? " " : null}
         <span>{parts.join(" · ")}</span>
@@ -463,7 +467,7 @@ function AttentionRowItem({
 
       <span
         className={cn(
-          "pl-1 type-footnote tabular-nums",
+          "justify-self-end pl-1 text-right type-footnote tabular-nums",
           row.dueUrgent ? "font-medium text-attention" : "text-tertiary",
         )}
         data-chat-todo-time

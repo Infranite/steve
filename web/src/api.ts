@@ -339,7 +339,7 @@ async function refused(e: unknown): Promise<never> {
   }
   throw e
 }
-async function apiFetch(method: string, path: string, body?: unknown, signal?: AbortSignal, scope?: ModuleScope): Promise<Response> {
+async function apiFetch(method: string, path: string, body?: unknown, signal?: AbortSignal, scope?: ModuleScope, keepalive?: boolean): Promise<Response> {
   /* a read that stalls (proxy, dropped connection) must fail, not leave a view loading forever; a delete (no body) is
    * keepalive so one sent as the page goes away, like a forget whose Undo ran out, still reaches the Hub */
   const headers = { ...wsHeaders(body !== undefined ? { "content-type": "application/json" } : {}), ...(scope ? { "x-steve-ws": scope.workspace } : {}) }
@@ -350,7 +350,7 @@ async function apiFetch(method: string, path: string, body?: unknown, signal?: A
     credentials: "include",
     cache: "no-store",
     signal: signal ?? (method === "GET" ? AbortSignal.timeout(30_000) : undefined),
-    keepalive: method === "DELETE" && body === undefined,
+    keepalive: keepalive ?? (method === "DELETE" && body === undefined),
   })
   return scope ? p : p.catch(refused)
 }
@@ -442,8 +442,8 @@ export class HubError extends Error {
 /** A resource that outlives a workspace/Hub switch can bind requests to the scope it was loaded in. */
 export type ModuleScope = { workspace: string; hub: string }
 /** Single JSON HTTP transport for both core and module Hub API endpoints. */
-export async function modReq<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, scope?: ModuleScope): Promise<T> {
-  const r = await apiFetch(method, path, body, signal, scope)
+export async function modReq<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, scope?: ModuleScope, opts?: { keepalive?: boolean }): Promise<T> {
+  const r = await apiFetch(method, path, body, signal, scope, opts?.keepalive)
   const json = (r.headers.get("content-type") ?? "").includes("application/json")
   const j: any = json ? await r.json().catch(() => undefined) : undefined
   /* the session's own 401 carries `login`; a 401 from a module (e.g. 请重新登录后再登记) is an ordinary error */

@@ -641,6 +641,11 @@ pub(crate) fn set_todo_state(
 ) -> ApiResult<(String, Option<String>)> {
     let t = todo::get(tx, ws, id)?
         .ok_or_else(|| ApiError::not_found(steve_i18n::t!("digest.noun.todo")))?;
+    if reason == Some(steve_types::TodoDropReason::NotMine)
+        && t.get("source").and_then(|v| v.as_str()) != Some("steve")
+    {
+        return Err(ApiError::invalid("reason"));
+    }
     let prev_state = t["state"].as_str().unwrap_or("");
     let next = todo::complete(tx, ws, id, state, item, now).map_err(todo_error)?;
     let next_updated = match &next {

@@ -470,15 +470,17 @@ pub fn since_counts(
         let new_todos: i64 = conn.query_row(
             "SELECT count(*) FROM todos
              WHERE workspace_id = ?1 AND owner = ?2 AND kind = 'todo'
-               AND state = 'open' AND created > ?3",
-            params![ws, user, since],
+               AND state = 'open' AND created > ?3
+               AND (snooze_until IS NULL OR snooze_until <= ?4)",
+            params![ws, user, since, now],
             |row| row.get(0),
         )?;
         let inferred_todos: i64 = conn.query_row(
             "SELECT count(*) FROM todos
              WHERE workspace_id = ?1 AND owner = ?2 AND kind = 'todo'
-               AND state = 'open' AND source = 'steve' AND created > ?3",
-            params![ws, user, since],
+               AND state = 'open' AND source = 'steve' AND created > ?3
+               AND (snooze_until IS NULL OR snooze_until <= ?4)",
+            params![ws, user, since, now],
             |row| row.get(0),
         )?;
 
@@ -599,6 +601,21 @@ mod tests {
                     packet: None,
                     now: since + 400,
                 })?;
+                // Snoozed todo past `now` must be excluded from new & inferred away counts.
+                Todos(w).insert(TodoInput {
+                    ws: "default",
+                    owner: "u1",
+                    fields: &TodoFields {
+                        text: "snoozed inferred".into(),
+                        kind: "todo".into(),
+                        snooze_until: Some(now + 60_000),
+                        ..Default::default()
+                    },
+                    source: "steve",
+                    writer: "bot_digest",
+                    packet: None,
+                    now: since + 420,
+                })?;
                 // Another user's todo must not leak into u1's counts.
                 Todos(w).insert(TodoInput {
                     ws: "default",
@@ -614,20 +631,25 @@ mod tests {
                     now: since + 450,
                 })?;
 
-                // Items: 1 finished after `since`, 1 archived finished (excluded).
+                // Items: 1 finished after `since`, 1 archived finished (excluded), 1 snoozed active (excluded for decisions).
+                let snooze_json = format!(r#"{{"until":{},"label":"tomorrow"}}"#, now + 60_000);
                 w.conn.execute(
-                    "INSERT INTO items(id,workspace_id,no,kind,title,outcome,phase,archived,created,updated)
-                     VALUES('ST-1','default',1,'task','Done task','completed','closed',0,?1,?2),
-                           ('ST-2','default',2,'task','Arch task','completed','closed',1,?1,?2)",
-                    params![since - 50, since + 500],
+                    "INSERT INTO items(id,workspace_id,no,kind,title,outcome,phase,archived,snooze,created,updated)
+                     VALUES('ST-1','default',1,'task','Done task','completed','closed',0,NULL,?1,?2),
+                           ('ST-2','default',2,'task','Arch task','completed','closed',1,NULL,?1,?2),
+                           ('ST-3','default',3,'task','Snoozed task',NULL,'active',0,?3,?1,?2)",
+                    params![since - 50, since + 500, snooze_json],
                 )?;
 
-                // Decisions: 1 open Decide created after `since`, 1 confirm/mem (excluded), 1 before `since`.
+                // Decisions: 1 open Decide on active/done ST-1 after `since`, 1 on archived ST-2 (excluded),
+                // 1 on snoozed ST-3 (excluded), 1 confirm/mem (excluded), 1 before `since`.
                 w.conn.execute(
-                    "INSERT INTO decisions(id,workspace_id,kind,subject_type,subject_id,question,options,status,requested_by,created)
-                     VALUES('dec_new','default','ask','item','ST-1','Ship?','[\"yes\"]','open','steve',?1),
-                           ('dec_mem','default','confirm','mem','m1','Remember?','[\"yes\"]','open','steve',?1),
-                           ('dec_old','default','ask','item','ST-1','Old?','[\"yes\"]','open','steve',?2)",
+                    "INSERT INTO decisions(id,workspace_id,kind,subject_type,subject_id,item_id,question,options,status,requested_by,created)
+                     VALUES('dec_new','default','ask','item','ST-1','ST-1','Ship?','[\"yes\"]','open','steve',?1),
+                           ('dec_arch','default','ask','item','ST-2','ST-2','Arch?','[\"yes\"]','open','steve',?1),
+                           ('dec_snoozed','default','ask','item','ST-3','ST-3','Wait?','[\"yes\"]','open','steve',?1),
+                           ('dec_mem','default','confirm','mem','m1',NULL,'Remember?','[\"yes\"]','open','steve',?1),
+                           ('dec_old','default','ask','item','ST-1','ST-1','Old?','[\"yes\"]','open','steve',?2)",
                     params![since + 600, since - 10],
                 )?;
                 Ok::<(), crate::StoreError>(())
