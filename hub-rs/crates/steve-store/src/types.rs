@@ -197,6 +197,7 @@ pub struct Project {
     pub created: i64,
     pub updated: i64,
     pub remote_url: Option<String>,
+    /// Project-level integration branch (`None` falls back to the linked GitHub repo's `default_branch`).
     pub default_branch: Option<String>,
 }
 

@@ -899,6 +899,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "GitHub PR item.link flow outcomes. Labels: outcome (linked, not_found, ignored_pr_merged, ignored_pr_closed, ignored_pr_missing, ignored_head_superseded, ignored_item_closed, ignored_recorded, proposed_item_closed, deduped_closed_proposal, deduped_closed_proposal_handled, failed).",
     ),
     MetricSpec::counter(
+        "steve_github_pr_open_errors_total",
+        Count,
+        "GitHub PR open and approval-request errors. Labels: error_kind (invalid_base, unknown_base, remote_check_failed, snapshot_invalid, push_failed, api_error).",
+    ),
+    MetricSpec::counter(
+        "steve_github_pr_open_total",
+        Count,
+        "GitHub pull requests opened through steve_github_open_pr / accept. Labels: base_source (explicit, project, repo_default).",
+    ),
+    MetricSpec::counter(
         "steve_github_repo_resolve_total",
         Count,
         "GitHub repository resolution attempts for project/item workflows. Label: outcome (direct, repo_suggested, no_item_context, item_not_found, no_project, project_not_found, project_archived, not_git_project, repo_disabled, repo_connection_revoked, repo_bound_elsewhere, no_github_connection, origin_unavailable, repo_not_linked_visible, repo_not_accessible, storage_error).",

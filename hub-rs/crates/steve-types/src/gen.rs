@@ -274,6 +274,7 @@ fn bindings_match() {
         DecisionView,
         DecisionStatus,
         DecisionPrompt,
+        PullRequestBaseSource,
         ParticipationMode,
         ItemIntakeMode,
         MergePartyCard,
