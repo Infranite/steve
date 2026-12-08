@@ -556,6 +556,7 @@ mod tests {
     #[tokio::test]
     async fn excluded_sources_drop_me_ingest_and_omit_non_owner_blocks_from_me_overview_synthesis()
     {
+        use steve_modules::Clock;
         use steve_modules::testkit::{ME, TestEnv, WS};
         use steve_store::base::{Level, Visibility};
         use steve_store::knowledge::{ConfidenceTier, OriginClass, SourceTrustTier};
@@ -649,7 +650,7 @@ mod tests {
                         now,
                     )
                     .map_err(|e| steve_store::StoreError::Conflict(e.to_string()))?;
-                    Ok(res)
+                    Ok::<_, steve_store::StoreError>(res)
                 })
                 .expect("ingest excluded check");
             assert!(
@@ -672,21 +673,21 @@ mod tests {
                 let seeds = [
                     (
                         "Extracted fact from excluded space secret",
-                        OriginClass::Extracted,
+                        OriginClass::ImplicitPattern,
                         SourceTrustTier::Tier2Indirect,
                         "space",
                         "sp_excl2",
                     ),
                     (
                         "Extracted fact from excluded mail thread secret",
-                        OriginClass::Extracted,
+                        OriginClass::ImplicitPattern,
                         SourceTrustTier::Tier2Indirect,
                         "mail",
                         "team_mail",
                     ),
                     (
                         "Extracted fact from kept active space",
-                        OriginClass::Extracted,
+                        OriginClass::ImplicitPattern,
                         SourceTrustTier::Tier2Indirect,
                         "space",
                         "sp_kept",

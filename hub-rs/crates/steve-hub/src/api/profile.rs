@@ -759,15 +759,15 @@ pub async fn create_line(
                         }
                         IngestOutcome::Proposed { .. } => {}
                         IngestOutcome::RefusedReadOnly { .. } => {
-                            return Err(ApiError::rule(steve_i18n::t!(
+                            return Err(steve_modules::ApiError::rule(steve_i18n::t!(
                                 "hub.profile.memory_not_directly_writable"
                             ))
                             .into());
                         }
                         IngestOutcome::Dropped(IngestDropReason::BlockedTombstone)
                         | IngestOutcome::Buffered { .. } => {
-                            return Err(ApiError::conflict(steve_i18n::t!(
-                                "hub.profile.change_not_undoable"
+                            return Err(steve_modules::ApiError::conflict(steve_i18n::t!(
+                                "hub.profile.line_not_written"
                             ))
                             .into());
                         }
@@ -1019,7 +1019,7 @@ pub async fn revert_revision(
                     .filter(|r| r.workspace_id == ws && r.rel_path == ME_REL_PATH)
                     .ok_or_else(|| ApiError::not_found("revision"))?;
                 if rev.op != RevisionOp::Add {
-                    return Err(ApiError::conflict(steve_i18n::t!(
+                    return Err(steve_modules::ApiError::conflict(steve_i18n::t!(
                         "hub.profile.change_not_undoable"
                     ))
                     .into());
@@ -1123,9 +1123,11 @@ pub async fn refresh_profile(
 
     let synthesis_status = if req.include_synthesis && can_edit {
         match me_source {
-            Some(src) => synthesis::refresh_overview_now(&m, &src, ME_REL_PATH, Some(&me), now_ms)
-                .await
-                .map_err(mod_err)?,
+            Some(src) => {
+                synthesis::refresh_overview_now(&m, &src, ME_REL_PATH, Some(&c.me), now_ms)
+                    .await
+                    .map_err(mod_err)?
+            }
             None => ProfileSynthesisRefreshStatus::Skipped,
         }
     } else {

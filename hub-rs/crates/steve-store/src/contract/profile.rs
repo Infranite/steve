@@ -1197,13 +1197,16 @@ fn apply_multi_member_matter_scope(
             .take(),
     );
     q.and_where(
-        Condition::any().add(mine).add(
-            Condition::all()
-                .add(other_party.not())
-                .add(other_item.not())
-                .add(other_todo.not())
-                .add(other_creator.not()),
-        ),
+        Condition::any()
+            .add(mine)
+            .add(
+                Condition::all()
+                    .add(other_party.not())
+                    .add(other_item.not())
+                    .add(other_todo.not())
+                    .add(other_creator.not()),
+            )
+            .into(),
     );
 }
 
@@ -1352,7 +1355,8 @@ pub fn query_recent_results(
                 Condition::any()
                     .add(Expr::col(("i", "requested_by")).is_null())
                     .add(Expr::col(("i", "requested_by")).eq(""))
-                    .add(Expr::col(("i", "requested_by")).eq(user_id)),
+                    .add(Expr::col(("i", "requested_by")).eq(user_id))
+                    .into(),
             );
         } else {
             items_q.and_where(Expr::col(("i", "requested_by")).eq(user_id));
@@ -1413,7 +1417,8 @@ pub fn query_recent_results(
                     Condition::any()
                         .add(Expr::col(("i", "requested_by")).is_null())
                         .add(Expr::col(("i", "requested_by")).eq(""))
-                        .add(Expr::col(("i", "requested_by")).eq(user_id)),
+                        .add(Expr::col(("i", "requested_by")).eq(user_id))
+                        .into(),
                 );
             } else {
                 links_q.and_where(Expr::col(("i", "requested_by")).eq(user_id));
@@ -1438,7 +1443,8 @@ pub fn query_recent_results(
                 todos_q.and_where(
                     Condition::any()
                         .add(Expr::col("owner").eq(""))
-                        .add(Expr::col("owner").eq(user_id)),
+                        .add(Expr::col("owner").eq(user_id))
+                        .into(),
                 );
             } else {
                 todos_q.and_where(Expr::col("owner").eq(user_id));

@@ -1081,20 +1081,6 @@ fn load_me_profile_lines(
         }
     }
 
-    let has_any_owner_data = identity.title.is_some()
-        || identity.works_at_dept.is_some()
-        || identity.reports_to_name.is_some()
-        || name.overridden
-        || title.value.is_some()
-        || !department.chain.is_empty()
-        || manager.value.is_some()
-        || work_location.value.as_ref().is_some_and(|l| !l.is_empty())
-        || online_hours.status != ProfileOnlineHoursStatus::NotEnoughData
-        || !languages.shares.is_empty()
-        || !recent_results.items.is_empty()
-        || !help_with.is_empty()
-        || !interests.is_empty();
-
     Ok((who_i_am, how_i_communicate, rules))
 }
 
@@ -1486,8 +1472,15 @@ mod tests {
         store
             .write(|tx| {
                 steve_store::Workspaces(tx).insert("ws1", "WS", now)?;
-                steve_store::Users(tx).ensure("usr_zero", "Zero User", now)?;
-                steve_store::Members(tx).add("ws1", "usr_zero", "owner", now)?;
+                steve_store::UserRows(tx).insert(
+                    "usr_zero",
+                    "ws1",
+                    "zero",
+                    "Zero User",
+                    "owner",
+                    now,
+                )?;
+                steve_store::Members::new(tx).add("ws1", "usr_zero", "owner", now)?;
                 Ok::<_, steve_store::StoreError>(())
             })
             .unwrap();

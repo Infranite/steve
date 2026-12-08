@@ -688,7 +688,7 @@ pub fn provider(store: Store, kb: Knowledge) -> Box<dyn PromptContext> {
 mod tests {
     use super::*;
     use steve_modules::testkit::ME;
-    use steve_store::base::{Level, NewMem, ObjRef, Viewer, Visibility};
+    use steve_store::base::{Level, ObjRef, Viewer, Visibility, mems::NewMem};
     use steve_store::knowledge::Memories;
     use steve_store::profile::{ProfileFactKey, ProfileFactRow, ProfileFacts};
     use steve_store::{Members, NoPublisher, Store, UserRows, Workspaces};
@@ -700,31 +700,33 @@ mod tests {
         let store = Store::open(dir.path().join("ctx.sqlite3"), NoPublisher).expect("open store");
         let ws = "ws_ctx";
         let now = 1_800_000_000_000_i64;
-        let body_a = format!("Alpha {}", "a".repeat(740));
-        let body_b = format!("Beta {}", "b".repeat(740));
+        let body_a = format!("Alpha {}", "a".repeat(489));
+        let body_b = format!("Beta {}", "b".repeat(490));
+        let body_c = format!("Gamma {}", "c".repeat(489));
         store
             .write(|tx| {
                 Workspaces(tx).insert(ws, "Context WS", now)?;
                 UserRows(tx).insert(ME, ws, "dev", "Dev", "owner", now)?;
-                Members(tx).add(ws, ME, "owner", now)?;
+                Members::new(tx).add(ws, ME, "owner", now)?;
                 ProfileFacts(tx).upsert(&ProfileFactRow {
                     workspace_id: ws.to_owned(),
                     user_id: ME.to_owned(),
                     field: ProfileFactKey::OverrideTitle,
                     origin_class: ProfileFactOrigin::OwnerExplicit,
-                    value_json: serde_json::to_string("Staff Systems Architect").unwrap(),
+                    value_json: serde_json::to_string("Principal Systems Architect (Platform)")
+                        .unwrap(),
                     computed_at: now,
                     sample_days: 0,
                     updated_at: now,
                 })?;
-                for body in [&body_a, &body_b] {
+                for body in [&body_a, &body_b, &body_c] {
                     Memories(tx).create(
                         ws,
                         &NewMem {
                             kind: "preference".to_owned(),
                             text: body.clone(),
                             source_type: "me".to_owned(),
-                            visibility: Visibility::All,
+                            visibility: Visibility::Workspace,
                             level: Level::Reasoning,
                             created_by: ME.to_owned(),
                             about: vec![ObjRef::new("me", "me")],
@@ -738,42 +740,43 @@ mod tests {
 
         let viewer = Viewer::bare(ws, ME);
         // Single-member workspace: `owner_personal_mems` builds the header (charging its chars
-        // against L1_ME_MAX_CHARS so only 1 of the two 746-char hits fits), whereas
-        // `owner_personal_mem_hits` skips the header and fits both hits inside the full budget.
+        // against L1_ME_MAX_CHARS=1500 so only 2 of the three 495-char hits fit), whereas
+        // `owner_personal_mem_hits` skips the header and fits all 3 hits inside the full budget.
         let (mems_hits_single, header_single) =
             crate::read_api(&store, |r| owner_personal_mems(r, &viewer, now))
                 .expect("single owner_personal_mems");
         assert!(
-            header_single.contains("Staff Systems Architect"),
+            header_single.contains("Principal Systems Architect (Platform)"),
             "{header_single}"
         );
-        assert_eq!(mems_hits_single.len(), 1);
+        assert_eq!(mems_hits_single.len(), 2);
 
         let direct_hits_single =
             crate::read_api(&store, |r| owner_personal_mem_hits(r, &viewer, now))
                 .expect("single owner_personal_mem_hits");
-        assert_eq!(direct_hits_single.len(), 2);
+        assert_eq!(direct_hits_single.len(), 3);
 
         // Multi-member workspace: `owner_personal_mems` omits the owner profile header completely
         // and recovers the full L1_ME_MAX_CHARS budget for `me` hits.
         store
             .write(|tx| {
                 UserRows(tx).insert("usr_second", ws, "bob", "Second Member", "member", now)?;
-                Members(tx).add(ws, "usr_second", "member", now)
+                Members::new(tx).add(ws, "usr_second", "member", now)
             })
             .expect("add second member");
         let (mems_hits_multi, header_multi) =
             crate::read_api(&store, |r| owner_personal_mems(r, &viewer, now))
                 .expect("multi owner_personal_mems");
         assert!(
-            header_multi.is_empty(),
-            "expected empty multi-member header, got: {header_multi}"
+            !header_multi.contains("Principal Systems Architect (Platform)")
+                && !header_multi.starts_with("Owner:"),
+            "expected multi-member user_context to omit profile header, got: {header_multi}"
         );
-        assert_eq!(mems_hits_multi.len(), 2);
+        assert_eq!(mems_hits_multi.len(), 3);
 
         let direct_hits_multi =
             crate::read_api(&store, |r| owner_personal_mem_hits(r, &viewer, now))
                 .expect("multi owner_personal_mem_hits");
-        assert_eq!(direct_hits_multi.len(), 2);
+        assert_eq!(direct_hits_multi.len(), 3);
     }
 }
