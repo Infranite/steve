@@ -2292,6 +2292,39 @@ pub(crate) fn remove(
                 _ => Ok(None),
             }
         }
+        PrepareKind::RemoteGit { .. } => {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err("workspace path is not a real directory".into());
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            }
+            // Refuse symlinked `.git` and inspect dirtiness/unpushed commits solely via
+            // AuditedShadowGitDir + read-only no-network OS sandbox so untrusted `.git/config`
+            // filter/diff/fsmonitor directives can never execute on the host.
+            let homes = commands.host_git_homes();
+            let user_home = commands.user_home();
+            let dirty = untrusted_dirty_check(path, &commands.inner.confine, homes, user_home)
+                .map_err(|e| e.safe_detail)?;
+            if dirty {
+                return Err("workspace has uncommitted or untracked changes".into());
+            }
+            if keep_branch {
+                let unpushed =
+                    untrusted_has_unpushed_commits(path, &commands.inner.confine, homes, user_home)
+                        .map_err(|e| e.safe_detail)?;
+                if unpushed {
+                    return Err(
+                        "workspace has unpushed local commits; keeping standalone checkout to preserve branch"
+                            .into(),
+                    );
+                }
+            }
+            std::fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+            Ok(None)
+        }
     };
     crate::housekeeping::invalidate_cache_for_path(path);
     out
@@ -2321,32 +2354,101 @@ pub fn still_valid(path: &Path, roots: &[Root], under_root: bool) -> ApiResult<P
     Ok(real)
 }
 
-/// Writable: a file of a fresh random name can be created and removed in it. Nothing that was there
-/// is touched (create-new, never following an existing name).
+/// Whether `path` is an existing non-symlink directory that this process can open, search, and
+/// write into, checked without creating temporary probe files inside the directory.
+///
+/// On Unix, opening a pinned descriptor with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+/// (after trimming trailing slashes while preserving `"/"`) and checking `fstatvfs` (`ST_RDONLY`)
+/// plus `faccessat(fd, ".", W_OK | X_OK, ...)` avoids mutating bound Git working trees, linked
+/// worktrees, `.git` metadata directories, or plain directories, leaving directory `mtime`
+/// untouched and never traversing untrusted `.git` symlinks or `gitdir:` pointers.
+///
+/// Kernel access checks cover POSIX mode bits, supplementary groups, POSIX/Darwin ACLs, read-only
+/// mounts/bind mounts, immutable flags (`uchg` / `chattr +i`), LSMs, and macOS Seatbelt. Matching
+/// `open(O_CREAT)`, a root process (`euid == 0`) still sees `0555` directories as writable unless
+/// the filesystem is mounted read-only or marked immutable. Unlike creating a probe file, this
+/// check does not detect `ENOSPC`/`EDQUOT` (tracked separately by `space.rs`) or FUSE mounts that
+/// omit both `access` callbacks and `default_permissions`.
 pub(crate) fn usable(path: &Path) -> bool {
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let name = format!(
-        ".steve-node-probe-{}",
-        &hex::encode(sha2::Sha256::digest(format!(
-            "{n}{:?}",
-            std::thread::current().id()
-        )))[..16]
-    );
-    let probe = path.join(name);
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
+    usable_impl(path)
+}
+
+#[cfg(unix)]
+fn usable_impl(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw = path.as_os_str().as_bytes();
+    if raw.is_empty() {
+        return false;
     }
+    // Strip trailing slashes (preserving `"/"`) so `O_NOFOLLOW` rejects `"/path/to/symlink/"`
+    // rather than resolving it as `symlink/.`.
+    let trimmed = match raw.iter().rposition(|&b| b != b'/') {
+        Some(last) => &raw[..=last],
+        None => b"/",
+    };
+    let Ok(c_path) = CString::new(trimmed) else {
+        return false;
+    };
+    let fd = loop {
+        // SAFETY: `c_path` is a NUL-terminated path slice valid for the duration of `open`.
+        let raw_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd >= 0 {
+            // SAFETY: `raw_fd` is a newly opened descriptor owned exclusively here.
+            break unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return false;
+        }
+    };
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `fd` is an open directory descriptor and `fstatvfs` initializes `st` when returning 0.
+    if unsafe { libc::fstatvfs(fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `fstatvfs` returned 0, so `st` is initialized.
+    let st = unsafe { st.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    // `f_flag` and `ST_RDONLY` integer widths vary across Unix targets.
+    if (st.f_flag as u64) & (libc::ST_RDONLY as u64) != 0 {
+        return false;
+    }
+    // Pass `AT_EACCESS` only when effective credentials differ from real ones so ordinary
+    // non-setuid processes use the standard `faccessat` syscall without triggering `faccessat2`
+    // under strict container seccomp profiles.
+    // SAFETY: `getuid`/`geteuid`/`getgid`/`getegid` are thread-safe, side-effect-free queries.
+    let flags = unsafe {
+        if libc::geteuid() != libc::getuid() || libc::getegid() != libc::getgid() {
+            libc::AT_EACCESS
+        } else {
+            0
+        }
+    };
+    // SAFETY: `fd` is an open directory descriptor and `c"."` is a static NUL-terminated string.
+    unsafe {
+        libc::faccessat(
+            fd.as_raw_fd(),
+            c".".as_ptr(),
+            libc::W_OK | libc::X_OK,
+            flags,
+        ) == 0
+    }
+}
+
+#[cfg(not(unix))]
+fn usable_impl(path: &Path) -> bool {
+    // Non-Unix targets check `symlink_metadata` without writing probe files (Steve Node targets
+    // Unix hosts; Windows NTFS directory ACLs are not reflected by `Permissions::readonly()`).
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        !meta.file_type().is_symlink() && meta.is_dir() && !meta.permissions().readonly()
+    })
 }
 
 /// How a path is shown: with `~` for the home directory.
@@ -2985,7 +3087,8 @@ pub(crate) fn discover_git_root_within(
 
     let stop_after_start = roots.is_some()
         && ceiling.is_none()
-        && steve_canon.as_deref().is_none_or(|s| !start.starts_with(s));
+        && steve_canon.as_deref().is_none_or(|s| !start.starts_with(s))
+        && node_canon.as_deref().is_none_or(|n| !start.starts_with(n));
 
     for cur in start.ancestors() {
         if steve_confine::is_protected_path(cur, steve, node) {
@@ -3956,6 +4059,76 @@ pub fn untrusted_dirty_check(
     untrusted_dirty_check_mode(dir, true, confine, homes, user_home)
 }
 
+/// Safely check whether an untrusted standalone Git checkout at `dir` has local commits not yet
+/// reachable from any remote-tracking ref under `refs/remotes/origin`, using
+/// [`AuditedShadowGitDir`] + read-only no-network OS sandbox when available (running unconfined
+/// when unavailable). Refuses symlinked `.git` and linked worktrees (`require_standalone = true`).
+pub fn untrusted_has_unpushed_commits(
+    dir: &Path,
+    confine: &steve_confine::Confine,
+    homes: (&Path, &Path),
+    user_home: Option<&Path>,
+) -> ApiResult<bool> {
+    let branches_out = run_untrusted_readonly_git(
+        "untrusted_unpushed_check",
+        dir,
+        &[
+            "rev-list",
+            "--max-count=1",
+            "--branches",
+            "--not",
+            "--remotes=origin",
+        ],
+        true,
+        confine,
+        homes,
+        user_home,
+        None,
+        UNTRUSTED_DIRTY_TIMEOUT,
+        REPO_ACCESS_LOCAL_GIT_OUTPUT_CAP,
+    )?;
+    if !branches_out.iter().all(u8::is_ascii_whitespace) {
+        return Ok(true);
+    }
+    let head_out = run_untrusted_readonly_git_raw(
+        "untrusted_unpushed_head",
+        dir,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        true,
+        steve_runtime::process::BoundedStdin::Null,
+        HostGitContext {
+            confine,
+            homes,
+            user_home,
+            roots: None,
+        },
+        UNTRUSTED_DIRTY_TIMEOUT,
+        REPO_ACCESS_LOCAL_GIT_OUTPUT_CAP,
+    )?;
+    if !head_out.status.success() {
+        return Ok(false);
+    }
+    let detached_out = run_untrusted_readonly_git(
+        "untrusted_unpushed_detached",
+        dir,
+        &[
+            "rev-list",
+            "--max-count=1",
+            "HEAD",
+            "--not",
+            "--remotes=origin",
+        ],
+        true,
+        confine,
+        homes,
+        user_home,
+        None,
+        UNTRUSTED_DIRTY_TIMEOUT,
+        REPO_ACCESS_LOCAL_GIT_OUTPUT_CAP,
+    )?;
+    Ok(!detached_out.iter().all(u8::is_ascii_whitespace))
+}
+
 /// Safely read `HEAD` (`git rev-parse HEAD`) for an untrusted workspace directory (including
 /// repository subdirectories within allowed `roots`) using [`AuditedShadowGitDir`] and a
 /// read-only no-network OS sandbox when available (running unconfined when unavailable). Returns
@@ -4023,6 +4196,621 @@ const GIT_LS_REMOTE_EXIT_NO_MATCH: i32 = 2;
 const HTTP_UNAUTHORIZED: u16 = 401;
 const HTTP_FORBIDDEN: u16 = 403;
 const HTTP_NOT_FOUND: u16 = 404;
+
+/// Length of hex SHA-256 prefix used for protected bare mirror directory names under `mirrors/`.
+pub const MIRROR_KEY_HEX_LEN: usize = 24;
+/// Bounded timeouts and output cap for protected bare mirror clone/fetch and standalone checkouts.
+const REMOTE_MIRROR_CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const REMOTE_MIRROR_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+const LOCAL_MIRROR_CHECKOUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const REMOTE_MIRROR_OUTPUT_CAP: usize = 128 * 1024;
+
+/// Deterministic protected bare mirror path `<node_home>/mirrors/<sha256[..24]>.git` for a trimmed
+/// remote URL so lock keys and mirror directories always align.
+pub fn remote_mirror_path(node_home: &Path, remote_url: &str) -> PathBuf {
+    let hash = hex::encode(sha2::Sha256::digest(remote_url.trim().as_bytes()));
+    node_home
+        .join(NODE_MIRRORS_DIR)
+        .join(format!("{}.git", &hash[..MIRROR_KEY_HEX_LEN]))
+}
+
+/// Validate `PrepareKind::RemoteGit` arguments (remote URL / absolute local path, branch,
+/// optional base, and `STEVE_FORBID_REAL_HOSTS` guard), aligned with `check_repo_access`.
+/// Returns `(validated_url, validated_branch, validated_base)`.
+pub fn validate_remote_git_prepare(
+    remote_url: &str,
+    branch: &str,
+    base: Option<&str>,
+) -> ApiResult<(String, String, Option<String>)> {
+    let forbid_real_hosts = std::env::var("STEVE_FORBID_REAL_HOSTS").as_deref() == Ok("1");
+    let remote = crate::project_setup::Remote::new(remote_url.to_owned()).map_err(|_| {
+        Error::new(
+            Code::Invalid,
+            "invalid git remote url or non-absolute local path",
+        )
+    })?;
+    if !crate::git::target_allowed(forbid_real_hosts, remote.as_str()) {
+        return Err(Error::new(
+            Code::Unavailable,
+            "remote git host is blocked when real hosts are forbidden",
+        ));
+    }
+    let branch = steve_node_api::validate_git_branch(branch)
+        .map_err(|_| Error::new(Code::Invalid, "invalid git branch name"))?;
+    let base = match base {
+        Some(b) => Some(
+            steve_node_api::validate_git_branch(b)
+                .map_err(|_| Error::new(Code::Invalid, "invalid git base branch name"))?,
+        ),
+        None => None,
+    };
+    Ok((remote.as_str().to_owned(), branch, base))
+}
+
+/// Prepare a standalone Git checkout for `PrepareKind::RemoteGit` inside `<node_home>/worktrees/`.
+///
+/// Security invariants:
+/// - Bare mirror operations (`clone`, `fetch`, `ls-remote`) run inside `<node_home>/mirrors/` and
+///   `<node_home>/staging/` with audited minimal mirror config, no hooks, [`HOST_GIT_SAFE_CONFIG`]
+///   (`protocol.ext.allow=never`, no prompts or HTTP redirects), and errors mapped through
+///   [`classify_remote_git_stderr`].
+/// - The checkout is staged inside `NODE_PROTECTED` `<node_home>/staging/.wt-stage-*` via
+///   `git clone --no-hardlinks --no-checkout` (standalone `.git`, zero shared commondir to
+///   `mirrors/`), switches `origin` to `remote_url`, checks out `branch` with safe isolated config,
+///   and atomically publishes to `worktrees/<name>`.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_remote_git_workspace(
+    node_home: &Path,
+    op: &OperationId,
+    name: &str,
+    remote_url: &str,
+    branch: &str,
+    base: Option<&str>,
+    confine: &steve_confine::Confine,
+    homes: (&Path, &Path),
+    user_home: Option<&Path>,
+) -> ApiResult<(PathBuf, String)> {
+    let started = std::time::Instant::now();
+    let (url, branch, base) = match validate_remote_git_prepare(remote_url, branch, base) {
+        Ok(v) => v,
+        Err(e) => {
+            record_host_git_metrics(
+                "remote_mirror",
+                HostGitOutcome::from_api_error(&e),
+                HostGitConfine::None,
+                started,
+            );
+            return Err(e);
+        }
+    };
+
+    let target = node_home.join("worktrees").join(name);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            record_host_git_metrics(
+                "remote_mirror",
+                HostGitOutcome::Rejected,
+                HostGitConfine::None,
+                started,
+            );
+            return Err(Error::new(
+                Code::Forbidden,
+                "workspace target cannot be a symlink",
+            ));
+        }
+        // Idempotent adopt: require standalone `.git` directory (reject symlinked `.git` or linked worktree).
+        match run_untrusted_readonly_git(
+            "remote_git_adopt_verify",
+            &target,
+            &["rev-parse", "--is-inside-work-tree"],
+            true,
+            confine,
+            homes,
+            user_home,
+            None,
+            REPO_ACCESS_LOCAL_GIT_TIMEOUT,
+            REPO_ACCESS_LOCAL_GIT_OUTPUT_CAP,
+        ) {
+            Ok(stdout) if String::from_utf8_lossy(&stdout).trim() == "true" => {
+                record_host_git_metrics(
+                    "remote_mirror",
+                    HostGitOutcome::Ok,
+                    HostGitConfine::None,
+                    started,
+                );
+                return Ok((target, branch));
+            }
+            Ok(_) => {
+                record_host_git_metrics(
+                    "remote_mirror",
+                    HostGitOutcome::Rejected,
+                    HostGitConfine::None,
+                    started,
+                );
+                return Err(Error::new(
+                    Code::Conflict,
+                    "existing workspace directory is not a standalone git checkout",
+                ));
+            }
+            Err(e) => {
+                record_host_git_metrics(
+                    "remote_mirror",
+                    HostGitOutcome::from_api_error(&e),
+                    HostGitConfine::None,
+                    started,
+                );
+                return Err(e);
+            }
+        }
+    }
+
+    let mirror = match ensure_remote_mirror(node_home, op, &url) {
+        Ok(m) => m,
+        Err(e) => {
+            record_host_git_metrics(
+                "remote_mirror",
+                HostGitOutcome::from_api_error(&e),
+                HostGitConfine::None,
+                started,
+            );
+            return Err(e);
+        }
+    };
+
+    match checkout_standalone_from_mirror(
+        node_home,
+        op,
+        &mirror,
+        &url,
+        &target,
+        &branch,
+        base.as_deref(),
+    ) {
+        Ok(actual_branch) => {
+            record_host_git_metrics(
+                "remote_mirror",
+                HostGitOutcome::Ok,
+                HostGitConfine::None,
+                started,
+            );
+            Ok((target, actual_branch))
+        }
+        Err(e) => {
+            record_host_git_metrics(
+                "remote_mirror",
+                HostGitOutcome::from_api_error(&e),
+                HostGitConfine::None,
+                started,
+            );
+            Err(e)
+        }
+    }
+}
+
+fn classify_remote_git_api_error(stderr: &str) -> Error {
+    let classified = classify_remote_git_stderr(stderr);
+    let msg = classified
+        .detail
+        .unwrap_or_else(|| "remote git operation failed".to_owned());
+    let code = match classified.reason {
+        Some(RepoAccessFailureCode::AuthFailed) => Code::Forbidden,
+        Some(RepoAccessFailureCode::RepoNotFound) => Code::Invalid,
+        Some(RepoAccessFailureCode::Timeout) => Code::Timeout,
+        Some(RepoAccessFailureCode::NetworkError) => Code::Unavailable,
+        _ => Code::Internal,
+    };
+    Error::new(code, msg)
+}
+
+fn run_hardened_remote_git(
+    cwd: &Path,
+    git_dir: Option<&Path>,
+    args: &[&str],
+    timeout: std::time::Duration,
+    op_label: &'static str,
+) -> ApiResult<Vec<u8>> {
+    let started = std::time::Instant::now();
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd)
+        .env("GIT_CONFIG_PARAMETERS", "")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("LC_ALL", "C")
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_TRACE2", "0")
+        .env("GIT_TRACE2_EVENT", "0")
+        .env("GIT_TRACE2_PERF", "0");
+    for key in REMOTE_GIT_STRIP_ENV {
+        cmd.env_remove(key);
+    }
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy();
+        if key.starts_with("GIT_TRACE") || key == "GIT_CURL_VERBOSE" {
+            cmd.env_remove(name);
+        }
+    }
+    if let Some(dir) = git_dir {
+        cmd.env("GIT_DIR", dir);
+    } else {
+        cmd.env("GIT_DIR", cwd.join(".unused-steve-git-dir"));
+    }
+    cmd.args(HOST_GIT_SAFE_CONFIG);
+    cmd.args(args);
+    let out = match steve_runtime::process::run_bounded(
+        &mut cmd,
+        op_label,
+        steve_runtime::process::BoundedOptions {
+            max_output_bytes: REMOTE_MIRROR_OUTPUT_CAP,
+            ..steve_runtime::process::BoundedOptions::capture(op_label, timeout)
+        },
+    ) {
+        Ok(o) => o,
+        Err(
+            e @ (steve_runtime::process::CommandError::TimedOut { .. }
+            | steve_runtime::process::CommandError::PipeDrainTimedOut { .. }),
+        ) => {
+            record_host_git_metrics(
+                op_label,
+                HostGitOutcome::Error,
+                HostGitConfine::None,
+                started,
+            );
+            return Err(Error::new(Code::Timeout, format!("{op_label}: {e}")));
+        }
+        Err(e) => {
+            record_host_git_metrics(
+                op_label,
+                HostGitOutcome::Error,
+                HostGitConfine::None,
+                started,
+            );
+            return Err(Error::new(Code::Internal, format!("{op_label}: {e}")));
+        }
+    };
+    record_host_git_metrics(
+        op_label,
+        HostGitOutcome::from_exit_status(out.status),
+        HostGitConfine::None,
+        started,
+    );
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(classify_remote_git_api_error(&stderr));
+    }
+    Ok(out.stdout)
+}
+
+fn run_isolated_local_git_raw(
+    cwd: &Path,
+    args: &[&str],
+    allow_file_protocol: bool,
+    op_label: &'static str,
+) -> ApiResult<std::process::Output> {
+    let started = std::time::Instant::now();
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_CONFIG_PARAMETERS", "")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env(
+            "GIT_ALLOW_PROTOCOL",
+            if allow_file_protocol { "file" } else { "" },
+        )
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("LC_ALL", "C");
+    for key in HOST_GIT_STRIP_ENV {
+        cmd.env_remove(key);
+    }
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy();
+        if key.starts_with("GIT_TRACE") || key == "GIT_CURL_VERBOSE" {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.args(LOCAL_ISOLATED_SAFE_CONFIG);
+    cmd.args(args);
+    let out = match steve_runtime::process::run_bounded(
+        &mut cmd,
+        op_label,
+        steve_runtime::process::BoundedOptions {
+            max_output_bytes: REMOTE_MIRROR_OUTPUT_CAP,
+            ..steve_runtime::process::BoundedOptions::capture(
+                op_label,
+                LOCAL_MIRROR_CHECKOUT_TIMEOUT,
+            )
+        },
+    ) {
+        Ok(o) => o,
+        Err(
+            e @ (steve_runtime::process::CommandError::TimedOut { .. }
+            | steve_runtime::process::CommandError::PipeDrainTimedOut { .. }),
+        ) => {
+            record_host_git_metrics(
+                op_label,
+                HostGitOutcome::Error,
+                HostGitConfine::None,
+                started,
+            );
+            return Err(Error::new(Code::Timeout, format!("{op_label}: {e}")));
+        }
+        Err(e) => {
+            record_host_git_metrics(
+                op_label,
+                HostGitOutcome::Error,
+                HostGitConfine::None,
+                started,
+            );
+            return Err(Error::new(Code::Internal, format!("{op_label}: {e}")));
+        }
+    };
+    record_host_git_metrics(
+        op_label,
+        HostGitOutcome::from_exit_status(out.status),
+        HostGitConfine::None,
+        started,
+    );
+    Ok(out)
+}
+
+fn run_isolated_local_git(
+    cwd: &Path,
+    args: &[&str],
+    allow_file_protocol: bool,
+    op_label: &'static str,
+) -> ApiResult<Vec<u8>> {
+    let out = run_isolated_local_git_raw(cwd, args, allow_file_protocol, op_label)?;
+    if !out.status.success() {
+        return Err(Error::new(
+            Code::Internal,
+            format!("{op_label} failed with exit status {:?}", out.status.code()),
+        ));
+    }
+    Ok(out.stdout)
+}
+
+fn ensure_remote_mirror(
+    node_home: &Path,
+    op: &OperationId,
+    remote_url: &str,
+) -> ApiResult<PathBuf> {
+    let _mirrors_dir = ensure_protected_node_subdir(node_home, NODE_MIRRORS_DIR)?;
+    let mirror = remote_mirror_path(node_home, remote_url);
+    let staging_root = ensure_protected_node_subdir(node_home, NODE_STAGING_DIR)?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(&mirror) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(Error::new(
+                Code::Forbidden,
+                "protected mirror entry cannot be a symlink or file",
+            ));
+        }
+        sanitize_mirror_config(&mirror)?;
+        run_hardened_remote_git(
+            &staging_root,
+            Some(&mirror),
+            &[
+                "fetch",
+                "--prune",
+                "--",
+                remote_url,
+                "+refs/heads/*:refs/heads/*",
+            ],
+            REMOTE_MIRROR_FETCH_TIMEOUT,
+            "remote_mirror_fetch",
+        )?;
+        // Refresh bare mirror HEAD when remote default branch changed.
+        if let Ok(symref_out) = run_hardened_remote_git(
+            &staging_root,
+            None,
+            &["ls-remote", "--symref", "--", remote_url, "HEAD"],
+            REMOTE_GIT_CHECK_TIMEOUT,
+            "remote_mirror_head",
+        ) && let Some(default_branch) = parse_ls_remote_head_branch(&symref_out)
+        {
+            let target_ref = format!("refs/heads/{default_branch}");
+            let _ = run_isolated_local_git(
+                &mirror,
+                &[
+                    "--git-dir",
+                    mirror.to_str().unwrap_or("."),
+                    "symbolic-ref",
+                    "HEAD",
+                    &target_ref,
+                ],
+                false,
+                "remote_mirror_set_head",
+            );
+        }
+        return Ok(mirror);
+    }
+
+    let stage = prepare_staging_path(node_home, op)?;
+    let stage_str = stage
+        .to_str()
+        .ok_or_else(|| Error::new(Code::Internal, "non-UTF-8 staging path"))?;
+    let clone_res = run_hardened_remote_git(
+        &staging_root,
+        None,
+        &[
+            "-c",
+            "init.defaultRefFormat=files",
+            "clone",
+            "--bare",
+            "--no-tags",
+            "--template=",
+            "--",
+            remote_url,
+            stage_str,
+        ],
+        REMOTE_MIRROR_CLONE_TIMEOUT,
+        "remote_mirror_clone",
+    );
+    if let Err(e) = clone_res {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
+    }
+    if let Err(e) = sanitize_mirror_config(&stage) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&stage, &mirror) {
+        let _ = std::fs::remove_dir_all(&stage);
+        if std::fs::symlink_metadata(&mirror)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        {
+            sanitize_mirror_config(&mirror)?;
+            return Ok(mirror);
+        }
+        return Err(Error::new(
+            Code::Internal,
+            format!("publish bare mirror: {e}"),
+        ));
+    }
+    Ok(mirror)
+}
+
+/// Clone a standalone working tree from an already-sanitized bare `mirror` inside
+/// `<node_home>/staging/.wt-stage-*`, switch `origin` to `remote_url`, checkout `branch` from
+/// `base` (or default branch), and atomically rename into `target`.
+///
+/// The resulting working tree has its own standalone `.git` directory and NEVER shares `commondir`
+/// with `mirror`, preventing sandboxed agents from modifying mirror config.
+pub fn checkout_standalone_from_mirror(
+    node_home: &Path,
+    op: &OperationId,
+    mirror: &Path,
+    remote_url: &str,
+    target: &Path,
+    branch: &str,
+    base: Option<&str>,
+) -> ApiResult<String> {
+    sanitize_mirror_config(mirror)?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::new(Code::Internal, format!("create worktrees dir: {e}")))?;
+    }
+    let stage = prepare_staging_path(node_home, op)?;
+    let staging_root = stage
+        .parent()
+        .ok_or_else(|| Error::new(Code::Internal, "missing staging parent"))?;
+    let mirror_str = mirror
+        .to_str()
+        .ok_or_else(|| Error::new(Code::Internal, "non-UTF-8 mirror path"))?;
+    let stage_str = stage
+        .to_str()
+        .ok_or_else(|| Error::new(Code::Internal, "non-UTF-8 staging path"))?;
+
+    let res = (|| -> ApiResult<String> {
+        run_isolated_local_git(
+            staging_root,
+            &[
+                "clone",
+                "--no-hardlinks",
+                "--no-checkout",
+                "--template=",
+                "--",
+                mirror_str,
+                stage_str,
+            ],
+            true,
+            "remote_checkout_clone",
+        )?;
+        // Never leave the protected mirror filesystem path inside the Agent-visible checkout's origin.
+        run_isolated_local_git(
+            &stage,
+            &["remote", "set-url", "--", "origin", remote_url],
+            false,
+            "remote_checkout_set_url",
+        )?;
+        let start_ref = resolve_standalone_start_ref(&stage, branch, base)?;
+        match start_ref {
+            Some(ref r) => {
+                run_isolated_local_git(
+                    &stage,
+                    &["checkout", "-B", branch, r, "--"],
+                    false,
+                    "remote_checkout_branch",
+                )?;
+            }
+            None => {
+                // Empty remote repository with no commits yet.
+                run_isolated_local_git(
+                    &stage,
+                    &["checkout", "--orphan", branch],
+                    false,
+                    "remote_checkout_orphan",
+                )?;
+            }
+        }
+        std::fs::rename(&stage, target)
+            .map_err(|e| Error::new(Code::Internal, format!("publish checkout: {e}")))?;
+        Ok(branch.to_owned())
+    })();
+
+    if res.is_err() {
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+    res
+}
+
+fn resolve_standalone_start_ref(
+    stage: &Path,
+    branch: &str,
+    base: Option<&str>,
+) -> ApiResult<Option<String>> {
+    let ref_exists = |r: &str| {
+        run_isolated_local_git_raw(
+            stage,
+            &["rev-parse", "--verify", "--quiet", r],
+            false,
+            "remote_checkout_ref_check",
+        )
+        .is_ok_and(|out| out.status.success())
+    };
+    let branch_remote = format!("refs/remotes/origin/{branch}");
+    if ref_exists(&branch_remote) {
+        return Ok(Some(branch_remote));
+    }
+    if let Some(b) = base {
+        let base_remote = format!("refs/remotes/origin/{b}");
+        if ref_exists(&base_remote) {
+            return Ok(Some(base_remote));
+        }
+        return Err(Error::new(
+            Code::Invalid,
+            "requested base branch does not exist on remote repository",
+        ));
+    }
+    for candidate in [
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+    ] {
+        if ref_exists(candidate) {
+            return Ok(Some(candidate.to_owned()));
+        }
+    }
+    let refs = run_isolated_local_git(
+        stage,
+        &["for-each-ref", "--format=%(refname)", "refs/remotes/origin"],
+        false,
+        "remote_checkout_list_refs",
+    )?;
+    let first = String::from_utf8_lossy(&refs)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.ends_with("/HEAD"))
+        .map(str::to_owned);
+    Ok(first)
+}
 
 /// Safely verify whether `dir` is a readable Git working tree without parsing untrusted
 /// `.git/config`, hooks, or attributes and while refusing symlinked `.git`.
@@ -5889,5 +6677,194 @@ mod tests {
             kept.and_then(|(_, v)| v),
             Some(std::ffi::OsStr::new("ssh -i /tmp/key"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usable_checks_git_worktree_plain_dir_and_symlinks_without_creating_files() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        struct ModeGuard(PathBuf, u32);
+        impl Drop for ModeGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let pinned = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let pin_mtime = |dir: &Path| {
+            std::fs::File::open(dir)
+                .unwrap()
+                .set_modified(pinned)
+                .unwrap();
+        };
+        let mtime =
+            |dir: &Path| -> SystemTime { std::fs::metadata(dir).unwrap().modified().unwrap() };
+        let sorted_entries = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        // SAFETY: `geteuid` is thread-safe and side-effect-free.
+        let is_root = unsafe { libc::geteuid() == 0 };
+
+        // 1) Plain non-git directory: writable, zero probe files, mtime preserved.
+        let plain = base.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        pin_mtime(&plain);
+        assert!(usable(&plain));
+        assert!(sorted_entries(&plain).is_empty());
+        assert_eq!(mtime(&plain), pinned);
+
+        // 2) Normal git repository (`.git` directory): neither worktree nor `.git` is mutated.
+        let repo = base.join("repo");
+        let repo_git = repo.join(".git");
+        std::fs::create_dir_all(&repo_git).unwrap();
+        std::fs::write(repo_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        pin_mtime(&repo_git);
+        pin_mtime(&repo);
+        assert!(usable(&repo));
+        assert_eq!(sorted_entries(&repo), vec![".git"]);
+        assert_eq!(sorted_entries(&repo_git), vec!["HEAD"]);
+        assert_eq!(mtime(&repo), pinned);
+        assert_eq!(mtime(&repo_git), pinned);
+
+        // 3) Read-only git working tree (`0555`) with writable `.git` (`0755`): must return false
+        //    for non-root processes (must not be masked by writable `.git`).
+        if !is_root {
+            let _guard = ModeGuard(repo.clone(), 0o755);
+            std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(!usable(&repo));
+            assert_eq!(mtime(&repo), pinned);
+            assert_eq!(mtime(&repo_git), pinned);
+        }
+
+        // 4) Git linked worktrees (absolute and relative `gitdir:`): neither worktree nor target
+        //    gitdir is mutated, and a `0555` linked worktree returns false even with writable gitdir.
+        let main_wt_gitdir = base.join("main-git/worktrees/wt");
+        std::fs::create_dir_all(&main_wt_gitdir).unwrap();
+        let wt_abs = base.join("wt-abs");
+        std::fs::create_dir(&wt_abs).unwrap();
+        std::fs::write(
+            wt_abs.join(".git"),
+            format!("gitdir: {}\n", main_wt_gitdir.display()),
+        )
+        .unwrap();
+        let wt_rel = base.join("wt-rel");
+        std::fs::create_dir(&wt_rel).unwrap();
+        std::fs::write(wt_rel.join(".git"), "gitdir: ../main-git/worktrees/wt\n").unwrap();
+        pin_mtime(&main_wt_gitdir);
+        pin_mtime(&wt_abs);
+        pin_mtime(&wt_rel);
+        assert!(usable(&wt_abs));
+        assert!(usable(&wt_rel));
+        assert_eq!(sorted_entries(&wt_abs), vec![".git"]);
+        assert_eq!(sorted_entries(&wt_rel), vec![".git"]);
+        assert!(sorted_entries(&main_wt_gitdir).is_empty());
+        assert_eq!(mtime(&wt_abs), pinned);
+        assert_eq!(mtime(&wt_rel), pinned);
+        assert_eq!(mtime(&main_wt_gitdir), pinned);
+        if !is_root {
+            let _guard = ModeGuard(wt_abs.clone(), 0o755);
+            std::fs::set_permissions(&wt_abs, std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(!usable(&wt_abs));
+            assert_eq!(mtime(&main_wt_gitdir), pinned);
+        }
+
+        // 5) Malicious `.git` symlink or escaping `gitdir:` never writes outside the repo.
+        let outside = base.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let sym_git_repo = base.join("sym-git-repo");
+        std::fs::create_dir(&sym_git_repo).unwrap();
+        symlink(&outside, sym_git_repo.join(".git")).unwrap();
+        let escape_gitdir_repo = base.join("escape-gitdir-repo");
+        std::fs::create_dir(&escape_gitdir_repo).unwrap();
+        std::fs::write(
+            escape_gitdir_repo.join(".git"),
+            format!("gitdir: {}\n", outside.display()),
+        )
+        .unwrap();
+        pin_mtime(&outside);
+        pin_mtime(&sym_git_repo);
+        pin_mtime(&escape_gitdir_repo);
+        assert!(usable(&sym_git_repo));
+        assert!(usable(&escape_gitdir_repo));
+        assert!(sorted_entries(&outside).is_empty());
+        assert_eq!(mtime(&outside), pinned);
+        assert_eq!(mtime(&sym_git_repo), pinned);
+        assert_eq!(mtime(&escape_gitdir_repo), pinned);
+
+        // 6) Permission bits: 0555, 0600 (no +x), 0300 (no +r) denied; 0555 parent + 0755 child ok.
+        if !is_root {
+            for mode in [0o555, 0o600, 0o300] {
+                let restricted = base.join(format!("mode-{mode:o}"));
+                std::fs::create_dir(&restricted).unwrap();
+                let _guard = ModeGuard(restricted.clone(), 0o755);
+                std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+                assert!(!usable(&restricted), "mode {mode:o} must not be usable");
+            }
+            let ro_parent = base.join("ro-parent");
+            let rw_child = ro_parent.join("rw-child");
+            std::fs::create_dir_all(&rw_child).unwrap();
+            let _parent_guard = ModeGuard(ro_parent.clone(), 0o755);
+            std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+            pin_mtime(&rw_child);
+            assert!(usable(&rw_child));
+            assert_eq!(mtime(&rw_child), pinned);
+        }
+
+        // 7) Leaf symlink (with and without trailing slash), regular file, missing, empty, NUL.
+        let dir_link = base.join("dir-link");
+        symlink(&plain, &dir_link).unwrap();
+        let dir_link_slash = PathBuf::from(format!("{}/", dir_link.display()));
+        assert!(!usable(&dir_link));
+        assert!(!usable(&dir_link_slash));
+        assert_eq!(mtime(&plain), pinned);
+
+        let reg_file = base.join("file.txt");
+        std::fs::write(&reg_file, "x").unwrap();
+        assert!(!usable(&reg_file));
+        assert!(!usable(&base.join("does-not-exist")));
+        assert!(!usable(Path::new("")));
+        assert!(!usable(Path::new(OsStr::from_bytes(b"/tmp/bad\0path"))));
+
+        // 8) Trailing slash on a real writable directory still succeeds.
+        let plain_slash = PathBuf::from(format!("{}/", plain.display()));
+        assert!(usable(&plain_slash));
+        assert_eq!(mtime(&plain), pinned);
+
+        // 9) macOS immutable flag (`chflags uchg`) is reported non-usable without mutating dir.
+        #[cfg(target_os = "macos")]
+        {
+            struct ImmutableGuard(PathBuf);
+            impl Drop for ImmutableGuard {
+                fn drop(&mut self) {
+                    let _ = std::process::Command::new("chflags")
+                        .args(["nouchg"])
+                        .arg(&self.0)
+                        .status();
+                }
+            }
+            let imm = base.join("immutable");
+            std::fs::create_dir(&imm).unwrap();
+            let status = std::process::Command::new("chflags")
+                .args(["uchg"])
+                .arg(&imm)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let _imm_guard = ImmutableGuard(imm.clone());
+            assert!(!usable(&imm));
+        }
     }
 }

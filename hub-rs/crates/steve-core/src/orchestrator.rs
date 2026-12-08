@@ -1962,26 +1962,32 @@ impl Core {
         };
 
         let Some(ref wt_identity) = plan.identity else {
-            let resp = self.reclaim_single_closed(None, Some(plan.scratch_target.clone()))?;
+            let Some(scratch_target) = plan.scratch_target.clone() else {
+                return Ok(TidyOutcome::Noop);
+            };
+            let resp = self.reclaim_single_closed(None, Some(scratch_target))?;
             return self
                 .tx()
                 .apply_tidy_scratch_only_response(item_id, &plan, &resp);
         };
 
         if plan.backend_owned {
-            let keep_branch = wt_identity.branch.as_deref().is_none_or(|b| {
-                !self
+            let keep_branch = match (wt_identity.repo.is_empty(), wt_identity.branch.as_deref()) {
+                (false, Some(b)) => !self
                     .inspect_branch(&wt_identity.repo, b)
-                    .is_some_and(|(merged, _)| merged)
-            });
+                    .is_some_and(|(merged, _)| merged),
+                _ => true,
+            };
             // Bind the result before `if let` so the temporary `Tx` guard is dropped before any
             // off-lock housekeeping RPC or follow-up `self.tx()` call (avoids self-deadlock).
             let dispatched =
                 self.tx()
                     .dispatch_tidy_by_backend(item_id, &plan, keep_branch, started)?;
             if let Some(outcome) = dispatched {
-                if outcome == TidyOutcome::Dispatched {
-                    match self.reclaim_single_closed(None, Some(plan.scratch_target.clone())) {
+                if outcome == TidyOutcome::Dispatched
+                    && let Some(scratch_target) = plan.scratch_target.clone()
+                {
+                    match self.reclaim_single_closed(None, Some(scratch_target)) {
                         Ok(scratch_resp) => {
                             self.tx().apply_tidy_scratch_only_response(
                                 item_id,
@@ -2001,6 +2007,9 @@ impl Core {
                 return Ok(outcome);
             }
         }
+        if !plan.local_reclaimable {
+            return Ok(crate::worktrees::TidyOutcome::Noop);
+        }
 
         let target = steve_node_api::ReclaimClosedTarget {
             item: wt_identity.item_id.clone(),
@@ -2010,7 +2019,7 @@ impl Core {
             keep_unmerged: false,
             extra_artifact_paths: plan.extra_artifact_paths.clone(),
         };
-        let resp = self.reclaim_single_closed(Some(target), Some(plan.scratch_target.clone()))?;
+        let resp = self.reclaim_single_closed(Some(target), plan.scratch_target.clone())?;
         self.tx()
             .apply_tidy_reclaim_response(item_id, &plan, resp, started)
     }
@@ -2035,8 +2044,11 @@ impl Core {
         };
 
         if plan.identity.is_none() {
+            let Some(scratch_target) = plan.scratch_target.clone() else {
+                return Ok(TidyOutcome::Noop);
+            };
             let resp = self
-                .reclaim_single_closed_async(None, Some(plan.scratch_target.clone()))
+                .reclaim_single_closed_async(None, Some(scratch_target))
                 .await?;
             let this = self.clone();
             let item_owned = item_id.to_string();
@@ -2050,12 +2062,12 @@ impl Core {
 
         let plan = if plan.backend_owned {
             let wt_identity = plan.identity.as_ref().expect("checked");
-            let keep_branch = match wt_identity.branch.as_deref() {
-                Some(b) => !self
+            let keep_branch = match (wt_identity.repo.is_empty(), wt_identity.branch.as_deref()) {
+                (false, Some(b)) => !self
                     .inspect_branch_async(&wt_identity.repo, b)
                     .await
                     .is_some_and(|(merged, _)| merged),
-                None => true,
+                _ => true,
             };
             let this = self.clone();
             let item_owned = item_id.to_string();
@@ -2068,9 +2080,11 @@ impl Core {
             .await
             .map_err(|e| CoreError::Msg(format!("tidy_branch dispatch task: {e}")))??;
             if let Some(outcome) = outcome {
-                if outcome == TidyOutcome::Dispatched {
+                if outcome == TidyOutcome::Dispatched
+                    && let Some(scratch_target) = plan.scratch_target.clone()
+                {
                     match self
-                        .reclaim_single_closed_async(None, Some(plan.scratch_target.clone()))
+                        .reclaim_single_closed_async(None, Some(scratch_target))
                         .await
                     {
                         Ok(scratch_resp) => {
@@ -2105,6 +2119,9 @@ impl Core {
         } else {
             plan
         };
+        if !plan.local_reclaimable {
+            return Ok(crate::worktrees::TidyOutcome::Noop);
+        }
 
         let wt_identity = plan.identity.as_ref().expect("checked");
         let target = steve_node_api::ReclaimClosedTarget {
@@ -2116,7 +2133,7 @@ impl Core {
             extra_artifact_paths: plan.extra_artifact_paths.clone(),
         };
         let resp = self
-            .reclaim_single_closed_async(Some(target), Some(plan.scratch_target.clone()))
+            .reclaim_single_closed_async(Some(target), plan.scratch_target.clone())
             .await?;
         let this = self.clone();
         let item_owned = item_id.to_string();
@@ -2367,7 +2384,7 @@ impl Tx<'_> {
 
     /// Only Steve-created sessions carry this protocol (their dispatch records its hash);
     /// imported sessions are not silently given a new owner.
-    fn protocol_refresh(&self, sid: &str) -> Result<Option<(String, String)>> {
+    pub(crate) fn protocol_refresh(&self, sid: &str) -> Result<Option<(String, String)>> {
         let previous = self
             .db()
             .store()
@@ -2553,6 +2570,26 @@ impl Tx<'_> {
             }
             lines.push("If the work belongs to one of them, do not search the disk for code: use steve_ask to ask the user to attach it, with the project names as options (and “不需要”). When the user picks one, Steve moves the item into that project and a new session continues there.".into());
         }
+        let (runtime_node, local_project_dir) = self.db().store().read(|r| {
+            let runtime_node =
+                steve_store::node_sessions::principal_state(r, &s.id)?.map(|ps| ps.node);
+            let local_project_dir = item
+                .project_id
+                .as_deref()
+                .map(|pid| steve_store::projects::active_local_directory_path(r, pid))
+                .transpose()?
+                .flatten();
+            Ok::<_, steve_store::StoreError>((runtime_node, local_project_dir))
+        })?;
+        let is_remote_runtime = runtime_node
+            .as_deref()
+            .is_some_and(|n| !n.is_empty() && n != "local")
+            || !(s.device_id == "hub" || s.device_id == "local");
+        let cwd_desc = if is_remote_runtime || s.cwd.is_empty() {
+            "managed by your execution Node (current working directory)"
+        } else {
+            s.cwd.as_str()
+        };
         let integration_base: Option<String> = p
             .as_ref()
             .and_then(|proj| proj.default_branch.as_deref())
@@ -2567,8 +2604,7 @@ impl Tx<'_> {
             })
             .filter(|s| !s.is_empty());
         lines.push(format!(
-            "Working directory: {}{}.",
-            s.cwd,
+            "Working directory: {cwd_desc}{}.",
             item.branch
                 .as_deref()
                 .filter(|b| !b.is_empty())
@@ -2582,12 +2618,17 @@ impl Tx<'_> {
                 })
                 .unwrap_or_default()
         ));
-        let outputs = if s.device_id == "hub" || s.device_id == "local" {
+        let outputs = if !is_remote_runtime
+            && !s.cwd.is_empty()
+            && (item.project_id.is_none() || local_project_dir.is_some())
+        {
             self.cfg()
                 .home
                 .join("workspaces")
                 .join(&item.id)
                 .join("outputs")
+        } else if is_remote_runtime || s.cwd.is_empty() {
+            std::path::PathBuf::from("outputs")
         } else {
             Path::new(&s.cwd).join("outputs")
         };
@@ -2678,7 +2719,23 @@ impl Tx<'_> {
             std::fs::create_dir_all(&dir)?;
             return Ok((dir.to_string_lossy().into(), None));
         };
-        Ok((p.path.clone(), item.branch.clone()))
+        let (local_dir, pinned_or_planned_remote) = self.db().store().read(|r| {
+            let local_dir = steve_store::projects::active_local_directory_path(r, &p.id)?;
+            let remote = crate::worktrees::item_pinned_or_planned_remote(r, &item.id)?;
+            Ok::<_, steve_store::StoreError>((local_dir, remote))
+        })?;
+        let branch = item.branch.clone().or_else(|| {
+            (p.kind == "git" && p.worktree).then(|| crate::worktrees::worktree_branch(item))
+        });
+        if pinned_or_planned_remote {
+            return Ok((String::new(), branch));
+        }
+        match local_dir {
+            Some(path) => Ok((path, branch)),
+            // Remote-only or RemoteGit projects prepare their working directory on the bound Node;
+            // never copy a remote Node path into Hub-local item/session cwd.
+            None => Ok((String::new(), branch)),
+        }
     }
 
     pub(crate) fn create_item(&mut self, n: CreateItem) -> Result<Item> {
@@ -4222,6 +4279,7 @@ impl Tx<'_> {
             self.db().item_patch(item_id, patch![bot_id: b])?;
         }
         let item = self.item(item_id)?;
+        let had_item_cwd = item.cwd.as_deref().is_some_and(|c| !c.is_empty());
         /* a worktree its backend makes is only named here: made off the lock before the session opens */
         let (cwd, branch) = match item.cwd.as_deref().filter(|c| !c.is_empty()) {
             Some(c) => (c.to_string(), item.branch.clone()),
@@ -4230,13 +4288,16 @@ impl Tx<'_> {
                 None => self.prepare_cwd(&item)?,
             },
         };
-        self.db().item_patch(
-            item_id,
-            patch![cwd: cwd.as_str(), branch: branch.as_deref()],
-        )?;
+        let cwd_patch = if cwd.is_empty() {
+            Value::Null
+        } else {
+            Value::String(cwd.clone())
+        };
+        self.db()
+            .item_patch(item_id, patch![cwd: cwd_patch, branch: branch.as_deref()])?;
         let tok = token();
         let reasoning_effort = choice.effective_effort();
-        let s = self.db().session_create(&NewSession {
+        let mut s = self.db().session_create(&NewSession {
             workspace_id: item.workspace_id.clone(),
             item_id: Some(item_id.into()),
             cycle: item.cycle,
@@ -4271,6 +4332,9 @@ impl Tx<'_> {
         );
         if let Some(why) = self.rt().refusal(&s.id) {
             /* nothing would ever run it: it ends now, said in it and on the item, rather than wait */
+            if !had_item_cwd {
+                self.db().item_patch(item_id, patch![cwd: Value::Null])?;
+            }
             self.db().session_patch(&s.id, patch![status: "ended"])?;
             self.db()
                 .event_add(&s.id, "system", json!({"text": why, "refused": true}))?;
@@ -4283,6 +4347,21 @@ impl Tx<'_> {
                 }),
             )?;
             return Err(msg(why));
+        }
+        let is_remote_runtime = self.db().store().read(|r| {
+            let ps = steve_store::node_sessions::principal_state(r, &s.id)?;
+            Ok::<_, steve_store::StoreError>(
+                ps.is_some_and(|st| !st.node.is_empty() && st.node != "local"),
+            )
+        })?;
+        if is_remote_runtime {
+            if !had_item_cwd && !s.cwd.is_empty() {
+                self.db().item_patch(item_id, patch![cwd: Value::Null])?;
+            }
+            if !s.cwd.is_empty() {
+                self.db().session_patch(&s.id, patch![cwd: ""])?;
+                s.cwd.clear();
+            }
         }
         if let Some((actor, line)) = start.pre_timeline {
             self.db()
@@ -5649,9 +5728,35 @@ impl Tx<'_> {
         if !i.is_closed() {
             return Ok(TidyPrep::Immediate(TidyOutcome::Noop));
         }
+        let local_id = self
+            .item_worktree_identity(&i)?
+            .filter(|id| !self.is_review_checkout(&id.cwd));
+        let local_reclaimable = local_id.as_ref().is_some_and(|id| {
+            self.under_worktrees(&id.cwd) && (i.project_id.is_none() || !id.repo.is_empty())
+        });
+        let backend_id = self
+            .backend_tidy_identity(&i)?
+            .filter(|id| !self.is_review_checkout(&id.cwd));
+        let ss = self.db().sessions_of_item(item_id)?;
+        let remote_only_sessions = !ss.is_empty()
+            && self.db().store().read(|r| {
+                for s in &ss {
+                    let ps = steve_store::node_sessions::principal_state(r, &s.id)?;
+                    if !ps.is_some_and(|st| !st.node.is_empty() && st.node != "local") {
+                        return Ok::<_, steve_store::StoreError>(false);
+                    }
+                }
+                Ok(true)
+            })?;
+        let has_local_scratch = !remote_only_sessions
+            && (i.project_id.is_none()
+                || !self.local_project_repo(i.project_id.as_deref())?.is_empty()
+                || i.cwd.as_deref().is_some_and(|c| self.under_root(c)));
+        if backend_id.is_none() && !local_reclaimable && !has_local_scratch {
+            return Ok(TidyPrep::Immediate(TidyOutcome::Noop));
+        }
         /* only once no harness can be in the worktree or scratch any more: a release on its way
          * (a Node's) is asked about again later */
-        let ss = self.db().sessions_of_item(item_id)?;
         if ss.iter().any(|s| self.busy(&s.id)) {
             return Ok(TidyPrep::Immediate(TidyOutcome::Busy));
         }
@@ -5664,7 +5769,7 @@ impl Tx<'_> {
         }
 
         let extra_artifact_paths = self.project_artifact_paths(i.project_id.as_deref())?;
-        let scratch_target = steve_node_api::ReclaimCacheTarget {
+        let scratch_target = has_local_scratch.then(|| steve_node_api::ReclaimCacheTarget {
             item: item_id.to_string(),
             path: self
                 .cfg()
@@ -5673,20 +5778,18 @@ impl Tx<'_> {
                 .to_string_lossy()
                 .into_owned(),
             extra_artifact_paths: extra_artifact_paths.clone(),
-        };
-
-        let raw_identity = self.item_worktree_identity(&i)?;
-        // Shared review checkouts stay intact across reviews to preserve incremental build artifacts.
-        let identity = raw_identity.filter(|id| !self.is_review_checkout(&id.cwd));
-        let backend_owned = identity.as_ref().is_some_and(|id| {
-            !id.repo.is_empty() && self.has_backend_workspace(&i.id).unwrap_or(false)
         });
+
+        let backend_owned = backend_id.is_some();
+        let local_matches_backend = backend_id.is_none() || backend_id == local_id;
+        let identity = backend_id.or(local_id);
         Ok(TidyPrep::Proceed(TidyPlan {
             cycle: i.cycle,
             identity,
             backend_owned,
             extra_artifact_paths,
             scratch_target,
+            local_reclaimable: local_reclaimable && local_matches_backend,
         }))
     }
 
@@ -5736,7 +5839,9 @@ impl Tx<'_> {
         let Some(i) = self.db().item(item_id)? else {
             return Ok(Some(TidyOutcome::Noop));
         };
-        let current = self.item_worktree_identity(&i)?;
+        let current = self
+            .backend_tidy_identity(&i)?
+            .or(self.item_worktree_identity(&i)?);
         if !i.is_closed() || current.as_ref() != Some(expected_identity) {
             tracing::info!(
                 item = item_id,

@@ -27,6 +27,8 @@ pub struct NewProject {
     pub default_bot: Option<String>,
     pub release: Option<Value>,
     pub build_artifact_paths: Vec<String>,
+    pub remote_url: Option<String>,
+    pub default_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -449,6 +451,31 @@ impl StoreBackend {
     pub fn project_by_path(&self, ws: &str, path: &str) -> BResult<Option<Obj>> {
         opt(self.0.projects().by_path(ws, path).map_err(err)?)
     }
+    pub fn project_node_path_owner(
+        &self,
+        ws: &str,
+        node_id: &str,
+        path: &str,
+        exclude_project_id: Option<&str>,
+    ) -> BResult<Option<String>> {
+        self.0
+            .read(|r| {
+                steve_store::projects::node_path_owner(r, ws, node_id, path, exclude_project_id)
+            })
+            .map_err(err)
+    }
+    pub fn project_active_remote_owner(
+        &self,
+        ws: &str,
+        remote_url: &str,
+        exclude_project_id: Option<&str>,
+    ) -> BResult<Option<String>> {
+        self.0
+            .read(|r| {
+                steve_store::projects::active_remote_owner(r, ws, remote_url, exclude_project_id)
+            })
+            .map_err(err)
+    }
     pub fn project_create(&self, ws: &str, p: &NewProject) -> BResult<Obj> {
         let release = p
             .release
@@ -465,8 +492,11 @@ impl StoreBackend {
             worktree: p.worktree,
             default_bot: p.default_bot.clone(),
             release,
+            remote_url: p.remote_url.clone(),
+            default_branch: p.default_branch.clone(),
+            review_skill_id: None,
+            pre_merge_checks: Vec::new(),
             build_artifact_paths: p.build_artifact_paths.clone(),
-            ..Default::default()
         };
         obj(self.0.projects().create(ws, &np).map_err(err)?)
     }
