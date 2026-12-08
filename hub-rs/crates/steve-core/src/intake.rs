@@ -373,6 +373,7 @@ impl<'a> Tx<'a> {
                         placement_reason: candidate.placement_reason,
                         placement_why: candidate.placement_why.clone(),
                         title_fallback: candidate.title_fallback,
+                        container_only: false,
                         origin: origin.clone(),
                     };
                     let mat = self.materialize_item_in_tx(w, &spec)?;

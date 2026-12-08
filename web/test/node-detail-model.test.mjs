@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   NODE_TABS,
+  collectFleetAttentionItems,
   parseNodeTab,
   nodeHref,
   nodeActionItems,
@@ -27,15 +28,20 @@ const view = (extra = {}) => ({
   ...extra,
 })
 
-test("parseNodeTab accepts known tabs and falls back to overview; nodeHref omits overview", () => {
+test("parseNodeTab accepts 3 tabs and falls back to overview; nodeHref omits overview", () => {
+  assert.deepEqual(NODE_TABS, ["overview", "harness", "settings"])
   for (const tab of NODE_TABS) assert.equal(parseNodeTab(tab), tab)
   assert.equal(parseNodeTab(undefined), "overview")
   assert.equal(parseNodeTab(""), "overview")
+  assert.equal(parseNodeTab("work"), "overview")
+  assert.equal(parseNodeTab("access"), "overview")
+  assert.equal(parseNodeTab("version"), "overview")
+  assert.equal(parseNodeTab("diagnostics"), "overview")
   assert.equal(parseNodeTab("unknown-tab"), "overview")
   assert.equal(nodeHref("n-1"), "#/settings/mydevices/nodes/n-1")
   assert.equal(nodeHref("n-1", "overview"), "#/settings/mydevices/nodes/n-1")
   assert.equal(nodeHref("n-1", "harness"), "#/settings/mydevices/nodes/n-1/harness")
-  assert.equal(nodeHref("a/b", "diagnostics"), "#/settings/mydevices/nodes/a%2Fb/diagnostics")
+  assert.equal(nodeHref("a/b", "settings"), "#/settings/mydevices/nodes/a%2Fb/settings")
 })
 
 test("nodeActionItems surfaces offline, file access, harness auth, upgrades and waiting sessions in severity order", () => {
@@ -85,7 +91,8 @@ test("nodeActionItems surfaces offline, file access, harness auth, upgrades and 
     refreshing: false,
     error: null,
     harnesses: [
-      { id: "h1", name: "Fixture CLI", available: false, version: "1.0", adapter_version: "1.0", degraded_reason: "authentication_required", models: [], error: null, setup: null },
+      { id: "h1", name: "Fixture CLI", available: false, version: "1.0", adapter_version: "1.0", degraded_reason: "authentication_required", takeover: "managed", sessions_30d: 3, models: [], error: null, setup: null },
+      { id: "h2", name: "Unused Broken CLI", available: false, version: "1.0", adapter_version: "1.0", degraded_reason: "initialize_failed", takeover: "unmanaged", sessions_30d: 0, models: [], error: null, setup: null },
     ],
   }
   const items = nodeActionItems(v, {
@@ -97,10 +104,10 @@ test("nodeActionItems surfaces offline, file access, harness auth, upgrades and 
   assert.deepEqual(
     items.map((i) => [i.kind, i.tone, i.tab, i.command]),
     [
-      ["upgradeFailed", "bad", "version", "startUpgrade"],
-      ["fileAccess", "warn", "access", "recheckFileAccess"],
-      ["harnessAuth", "warn", "harness", "refreshHarnesses"],
-      ["sessionsWaiting", "warn", "work", "openTab"],
+      ["upgradeFailed", "bad", "settings", "startUpgrade"],
+      ["fileAccess", "warn", "settings", "recheckFileAccess"],
+      ["harnessAuth", "warn", "harness", "openTab"],
+      ["sessionsWaiting", "warn", "overview", "openTab"],
     ],
   )
   assert.equal(items[0].rolledBack, true)
@@ -137,17 +144,49 @@ test("nodeActionItems surfaces offline, file access, harness auth, upgrades and 
   assert.equal(preItems[0].kind, "upgradeFailed")
   assert.equal(preItems[0].rolledBack, false)
   assert.equal(preItems[0].failureStep, "staging")
-  const badges = nodeTabBadges(v, items, { activeSessions: 3, harnessReadyCount: 1 })
-  assert.deepEqual(badges.version, { count: 1, tone: "bad" })
-  assert.deepEqual(badges.access, { count: 1, tone: "warn" })
+  const badges = nodeTabBadges(v, items, { activeSessions: 3, harnessInUseCount: 1 })
+  assert.deepEqual(badges.settings, { count: 2, tone: "bad" })
   assert.deepEqual(badges.harness, { count: 1, tone: "warn" })
-  assert.deepEqual(badges.work, { count: 2, tone: "warn" })
-  assert.deepEqual(badges.overview, {})
+  assert.deepEqual(badges.overview, { count: 2, tone: "warn" })
+
+  // initialize_failed on a managed tool triggers both L0 item and harness tab bad count
+  const initBrokenReport = {
+    state: "reported",
+    checked_at: NOW,
+    attempted_at: NOW,
+    stale: false,
+    refreshing: false,
+    error: null,
+    harnesses: [
+      { id: "h1", name: "Fixture CLI", available: false, version: "1.0", adapter_version: "1.0", degraded_reason: "initialize_failed", takeover: "managed", sessions_30d: 1, models: [], error: "handshake failed", setup: null },
+    ],
+  }
+  const brokenItems = nodeActionItems(view(), { hubVersion: "0.2.112", harnessReport: initBrokenReport })
+  const brokenBadges = nodeTabBadges(view(), brokenItems)
+  assert.deepEqual(brokenItems.map((i) => [i.kind, i.tone]), [["harnessBroken", "bad"]])
+  assert.deepEqual(brokenBadges.harness, { count: 1, tone: "bad" })
+  const fleetBroken = collectFleetAttentionItems([view()], { hubVersion: "0.2.112", harnesses: { "n-1": initBrokenReport } })
+  assert.deepEqual(fleetBroken.map((i) => [i.node.id, i.kind, i.tone]), [["n-1", "harnessBroken", "bad"]])
 })
 
-test("nodeActionItems handles offline, upgrading, pending and revoked cleanly", () => {
-  const off = view({
+test("nodeActionItems handles offline (only when queued or exclusive bots exist), upgrading, pending and revoked cleanly", () => {
+  const offIdle = view({
     linked: false,
+    node: {
+      node_id: "n-off-idle",
+      name: "iMac",
+      fingerprint: "abcd",
+      state: "active",
+      linked: false,
+      local: false,
+      offline: { reason: "unreachable", since: NOW - 3_600_000, duration_ms: 3_600_000 },
+    },
+  })
+  assert.equal(nodeActionItems(offIdle, { hubVersion: "0.2.112" }).length, 0)
+
+  const offBusy = view({
+    linked: false,
+    queuedSessions: 1,
     node: {
       node_id: "n-off",
       name: "iMac",
@@ -158,10 +197,10 @@ test("nodeActionItems handles offline, upgrading, pending and revoked cleanly", 
       offline: { reason: "unreachable", since: NOW - 3_600_000, duration_ms: 3_600_000 },
     },
   })
-  const offItems = nodeActionItems(off, { hubVersion: "0.2.112" })
+  const offItems = nodeActionItems(offBusy, { hubVersion: "0.2.112" })
   assert.equal(offItems.length, 1)
   assert.equal(offItems[0].kind, "offline")
-  assert.equal(offItems[0].tab, "diagnostics")
+  assert.equal(offItems[0].tab, "settings")
 
   const upgrading = view({
     running: 2,
@@ -293,7 +332,7 @@ test("nodeActionItems surfaces single upgradeRequired item and suppresses harnes
   })
   assert.deepEqual(
     items.map((i) => [i.kind, i.tone, i.tab, i.command, i.from, i.version]),
-    [["upgradeRequired", "bad", "version", "startUpgrade", "0.9.0", "0.11.1"]],
+    [["upgradeRequired", "bad", "settings", "startUpgrade", "0.9.0", "0.11.1"]],
   )
   const snap = nodeDiagnosticSnapshot(stale, { hubVersion: "0.11.1", now: NOW })
   assert.equal(snap.node.link_mode, "upgrade_only")
@@ -327,7 +366,7 @@ test("nodeActionItems surfaces fileAccess for local macOS Nodes and skips non-ma
   const macItems = nodeActionItems(localMac, { hubVersion: "0.2.112" })
   assert.deepEqual(
     macItems.map((i) => [i.kind, i.tone, i.tab, i.command, i.locations]),
-    [["fileAccess", "warn", "access", "recheckFileAccess", ["documents"]]],
+    [["fileAccess", "warn", "settings", "recheckFileAccess", ["documents"]]],
   )
 
   const localLinux = view({
@@ -371,7 +410,7 @@ test("nodeActionItems surfaces fileAccess for local macOS Nodes and skips non-ma
   const unconfItems = nodeActionItems(unconfinedNode, { hubVersion: "0.2.112" })
   assert.deepEqual(
     unconfItems.map((i) => [i.kind, i.tone, i.tab, i.confinementReason]),
-    [["unconfined", "warn", "access", "bubblewrap missing"]],
+    [["unconfined", "warn", "settings", "bubblewrap missing"]],
   )
   const snapUnconf = nodeDiagnosticSnapshot(unconfinedNode, { hubVersion: "0.2.112", now: NOW })
   assert.deepEqual(snapUnconf.host.confinement, { state: "unconfined", reason: "bubblewrap missing" })
@@ -391,7 +430,16 @@ test("nodeActionItems surfaces local Node draining with owner switchUpgradeNow a
   )
   assert.deepEqual(
     shortItems.map((i) => [i.kind, i.tone, i.tab, i.command, i.running, i.local]),
-    [["upgradeRunning", "info", "version", "switchUpgradeNow", 2, true]],
+    [["upgradeRunning", "info", "settings", "switchUpgradeNow", 2, true]],
+  )
+
+  const fleetShort = collectFleetAttentionItems(
+    [baseLocal({ running: 2, from_version: "0.18.0", to_version: "0.19.0", draining_since: NOW - 15_000, switching: false })],
+    { hubVersion: "0.19.0", canSwitchLocal: true, now: NOW },
+  )
+  assert.deepEqual(
+    fleetShort.map((i) => [i.node.id, i.kind, i.tone, i.command]),
+    [["local", "upgradeRunning", "info", "switchUpgradeNow"]],
   )
 
   const longItems = nodeActionItems(
@@ -400,7 +448,7 @@ test("nodeActionItems surfaces local Node draining with owner switchUpgradeNow a
   )
   assert.deepEqual(
     longItems.map((i) => [i.kind, i.tone, i.tab, i.command]),
-    [["upgradeRunning", "warn", "version", "switchUpgradeNow"]],
+    [["upgradeRunning", "warn", "settings", "switchUpgradeNow"]],
   )
 
   const switchingItems = nodeActionItems(
@@ -409,7 +457,7 @@ test("nodeActionItems surfaces local Node draining with owner switchUpgradeNow a
   )
   assert.deepEqual(
     switchingItems.map((i) => [i.kind, i.tone, i.tab, i.command, i.running, i.switching]),
-    [["upgradeRunning", "info", "version", "openTab", 2, true]],
+    [["upgradeRunning", "info", "settings", "openTab", 2, true]],
   )
 
   const naturalSwitchingItems = nodeActionItems(
@@ -418,7 +466,7 @@ test("nodeActionItems surfaces local Node draining with owner switchUpgradeNow a
   )
   assert.deepEqual(
     naturalSwitchingItems.map((i) => [i.kind, i.tone, i.tab, i.command, i.running, i.switching]),
-    [["upgradeRunning", "info", "version", "openTab", 0, true]],
+    [["upgradeRunning", "info", "settings", "openTab", 0, true]],
   )
 
   for (const canSwitchLocal of [false, undefined]) {
@@ -428,7 +476,7 @@ test("nodeActionItems surfaces local Node draining with owner switchUpgradeNow a
     )
     assert.deepEqual(
       memberShort.map((i) => [i.kind, i.tone, i.tab, i.command]),
-      [["upgradeRunning", "info", "version", "openTab"]],
+      [["upgradeRunning", "info", "settings", "openTab"]],
     )
 
     const memberLong = nodeActionItems(
@@ -437,7 +485,7 @@ test("nodeActionItems surfaces local Node draining with owner switchUpgradeNow a
     )
     assert.deepEqual(
       memberLong.map((i) => [i.kind, i.tone, i.tab, i.command]),
-      [["upgradeRunning", "warn", "version", "openTab"]],
+      [["upgradeRunning", "warn", "settings", "openTab"]],
     )
   }
 })

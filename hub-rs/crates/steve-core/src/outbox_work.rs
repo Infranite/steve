@@ -13,7 +13,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use steve_store::outbox::{ConsumeError, Consumer, Event, Since};
-use steve_work_api::{ITEM_LIFECYCLE, ITEM_LIFECYCLE_V, ItemLifecycle};
+use steve_work_api::ITEM_LIFECYCLE_V;
+pub use steve_work_api::{ITEM_LIFECYCLE, ItemLifecycle};
 
 use crate::{Core, Released};
 

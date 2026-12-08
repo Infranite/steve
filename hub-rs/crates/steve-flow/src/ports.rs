@@ -41,6 +41,35 @@ pub struct ItemRequest {
     pub run_id: String,
 }
 
+/// Request to atomically create/reopen a daily digest parent and create a child batch item (#1202).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestBatchRequest {
+    pub ws: String,
+    pub flow_id: String,
+    pub flow_run_id: String,
+    pub schedule_name: String,
+    pub local_day: String,
+    pub mm_dd: String,
+    pub what: String,
+    pub planned: String,
+    pub last: String,
+    pub bot: String,
+    pub project: Option<String>,
+    pub tag_ids: Vec<String>,
+    pub requester: Option<String>,
+    pub propose: bool,
+    pub accept_auto: bool,
+    pub now: i64,
+}
+
+/// Outcome returned by [`Core::create_digest_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestBatchCreated {
+    pub parent_item_id: String,
+    pub child_item_id: String,
+    pub batch_no: i64,
+}
+
 /// An inferred item candidate produced by an event/channel/mail/GitHub path that must pass
 /// through `steve-core`'s intake gate ([`Core::submit_item_candidate`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +128,13 @@ pub trait Core: Send + Sync {
     async fn resume_item(&self, ws: &str, item_id: &str) -> Result<(), String>;
     /// The `/汇报` text (`digestText`).
     async fn digest_text(&self, ws: &str) -> Result<String, String>;
+    /// Atomically ensure/reopen today's daily digest parent and create a child batch (#1202).
+    async fn create_digest_batch(
+        &self,
+        _req: DigestBatchRequest,
+    ) -> Result<DigestBatchCreated, String> {
+        Err("digest batch creation not wired".into())
+    }
     /// Whether a schedule's item could run at all: its principal (`requester` while a member,
     /// else the workspace's service principal) with `bot` (its harness installed, ready and
     /// signed in on a Node). Synchronous, in the caller's read or write scope, and

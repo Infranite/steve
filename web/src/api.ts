@@ -20,11 +20,13 @@ import type {
   ItemWorkflowResponse,
   LocalNodeUpdating,
   MissingCommandDiagnostic,
+  NodeDispatchEligibilityView,
   NodeHarnessRefreshResponse,
   NodeHarnessReportView,
   NodeHarnessesResponse,
   NodeHarnessView,
   NodeLinkMode,
+  NodeMaintenanceLogResponse,
   NodeOffline,
   NodePolicyChange,
   NodePolicyKey,
@@ -43,6 +45,8 @@ import type {
   Reason,
   ReasoningEffort,
   ResumeCapability,
+  SetNodeBotBinding,
+  SetNodeHarnessState,
   SubagentCapability,
   UpgradeCapability,
   UsageAttribution,
@@ -106,7 +110,10 @@ export type RItemDetail = { id: string; source?: [string, string]; cwd?: string 
   /** the user's notes on the outputs, drafts and sent (ST-38) */
   annotations?: RAnnotation[]
   /** the item came from the main conversation (thread-routing §5): whether it reports back there */
-  thread?: { follow: boolean; origin_msg: string } | null }
+  thread?: { follow: boolean; origin_msg: string } | null
+  origin_view?: import("@/gen").ItemOriginView | null
+  digest_rollup?: import("@/gen").DigestRollup | null
+  digest_batch?: import("@/gen").DigestBatchSummary | null }
 /** a message waiting for the session's next turn */
 export type RQueued = { id: string; session_id?: string; text: string; via: string; created: number; files?: RFile[] }
 export type SendNowResult = { result: "interrupted" | "sent" | "waiting"; reason?: string }
@@ -174,7 +181,8 @@ export type RNodeRemovalRun = { operation_id: string; phase: string; error?: str
 /** whether the Hub can ask a Node to remove itself from its machine (`reason`: ok | offline | manual | unknown | local |
  * unpaired), its latest removal, and the command to run on its machine instead */
 export type RNodeRemoval = { reason: string; latest?: RNodeRemovalRun | null; command: string; grace_secs?: number }
-export type RNode = { node_id: string; name: string; fingerprint: string; state: "pending" | "active" | "paused" | "revoked"; linked: boolean; local: boolean; link_mode?: NodeLinkMode; protocol?: number | null; protocol_older?: NodeProtocolOlder | null; node_version?: string | null; hub_version?: string | null; local_updating?: RLocalNodeUpdating | null; last_seen?: number | null; offline?: NodeOffline | null; link_error?: { at: number; error: string }; max_sessions?: number; running?: number; waiting?: number; owner_context?: boolean | null; upgrade?: RNodeUpgrade; removal?: RNodeRemoval; link?: RNodeLink | null; host?: RNodeHost | null }
+export type RNodeBoundBot = { id: string; name: string; harness: string; model?: string | null }
+export type RNode = { node_id: string; name: string; fingerprint: string; state: "pending" | "active" | "paused" | "revoked"; linked: boolean; local: boolean; link_mode?: NodeLinkMode; protocol?: number | null; protocol_older?: NodeProtocolOlder | null; node_version?: string | null; hub_version?: string | null; local_updating?: RLocalNodeUpdating | null; last_seen?: number | null; offline?: NodeOffline | null; link_error?: { at: number; error: string }; max_sessions?: number; running?: number; waiting?: number; owner_context?: boolean | null; upgrade?: RNodeUpgrade; removal?: RNodeRemoval; link?: RNodeLink | null; host?: RNodeHost | null; auto_archived?: boolean; sessions_30d?: number; queued_sessions?: number; exclusive_bot_count?: number; bound_bots?: RNodeBoundBot[] }
 /** A Node's latest sample and day of vitals. Network rates are bytes per second. */
 export type RVitals = import("./gen/NodeVitalsDay").NodeVitalsDay
 export type RPairing = { code: string; expires: number; pin: string | null; hub_id: string }
@@ -589,7 +597,7 @@ export const api = {
   addHarness: (p: AddHarnessInput) => post<{ saved: boolean; restart: boolean }>("/system/harnesses", p),
   removeHarness: (id: string) => del<{ removed: boolean; restart: boolean }>("/system/harnesses/" + encodeURIComponent(id)), patchDevice: (id: string, p: { revision: number; name?: string; status?: string; max_sessions?: number }) => modReq<{ device: RDevice }>("PATCH", "/devices/" + encodeURIComponent(id), p, AbortSignal.timeout(30_000)),
   /** `off`: this Hub does not listen for remote Nodes (STEVE_NODE_LISTEN=0, or a read-only copy) */
-  nodes: () => get<{ nodes: RNode[]; off?: boolean; hub_version?: string }>("/nodes"),
+  nodes: (includeArchived = false) => get<{ nodes: RNode[]; off?: boolean; hub_version?: string; archived_count?: number }>("/nodes" + (includeArchived === true ? "?include_archived=1" : "")),
   adminNodes: () => get<AdminNodesResponse>("/admin/nodes"),
   adminNodeAction: (id: string, action: AdminNodeAction) =>
     post<{ ok: boolean }>(`/admin/nodes/${encodeURIComponent(id)}/${action}`, {}),
@@ -597,6 +605,19 @@ export const api = {
   refreshNodeHarnesses: (id: string) => get<NodeHarnessRefreshResponse>(`/node-harnesses/${encodeURIComponent(id)}?fresh=1`),
   installNodeHarness: (node: string, harness: string) =>
     post<InstallNodeHarnessResponse>(`/node-harnesses/${encodeURIComponent(node)}/${encodeURIComponent(harness)}/install`, {}),
+  setNodeHarnessState: (node: string, harness: string, body: SetNodeHarnessState) =>
+    put<{ ok: boolean }>(`/node-harnesses/${encodeURIComponent(node)}/${encodeURIComponent(harness)}/state`, body),
+  nodeDispatch: (id: string) =>
+    get<NodeDispatchEligibilityView>(`/nodes/${encodeURIComponent(id)}/dispatch`),
+  setNodeBotBinding: (id: string, botId: string, body: SetNodeBotBinding) =>
+    put<NodeDispatchEligibilityView>(`/nodes/${encodeURIComponent(id)}/bots/${encodeURIComponent(botId)}`, body),
+  nodeMaintenanceLog: (nodeId?: string, limit = 50) => {
+    const q = new URLSearchParams()
+    if (nodeId) q.set("node_id", nodeId)
+    if (limit > 0) q.set("limit", String(limit))
+    const qs = q.toString()
+    return get<NodeMaintenanceLogResponse>("/nodes/maintenance-log" + (qs ? `?${qs}` : ""))
+  },
   createPairing: () => post<RPairing>("/nodes/pairings"),
   vitals: () => get<import("./gen/VitalsResponse").VitalsResponse>("/vitals"),
   nodeTags: () => get<{ tags: Record<string, string[]> }>("/node-tags"),

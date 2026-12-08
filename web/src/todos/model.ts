@@ -4,6 +4,8 @@
  * Days are the browser's local days. A day-only deadline (`due_date`) is a local date the Hub keeps as written; a
  * deadline with a time (`due`) is a moment, shown in the browser's time zone. */
 
+import type { InferredTodoKind } from "../gen/InferredTodoKind.ts"
+
 export type TodoState = "open" | "done" | "dropped" | "handed"
 /** a goal's progress as the Hub counts it: `pct` is null when nothing counts (not split yet, or all dropped) */
 export type Progress = { done: number; open: number; dropped: number; total: number; pct: number | null }
@@ -12,6 +14,7 @@ export type Todo = {
   matter: { id: string; title: string | null } | null
   due: number | null; due_quote: string | null; due_kind: "time" | "date" | null; due_date: string | null
   source: "steve" | "you" | "agent"; writer: string; created: number; updated: number; closed: number | null
+  inferred_kind?: InferredTodoKind | null
   kind: "todo" | "goal"; parent: { id: string; text: string | null } | null; target_date: string | null
   remind_at: number | null; snooze_until: number | null; block_event: string | null
   pri: number; star: boolean; recur: string | null; progress: Progress | null

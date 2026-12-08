@@ -11,7 +11,17 @@ const compiled = ts.transpileModule(src, {
 
 const mod = {}
 runInNewContext(compiled, { exports: mod })
-const { MAX_ITEM_HIERARCHY_DEPTH, buildItemHierarchy, isWorkflowChildItem, parentSubscriptionId } = mod
+const {
+  MAX_ITEM_HIERARCHY_DEPTH,
+  buildItemHierarchy,
+  excludeFoldedDigestChildren,
+  groupHierarchyByStatus,
+  isDigestBatchItem,
+  isDigestParentItem,
+  isFoldedDigestChild,
+  isWorkflowChildItem,
+  parentSubscriptionId,
+} = mod
 
 const makeItem = (id, parentId = null, src = ["", "chat"]) => ({
   id,
@@ -197,4 +207,66 @@ test("ViewTable entity subscription wakes on late parent arrival and rename whil
   assert.equal(table.viewOf("item", "ST-244"), childView)
 
   unsub()
+})
+
+test("groupHierarchyByStatus folds cross-status digest batch children under collapsed-by-default parent", () => {
+  const parent = { ...makeItem("ST-500", null, ["整理", "digest_parent"]), st: "run" }
+  const batch1 = { ...makeItem("ST-501", "ST-500", ["整理批次", "digest_batch"]), st: "done" }
+  const batch2 = { ...makeItem("ST-502", "ST-500", ["整理批次", "digest_batch"]), st: "fail" }
+  const batch3 = { ...makeItem("ST-503", "ST-500", ["整理批次", "digest_batch"]), st: "run" }
+  const standalone = { ...makeItem("ST-504", null, ["chat", "chat"]), st: "done" }
+  const items = [parent, batch1, batch2, batch3, standalone]
+
+  assert.equal(isDigestParentItem(parent), true)
+  assert.equal(isDigestBatchItem(batch1), true)
+  assert.equal(isFoldedDigestChild(batch1, new Map([["ST-500", parent]])), true)
+  assert.deepEqual(
+    excludeFoldedDigestChildren(items).map((x) => x.id),
+    ["ST-500", "ST-504"],
+  )
+
+  const collapsedBuckets = groupHierarchyByStatus(items, new Set(), new Set(), (x) => x.st)
+  assert.deepEqual(
+    structuredClone((collapsedBuckets.get("run") ?? []).map((tree) => tree.map((r) => [r.id, r.collapsed, r.descendantCount]))),
+    [[["ST-500", true, 3]]],
+  )
+  assert.deepEqual(
+    structuredClone((collapsedBuckets.get("done") ?? []).map((tree) => tree.map((r) => r.id))),
+    [["ST-504"]],
+  )
+  assert.equal(collapsedBuckets.has("fail"), false, "failed digest batch stays folded under active parent")
+
+  const expandedBuckets = groupHierarchyByStatus(items, new Set(), new Set(["ST-500"]), (x) => x.st)
+  assert.deepEqual(
+    structuredClone((expandedBuckets.get("run") ?? []).map((tree) => tree.map((r) => [r.id, r.depth, r.collapsed]))),
+    [
+      [
+        ["ST-500", 0, false],
+        ["ST-501", 1, false],
+        ["ST-502", 1, false],
+        ["ST-503", 1, false],
+      ],
+    ],
+  )
+})
+
+test("groupHierarchyByStatus keeps non-digest cross-status workflow children in their own status buckets", () => {
+  const wfParent = { ...makeItem("ST-240", null, ["workflow", "script"]), st: "run" }
+  const wfRunChild = { ...makeItem("ST-242", "ST-240", ["workflow", "script"]), st: "run" }
+  const wfPauseChild = { ...makeItem("ST-243", "ST-240", ["workflow", "script"]), st: "pause" }
+
+  const buckets = groupHierarchyByStatus([wfParent, wfRunChild, wfPauseChild], new Set(), new Set(), (x) => x.st)
+  assert.deepEqual(
+    structuredClone((buckets.get("run") ?? []).map((tree) => tree.map((r) => [r.id, r.depth, r.descendantCount]))),
+    [
+      [
+        ["ST-240", 0, 1],
+        ["ST-242", 1, 0],
+      ],
+    ],
+  )
+  assert.deepEqual(
+    structuredClone((buckets.get("pause") ?? []).map((tree) => tree.map((r) => [r.id, r.depth, r.descendantCount]))),
+    [[["ST-243", 0, 0]]],
+  )
 })

@@ -28,6 +28,7 @@ pub use item_delivery::{
     PullProof,
 };
 pub mod attention;
+pub mod auto_output;
 pub mod automation;
 pub mod autonomy;
 pub mod backup;
@@ -49,6 +50,7 @@ pub mod knowledge;
 pub mod orchestration;
 pub mod people;
 pub mod placement;
+pub mod profile;
 pub mod projects;
 pub mod raw;
 pub mod routes;
@@ -60,6 +62,12 @@ pub mod view;
 pub mod wait;
 pub mod work;
 
+pub use auto_output::{
+    AskKind, AudienceKind, AutoOutput, AutoOutputSeverity, DigestBatchSummary, DigestInputConv,
+    DigestRollup, DigestRollupAuditChange, DigestRollupChild, DigestRollupExposure,
+    DigestRollupNeedsOwner, DigestRollupProgress, DigestRollupRecorded, InferredTodoKind,
+    ItemOriginView, ProducerKind,
+};
 pub use error::{
     ALL_REASONS, Code, Error, HttpErrorBody, NOW_MAX_ATTEMPTS, Param, Params, Reason, ReasonCode,
     ReasonDef, ReasonSet, Retry,
@@ -150,6 +158,7 @@ pub use people::{
     AvatarRef, MemberIdentity, MergePartyCard, MergeProposalReason, PartyMergePrompt, PeopleEvent,
     TimezoneSource, UserTimezone,
 };
+pub use profile::*;
 pub use stats::StatsEvent;
 pub use vault::{VaultEvent, VaultReason};
 pub use work::{

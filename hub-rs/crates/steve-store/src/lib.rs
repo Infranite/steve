@@ -30,6 +30,8 @@ pub mod compact;
 mod contract;
 pub use contract::approval;
 pub use contract::audit as audit_repo;
+pub use contract::auto_outputs;
+pub use contract::auto_outputs::{AutoOutputError, NewAutoOutput};
 pub use contract::backup_policy;
 pub use contract::channel_feed;
 pub use contract::channel_messages as channel_message_repo;
@@ -96,6 +98,7 @@ pub use contract::node_environment;
 pub use contract::node_sessions;
 pub use contract::node_turns;
 pub use contract::operations::{self as operation_repo, ItemOperation};
+pub use contract::profile;
 pub use contract::read_models::{
     AttentionReads, FeedReads, ItemEventFields, ItemHead, ItemReads, NotificationPolicies,
     QuietPolicy, TimelineRows, TimezoneSettings,

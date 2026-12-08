@@ -25,6 +25,7 @@ import {
 } from "lucide-react"
 import { dateForName, hmIn, resolveTodayTz } from "@/calendar/model"
 import { HarnessMark } from "@/components/harness-mark"
+import { inferredTodoBadgeLabel } from "@/digest/digest-rollup-card"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { openDecisions, sessionViews } from "@/data/sync"
@@ -99,12 +100,17 @@ function SourceBadge({ row }: { row: ChatTodoRow }) {
       </span>
     )
   }
-  const Icon = SOURCE_ICON[row.sourceKind]
-  const label = row.sourceLabel || t(`pages:chatTodos.source.${row.sourceKind}`)
+  const Icon = SOURCE_ICON[row.sourceKind] ?? MessagesSquareIcon
+  const inferred =
+    row.group === "todo" && row.todo && row.todo.source !== "you"
+      ? inferredTodoBadgeLabel(t, row.todo.inferred_kind, row.todo.source)
+      : null
+  const rawLabel = row.sourceLabel || t(`pages:chatTodos.source.${row.sourceKind}`)
+  const label = inferred ? `${inferred} · ${rawLabel}` : rawLabel
   return (
     <span className="inline-flex min-w-0 shrink-0 items-center gap-1" data-chat-todo-source={row.sourceKind}>
       <Icon className="size-3 shrink-0 text-tertiary" strokeWidth={1.75} aria-hidden />
-      <span className="max-w-[7.5rem] truncate">{label}</span>
+      <span className="max-w-[9rem] truncate">{label}</span>
     </span>
   )
 }
@@ -291,7 +297,7 @@ export function TodayCompactPointer({
                 >
                   {compactTimeLabel(row.time, t)}
                 </span>
-                <span className="min-w-0 truncate type-callout font-medium text-foreground">
+                <span className="min-w-0 flex-1 truncate type-callout font-medium text-foreground">
                   {row.title}
                 </span>
               </span>

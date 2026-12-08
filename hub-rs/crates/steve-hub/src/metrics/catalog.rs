@@ -110,6 +110,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Session ACP permission requests received by Steve, by resolver and ingress outcome.",
     ),
+    MetricSpec::counter(
+        "steve_auto_output_total",
+        Count,
+        "Typed automated outputs persisted into auto_outputs. Labels: producer, audience, ask, severity.",
+    ),
     MetricSpec::gauge(
         "steve_attention_rows",
         Count,
@@ -722,6 +727,32 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Delivery flow-back follow-up OFFER extraction outcomes. Label: outcome (generated, empty, duplicate, stale, already, failed).",
     ),
+    MetricSpec::histogram(
+        "steve_digest_batch_packets_per_run",
+        Count,
+        Buckets::Count,
+        "Packets claimed per scheduled digest batch run.",
+    ),
+    MetricSpec::counter(
+        "steve_digest_batch_packets_total",
+        Count,
+        "Packets claimed or finalized inside digest batch runs. Label: kind (leased, done, failed).",
+    ),
+    MetricSpec::counter(
+        "steve_digest_batches_total",
+        Count,
+        "Digest batch lifecycle transitions. Label: outcome (started, completed, failed, cancelled, other).",
+    ),
+    MetricSpec::counter(
+        "steve_digest_bind_rejected_total",
+        Count,
+        "Digest Bot binding rejections. Label: reason (outside_team).",
+    ),
+    MetricSpec::counter(
+        "steve_digest_parent_summary_updates_total",
+        Count,
+        "Recomputations of daily digest parent summary progress. Label: trigger (batch_started, batch_lease, batch_closed, packet_finish, packet_failed, chunk).",
+    ),
     MetricSpec::counter(
         "steve_dispatch_invalid_choice_total",
         Count,
@@ -998,6 +1029,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Owner-initiated harness adapter installations routed to Nodes. Label: outcome (accepted, rejected).",
     ),
     MetricSpec::counter(
+        "steve_hub_harness_state_changes_total",
+        Count,
+        "Owner updates to per-Node harness takeover overrides. Label: state (enabled, disabled, auto).",
+    ),
+    MetricSpec::counter(
         "steve_hub_harness_upgrades_total",
         Count,
         "Harness upgrades finished on Nodes. Labels: trigger (manual, auto), outcome (succeeded, failed).",
@@ -1011,6 +1047,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_hub_node_cancel_upgrade_dispatched_total",
         Count,
         "Follow-up immediate cancel commands queued after an in-flight after_prompt cancel settled.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_dispatch_bindings_total",
+        Count,
+        "Per-Node Bot dispatch binding toggles. Label: outcome (bound, unbound).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_maintenance_log_reads_total",
+        Count,
+        "Owner reads of the merged Node maintenance log. Label: outcome (ok, forbidden, error).",
     ),
     MetricSpec::counter(
         "steve_hub_node_policy_requests_total",
@@ -1961,6 +2007,28 @@ pub(super) const METRICS: &[MetricSpec] = &[
     ),
     MetricSpec::gauge("steve_process_threads", Count, "Threads."),
     MetricSpec::histogram(
+        "steve_profile_facts_compute_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of deterministic per-member private profile fact computation.",
+    ),
+    MetricSpec::counter(
+        "steve_profile_field_updates_total",
+        Count,
+        "Private profile field updates across sync, compute, synthesis, and owner edits. Labels: class (deterministic, computed, synthesized, derived, owner_written), writer (directory_sync, compute_job, synthesis, owner).",
+    ),
+    MetricSpec::histogram(
+        "steve_profile_header_chars",
+        Count,
+        Buckets::Count,
+        "Character length of the deterministic owner profile header injected into Bot prompts.",
+    ),
+    MetricSpec::counter(
+        "steve_profile_owner_overrides_total",
+        Count,
+        "Owner-explicit overrides written over deterministic or computed private profile fields.",
+    ),
+    MetricSpec::histogram(
         "steve_project_access_check_seconds",
         Seconds,
         Buckets::Default,
@@ -2283,6 +2351,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_todo_closed_total",
         Count,
         "Personal todos transitioned to done or dropped. Labels: by (you, agent), state (done, dropped).",
+    ),
+    MetricSpec::counter(
+        "steve_todo_created_total",
+        Count,
+        "Todos created via Steve digest/owner paths. Labels: origin, source_kind.",
     ),
     MetricSpec::counter(
         "steve_todo_inferred_removed_total",
