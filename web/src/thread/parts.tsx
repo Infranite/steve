@@ -462,6 +462,7 @@ function OfferItemNotice({
 
 /** "要我改吗？ [执行 Bot] [执行节点] [做成事项：…] [不用]" under an answer, single or multi-card batch. */
 export function OfferLine({ m }: { m: Msg }) {
+  const t = useT()
   const offers = m.offers ?? []
   if (!offers.length) return null
   const thread = threadMessages()
@@ -470,16 +471,33 @@ export function OfferLine({ m }: { m: Msg }) {
   const taken = offers.filter((o) =>
     o.state === "taken" && o.item && !(offers.length > 1 && hasThreadCardFor(o.item)),
   )
+  const parked = offers.filter((o) => o.state === "parked")
   const open = offers.filter((o) => o.state === "open")
   const takenLinks = taken.map((o) => (
     <div key={o.id}>
       {thread.some((x) => x.card?.item === o.item) ? <CardLink id={o.item!} from={m.id} /> : <ItemRef id={o.item!} />}
     </div>
   ))
-  if (!open.length) return takenLinks.length ? <>{takenLinks}</> : null
+  const parkedLinks = parked.map((o) => (
+    <div
+      key={`parked-${o.id}`}
+      className="mt-2 flex flex-wrap items-center gap-2 type-footnote text-muted-foreground"
+      data-offer-parked={o.id}
+    >
+      <span>{t("thread:offer.parked", { title: o.title })}</span>
+      <a
+        href={o.proposal_id ? `#/proposals/${encodeURIComponent(o.proposal_id)}` : "#/proposals"}
+        className="text-blue hover:underline"
+      >
+        {t("thread:offer.parkedOpen")}
+      </a>
+    </div>
+  ))
+  if (!open.length) return (takenLinks.length || parkedLinks.length) ? <>{takenLinks}{parkedLinks}</> : null
   return (
     <>
       {takenLinks}
+      {parkedLinks}
       <OpenOffers m={m} offers={open} allOffers={offers} />
     </>
   )
@@ -535,6 +553,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
     const missingProject = needsOfferProject(o, d)
     const pickerId = m.id ?? o.id
     const takeOne = () => runAction({ take: true, offer_id: o.id, ...buildOfferOverride(o, d, enabledBots) })
+    const parkOne = () => runAction({ take: false, park: true, offer_id: o.id })
     const dismissOne = () => runAction({ take: false, offer_id: o.id })
     return (
       <div className="mt-3 flex min-w-0 flex-col gap-1.5 anim-in" data-offer={m.id}>
@@ -552,6 +571,9 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
             onPatch={(patch) => updateDraft(o, patch)} />
           <Button size="sm" variant="outline" className="max-w-full rounded-full" disabled={busy || blocked || missingProject} onClick={() => void takeOne()} data-offer-take>
             <span className="truncate">{t("thread:offer.take", { title: o.title })}</span>
+          </Button>
+          <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void parkOne()} data-offer-park>
+            {t("thread:offer.park")}
           </Button>
           <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void dismissOne()} data-offer-dismiss>
             {t("thread:offer.dismiss")}
@@ -623,6 +645,11 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
       take: true,
       items: independent.map((o) => ({ offer_id: o.id, ...buildOfferOverride(o, draftOf(o), enabledBots) })),
     })
+    const parkAll = () => runAction(
+      groups.length > 0
+        ? { take: false, park: true, items: independent.map((o) => ({ offer_id: o.id })) }
+        : { take: false, park: true },
+    )
     const dismissAll = () => runAction(
       groups.length > 0
         ? { take: false, items: independent.map((o) => ({ offer_id: o.id })) }
@@ -643,6 +670,9 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
             <div className="flex flex-wrap items-center gap-1.5">
               <Button size="sm" variant="outline" className="rounded-full" disabled={busy || anyBlocked} onClick={() => void takeAll()} data-offer-take-all>
                 {t("thread:offer.takeAll")}
+              </Button>
+              <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void parkAll()} data-offer-park-all>
+                {t("thread:offer.parkAll")}
               </Button>
               <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void dismissAll()} data-offer-dismiss-all>
                 {t("thread:offer.dismissAll")}
@@ -667,6 +697,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
             const missingProject = needsOfferProject(o, d)
             const pickerId = `${m.id}:${o.id}`
             const takeSingle = () => runAction({ take: true, offer_id: o.id, ...buildOfferOverride(o, d, enabledBots) })
+            const parkSingle = () => runAction({ take: false, park: true, offer_id: o.id })
             const dismissSingle = () => runAction({ take: false, offer_id: o.id })
             return (
               <li key={o.id} data-offer-item={o.id} className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-border/60 bg-background/80 p-2.5">
@@ -693,6 +724,11 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
                       title={openDeps.length > 0 ? t("thread:offer.waitDepsHint") : undefined}
                       onClick={() => void takeSingle()} data-offer-take={o.id}>
                       {t("thread:offer.takeOne")}
+                    </Button>
+                    <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy}
+                      aria-label={t("thread:offer.parkOneLabel", { title: o.title })}
+                      onClick={() => void parkSingle()} data-offer-park={o.id}>
+                      {t("thread:offer.park")}
                     </Button>
                     <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy}
                       aria-label={t("thread:offer.dismissOneLabel", { title: o.title })}

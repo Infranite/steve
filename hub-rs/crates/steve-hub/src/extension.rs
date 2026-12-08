@@ -560,8 +560,9 @@ impl EventCapability {
             "space" | "space_cleanup" | "chan_message" | "channel" | "persona" | "connection" => {
                 Ok(Self::Channels)
             }
-            "item" | "decision" | "session" | "event" | "message" | "steve.thinking"
-            | "steve.draft" | "steve.tool" | "steve.progress" | "workflow.run" => Ok(Self::Work),
+            "item" | "proposal" | "decision" | "session" | "event" | "message"
+            | "steve.thinking" | "steve.draft" | "steve.tool" | "steve.progress"
+            | "workflow.run" => Ok(Self::Work),
             "bot" | "project" | "tag" | "workspace" | "settings" | "mm" | "changeset" => {
                 Ok(Self::Config)
             }

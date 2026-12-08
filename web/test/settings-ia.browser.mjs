@@ -601,6 +601,9 @@ function makeMocks({ owner = true, updateOwner = owner, wsRole = owner ? "owner"
     if (p === "/api/channels") return json({ accounts: [] })
     if (p === "/api/spaces" || p === "/api/personas") return json([])
     if (p === "/api/todos") return json({ todos: [] })
+    if (p === "/api/proposals/settings") return json({ weekly_cap_mode: "limit", weekly_cap_limit: 35, weekly_digest_enabled: true, auto_archive_days: 90, repetition_wake_threshold: 3, revision: 1, updated_by: "owner", updated_at: NOW })
+    if (p === "/api/proposals/filter-rules") return json({ rules: [] })
+    if (p === "/api/proposals/audit") return json({ logs: [] })
     if (p === "/api/calendar/events") return json({ events: [] })
     if (p.startsWith("/api/stats/summary")) return json({ agents: { turns: 0, tools: 0 }, throughput: { done: 0, wip: 0 }, quality: { first_pass: 0, first_pass_n: 0 }, time: { lead: { avg: null, p50: null } }, per_item: { est_avg: null }, spend: { est: 0 }, usage: { hit_rate: 0, total: 0 } })
     if (p.startsWith("/api/bots/") && m === "PATCH") {
@@ -696,7 +699,7 @@ try {
       )
       assert.deepEqual(groups, [
         ["mine", ["profile", "general", "notify", "look", "myconn", "mydevices"]],
-        ["workspace", ["workspace", "permissions", "items", "tags", "models", "connections", "caps", "vault", "retention", "audit"]],
+        ["workspace", ["workspace", "permissions", "items", "proposals", "tags", "models", "connections", "caps", "vault", "retention", "audit"]],
         ["hub", ["devices", "health", "plugins", "storage"]],
         ["end", ["about"]],
       ])
@@ -1097,7 +1100,7 @@ try {
       // A3 Item #2: non-Hub-admin never sees About blue update dot even when update.owner === false is present
       assert.equal(await page.locator('[data-settings-sidebar] [data-settings-update-dot]').count(), 0, "member hides About update dot when update.owner=false")
       const ids = await page.locator("[data-settings-sidebar] [data-settings-cat]").evaluateAll((els) => els.map((e) => e.getAttribute("data-settings-cat")))
-      assert.equal(ids.length, 16)
+      assert.equal(ids.length, 17)
       for (const hidden of ["audit", "devices", "health", "plugins", "storage"]) {
         assert.equal(ids.includes(hidden), false, `non-admin must not see ${hidden}`)
       }

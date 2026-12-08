@@ -49,6 +49,7 @@ pub(super) const READ_ONLY: &[&str] = &[
     steve_calendar::tools::SEARCH,
     steve_calendar::tools::GET,
     steve_calendar::tools::FIND_TIME,
+    "steve_proposals_search",
 ];
 
 /// The most a tool's text may take once JSON-escaped: its answer to a Node goes in one frame

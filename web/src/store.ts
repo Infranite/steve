@@ -950,7 +950,7 @@ export async function loadItem(id: string, force = false) {
 }
 /* The module SSE types (steve-modules `sse::MODULE_TYPES`, plus `kb`): ids only, scoped to the workspace; the module
  * pages refetch what they show. */
-export const MODULE_EVENTS = ["party", "mm", "changeset", "account", "account_config", "steward", "connection", "vault", "vault_config", "signal", "flow", "run", "space", "space_cleanup", "chan_message", "persona", "digest", "channel", "gh", "gh_config", "mail", "mail_config", "calendar", "kb", "approval_policy", "delegated_approval_policy", "stats"] as const
+export const MODULE_EVENTS = ["party", "mm", "changeset", "account", "account_config", "steward", "connection", "vault", "vault_config", "signal", "flow", "run", "space", "space_cleanup", "chan_message", "persona", "digest", "channel", "gh", "gh_config", "mail", "mail_config", "calendar", "kb", "approval_policy", "delegated_approval_policy", "stats", "proposal"] as const
 export type ModuleEvent = Extract<HubEvent, { type: (typeof MODULE_EVENTS)[number] }> | { type: "resync"; id: string }
 const moduleTypes = new Set<string>(MODULE_EVENTS)
 /** every stream event, for pages that keep their own data (contacts, knowledge, accounts, vault, signals, flows, GitHub …) */
@@ -1446,7 +1446,14 @@ export async function takeOffer(
   if (!m.id) return
   try {
     const r = await api.offer(m.id, body)
-    if (r.items && r.items.length > 1) {
+    if (r.proposal_ids && r.proposal_ids.length > 0) {
+      const targetIds = new Set(body.items?.map((x) => x.offer_id) ?? (body.offer_id ? [body.offer_id] : []))
+      const parkedTitle =
+        m.offers?.find((o) => targetIds.has(o.id))?.title ??
+        m.offers?.[0]?.title ??
+        `${r.proposal_ids.length}`
+      toast(t("thread:offer.parked", { title: parkedTitle }))
+    } else if (r.items && r.items.length > 1) {
       toast(t("core:toast.madeItems", { count: r.items.length, ids: r.items.map((x) => x.id).join(", ") }))
     } else if (r.item) {
       toast(t("core:toast.madeItem", { id: r.item.id }))

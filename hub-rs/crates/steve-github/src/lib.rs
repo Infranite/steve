@@ -100,6 +100,7 @@ pub mod mcp;
 pub mod panel;
 pub mod poll;
 pub mod prompt;
+pub mod proposals;
 pub mod push;
 pub mod repos;
 pub mod resolve;

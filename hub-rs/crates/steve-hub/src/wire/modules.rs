@@ -88,6 +88,80 @@ impl steve_flow::Core for FlowCore {
     async fn create_item(&self, req: steve_flow::ItemRequest) -> Result<String, String> {
         let c = self.core.clone();
         blocking(move || {
+            if req.propose {
+                let ws = req.ws;
+                let trimmed = req.title.trim();
+                let title = if trimmed.is_empty() {
+                    req.goal
+                        .lines()
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Flow proposal")
+                        .to_owned()
+                } else {
+                    trimmed.to_owned()
+                };
+                let now = crate::api::misc::now_ms();
+                let res = c
+                    .store()
+                    .store()
+                    .write(|w| {
+                        steve_store::proposals::ingest_proposal(
+                            w,
+                            &ws,
+                            "steve",
+                            &steve_types::CreateProposalRequest {
+                                title,
+                                source_kind: steve_types::ProposalSourceKind::Flow,
+                                source_quote: req.goal.clone(),
+                                source_link: format!("#/flows/runs/{}", req.run_id),
+                                source_thread_key: Some(format!("flow:{}", req.run_id)),
+                                source_external_ref: Some(format!("flow_run:{}", req.run_id)),
+                                project_id: req.project.map(steve_types::ProjectId::from),
+                                project_assign_mode: None,
+                                tags: req.tag_ids,
+                                suggested_tag: None,
+                                proposer_party_id: req
+                                    .requester
+                                    .clone()
+                                    .map(steve_types::PartyId::from),
+                                proposer_name: req.requester.unwrap_or_else(|| "Flow".to_owned()),
+                                beneficiary_party_id: None,
+                                beneficiary_name: String::new(),
+                                owner_party_id: None,
+                                owner_name: String::new(),
+                                conclusion: req.goal,
+                                known_context: format!("flow_source: {}", req.source.0),
+                                options: Vec::new(),
+                                recommendation: String::new(),
+                                why_parked: "flow_propose".to_owned(),
+                                capability_kind: None,
+                                capability_hint: String::new(),
+                                capability_connect_target: None,
+                                wake_kind: None,
+                                wake_at: None,
+                                wake_lead_ms: None,
+                                wake_condition_label: String::new(),
+                                wake_target_ref: None,
+                                link_reason: String::new(),
+                                related_item_id: None,
+                                related_proposal_id: None,
+                                origin_offer_message_id: None,
+                                origin_offer_id: None,
+                                is_auto: true,
+                                is_maintenance: false,
+                                maintenance_reason: String::new(),
+                            },
+                            now,
+                        )
+                    })
+                    .map_err(|e| e.to_string())?;
+                return Ok(res
+                    .proposal
+                    .map(|p| p.id.as_str().to_owned())
+                    .unwrap_or(res.audit.id));
+            }
             let item = c
                 .create_item(steve_core::CreateItem {
                     ws: req.ws,

@@ -38,6 +38,7 @@ id!(UserId);
 id!(ItemId);
 id!(SessionId);
 id!(DecisionId);
+id!(ProposalId);
 id!(MessageId);
 id!(BotId);
 id!(ProjectId);

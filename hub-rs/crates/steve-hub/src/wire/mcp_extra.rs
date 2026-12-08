@@ -53,6 +53,7 @@ pub(crate) enum Owner {
     Flow,
     ReplySource,
     Im,
+    Proposals,
     A2a,
 }
 
@@ -272,6 +273,11 @@ pub(crate) fn owner_of(name: &str) -> Option<Owner> {
         Some(Owner::ReplySource)
     } else if steve_channels::im_mcp::handles(name) {
         Some(Owner::Im)
+    } else if matches!(
+        name,
+        "steve_proposals_search" | "steve_proposal_add" | "steve_proposal_return"
+    ) {
+        Some(Owner::Proposals)
     } else if name.starts_with(steve_modules::caps::a2a::TOOL_PREFIX) {
         Some(Owner::A2a)
     } else {
@@ -298,6 +304,7 @@ fn extra_tools() -> Vec<Value> {
     v.push(devices_tool());
     v.push(project_bind_propose_tool());
     v.extend(steve_channels::im_mcp::tools());
+    v.extend(proposal_tools());
     v.push(json!({"name":"steve_upgrade","description":"Check Steve GitHub releases, inspect an upgrade, or request an instance upgrade. A request requires instance owner approval in Settings / Versions before execution. Never grants approval through an agent token.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["check","status","request"]},"version":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["action"]}}));
     v
 }
@@ -690,6 +697,7 @@ async fn call_owned_inner(
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
         }
+        Owner::Proposals => call_proposals(x, &cx, name, &args).await,
     };
     out
 }
@@ -709,6 +717,154 @@ fn is_upgrade_owner(r: &mut impl steve_store::Read, cx: &mcp::McpCx) -> bool {
             crate::api::is_hub_admin_in_db(r, &uid).unwrap_or(false)
         }
     }
+}
+
+const PROPOSALS_SEARCH_DEFAULT: usize = 8;
+const PROPOSALS_SEARCH_MAX: usize = 25;
+
+fn proposal_tools() -> [Value; 3] {
+    [
+        json!({
+            "name": "steve_proposals_search",
+            "description": "Search the Proposal Pool for historical or parked proposals (classified strictly as records, never knowledge).",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords or phrase to search." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": PROPOSALS_SEARCH_MAX }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "steve_proposal_add",
+            "description": "Record a new proposal in the Proposal Pool, or merge a repeated mention into an existing proposal.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "source_kind": { "type": "string", "enum": ["chat_offer", "item_delivery", "channel_msg", "mail", "feedback", "review", "flow", "steve_found", "manual", "import"] },
+                    "source_quote": { "type": "string" },
+                    "source_link": { "type": "string" },
+                    "source_thread_key": { "type": "string" },
+                    "source_external_ref": { "type": "string" },
+                    "project_id": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "proposer_name": { "type": "string" },
+                    "conclusion": { "type": "string" },
+                    "known_context": { "type": "string" },
+                    "recommendation": { "type": "string" },
+                    "why_parked": { "type": "string" },
+                    "wake_kind": { "type": "string", "enum": ["none", "date", "calendar_day", "person_reply", "doc_change", "item_done", "mention_again"] },
+                    "wake_at": { "type": "integer" },
+                    "wake_condition_label": { "type": "string" },
+                    "wake_target_ref": { "type": "string" },
+                    "is_auto": { "type": "boolean" },
+                    "is_maintenance": { "type": "boolean" },
+                    "maintenance_reason": { "type": "string" }
+                },
+                "required": ["title"]
+            }
+        }),
+        json!({
+            "name": "steve_proposal_return",
+            "description": "Return a source proposal from a parent synthesis item back to the Proposal Pool with an explicit reason.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {
+                    "proposal_id": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "parent_item_id": { "type": "string" }
+                },
+                "required": ["proposal_id", "reason"]
+            }
+        }),
+    ]
+}
+
+async fn call_proposals(
+    x: &Extra,
+    cx: &mcp::McpCx,
+    name: &str,
+    args: &Value,
+) -> Result<String, String> {
+    let store = x.store.clone();
+    let ws = cx.ws.clone();
+    let actor = cx.user.clone();
+    let item_id = cx.item_id.clone();
+    let now = x.modules.clock.now();
+    let tool_name = name.to_owned();
+    let args = args.clone();
+    tokio::task::spawn_blocking(move || match tool_name.as_str() {
+        "steve_proposals_search" => {
+            let query = args["query"].as_str().unwrap_or("").trim().to_owned();
+            let limit = args["limit"]
+                .as_u64()
+                .map(|n| (n as usize).clamp(1, PROPOSALS_SEARCH_MAX))
+                .unwrap_or(PROPOSALS_SEARCH_DEFAULT);
+            let rows = store
+                .read(|r| steve_store::proposals::search_records(r, &ws, &query, limit, now))
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string(&json!({
+                "kind": "records",
+                "proposals": rows,
+            }))
+            .map_err(|e| e.to_string())
+        }
+        "steve_proposal_add" => {
+            let mut obj = args
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "invalid arguments object".to_owned())?;
+            obj.entry("source_kind".to_owned())
+                .or_insert_with(|| Value::String("steve_found".to_owned()));
+            let req: steve_types::CreateProposalRequest =
+                serde_json::from_value(Value::Object(obj)).map_err(|e| e.to_string())?;
+            if !crate::api::proposals::is_safe_proposal_link(&req.source_link) {
+                return Err(
+                    "source_link must be empty, #/..., /..., http://..., or https://...".to_owned(),
+                );
+            }
+            let res = store
+                .write(|w| steve_store::proposals::ingest_proposal(w, &ws, &actor, &req, now))
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string(&res).map_err(|e| e.to_string())
+        }
+        "steve_proposal_return" => {
+            let proposal_id = args["proposal_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "proposal_id is required".to_owned())?;
+            let reason = args["reason"].as_str().unwrap_or("").trim().to_owned();
+            let parent_override = args["parent_item_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let parent_ref = parent_override.as_deref().or(item_id.as_deref());
+            let updated = store
+                .write(|w| {
+                    steve_store::proposals::return_from_parent(
+                        w,
+                        &ws,
+                        &actor,
+                        proposal_id,
+                        parent_ref,
+                        &reason,
+                        now,
+                    )
+                })
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string(&updated).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("unknown proposal tool: {tool_name}")),
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
 }
 
 /// Enforce the workspace's upgrade authority before consulting the assembled updater.

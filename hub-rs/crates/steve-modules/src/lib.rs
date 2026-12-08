@@ -47,6 +47,7 @@ pub mod item_sources;
 pub mod net;
 pub mod outbound;
 pub mod panels;
+pub mod proposals;
 pub mod shown;
 pub mod testkit;
 pub mod vault;
@@ -80,6 +81,7 @@ pub struct Registry {
     bot_deleted: Vec<Box<dyn BotDeleted>>,
     file_memory_ops: Option<Box<dyn FileMemoryOps>>,
     item_sources: Vec<Box<dyn item_sources::ItemSourceProvider>>,
+    proposal_syncs: Vec<Arc<dyn proposals::ProposalExternalSync>>,
 }
 
 /// Port registered by `steve-knowledge` for file-backed `me_*` memory operations (reading prose
@@ -304,6 +306,17 @@ impl Registry {
             .iter()
             .find(|provider| provider.supports(source))
             .map(Box::as_ref)
+    }
+
+    /// Registers an optional external sync adapter for the Proposal Pool.
+    pub fn proposal_sync(&mut self, sync: Arc<dyn proposals::ProposalExternalSync>) -> &mut Self {
+        self.proposal_syncs.push(sync);
+        self
+    }
+
+    /// Optional external sync adapters registered at startup.
+    pub fn proposal_syncs(&self) -> &[Arc<dyn proposals::ProposalExternalSync>] {
+        &self.proposal_syncs
     }
 }
 

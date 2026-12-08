@@ -112,6 +112,7 @@ async function open({ lang = "zh-CN", width = 1440, height = 900, hash = "/#/inb
     if (path === "/api/onboard") return json({ state: "done" })
     if (path === "/api/hub/info") return json({ version: "0.4.12", web_version: "0.4.12", update })
     if (path === "/api/digest/todos") return json({ todos })
+    if (path === "/api/proposals") return json({ attention: [], attention_total: 0, resting: [], observing: [], started_or_closed: [], projects: [], unassigned_count: 0, stale_cleanup_hint: null, weekly_auto_used: 0, settings: { workspace_id: ws.id, weekly_cap_mode: "limit", weekly_cap_limit: 35, weekly_digest_enabled: true, auto_archive_days: 90, repetition_wake_threshold: 3, last_digest_sent_at: null, revision: 1, updated_by: "owner", updated_at: 0 } })
     if (path === "/api/calendar/sources") return json(calSources)
     if (path === "/api/calendar/events") return json({ range: { from: "2026-11-18 00:00", to: "2026-11-18 24:00", tz: TZ, from_ms: 0, to_ms: 0 }, events: calEvents, calendars: [] })
     if (path === "/api/permission-policy") return json({ policy: { mode: "ask", revision: 1, actor: null }, editable: owner, harnesses: [], unconfined_harnesses: ["Codex"] })
@@ -202,7 +203,7 @@ const EXPECTED = {
   "zh-CN": {
     groups: [
       { id: "today", label: null, items: [["chat", "对话"], ["inbox", "待我决定"], ["items", "事项"], ["calendar", "日历"], ["todos", "我的待办"]] },
-      { id: "work", label: "工作", items: [["projects", "项目"], ["knowledge", "知识"]] },
+      { id: "work", label: "工作", items: [["proposals", "提议池"], ["projects", "项目"], ["knowledge", "知识"]] },
       { id: "messages", label: "消息与人", items: [["feed", "信息流"], ["channels", "群聊与私聊"], ["mail", "邮件"], ["contacts", "联系人"]] },
       { id: "automate", label: "Bot 与自动化", items: [["bots", "Bot"], ["sessions", "会话"], ["auto", "自动化"], ["stats", "统计"]] },
     ],
@@ -214,7 +215,7 @@ const EXPECTED = {
   en: {
     groups: [
       { id: "today", label: null, items: [["chat", "Chat"], ["inbox", "Decisions"], ["items", "Items"], ["calendar", "Calendar"], ["todos", "My todos"]] },
-      { id: "work", label: "Work", items: [["projects", "Projects"], ["knowledge", "Knowledge"]] },
+      { id: "work", label: "Work", items: [["proposals", "Proposals"], ["projects", "Projects"], ["knowledge", "Knowledge"]] },
       { id: "messages", label: "Messages & people", items: [["feed", "Feed"], ["channels", "Chats"], ["mail", "Mail"], ["contacts", "Contacts"]] },
       { id: "automate", label: "Bots & automation", items: [["bots", "Bots"], ["sessions", "Sessions"], ["auto", "Automation"], ["stats", "Stats"]] },
     ],
@@ -242,8 +243,8 @@ try {
         label: g.querySelector('[data-sidebar="group-label"]')?.textContent?.trim() ?? null,
         items: [...g.querySelectorAll("[data-nav]")].map((a) => [a.getAttribute("data-nav"), a.textContent.trim()]),
       })))
-      assert.deepEqual(groups, exp.groups, `${lang} desktop sidebar 4 groups / 15 items`)
-      assert.equal(groups.reduce((n, g) => n + g.items.length, 0), 15)
+      assert.deepEqual(groups, exp.groups, `${lang} desktop sidebar 4 groups / 16 items`)
+      assert.equal(groups.reduce((n, g) => n + g.items.length, 0), 16)
 
       // 事项 uses SquareKanbanIcon, visually distinct from 我的待办's ListChecksIcon
       const itemsSvg = await page.locator('[data-nav="items"] svg').evaluate((s) => s.innerHTML)

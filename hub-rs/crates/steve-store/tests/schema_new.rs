@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use steve_store::{NoPublisher, Store, db};
 
 /// One table of each module migration, in migration order.
-const NEW_TABLES: [(&str, i64); 55] = [
+const NEW_TABLES: [(&str, i64); 62] = [
     ("connections", 5),
     ("ext_events", 6),
     ("spaces", 7),
@@ -65,6 +65,13 @@ const NEW_TABLES: [(&str, i64); 55] = [
     ("todo_waits", 192),
     ("goal_proposals", 192),
     ("goal_pending_ticks", 192),
+    ("proposals", 193),
+    ("proposal_links", 193),
+    ("proposal_mentions", 193),
+    ("proposal_settings", 193),
+    ("proposal_audit_logs", 193),
+    ("proposal_filter_rules", 193),
+    ("proposal_external_links", 193),
 ];
 
 fn has_table(c: &Connection, name: &str) -> bool {

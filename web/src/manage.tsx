@@ -53,6 +53,7 @@ import { StatsSettingsPane } from "@/stats/prices"
 import { AuditSettingsPane } from "@/audit-settings"
 import { ModelsSettingsPane, SteveJudges } from "@/models-settings"
 import { PluginsSettingsPane } from "@/plugins"
+import { ProposalsSettingsPane } from "@/proposals/settings-pane"
 import { ModelPicker } from "@/model-picker"
 import { EffortPicker, effortShortLabel, normalizeEffort } from "@/effort-picker"
 import { SchemaSettingSegmented, SchemaSettingSelect, SchemaSettingSub, SetSelect, SetSwitch } from "@/settings-controls"
@@ -564,7 +565,7 @@ function BotMemories({ k }: { k: string }) {
 }
 const editMemFn = (k: string, id: string, t: string) => editMem(k, id, t)
 
-/* ═════════ 设置：分类页（Phase 1 A2：三组 21 类，桌面由 App.tsx 的 SettingsSidebar 替换主左栏） ═════════ */
+/* ═════════ 设置：分类页（Phase 1 A2：三组，桌面由 App.tsx 的 SettingsSidebar 替换主左栏） ═════════ */
 const PH_KEYS: Partial<Record<SettingsCatId, "phGeneral" | "phItems" | "phTags" | "phModels" | "phData">> = {
   general: "phGeneral",
   items: "phItems",
@@ -727,6 +728,7 @@ function Pane({ id }: { id: SettingsCatId }) {
   const t = useT()
   const isMobile = useIsMobile()
   const c = st.settings
+  if (id === "proposals") return <ProposalsSettingsPane />
   if (id === "tags") return <TagsPane />
   if (id === "workspace") return <WorkspacePane />
   if (id === "permissions") return <PermissionPolicyPanel />

@@ -112,7 +112,7 @@ mod tests {
         }
         walk(&zh);
         let tools = session_tools();
-        assert_eq!(tools.len(), 50);
+        assert_eq!(tools.len(), 53);
         assert_eq!(tools.iter().filter(|t| t["core"] == true).count(), 9);
         let open_issue = tools
             .iter()

@@ -24,6 +24,7 @@ pub(crate) mod outputs;
 mod profile;
 mod project_setup;
 pub(crate) mod projects;
+pub(crate) mod proposals;
 mod sessions;
 pub mod slim;
 pub mod stats;
@@ -676,6 +677,7 @@ pub fn router(st: AppState, modules: Router) -> Router {
         bots::routes,
         projects::routes,
         project_setup::routes,
+        proposals::routes,
         hub_metadata::routes,
         node_context::routes,
         node_tags::routes,

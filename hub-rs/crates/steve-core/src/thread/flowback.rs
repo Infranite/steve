@@ -713,6 +713,7 @@ mod tests {
             project_candidates: vec![],
             state,
             item: (state == OfferState::Taken).then(|| "ST-99".to_owned()),
+            proposal_id: None,
             folded: None,
             round: None,
         }

@@ -35,7 +35,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, ChevronsUpDownIcon, ContactRoundIcon, FolderIcon, InboxIcon,
-  KeyboardIcon, ListChecksIcon, LogOutIcon, MailIcon, MessageCircleIcon, MessagesSquareIcon, MonitorIcon, MoonIcon, NewspaperIcon,
+  KeyboardIcon, LightbulbIcon, ListChecksIcon, LogOutIcon, MailIcon, MessageCircleIcon, MessagesSquareIcon, MonitorIcon, MoonIcon, NewspaperIcon,
   PanelLeftIcon, SearchIcon, SettingsIcon, SquareKanbanIcon, SquareTerminalIcon, SunIcon, SunMoonIcon, UploadIcon, UserRoundIcon, WorkflowIcon,
 } from "lucide-react"
 
@@ -43,6 +43,7 @@ const NAV_ICON: Record<SidebarNavKey, typeof SearchIcon> = {
   chat: MessageCircleIcon,
   inbox: InboxIcon,
   items: SquareKanbanIcon,
+  proposals: LightbulbIcon,
   calendar: CalendarIcon,
   todos: ListChecksIcon,
   projects: FolderIcon,

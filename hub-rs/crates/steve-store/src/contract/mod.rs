@@ -84,6 +84,7 @@ mod postgres;
 pub mod profile;
 mod project_rows;
 pub mod projects;
+pub mod proposals;
 pub(crate) mod read_models;
 pub mod realtime_output;
 pub mod reply_basis;

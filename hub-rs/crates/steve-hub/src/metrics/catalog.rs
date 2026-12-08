@@ -2203,6 +2203,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Store connections the snapshot handler took after authorization.",
     ),
     MetricSpec::counter(
+        "steve_proposals_action_total",
+        Count,
+        "Owner or workflow actions applied to Proposal Pool entries. Labels: action.",
+    ),
+    MetricSpec::histogram(
+        "steve_proposals_api_seconds",
+        Seconds,
+        Buckets::Default,
+        "Latency of Proposal Pool API handlers. Labels: endpoint, outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_proposals_ingest_total",
+        Count,
+        "Proposals ingested into the Proposal Pool by source and outcome. Labels: source_kind, outcome.",
+    ),
+    MetricSpec::counter(
         "steve_release_config_mutations_total",
         Count,
         "Project release step configuration mutations at the API boundary. Labels: action (update, clear), outcome (ok, forbidden, invalid).",

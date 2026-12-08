@@ -73,7 +73,12 @@ struct OfferItemBody {
 
 #[derive(serde::Deserialize)]
 struct OfferBody {
+    #[serde(default)]
     take: bool,
+    #[serde(default)]
+    park: bool,
+    #[serde(default)]
+    why_parked: Option<String>,
     #[serde(default)]
     offer_id: Option<String>,
     #[serde(default)]
@@ -1003,7 +1008,31 @@ fn validate_offer_override(
     })
 }
 
-/// `POST /api/thread/:id/offer {take: bool, offer_id?, bot?, node?, node_tags?, project?, items?}`.
+fn collect_offer_ids(
+    offer_id: Option<String>,
+    items: &[OfferItemBody],
+) -> Result<Vec<String>, ApiError> {
+    if offer_id.is_some() && !items.is_empty() {
+        return Err(ApiError::Invalid(vec!["offer_id".into(), "items".into()]));
+    }
+    if let Some(oid) = offer_id {
+        return Ok(vec![oid]);
+    }
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    for entry in items {
+        let oid = entry.offer_id.trim().to_owned();
+        if !check_len(&oid, 1, MAX_OFFER_ID_LEN) {
+            return Err(ApiError::Invalid(vec!["items".into()]));
+        }
+        ids.push(oid);
+    }
+    Ok(ids)
+}
+
+/// `POST /api/thread/:id/offer {take: bool, park?: bool, why_parked?, offer_id?, bot?, node?, node_tags?, project?, items?}`.
 pub async fn thread_offer(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
@@ -1026,25 +1055,14 @@ pub async fn thread_offer(
     if req.items.len() > steve_core::gateway::MAX_OFFERS_PER_REPLY {
         return Err(ApiError::Invalid(vec!["items".into()]));
     }
-    let action = if !req.take {
-        if offer_id.is_some() && !req.items.is_empty() {
-            return Err(ApiError::Invalid(vec!["offer_id".into(), "items".into()]));
+    let action = if req.park {
+        let offer_ids = collect_offer_ids(offer_id, &req.items)?;
+        steve_core::thread::OfferAction::Park {
+            offer_ids,
+            reason: req.why_parked,
         }
-        let offer_ids = if let Some(oid) = offer_id {
-            vec![oid]
-        } else if !req.items.is_empty() {
-            let mut ids = Vec::with_capacity(req.items.len());
-            for entry in req.items {
-                let oid = entry.offer_id.trim().to_owned();
-                if !check_len(&oid, 1, MAX_OFFER_ID_LEN) {
-                    return Err(ApiError::Invalid(vec!["items".into()]));
-                }
-                ids.push(oid);
-            }
-            ids
-        } else {
-            Vec::new()
-        };
+    } else if !req.take {
+        let offer_ids = collect_offer_ids(offer_id, &req.items)?;
         steve_core::thread::OfferAction::Dismiss { offer_ids }
     } else if !req.items.is_empty() {
         let mut items = Vec::with_capacity(req.items.len());

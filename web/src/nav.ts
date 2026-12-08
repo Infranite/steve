@@ -9,7 +9,7 @@ export const SIDEBAR_SCROLL_GROUPS = NAV_GROUPS
 
 export type SidebarNavKey =
   | "chat" | "inbox" | "items" | "calendar" | "todos"
-  | "projects" | "knowledge"
+  | "proposals" | "projects" | "knowledge"
   | "feed" | "channels" | "mail" | "contacts"
   | "bots" | "sessions" | "auto" | "stats"
 
@@ -27,6 +27,7 @@ export const SIDEBAR_NAV: readonly SidebarNavEntry[] = [
   { h: "items", l: "items", group: "today" },
   { h: "calendar", l: "calendar", group: "today" },
   { h: "todos", l: "todos", group: "today" },
+  { h: "proposals", l: "proposals", group: "work" },
   { h: "projects", l: "projects", group: "work" },
   { h: "knowledge", l: "knowledge", group: "work" },
   { h: "feed", l: "feed", group: "messages" },
