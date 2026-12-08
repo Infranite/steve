@@ -1224,6 +1224,10 @@ mod tests {
             steve_store::Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher)
                 .unwrap();
         store.ensure_workspace().unwrap();
+        steve_store::testkit::hub::hub_fixtures::seed_users_and_workspace_members(
+            &store, "me", "me",
+        )
+        .unwrap();
         store
             .write::<_, StoreError>(|tx| {
                 let code = "pair-nod_mbp";
@@ -1292,7 +1296,9 @@ mod tests {
                     default_project: Some(proj.id.clone()),
                     ..Default::default()
                 },
+                "me",
             )
+            .unwrap()
             .unwrap();
         let host = std::sync::Arc::new(super::super::core::HubHost {
             store: store.clone(),
