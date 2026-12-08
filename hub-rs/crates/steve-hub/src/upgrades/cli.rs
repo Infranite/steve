@@ -388,12 +388,14 @@ impl Owner {
         {
             bail!("signed Hub service ownership is ambiguous")
         }
-        let direct_entry = json!([home.join("current/bin/steve-hub")]);
+        let direct_bin = home.join("current/bin/steve-hub");
+        let direct_entry = json!([&direct_bin]);
         if definition["ProgramArguments"] != direct_entry {
+            let home_text = home.to_string_lossy();
             bail!(
-                "signed Hub service must invoke {}/current/bin/steve-hub directly; reinstall the service with `steve setup` or `steve hub install --home {} --release <bundle>`",
-                home.display(),
-                home.display()
+                "signed Hub service must invoke {} directly; reinstall the service first by running `{}` to rebuild the direct-launch plist from `current` before upgrading",
+                direct_bin.display(),
+                steve_install::service::signed_hub_reinstall_command(&home_text)
             );
         }
         let environment = definition
@@ -1396,9 +1398,16 @@ mod tests {
         let wrapper_err = Owner::inspect(&home, account.clone(), uid, Some(execute.clone()))
             .err()
             .expect("wrapper script LaunchAgent must be rejected");
+        let wrapper_msg = wrapper_err.to_string();
+        let expected_reinstall =
+            steve_install::service::signed_hub_reinstall_command(&home.to_string_lossy());
         assert!(
-            wrapper_err.to_string().contains("reinstall"),
-            "unexpected error: {wrapper_err:#}"
+            wrapper_msg.contains("reinstall") && wrapper_msg.contains(&expected_reinstall),
+            "unexpected error: {wrapper_msg}"
+        );
+        assert!(
+            !wrapper_msg.contains("--release <bundle>"),
+            "reinstall hint must not suggest passing a new bundle while current exists: {wrapper_msg}"
         );
         fs::remove_dir_all(release.join("ops")).unwrap();
         atomic(&plist, &definition).unwrap();

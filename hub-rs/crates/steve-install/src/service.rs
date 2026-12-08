@@ -517,13 +517,50 @@ pub fn previous_service_definition_path(path: &Path) -> PathBuf {
     previous_service_path(path)
 }
 
+fn trim_trailing_slash(raw: &str) -> &str {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() && raw.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn join_home(home: &str, relative: &str) -> String {
+    if home == "/" {
+        format!("/{relative}")
+    } else {
+        format!("{home}/{relative}")
+    }
+}
+
+/// Shell-quoted command to stop an existing signed Hub service and rebuild its direct-launch
+/// definition from its existing `current` release before upgrading.
+pub fn signed_hub_reinstall_command(home: &str) -> String {
+    let trimmed = trim_trailing_slash(home);
+    let quoted_home = shell_quote(trimmed);
+    let quoted_current = shell_quote(&join_home(trimmed, "current"));
+    format!(
+        "steve hub stop --home {quoted_home} && steve hub install --home {quoted_home} --release {quoted_current}"
+    )
+}
+
+fn direct_hub_reinstall_hint(home: &str) -> String {
+    format!(
+        "for an existing signed install, run `{}` to rebuild the direct-launch plist from `current` before upgrading; for an unsigned managed install, run `steve setup`",
+        signed_hub_reinstall_command(home)
+    )
+}
+
 fn home_variants(home: &Path) -> Result<Vec<String>> {
-    let mut out = vec![text(home)?];
+    let mut out = vec![trim_trailing_slash(&text(home)?).to_owned()];
     if let Ok(resolved) = resolve(home)
         && let Ok(resolved_text) = text(&resolved)
-        && !out.contains(&resolved_text)
     {
-        out.push(resolved_text);
+        let normalized = trim_trailing_slash(&resolved_text).to_owned();
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
     }
     Ok(out)
 }
@@ -573,24 +610,33 @@ pub fn hub_launchd_plist_path(
 }
 
 fn direct_hub_launchd_home(def: &Value, plist_path: &Path, home: &Path) -> Result<String> {
+    let homes = home_variants(home)?;
+    let primary = &homes[0];
+    let primary_bin = join_home(primary, "current/bin/steve-hub");
+    if def.get("Program").is_some() {
+        bail!(
+            "LaunchAgent plist {} must invoke {primary_bin} via ProgramArguments without a Program key; remove Program and reinstall the service ({})",
+            plist_path.display(),
+            direct_hub_reinstall_hint(primary)
+        );
+    }
     let args = def
         .get("ProgramArguments")
         .and_then(Value::as_array)
         .and_then(|items| items.iter().map(Value::as_str).collect::<Option<Vec<_>>>());
-    let homes = home_variants(home)?;
     if let Some(args) = &args
         && let Some(matched) = homes.iter().find(|h| {
-            let direct = format!("{h}/current/bin/steve-hub");
+            let direct = join_home(h, "current/bin/steve-hub");
             *args == [direct.as_str()] || *args == [direct.as_str(), "--supervise"]
         })
     {
         return Ok(matched.clone());
     }
-    let primary = &homes[0];
     bail!(
-        "LaunchAgent plist {} must invoke {primary}/current/bin/steve-hub directly (got {:?}); wrapper-script service definitions are no longer rewritten — reinstall the service with `steve setup` or `steve hub install --home {primary} --release <bundle>`",
+        "LaunchAgent plist {} must invoke {primary_bin} directly (got {:?}); wrapper-script service definitions are no longer rewritten — reinstall the service ({})",
         plist_path.display(),
-        def.get("ProgramArguments")
+        def.get("ProgramArguments"),
+        direct_hub_reinstall_hint(primary)
     );
 }
 
@@ -848,11 +894,16 @@ fn sync_hub_launchd_plist_with(
         .and_then(|v| v.get("PATH"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let desired_wd = format!("{h}/current");
+    let desired_wd = join_home(&h, "current");
     let needs_path = existing_path.as_deref().is_none_or(|p| p.trim().is_empty());
     let needs_no_color = def
         .get("EnvironmentVariables")
         .and_then(|v| v.get("NO_COLOR"))
+        .and_then(Value::as_str)
+        .is_none_or(|v| v.trim().is_empty());
+    let needs_steve_home = def
+        .get("EnvironmentVariables")
+        .and_then(|v| v.get("STEVE_HOME"))
         .and_then(Value::as_str)
         .is_none_or(|v| v.trim().is_empty());
     let needs_wd = def
@@ -863,8 +914,9 @@ fn sync_hub_launchd_plist_with(
         != Some(desired_wd.as_str());
 
     let mut changed = false;
-    if needs_path || needs_no_color || needs_wd {
-        let resolved_path = resolve_hub_launchd_path_with(home, existing_path.as_deref(), run);
+    if needs_path || needs_no_color || needs_steve_home || needs_wd {
+        let resolved_path =
+            needs_path.then(|| resolve_hub_launchd_path_with(home, existing_path.as_deref(), run));
         if let Some(obj) = def.as_object_mut() {
             if !obj
                 .get("EnvironmentVariables")
@@ -876,7 +928,7 @@ fn sync_hub_launchd_plist_with(
                 .get_mut("EnvironmentVariables")
                 .and_then(Value::as_object_mut)
             {
-                if !env_obj.contains_key("STEVE_HOME") {
+                if needs_steve_home {
                     env_obj.insert("STEVE_HOME".into(), json!(h));
                     changed = true;
                 }
@@ -884,7 +936,7 @@ fn sync_hub_launchd_plist_with(
                     env_obj.insert("NO_COLOR".into(), json!("1"));
                     changed = true;
                 }
-                if needs_path || existing_path.as_deref() != Some(resolved_path.as_str()) {
+                if let Some(resolved_path) = resolved_path {
                     env_obj.insert("PATH".into(), json!(resolved_path));
                     changed = true;
                 }
@@ -914,6 +966,18 @@ fn sync_hub_launchd_plist_with(
         original: backup_bytes,
         mode,
     }))
+}
+
+/// Verify an optional `.plist.previous` snapshot before stopping the running service.
+/// Returns `Ok(true)` when a readable, owned regular backup file exists, `Ok(false)` when absent,
+/// and rejects symlinks, directories, or foreign-owned files so rollback fails prior to `bootout`.
+pub(crate) fn has_valid_service_definition_backup(plist_path: &Path) -> Result<bool> {
+    let backup_path = previous_service_path(plist_path);
+    if !exists(&backup_path) {
+        return Ok(false);
+    }
+    regular(&backup_path)?;
+    Ok(true)
 }
 
 /// Restore a LaunchAgent plist from its persisted `.plist.previous` snapshot, if present.
@@ -4145,6 +4209,141 @@ esac
         assert!(
             fallback_path_env.contains("/Users/example/.zprofile-fallback/bin"),
             "plist PATH must fall back to -l -c when interactive probe fails: {fallback_path_env}"
+        );
+    }
+
+    #[test]
+    fn sync_hub_launchd_plist_fills_missing_or_blank_steve_home_without_overwriting_path() {
+        let f = Fixture::new();
+        let plist_path = f
+            .root
+            .join("Library/LaunchAgents/io.github.infranite.steve.hub.plist");
+        let custom_path = "/custom/only/bin:/usr/bin";
+        let expected_home = f.home.display().to_string();
+        let expected_wd = format!("{expected_home}/current");
+        let forbid_shell_probe =
+            |_args: &[String], _timeout: Duration, _env: &[(&str, &str)]| -> Result<Output> {
+                panic!("login shell must not be probed when PATH is already set");
+            };
+
+        for env_vars in [
+            json!({"PATH": custom_path, "NO_COLOR": "1"}),
+            json!({"PATH": custom_path, "NO_COLOR": "1", "STEVE_HOME": ""}),
+            json!({"PATH": custom_path, "NO_COLOR": "1", "STEVE_HOME": "   "}),
+            json!({"PATH": custom_path, "NO_COLOR": "1", "STEVE_HOME": 123}),
+        ] {
+            let _ = fs::remove_file(previous_service_path(&plist_path));
+            let direct_plist = json!({
+                "Label": "io.github.infranite.steve.hub",
+                "ProgramArguments": [format!("{expected_home}/current/bin/steve-hub")],
+                "EnvironmentVariables": env_vars,
+                "WorkingDirectory": expected_wd,
+                "RunAtLoad": true,
+                "KeepAlive": true,
+            });
+            let mut bytes = Vec::new();
+            plist::to_writer_xml(&mut bytes, &direct_plist).unwrap();
+            atomic(&plist_path, &bytes).unwrap();
+
+            sync_hub_launchd_plist_with(&plist_path, &f.home, &forbid_shell_probe, false)
+                .unwrap()
+                .expect("direct plist missing or blank STEVE_HOME must be updated");
+            let updated: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
+            assert_eq!(
+                updated["EnvironmentVariables"]["STEVE_HOME"],
+                json!(expected_home)
+            );
+            assert_eq!(
+                updated["EnvironmentVariables"]["PATH"],
+                json!(custom_path),
+                "existing custom PATH must be preserved when only STEVE_HOME is missing"
+            );
+            assert!(
+                sync_hub_launchd_plist_with(&plist_path, &f.home, &forbid_shell_probe, false)
+                    .unwrap()
+                    .is_none(),
+                "normalized direct plist must be idempotent"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_hub_launchd_plist_handles_trailing_slash_symlink_rejects_program_and_quotes_hint() {
+        let f = Fixture::new();
+        let link_home = f.root.join("my 'steve' home");
+        std::os::unix::fs::symlink(&f.home, &link_home).unwrap();
+        let trailing_home = PathBuf::from(format!("{}/", link_home.display()));
+        let link_str = link_home.display().to_string();
+        let plist_path = f
+            .root
+            .join("Library/LaunchAgents/io.github.infranite.steve.hub.plist");
+        let forbid_shell_probe =
+            |_args: &[String], _timeout: Duration, _env: &[(&str, &str)]| -> Result<Output> {
+                panic!("login shell must not be probed when PATH is already set");
+            };
+
+        // Symlinked home passed with trailing slash must match direct entry without `//`.
+        let direct_plist = json!({
+            "Label": "io.github.infranite.steve.hub",
+            "ProgramArguments": [format!("{link_str}/current/bin/steve-hub")],
+            "EnvironmentVariables": {"PATH": "/custom/bin", "NO_COLOR": "1"},
+            "WorkingDirectory": format!("{link_str}/current"),
+        });
+        let mut bytes = Vec::new();
+        plist::to_writer_xml(&mut bytes, &direct_plist).unwrap();
+        atomic(&plist_path, &bytes).unwrap();
+        require_direct_hub_launchd_plist(&plist_path, &trailing_home).unwrap();
+        sync_hub_launchd_plist_with(&plist_path, &trailing_home, &forbid_shell_probe, false)
+            .unwrap()
+            .expect("missing STEVE_HOME must be filled");
+        let updated: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
+        assert_eq!(
+            updated["EnvironmentVariables"]["STEVE_HOME"],
+            json!(link_str)
+        );
+        assert_eq!(
+            updated["WorkingDirectory"],
+            json!(format!("{link_str}/current"))
+        );
+
+        // Plist setting `Program` alongside `ProgramArguments` is rejected.
+        let mut with_program = direct_plist.clone();
+        with_program["Program"] = json!("/bin/sh");
+        let mut prog_bytes = Vec::new();
+        plist::to_writer_xml(&mut prog_bytes, &with_program).unwrap();
+        atomic(&plist_path, &prog_bytes).unwrap();
+        let prog_err = require_direct_hub_launchd_plist(&plist_path, &trailing_home)
+            .unwrap_err()
+            .to_string();
+        assert!(prog_err.contains("Program"), "unexpected error: {prog_err}");
+        assert!(
+            prog_err.contains("reinstall"),
+            "unexpected error: {prog_err}"
+        );
+
+        // Wrapper rejection shell-quotes `--home` and `--release <home>/current` without `//`.
+        let wrapper_plist = json!({
+            "Label": "io.github.infranite.steve.hub",
+            "ProgramArguments": ["/bin/zsh", format!("{link_str}/current/ops/run.sh")],
+        });
+        let mut wrap_bytes = Vec::new();
+        plist::to_writer_xml(&mut wrap_bytes, &wrapper_plist).unwrap();
+        atomic(&plist_path, &wrap_bytes).unwrap();
+        let wrap_err = require_direct_hub_launchd_plist(&plist_path, &trailing_home)
+            .unwrap_err()
+            .to_string();
+        let expected_cmd = signed_hub_reinstall_command(&link_str);
+        assert!(
+            wrap_err.contains(&expected_cmd),
+            "expected shell-quoted reinstall command `{expected_cmd}` in: {wrap_err}"
+        );
+        assert!(
+            !wrap_err.contains("//current"),
+            "trailing slash must not produce double slash: {wrap_err}"
+        );
+        assert!(
+            wrap_err.contains("my '\\''steve'\\'' home"),
+            "single quotes in --home must be shell-quoted: {wrap_err}"
         );
     }
 

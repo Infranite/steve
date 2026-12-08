@@ -2842,15 +2842,13 @@ fn rollback_macos_with(
         } else {
             journal.plist_path.clone()
         };
-        let plist_backup_path = crate::service::previous_service_definition_path(&plist_path);
-        let has_plist_backup =
-            crate::common::exists(&plist_backup_path) && plist_backup_path.is_file();
-        ensure!(
-            has_plist_backup || (crate::common::exists(&plist_path) && plist_path.is_file()),
-            "neither LaunchAgent plist nor its .previous backup exists at {}",
-            plist_path.display()
-        );
+        let has_plist_backup = crate::service::has_valid_service_definition_backup(&plist_path)?;
         if !has_plist_backup {
+            ensure!(
+                crate::common::exists(&plist_path),
+                "neither LaunchAgent plist nor its .previous backup exists at {}",
+                plist_path.display()
+            );
             crate::service::require_direct_hub_launchd_plist(&plist_path, home)?;
         }
 
@@ -4492,6 +4490,80 @@ exit 0
         assert!(
             rollback_macos_with(&runtime, None, Duration::from_secs(2), false).is_err(),
             "repeating rollback_macos after completion must refuse cleanly"
+        );
+    }
+
+    #[test]
+    fn rollback_macos_preflights_missing_and_symlink_plist_backup() {
+        let (dir, _ext_dir, ext_candidate, plist_path, _original_plist, runtime, _service) =
+            macos_direct_fixture(false);
+        let home = dir.path();
+        let upgraded =
+            run_upgrade_macos(&runtime, &ext_candidate, None, Duration::from_secs(2), None)
+                .unwrap();
+        assert_eq!(upgraded.exit_code, 0, "{}", upgraded.receipt);
+        let backup_path = crate::service::previous_service_definition_path(&plist_path);
+        let direct_bytes = fs::read(&plist_path).unwrap();
+
+        // 1) Symlink `.plist.previous` must fail preflight BEFORE bootout even when `plist_path`
+        //    is a valid direct plist (otherwise restore_service_definition_from_backup fails late).
+        let decoy = home.join("decoy.plist");
+        fs::write(&decoy, &direct_bytes).unwrap();
+        fs::remove_file(&backup_path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &backup_path).unwrap();
+        let _ = fs::remove_file(home.join("launchctl-log"));
+        let sym_err = rollback_macos_with(&runtime, None, Duration::from_secs(2), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            sym_err.contains("regular file"),
+            "symlink backup must fail with clear regular-file error: {sym_err}"
+        );
+        assert!(
+            !fs::read_to_string(home.join("launchctl-log"))
+                .unwrap_or_default()
+                .contains("bootout"),
+            "symlink .plist.previous must fail BEFORE bootout"
+        );
+        fs::remove_file(&backup_path).unwrap();
+
+        // 2) Missing `.plist.previous` with a wrapper-script live plist must fail BEFORE bootout.
+        let wrapper_plist = json!({
+            "Label": "io.github.infranite.steve.hub",
+            "ProgramArguments": ["/bin/zsh", format!("{}/current/ops/run.sh", home.display())],
+            "EnvironmentVariables": {"STEVE_HOME": home.display().to_string()},
+        });
+        let mut wrapper_bytes = Vec::new();
+        plist::to_writer_xml(&mut wrapper_bytes, &wrapper_plist).unwrap();
+        fs::write(&plist_path, &wrapper_bytes).unwrap();
+        let _ = fs::remove_file(home.join("launchctl-log"));
+        let wrap_err = rollback_macos_with(&runtime, None, Duration::from_secs(2), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            wrap_err.contains("reinstall"),
+            "wrapper live plist without backup must tell operator to reinstall: {wrap_err}"
+        );
+        assert!(
+            !fs::read_to_string(home.join("launchctl-log"))
+                .unwrap_or_default()
+                .contains("bootout"),
+            "wrapper live plist without backup must fail BEFORE bootout"
+        );
+
+        // 3) Missing `.plist.previous` with a valid direct live plist rolls back cleanly.
+        fs::write(&plist_path, &direct_bytes).unwrap();
+        let _ = fs::remove_file(home.join("launchctl-log"));
+        let rb = rollback_macos_with(&runtime, None, Duration::from_secs(2), false).unwrap();
+        assert_eq!(rb.exit_code, 0, "{}", rb.receipt);
+        assert_eq!(
+            fs::canonicalize(home.join("current")).unwrap(),
+            fs::canonicalize(home.join("releases/0.14.0")).unwrap()
+        );
+        let active: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
+        assert_eq!(
+            active["ProgramArguments"],
+            json!([format!("{}/current/bin/steve-hub", home.display())])
         );
     }
 
