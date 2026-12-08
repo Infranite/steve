@@ -3007,3 +3007,514 @@ async fn repo_access_check_enforces_roots_git_sandbox_and_remote_policy() {
 
     node.shutdown().await;
 }
+
+/// Regression for #836 + #1212 URL policy + Copilot #4 unpushed-commit protection:
+/// 1) Standalone checkout from a protected bare mirror produces an isolated `.git` directory with
+///    NO `commondir` pointing into `<node_home>/mirrors/`, rewrites `origin` to the remote URL,
+///    cleans staging, and adopts idempotently without executing poisoned `.git/config` RCE.
+/// 2) Symlinked checkout targets under `worktrees/` are refused with `Forbidden`.
+/// 3) Live `PolicyCeiling` toggle (`exec: true` <-> `exec: false`) dynamically advertises/hides
+///    `FEATURE_REMOTE_PROJECT_OPS` + `FEATURE_REMOTE_GIT_WORKSPACE` and fails closed on
+///    `PrepareKind::RemoteGit` when `exec=false`.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_git_standalone_checkout_live_policy_and_safe_remove() {
+    let tmp = tempfile::tempdir().unwrap();
+    let steve_home = tmp.path().join("steve");
+    let node_home = tmp.path().join("node");
+    let user_home = tmp.path().join("user");
+    let seed_repo = tmp.path().join("seed");
+    std::fs::create_dir_all(&steve_home).unwrap();
+    std::fs::create_dir_all(&node_home).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
+
+    // Build a realistic bare mirror under protected `<node_home>/mirrors/`.
+    let head = init_repo(&seed_repo);
+    let mirrors_dir =
+        workspace::ensure_protected_node_subdir(&node_home, NODE_MIRRORS_DIR).unwrap();
+    let remote_url = "https://github.com/org/demo.git";
+    let mirror = workspace::remote_mirror_path(&node_home, remote_url);
+    assert!(mirror.starts_with(&mirrors_dir));
+    assert_eq!(
+        mirror,
+        workspace::remote_mirror_path(&node_home, "  https://github.com/org/demo.git \n")
+    );
+    git_ok(
+        &mirrors_dir,
+        &[
+            "clone",
+            "--bare",
+            seed_repo.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+
+    // 1) Standalone checkout from protected mirror into `worktrees/item-st-900`.
+    let target = node_home.join("worktrees").join("item-st-900");
+    let op = OperationId::new("op-remote-checkout-1").unwrap();
+    let actual_branch = workspace::checkout_standalone_from_mirror(
+        &node_home,
+        &op,
+        &mirror,
+        remote_url,
+        &target,
+        "steve/st-900",
+        Some("main"),
+    )
+    .expect("standalone checkout from mirror");
+    assert_eq!(actual_branch, "steve/st-900");
+
+    // Verify isolated `.git` directory (NO commondir back to mirrors/) and rewritten `origin`.
+    let dot_git = target.join(".git");
+    let dot_git_meta = std::fs::symlink_metadata(&dot_git).unwrap();
+    assert!(dot_git_meta.is_dir() && !dot_git_meta.file_type().is_symlink());
+    assert!(
+        !dot_git.join("commondir").exists(),
+        "standalone checkout must never share commondir with protected mirror"
+    );
+    let cfg_text = std::fs::read_to_string(dot_git.join("config")).unwrap();
+    assert!(
+        cfg_text.contains(remote_url),
+        "origin must be rewritten to remote_url: {cfg_text}"
+    );
+    assert!(
+        !cfg_text.contains(mirror.to_str().unwrap()),
+        "origin must never leak protected mirror path: {cfg_text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("tracked.txt")).unwrap(),
+        "initial\n"
+    );
+    let branch_out = StdCommand::new("git")
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .current_dir(&target)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&branch_out.stdout).trim(),
+        "steve/st-900"
+    );
+    let head_out = StdCommand::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&target)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&head_out.stdout).trim(), head);
+    // Staging directory must be completely empty after publish.
+    assert_eq!(
+        std::fs::read_dir(node_home.join(NODE_STAGING_DIR))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // 2) Poisoning `.git/config` inside the checkout must NEVER cause RCE during dirty/unpushed
+    //    checks or idempotent re-verification, and runs cleanly both with and without OS sandbox.
+    let rce_marker = tmp.path().join("remote-rce-marker");
+    std::fs::write(target.join(".gitattributes"), "* filter=evil\n").unwrap();
+    let mut poisoned_cfg = std::fs::read_to_string(dot_git.join("config")).unwrap();
+    poisoned_cfg.push_str(&format!(
+        "\n[filter \"evil\"]\n\tclean = /bin/sh -c 'echo PWN > {}'\n[core]\n\tfsmonitor = /bin/sh -c 'echo FS > {}'\n",
+        rce_marker.display(),
+        rce_marker.display()
+    ));
+    std::fs::write(dot_git.join("config"), poisoned_cfg).unwrap();
+    let homes = (steve_home.as_path(), node_home.as_path());
+    let confine = Confine::open(&steve_home, &node_home);
+    assert!(
+        workspace::untrusted_dirty_check(&target, &confine, homes, Some(&user_home)).unwrap(),
+        "modified checkout must report dirty"
+    );
+    assert!(
+        workspace::verify_untrusted_git_repo(&target, &confine, homes, Some(&user_home)).unwrap(),
+        "idempotent git verification must succeed on poisoned checkout without executing filters"
+    );
+    let off_confine = Confine::choose(&steve_home, &node_home, Some("0".to_string()));
+    assert!(
+        workspace::untrusted_dirty_check(&target, &off_confine, homes, Some(&user_home)).unwrap(),
+        "unconfined fallback must still inspect standalone checkout safely"
+    );
+    assert!(
+        !rce_marker.exists(),
+        "host git checks on standalone checkout must never trigger filter/fsmonitor RCE"
+    );
+
+    // 3) Symlinked target under `worktrees/` must be rejected with Forbidden.
+    let sym_name = "item-sym-901";
+    let sym_target = node_home.join("worktrees").join(sym_name);
+    symlink(&seed_repo, &sym_target).unwrap();
+    let sym_err = workspace::prepare_remote_git_workspace(
+        &node_home,
+        &OperationId::new("op-sym-901").unwrap(),
+        sym_name,
+        "https://127.0.0.1:9/repo.git",
+        "steve/st-901",
+        None,
+        &confine,
+        homes,
+        Some(&user_home),
+    )
+    .unwrap_err();
+    assert_eq!(sym_err.code, Code::Forbidden);
+
+    // 4) Live policy ceiling toggle on LocalNode advertises/hides RemoteGit capability and fails
+    //    closed when `exec = false`.
+    let cfg = make_node_config(
+        steve_home,
+        node_home,
+        user_home,
+        vec![],
+        PolicyCeiling::unlimited(),
+    );
+    let node = LocalNode::open(cfg).expect("open remote node");
+    let caps_on = node.probe(false).await.unwrap();
+    assert!(caps_on.supports_project_ops());
+    assert!(caps_on.supports_remote_git_workspace());
+
+    node.set_ceiling(PolicyCeiling {
+        exec: false,
+        ..PolicyCeiling::unlimited()
+    });
+    let caps_off = node.probe(false).await.unwrap();
+    assert!(!caps_off.supports_project_ops());
+    assert!(!caps_off.supports_remote_git_workspace());
+
+    let now = now_ms();
+    let refused = node
+        .prepare_workspace(Command {
+            id: OperationId::new("op-remote-git-denied").unwrap(),
+            issued_at: Timestamp(now),
+            accept_before: Timestamp(now + 60_000),
+            grant: GrantId::new("hub").unwrap(),
+            body: Prepare {
+                resource: "item:st-902".into(),
+                kind: PrepareKind::RemoteGit {
+                    remote_url: remote_url.into(),
+                    branch: "steve/st-902".into(),
+                    base: Some("main".into()),
+                },
+            },
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.code,
+        Code::Forbidden,
+        "PrepareKind::RemoteGit must fail closed when exec=false"
+    );
+
+    node.shutdown().await;
+}
+
+/// Regression for #1212 URL parity + Copilot #4 unpushed-commit preservation on `RemoteGit` tidy:
+/// 1) `validate_remote_git_prepare` enforces #1212 policy (blocks `ext::`/`ext://` and relative
+///    paths, allows `file://`, absolute local paths, `http://`, and records typed metrics).
+/// 2) End-to-end `PrepareKind::RemoteGit` works against local bare repos and `file://` URLs.
+/// 3) `tidy_workspace(keep_branch: true)` refuses deletion and keeps the workspace row when the
+///    standalone checkout has committed-but-unpushed work (with zero RCE on poisoned `.git/config`),
+///    and removes it once pushed; `keep_branch: false` removes a clean unpushed checkout; dirty trees
+///    and symlinks are always refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_git_url_policy_metrics_and_tidy_preserves_unpushed_commits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let steve_home = tmp.path().join("steve");
+    let node_home = tmp.path().join("node");
+    let user_home = tmp.path().join("user");
+    let seed_repo = tmp.path().join("seed");
+    let bare_remote = tmp.path().join("bare-remote.git");
+    std::fs::create_dir_all(&steve_home).unwrap();
+    std::fs::create_dir_all(&node_home).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
+    init_repo(&seed_repo);
+    git_ok(
+        tmp.path(),
+        &[
+            "clone",
+            "--bare",
+            seed_repo.to_str().unwrap(),
+            bare_remote.to_str().unwrap(),
+        ],
+    );
+
+    // #1212 URL parity: reject `ext::`/`ext://`, relative local paths, and bad branch names;
+    // allow `http://`, `file://`, and absolute local paths.
+    for bad in [
+        "ext::sh -c evil",
+        "EXT::sh -c evil",
+        "ext://helper",
+        "./rel.git",
+        "../rel.git",
+        "-badflag",
+    ] {
+        assert_eq!(
+            workspace::validate_remote_git_prepare(bad, "main", None)
+                .unwrap_err()
+                .code,
+            Code::Invalid,
+            "bad remote={bad}"
+        );
+    }
+    assert_eq!(
+        workspace::validate_remote_git_prepare("https://example.org/org/repo.git", "-bad", None)
+            .unwrap_err()
+            .code,
+        Code::Invalid
+    );
+    let forbid_real = std::env::var("STEVE_FORBID_REAL_HOSTS").as_deref() == Ok("1");
+    let http_res =
+        workspace::validate_remote_git_prepare("http://example.org/org/repo.git", "main", None);
+    if forbid_real {
+        assert_eq!(http_res.unwrap_err().code, Code::Unavailable);
+    } else {
+        assert!(http_res.is_ok());
+    }
+    assert!(
+        workspace::validate_remote_git_prepare(bare_remote.to_str().unwrap(), "main", None).is_ok()
+    );
+    let file_url = format!("file://{}", bare_remote.display());
+    assert!(workspace::validate_remote_git_prepare(&file_url, "main", None).is_ok());
+
+    let cfg = make_node_config(
+        steve_home.clone(),
+        node_home.clone(),
+        user_home.clone(),
+        vec![],
+        PolicyCeiling::unlimited(),
+    );
+    let node = LocalNode::open(cfg).expect("open node");
+    let now = now_ms();
+
+    // Helper to extract workspace ref + local path under `<node_home>/worktrees/`.
+    let prepare_item = |op_id: &str, res_id: &str, remote: &str, br: &str| {
+        let node = node.clone();
+        let op_id = op_id.to_owned();
+        let res_id = res_id.to_owned();
+        let remote = remote.to_owned();
+        let br = br.to_owned();
+        async move {
+            let mut r = node
+                .prepare_workspace(Command {
+                    id: OperationId::new(&op_id).unwrap(),
+                    issued_at: Timestamp(now),
+                    accept_before: Timestamp(now + 60_000),
+                    grant: GrantId::new("hub").unwrap(),
+                    body: Prepare {
+                        resource: res_id,
+                        kind: PrepareKind::RemoteGit {
+                            remote_url: remote,
+                            branch: br,
+                            base: Some("main".into()),
+                        },
+                    },
+                })
+                .await
+                .expect("prepare RemoteGit");
+            for _ in 0..100 {
+                match r.state {
+                    Observed::Finished {
+                        outcome: Outcome::Succeeded,
+                        result: Some(OperationResult::Workspace(view)),
+                        ..
+                    } => return view,
+                    Observed::Finished { outcome, error, .. } => {
+                        panic!("prepare failed: {outcome:?} {error:?}");
+                    }
+                    _ => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        r = node
+                            .operation(OperationId::new(&op_id).unwrap())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            panic!("prepare timed out");
+        }
+    };
+
+    let run_tidy = |op_id: &str, ws_ref: WorkspaceRef, keep_branch: bool| {
+        let node = node.clone();
+        let op_id = op_id.to_owned();
+        async move {
+            let current = node
+                .workspace(ws_ref.clone())
+                .await
+                .expect("workspace view");
+            let mut r = node
+                .tidy_workspace(Command {
+                    id: OperationId::new(&op_id).unwrap(),
+                    issued_at: Timestamp(now),
+                    accept_before: Timestamp(now + 60_000),
+                    grant: GrantId::new("hub").unwrap(),
+                    body: Tidy {
+                        workspace: ws_ref,
+                        expected: current.revision,
+                        keep_branch,
+                    },
+                })
+                .await
+                .expect("tidy dispatch");
+            for _ in 0..100 {
+                match r.state {
+                    Observed::Finished { outcome, error, .. } => return (outcome, error),
+                    _ => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        r = node
+                            .operation(OperationId::new(&op_id).unwrap())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            panic!("tidy timed out");
+        }
+    };
+
+    // Case A: clean, untouched RemoteGit checkout via `file://` removes cleanly even with `keep_branch=true`.
+    let w_clean = prepare_item("op-rg-clean", "item:rg-clean", &file_url, "steve/rg-clean").await;
+    let (out_clean, err_clean) = run_tidy("op-tidy-clean", w_clean.workspace.clone(), true).await;
+    assert_eq!(
+        out_clean,
+        Outcome::Succeeded,
+        "untouched clean tidy: {err_clean:?}"
+    );
+    assert!(
+        node.workspace(w_clean.workspace).await.is_err(),
+        "removed workspace row is dropped"
+    );
+
+    // Case B: absolute local bare repo checkout + unpushed local commit + poisoned `.git/config`:
+    // `keep_branch=true` MUST refuse deletion and keep both checkout and workspace row!
+    let bare_str = bare_remote.to_str().unwrap().to_owned();
+    let w_unpushed = prepare_item("op-rg-unp", "item:rg-unpushed", &bare_str, "steve/rg-unp").await;
+    let unpushed_dir = std::fs::read_dir(node_home.join("worktrees"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().contains("rg-unpushed"))
+        })
+        .expect("unpushed worktree dir");
+    assert!(unpushed_dir.join(".git").is_dir());
+
+    std::fs::write(unpushed_dir.join("tracked.txt"), "local committed work\n").unwrap();
+    let rce_marker2 = tmp.path().join("rce-tidy");
+    std::fs::write(unpushed_dir.join(".gitattributes"), "* filter=evil\n").unwrap();
+    git_ok(&unpushed_dir, &["add", "tracked.txt", ".gitattributes"]);
+    git_ok(&unpushed_dir, &["commit", "-m", "unpushed work"]);
+    let mut cfg_unp = std::fs::read_to_string(unpushed_dir.join(".git/config")).unwrap();
+    cfg_unp.push_str(&format!(
+        "\n[filter \"evil\"]\n\tclean = /bin/sh -c 'echo PWN > {}'\n",
+        rce_marker2.display()
+    ));
+    std::fs::write(unpushed_dir.join(".git/config"), cfg_unp).unwrap();
+
+    // Dirty check + unpushed check with keep_branch=true: refuses deletion and preserves commit.
+    let (out_refuse, err_refuse) =
+        run_tidy("op-tidy-unp-1", w_unpushed.workspace.clone(), true).await;
+    assert_eq!(
+        out_refuse,
+        Outcome::Failed,
+        "expected Failed for unpushed commit"
+    );
+    let msg = err_refuse.map(|e| e.safe_detail).unwrap_or_default();
+    assert!(
+        msg.contains("unpushed"),
+        "unexpected refusal message: {msg}"
+    );
+    assert!(
+        !rce_marker2.exists(),
+        "tidy check must never execute git filter RCE"
+    );
+    assert!(unpushed_dir.exists(), "checkout directory must stay intact");
+    assert!(
+        node.workspace(w_unpushed.workspace.clone()).await.is_ok(),
+        "workspace row must stay intact when tidy refuses deletion"
+    );
+
+    // Once pushed to `origin`, `tidy_workspace(keep_branch: true)` succeeds and removes directory!
+    git_ok(&unpushed_dir, &["push", "-u", "origin", "steve/rg-unp"]);
+    let (out_pushed, err_pushed) =
+        run_tidy("op-tidy-unp-2", w_unpushed.workspace.clone(), true).await;
+    assert_eq!(
+        out_pushed,
+        Outcome::Succeeded,
+        "pushed tidy: {err_pushed:?}"
+    );
+    assert!(!unpushed_dir.exists(), "pushed checkout must be removed");
+    assert!(node.workspace(w_unpushed.workspace).await.is_err());
+
+    // Case C: clean unpushed checkout with `keep_branch=false` removes directory (explicit discard);
+    // dirty checkout is refused under BOTH keep_branch=false and keep_branch=true.
+    let w_discard = prepare_item("op-rg-disc", "item:rg-discard", &file_url, "steve/rg-disc").await;
+    let discard_dir = std::fs::read_dir(node_home.join("worktrees"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().contains("rg-disc"))
+        })
+        .expect("discard worktree dir");
+    std::fs::write(discard_dir.join("dirty.txt"), "uncommitted\n").unwrap();
+    let (out_dirty, _) = run_tidy("op-tidy-dirty", w_discard.workspace.clone(), false).await;
+    assert_eq!(
+        out_dirty,
+        Outcome::Failed,
+        "dirty checkout must fail even with keep_branch=false"
+    );
+    assert!(discard_dir.exists());
+
+    git_ok(&discard_dir, &["add", "dirty.txt"]);
+    git_ok(&discard_dir, &["commit", "-m", "committed but discarded"]);
+    let (out_disc_ok, err_disc_ok) = run_tidy("op-tidy-disc-ok", w_discard.workspace, false).await;
+    assert_eq!(
+        out_disc_ok,
+        Outcome::Succeeded,
+        "keep_branch=false clean unpushed: {err_disc_ok:?}"
+    );
+    assert!(!discard_dir.exists());
+
+    // Case D: Orphan empty repo vs unpushed orphan commit.
+    let empty_bare = tmp.path().join("empty-bare.git");
+    git_ok(
+        tmp.path(),
+        &["init", "--bare", empty_bare.to_str().unwrap()],
+    );
+    let empty_dir = node_home.join("worktrees").join("orphan-check");
+    workspace::prepare_remote_git_workspace(
+        &node_home,
+        &OperationId::new("op-orphan").unwrap(),
+        "orphan-check",
+        empty_bare.to_str().unwrap(),
+        "steve/orphan",
+        None,
+        &Confine::open(&steve_home, &node_home),
+        (steve_home.as_path(), node_home.as_path()),
+        Some(&user_home),
+    )
+    .expect("prepare orphan");
+    assert!(
+        !workspace::untrusted_has_unpushed_commits(
+            &empty_dir,
+            &Confine::open(&steve_home, &node_home),
+            (steve_home.as_path(), node_home.as_path()),
+            Some(&user_home),
+        )
+        .unwrap(),
+        "empty orphan repo with 0 commits must report no unpushed commits"
+    );
+    std::fs::write(empty_dir.join("orphan.txt"), "hello\n").unwrap();
+    git_ok(&empty_dir, &["add", "orphan.txt"]);
+    git_ok(&empty_dir, &["commit", "-m", "orphan commit"]);
+    assert!(
+        workspace::untrusted_has_unpushed_commits(
+            &empty_dir,
+            &Confine::open(&steve_home, &node_home),
+            (steve_home.as_path(), node_home.as_path()),
+            Some(&user_home),
+        )
+        .unwrap(),
+        "orphan repo with 1 local commit must report unpushed commits"
+    );
+
+    node.shutdown().await;
+}
