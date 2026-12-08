@@ -231,6 +231,7 @@ async fn steve_remember_writes_silently_to_context_without_confirm_cards() {
         bot_id: "bot_dev".into(),
         item_id: Some("ST-12".into()),
         session_id: Some("ses_1".into()),
+        ..Default::default()
     };
     let m = &e.env.modules;
     let r = candidates::remember(

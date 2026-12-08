@@ -234,6 +234,7 @@ fn cx(item: Option<&str>, session: Option<&str>) -> McpCx {
         bot_id: "mail".into(),
         item_id: item.map(String::from),
         session_id: session.map(String::from),
+        ..Default::default()
     }
 }
 

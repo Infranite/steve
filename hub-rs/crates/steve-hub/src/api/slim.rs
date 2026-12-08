@@ -433,6 +433,7 @@ mod tests {
             folded: None,
             revision: 1,
             wait: None,
+            owner_user: None,
         };
         strip_decision_view_fences(&mut view);
         assert_eq!(view.draft, "处理：{\"repo\":\"acme/widget\"}");

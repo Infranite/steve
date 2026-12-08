@@ -561,6 +561,7 @@ fn cx(user: &str) -> McpCx {
         bot_id: "agent".into(),
         item_id: None,
         session_id: None,
+        ..Default::default()
     }
 }
 

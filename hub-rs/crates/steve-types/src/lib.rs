@@ -42,6 +42,7 @@ pub mod error;
 pub mod event;
 pub mod fact;
 pub mod gateway;
+pub mod goals;
 pub mod health_watch;
 pub mod id;
 pub mod integrations;
@@ -152,6 +153,12 @@ pub use devices::{
     AdminNodesResponse, DevicesEvent, NodeReason, SessionOpenReason,
 };
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
+pub use goals::{
+    GOAL_LOG_LIMIT, GOAL_PROPOSAL_SUBJECT_TYPE, GOAL_STEPS_MAX, GOAL_TICK_COALESCE_MS,
+    GoalLogEntry, GoalStepPreview, GoalSummary, STEP_PREVIEW_PER_GOAL, STEP_STALE_DEFAULT_MS,
+    STEP_STALE_MIN_SAMPLES, STEVE_ACTIVE_GOALS_MAX, STEVE_GOALS_VISIBLE_MAX, StepState, StepWait,
+    StepWaitRow, TodoAssignee, TurnCause, UnixMs,
+};
 pub use integrations::IntegrationsEvent;
 pub use item_workbench::{
     ItemGitCommit, ItemGitDiffFile, ItemGitFileDiffResponse, ItemGitFileDiffStatus,

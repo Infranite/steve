@@ -245,7 +245,7 @@ export function indexMarksByDay(todos: Todo[], firstDay: string, lastDay: string
   const byDay = new Map<string, DayMark[]>()
   if (!firstDay || !lastDay || lastDay < firstDay) return byDay
   for (const t of todos) {
-    if (t.state !== "open") continue
+    if (t.state !== "open" || t.assignee === "steve") continue
     let day: string | null
     let mark: DayMark
     if (t.kind === "goal") {
@@ -512,7 +512,7 @@ export type DayMark = { kind: "todo"; todo: Todo; overdue: boolean } | { kind: "
 export function marksOn(todos: Todo[], day: string, tz: string, now: number): DayMark[] {
   const out: DayMark[] = []
   for (const t of todos) {
-    if (t.state !== "open") continue
+    if (t.state !== "open" || t.assignee === "steve") continue
     if (t.kind === "goal") { if (t.target_date === day) out.push({ kind: "goal", todo: t }); continue }
     if (todoDay(t, tz) === day) out.push({ kind: "todo", todo: t, overdue: isOverdue(t, now) })
   }
@@ -533,11 +533,11 @@ export function summarize(events: CalEvent[], todos: Todo[], day: string, tz: st
   const meetings = today.filter(isMeeting)
   const conflicts = meetings.filter((e) => e.conflicts_with?.length)
   const invites = today.filter(awaitsReply)
-  const open = todos.filter((t) => t.state === "open" && t.kind === "todo" && !(t.snooze_until != null && t.snooze_until > now))
+  const open = todos.filter((t) => t.assignee !== "steve" && t.state === "open" && t.kind === "todo" && !(t.snooze_until != null && t.snooze_until > now))
   const dueToday = open.filter((t) => todoDay(t, tz) === day && !isOverdue(t, now))
   const overdue = open.filter((t) => isOverdue(t, now))
   const weekEnd = plusDays(mondayOf(day), 6)
-  const goals = todos.filter((t) => t.kind === "goal" && t.state === "open" && t.target_date != null && t.target_date >= day && t.target_date <= weekEnd)
+  const goals = todos.filter((t) => t.assignee !== "steve" && t.kind === "goal" && t.state === "open" && t.target_date != null && t.target_date >= day && t.target_date <= weekEnd)
   return { meetings: meetings.length, conflicts, invites, dueToday, overdue, goals, quiet: !meetings.length && !invites.length && !dueToday.length && !overdue.length }
 }
 /** the meeting on now or next on `day`: one you have not declined, not cancelled, not over */

@@ -39,8 +39,17 @@ use crate::policy::{AlarmAction, MISSED_GRACE_MS, QuietRule, plan_alarm};
 use crate::{FlowCx, FlowResult};
 
 /// `time_alarms.kind`: the morning brief, meeting preparation, a meeting reminder, a todo reminder,
-/// a snooze wake-up.
-pub const KINDS: [&str; 5] = ["brief", "prep", "remind", "todo", "snooze"];
+/// a snooze wake-up, and internal goal alarms (`goal_stale`, `goal_time`, `goal_tick`).
+pub const KINDS: [&str; 8] = [
+    "brief",
+    "prep",
+    "remind",
+    "todo",
+    "snooze",
+    "goal_stale",
+    "goal_time",
+    "goal_tick",
+];
 
 /// A wanted alarm whose fire time is further past than this is not added or brought back.
 pub const PAST_GRACE_MS: i64 = 5 * 60_000;
@@ -192,6 +201,17 @@ pub trait AlarmSource: Send + Sync {
         id: &str,
         kind: &str,
     ) -> FlowResult<Option<AlarmLine>>;
+    /// Clock-aware variant used by [`claim_due`] at `now`. Defaults to [`Self::line`].
+    fn line_at(
+        &self,
+        c: &mut steve_store::W<'_>,
+        ws: &str,
+        id: &str,
+        kind: &str,
+        _now: i64,
+    ) -> FlowResult<Option<AlarmLine>> {
+        self.line(c, ws, id, kind)
+    }
 }
 
 /// The registered [`AlarmSource`]s.
@@ -358,11 +378,42 @@ pub fn quiet_ends(c: &mut impl Read, ws: &str, user: &str, now: i64) -> FlowResu
     Ok(q.ends(Zone::for_user(c, ws, Some(user))?.tz, now))
 }
 
+#[derive(Clone, Copy)]
+struct AlarmRoute {
+    topic_name: &'static str,
+    alarm_kind: &'static str,
+    quiet: QuietRule,
+    merges: bool,
+}
+
+fn route_of_kind(kind: &str) -> Option<AlarmRoute> {
+    if let Some(topic) = topic_of_kind(kind) {
+        return Some(AlarmRoute {
+            topic_name: topic.name,
+            alarm_kind: topic.alarm.unwrap_or_default(),
+            quiet: topic.quiet,
+            merges: topic.merges,
+        });
+    }
+    let alarm_kind = match kind {
+        "goal_stale" => "goal_stale",
+        "goal_time" => "goal_time",
+        "goal_tick" => "goal_tick",
+        _ => return None,
+    };
+    Some(AlarmRoute {
+        topic_name: steve_store::goals::GOAL_ALARM_TOPIC,
+        alarm_kind,
+        quiet: QuietRule::Silent,
+        merges: false,
+    })
+}
+
 /// The alarms that fire as one event: one owner's of one topic in a round.
 struct Group {
     ws: String,
     owner: String,
-    topic: &'static Topic,
+    route: AlarmRoute,
     ids: Vec<String>,
     lines: Vec<AlarmLine>,
     late: bool,
@@ -382,7 +433,7 @@ enum RowOutcome {
     Held,
     Fire {
         due: Alarm,
-        topic: &'static Topic,
+        route: AlarmRoute,
         line: AlarmLine,
         late: bool,
     },
@@ -401,11 +452,11 @@ fn claim_one(
         Alarms(w).cancel(id, now)?;
         Ok(Some(RowOutcome::Cancelled))
     };
-    let Some(topic) = topic_of_kind(&d.kind) else {
+    let Some(route) = route_of_kind(&d.kind) else {
         return cancel(w);
     };
     let ends = quiet_ends(w, &d.ws, &d.owner, now)?;
-    let out = match plan_alarm(d.fire_at, d.stale_at, now, ends, topic.quiet) {
+    let out = match plan_alarm(d.fire_at, d.stale_at, now, ends, route.quiet) {
         AlarmAction::Stale => {
             Alarms(w).stale(id, now)?;
             Alarms(w).mark(&d.ws, &d.subject)?;
@@ -420,7 +471,7 @@ fn claim_one(
         AlarmAction::Fire { late_ms } => {
             let line = match d.subject.split_once(':') {
                 Some((family, id)) => match sources.get(family) {
-                    Some(source) => w.scope(|w| source.line(w, &d.ws, id, &d.kind))?,
+                    Some(source) => w.scope(|w| source.line_at(w, &d.ws, id, &d.kind, now))?,
                     None => None,
                 },
                 None => None,
@@ -432,7 +483,7 @@ fn claim_one(
             Alarms(w).mark(&d.ws, &d.subject)?;
             RowOutcome::Fire {
                 due: d,
-                topic,
+                route,
                 line,
                 late: late_ms > MISSED_GRACE_MS,
             }
@@ -464,15 +515,15 @@ pub fn claim_due(store: &Store, sources: &AlarmSources, now: i64) -> FlowResult<
                 Some(RowOutcome::Held) => out.held += 1,
                 Some(RowOutcome::Fire {
                     due: d,
-                    topic,
+                    route,
                     line,
                     late,
                 }) => {
                     if let Some(g) = groups.iter_mut().find(|g| {
-                        topic.merges
+                        route.merges
                             && g.ws == d.ws
                             && g.owner == d.owner
-                            && g.topic.name == topic.name
+                            && g.route.topic_name == route.topic_name
                     }) {
                         g.ids.push(d.id);
                         if !g
@@ -487,7 +538,7 @@ pub fn claim_due(store: &Store, sources: &AlarmSources, now: i64) -> FlowResult<
                         groups.push(Group {
                             ws: d.ws,
                             owner: d.owner,
-                            topic,
+                            route,
                             ids: vec![d.id],
                             lines: vec![line],
                             late,
@@ -499,7 +550,7 @@ pub fn claim_due(store: &Store, sources: &AlarmSources, now: i64) -> FlowResult<
         for Group {
             ws,
             owner,
-            topic,
+            route,
             ids,
             lines,
             late,
@@ -507,7 +558,7 @@ pub fn claim_due(store: &Store, sources: &AlarmSources, now: i64) -> FlowResult<
         {
             let payload = AlarmFired {
                 owner,
-                kind: topic.alarm.unwrap_or_default().into(),
+                kind: route.alarm_kind.into(),
                 alarms: ids.clone(),
                 lines,
                 late,
@@ -516,7 +567,7 @@ pub fn claim_due(store: &Store, sources: &AlarmSources, now: i64) -> FlowResult<
             let ev = steve_store::outbox::append(
                 w,
                 &ws,
-                topic.name,
+                route.topic_name,
                 ALARM_FIRED_V,
                 &serde_json::to_value(&payload)?,
             )?;
