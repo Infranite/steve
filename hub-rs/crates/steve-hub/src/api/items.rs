@@ -371,9 +371,245 @@ pub async fn get_one(
         );
         out.insert("dependents".into(), json!(r.deps_dependents(&id)?));
         out.insert("thread".into(), r.thread_item(&id)?.unwrap_or(Value::Null));
+        let thread_ref = out.get("thread").cloned();
+        let goal_ref = out.get("goal").and_then(Value::as_str).map(str::to_owned);
+        let (origin, digest_rollup, digest_batch) = resolve_item_detail(
+            &r.0,
+            &c.ws,
+            &id,
+            &out,
+            thread_ref.as_ref().filter(|v| !v.is_null()),
+            goal_ref.as_deref(),
+        )?;
+        if let Some(origin) = origin {
+            out.insert("origin_view".into(), json!(origin));
+        }
+        if let Some(rollup) = digest_rollup {
+            out.insert("digest_rollup".into(), json!(rollup));
+        }
+        if let Some(batch) = digest_batch {
+            out.insert("digest_batch".into(), json!(batch));
+        }
         ok(Value::Object(out))
     })
     .await
+}
+
+/// Bounds origin excerpt length in item detail responses without truncating typical user prompts.
+const MAX_ORIGIN_TEXT_CHARS: usize = 240;
+
+fn clip_origin_text(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let head: String = trimmed.chars().take(max_chars).collect();
+    format!("{head}…")
+}
+
+fn resolve_item_detail(
+    store: &steve_store::Store,
+    ws: &str,
+    id: &str,
+    item: &Obj,
+    thread: Option<&Value>,
+    goal: Option<&str>,
+) -> std::result::Result<
+    (
+        Option<steve_types::ItemOriginView>,
+        Option<steve_types::DigestRollup>,
+        Option<steve_types::DigestBatchSummary>,
+    ),
+    crate::error::BackendError,
+> {
+    let created = item.get("created").and_then(Value::as_i64);
+    let source_arr = item.get("source").and_then(Value::as_array);
+    let source_label = source_arr
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let source_code = source_arr
+        .and_then(|a| a.get(1))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let parent_item_id = item
+        .get("parent")
+        .and_then(|p| p.get("item"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let goal_str = goal.unwrap_or("");
+    let thread_origin_msg = thread
+        .and_then(|t| t.get("origin_msg"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .and_then(|msg_id| store.messages().get(msg_id).ok().flatten())
+        .filter(|m| m.workspace_id == ws);
+
+    store
+        .read(|sr| -> steve_store::Result<_> {
+            let digest_rollup = steve_digest::rollup::compute_parent(sr, ws, id)?;
+            let digest_batch = if digest_rollup.is_none() {
+                steve_digest::rollup::compute_child(sr, ws, id)?
+            } else {
+                None
+            };
+
+            let origin = if let Some(ref rollup) = digest_rollup {
+                let parent = steve_store::digest::batches_on(sr).parent_by_item(ws, id)?;
+                let backlog = parent
+                    .as_ref()
+                    .map(|p| p.backlog_initial)
+                    .unwrap_or(rollup.progress.backlog_initial);
+                Some(steve_types::ItemOriginView {
+                    kind: "digest_parent".into(),
+                    label: steve_i18n::t!("hub.item.origin.digest_parent"),
+                    text: steve_i18n::t!(
+                        "hub.item.origin.digest_parent_text",
+                        name = rollup.schedule_name,
+                        day = rollup.local_day,
+                        backlog = backlog
+                    ),
+                    author: None,
+                    created,
+                    href: Some("#/auto/schedules".into()),
+                    schedule_id: Some(rollup.flow_id.clone()),
+                    schedule_name: Some(rollup.schedule_name.clone()),
+                    backlog_count: Some(backlog),
+                    parent_item_id: None,
+                    batch_no: None,
+                })
+            } else if let Some(ref batch) = digest_batch {
+                Some(steve_types::ItemOriginView {
+                    kind: "digest_batch".into(),
+                    label: steve_i18n::t!("hub.item.origin.digest_batch", n = batch.batch_no),
+                    text: steve_i18n::t!(
+                        "hub.item.origin.digest_batch_text",
+                        name = batch.schedule_name,
+                        n = batch.batch_no,
+                        backlog = batch.backlog_at_start
+                    ),
+                    author: None,
+                    created,
+                    href: Some(format!("#/items/{}", batch.parent_item_id)),
+                    schedule_id: Some(batch.flow_id.clone()),
+                    schedule_name: Some(batch.schedule_name.clone()),
+                    backlog_count: Some(batch.backlog_at_start),
+                    parent_item_id: Some(batch.parent_item_id.clone()),
+                    batch_no: Some(batch.batch_no),
+                })
+            } else if let Some(ref msg) = thread_origin_msg {
+                Some(steve_types::ItemOriginView {
+                    kind: "thread".into(),
+                    label: steve_i18n::t!("hub.item.origin.thread"),
+                    text: clip_origin_text(&msg.text, MAX_ORIGIN_TEXT_CHARS),
+                    author: Some(msg.author.clone()),
+                    created: Some(msg.created),
+                    href: Some(format!("#/?msg={}", msg.id)),
+                    schedule_id: None,
+                    schedule_name: None,
+                    backlog_count: None,
+                    parent_item_id: None,
+                    batch_no: None,
+                })
+            } else {
+                let flow_runs = steve_store::base::links::Links(sr).destinations(
+                    ws,
+                    &steve_store::base::ObjRef::new("item", id),
+                    "from",
+                    "flow_run",
+                )?;
+                if let Some(run_id) = flow_runs.first()
+                    && let Some(run) = steve_store::RunRows(sr).get(run_id)?
+                {
+                    let sched = steve_store::Schedules(sr).get(&run.flow_id)?;
+                    let (kind, label, sched_name) = match &sched {
+                        Some(s) => (
+                            "schedule".to_owned(),
+                            steve_i18n::t!("hub.item.origin.schedule", name = s.name),
+                            Some(s.name.clone()),
+                        ),
+                        None => (
+                            "flow".to_owned(),
+                            steve_i18n::t!("hub.item.origin.flow"),
+                            None,
+                        ),
+                    };
+                    Some(steve_types::ItemOriginView {
+                        kind,
+                        label,
+                        text: clip_origin_text(goal_str, MAX_ORIGIN_TEXT_CHARS),
+                        author: None,
+                        created: Some(run.started),
+                        href: Some(match &sched {
+                            Some(_) => "#/auto/schedules".into(),
+                            None => format!("#/auto/rule/{}", run.flow_id),
+                        }),
+                        schedule_id: Some(run.flow_id),
+                        schedule_name: sched_name,
+                        backlog_count: None,
+                        parent_item_id,
+                        batch_no: None,
+                    })
+                } else if let Some(ref pid) = parent_item_id
+                    && let Some((parent_title, _)) =
+                        steve_store::item_repo::item_brief(sr, ws, pid)?
+                {
+                    Some(steve_types::ItemOriginView {
+                        kind: "subitem".into(),
+                        label: steve_i18n::t!("hub.item.origin.subitem"),
+                        text: parent_title,
+                        author: None,
+                        created,
+                        href: Some(format!("#/items/{pid}")),
+                        schedule_id: None,
+                        schedule_name: None,
+                        backlog_count: None,
+                        parent_item_id: Some(pid.clone()),
+                        batch_no: None,
+                    })
+                } else {
+                    let kind = source_code.as_deref().unwrap_or("manual").to_owned();
+                    let label = match source_code.as_deref() {
+                        Some("chan") => steve_i18n::t!("hub.item.origin.channel"),
+                        Some("mail") => steve_i18n::t!("hub.item.origin.mail"),
+                        Some("github") => "GitHub".to_owned(),
+                        Some("a2a") => steve_i18n::t!("hub.item.origin.a2a"),
+                        Some("propose" | "proposal") => steve_i18n::t!("hub.item.origin.proposal"),
+                        Some("sched") => source_label
+                            .clone()
+                            .unwrap_or_else(|| steve_i18n::t!("hub.item.origin.flow")),
+                        Some("manual") => steve_i18n::t!("hub.item.origin.manual"),
+                        _ => source_label
+                            .clone()
+                            .unwrap_or_else(|| steve_i18n::t!("hub.item.origin.manual")),
+                    };
+                    let fallback_text = if !goal_str.trim().is_empty() {
+                        clip_origin_text(goal_str, MAX_ORIGIN_TEXT_CHARS)
+                    } else {
+                        item.get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned()
+                    };
+                    Some(steve_types::ItemOriginView {
+                        kind,
+                        label,
+                        text: fallback_text,
+                        author: None,
+                        created,
+                        href: None,
+                        schedule_id: None,
+                        schedule_name: None,
+                        backlog_count: None,
+                        parent_item_id,
+                        batch_no: None,
+                    })
+                }
+            };
+
+            Ok((origin, digest_rollup, digest_batch))
+        })
+        .map_err(|e| crate::error::BackendError::msg(e.to_string()))
 }
 
 pub async fn dependency_get(

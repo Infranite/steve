@@ -10,7 +10,7 @@ use steve_store::base::ObjRef;
 use steve_store::base::links::{Links, NewLink};
 
 use crate::exec::REPORT_TIMEOUT;
-use crate::ports::{ItemCandidateRequest, ItemRequest};
+use crate::ports::{DigestBatchRequest, ItemCandidateRequest, ItemRequest};
 use crate::runs::RunRow;
 use crate::schedules::{self, Schedule};
 use crate::{FlowCx, FlowResult};
@@ -120,6 +120,61 @@ async fn item_create(cx: &FlowCx, run: &RunRow, cfg: &Value) -> FlowResult<Actio
     if let Err(why) = schedules::can_run(cx.core.as_ref(), cx.store(), &ws, &spec) {
         return Ok(fail(why));
     }
+    let tag_ids: Vec<String> = cfg["tags"]
+        .as_array()
+        .map(|t| {
+            t.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let project = cfg["project"].as_str().map(String::from);
+    let is_bound_digest = cx
+        .store()
+        .read(|r| steve_store::digest::packets_on(r).schedule(&ws))?
+        .as_deref()
+        == Some(run.flow_id.as_str());
+    if is_bound_digest {
+        let local_day = schedules::local(at, tz, "%Y-%m-%d");
+        let mm_dd = schedules::local(at, tz, "%m-%d");
+        let now = cx.now();
+        let created = match cx
+            .core
+            .create_digest_batch(DigestBatchRequest {
+                ws: ws.clone(),
+                flow_id: run.flow_id.clone(),
+                flow_run_id: run.id.clone(),
+                schedule_name: s.name.clone(),
+                local_day,
+                mm_dd,
+                what: what.to_owned(),
+                planned,
+                last,
+                bot,
+                project,
+                tag_ids,
+                requester,
+                propose,
+                accept_auto: cfg["accept"] == "auto",
+                now,
+            })
+            .await
+        {
+            Ok(created) => created,
+            Err(e) => return Ok(fail(format!("建立整理批次事项失败：{e}"))),
+        };
+        return Ok(ActionOutcome::Done {
+            output: json!({
+                "item_id": created.child_item_id,
+                "parent_item_id": created.parent_item_id,
+                "batch_no": created.batch_no,
+            }),
+            outcome: "item",
+            label: format!("建立第 {} 批 {}", created.batch_no, created.child_item_id),
+            item_id: Some(created.child_item_id),
+            cost: 0.0,
+        });
+    }
     let req = ItemRequest {
         requester,
         requested_by: steve_types::RequestedBy::Schedule {
@@ -130,15 +185,8 @@ async fn item_create(cx: &FlowCx, run: &RunRow, cfg: &Value) -> FlowResult<Actio
         goal: format!("{what}\n\n（定时任务「{}」，{planned}{last}）", s.name),
         bot: Some(bot),
         node_tag: None,
-        project: cfg["project"].as_str().map(String::from),
-        tag_ids: cfg["tags"]
-            .as_array()
-            .map(|t| {
-                t.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        project,
+        tag_ids,
         source: ("定时".into(), steve_types::ItemSourceKind::Sched),
         propose,
         proposal_prompt: None,

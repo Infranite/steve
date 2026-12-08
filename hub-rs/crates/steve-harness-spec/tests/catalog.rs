@@ -140,6 +140,18 @@ fn the_catalog_preserves_the_pre_extraction_registry() {
                 "dirs": ["credentials", "oauth"],
             });
         }
+        entry["properties"]["login_cli"] = match id.as_str() {
+            "claude-code" => json!({"manual_command": "claude auth login"}),
+            "codex" => json!({"manual_command": "codex login --device-auth"}),
+            "gemini" => json!({"manual_command": "gemini"}),
+            "github-copilot-cli" => json!({"manual_command": "copilot login"}),
+            "opencode" => json!({"manual_command": "opencode auth login"}),
+            "qwen-code" => json!({"manual_command": "qwen"}),
+            "kimi-code" => json!({"manual_command": "kimi login"}),
+            "cursor" => json!({"manual_command": "cursor-agent login"}),
+            "antigravity" => json!({"manual_command": "agy"}),
+            _ => Value::Null,
+        };
         entry["env"]
             .as_array_mut()
             .unwrap()
@@ -652,5 +664,21 @@ fn kimi_login_declares_credential_and_oauth_dirs() {
             .unwrap()
             .login;
         assert!(!other.subdirs_only(), "{id} should not be subdirs_only");
+    }
+}
+
+#[test]
+fn separate_adapter_component_detection_distinguishes_split_packages() {
+    for id in ["claude-code", "codex", "pi"] {
+        assert!(
+            has_separate_adapter_component(id),
+            "{id} has a separate ACP adapter component"
+        );
+    }
+    for id in ["gemini", "opencode", "antigravity", "kimi-code"] {
+        assert!(
+            !has_separate_adapter_component(id),
+            "{id} should not be flagged as having a separate adapter component"
+        );
     }
 }

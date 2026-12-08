@@ -561,6 +561,51 @@ test("today timeline preserves side-by-side and short min-height meeting layout 
   assert.ok(evShort15 && evShort15.heightPx < chatRightModel.TIMELINE_EVENT_COMPACT_HEIGHT_PX)
 })
 
+test("extractItemOrigin uses serverOrigin fallback and extractRecentActions unwraps steve_tool_call without Steve placeholder", () => {
+  const fromServer = extractItemOrigin({
+    originMsgId: null,
+    messages: [],
+    serverOrigin: {
+      kind: "schedule",
+      label: "定期整理",
+      text: "计划「对话整理」：52 段对话待整理",
+      href: "#/auto?flow=flw_digest",
+    },
+  })
+  assert.deepEqual(fromServer, {
+    kind: "schedule",
+    label: "定期整理",
+    text: "计划「对话整理」：52 段对话待整理",
+    href: "#/auto?flow=flw_digest",
+  })
+
+  const actions = extractRecentActions([
+    [
+      [
+        "tool",
+        "steve",
+        "Steve",
+        "Steve",
+        "",
+        "done",
+        0,
+        0,
+        "",
+        "steve_tool_call",
+        "",
+        "",
+        false,
+        "call_1",
+        { name: "mcp_steve_steve_digest_read", arguments: { packet: "pkt_88", chunk: 1 } },
+      ],
+    ],
+  ])
+  assert.equal(actions.length, 1)
+  assert.equal(actions[0].tool, "steve_digest_read")
+  assert.notEqual(actions[0].verb, "Steve")
+  assert.equal(actions[0].target, "pkt_88 #1")
+})
+
 test("targetFromItemId builds item/decision/doneToday keys and preserves tab only on same key", () => {
   const openItem = targetFromItemId("ST-10")
   assert.deepEqual(openItem, {

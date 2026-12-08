@@ -33,9 +33,9 @@ pub use state_dir::StateDirRuntime;
 
 pub use capacity::{capacity_error_tail, is_capacity_error};
 pub use config::{
-    AcpConfig, default_claude_adapter, default_claude_executable, default_codex_adapter,
-    is_executable_file, is_node_script, npm_root, probe_harnesses, resolve_builtin_adapters,
-    which_in,
+    AcpConfig, default_claude_adapter, default_claude_executable,
+    default_claude_executable_for_home, default_codex_adapter, is_executable_file, is_node_script,
+    npm_root, probe_harnesses, resolve_builtin_adapters, which_in,
 };
 pub use errors::{is_dead_agent, is_stream_interruption, is_transient, stream_interruption_tail};
 pub use oneshot::{Image, OneShotError};

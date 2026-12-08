@@ -862,16 +862,20 @@ fn migration_157_enforces_project_node_binding_mode_path_check() {
     .unwrap();
 }
 
-fn open_pre_186(path: &std::path::Path) -> Connection {
+fn open_pre_thread_routing(path: &std::path::Path) -> (Connection, usize) {
+    let before = db::MIGRATIONS
+        .iter()
+        .position(|sql| sql.contains("ALTER TABLE thread_reply_tasks ADD COLUMN refs_json"))
+        .expect("thread-routing migration registered in db::MIGRATIONS");
     let c = Connection::open(path).unwrap();
-    c.execute_batch(
+    c.execute_batch(&format!(
         "CREATE TABLE schema_version (v INTEGER NOT NULL);
          CREATE TABLE schema_compat (min_reader INTEGER NOT NULL);
-         INSERT INTO schema_version VALUES (185);
-         INSERT INTO schema_compat VALUES (185);",
-    )
+         INSERT INTO schema_version VALUES ({before});
+         INSERT INTO schema_compat VALUES ({before});",
+    ))
     .unwrap();
-    for (i, m) in db::MIGRATIONS[..185].iter().enumerate() {
+    for (i, m) in db::MIGRATIONS[..before].iter().enumerate() {
         if i == 119 || i == 135 || i == 137 {
             for table in ["bots", "sessions"] {
                 let present: bool = c
@@ -903,15 +907,15 @@ fn open_pre_186(path: &std::path::Path) -> Connection {
         }
         c.execute_batch(m).unwrap();
     }
-    c
+    (c, before)
 }
 
 #[test]
-fn migration_186_backfills_session_cycles_with_same_ms_boundary_and_adds_relation_columns() {
+fn migration_188_backfills_session_cycles_with_same_ms_boundary_and_adds_relation_columns() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("steve.sqlite3");
     {
-        let c = open_pre_186(&path);
+        let (c, _) = open_pre_thread_routing(&path);
         c.execute_batch(
             "INSERT OR IGNORE INTO workspaces(id,name,created) VALUES('default','Personal',1);
              -- Case 1: normal diff-ms close & reopen
@@ -1014,10 +1018,10 @@ fn migration_186_backfills_session_cycles_with_same_ms_boundary_and_adds_relatio
 }
 
 #[test]
-fn migration_186_skips_orphan_session_without_null_constraint_error() {
+fn migration_188_skips_orphan_session_without_null_constraint_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("orphan.sqlite3");
-    let c = open_pre_186(&path);
+    let (c, before) = open_pre_thread_routing(&path);
     c.execute_batch(
         "INSERT OR IGNORE INTO workspaces(id,name,created) VALUES('default','Personal',1);
          PRAGMA foreign_keys = OFF;
@@ -1027,7 +1031,7 @@ fn migration_186_skips_orphan_session_without_null_constraint_error() {
            VALUES('ses_orphan','default','ST-ORPHAN',1,'claude-code','.','ended','h12',200,250);",
     )
     .unwrap();
-    c.execute_batch(db::MIGRATIONS[185]).unwrap();
+    c.execute_batch(db::MIGRATIONS[before]).unwrap();
     let cycle: i64 = c
         .query_row(
             "SELECT cycle FROM sessions WHERE id = 'ses_orphan'",

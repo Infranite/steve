@@ -3,6 +3,7 @@
  * identities as live events arrive without O(N^2) turn rebuilds. */
 import type { REvent, RSubtaskStatus, RSubtaskView } from "../api"
 import i18n, { t } from "../i18n"
+import { describeSteveTool, resolveSteveToolLabel, unwrapSteveTool } from "./steve-tool-display"
 
 export type Ev = any[]
 export const toolId = (e: Ev): string => (e[0] === "tool" && typeof e[15] === "string" ? e[15] : "")
@@ -27,22 +28,30 @@ const diffLines = (s: unknown) => String(s ?? "").split("\n").filter((l, _i, a) 
 const diffText = (d: any) => [...diffLines(d.old).map((l) => "- " + l), ...diffLines(d.new).map((l) => "+ " + l)].join("\n")
 export type FileDiff = [path: string, added: number, removed: number]
 function toolName(name: string) {
-  const label = i18n.getResource(i18n.language, "core", "steveTool." + name)
-  return typeof label === "string" ? label : name
+  return resolveSteveToolLabel(name, (short) => {
+    const label = i18n.getResource(i18n.language, "core", "steveTool." + short)
+    return typeof label === "string" ? label : undefined
+  })
 }
 
 /** a tool's whole current view (transcript `tool`, the Node protocol's ToolView) → its transcript tuple, in place */
 function toolEv(t: Ev, v: any) {
-  const name = String(v.name ?? ""), short = name.replace(/^mcp__[^_]+__/, ""), title = String(v.title ?? "")
+  const rawName = String(v.name ?? ""), title = String(v.title ?? "")
   const steve = v.origin === "steve" || v.category === "steve", live = v.phase === "succeeded" || v.phase === "failed" ? 0 : 1
-  const args = v.action?.type === "tool" && v.action.args && typeof v.action.args === "object" ? v.action.args : undefined
+  const rawArgs = v.action?.type === "tool" ? v.action.args : undefined
+  const unwrapped = steve ? unwrapSteveTool(rawName, rawArgs) : { tool: rawName, args: rawArgs }
+  const name = steve ? unwrapped.tool : rawName
+  const args = unwrapped.args
+  const steveDesc = steve
+    ? describeSteveTool(name, args, String(v.target ?? (title !== "Steve" ? title : ""))) || String(v.description ?? "").trim()
+    : ""
   const result: any[] = Array.isArray(v.result) ? v.result : [], diffs = result.filter((p) => p?.type === "diff")
   const text = result.filter((p) => p?.type === "text").map((p) => String(p.text ?? "")).join("\n")
   const kind = KIND[v.category] ?? (v.action?.type === "exec" ? "run" : "other")
   let fileDiffs: FileDiff[] | undefined
   let perFilePatches: Record<string, string> | undefined
   t.length = 0
-  if (steve) t.push("tool", "steve", toolName(short), "Steve", "", live)
+  if (steve) t.push("tool", "steve", toolName(name), steveDesc, "", live)
   else t.push("tool", kind, name || title.split(" ")[0] || i18n.t("core:tool.fallback"), v.target ?? title.split(" ").slice(1).join(" ").slice(0, 80), "", live)
   if (diffs.length) {
     t[4] = diffs.map(diffText).filter(Boolean).join("\n⋯\n")
@@ -78,6 +87,7 @@ function toolEv(t: Ev, v: any) {
   if (a?.type === "exec") t[11] = a.command; else if (a?.type === "search") t[11] = a.query; else if (a?.type === "fetch") t[11] = a.url
   else if (t[1] === "run" && v.target) t[11] = v.target
   if (!steve && v.description) t[10] = v.description
+  if (steve && steveDesc) t[10] = steveDesc
   if (args) {
     if (typeof args.now === "string") t[10] = args.now
     if (Array.isArray(args.plan)) t[12] = args.plan.map((x: any) => [String(x.step ?? ""), !!x.done])

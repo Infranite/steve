@@ -289,7 +289,7 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
                 })}
               </span>
             </div>
-            <CodeBlock code={manualUpdateCommand(v, effectiveHub)} language="bash" />
+            <CodeBlock wrap code={manualUpdateCommand(v, effectiveHub)} language="bash" />
           </div>
         )}
         <div className="border-t border-border/70">
