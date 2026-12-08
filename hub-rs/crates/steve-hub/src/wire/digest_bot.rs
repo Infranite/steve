@@ -32,39 +32,91 @@ fn owner(m: &Modules, who: &Caller) -> ApiResult<()> {
     }
     Ok(())
 }
+fn compute_digest_state(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    owner: Option<&str>,
+    schedule_id: Option<&str>,
+) -> ApiResult<steve_types::DigestState> {
+    let Some(id) = schedule_id else {
+        return Ok(steve_types::DigestState::Unbound);
+    };
+    let Some(s) = schedules::get(r, ws, id)? else {
+        return Ok(steve_types::DigestState::Unbound);
+    };
+    if !s.enabled {
+        return Ok(steve_types::DigestState::Paused {
+            reason: steve_i18n::t!("hub.digest_bot.paused_disabled"),
+        });
+    }
+    if !matches!(
+        s.spec.mode,
+        schedules::Mode::Item | schedules::Mode::ItemAuto
+    ) || s.spec.requester.is_none()
+        || s.spec.requester.as_deref() != owner
+        || s.spec.overlap != OverlapPolicy::Skip
+    {
+        return Ok(steve_types::DigestState::Paused {
+            reason: steve_i18n::t!("hub.digest_bot.paused_config"),
+        });
+    }
+    if let Err(e) = schedules::check_refs(r, ws, &s.spec) {
+        return Ok(steve_types::DigestState::Paused {
+            reason: e.to_string(),
+        });
+    }
+    if let Some(revision) = steve_flow::scheduler::startup_revision(r, ws, id)? {
+        match runs::startup_check(r, ws, id, BOT_SOURCE, &revision)? {
+            runs::StartupCheck::State(Some(state)) if state.state == runs::StartupStatus::Dead => {
+                return Ok(steve_types::DigestState::Paused {
+                    reason: steve_i18n::t!("hub.digest_bot.paused_startup_failed"),
+                });
+            }
+            runs::StartupCheck::Invalid(diagnostic) => {
+                return Ok(steve_types::DigestState::Paused {
+                    reason: diagnostic.message,
+                });
+            }
+            runs::StartupCheck::State(_) => {}
+        }
+    }
+    Ok(steve_types::DigestState::Running)
+}
+
 async fn read(State(m): State<Modules>, who: Caller) -> ApiResult<Json<Value>> {
     m.blocking(move |m| {
         owner(m, &who)?;
-        let id = m.store.read(|r| r.digest_packets().schedule(&who.ws))?;
-        let mut diagnostics: Vec<Value> = match &id {
-            Some(id) => m
-                .store
-                .read::<_, steve_store::StoreError>(|r| {
-                    Ok(runs::startup_diagnostic(r, &who.ws, id, BOT_SOURCE))
-                })??
-                .map(|d| json!(d))
-                .into_iter()
-                .collect(),
-            None => Vec::new(),
-        };
-        if let Some(id) = &id {
-            let outside_team = m.store.read(|r| -> steve_store::Result<bool> {
-                let Some(s) = schedules::get(r, &who.ws, id)? else {
-                    return Ok(false);
-                };
+        let (id, diagnostics, digest_state) = m.store.read::<_, ApiError>(|r| {
+            let id = r.digest_packets().schedule(&who.ws)?;
+            let owner_id = r.members().owner(&who.ws)?;
+            let mut diagnostics: Vec<Value> = match &id {
+                Some(id) => runs::startup_diagnostic(r, &who.ws, id, BOT_SOURCE)?
+                    .map(|d| json!(d))
+                    .into_iter()
+                    .collect(),
+                None => Vec::new(),
+            };
+            if let Some(id) = &id
+                && let Some(s) = schedules::get(r, &who.ws, id)?
+            {
                 let team = default_team(r, &who.ws)?;
-                Ok(scope_for(r, &who.ws, team.as_ref(), &s.spec.bot)? == Scope::OutsideTeam)
-            })?;
-            if outside_team {
-                diagnostics.push(json!({
-                    "code": "bot_outside_team",
-                    "message": steve_i18n::t!("hub.digest.bot_outside_team"),
-                }));
+                if scope_for(r, &who.ws, team.as_ref(), &s.spec.bot)? == Scope::OutsideTeam {
+                    diagnostics.push(json!({
+                        "code": "bot_outside_team",
+                        "message": steve_i18n::t!("hub.digest.bot_outside_team"),
+                    }));
+                }
             }
-        }
-        Ok(Json(
-            json!({"schedule_id": id, "template": bot::template(), "diagnostics": diagnostics}),
-        ))
+            let digest_state =
+                compute_digest_state(r, &who.ws, owner_id.as_deref(), id.as_deref())?;
+            Ok((id, diagnostics, digest_state))
+        })?;
+        Ok(Json(json!({
+            "schedule_id": id,
+            "digest_state": digest_state,
+            "template": bot::template(),
+            "diagnostics": diagnostics,
+        })))
     })
     .await
 }
@@ -1347,6 +1399,51 @@ mod tests {
             flow_fixture::enabled_trigger_count(e.env.store(), &id).unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn read_reports_unbound_running_and_paused_digest_states() {
+        let (e, id) = bound().await;
+        let api = routes(e.flow.clone(), None).with_state(e.env.modules.clone());
+        let caller_me = caller(WS, ME);
+
+        let (st, running) = call(&api, Some(&caller_me), "GET", "/digest/bot", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(running["digest_state"], json!({"state": "running"}));
+
+        // Disable the schedule -> paused with localized reason.
+        let (st, v) = call(
+            &e.router(),
+            Some(&caller_me),
+            "PATCH",
+            &format!("/schedules/{id}"),
+            Some(&json!({"enabled": false})),
+        )
+        .await;
+        assert_eq!(st, 200, "{v}");
+        let (st, disabled) = call(&api, Some(&caller_me), "GET", "/digest/bot", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(disabled["digest_state"]["state"], "paused");
+        assert!(
+            !disabled["digest_state"]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
+
+        // Unbind schedule -> unbound.
+        let (st, _) = call(
+            &api,
+            Some(&caller_me),
+            "PUT",
+            "/digest/bot",
+            Some(&json!({"schedule_id": null})),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, unbound) = call(&api, Some(&caller_me), "GET", "/digest/bot", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(unbound["digest_state"], json!({"state": "unbound"}));
     }
 
     #[tokio::test]

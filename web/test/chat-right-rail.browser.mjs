@@ -254,6 +254,7 @@ function buildTranscriptEvents(count = 16) {
 }
 
 async function mountFixture(page, { theme = "light", railPref = "unset", initScript = null } = {}) {
+  const todos = baseTodos.map((x) => ({ ...x }))
   await page.addInitScript(({ theme, railPref }) => {
     localStorage.setItem("steve-lang", "zh-CN")
     localStorage.setItem("steve-onboarded", "1")
@@ -321,7 +322,32 @@ async function mountFixture(page, { theme = "light", railPref = "unset", initScr
         calendars: [{ id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6", state: "ok", as_of: null, error: null }],
       })
     }
-    if (path === "/api/digest/todos") return json({ todos: baseTodos })
+    if (path === "/api/digest/bot") return json({ schedule_id: "sched_digest", digest_state: { state: "running" } })
+    if (path === "/api/me/attention/since") {
+      return json({
+        seen_at: NOW,
+        now: NOW,
+        away_ms: 0,
+        show: false,
+        done_count: 0,
+        new_todos_count: 0,
+        inferred_todos_count: 0,
+        new_decisions_count: 0,
+      })
+    }
+    if (path === "/api/me/attention/seen" && req.method() === "PUT") return json({ seen_at: NOW })
+    if (path === "/api/digest/todos" && req.method() === "GET") return json({ todos })
+    if (path.startsWith("/api/digest/todos/") && req.method() === "POST") {
+      const id = path.split("/").pop()
+      const body = req.postDataJSON()
+      const found = todos.find((x) => x.id === id)
+      if (found) {
+        found.state = body.state
+        found.closed = body.state === "done" ? NOW : null
+        found.updated = NOW
+      }
+      return json({ ok: true, change: `chg_${id}`, next: null })
+    }
     if (path === "/api/settings/models") {
       return json({
         steve: { bot_id: "steve", name: "Steve", harness: "claude", model: "claude-opus-4", bot_effort: null, runs_on: "claude", models: ["claude-opus-4"], effort: null, note: null, model_note: null },
@@ -481,9 +507,11 @@ try {
     assert.equal(headerGeo1512.hasDot, true, "hero avatar must render semantic status dot")
     assert.equal(headerGeo1512.state, "idle", `expected idle hero state on quiet home, got ${headerGeo1512.state}`)
     assert.ok(headerGeo1512.label.length > 0, "accessible hero status label must remain populated")
-    await page.locator('[data-chat-right-now-line]').waitFor()
-    const nowText = (await page.locator('[data-chat-right-now-line]').innerText()).trim()
-    assert.ok(nowText.includes("14:20"), `expected now gutter clock 14:20, got ${nowText}`)
+    assert.equal(await page.locator('[data-chat-right-now-line]').count(), 0, "hourly grid now-line must be removed")
+    assert.equal(await page.locator('[data-chat-right-now-bar]').count(), 0, "hourly grid now-bar must be removed")
+    assert.equal(await page.locator('[data-chat-right-today-event="ev_standup"]').count(), 0, "ended morning meeting must be omitted from Right.Upcoming")
+    await page.locator('[data-chat-right-upcoming] [data-chat-right-today-event="ev_arch"]').waitFor()
+    await page.locator('[data-chat-right-upcoming] [data-chat-right-today-todo="td_today"]').waitFor()
     assert.equal((await page.locator('[data-nav-count="items"]').innerText()).trim(), "2", "sidebar items badge matches running + idle")
     assert.equal((await page.locator('[data-rail-toggle]').innerText()).trim(), "", "right rail toggle must be icon-only")
     assert.equal(await page.locator('[data-rail-toggle]').getAttribute("aria-label"), "今天 / 打开的那件事", "right rail toggle aria-label must describe Today / Open item")
@@ -494,22 +522,24 @@ try {
     const headText1512 = (await page.locator('[data-rail-head]').innerText()).trim()
     assert.ok(headText1512.includes("今天"), `expected 今天 in rail header, got: ${headText1512}`)
     assert.equal(/场会议|项已办|份报告/.test(headText1512), false, `Today header must omit manual counts, got: ${headText1512}`)
-    await page.locator('[data-chat-right-tomorrow-entry="td:td_tom"]').waitFor()
-    assert.equal(await page.locator('[data-chat-right-tomorrow-entry="td:td_tom"] svg').count(), 0, "open tomorrow todo must not use check icon")
+    await page.locator('[data-chat-right-open-calendar]').waitFor()
+    const tomorrowText = (await page.locator('[data-chat-right-tomorrow]').innerText()).trim()
+    assert.ok(tomorrowText.includes("明天 2 项"), `tomorrow footer must show count only, got: ${tomorrowText}`)
+    assert.equal(await page.locator('[data-chat-right-tomorrow-entry]').count(), 0, "tomorrow footer must never list individual rows")
     await page.evaluate(() => document.fonts.ready)
 
-    // Verify 30vw width at 1512 (~454px) & past meeting without line-through
+    // Verify 30vw width at 1512 (~454px) & checklist meeting styling
     const asideWidth1512 = await page.locator('[data-rail="aside"]').evaluate((el) => el.getBoundingClientRect().width)
     assert.ok(asideWidth1512 >= 445 && asideWidth1512 <= 462, `expected ~454px at 1512, got ${asideWidth1512}`)
-    const pastDeco = await page.locator('[data-chat-right-today-event="ev_standup"]').evaluate((el) => getComputedStyle(el).textDecorationLine)
-    assert.ok(!pastDeco.includes("line-through"), "past meeting must not strike through")
     await noHorizontalOverflow(page, "1512-today-light")
     if (shots) await page.screenshot({ path: `${shots}/1512-today-light.png` })
 
-    // Expanding left-rail 今天完成: every done title stays out of Today right panel; clicking ST-190 opens its overview on #/
+    // Expanding left-rail 今天完成 (collapsed by default inside left scroll column): done rows show ✓ 事项完成 and stay out of Today
     const todayPanelText492 = await page.locator('[data-chat-right-panel="today"]').innerText()
+    assert.equal(await page.locator('[data-chat-todos-done-list]').count(), 0, "Done today must start collapsed by default")
     await page.locator('[data-chat-todos-done-toggle]').click()
     await page.locator('[data-chat-todo-row="done:item:ST-190"]').waitFor()
+    assert.ok((await page.locator('[data-chat-todo-row="done:item:ST-190"]').innerText()).includes("✓ 事项完成"))
     const leftDoneTitles = await page.locator('[data-chat-todos-done-list] [data-chat-todo-row] a').allInnerTexts()
     assert.ok(leftDoneTitles.length > 0, "expected completed titles in left rail")
     for (const title of leftDoneTitles) {
@@ -517,9 +547,23 @@ try {
     }
     await page.locator('[data-chat-todo-row="done:item:ST-190"] a').click()
     await page.locator('[data-chat-right-panel="overview"]').waitFor()
+    await page.locator('[data-chat-right-back-today]').waitFor()
     assert.ok(page.url().endsWith("/#/"), "clicking done row must stay on chat")
 
-    // Clicking a left-rail item opens ST-205 Overview (SubSteps, Origin, PR, Adaptive actions)
+    // Clicking top "Today" back button immediately returns to Today checklist
+    await page.locator('[data-chat-right-back-today]').click()
+    await page.locator('[data-chat-right-panel="today"]').waitFor()
+
+    // Ticking a due-today todo in Today moves it immediately into Done today with ✓ 你 & undo
+    await page.locator('[data-chat-right-todo-complete="td_today"]').click()
+    await page.locator('[data-chat-right-upcoming] [data-chat-right-today-todo="td_today"]').waitFor({ state: "detached" })
+    await page.waitForFunction(() => document.querySelector('[data-chat-todos-done-count]')?.textContent?.trim() === "3")
+    await page.locator('[data-chat-todo-row="done:todo:td_today"]').waitFor()
+    assert.ok((await page.locator('[data-chat-todo-row="done:todo:td_today"]').innerText()).includes("✓ 你"))
+    await page.locator('[data-chat-todo-undo="td_today"]').waitFor()
+
+    // Expand collapsed Running group and click ST-205 to open Overview (SubSteps, Origin, PR, Adaptive actions)
+    await page.locator('[data-chat-todos-group-toggle="running"]').click()
     await page.locator('[data-chat-todo-row="item:ST-205"]').click()
     await page.locator('[data-chat-right-pr="art_pr_218"]').waitFor()
     await page.locator('[data-chat-right-branch]').waitFor()
@@ -603,6 +647,7 @@ try {
     await page.locator('[data-chat-right-panel="today"]').waitFor()
 
     // × clears open item back to Today; × on Today collapses rail; ↗ navigates to detail
+    await page.locator('[data-chat-todos-group-toggle="running"]').click()
     await page.locator('[data-chat-todo-row="item:ST-205"]').click()
     await page.locator('[data-chat-right-panel="overview"]').waitFor()
     await page.locator('[data-chat-right-clear]').click()
@@ -632,6 +677,7 @@ try {
     await page.locator('[data-chat-todos]').waitFor()
     assert.equal(await page.locator('[data-rail="aside"]').count(), 0, "1120px rail defaults closed")
     const centerWidthClosed = await page.locator('[data-chat-scroll]').evaluate((el) => el.getBoundingClientRect().width)
+    await page.locator('[data-chat-todos-group-toggle="running"]').click()
     await page.locator('[data-chat-todo-row="item:ST-205"]').click()
     await page.locator('[data-rail-overlay="true"]').waitFor()
     const centerWidthOpen = await page.locator('[data-chat-scroll]').evaluate((el) => el.getBoundingClientRect().width)
@@ -661,6 +707,7 @@ try {
     await page.evaluate(() => document.fonts.ready)
     if (shots) await page.screenshot({ path: `${shots}/1512-today-dark.png` })
 
+    await page.locator('[data-chat-todos-group-toggle="running"]').click()
     await page.locator('[data-chat-todo-row="item:ST-205"]').click()
     await page.locator('[data-chat-right-panel="overview"]').waitFor()
     await page.locator('[data-chat-right-pr="art_pr_218"]').waitFor()
@@ -739,6 +786,7 @@ try {
       await mountFixture(page, { theme: "light", railPref: "unset", initScript })
       await page.goto(`${base}/#/`)
       await page.locator('[data-chat-right-panel="today"]').waitFor()
+      await page.locator('[data-chat-todos-group-toggle="running"]').click()
       await page.locator('[data-chat-todo-row="item:ST-205"]').click()
       await page.locator('[data-chat-right-panel="overview"]').waitFor()
       await page.locator('[data-chat-right-pr="art_pr_218"]').waitFor()
@@ -819,6 +867,9 @@ try {
         if (p === "/api/conversations") return json({ conversations: [], has_more: false, next_offset: null, total: 0 })
         if (p === "/api/calendar/sources") return json([])
         if (p === "/api/calendar/events") return json({ range: { from: "2026-12-06", to: "2026-12-07", tz: TZ, from_ms: at(0, 0, 0), to_ms: at(2, 0, 0) }, events: baseEvents, calendars: [{ id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6", state: "ok", as_of: null, error: null }] })
+        if (p === "/api/digest/bot") return json({ schedule_id: "sched_digest", digest_state: { state: "running" } })
+        if (p === "/api/me/attention/since") return json({ seen_at: NOW, now: NOW, away_ms: 0, show: false, done_count: 0, new_todos_count: 0, inferred_todos_count: 0, new_decisions_count: 0 })
+        if (p === "/api/me/attention/seen" && req.method() === "PUT") return json({ seen_at: NOW })
         if (p === "/api/digest/todos") return json({ todos: baseTodos })
         if (p === "/api/settings/models") return json({ steve: { bot_id: "steve", name: "Steve", harness: "claude", model: "claude-opus-4", bot_effort: null, runs_on: "claude", models: ["claude-opus-4"], effort: null, note: null, model_note: null }, harnesses: [], max: 3, purposes: [], agents: [] })
         if (p === "/api/items/ST-205") {
@@ -891,26 +942,12 @@ try {
       await page.locator('[data-chat-right-panel="today"]').waitFor()
       await page.locator('[data-chat-right-today-event="ev_arch"]').waitFor()
 
-      await check("M6 Today now-line z-index & flat meetings", async () => {
-        const geo = await page.evaluate(() => {
-          const ev = document.querySelector('[data-chat-right-today-event="ev_arch"]')
-          const bar = document.querySelector('[data-chat-right-now-bar]') || document.querySelector('[data-chat-right-now-line]')
-          const titleEl = ev?.querySelector("div")
-          const r = titleEl?.getBoundingClientRect()
-          const hit = r ? document.elementsFromPoint(r.left + Math.min(20, r.width / 2), r.top + r.height / 2)[0] : null
-          const standup = document.querySelector('[data-chat-right-today-event="ev_standup"]')
-          return {
-            evZ: Number(getComputedStyle(ev).zIndex) || 0,
-            barZ: Number(getComputedStyle(bar).zIndex) || 0,
-            hitInsideEvent: ev?.contains(hit) ?? false,
-            standupShadow: getComputedStyle(standup).boxShadow,
-            standupLeftBorder: getComputedStyle(standup).borderLeftWidth,
-          }
-        })
-        assert.equal(geo.hitInsideEvent, true, `red now line must sit under ev_arch title, got ${JSON.stringify(geo)}`)
-        assert.ok(geo.evZ > geo.barZ, `ev_arch z-index (${geo.evZ}) must exceed now-bar z-index (${geo.barZ})`)
-        assert.equal(geo.standupShadow, "none", `meeting card must not carry heavy lift shadow: ${geo.standupShadow}`)
-        assert.notEqual(geo.standupLeftBorder, "3px", "meeting card must not use 3px rainbow left stripe")
+      await check("M6 Today checklist omits ended meetings & hourly grid", async () => {
+        assert.equal(await page.locator('[data-chat-right-now-bar]').count(), 0)
+        assert.equal(await page.locator('[data-chat-right-today-event="ev_standup"]').count(), 0)
+        assert.equal(await page.locator('[data-chat-right-today-event="ev_arch"]').count(), 1)
+        const evTime = (await page.locator('[data-chat-right-today-event="ev_arch"] [data-chat-right-event-time]').innerText()).trim()
+        assert.equal(evTime, "14:00–15:00")
       })
 
       await check("M5.2 initial close focus", async () => {
@@ -928,6 +965,9 @@ try {
         }
       })
 
+      // Running and Idle start collapsed by default -> expand both before inspecting ST-205 / ST-MULTI
+      await page.locator('[data-chat-todos-group-toggle="running"]').click()
+      await page.locator('[data-chat-todos-group-toggle="idle"]').click()
       await page.locator('[data-chat-todo-row="item:ST-205"] a').focus()
       await page.keyboard.press("Enter")
       await page.locator('[data-chat-right-panel="overview"]').waitFor()
@@ -1150,10 +1190,10 @@ try {
         calendar: { id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6" },
         title: "周会同步",
         all_day: false,
-        start_ms: at(0, 10, 0),
-        end_ms: at(0, 11, 0),
-        start: "2026-12-06 10:00",
-        end: "2026-12-06 11:00",
+        start_ms: at(0, 19, 0),
+        end_ms: at(0, 20, 0),
+        start: "2026-12-06 19:00",
+        end: "2026-12-06 20:00",
         status: "confirmed",
         busy_only: false,
         location: "Zoom",
@@ -1165,10 +1205,10 @@ try {
         calendar: { id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6" },
         title: "架构串讲",
         all_day: false,
-        start_ms: at(0, 10, 0),
-        end_ms: at(0, 10, 30),
-        start: "2026-12-06 10:00",
-        end: "2026-12-06 10:30",
+        start_ms: at(0, 19, 15),
+        end_ms: at(0, 19, 45),
+        start: "2026-12-06 19:15",
+        end: "2026-12-06 19:45",
         status: "confirmed",
         busy_only: false,
         location: "Room A",
@@ -1180,10 +1220,10 @@ try {
         calendar: { id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6" },
         title: "15分钟快会",
         all_day: false,
-        start_ms: at(0, 13, 0),
-        end_ms: at(0, 13, 15),
-        start: "2026-12-06 13:00",
-        end: "2026-12-06 13:15",
+        start_ms: at(0, 20, 15),
+        end_ms: at(0, 20, 30),
+        start: "2026-12-06 20:15",
+        end: "2026-12-06 20:30",
         status: "confirmed",
         busy_only: false,
         location: "Meet",
@@ -1195,10 +1235,10 @@ try {
         calendar: { id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6" },
         title: "设计评审会议",
         all_day: false,
-        start_ms: at(0, 16, 0),
-        end_ms: at(0, 17, 0),
-        start: "2026-12-06 16:00",
-        end: "2026-12-06 17:00",
+        start_ms: at(0, 21, 0),
+        end_ms: at(0, 22, 0),
+        start: "2026-12-06 21:00",
+        end: "2026-12-06 22:00",
         status: "confirmed",
         busy_only: false,
         location: "Room B",
@@ -1206,7 +1246,7 @@ try {
       },
     ]
 
-    const denseNow = at(0, 18, 30)
+    const denseNow = at(0, 18, 50)
     const denseNotifications = [
       { id: "n_info_unread", kind: "system", level: "info", text: "工作区定时规则已同步", item_id: null, created: denseNow - 5 * 60_000 },
       { id: "n_419", kind: "system", level: "fail", text: "预检记录：依赖告警已记录", item_id: null, created: denseNow - 15 * 60_000 },
@@ -1254,6 +1294,20 @@ try {
         if (p === "/api/conversations") return json({ conversations: [], has_more: false, next_offset: null, total: 0 })
         if (p === "/api/calendar/sources") return json([])
         if (p === "/api/calendar/events") return json({ range: { from: "2026-12-06", to: "2026-12-07", tz: TZ, from_ms: at(0, 0, 0), to_ms: at(2, 0, 0) }, events: denseEventsOverride ?? denseEvents, calendars: [{ id: "cal_work", name: "Engineering", scope: "mine", color: "#3b82f6", state: "ok", as_of: null, error: null }] })
+        if (p === "/api/digest/bot") return json({ schedule_id: "sched_digest", digest_state: { state: "running" } })
+        if (p === "/api/me/attention/since") {
+          return json({
+            seen_at: denseSeenAt ?? denseNow,
+            now: denseNow,
+            away_ms: denseSeenAt != null ? Math.max(0, denseNow - denseSeenAt) : 0,
+            show: denseSeenAt != null && denseNow - denseSeenAt >= 30 * 60_000,
+            done_count: 5,
+            new_todos_count: denseSeenAt != null ? 2 : 0,
+            inferred_todos_count: denseSeenAt != null ? 1 : 0,
+            new_decisions_count: 0,
+          })
+        }
+        if (p === "/api/me/attention/seen" && req.method() === "PUT") return json({ seen_at: denseNow })
         if (p === "/api/digest/todos") return json({ todos: [] })
         if (p === "/api/settings/models") return json({ steve: { bot_id: "steve", name: "Steve", harness: "claude", model: "claude-opus-4", bot_effort: null, runs_on: "claude", models: ["claude-opus-4"], effort: null, note: null, model_note: null }, harnesses: [], max: 3, purposes: [], agents: [] })
         if (/^\/api\/items\/ST-\d+$/.test(p)) {
@@ -1364,25 +1418,20 @@ try {
       assert.ok(headerText.includes("今天"), `header must include 今天, got: ${headerText}`)
       assert.equal(/场会议|项已办|份报告/.test(headerText), false, `header must omit manual counts, got: ${headerText}`)
       const assertFooterCounts = async (vpLabel) => {
-        const footer = await page.evaluate(() => {
+        const doneInfo = await page.evaluate(() => {
+          const doneGroup = document.querySelector('[data-chat-todos-group="done"]')
+          const doneNum = doneGroup?.querySelector('[data-chat-todos-done-count]')?.textContent?.trim() ?? ""
           const foot = document.querySelector('[data-chat-todos-footer]')
-          const doneBtn = foot?.querySelector('[data-chat-todos-done-toggle]')
-          const allLink = foot?.querySelector('[data-chat-todos-all-items]')
-          const doneNum = foot?.querySelector('[data-chat-todos-done-count]')?.textContent?.trim() ?? ""
-          const inlineReport = foot?.querySelector('[data-chat-todos-report-count]')
-          const dr = doneBtn?.getBoundingClientRect()
-          const ar = allLink?.getBoundingClientRect()
           return {
             doneNum,
-            hasInlineReport: Boolean(inlineReport),
+            hasAllLink: Boolean(foot?.querySelector('[data-chat-todos-all-items]')),
             scrollWidth: foot ? foot.scrollWidth : 0,
             clientWidth: foot ? foot.clientWidth : 0,
-            overlap: Boolean(dr && ar && dr.right > ar.left + 1),
           }
         })
-        assert.equal(footer.doneNum, "5", `${vpLabel}: expected 5 done items, got ${JSON.stringify(footer)}`)
-        assert.equal(footer.hasInlineReport, false, `${vpLabel}: collapsed footer must stay compact without inline report suffix`)
-        assert.ok(footer.scrollWidth <= footer.clientWidth + 1 && !footer.overlap, `${vpLabel}: footer overflows or collides: ${JSON.stringify(footer)}`)
+        assert.equal(doneInfo.doneNum, "5", `${vpLabel}: expected 5 done items, got ${JSON.stringify(doneInfo)}`)
+        assert.equal(doneInfo.hasAllLink, true, `${vpLabel}: footer must keep All items link`)
+        assert.ok(doneInfo.scrollWidth <= doneInfo.clientWidth + 1, `${vpLabel}: footer overflows: ${JSON.stringify(doneInfo)}`)
       }
       await assertFooterCounts("1440-footer")
 
@@ -1398,9 +1447,11 @@ try {
       await page.waitForTimeout(NOTICE_READ_DWELL_WAIT_MS)
       assert.equal(readNoticeCalls, 0, "readNotices must not fire when notices section is hidden")
 
-      // Left-rail expandable 今天完成: real items newest-first, none duplicated in Today right panel
+      // Left-rail expandable 今天完成 (capped at DONE_VISIBLE_MAX=3 initially, then expand all 5): newest-first, none duplicated in Today
       await page.locator('[data-chat-todos-done-toggle]').click()
       await page.locator('[data-chat-todos-done-list]').waitFor()
+      assert.equal(await page.locator('[data-chat-todos-done-list] > [data-chat-todo-row]').count(), 3, "Done today caps at DONE_VISIBLE_MAX=3 until expanded")
+      await page.locator('[data-chat-todos-overflow="done"]').click()
       const todayPanelTextDense = await page.locator('[data-chat-right-panel="today"]').innerText()
       const denseDoneTitles = await page.locator('[data-chat-todos-done-list] > [data-chat-todo-row] a').allInnerTexts()
       assert.equal(denseDoneTitles.length, 5)
@@ -1485,6 +1536,7 @@ try {
         )
 
         // Selecting a left-pane todo clears noticesRequested so returning to Today never replays notice highlight/scroll
+        await pNotices.locator('[data-chat-todos-group-toggle="idle"]').click()
         await pNotices.locator('[data-chat-todo-row="item:ST-419"]').click()
         await pNotices.locator('[data-rail="aside"] [data-chat-right-panel="overview"]').waitFor()
         await pNotices.evaluate(() => { window.__scrollIntoViewCalls = [] })
@@ -1515,6 +1567,7 @@ try {
         await pNotices.locator('[data-notice-line="n_item_419"] [data-notice-trigger]').waitFor()
 
         // Item-linked notice: clicking text trigger opens ST-419 in right rail on #/ and highlights left pane row
+        await pNotices.locator('[data-chat-todos-group-toggle="idle"]').click()
         await pNotices.locator('[data-notice-line="n_item_419"] [data-notice-trigger]').click()
         await pNotices.locator('[data-rail="aside"] [data-chat-right-panel="overview"]').waitFor()
         assert.ok(pNotices.url().endsWith("#/"), `clicking item notice must stay on #/, got: ${pNotices.url()}`)
@@ -1562,7 +1615,7 @@ try {
         await pIm.close()
       }
 
-      // Away summary ([data-digest]): done count matches left-rail 今天完成 count
+      // Hub-persisted Away summary ([data-attention-away]): done count matches left-rail 今天完成 count & >= 30m threshold enforced
       {
         const pAway = await ctx.newPage()
         pAway.setDefaultTimeout(10_000)
@@ -1571,14 +1624,16 @@ try {
         denseSeenAt = denseNow - 10 * 3600_000
         await mountDense(pAway)
         await pAway.goto(`${base}/#/`)
-        await pAway.locator('[data-digest]').waitFor()
-        const digestText = await pAway.locator('[data-digest]').innerText()
+        await pAway.locator('[data-attention-away]').waitFor()
+        const awayText = await pAway.locator('[data-attention-away]').innerText()
         const footerCount = (await pAway.locator('[data-chat-todos-done-count]').innerText()).trim()
         assert.equal(footerCount, "5")
         assert.ok(
-          digestText.includes("5 件完成") && digestText.includes("5 条进展"),
-          `Away summary done count must match footer count 5, got: ${digestText}`,
+          awayText.includes("5 件完成") && awayText.includes("2 条新待办（1 条推断）"),
+          `Away line must show done_count and inferred todos, got: ${awayText}`,
         )
+        await pAway.locator('[data-attention-away-dismiss]').click()
+        await pAway.locator('[data-attention-away]').waitFor({ state: "detached" })
         denseSeenAt = null
         await pAway.close()
       }
@@ -1599,15 +1654,15 @@ try {
       await page.locator('[data-rail-overlay="true"] [data-chat-right-today-event="ev_dense_sync_1"]').waitFor()
       await assertScheduleLayout(page, "1120-overlay-today")
 
-      // Zero meetings today collapses 09:00-19:00 grid into single line "今天没有日程"
+      // Zero meetings & deadlines today collapses into single line "今天没有会议或到期待办"
       await page.setViewportSize({ width: 1440, height: 900 })
       denseEventsOverride = []
       await page.goto(`${base}/#/`)
       await page.reload()
       await page.locator('[data-chat-right-today-empty]').waitFor()
       const emptyScheduleText = (await page.locator('[data-chat-right-today-empty]').innerText()).trim()
-      assert.equal(emptyScheduleText, "今天没有日程", `expected single empty schedule line, got: ${emptyScheduleText}`)
-      assert.equal(await page.locator('[data-chat-right-now-bar]').count(), 0, "0-meeting state must collapse hourly grid and now line")
+      assert.equal(emptyScheduleText, "今天没有会议或到期待办", `expected single empty schedule line, got: ${emptyScheduleText}`)
+      assert.equal(await page.locator('[data-chat-right-now-bar]').count(), 0, "0-meeting state must have no hourly grid or now line")
       denseEventsOverride = null
 
       // Closed item stage (#/items/ST-411): ordinary closed item headline
