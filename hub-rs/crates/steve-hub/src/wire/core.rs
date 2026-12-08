@@ -2263,11 +2263,30 @@ impl CoreDomain {
         blocking(move || rt.dispatch_nodes(&ws)).await
     }
 
+    pub async fn node_dispatch(
+        &self,
+        ws: &str,
+        me: &str,
+        node_id: &str,
+    ) -> BResult<steve_types::devices::NodeDispatchEligibilityView> {
+        let (rt, ws, me, node_id) = (
+            self.routed.clone(),
+            ws.to_string(),
+            me.to_string(),
+            node_id.to_string(),
+        );
+        blocking(move || rt.node_dispatch(&ws, &me, &node_id)).await
+    }
+
     pub async fn bot_harnesses(
         &self,
         bot: Option<&str>,
     ) -> BResult<Vec<steve_core::harnesses::Harness>> {
         Ok(self.core.models().bot_harnesses(bot))
+    }
+
+    pub fn referenced_harnesses(&self, ws: &str) -> std::collections::BTreeSet<String> {
+        self.core.models().referenced_harnesses(ws)
     }
 
     pub async fn models_view(&self, ws: &str) -> BResult<Value> {

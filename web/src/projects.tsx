@@ -1,4 +1,5 @@
 import { getItems, useDeviceInventory, useHubEvents, useShellStore } from "@/store"
+import { excludeFoldedDigestChildren } from "@/items-hierarchy"
 import { useViewKinds } from "@/data/sync"
 /* 工作空间与项目：工作空间是数据边界，切换后所有页面只显示这个空间的内容；一个工作空间管理多个项目，每个项目一个独立目录 */
 import { api, type CloneProgress, type RBrowse, type RNode, type RProject } from "@/api"
@@ -57,7 +58,7 @@ export function ProjectsView() {
   useShellStore()
   useViewKinds(["item", "session", "decision"])
   const t = useT()
-  const ps = st.projects, running = (id: string) => getItems().filter((i) => i.project === id && ["run", "wait", "block"].includes(itemDisplayStatus(i)) && !i.arch).length
+  const ps = st.projects, running = (id: string) => excludeFoldedDigestChildren(getItems()).filter((i) => i.project === id && ["run", "wait", "block"].includes(itemDisplayStatus(i)) && !i.arch).length
   return (
     <Page title={t("pages:projects.title")} sub={t("pages:projects.sub", { space: st.workspace?.name })} max={720}
       actions={<Button size="sm" onClick={() => openSheet("newProject")} data-new-project><PlusIcon />{t("pages:projects.newProject")}</Button>}>
@@ -87,7 +88,7 @@ const RECENT = 6
 const RANK: Partial<Record<Item["st"], number>> = { wait: 0, prop: 0, fail: 1, block: 1, pause: 2 }
 /** a project's items for its page: the open ones in that order, then the latest finished up to six in all */
 export function projectItems(project: string, items: Item[]) {
-  const mine = items.filter((i) => i.project === project && !i.arch)
+  const mine = excludeFoldedDigestChildren(items).filter((i) => i.project === project && !i.arch)
   const open = mine.filter((i) => !closedSt(i.st)).map((i) => ({ i, r: RANK[itemDisplayStatus(i)] ?? 3 })).sort((a, b) => a.r - b.r || b.i.updated - a.i.updated)
   const closed = mine.filter((i) => closedSt(i.st)).sort((a, b) => b.updated - a.updated)
   return { open: open.length, yours: open.filter((x) => x.r === 0).length, list: [...open.map((x) => x.i), ...closed.slice(0, Math.max(0, RECENT - open.length))] }

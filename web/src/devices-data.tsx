@@ -12,16 +12,18 @@ import { access, type AccessView } from "@/api/access"
 import { systemApi } from "@/api/system"
 import { qc, scopeKey } from "@/data/sync"
 import { nodeViews, type NodeView } from "@/device-model"
+import type { NodeMaintenanceLogEntry } from "@/gen"
 import type { HubHealth } from "@/health"
 import { st, useHubEvents, useStore } from "@/store"
 
-const EVERY = 10_000, VITALS_EVERY = 60_000
+const EVERY = 10_000, VITALS_EVERY = 60_000, LOG_EVERY = 30_000
 type Defaults = { upgrade: RUpgradeDefault | null; context: "on" | "off" | null }
 let lastDevices: RDevice[] | null = null, lastAccess: AccessView | null = null
 let lastVitals: Record<string, RVitals> | null = null, lastDefaults: Defaults | null = null
 let lastHarnesses: Record<string, RNodeHarnessReport> | null = null
 let lastHealth: HubHealth | null = null
 let lastAdminNodes: { nodes: AdminNodeView[]; off: boolean } | null = null
+let lastMaintenanceLog: NodeMaintenanceLogEntry[] | null = null
 
 /** reads `load` now, again every `every` ms (10 s) while the page is visible, and at once when it becomes visible again */
 function usePoll<T>(load: () => Promise<T>, initial: T | null, keep: (v: T) => void, deps: unknown[] = [], every = EVERY) {
@@ -47,13 +49,17 @@ function usePoll<T>(load: () => Promise<T>, initial: T | null, keep: (v: T) => v
 }
 
 export type DevicesData = {
-  /** every Node, the Hub's own first; null until the registry was read once */
+  /** every Node, the Hub's own first; empty until the registry is read once */
   views: NodeView[]
+  archivedCount: number
+  includeArchived: boolean
+  setIncludeArchived: (next: boolean) => void
   nodesRead: boolean
   nodesError: string
   harnesses: Record<string, RNodeHarnessReport> | null
   harnessesError: string
   refreshHarnesses: (id: string) => Promise<void>
+  reloadHarnesses: () => void
   /** the Hub does not listen for remote Nodes */
   nodesOff: boolean
   devicesError: string
@@ -66,6 +72,10 @@ export type DevicesData = {
   /** Hub system health (15m summary for owner only); null for non-owners or before first read */
   health: HubHealth | null
   healthError: string
+  /** Unified automation & maintenance timeline (owner only). */
+  maintenanceLog: NodeMaintenanceLogEntry[]
+  maintenanceLogError: string
+  reloadMaintenanceLog: () => void
   /** All paired and local Nodes across members (Hub admin only); null for non-admins or before first read */
   adminNodes: AdminNodeView[] | null
   adminNodesOff: boolean
@@ -87,9 +97,10 @@ const Ctx = createContext<DevicesData | null>(null)
 
 export function DevicesProvider({ children }: { children: ReactNode }) {
   useStore()
+  const [includeArchived, setIncludeArchived] = useState(false)
   const { data: nodes, error: nodesError, refetch: readNodes } = useQuery({
-    queryKey: ["detail", scopeKey(), "nodes"],
-    queryFn: api.nodes,
+    queryKey: ["detail", scopeKey(), "nodes", includeArchived ? "all" : "active"],
+    queryFn: () => api.nodes(includeArchived),
     staleTime: 0,
     refetchInterval: EVERY,
   }, qc)
@@ -103,6 +114,21 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
   /* the owner lists every member's clients; the Hub answers anyone else with their own */
   const acc = usePoll(() => access.get(st.owner), lastAccess, (v) => { lastAccess = v }, [st.owner])
   const vit = usePoll(async () => (await api.vitals()).nodes, lastVitals, (v) => { lastVitals = v }, [], VITALS_EVERY)
+  const maintLog = usePoll(
+    async () => {
+      if (!st.owner) return [] as NodeMaintenanceLogEntry[]
+      try {
+        return (await api.nodeMaintenanceLog(undefined, 80)).entries
+      } catch (e) {
+        if (e instanceof HubError && e.status === 403) return []
+        throw e
+      }
+    },
+    st.owner ? lastMaintenanceLog : [],
+    (v) => { lastMaintenanceLog = v },
+    [st.owner],
+    LOG_EVERY,
+  )
   /* system health is owner-only; non-owners issue zero /api/system/health requests and 403 stays quiet */
   const [healthState, setHealthState] = useState<{ value: HubHealth | null; error: string }>(() => ({
     value: st.owner ? lastHealth : null,
@@ -219,6 +245,7 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
     void readNodes()
     devices.reload()
     harnesses.reload()
+    maintLog.reload()
     if (st.owner && adminConsumers > 0) reloadAdminNodes()
   })
   useHubEvents(["client"], () => acc.reload())
@@ -232,13 +259,15 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
     harnesses.replace({ ...(harnessesRef.current ?? {}), [id]: r.report })
     harnesses.reload()
   }, [harnesses.replace, harnesses.reload])
-  const reloadNodes = useCallback(() => { void readNodes(); devices.reload() }, [readNodes, devices.reload])
+  const reloadNodes = useCallback(() => { void readNodes(); devices.reload(); maintLog.reload() }, [readNodes, devices.reload, maintLog.reload])
   const value: DevicesData = {
-    views, nodesRead: nodes != null, nodesError: nodesError?.message ?? "", nodesOff: !!nodes?.off, devicesError: devices.error,
+    views, archivedCount: nodes?.archived_count ?? 0, includeArchived, setIncludeArchived,
+    nodesRead: nodes != null, nodesError: nodesError?.message ?? "", nodesOff: !!nodes?.off, devicesError: devices.error,
     harnesses: harnesses.value, harnessesError: harnesses.error,
-    refreshHarnesses,
+    refreshHarnesses, reloadHarnesses: harnesses.reload,
     access: acc.value, accessError: acc.error, hubVersion, vitals: vit.value, vitalsError: vit.error,
     health: healthState.value, healthError: healthState.error,
+    maintenanceLog: maintLog.value ?? [], maintenanceLogError: maintLog.error, reloadMaintenanceLog: maintLog.reload,
     adminNodes: adminState.value, adminNodesOff: adminState.off, adminNodesError: adminState.error,
     reloadAdminNodes, refreshAdminNodes, acquireAdminNodes,
     upgradeDefault: defs.value?.upgrade ?? null, contextDefault: defs.value?.context ?? null,

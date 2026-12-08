@@ -306,6 +306,77 @@ pub struct NodeHarnessSetupView {
     pub error: Option<String>,
 }
 
+/// Deterministic takeover state of one harness on one Node.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum HarnessTakeoverState {
+    Managed,
+    #[default]
+    Standby,
+    Unmanaged,
+    Disabled,
+}
+
+/// Stored per-Node override controlling whether a harness may run work on that Node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum HarnessOverrideState {
+    Enabled,
+    Disabled,
+}
+
+impl HarnessOverrideState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "enabled" => Some(Self::Enabled),
+            "disabled" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+}
+
+/// Requested per-Node takeover override transition (`"enabled" | "disabled" | "auto"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum HarnessOverrideAction {
+    Enabled,
+    Disabled,
+    Auto,
+}
+
+impl HarnessOverrideAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Summary of one Bot using a harness on a Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HarnessServingBot {
+    pub bot_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub follows_default: bool,
+}
+
 /// Read-only HTTP view of one harness observed on a single Node (`GET /api/node-harnesses`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -334,6 +405,21 @@ pub struct NodeHarnessView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub capabilities: Option<AdapterCapabilities>,
+    #[serde(default)]
+    pub takeover: HarnessTakeoverState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub serving_bots: Vec<HarnessServingBot>,
+    #[serde(default)]
+    pub sessions_30d: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub manual_login_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub disabled_undo_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub override_state: Option<HarnessOverrideState>,
 }
 
 /// Read-only HTTP view of one Node's harness probe report.
@@ -937,15 +1023,28 @@ pub enum HarnessAutoUpgradeMode {
     Off,
 }
 
-/// Hub-owned automatic harness upgrade settings for one Node (owner-only, default off).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+/// Hub-owned automatic harness upgrade settings for one Node (defaults on for managed tools).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct HarnessAutoUpgradePolicy {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enabled: bool,
     /// Harness id -> explicit override; absent inherits `enabled`.
     #[serde(default)]
     pub harnesses: std::collections::BTreeMap<String, bool>,
+}
+
+impl Default for HarnessAutoUpgradePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            harnesses: std::collections::BTreeMap::new(),
+        }
+    }
 }
 
 impl HarnessAutoUpgradePolicy {
@@ -1181,6 +1280,10 @@ pub struct HarnessUpdatesResponse {
     pub retryable_unknown: Vec<String>,
     #[serde(default)]
     pub auto_upgrade: HarnessAutoUpgradePolicy,
+    /// Harness id -> component id -> target version whose background auto-upgrade failed
+    /// (suppresses repeating the same failed target version automatically).
+    #[serde(default)]
+    pub auto_failed: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     pub error: Option<String>,
     pub code: Option<String>,
 }
@@ -1190,6 +1293,182 @@ pub struct HarnessUpdatesResponse {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct UpgradeHarnessResponse {
     pub receipt: HarnessUpgradeReceipt,
+}
+
+/// Request body for `PUT /api/node-harnesses/{id}/{harness}/state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SetNodeHarnessState {
+    pub state: HarnessOverrideAction,
+}
+
+/// Typed dispatch eligibility reason for one Bot against a Node (`GET /api/nodes/{id}/dispatch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodeBotEligibilityReason {
+    Ok,
+    Paused,
+    NeedsRepo,
+    TagMismatch,
+    SignIn,
+    ModelUnavailable,
+    HarnessUnavailable,
+    NodeOffline,
+    Permission,
+    Unavailable,
+}
+
+/// Typed next-step action for an operator viewing Bot eligibility on a Node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodeBotEligibilityAction {
+    None,
+    ResumeNode,
+    LinkRepo,
+    EditTags,
+    FixHarness,
+}
+
+/// Dispatch eligibility of one Bot against a single Node (`GET /api/nodes/{id}/dispatch`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeBotEligibility {
+    pub bot_id: String,
+    pub name: String,
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub follows_default: bool,
+    pub eligible: bool,
+    pub reason_code: NodeBotEligibilityReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reason_detail: Option<String>,
+    pub bound: bool,
+    pub can_toggle_bind: bool,
+    pub action_kind: NodeBotEligibilityAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub action_target: Option<String>,
+}
+
+/// Response body for `GET /api/nodes/{id}/dispatch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeDispatchEligibilityView {
+    pub node_id: String,
+    pub bots: Vec<NodeBotEligibility>,
+}
+
+/// Request body for `PUT /api/nodes/{id}/bots/{bot_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SetNodeBotBinding {
+    pub bound: bool,
+}
+
+/// Category of an entry in `node_maintenance_log` (`GET /api/nodes/maintenance-log`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum MaintenanceLogCategory {
+    Node,
+    Upgrade,
+    Harness,
+    Dispatch,
+    #[serde(other)]
+    Unknown,
+}
+
+impl MaintenanceLogCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Upgrade => "upgrade",
+            Self::Harness => "harness",
+            Self::Dispatch => "dispatch",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "node" => Self::Node,
+            "upgrade" => Self::Upgrade,
+            "harness" => Self::Harness,
+            "dispatch" => Self::Dispatch,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Outcome of an entry in `node_maintenance_log` (`GET /api/nodes/maintenance-log`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum MaintenanceLogOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+    Recorded,
+    #[serde(other)]
+    Unknown,
+}
+
+impl MaintenanceLogOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Recorded => "recorded",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "succeeded" => Self::Succeeded,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            "recorded" => Self::Recorded,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// One maintenance/automation audit record displayed in the Node/Device activity timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeMaintenanceLogEntry {
+    pub id: i64,
+    pub at: i64,
+    pub node_id: String,
+    pub node_name: String,
+    pub actor: String,
+    pub category: MaintenanceLogCategory,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub target: Option<String>,
+    pub outcome: MaintenanceLogOutcome,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub detail: Option<String>,
+}
+
+/// Response body for `GET /api/nodes/maintenance-log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeMaintenanceLogResponse {
+    pub entries: Vec<NodeMaintenanceLogEntry>,
 }
 
 /// Filename of a Node's owner-controlled execution policy ceiling inside `$STEVE_HOME`.

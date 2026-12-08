@@ -16,6 +16,8 @@ import {
 } from "../calendar/model.ts"
 import { isSnoozed, type Todo } from "../todos/model.ts"
 import type { Ev } from "../data/transcript-model.ts"
+import { describeSteveTool, unwrapSteveTool } from "../data/steve-tool-display.ts"
+import type { ItemOriginView } from "../gen/ItemOriginView.ts"
 import type { Out, Rel } from "../store.ts"
 import type { ChatTodoRow } from "./chat-todos-model.ts"
 
@@ -268,9 +270,12 @@ export function normalizeItemTimeline(tl: readonly unknown[]): NormalizedTimelin
 }
 
 export type ItemOriginInfo = {
+  kind?: string
+  label?: string
   text: string
   author?: string
   created?: number
+  href?: string | null
 }
 
 export type OriginMessageLike = {
@@ -283,14 +288,35 @@ export type OriginMessageLike = {
 export function extractItemOrigin(params: {
   originMsgId?: string | null
   messages: readonly OriginMessageLike[]
+  serverOrigin?: ItemOriginView | null
 }): ItemOriginInfo | null {
   const originId = params.originMsgId?.trim()
-  if (!originId) return null
-  const match = params.messages.find((m) => m.id === originId)
-  if (!match) return null
-  const msgText = (match.t ?? "").trim()
-  if (!msgText) return null
-  return { text: msgText, author: match.k, created: match.created }
+  if (originId) {
+    const match = params.messages.find((m) => m.id === originId)
+    const msgText = (match?.t ?? "").trim()
+    if (match && msgText) {
+      return {
+        ...(params.serverOrigin?.kind ? { kind: params.serverOrigin.kind } : {}),
+        ...(params.serverOrigin?.label ? { label: params.serverOrigin.label } : {}),
+        text: msgText,
+        author: match.k,
+        created: match.created,
+        ...(params.serverOrigin?.href !== undefined ? { href: params.serverOrigin.href } : {}),
+      }
+    }
+  }
+  const srv = params.serverOrigin
+  if (srv && (srv.text.trim() || srv.label.trim())) {
+    return {
+      kind: srv.kind,
+      label: srv.label,
+      text: srv.text.trim() || srv.label,
+      ...(srv.author != null ? { author: srv.author } : {}),
+      ...(srv.created != null ? { created: srv.created } : {}),
+      href: srv.href ?? null,
+    }
+  }
+  return null
 }
 
 export type ItemPrSummary = {
@@ -340,6 +366,7 @@ export type RecentAction = {
   id: string
   source: "tool" | "timeline"
   kind: string
+  tool?: string
   verb: string
   target: string
   added: number
@@ -360,8 +387,17 @@ export function extractRecentActions(
     for (let eIdx = events.length - 1; eIdx >= 0; eIdx--) {
       const e = events[eIdx]
       if (e[0] !== "tool") continue
-      const verb = (e[2] || e[9] || "").trim()
-      const target = (e[3] || e[10] || e[11] || "").trim()
+      const isSteve = e[1] === "steve"
+      const unwrapped = isSteve ? unwrapSteveTool(String(e[9] ?? e[2] ?? ""), e[14]) : null
+      const rawTarget = e[3] && e[3] !== "Steve" ? String(e[3]) : ""
+      const steveDesc = unwrapped ? describeSteveTool(unwrapped.tool, unwrapped.args, rawTarget) : ""
+      const rawVerb = String(e[2] || "").trim()
+      const verb = isSteve
+        ? (rawVerb && rawVerb !== "Steve" && rawVerb !== "steve_tool_call" && unwrapped?.tool === e[9]
+            ? rawVerb
+            : unwrapped?.tool || String(e[9] || "").trim())
+        : (rawVerb || String(e[9] || "").trim())
+      const target = (rawTarget || String(e[10] ?? "") || steveDesc || String(e[11] ?? "")).trim()
       if (!verb && !target) continue
       const added = typeof e[6] === "number" ? e[6] : 0
       const removed = typeof e[7] === "number" ? e[7] : 0
@@ -377,6 +413,7 @@ export function extractRecentActions(
         id: e[15] || `tool-${gIdx}-${eIdx}`,
         source: "tool",
         kind: e[1] || "other",
+        ...(unwrapped ? { tool: unwrapped.tool } : {}),
         verb: verb || e[1],
         target,
         added,

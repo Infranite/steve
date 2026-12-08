@@ -384,6 +384,10 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/184.sql"),
     // 185: remove automatic GitHub PR review and issue triage analysis settings, links, template flows, source types, open approvals, pending comment effects, and gh_deliveries.automation (#1204).
     include_str!("../migrations/185.sql"),
+    // 186: daily digest parent items, child batch tracking, typed auto_outputs contract, and todo inferred_kind (#1202).
+    include_str!("../migrations/186.sql"),
+    // 187: per-Node harness takeover overrides and Node/harness maintenance audit log (#733).
+    include_str!("../migrations/187.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

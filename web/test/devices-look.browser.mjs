@@ -1,7 +1,7 @@
-// Screenshot check of the device and health settings panes: My devices (#/settings/mydevices with a few, many and
-// one Node), the Hub (#/settings/devices), a Node in each of its version states and with its limit's tip tapped open,
-// Health (#/settings/health), the clients, a client's sign-out, and the Add device steps at 1440 and 390 px (390 px
-// as a touch screen), light and dark, on the real panes with an isolated owner API and example names only.
+// Screenshot check of the devices pages: every page and its main states (the overview with a few, many and no Nodes,
+// the Hub, the Node list, a Node in each of its version states and with its limit's tip tapped open, the clients, a
+// client's sign-out, the Add device steps) at 1440 and 390 px (390 px as a touch screen), light and dark, on the real
+// pages with an isolated owner API and example names only.
 //
 // Each screen is checked as it is drawn: nothing runs past the window or is cut off at its right edge, no text key is
 // shown instead of its words, the dark theme is on when asked, and the page logs no error and asks the Hub for nothing
@@ -60,11 +60,15 @@ const metadata = { contract: 1, capabilities: { shared_metadata: 1, addresses: 1
  *  routes without reloading the Vite module graph every time; any screen with `then` leaves a fresh page for the next. */
 const screens = [
   { name: "nodes-list", scene: "normal", hash: "#/settings/mydevices", ready: '[data-node-row="n-imac"]' },
+  { name: "mydevices-tools", scene: "normal", hash: "#/settings/mydevices", ready: '[data-perspective="tools"]', then: async (page) => {
+    await page.locator('[data-perspective="tools"]').click()
+    await page.locator("[data-devices-tools]").waitFor()
+  } },
   { name: "node-local", scene: "normal", hash: "#/settings/mydevices/nodes/local", ready: "[data-node-figures]" },
   { name: "node-remote-mbp", scene: "normal", hash: "#/settings/mydevices/nodes/n-mbp", ready: '[data-node-panel="overview"]' },
-  { name: "node-local-work", scene: "normal", hash: "#/settings/mydevices/nodes/local/work", ready: "[data-node-trends]" },
-  { name: "node-remote-mbp-version", scene: "normal", hash: "#/settings/mydevices/nodes/n-mbp/version", ready: '[data-node-upgrade="current"]' },
-  { name: "node-outdated", scene: "normal", hash: "#/settings/mydevices/nodes/n-build/version", ready: '[data-node-upgrade="outdated"]' },
+  { name: "node-local-work", scene: "normal", hash: "#/settings/mydevices/nodes/local", ready: "[data-node-trends]" },
+  { name: "node-remote-mbp-version", scene: "normal", hash: "#/settings/mydevices/nodes/n-mbp/settings", ready: '[data-node-upgrade="current"]' },
+  { name: "node-outdated", scene: "normal", hash: "#/settings/mydevices/nodes/n-build/settings", ready: '[data-node-upgrade="outdated"]' },
   { name: "node-offline", scene: "normal", hash: "#/settings/mydevices/nodes/n-imac", ready: "[data-node-offline]" },
   { name: "clients", scene: "normal", hash: "#/settings/mydevices", ready: '[data-client="c4"]' },
   { name: "monitor", scene: "normal", hash: "#/settings/health", ready: "[data-monitor-overview]" },
@@ -79,7 +83,7 @@ const screens = [
     await page.locator(adminSelector).waitFor()
     assert.ok((await page.locator("[data-hub-all-nodes-slot] [data-admin-node]").count()) >= 1)
   } },
-  { name: "node-limit-tip", scene: "normal", hash: "#/settings/mydevices/nodes/n-mbp/work", ready: "[data-limit-how]", then: async (page) => {
+  { name: "node-limit-tip", scene: "normal", hash: "#/settings/mydevices/nodes/n-mbp/settings", ready: "[data-limit-how]", then: async (page) => {
     /* what changing the limit does opens on a tap (390 px is a touch screen here) or a click, not only on hover or focus */
     const how = page.locator("[data-limit-how]")
     if (page.viewportSize().width < 600) await how.tap(); else await how.click()
@@ -101,10 +105,10 @@ const screens = [
   { name: "mydevices-empty", scene: "empty", hash: "#/settings/mydevices", ready: '[data-node-row="local"]', check: async (page) => {
     assert.equal(await page.locator("[data-node-row]").count(), 1)
   } },
-  { name: "node-upgrading", scene: "upgrading", hash: "#/settings/mydevices/nodes/n-build/version", ready: '[data-node-upgrade="running"]' },
-  { name: "node-upgrade-failed", scene: "failed", hash: "#/settings/mydevices/nodes/n-build/version", ready: '[data-node-upgrade="failed"]' },
-  { name: "pairing-connect", scene: "pairing", hash: "#/settings/mydevices/nodes/n-new", ready: '[data-node-action-run="confirmPairing"]', then: async (page) => {
-    await page.locator('[data-node-action-run="confirmPairing"]').click(); await page.locator('[data-add-confirm="n-new"]').waitFor()
+  { name: "node-upgrading", scene: "upgrading", hash: "#/settings/mydevices/nodes/n-build/settings", ready: '[data-node-upgrade="running"]' },
+  { name: "node-upgrade-failed", scene: "failed", hash: "#/settings/mydevices/nodes/n-build/settings", ready: '[data-node-upgrade="failed"]' },
+  { name: "pairing-connect", scene: "pairing", hash: "#/settings/mydevices", ready: '[data-attention-confirm="n-new"]', then: async (page) => {
+    await page.locator('[data-attention-confirm="n-new"]').click(); await page.locator('[data-add-confirm="n-new"]').waitFor()
     await page.locator('[data-fp-group="0"] input').evaluate((el) => { const dt = new DataTransfer(); dt.setData("text", "9e3f 5a07 c21b 84d6"); el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true })) })
     await page.locator('[data-fp-group="3"][data-fp-state="match"]').waitFor()
   } },
@@ -202,6 +206,8 @@ async function hub(page, scene, state) {
     const request = route.request(), url = new URL(request.url()), path = url.pathname, get = request.method() === "GET"
     if (path === "/api/nodes") return json(route, { nodes })
     if (path === "/api/admin/nodes") return json(route, { hub_version: HUB, nodes: adminNodes })
+    if (path === "/api/nodes/maintenance-log") return json(route, { entries: [] })
+    if (/^\/api\/nodes\/[^/]+\/dispatch$/.test(path)) return json(route, { node_id: path.split("/")[3], bots: [] })
     if (path === "/api/node-harnesses") return json(route, { nodes: {} })
     if (path.startsWith("/api/node-harness-updates/")) return json(route, { report: { node: path.split("/")[3], checking: false, harnesses: [] }, runs: {}, at: NOW, error: null })
     if (path === "/api/vitals") return json(route, { nodes: vitals(nodes) })

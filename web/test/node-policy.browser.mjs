@@ -125,6 +125,8 @@ const routeApi = async (route) => {
   if (req.method() !== "GET") apiCalls.push({ method: req.method(), path: p, body: req.postDataJSON() })
 
   if (p === "/api/nodes") return json(route, { nodes })
+  if (p === "/api/nodes/maintenance-log") return json(route, { entries: [] })
+  if (/^\/api\/nodes\/[^/]+\/dispatch$/.test(p)) return json(route, { node_id: p.split("/")[3], bots: [] })
   if (p === "/api/devices") return json(route, { devices: [], runtimes: [] })
   if (p === "/api/vitals") return json(route, { nodes: {} })
   if (p === "/api/node-harnesses") return json(route, { nodes: {} })
@@ -171,7 +173,7 @@ const routeApi = async (route) => {
 
 try {
   await page.route("**/*", routeApi)
-  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-macbook/access`)
+  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-macbook/settings`)
 
   const section = page.locator('[data-node-execution-policy="denied"]')
   await section.waitFor()
@@ -238,7 +240,7 @@ try {
   assert.match(await allowedSection.locator('[data-policy-cli="exec"]').innerText(), /steve node policy set exec=off/)
 
   // Offline Node: clear offline banner + online request disabled + local single-line CLI still available.
-  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-offline/access`)
+  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-offline/settings`)
   const offlineSection = page.locator('[data-node-execution-policy="denied"]')
   await offlineSection.waitFor()
   await offlineSection.locator('[data-policy-banner="offline"]').waitFor()
@@ -246,7 +248,7 @@ try {
   assert.match(await offlineSection.locator('[data-policy-cli="exec"]').innerText(), /steve node policy set exec=on/)
 
   // Reload error Node: parse error surfaced cleanly while keeping previous ceiling.
-  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-broken/access`)
+  await page.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-broken/settings`)
   const brokenSection = page.locator('[data-node-execution-policy="allowed"]')
   await brokenSection.waitFor()
   const reloadBanner = brokenSection.locator('[data-policy-banner="reload_error"]')
@@ -258,7 +260,7 @@ try {
   enPage.setDefaultTimeout(12_000)
   enPage.on("pageerror", (e) => errors.push(e.message))
   await enPage.route("**/*", routeApi)
-  await enPage.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-macbook/access`)
+  await enPage.goto(`${base}/test/fixtures/devices.html?strict#/settings/mydevices/nodes/n-macbook/settings`)
   const enSection = enPage.locator('[data-node-execution-policy="allowed"]')
   await enSection.getByText("Execution policy").waitFor()
   await enSection.getByText("Request disable").first().waitFor()

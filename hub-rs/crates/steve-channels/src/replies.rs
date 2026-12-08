@@ -410,6 +410,36 @@ impl Replies {
             return Ok(None);
         };
         let ws = plan.ws.clone();
+        if plan.mode == Mode::Own
+            && plan.trigger.is_none()
+            && let Some(reason) = ch
+                .store()
+                .read(|r| -> ChannelResult<Option<&'static str>> {
+                    let set = spaces::settings(r, &plan.space_id)?;
+                    if set.item_intake != steve_types::ItemIntakeMode::Propose {
+                        return Ok(None);
+                    }
+                    crate::presence::owner_handled_proposal_source(
+                        r,
+                        &ws,
+                        &plan.message_id,
+                        ch.now(),
+                    )
+                })?
+        {
+            return Ok(Some(acted(
+                &Delivered::skipped(crate::skip::SkipDetail::simple(
+                    crate::skip::SkipReason::HandoffAckSuppressed,
+                    reason,
+                )),
+                None,
+                Some(if reason == crate::presence::REASON_REACTED {
+                    crate::presence::LABEL_REACTED.into()
+                } else {
+                    crate::presence::LABEL_REPLIED.into()
+                }),
+            )));
+        }
         let (req, sender_is_bot) = prepare_item_candidate(ch, plan, &ws)?;
         let outcome = match flow.core.submit_item_candidate(req).await {
             Ok(outcome) => outcome,

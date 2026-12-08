@@ -1235,13 +1235,27 @@ impl Tx<'_> {
         self.item(&item.id)
     }
 
-    fn commit_cycle(
+    pub(crate) fn commit_cycle(
         &mut self,
         i: &Item,
         c: &CloseRequest,
         owner: Option<&str>,
         proof: Option<&steve_types::DeliveryProof>,
     ) -> Result<bool> {
+        self.commit_cycle_with_guard(i, c, owner, proof, |_| Ok(true))
+    }
+
+    pub(crate) fn commit_cycle_with_guard<F>(
+        &mut self,
+        i: &Item,
+        c: &CloseRequest,
+        owner: Option<&str>,
+        proof: Option<&steve_types::DeliveryProof>,
+        guard: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce(&mut steve_store::W<'_>) -> Result<bool>,
+    {
         let ClosedPlan {
             outcome,
             acceptance,
@@ -1257,6 +1271,9 @@ impl Tx<'_> {
         let (committed, wf_finalized, cancelled_wf_runs, immediate_cancels) =
             self.db().store().write(|tx| {
                 steve_store::require_item_revision_in(tx, &id, cycle, i.cas_revision, i.phase)?;
+                if !guard(tx)? {
+                    return Ok::<_, CoreError>((false, None, Vec::new(), 0));
+                }
                 if let Some(proof) = proof {
                     if !steve_store::item_delivery::record_proof(tx, &ws, proof)? {
                         metrics::counter!("steve_item_stale_delivery_total").increment(1);

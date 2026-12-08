@@ -39,7 +39,7 @@ export function healthAlertHref(prompt: HealthAlertPrompt): { href: string; labe
     case "node_outdated":
       return {
         href: d.local
-          ? "#/settings/mydevices/nodes/local/version"
+          ? "#/settings/mydevices/nodes/local/settings"
           : `#/settings/mydevices/nodes/${encodeURIComponent(d.node_id)}`,
         labelKey: "views:decision.healthAlert.goDeviceUpgrade",
       }

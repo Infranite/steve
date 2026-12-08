@@ -89,6 +89,7 @@ pub struct Todo {
     pub closed: Option<i64>,
     pub due_kind: Option<String>,
     pub block_event: Option<String>,
+    pub inferred_kind: Option<steve_types::InferredTodoKind>,
     #[serde(skip)]
     pub owner: String,
     #[serde(flatten)]
@@ -102,6 +103,7 @@ pub struct TodoInput<'a> {
     pub source: &'a str,
     pub writer: &'a str,
     pub packet: Option<&'a str>,
+    pub inferred_kind: Option<steve_types::InferredTodoKind>,
     pub now: i64,
 }
 
@@ -165,6 +167,15 @@ fn field_values(f: &TodoFields) -> [Value; 14] {
 }
 
 fn todo_row(r: &Row<'_>) -> Result<Todo> {
+    let raw_inferred: Option<String> = r.get(24)?;
+    let inferred_kind = raw_inferred
+        .as_deref()
+        .map(|s| {
+            steve_types::InferredTodoKind::parse(s).ok_or_else(|| {
+                crate::StoreError::Conflict(format!("invalid todos.inferred_kind: {s}"))
+            })
+        })
+        .transpose()?;
     Ok(Todo {
         id: r.get(14)?,
         state: r.get(15)?,
@@ -176,6 +187,7 @@ fn todo_row(r: &Row<'_>) -> Result<Todo> {
         closed: r.get(21)?,
         due_kind: r.get(13)?,
         block_event: r.get(22)?,
+        inferred_kind,
         owner: r.get(23)?,
         fields: read_fields(r)?,
     })
@@ -202,6 +214,7 @@ fn full(ws: &str) -> SelectStatement {
             "closed",
             "block_event",
             "owner",
+            "inferred_kind",
         ])
         .take()
 }
@@ -365,6 +378,7 @@ impl Todos<'_, W<'_>> {
                     "source",
                     "writer",
                     "packet_id",
+                    "inferred_kind",
                     "created",
                     "updated",
                 ]))
@@ -375,6 +389,7 @@ impl Todos<'_, W<'_>> {
                     t.source.into(),
                     t.writer.into(),
                     t.packet.into(),
+                    t.inferred_kind.map(|k| k.as_str()).into(),
                     t.now.into(),
                     t.now.into(),
                 ])),
