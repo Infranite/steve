@@ -122,6 +122,20 @@ async function mountApp(
         calendars: [],
       })
     }
+    if (p === "/api/digest/bot") return json({ schedule_id: "sched_digest", digest_state: { state: "running" } })
+    if (p === "/api/me/attention/since") {
+      return json({
+        seen_at: NOW,
+        now: NOW,
+        away_ms: 0,
+        show: false,
+        done_count: 0,
+        new_todos_count: 0,
+        inferred_todos_count: 0,
+        new_decisions_count: 0,
+      })
+    }
+    if (p === "/api/me/attention/seen" && req.method() === "PUT") return json({ seen_at: NOW })
     if (p === "/api/digest/todos") return json({ todos: [] })
     if (p === "/api/settings/models") {
       return json({
@@ -187,10 +201,21 @@ async function closeMobileSheetIfOpen(page) {
   await sheet.waitFor({ state: "detached" })
 }
 
+async function ensureDecisionRowVisible(page, id) {
+  await page.locator('[data-chat-todos-group="decide"]').waitFor()
+  const row = page.locator(`[data-chat-todo-row="decision:${id}"]`)
+  if ((await row.count()) === 0) {
+    const overflow = page.locator('[data-chat-todos-overflow="decide"]')
+    if ((await overflow.count()) > 0) await overflow.click()
+  }
+  await row.waitFor()
+}
+
 async function openDecisionRow(page, id, width) {
   if (width < 1024) {
     await closeMobileSheetIfOpen(page)
     await page.setViewportSize({ width: 1280, height: 844 })
+    await ensureDecisionRowVisible(page, id)
     await page.locator(`[data-chat-todo-row="decision:${id}"] a`).click()
     await page.locator(`[data-chat-right-decision] [data-decision-id="${id}"]`).waitFor()
     await page.setViewportSize({ width, height: 844 })
@@ -204,6 +229,7 @@ async function openDecisionRow(page, id, width) {
     await page.locator(`[data-rail="sheet"] [data-chat-right-decision] [data-decision-id="${id}"]`).waitFor()
     return
   }
+  await ensureDecisionRowVisible(page, id)
   await page.locator(`[data-chat-todo-row="decision:${id}"] a`).click()
   await page.locator(`[data-chat-right-decision] [data-decision-id="${id}"]`).waitFor()
 }
@@ -249,7 +275,7 @@ try {
     await mountApp(page, state, { theme: "light" })
 
     await page.goto(`${base}/#/`)
-    await page.locator('[data-chat-todo-row="decision:dc_handoff"]').waitFor()
+    await ensureDecisionRowVisible(page, "dc_handoff")
     await page.locator('[data-chat-todo-row="decision:dc_session"]').waitFor()
     await page.locator('[data-chat-todo-row="decision:dc_approve"]').waitFor()
 

@@ -110,6 +110,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Session ACP permission requests received by Steve, by resolver and ingress outcome.",
     ),
+    MetricSpec::gauge(
+        "steve_attention_rows",
+        Count,
+        "Visible and total attention rows placed on the first screen by web client. Labels: slot.",
+    ),
+    MetricSpec::histogram(
+        "steve_attention_since_seconds",
+        Seconds,
+        Buckets::Default,
+        "Latency of GET /api/me/attention/since.",
+    ),
     MetricSpec::counter(
         "steve_auto_output_total",
         Count,
@@ -2363,6 +2374,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Direct thread item title generation outcomes. Labels: outcome (generated, fallback_invalid, fallback_error, fallback_cancelled).",
     ),
     MetricSpec::counter(
+        "steve_todo_closed_total",
+        Count,
+        "Personal todos transitioned to done or dropped. Labels: by (you, agent), state (done, dropped).",
+    ),
+    MetricSpec::counter(
         "steve_todo_created_total",
         Count,
         "Todos created via Steve digest/owner paths. Labels: origin, source_kind.",
@@ -2370,7 +2386,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_todo_inferred_removed_total",
         Count,
-        "Inferred todos dismissed/undone by the owner. Label: source_kind.",
+        "Inferred todos dismissed with reason not_mine. Labels: source_kind (chat, mail, calendar, other).",
     ),
     MetricSpec::counter(
         "steve_tool_journal_resets_total",
@@ -2424,6 +2440,12 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_web_errors_total",
         Count,
         "Uncaught JS errors and unhandled promise rejections reported by the web client. Labels: page, kind.",
+    ),
+    MetricSpec::histogram(
+        "steve_web_first_action_seconds",
+        Seconds,
+        Buckets::Default,
+        "Time from opening the first screen to the owner's first attention action. Labels: page.",
     ),
     MetricSpec::histogram(
         "steve_web_interaction_seconds",
