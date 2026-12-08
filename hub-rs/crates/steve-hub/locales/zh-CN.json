@@ -441,6 +441,7 @@
   "hub.project.binding_remote_required": "使用远端 Git 绑定前，项目必须先配置 Git 仓库地址。",
   "hub.project.browse_owner_only": "仅实例管理员可以浏览这台机器的目录",
   "hub.project.dir_missing": "目录不存在：%{path}",
+  "hub.project.integration_branch_owner_only": "只有工作空间所有者能修改项目的集成分支。",
   "hub.project.no_release": "这个项目没有设置发布方式，完成条件无从说起",
   "hub.project.node_exec_disabled": "该 Node 的 policy.json 未开启 exec/项目操作权限。请在该 Node 运行「steve node policy set exec=on」或在「设备 → 权限」发起启用申请（实时生效，无需重启 Node）。",
   "hub.project.node_upgrade_required": "该 Node 版本不支持远端项目操作，请先升级 Node。",

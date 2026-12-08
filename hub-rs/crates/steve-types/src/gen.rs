@@ -274,6 +274,7 @@ fn bindings_match() {
         DecisionView,
         DecisionStatus,
         DecisionPrompt,
+        PullRequestBaseSource,
         ParticipationMode,
         ItemIntakeMode,
         MergePartyCard,
@@ -406,6 +407,16 @@ fn bindings_match() {
         UpdateProfileSourceExclusionRequest,
         RefreshProfileRequest,
         RefreshProfileResponse,
+        ItemRelationKind,
+        OfferRelation,
+        ThreadRef,
+        ThreadRouteRefSource,
+        ThreadRouteDelivery,
+        ThreadCycleReopenState,
+        ThreadCycleReopen,
+        ThreadCancelledChoice,
+        ThreadCancelledRoute,
+        ThreadSupplementSummary,
     );
     let index = files
         .keys()

@@ -2375,14 +2375,32 @@ impl Tx<'_> {
         } else {
             s.cwd.as_str()
         };
+        let integration_base: Option<String> = p
+            .as_ref()
+            .and_then(|proj| proj.default_branch.as_deref())
+            .map(|raw| {
+                raw.chars()
+                    .filter(|ch| !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}'))
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(steve_types::MAX_GIT_BRANCH_NAME_LEN)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
         lines.push(format!(
             "Working directory: {cwd_desc}{}.",
             item.branch
                 .as_deref()
                 .filter(|b| !b.is_empty())
-                .map(|b| format!(
-                    " (git worktree on branch {b}; commit your work there, do not touch main)"
-                ))
+                .map(|b| match integration_base.as_deref() {
+                    Some(base) => format!(
+                        " (git worktree on branch {b} branched from origin/{base}; commit your work there, do not touch {base})"
+                    ),
+                    None => format!(
+                        " (git worktree on branch {b}; commit your work there, do not touch main)"
+                    ),
+                })
                 .unwrap_or_default()
         ));
         let outputs = if !is_remote_runtime
@@ -4051,6 +4069,7 @@ impl Tx<'_> {
         let mut s = self.db().session_create(&NewSession {
             workspace_id: item.workspace_id.clone(),
             item_id: Some(item_id.into()),
+            cycle: item.cycle,
             bot_id: Some(bot.id.clone()),
             harness: choice.harness,
             model: choice.model,

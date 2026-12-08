@@ -725,16 +725,23 @@ pub async fn patch_one(
     b: Bytes,
 ) -> ApiResult {
     let (i, ws, me) = (id.clone(), c.ws.clone(), c.me.clone());
+    let req: PatchBody = json_body(&b)?;
+    let touches_default_branch = !matches!(req.default_branch, Patch::Missing);
+    let owner_required_change = req.archived.is_some()
+        || !matches!(req.remote_url, Patch::Missing)
+        || touches_default_branch;
     let (before, is_owner) = st
         .read(move |r| {
             let before = own(r.project_get(&i)?, &ws, Noun::Project)?;
-            let is_owner =
+            let is_owner = if owner_required_change {
                 r.0.read::<_, StoreError>(|tx| Members::new(tx).is_owner(&ws, &me))
-                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                    .map_err(|e| ApiError::internal(e.to_string()))?
+            } else {
+                true
+            };
             Ok((before, is_owner))
         })
         .await?;
-    let req: PatchBody = json_body(&b)?;
     let release_action: Option<&'static str> = match &req.release {
         Patch::Missing => None,
         Patch::Value(None) => Some("clear"),
@@ -749,13 +756,14 @@ pub async fn patch_one(
             steve_i18n::t!("hub.project.release_owner_only"),
         ));
     }
-    let owner_required_change = req.archived.is_some()
-        || !matches!(req.remote_url, Patch::Missing)
-        || !matches!(req.default_branch, Patch::Missing);
     if owner_required_change && !is_owner {
         return Err(ApiError::Json(
             403,
-            steve_i18n::t!("hub.project.binding_owner_only"),
+            if touches_default_branch {
+                steve_i18n::t!("hub.project.integration_branch_owner_only")
+            } else {
+                steve_i18n::t!("hub.project.binding_owner_only")
+            },
         ));
     }
     let mut bad = Vec::new();
@@ -780,6 +788,36 @@ pub async fn patch_one(
     }
     if let Some(x) = req.default_bot.into_option() {
         p.insert("default_bot".into(), json!(x));
+    }
+    let mut default_branch_audit: Option<(&'static str, Value)> = None;
+    if let Some(opt_branch) = req.default_branch.into_option() {
+        let cleaned = opt_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match cleaned {
+            Some(_) if before.get("kind").and_then(Value::as_str) != Some("git") => {
+                bad.push("default_branch (git projects only)".into());
+            }
+            Some(branch) => {
+                if let Err(err) = steve_types::validate_git_branch_name(branch) {
+                    bad.push(format!("default_branch ({err})"));
+                } else {
+                    p.insert("default_branch".into(), json!(branch));
+                    default_branch_audit = Some((
+                        "project.default_branch.update",
+                        json!({ "default_branch": branch }),
+                    ));
+                }
+            }
+            None => {
+                p.insert("default_branch".into(), Value::Null);
+                default_branch_audit = Some((
+                    "project.default_branch.clear",
+                    json!({ "default_branch": Value::Null }),
+                ));
+            }
+        }
     }
     if let Some(x) = req.archived {
         p.insert("archived".into(), json!(x));
@@ -837,24 +875,6 @@ pub async fn patch_one(
             }
         }
     };
-    match req.default_branch {
-        Patch::Missing => {}
-        Patch::Value(None) => {
-            p.insert("default_branch".into(), Value::Null);
-        }
-        Patch::Value(Some(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                p.insert("default_branch".into(), Value::Null);
-            } else if !check_len(trimmed, 1, na::MAX_GIT_BRANCH_LEN)
-                || na::validate_git_branch(trimmed).is_err()
-            {
-                bad.push("default_branch".into());
-            } else {
-                p.insert("default_branch".into(), json!(trimmed));
-            }
-        }
-    }
     if !bad.is_empty() {
         if let Some(action) = release_action {
             record_release_config_metric(action, "invalid");
@@ -984,7 +1004,11 @@ pub async fn patch_one(
                 if !owner_now {
                     return Err(ApiError::Json(
                         403,
-                        steve_i18n::t!("hub.project.binding_owner_only"),
+                        if touches_default_branch {
+                            steve_i18n::t!("hub.project.integration_branch_owner_only")
+                        } else {
+                            steve_i18n::t!("hub.project.binding_owner_only")
+                        },
                     ));
                 }
             }
@@ -1015,6 +1039,9 @@ pub async fn patch_one(
                 own_bot(r, bot, &c.ws)?;
             }
             let updated = r.project_patch(&id, &p, &c.me)?;
+            if let Some((audit_action, detail)) = default_branch_audit {
+                r.audit(&c.me, audit_action, &id, &detail, &c.ws)?;
+            }
             if let Some((audit_action, detail)) = release_audit {
                 r.audit(&c.me, audit_action, &id, &detail, &c.ws)?;
             }

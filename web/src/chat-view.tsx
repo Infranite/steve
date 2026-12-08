@@ -5,6 +5,8 @@ import { observeChatLive, presentedChatLive, useChatLive } from "@/data/live"
 import { getItem, getItems } from "@/store"
 import { excludeFoldedDigestChildren } from "@/items-hierarchy"
 import type { RFile } from "@/api"
+import type { ItemRelationKind, ThreadRef } from "@/gen"
+import { Badge } from "@/components/affect/badge-clean"
 import { Files } from "@/attach"
 import { MineButton } from "@/mine"
 import { cue, onCue, type HeroCue } from "@/bus"
@@ -49,7 +51,7 @@ import { readPos, savePos, type ReadPos } from "@/thread/topics"
 import { useReplyReading } from "@/thread/use-reply-reading"
 import { useChannels } from "@/thread/conversations"
 import { ChannelTabs } from "@/channels/im"
-import { AskChips, CardLink, ComposerBars, ItemCard, OfferLine, QueuedNote, QuoteHead, Rerun, threadDecisions, Updates } from "@/thread/parts"
+import { AskChips, CancelledRouteCards, CardLink, ComposerBars, CycleReopenCards, ItemCard, OfferLine, QueuedNote, QuoteHead, Rerun, SupplementSummaries, threadDecisions, Updates } from "@/thread/parts"
 import { Composer, type ComposerHandle } from "@/composer"
 import { go, ItemRef, openSheet } from "@/ui"
 import { cn } from "cn"
@@ -178,16 +180,40 @@ function SteveSays({ children, sub, still }: { children: ReactNode; sub?: string
   )
 }
 
-const Me = ({ t, files }: { t: string; files?: RFile[] }) => (
-  <div className="flex max-w-[80%] flex-col items-end gap-1.5 self-end anim-in" data-me-msg>
-    <Files files={files} align="end" />
-    {(t !== "（附件）" || !files?.length) && (
-      <div className="min-w-0 max-w-full rounded-2xl rounded-br-md bg-secondary px-3.5 py-2 type-chat text-foreground">
-        <Markdown text={t} />
-      </div>
-    )}
-  </div>
-)
+const relationLabel = (t: ReturnType<typeof useT>, kind: ItemRelationKind) => {
+  switch (kind) {
+    case "blocks": return t("thread:offer.relationKind.blocks")
+    case "relates": return t("thread:offer.relationKind.relates")
+    case "from": return t("thread:offer.relationKind.from")
+  }
+}
+
+const Me = ({ t, files, refs }: { t: string; files?: RFile[]; refs?: ThreadRef[] }) => {
+  const tr = useT()
+  return (
+    <div className="flex max-w-[80%] flex-col items-end gap-1.5 self-end anim-in" data-me-msg>
+      {refs && refs.length > 0 && (
+        <div className="flex flex-wrap justify-end gap-1.5" data-msg-refs>
+          {refs.map((r) => (
+            <button key={`${r.id}:${r.relation ?? ""}`} type="button" onClick={() => go("#/items/" + r.id)} className="cursor-pointer">
+              <Badge tone="info" size="md" data-msg-ref={r.id}>
+                <span className="font-mono">{r.id}</span>
+                {r.title ? ` · ${r.title.slice(0, 20)}${r.title.length > 20 ? "…" : ""}` : ""}
+                {r.relation ? ` (${relationLabel(tr, r.relation)})` : ""}
+              </Badge>
+            </button>
+          ))}
+        </div>
+      )}
+      <Files files={files} align="end" />
+      {(t !== "（附件）" || !files?.length) && (
+        <div className="min-w-0 max-w-full rounded-2xl rounded-br-md bg-secondary px-3.5 py-2 type-chat text-foreground">
+          <Markdown text={t} />
+        </div>
+      )}
+    </div>
+  )
+}
 
 /* the actions under Steve's replies (affectUI Message Actions): copy, quote, and the corrections of thread routing (§3.5).
  * Regenerate, rating and read-aloud are left out: Steve has nothing behind them */
@@ -817,7 +843,7 @@ export const ChatView = memo(function ChatView() {
         <ComposerDecisions skip={inThread} focus={focusItem()} threadItems={threadCardItems()} />
         <ComposerBars />
         <div className="flex min-w-0 justify-start px-1" data-chat-model><SteveModelControl /></div>
-        <ChatComposer draftKey={draftKey(st.workspace?.id, "chat")} handle={composer} queue={<ChatQueue composer={composer} />} placeholder={focusItem() ? t("pages:chat.placeholderFocus", { item: focusItem() }) : chatBusy() ? t("pages:chat.placeholderBusy", { name: S?.n ?? "Steve" }) : t("pages:chat.placeholder", { name: S?.n ?? "Steve" })} testId="chat" onSend={(t, files, refs, mentions, clientId) => { bottom(); return chatSend(t, files, refs, mentions, clientId) }} onStop={stopReply}
+        <ChatComposer draftKey={draftKey(st.workspace?.id, "chat")} handle={composer} queue={<ChatQueue composer={composer} />} placeholder={focusItem() ? t("pages:chat.placeholderFocus", { item: focusItem() }) : chatBusy() ? t("pages:chat.placeholderBusy", { name: S?.n ?? "Steve" }) : t("pages:chat.placeholder", { name: S?.n ?? "Steve" })} testId="chat" onSend={(t, files, refs, mentions, clientId, _how, itemRefs) => { bottom(); return chatSend(t, files, refs, mentions, clientId, itemRefs) }} onStop={stopReply}
           onCommand={(c) => { if (c === "digest") { void chatSend("/汇报"); return } openSheet(c) }} />
       </div>
     </div><HistoryPanel /><ChatRightRail selectedTarget={selectedTarget} onSelectTab={handleSelectTab} onClearTarget={clearSelectedTarget} onOpenItem={handleOpenNoticeItem} tz={todayTz} /></div>
@@ -846,7 +872,7 @@ const LiveTail = memo(function LiveTail({ memory }: { memory: ProcessMemory }) {
   return <div className="flex flex-col gap-2" data-chat-draft={mid} aria-busy="true">
     {sending.filter((m) => !m.held).map((m) => (
       <div key={m.clientId} role="article" aria-label={t("pages:chat.msgBy", { author: t("thread:who.me") })} className="flex flex-col">
-        <Me t={m.t ?? ""} files={m.files} />
+        <Me t={m.t ?? ""} files={m.files} refs={m.refs} />
       </div>
     ))}
     {working && (
@@ -902,7 +928,7 @@ const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing,
         className={cn("group/me relative flex flex-col gap-1.5 rounded-xl outline-none transition-[background-color,box-shadow] duration-260 ease-(--ease-out)", lit)}
         data-msg={id} data-flash={lit ? "" : undefined}>
         <QuoteHead id={replyTo} className="self-end" />
-        {m.a2uiAction ? <A2uiActionNote a={m.a2uiAction} /> : <Me t={m.t ?? ""} files={m.files} />}
+        {m.a2uiAction ? <A2uiActionNote a={m.a2uiAction} /> : <Me t={m.t ?? ""} files={m.files} refs={m.refs} />}
         <QueuedNote m={m} />
         <MeActions m={m} last={last} />
       </div>
@@ -925,7 +951,7 @@ const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing,
         {m.item && !m.update && !m.card && (m.wasCard || threadCardItems().has(m.item)
           ? <CardLink id={m.item} from={id} /> : <ItemRef id={m.item} />)}
         {m.card ? <ItemCard c={m.card} /> : <Updates m={m} />}
-        <OfferLine m={m} /><AskChips m={m} /><Rerun m={m} />
+        <OfferLine m={m} /><CycleReopenCards m={m} /><CancelledRouteCards m={m} /><SupplementSummaries m={m} /><AskChips m={m} /><Rerun m={m} />
       </SteveSays>
       {m.meet && meeting() && id === st.settings.onboardFrom && <Button size="sm" variant="ghost"
         className="-mt-1 self-start text-muted-foreground" onClick={() => void endMeeting()} data-meet-skip>{t("pages:chat.onboard.meetSkip")}</Button>}

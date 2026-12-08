@@ -23,7 +23,7 @@ import { useHubQuery } from "@/data/use-hub-query"
 import { errMsg } from "@/knowledge/fields"
 import { MetaLink } from "@/knowledge/origin"
 import { fmtMs, fmtN, fmtPct, fmtUsd } from "@/stats/format"
-import { botName, closedSt, kindOf, newProject, newWorkspace, patchProject, refresh, st, tm, toast, type Item } from "@/store"
+import { botName, closedSt, isWorkspaceOwner, kindOf, newProject, newWorkspace, patchProject, refresh, st, tm, toast, type Item } from "@/store"
 import { Blank, BotName, Card, closeSheet, DiscChevron, DISC_TRIGGER, Empty, Fact, Figure, go, Group, Loading, Meta, openSheet, Page, Panel, Pill, Row, Section, Segmented } from "@/ui"
 import { itemShowsPlan, ItemRowExport as ItemRow, Select } from "@/view-shared"
 import { cn } from "cn"
@@ -232,6 +232,13 @@ function Where({ p, gh, ghError, onSettings }: Parts & { onSettings: () => void 
     git && gh && (repo
       ? <Fact key="gh" label="GitHub" testId="github" onClick={() => go("#/settings/connections/github/" + repo.id)}>{repo.full_name}<Meta className="mt-0.5"><Health r={repo} /><span>{t("github:shared.openPrs", { count: repo.open_prs })}</span></Meta></Fact>
       : <Fact key="gh" label="GitHub" testId="github" onClick={onSettings}><span className="text-muted-foreground">{t("pages:projects.ghNone")}</span></Fact>),
+    git && (
+      <Fact key="integration-branch" label={t("pages:projects.integrationBranch")} testId="integration-branch" onClick={onSettings}>
+        {p.default_branch
+          ? <span className={code}>{p.default_branch}</span>
+          : <span className="text-muted-foreground">{repo ? t("pages:projects.integrationBranchRepoDefault", { branch: repo.default_branch }) : t("pages:projects.integrationBranchRepoDefaultUnlinked")}</span>}
+      </Fact>
+    ),
     <Fact key="ship" label={t("pages:projects.release")} testId="ship">
       {cmd ?? <span className="text-muted-foreground">{t("pages:projects.releaseNone")}</span>}
     </Fact>,
@@ -245,9 +252,31 @@ function Where({ p, gh, ghError, onSettings }: Parts & { onSettings: () => void 
 
 function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => void }) {
   const t = useT()
+  const wsOwner = isWorkspaceOwner()
+  const repo = gh ? projectRepo(gh, p.id) : undefined
   const [n, setN] = useState(p.name), [d, setD] = useState(p.description)
+  const [branch, setBranch] = useState(p.default_branch ?? "")
+  const [branchSaving, setBranchSaving] = useState(false)
+  const [branchErr, setBranchErr] = useState("")
   useEffect(() => { setN(p.name); setD(p.description) }, [p.updated])
+  useEffect(() => { setBranch(p.default_branch ?? ""); setBranchErr("") }, [p.id, p.default_branch])
   const dirty = n.trim() !== p.name || d.trim() !== p.description
+  const trimmedBranch = branch.trim()
+  const branchDirty = trimmedBranch !== (p.default_branch ?? "")
+  const saveBranch = async (next: string | null) => {
+    setBranchSaving(true)
+    setBranchErr("")
+    try {
+      const updated = await api.patchProject(p.id, { default_branch: next })
+      setBranch(updated.default_branch ?? "")
+      await refresh()
+      toast(t("common:state.saved"))
+    } catch (e) {
+      setBranchErr(errMsg(e))
+    } finally {
+      setBranchSaving(false)
+    }
+  }
   return (
     <div className="flex flex-col gap-8 anim-in" data-proj-settings>
       <AskSteve key={p.id} ctx={{ kind: "project", id: p.id }} placeholder={t("pages:projects.askPh")} />
@@ -263,6 +292,63 @@ function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => v
         <Panel>
           <Row title={t("pages:projects.defaultBot")} sub={t("pages:projects.defaultBotSub")}><Select align="end" testId="proj-bot" value={p.default_bot ?? "none"} onChange={(v) => patchProject(p.id, { default_bot: v === "none" ? null : v })} options={[{ v: "none", l: t("pages:projects.bySteve") }, ...Object.keys(st.bots).filter((k) => st.bots[k].on).map((k) => ({ v: k, l: <BotName k={k} /> }))]} /></Row>
           {p.kind === "git" && <Row title={t("pages:projects.worktree")} sub={t("pages:projects.worktreeSub")}><Switch checked={p.worktree} onCheckedChange={(v) => patchProject(p.id, { worktree: v })} data-proj-worktree /></Row>}
+          {p.kind === "git" && (
+            <div className="flex flex-col gap-2.5 px-3 py-3">
+              <div className="min-w-0 space-y-0.5">
+                <FieldLabel htmlFor="proj-integration-branch" className="type-body font-normal">{t("pages:projects.integrationBranch")}</FieldLabel>
+                <p className="type-footnote text-muted-foreground">{t("pages:projects.integrationBranchSub")}</p>
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <Input
+                  id="proj-integration-branch"
+                  data-proj-integration-branch
+                  disabled={!wsOwner || branchSaving}
+                  className="min-w-0 flex-1 rounded-lg font-mono text-[13px] sm:max-w-72"
+                  value={branch}
+                  onChange={(e) => { setBranch(e.target.value); if (branchErr) setBranchErr("") }}
+                  placeholder={repo ? t("pages:projects.integrationBranchPhRepo", { branch: repo.default_branch }) : t("pages:projects.integrationBranchPh")}
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    disabled={!wsOwner || branchSaving || !branchDirty}
+                    onClick={() => void saveBranch(trimmedBranch || null)}
+                    data-proj-integration-branch-save
+                  >
+                    {t("common:action.save")}
+                  </Button>
+                  {(p.default_branch != null || branch !== "") && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={!wsOwner || branchSaving}
+                      onClick={() => {
+                        if (p.default_branch != null) {
+                          void saveBranch(null)
+                        } else {
+                          setBranch("")
+                          setBranchErr("")
+                        }
+                      }}
+                      data-proj-integration-branch-clear
+                    >
+                      {t("pages:projects.integrationBranchClear")}
+                    </Button>
+                  )}
+                </div>
+              </div>
+              {!wsOwner && (
+                <p className="type-footnote text-muted-foreground" data-proj-integration-branch-owner-only>
+                  {t("pages:projects.integrationBranchOwnerOnly")}
+                </p>
+              )}
+              {branchErr && (
+                <p role="alert" data-proj-integration-branch-error className="type-footnote text-destructive">
+                  {branchErr}
+                </p>
+              )}
+            </div>
+          )}
         </Panel>
       </Section>
       {p.kind === "git" && <Section label="GitHub">

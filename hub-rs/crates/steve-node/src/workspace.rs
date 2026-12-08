@@ -1522,10 +1522,18 @@ const FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 /// Where a new branch starts when the caller names no base: the remote's default branch as it is
 /// now, fetched right before (a local checkout may be far behind it, and work branched from there
 /// collides with what the remote already has). The remote is `origin`, else the only one there is.
-/// `HEAD` when the repository has no remote, it cannot be reached, or its default branch is not
-/// known: the work starts where it always did. An explicit authentication failure or confinement
-/// refusal is surfaced instead of silently creating a branch at a stale local HEAD.
-pub(crate) fn fresh_base(commands: &Commands, repo: &Path) -> ApiResult<String> {
+/// Resolves the starting ref for a new item worktree, fetching the tracked remote first.
+///
+/// When `preferred_base` is provided (e.g. a project integration branch), prefers
+/// `refs/remotes/<remote>/<preferred_base>`, then local `refs/heads/<preferred_base>`, and
+/// finally the literal string; otherwise falls back to the remote's `HEAD`, default branch,
+/// `main`, `master`, or `HEAD`. An explicit authentication failure or confinement refusal is
+/// surfaced instead of silently creating a branch at a stale local HEAD.
+pub(crate) fn fresh_base_for(
+    commands: &Commands,
+    repo: &Path,
+    preferred_base: Option<&str>,
+) -> ApiResult<String> {
     let remotes = match commands.read(repo, &["remote"], HOST_GIT_SMALL_OUTPUT_CAP) {
         Ok((out, false)) => String::from_utf8_lossy(&out).trim().to_string(),
         Err(Failed::Forbidden(m)) => return Err(Error::new(Code::Forbidden, m)),
@@ -1536,29 +1544,30 @@ pub(crate) fn fresh_base(commands: &Commands, repo: &Path) -> ApiResult<String> 
         .map(str::trim)
         .filter(|r| !r.is_empty())
         .collect();
-    let remote = match names.as_slice() {
-        [] => return Ok("HEAD".into()),
-        [one] => *one,
-        many if many.contains(&"origin") => "origin",
-        _ => return Ok("HEAD".into()),
+    let resolved_remote = match names.as_slice() {
+        [] => None,
+        [one] => Some(*one),
+        many if many.contains(&"origin") => Some("origin"),
+        _ => None,
     };
-    let fetch_ok = match commands.fetch_remote(repo, remote, false, FETCH_DEADLINE) {
-        Ok(r) if r.code == Some(0) => true,
-        Ok(r) => {
-            if let Some(error) = crate::git::authentication_error(&r.stderr) {
-                return Err(error);
+    let fetched_remote = if let Some(remote) = resolved_remote {
+        match commands.fetch_remote(repo, remote, false, FETCH_DEADLINE) {
+            Ok(r) if r.code == Some(0) => Some(remote),
+            Ok(r) => {
+                if let Some(error) = crate::git::authentication_error(&r.stderr) {
+                    return Err(error);
+                }
+                None
             }
-            false
+            Err(e) if e.code == Code::Forbidden => return Err(e),
+            Err(e) => {
+                tracing::debug!(remote = %remote, error = %e.safe_detail, "fresh_base skipped fetch; falling back to local/HEAD");
+                None
+            }
         }
-        Err(e) if e.code == Code::Forbidden => return Err(e),
-        Err(e) => {
-            tracing::debug!(remote = %remote, error = %e.safe_detail, "fresh_base skipped fetch; falling back to HEAD");
-            return Ok("HEAD".into());
-        }
+    } else {
+        None
     };
-    if !fetch_ok {
-        return Ok("HEAD".into());
-    }
     let has = |r: &str| {
         commands
             .read_text(
@@ -1571,6 +1580,24 @@ pub(crate) fn fresh_base(commands: &Commands, repo: &Path) -> ApiResult<String> 
                 ],
             )
             .is_ok()
+    };
+    if let Some(pref) = preferred_base.map(str::trim).filter(|b| !b.is_empty()) {
+        // Check fetched remote tracking ref first; even if fetch failed offline, prefer an already
+        // cached remote tracking ref before a potentially older local branch.
+        if let Some(remote) = fetched_remote.or(resolved_remote) {
+            let remote_ref = format!("refs/remotes/{remote}/{pref}");
+            if has(&remote_ref) {
+                return Ok(remote_ref);
+            }
+        }
+        let local_ref = format!("refs/heads/{pref}");
+        if has(&local_ref) {
+            return Ok(local_ref);
+        }
+        return Ok(pref.to_string());
+    }
+    let Some(remote) = fetched_remote else {
+        return Ok("HEAD".into());
     };
     let head = format!("refs/remotes/{remote}/HEAD");
     let mut candidates = vec![head.clone()];
@@ -1679,7 +1706,7 @@ fn rewrite_worktree_gitdir(path_canon: &Path, shadow: &AuditedShadowGitDir) -> R
     Ok(())
 }
 
-/// A worktree of `repo` at `path` on `branch` (created from `base`, else from [`fresh_base`], when
+/// A worktree of `repo` at `path` on `branch` (resolved via [`fresh_base_for`], when
 /// new). One that is there already is adopted only if it is a worktree of that very repository on
 /// that branch. If `branch` is already checked out in a different worktree, a namespaced branch is
 /// chosen automatically and returned. Executed strictly under [`AuditedShadowGitDir`] +
@@ -1703,10 +1730,7 @@ pub(crate) fn add_worktree(
     let base_ref = if existing_branch {
         None
     } else {
-        Some(match base {
-            Some(b) => b.to_string(),
-            None => fresh_base(commands, repo)?,
-        })
+        Some(fresh_base_for(commands, repo, base)?)
     };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| invalid(e.to_string()))?;
@@ -5229,6 +5253,104 @@ mod tests {
         assert!(
             second_branch.starts_with("steve/") && second_branch.ends_with("-st-1"),
             "unexpected namespaced branch: {second_branch}"
+        );
+    }
+
+    #[test]
+    fn add_worktree_fetches_and_branches_from_remote_integration_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = tmp.path().join("seed");
+        init_repo(&seed);
+        let main_sha = {
+            let out = StdCommand::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&seed)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git_ok(&seed, &["checkout", "-b", "staging"]);
+        std::fs::write(seed.join("STAGING.md"), "staging\n").unwrap();
+        git_ok(&seed, &["add", "STAGING.md"]);
+        git_ok(&seed, &["commit", "-m", "staging ahead"]);
+        let staging_sha = {
+            let out = StdCommand::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&seed)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_ne!(main_sha, staging_sha);
+
+        let origin = tmp.path().join("origin.git");
+        git_ok(
+            tmp.path(),
+            &[
+                "clone",
+                "--bare",
+                seed.to_str().unwrap(),
+                origin.to_str().unwrap(),
+            ],
+        );
+
+        let repo = tmp.path().join("working");
+        git_ok(
+            tmp.path(),
+            &[
+                "clone",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+        );
+
+        let node_cfg = crate::NodeConfig {
+            node: NodeId::new("n1").unwrap(),
+            ceiling: crate::PolicyCeiling::unlimited(),
+            home: tmp.path().join("node-home"),
+            acp: steve_acp::AcpConfig {
+                declared: Default::default(),
+                adapters: Default::default(),
+                node: "node".into(),
+                claude_executable: PathBuf::from("/usr/bin/false"),
+                claude_config_dir: None,
+                steve_home: tmp.path().join("steve"),
+                codex_home: tmp.path().join("codex"),
+                user_home: tmp.path().to_path_buf(),
+                version: "0.0.0".into(),
+            },
+            roots: vec![],
+            capacity: Capacity {
+                sessions: Capacity::SESSIONS_DEFAULT,
+                jobs: 0,
+                execs: 4,
+            },
+            storage: crate::Storage::default(),
+        };
+        let node = crate::LocalNode::open(node_cfg).unwrap();
+        let commands = Commands {
+            inner: node.0.clone(),
+            op: OperationId::new("op_wt_base").unwrap(),
+        };
+
+        let wt = tmp.path().join("wt-staging");
+        let branch = add_worktree(&commands, &repo, &wt, "steve/st-99", Some("staging")).unwrap();
+        assert_eq!(branch, "steve/st-99");
+
+        let wt_head = {
+            let out = StdCommand::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&wt)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(
+            wt_head, staging_sha,
+            "worktree must start from origin/staging rather than main"
         );
     }
 

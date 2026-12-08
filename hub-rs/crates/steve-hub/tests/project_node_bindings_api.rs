@@ -2714,3 +2714,217 @@ async fn remote_project_security_and_consistency_guards() {
         "offline remote unbind must not fail closed: {off_res}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn patch_project_default_branch_validates_persists_and_clears() {
+    let hub = TestHub::start().await;
+    let proj_dir = hub.home.path().join("proj-integration-branch");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj = hub
+        .store
+        .projects()
+        .create(
+            steve_store::WS,
+            &steve_store::NewProject {
+                name: "Integration Branch Project".into(),
+                description: "Tests PATCH /api/projects/{id} default_branch".into(),
+                device_id: "hub".into(),
+                path: proj_dir.display().to_string(),
+                kind: "git".into(),
+                worktree: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 1. Valid integration branch (including slash namespace) saves & appears in GET /api/shell.
+    let (s, patched) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": " release/v2 " })),
+        )
+        .await;
+    assert_eq!(s, 200, "set default_branch: {patched}");
+    assert_eq!(patched["default_branch"], "release/v2");
+
+    let (s, shell) = hub.call("GET", "/api/shell", None).await;
+    assert_eq!(s, 200, "shell: {shell}");
+    let listed = shell["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == proj.id)
+        .expect("project present in /api/shell");
+    assert_eq!(listed["default_branch"], "release/v2");
+
+    // 2. Reject invalid branch names cleanly with 400.
+    for bad in [
+        "origin/staging",
+        "refs/heads/main",
+        "bad..branch",
+        "with space",
+        "HEAD",
+        "-dash",
+    ] {
+        let (s, err) = hub
+            .call(
+                "PATCH",
+                &format!("/api/projects/{}", proj.id),
+                Some(json!({ "default_branch": bad })),
+            )
+            .await;
+        assert_eq!(s, 400, "expected 400 for {bad:?}, got {s}: {err}");
+    }
+    // Original valid branch remains intact after failed PATCHes.
+    assert_eq!(
+        hub.store
+            .projects()
+            .get(&proj.id)
+            .unwrap()
+            .unwrap()
+            .default_branch
+            .as_deref(),
+        Some("release/v2")
+    );
+
+    // 3. Whitespace string clears back to null (fall back to linked repo default).
+    let (s, cleared_ws) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": "   " })),
+        )
+        .await;
+    assert_eq!(s, 200, "whitespace clear: {cleared_ws}");
+    assert_eq!(cleared_ws["default_branch"], Value::Null);
+
+    // 4. Explicit set then explicit null clears cleanly.
+    let (s, set_staging) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": "staging" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{set_staging}");
+    assert_eq!(set_staging["default_branch"], "staging");
+
+    let (s, cleared_null) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": Value::Null })),
+        )
+        .await;
+    assert_eq!(s, 200, "{cleared_null}");
+    assert_eq!(cleared_null["default_branch"], Value::Null);
+
+    let (s, shell_after) = hub.call("GET", "/api/shell", None).await;
+    assert_eq!(s, 200);
+    let listed_after = shell_after["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == proj.id)
+        .unwrap();
+    assert_eq!(listed_after["default_branch"], Value::Null);
+
+    // 5. Reject setting an integration branch on a non-git directory project.
+    let plain_dir = hub.home.path().join("proj-plain-dir");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let plain = hub
+        .store
+        .projects()
+        .create(
+            steve_store::WS,
+            &steve_store::NewProject {
+                name: "Plain Dir Project".into(),
+                description: "Non-git project".into(),
+                device_id: "hub".into(),
+                path: plain_dir.display().to_string(),
+                kind: "dir".into(),
+                worktree: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (s, err_dir) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{}", plain.id),
+            Some(json!({ "default_branch": "staging" })),
+        )
+        .await;
+    assert_eq!(
+        s, 400,
+        "non-git project must reject default_branch: {err_dir}"
+    );
+
+    // 6. Non-owner workspace member cannot set or clear integration branch (403).
+    let bob_token = "tok_bob_default_branch";
+    let bob_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_bob_default_branch",
+        "Bob",
+        &[steve_store::WS],
+        bob_token,
+    )
+    .unwrap();
+    let bob_cookie = format!("steve_session={bob_token}");
+    let (s, err_bob_set) = hub
+        .call_as(
+            &bob_cookie,
+            Some(steve_store::WS),
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": "staging" })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-owner must not set default_branch: {err_bob_set}"
+    );
+    let (s, err_bob_clear) = hub
+        .call_as(
+            &bob_cookie,
+            Some(steve_store::WS),
+            "PATCH",
+            &format!("/api/projects/{}", proj.id),
+            Some(json!({ "default_branch": Value::Null })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-owner must not clear default_branch: {err_bob_clear}"
+    );
+    assert_eq!(
+        hub.store
+            .projects()
+            .get(&proj.id)
+            .unwrap()
+            .unwrap()
+            .default_branch,
+        None,
+        "rejected non-owner patch must not alter default_branch"
+    );
+    steve_store::testkit::hub::authority::remove_member(&hub.store, steve_store::WS, &bob_id)
+        .unwrap();
+
+    // 7. Audit trail records both `project.default_branch.update` and `project.default_branch.clear`.
+    let (s, audit_page) = hub.call("GET", "/api/audit?limit=50", None).await;
+    assert_eq!(s, 200, "{audit_page}");
+    let entries = audit_page["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|a| a["action"] == "project.default_branch.update" && a["target"] == proj.id),
+        "missing project.default_branch.update audit: {audit_page}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|a| a["action"] == "project.default_branch.clear" && a["target"] == proj.id),
+        "missing project.default_branch.clear audit: {audit_page}"
+    );
+}

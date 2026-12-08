@@ -798,6 +798,7 @@ fn itemless_session(k: &Kit, status: &str) -> crate::repo::Session {
             model: None,
             reasoning_effort: steve_types::ReasoningEffort::Default,
             cwd: "/tmp".into(),
+            cycle: 1,
             title: "".into(),
             token: crate::util::uid("t"),
         })

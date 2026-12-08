@@ -61,6 +61,9 @@ pub enum CoreError {
     Contract(#[from] steve_types::Error),
     #[error(transparent)]
     Store(#[from] steve_store::StoreError),
+    /// Adding an item blocking dependency would form a cycle.
+    #[error("{}", steve_i18n::t!("core.item.dep_cycle"))]
+    DepCycle,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

@@ -441,6 +441,7 @@
   "hub.project.binding_remote_required": "Remote Git bindings require the project to have a Git remote URL.",
   "hub.project.browse_owner_only": "Only the instance owner can browse this machine's directories",
   "hub.project.dir_missing": "Directory doesn't exist: %{path}",
+  "hub.project.integration_branch_owner_only": "Only this workspace’s owner can change a project’s integration branch.",
   "hub.project.no_release": "This project has no release method, so there is nothing to set a done condition on",
   "hub.project.node_exec_disabled": "This Node does not allow exec/project operations in policy.json. Enable exec via 'steve node policy set exec=on' or Devices → Access (applies live without restarting the Node).",
   "hub.project.node_upgrade_required": "This Node version does not support remote project operations; upgrade the Node first.",

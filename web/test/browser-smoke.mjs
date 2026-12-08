@@ -108,6 +108,7 @@ export const SMOKE = Object.freeze([
   "sign-in",
   "stats-prices",
   "stream-resume",
+  "thread-routing-refs",
   "tool-approval",
   "tool-pins",
   "usage-ledger",
