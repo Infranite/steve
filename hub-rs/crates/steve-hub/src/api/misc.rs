@@ -1889,6 +1889,18 @@ pub async fn system_workspaces(
     ok(st.domain.disk_report().await?)
 }
 
+/// `GET /api/system/workspaces/unsubmitted`: closed git items whose branch still has unpushed
+/// commits (excluding branches landed on mainline or waived for the current head SHA) or whose
+/// worktree still has uncommitted changes.
+#[allow(clippy::result_large_err)]
+pub async fn system_workspaces_unsubmitted(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+) -> ApiResult {
+    instance_owner(&c)?;
+    ok(st.domain.closed_unsubmitted_report().await?)
+}
+
 /// `POST /api/system/workspaces/reclaim`: one reclaim pass now (what the ten-minute watcher does).
 pub async fn system_workspaces_reclaim(
     State(st): State<AppState>,
@@ -2429,6 +2441,10 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
             delete(misc::system_harness_remove),
         )
         .route("/system/workspaces", get(misc::system_workspaces))
+        .route(
+            "/system/workspaces/unsubmitted",
+            get(misc::system_workspaces_unsubmitted),
+        )
         .route(
             "/system/workspaces/reclaim",
             post(misc::system_workspaces_reclaim),

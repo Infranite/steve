@@ -483,6 +483,11 @@ async fn every_new_kind_crosses_the_wire_unchanged() {
             remote: "origin".into(),
         },
         GitRead::DefaultBranch,
+        GitRead::BranchUnpushed {
+            branch: "steve/st-1".into(),
+            max_commits: 5,
+            default_branch: Some("pre-online".into()),
+        },
     ] {
         crosses(&c, r).await;
     }
@@ -577,6 +582,19 @@ async fn every_new_kind_crosses_the_wire_unchanged() {
         GitAnswer::TrackedIgnored {
             ignored: false,
             tracked: true,
+        },
+        GitAnswer::BranchUnpushed {
+            branch_exists: true,
+            head_sha: Some("abc".into()),
+            has_remotes: true,
+            unpushed_commits: 1,
+            landed_on_default: false,
+            default_branch: Some("origin/main".into()),
+            commits: vec![],
+            files_changed: 1,
+            insertions: 4,
+            deletions: 1,
+            changed_files: vec!["a.rs".into()],
         },
     ] {
         crosses(&c, a).await;
@@ -800,6 +818,27 @@ async fn git_facts_gates_bounded_diff_reads_on_node_capability() {
                 truncated: false,
             },
         },
+        GitReadFact {
+            read: GitRead::BranchUnpushed {
+                branch: "steve/st-1".into(),
+                max_commits: 5,
+                default_branch: Some("pre-online".into()),
+            },
+            observed: "abc".into(),
+            answer: GitAnswer::BranchUnpushed {
+                branch_exists: true,
+                head_sha: Some("abc".into()),
+                has_remotes: true,
+                unpushed_commits: 1,
+                landed_on_default: false,
+                default_branch: Some("origin/main".into()),
+                commits: vec![],
+                files_changed: 1,
+                insertions: 4,
+                deletions: 1,
+                changed_files: vec!["src/lib.rs".into()],
+            },
+        },
     ]);
     n.script_git(&ws, scripted);
 
@@ -871,6 +910,11 @@ async fn git_facts_gates_bounded_diff_reads_on_node_capability() {
             old_path: None,
             max: 4096,
         },
+        GitRead::BranchUnpushed {
+            branch: "steve/st-1".into(),
+            max_commits: 5,
+            default_branch: Some("pre-online".into()),
+        },
     ] {
         let err = remote
             .git_facts(GitQuery {
@@ -893,8 +937,11 @@ async fn git_facts_gates_bounded_diff_reads_on_node_capability() {
         "gated bounded-diff reads must never be sent to old Node"
     );
 
-    // 2. Upgraded link advertising FEATURE_GIT_BOUNDED_DIFF allows all new reads through.
-    n.set_features(vec![FEATURE_GIT_BOUNDED_DIFF.into()]);
+    // 2. Upgraded link advertising FEATURE_GIT_BOUNDED_DIFF + FEATURE_GIT_UNPUSHED allows all new reads through.
+    n.set_features(vec![
+        FEATURE_GIT_BOUNDED_DIFF.into(),
+        FEATURE_GIT_UNPUSHED.into(),
+    ]);
     let (h2, peer2) = pair();
     let hub_conn2 = Conn::spawn(h2.sink, h2.stream, 2, Arc::new(Echo), opts("h"));
     let _node_conn2 = Conn::spawn(peer2.sink, peer2.stream, 2, counter.clone(), opts("n"));
@@ -924,12 +971,17 @@ async fn git_facts_gates_bounded_diff_reads_on_node_capability() {
                     old_path: None,
                     max: 4096,
                 },
+                GitRead::BranchUnpushed {
+                    branch: "steve/st-1".into(),
+                    max_commits: 5,
+                    default_branch: Some("pre-online".into()),
+                },
             ],
             heads_only: true,
         })
         .await
-        .expect("capable Node serves bounded diff reads");
-    assert_eq!(new_ok.reads.len(), 3);
+        .expect("capable Node serves bounded diff and unpushed reads");
+    assert_eq!(new_ok.reads.len(), 4);
     assert_eq!(
         counter
             .git_facts_calls

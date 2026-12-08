@@ -48,6 +48,8 @@ api GET /chan-messages/x/basis
 api GET /chan-messages/x/context
 api GET /chan-messages/x/open-url
 api GET /chan-messages/x/resources/x
+api GET /change-requests/x/state
+api GET /change-requests/x/timeline
 api GET /channels
 api GET /channels/cleanup/leftovers
 api GET /channels/feishu/device/x
@@ -90,6 +92,7 @@ api GET /github/available
 api GET /github/deliveries
 api GET /github/issues
 api GET /github/prs
+api GET /github/prs/x/timeline
 api GET /github/repos/x
 api GET /items/x/people
 api GET /kb/candidates

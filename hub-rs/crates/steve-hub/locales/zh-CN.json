@@ -337,6 +337,7 @@
   "hub.not_found.panel": "没有这个面板",
   "hub.not_found.project": "没有这个项目",
   "hub.not_found.session": "没有这个会话",
+  "hub.not_found.skill": "没有这个技能",
   "hub.not_found.tag": "没有这个标签",
   "hub.not_found.workspace": "没有这个工作空间",
   "hub.notice.archived": "自动归档了 %{n} 件完成满 %{days} 天的事项：%{ids}",

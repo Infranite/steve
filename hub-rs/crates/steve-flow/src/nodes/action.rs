@@ -186,6 +186,7 @@ async fn item_create(cx: &FlowCx, run: &RunRow, cfg: &Value) -> FlowResult<Actio
         bot: Some(bot),
         node_tag: None,
         project,
+        branch: None,
         tag_ids,
         source: ("定时".into(), steve_types::ItemSourceKind::Sched),
         propose,
@@ -456,6 +457,14 @@ impl Default for Actions {
         a.add(Arc::new(Digest));
         a.add(Arc::new(Ignore));
         a.add(Arc::new(Report));
+        a.add(Arc::new(crate::change_request::actions::AdmitAction));
+        a.add(Arc::new(crate::change_request::actions::StartReviewAction));
+        a.add(Arc::new(
+            crate::change_request::actions::CollectVerdictAction,
+        ));
+        a.add(Arc::new(crate::change_request::actions::MergeAction));
+        a.add(Arc::new(crate::change_request::actions::ReworkAction));
+        a.add(Arc::new(crate::change_request::actions::EscalateAction));
         a
     }
 }

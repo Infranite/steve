@@ -423,6 +423,17 @@ fn bindings_match() {
         ThreadSupplementSummary,
         ThreadRouteAction,
         ThreadRouteActionResponse,
+        ChangeRequestStage,
+        ReviewSeverity,
+        PriorItemStatus,
+        PriorItemCheck,
+        ReviewFinding,
+        ReviewVerdict,
+        PreMergeCheckRule,
+        PreMergeCheckResult,
+        ChangeRequestTimelineEntry,
+        ChangeRequestPipelineView,
+        ChangeRequestTimelineResponse,
     );
     let index = files
         .keys()

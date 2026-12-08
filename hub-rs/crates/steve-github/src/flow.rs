@@ -48,6 +48,7 @@ impl EventSink for FlowSink {
             ev.summary,
         );
         raw.thread_key = ev.thread_key;
+        raw.also = ev.also;
         raw.group_key = ev.group_key;
         raw.scope_ext_id = ev.scope_ext_id;
         raw.actor = ev.actor.map(|a| ActorRef::Handle {
@@ -978,6 +979,9 @@ pub fn issue_template_graph() -> Value {
     })
 }
 
+/// `flows.origin` of the built-in PR automated review, bounded rework, and merge flow.
+pub const REVIEW_MERGE_FLOW: &str = "plugin:github:pr-review-merge";
+
 impl GitHub {
     /// The flow module (template install). Unset: no template.
     pub fn set_flow(&self, f: Arc<FlowCx>) {
@@ -1011,14 +1015,23 @@ impl GitHub {
     /// Installs “PR 检查失败” (enabled, `origin=template:github`) unless the workspace ever had it
     /// (a deleted template stays deleted). Returns the new flow's id.
     pub fn install_template(&self, ws: &str, actor: &str) -> Result<Option<String>, ApiError> {
-        self.install_one(
+        let checks = self.install_one(
             ws,
             actor,
             TEMPLATE_ORIGIN,
             TEMPLATE_NAME,
             "关联事项的 PR 检查失败时，把失败的检查送给事项去修；主干失败时提一个建议事项。",
             template_graph(),
-        )
+        )?;
+        let review_merge = self.install_one(
+            ws,
+            actor,
+            REVIEW_MERGE_FLOW,
+            "PR 自动评审与合并",
+            "PR 在当前 head 上 CI 通过后，自动分派独立评审 Bot 评审，通过并在门禁绿灯时自动合并，不通过则评论并在上限内自动返工。",
+            steve_flow::change_request::review_merge_graph(),
+        )?;
+        Ok(checks.or(review_merge))
     }
 
     /// One template, unless the workspace ever had it (a deleted template stays deleted).
@@ -1320,7 +1333,7 @@ mod tests {
 
     async fn wait_signal_settled(
         env: &TestEnv,
-        flow: &FlowCx,
+        flow: &std::sync::Arc<FlowCx>,
         event_id: &str,
     ) -> steve_store::SignalRow {
         let viewer = steve_store::base::Viewer::bare(WS, "me");

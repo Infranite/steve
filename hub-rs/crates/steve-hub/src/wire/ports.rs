@@ -144,6 +144,7 @@ impl steve_mail::items::MailItems for MailItems {
                 required_specialties: vec![],
                 excluded_bots: vec![],
                 project: None,
+                branch: None,
                 source: Some(req.source),
                 parent: None,
                 tag_ids: vec![],
