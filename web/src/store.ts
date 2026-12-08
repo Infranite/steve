@@ -1913,8 +1913,8 @@ export async function switchWorkspace(id: string) {
   try { await api.switchWs(id); setPageWorkspace(id); st.ready = false; emit(); resetTranscripts(); pendingNoticeReads.clear(); confirmedNoticeSeen = 0; st.noticeSeen = 0; st.hold = null; st.localNodeUpdating = undefined; resetViews(); updateChat({}); clearAllSpaceLive(); closeStream(); await loadReadSide(); connect(); location.hash = "#/"; toast(t("core:toast.switchedWorkspace", { name: st.workspace?.name ?? "" })); return st.ready && st.workspace?.id === id } catch (e) { fail(e); return false }
 }
 export async function newWorkspace(name: string, description: string, item_prefix?: string) { const w = await call(api.newWs({ name, description, item_prefix })); if (w) await switchWorkspace(w.id) }
-export async function newProject(p: { name: string; path: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string }) { const r = await shellCall(api.newProject(p), t("core:toast.projectAdded", { name: p.name })); return r?.id }
-export function patchProject(id: string, p: Partial<RProject>, msg = t("common:state.saved")) { void shellCall(api.patchProject(id, p), msg) }
+export async function newProject(p: Parameters<typeof api.newProject>[0]) { const r = await shellCall(api.newProject(p), t("core:toast.projectAdded", { name: p.name })); return r?.id }
+export function patchProject(id: string, p: Partial<RProject>, msg = t("common:state.saved")) { return shellCall(api.patchProject(id, p), msg) }
 
 /* ───────── tags ───────── */
 export const tag = (id: string) => st.tags.find((t) => t.id === id)

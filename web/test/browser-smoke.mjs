@@ -96,6 +96,7 @@ export const SMOKE = Object.freeze([
   "plugins",
   "private-profile",
   "project-node-decisions",
+  "project-nodes",
   "queued-comments",
   "run-bar",
   "running-pill",
