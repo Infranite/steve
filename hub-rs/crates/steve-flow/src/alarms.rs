@@ -201,6 +201,17 @@ pub trait AlarmSource: Send + Sync {
         id: &str,
         kind: &str,
     ) -> FlowResult<Option<AlarmLine>>;
+    /// Clock-aware variant used by [`claim_due`] at `now`. Defaults to [`Self::line`].
+    fn line_at(
+        &self,
+        c: &mut steve_store::W<'_>,
+        ws: &str,
+        id: &str,
+        kind: &str,
+        _now: i64,
+    ) -> FlowResult<Option<AlarmLine>> {
+        self.line(c, ws, id, kind)
+    }
 }
 
 /// The registered [`AlarmSource`]s.
@@ -460,7 +471,7 @@ fn claim_one(
         AlarmAction::Fire { late_ms } => {
             let line = match d.subject.split_once(':') {
                 Some((family, id)) => match sources.get(family) {
-                    Some(source) => w.scope(|w| source.line(w, &d.ws, id, &d.kind))?,
+                    Some(source) => w.scope(|w| source.line_at(w, &d.ws, id, &d.kind, now))?,
                     None => None,
                 },
                 None => None,

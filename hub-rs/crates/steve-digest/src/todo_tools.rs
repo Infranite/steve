@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use steve_modules::contacts::mcp::McpCx;
 use steve_modules::{ApiError, ApiResult, Modules};
 use steve_store::StoreError;
-use steve_store::digest::{NewChange, Todos};
+use steve_store::digest::{NewChange, Todo, Todos};
 use steve_store::goals::{GoalProposals, NewGoalProposal};
 use steve_store::{DecisionRows, NewDecision};
 use steve_types::{GOAL_PROPOSAL_SUBJECT_TYPE, StepWait, TodoAssignee, TurnCause};
@@ -38,9 +38,28 @@ pub fn handles(name: &str) -> bool {
 const WHEN: &str =
     "a day YYYY-MM-DD, or a moment in RFC 3339 with its offset (2026-11-20T17:00:00+08:00)";
 
-fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
-    json!({"name": name, "description": description, "inputSchema": {"type": "object", "properties": properties,
-        "required": required, "additionalProperties": false}})
+fn tool(
+    name: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+    read_only: bool,
+) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        },
+        "annotations": {
+            "readOnlyHint": read_only,
+            "destructiveHint": false,
+            "openWorldHint": false
+        }
+    })
 }
 
 fn nullable(t: &str, description: &str) -> Value {
@@ -96,18 +115,21 @@ pub fn tools() -> Vec<Value> {
                 "limit": {"type": "integer", "minimum": 1, "maximum": LIST_MAX},
             }),
             &[],
+            true,
         ),
         tool(
             ADD,
             "Add a todo or a goal for the person whose session this is: what they themselves are to do (work for a Bot is an item, not a todo). Applied at once and undoable; it reaches nobody else. Give a deadline only when the person stated one. The result echoes what was stored; check it.",
             fields(false),
             &["text"],
+            false,
         ),
         tool(
             UPDATE,
             "Change one of the person's own todos or goals: only the fields given; null clears a field. Applied at once and undoable; it reaches nobody else. The result echoes what was stored.",
             update,
             &["todo"],
+            false,
         ),
         tool(
             COMPLETE,
@@ -117,6 +139,7 @@ pub fn tools() -> Vec<Value> {
                 "state": {"type": "string", "enum": ["done", "dropped", "open"]},
             }),
             &["todo"],
+            false,
         ),
     ]
 }
@@ -339,11 +362,12 @@ struct TodoCall<'a> {
 }
 
 impl TodoCall<'_> {
-    fn mine(&self, c: &mut impl steve_store::Read, id: &str) -> ApiResult<()> {
-        if todo::owner_of(c, self.ws, id)?.as_deref() != Some(self.me) {
-            return Err(ApiError::not_found(steve_i18n::t!("digest.noun.todo")));
-        }
-        Ok(())
+    fn mine(&self, c: &mut impl steve_store::Read, id: &str) -> ApiResult<Todo> {
+        let row = Todos(c)
+            .get(self.ws, id)?
+            .filter(|t| t.owner == self.me)
+            .ok_or_else(|| ApiError::not_found(steve_i18n::t!("digest.noun.todo")))?;
+        Ok(row)
     }
 
     fn shown(&self, id: &str) -> ApiResult<Value> {
@@ -403,13 +427,30 @@ impl TodoCall<'_> {
             .map_err(bad)?;
         let kind_str = a.kind.as_deref().unwrap_or("todo");
         if self.turn_cause == TurnCause::GoalTick && kind_str == "goal" {
+            let mut proposed_fields = todo::Fields {
+                text: a.text.clone(),
+                kind: "goal".into(),
+                assignee: TodoAssignee::Steve.as_str().into(),
+                parent: a.goal.clone(),
+                matter: a.matter.clone(),
+                target_date: a.target_date.clone(),
+                due,
+                due_date,
+                remind_at,
+                snooze_until: snooze,
+                pri: a.pri,
+                star: a.star,
+                recur: a.recur.clone(),
+                ..Default::default()
+            };
             let (proposal_id, decision_id) = m.store.write(|tx| {
+                todo::check(tx, ws, me, None, &mut proposed_fields).map_err(storage)?;
                 let proposal_id = GoalProposals(tx).insert(&NewGoalProposal {
                     ws,
                     owner: me,
-                    text: &a.text,
-                    target_date: a.target_date.as_deref(),
-                    matter_id: a.matter.as_deref(),
+                    text: &proposed_fields.text,
+                    target_date: proposed_fields.target_date.as_deref(),
+                    matter_id: proposed_fields.matter.as_deref(),
                     reason: Some("Discovered during goal planning tick"),
                     now,
                 })?;
@@ -420,7 +461,10 @@ impl TodoCall<'_> {
                     subject_id: proposal_id.clone(),
                     item_id: None,
                     session_id: None,
-                    question: steve_i18n::t!("digest.todo.goal_proposal_question", goal = &a.text),
+                    question: steve_i18n::t!(
+                        "digest.todo.goal_proposal_question",
+                        goal = &proposed_fields.text
+                    ),
                     question_template: None,
                     draft: None,
                     options: Some(vec!["accept".into(), "dismiss".into()]),
@@ -537,7 +581,20 @@ impl TodoCall<'_> {
             recur: a.recur,
         };
         let change = m.store.write(|tx| {
-            self.mine(tx, &a.todo)?;
+            let existing = self.mine(tx, &a.todo)?;
+            if self.turn_cause == TurnCause::GoalTick {
+                let promotes_to_goal = existing.fields.kind != "goal"
+                    && p.kind.as_deref() == Some("goal");
+                let promotes_owner_goal_to_steve = (existing.fields.kind == "goal"
+                    || p.kind.as_deref() == Some("goal"))
+                    && existing.fields.assignee != TodoAssignee::Steve.as_str()
+                    && p.assignee == Some(TodoAssignee::Steve);
+                if promotes_to_goal || promotes_owner_goal_to_steve {
+                    return Err(bad(
+                        "GoalTick turns cannot promote todos or owner goals into active Steve goals; use steve_todo_add with kind=goal to propose a goal.",
+                    ));
+                }
+            }
             let (before, after) = todo::edit(tx, ws, &a.todo, &p, now)
                 .map_err(storage)?
                 .ok_or_else(|| ApiError::not_found(steve_i18n::t!("digest.noun.todo")))?;

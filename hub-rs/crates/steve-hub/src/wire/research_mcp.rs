@@ -254,6 +254,19 @@ impl ItemScope {
         Ok(Self::Conversation(ids.into_iter().collect()))
     }
 
+    /// Run-aware scope: `GoalTick` runs have a synthetic `origin_message_id` and authorize
+    /// directly via `run.user_id` (`fail-closed`).
+    pub fn of_run(store: &Store, run: &ThreadTask) -> Result<Self, String> {
+        if run.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+            return Ok(if own_reader_for_run(store, run)? {
+                Self::All
+            } else {
+                Self::Conversation(Default::default())
+            });
+        }
+        Self::of(store, &run.origin_message_id)
+    }
+
     pub(super) fn sees(&self, item: &str) -> bool {
         match self {
             Self::All => true,
@@ -709,6 +722,34 @@ fn own_reader(store: &Store, origin: &str) -> Result<bool, String> {
     live_own_reader_state(store, origin).map(|(_, live)| live)
 }
 
+fn goal_tick_actor(run: &ThreadTask) -> Result<&str, String> {
+    run.user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| REFUSED.to_string())
+}
+
+fn live_own_reader_state_for_run(store: &Store, run: &ThreadTask) -> Result<(bool, bool), String> {
+    if run.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+        if run.space != steve_core::thread::MAIN {
+            return Ok((true, false));
+        }
+        let Ok(actor) = goal_tick_actor(run) else {
+            return Ok((true, false));
+        };
+        let is_owner = store
+            .read(|r| steve_store::approval::owner(r, &run.workspace_id, actor))
+            .map_err(|e| e.to_string())?;
+        return Ok((true, is_owner));
+    }
+    live_own_reader_state(store, &run.origin_message_id)
+}
+
+fn own_reader_for_run(store: &Store, run: &ThreadTask) -> Result<bool, String> {
+    live_own_reader_state_for_run(store, run).map(|(_, live)| live)
+}
+
 /// `steve_item_read`: one item of this workspace (in a conversation scope: one of its own items, title,
 /// status and goal only; any other reads as missing).
 pub fn item_read(store: &Store, ws: &str, scope: &ItemScope, id: &str) -> Result<String, String> {
@@ -1035,7 +1076,26 @@ async fn call_builtin_without_command_scope(
 ) -> Result<String, String> {
     let ws = run.workspace_id.clone();
     if run.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
-        let user = run.user_id.clone().unwrap_or_else(|| owner.to_owned());
+        if run.space != steve_core::thread::MAIN {
+            return Err(REFUSED.into());
+        }
+        let user = goal_tick_actor(run)?.to_owned();
+        let store = x.store.clone();
+        let ws_check = ws.clone();
+        let user_check = user.clone();
+        let is_member = tokio::task::spawn_blocking(move || {
+            store.read(|r| {
+                Ok::<_, steve_store::StoreError>(
+                    r.members().role(&ws_check, &user_check)?.is_some(),
+                )
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if !is_member {
+            return Err(REFUSED.into());
+        }
         if steve_digest::todo_tools::handles(name) {
             let cx = steve_modules::contacts::mcp::McpCx {
                 ws,
@@ -1067,11 +1127,17 @@ async fn call_builtin_without_command_scope(
             .map_err(|_| "Diagnostic query unavailable.".to_string())?
         }
         steve_knowledge::tools::SEARCH | steve_knowledge::tools::READ => {
-            let (store, origin) = (x.store.clone(), run.origin_message_id.clone());
-            let own = tokio::task::spawn_blocking(move || own_reader(&store, &origin))
+            let (store, run_copy) = (x.store.clone(), run.clone());
+            let own = tokio::task::spawn_blocking(move || own_reader_for_run(&store, &run_copy))
                 .await
                 .map_err(|e| e.to_string())??;
-            let user = if own || cmd_scope.is_some_and(|s| s.owner_only) {
+            let user = if run.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+                if own {
+                    goal_tick_actor(run)?.to_owned()
+                } else {
+                    String::new()
+                }
+            } else if own || cmd_scope.is_some_and(|s| s.owner_only) {
                 run.user_id.clone().unwrap_or_else(|| owner.into())
             } else {
                 String::new()
@@ -1091,9 +1157,9 @@ async fn call_builtin_without_command_scope(
                 x.store.clone(),
                 args["query"].as_str().unwrap_or("").to_string(),
             );
-            let origin = run.origin_message_id.clone();
+            let run_copy = run.clone();
             tokio::task::spawn_blocking(move || {
-                items_search(&store, &ws, &ItemScope::of(&store, &origin)?, &q)
+                items_search(&store, &ws, &ItemScope::of_run(&store, &run_copy)?, &q)
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
@@ -1103,18 +1169,18 @@ async fn call_builtin_without_command_scope(
                 x.store.clone(),
                 args["id"].as_str().unwrap_or("").to_string(),
             );
-            let origin = run.origin_message_id.clone();
+            let run_copy = run.clone();
             tokio::task::spawn_blocking(move || {
-                item_read(&store, &ws, &ItemScope::of(&store, &origin)?, &i)
+                item_read(&store, &ws, &ItemScope::of_run(&store, &run_copy)?, &i)
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
         }
         SESSIONS_LIST => {
             let (store, all) = (x.store.clone(), args["all"].as_bool().unwrap_or(false));
-            let origin = run.origin_message_id.clone();
+            let run_copy = run.clone();
             tokio::task::spawn_blocking(move || {
-                if !own_reader(&store, &origin)? {
+                if !own_reader_for_run(&store, &run_copy)? {
                     return Err(REFUSED.to_string());
                 }
                 sessions_list(&store, &ws, all)
@@ -1124,9 +1190,9 @@ async fn call_builtin_without_command_scope(
         }
         BOTS_LIST => {
             let store = x.store.clone();
-            let origin = run.origin_message_id.clone();
+            let run_copy = run.clone();
             tokio::task::spawn_blocking(move || {
-                if !own_reader(&store, &origin)? {
+                if !own_reader_for_run(&store, &run_copy)? {
                     return Err(REFUSED.to_string());
                 }
                 let resp = bots_list(&store, &ws)?;
@@ -1138,9 +1204,9 @@ async fn call_builtin_without_command_scope(
         NODES_LIST => {
             let store = x.store.clone();
             let facts = x.dispatch_facts.clone();
-            let origin = run.origin_message_id.clone();
+            let run_copy = run.clone();
             tokio::task::spawn_blocking(move || {
-                if !own_reader(&store, &origin)? {
+                if !own_reader_for_run(&store, &run_copy)? {
                     return Err(REFUSED.to_string());
                 }
                 let resp = nodes_list(&store, facts.as_ref(), &ws)?;
@@ -1815,8 +1881,8 @@ pub fn registry_descriptors() -> Vec<steve_node_api::ToolDescriptor> {
 }
 
 async fn live_own_reader(x: &Extra, run: &ThreadTask) -> (bool, bool) {
-    let (store, origin) = (x.store.clone(), run.origin_message_id.clone());
-    tokio::task::spawn_blocking(move || live_own_reader_state(&store, &origin))
+    let (store, run_copy) = (x.store.clone(), run.clone());
+    tokio::task::spawn_blocking(move || live_own_reader_state_for_run(&store, &run_copy))
         .await
         .ok()
         .and_then(|r| {
@@ -2017,7 +2083,10 @@ async fn listed(x: &Extra, run: &ThreadTask) -> Vec<Value> {
     if meeting(x, run).await {
         list.extend(super::onboard_mcp::tools());
     }
-    if run.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+    if run.turn_cause == steve_types::TurnCause::GoalTick.as_str()
+        && run.space == steve_core::thread::MAIN
+        && goal_tick_actor(run).is_ok()
+    {
         list.extend(steve_digest::todo_tools::tools());
         list.push(super::outside_mcp::item_create_tool());
     }
@@ -2055,7 +2124,10 @@ pub async fn catalog(x: &Extra, run: &ThreadTask) -> Vec<steve_node_api::ToolDes
     if meeting(x, run).await {
         list.extend(super::onboard_mcp::descriptors());
     }
-    if run.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+    if run.turn_cause == steve_types::TurnCause::GoalTick.as_str()
+        && run.space == steve_core::thread::MAIN
+        && goal_tick_actor(run).is_ok()
+    {
         list.extend(
             steve_digest::todo_tools::tools()
                 .into_iter()
@@ -2891,5 +2963,202 @@ mod tests {
             !text.contains("SECRET_PAYLOAD_MUST_NOT_APPEAR_IN_METRICS"),
             "metric series must never contain payload text:\n{text}"
         );
+    }
+
+    #[test]
+    fn goal_tick_read_auth_and_todo_tool_descriptors_fail_closed_when_missing_actor() {
+        steve_modules::net::forbid_in_this_process();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for (k, v) in [
+            ("HOME", dir.path().display().to_string()),
+            ("STEVE_HOME", dir.path().join("steve").display().to_string()),
+            ("STEVE_PORT", "1".into()),
+            ("STEVE_HOST", "127.0.0.1".into()),
+            ("STEVE_PUBLIC_URL", "http://127.0.0.1:1".into()),
+            ("STEVE_DEV_LOGIN", "1".into()),
+            ("STEVE_REPO", "/nonexistent".into()),
+            ("STEVE_VAULT_KEYSTORE", "file".into()),
+            ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+            ("STEVE_LOCAL_NODE_PORT", "0".into()),
+            ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CLAUDE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
+            (
+                "STEVE_WEB_DIR",
+                dir.path().join("no-web").display().to_string(),
+            ),
+        ] {
+            vars.insert(k.into(), v);
+        }
+        let vars = Arc::new(vars);
+        let get: crate::wire::Vars = Arc::new(move |k: &str| vars.get(k).cloned());
+        let cfg = Arc::new(crate::config::Config::from_vars(&*get).expect("config"));
+        for d in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+            std::fs::create_dir_all(d).expect("dirs");
+        }
+        let bus = crate::bus::Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+
+        rt.block_on(async {
+            let w = crate::wire::wire_with(&cfg, &bus, get).expect("wire");
+            let x = &w.tool_service.extra;
+            x.store.ensure_workspace().unwrap();
+            x.store
+                .write(|tx| {
+                    steve_store::UserRows(tx).insert(
+                        "usr_owner",
+                        "default",
+                        "sub_o",
+                        "Owner",
+                        "owner",
+                        1,
+                    )?;
+                    steve_store::UserRows(tx).insert(
+                        "usr_member",
+                        "default",
+                        "sub_m",
+                        "Member",
+                        "member",
+                        2,
+                    )?;
+                    tx.members().add("default", "usr_owner", "owner", 1)?;
+                    tx.members().add("default", "usr_member", "member", 2)?;
+                    Ok::<_, steve_store::StoreError>(())
+                })
+                .unwrap();
+            let item = x
+                .store
+                .items()
+                .create(
+                    "default",
+                    &steve_store::NewItem {
+                        title: "Verify release checklist".into(),
+                        goal: "Verify release checklist".into(),
+                        bot_id: String::new(),
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
+                        tags: vec![],
+                        requested_by: None,
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member {
+                                id: "usr_owner".into(),
+                            },
+                        },
+                    },
+                )
+                .unwrap()
+                .unwrap();
+
+            let owner_tick = x
+                .store
+                .write(|w| {
+                    steve_store::thread::enqueue_goal_tick_task(
+                        w,
+                        "default",
+                        "usr_owner",
+                        "td_g1",
+                        "{}",
+                        100,
+                    )
+                })
+                .unwrap();
+            for (tool, args) in [
+                (ITEMS_SEARCH, json!({"query": "release"})),
+                (ITEM_READ, json!({"id": item.id})),
+                (BOTS_LIST, json!({})),
+                (NODES_LIST, json!({})),
+                (SESSIONS_LIST, json!({})),
+            ] {
+                let res = call(x, &owner_tick, tool, &args, "usr_owner").await;
+                assert!(
+                    res.is_ok(),
+                    "owner GoalTick tool {tool} with synthetic origin must succeed: {res:?}"
+                );
+            }
+            let search_out = call(
+                x,
+                &owner_tick,
+                ITEMS_SEARCH,
+                &json!({"query": "release"}),
+                "usr_owner",
+            )
+            .await
+            .unwrap();
+            assert!(
+                search_out.contains(&item.id) && search_out.contains("Verify release checklist"),
+                "expected matching item in owner GoalTick search output, got: {search_out}"
+            );
+
+            let cat = catalog(x, &owner_tick).await;
+            let find_ro = |name: &str| cat.iter().find(|d| d.name == name).map(|d| d.read_only);
+            assert_eq!(find_ro(steve_digest::todo_tools::LIST), Some(true));
+            assert_eq!(find_ro(steve_digest::todo_tools::ADD), Some(false));
+            assert_eq!(find_ro(steve_digest::todo_tools::UPDATE), Some(false));
+            assert_eq!(find_ro(steve_digest::todo_tools::COMPLETE), Some(false));
+
+            // Non-owner GoalTick cannot read owner-only workspace items/bots/nodes/sessions.
+            let member_tick = ThreadTask {
+                user_id: Some("usr_member".into()),
+                ..owner_tick.clone()
+            };
+            for tool in [BOTS_LIST, NODES_LIST, SESSIONS_LIST] {
+                let res = call(x, &member_tick, tool, &json!({}), "usr_owner").await;
+                assert!(res.is_err(), "non-owner GoalTick {tool} must refuse");
+            }
+            let member_search = call(
+                x,
+                &member_tick,
+                ITEMS_SEARCH,
+                &json!({"query": "release"}),
+                "usr_owner",
+            )
+            .await
+            .unwrap();
+            assert_eq!(member_search, "No items match.");
+            assert!(
+                !member_search.contains(&item.id),
+                "non-owner GoalTick search must not leak owner item: {member_search}"
+            );
+
+            // Missing or empty user_id must fail closed and never impersonate owner.
+            let missing_user_tick = ThreadTask {
+                user_id: None,
+                ..owner_tick
+            };
+            assert!(
+                catalog(x, &missing_user_tick)
+                    .await
+                    .iter()
+                    .all(|d| !steve_digest::todo_tools::handles(&d.name))
+            );
+            for (tool, args) in [
+                (steve_digest::todo_tools::LIST, json!({})),
+                (steve_digest::todo_tools::ADD, json!({"text": "hijack"})),
+                (
+                    crate::wire::outside_mcp::ITEM_CREATE,
+                    json!({"goal": "hijack"}),
+                ),
+                (BOTS_LIST, json!({})),
+                (NODES_LIST, json!({})),
+                (SESSIONS_LIST, json!({})),
+            ] {
+                let res = call(x, &missing_user_tick, tool, &args, "usr_owner").await;
+                assert!(
+                    res.is_err(),
+                    "GoalTick with missing user_id calling {tool} must fail closed"
+                );
+            }
+            w.domain.shutdown().await;
+        });
     }
 }

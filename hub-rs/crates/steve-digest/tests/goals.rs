@@ -10,48 +10,85 @@ use steve_digest::goals::{
     GoalWatchConsumer, StepLinks, StepSnapshot, compute_goal_summary, flush_due_ticks, goal_log,
     member_stale_after_ms, step_state,
 };
+use steve_digest::todo_alarms::TodoAlarms;
 use steve_digest::{todo, todo_tools};
-use steve_flow::alarms::{self, AlarmSources};
+use steve_flow::alarms::{self, AlarmSource, AlarmSources, PAST_GRACE_MS};
 use steve_modules::Caller;
 use steve_modules::contacts::mcp::McpCx;
 use steve_modules::testkit::{ME, OTHER, WS};
+use steve_store::decision_repo::DecisionChange;
 use steve_store::digest::{TodoFields, TodoInput, Todos};
 use steve_store::goals::GoalPendingTicks;
 use steve_store::outbox::Dispatcher;
 use steve_store::{DecisionRows, LifecycleWrite, NewDecision, StoreError, lifecycle_write_in};
 use steve_types::{
-    GOAL_PROPOSAL_SUBJECT_TYPE, GOAL_TICK_COALESCE_MS, ItemOrigin, ItemPhase, PartyId, RequestedBy,
-    STEP_STALE_DEFAULT_MS, STEP_STALE_MIN_SAMPLES, StepState, StepWait, TodoAssignee, TurnCause,
+    GOAL_PROPOSAL_SUBJECT_TYPE, GOAL_STEPS_MAX, GOAL_TICK_COALESCE_MS, GoalLogEntry, ItemOrigin,
+    ItemPhase, PartyId, RequestedBy, STEP_STALE_DEFAULT_MS, STEP_STALE_MIN_SAMPLES,
+    STEVE_ACTIVE_GOALS_MAX, StepState, StepWait, TodoAssignee, TurnCause,
 };
 
 #[derive(Default)]
 struct RecordingSink {
-    ticks: Mutex<Vec<(String, String, String, Vec<String>, i64)>>,
+    wakes: Mutex<Vec<String>>,
 }
 
 impl RecordingSink {
-    fn take_all(&self) -> Vec<(String, String, String, Vec<String>, i64)> {
-        std::mem::take(&mut *self.ticks.lock().unwrap())
+    fn take_wakes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.wakes.lock().unwrap())
     }
 }
 
 impl GoalTickSink for RecordingSink {
-    fn enqueue_goal_tick(
-        &self,
-        ws: &str,
-        owner: &str,
-        goal_id: &str,
-        triggers: &[String],
-        now: i64,
-    ) -> Result<(), String> {
-        self.ticks.lock().unwrap().push((
-            ws.to_owned(),
-            owner.to_owned(),
-            goal_id.to_owned(),
-            triggers.to_vec(),
-            now,
-        ));
-        Ok(())
+    fn wake_goal_tick(&self, ws: &str) {
+        self.wakes.lock().unwrap().push(ws.to_owned());
+    }
+}
+
+fn queued_goal_ticks(env: &Env) -> Vec<(String, Vec<String>)> {
+    let tasks = env
+        .e
+        .store()
+        .read(|r| steve_store::thread::list_active_tasks(r, WS))
+        .unwrap();
+    tasks
+        .into_iter()
+        .filter(|t| t.turn_cause == TurnCause::GoalTick.as_str())
+        .map(|t| {
+            let route: Value = t
+                .route_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| json!({}));
+            let goal_id = route["goal_id"].as_str().unwrap_or_default().to_owned();
+            let triggers = route["triggers"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            (goal_id, triggers)
+        })
+        .collect()
+}
+
+fn assert_no_raw_internal_ids(entries: &[GoalLogEntry]) {
+    const PREFIXES: [&str; 7] = ["usr_", "td_", "dec_", "pty_", "gp_", "rule:", "system:"];
+    for entry in entries {
+        for p in PREFIXES {
+            assert!(
+                !entry.actor.contains(p),
+                "goal_log actor leaked internal prefix `{p}`: {:?}",
+                entry
+            );
+            assert!(
+                !entry.summary.contains(p),
+                "goal_log summary leaked internal prefix `{p}`: {:?}",
+                entry
+            );
+        }
     }
 }
 
@@ -262,9 +299,10 @@ fn linked_item_closing_as_finished_makes_step_done_with_rule_item_writer() {
 
     let log = env.e.store().read(|r| goal_log(r, WS, &goal)).unwrap();
     assert!(
-        log.iter()
-            .any(|l| l.kind == "todo_state" && l.actor == "rule:item")
+        log.iter().any(|l| l.kind == "todo_state"
+            && matches!(l.actor.as_str(), "规则推进" | "Automation rule"))
     );
+    assert_no_raw_internal_ids(&log);
 }
 
 #[test]
@@ -333,11 +371,13 @@ fn cancelled_item_makes_step_cancelled_and_queues_one_planning_turn() {
         .expect("pending tick queued");
     assert_eq!(tick.fire_at, tick.first_at + GOAL_TICK_COALESCE_MS);
     env.pump_at(tick.fire_at - 1);
-    assert!(env.sink.take_all().is_empty());
+    assert!(env.sink.take_wakes().is_empty());
+    assert!(queued_goal_ticks(&env).is_empty());
     env.pump_at(tick.fire_at);
-    let ticks = env.sink.take_all();
+    assert_eq!(env.sink.take_wakes(), vec![WS.to_owned()]);
+    let ticks = queued_goal_ticks(&env);
     assert_eq!(ticks.len(), 1);
-    assert_eq!(ticks[0].2, goal);
+    assert_eq!(ticks[0].0, goal);
 }
 
 #[test]
@@ -460,14 +500,15 @@ fn five_state_changes_within_60s_coalesce_into_one_planning_turn() {
         flush_due_ticks(env.e.store(), env.sink.as_ref(), tick.fire_at - 1).unwrap(),
         0
     );
-    assert!(env.sink.take_all().is_empty());
+    assert!(env.sink.take_wakes().is_empty());
 
     // Advance past coalesce window from first event: alarm clock delivers exactly ONE turn.
     env.pump_at(tick.fire_at);
-    let ticks = env.sink.take_all();
+    assert_eq!(env.sink.take_wakes(), vec![WS.to_owned()]);
+    let ticks = queued_goal_ticks(&env);
     assert_eq!(ticks.len(), 1);
-    assert_eq!(ticks[0].2, goal);
-    assert_eq!(ticks[0].3.len(), 5);
+    assert_eq!(ticks[0].0, goal);
+    assert_eq!(ticks[0].1.len(), 5);
 }
 
 #[test]
@@ -708,4 +749,657 @@ fn pure_step_state_covers_all_9_states_and_p90_stale() {
         .unwrap();
     assert!(STEP_STALE_MIN_SAMPLES == 5);
     assert_eq!(p90, 600_000);
+}
+
+#[test]
+fn step_state_p1_5_precedence_multi_waits_and_party_name() {
+    let env = env();
+    let goal = env.create_steve_goal(ME, "Ship P1.5 verified goal");
+
+    // 1. Explicit `dropped` beats failed item and open decision -> Cancelled.
+    let failed_item = env.insert_item("Failed CI job");
+    let step_dropped = env.create_steve_step(
+        ME,
+        &goal,
+        "Abandoned rollout",
+        Some(&failed_item),
+        vec![StepWait::Item(failed_item.as_str().into())],
+    );
+    env.e
+        .store()
+        .write(|w| {
+            lifecycle_write_in(
+                w,
+                &failed_item,
+                &LifecycleWrite {
+                    phase: ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("failed".into()),
+                    acceptance: None,
+                    closing: None,
+                    closed_at: Some(env.t0 + 1_000),
+                    closed_reason: Some("build error".into()),
+                },
+            )?;
+            let dec = DecisionRows(w).open(&NewDecision {
+                workspace_id: WS.into(),
+                kind: "approve".into(),
+                subject_type: "deploy".into(),
+                subject_id: "dep_drop".into(),
+                item_id: None,
+                session_id: None,
+                question: "Retry?".into(),
+                question_template: None,
+                draft: None,
+                options: Some(vec!["approve".into(), "reject".into()]),
+                requested_by: "steve".into(),
+                source: None,
+                wait: None,
+            })?;
+            Todos(w).add_wait(&step_dropped, "decision", &dec.id, env.t0)?;
+            todo::complete_by(w, WS, &step_dropped, "dropped", None, ME, env.t0 + 2_000)?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    // 2. Rejected decision -> Cancelled; Expired decision -> Stuck (neither is Done).
+    let (dec_rej, dec_exp) = env
+        .e
+        .store()
+        .write(|w| {
+            let d1 = DecisionRows(w).open(&NewDecision {
+                workspace_id: WS.into(),
+                kind: "approve".into(),
+                subject_type: "deploy".into(),
+                subject_id: "dep_rej".into(),
+                item_id: None,
+                session_id: None,
+                question: "Proceed?".into(),
+                question_template: None,
+                draft: None,
+                options: Some(vec!["approve".into(), "reject".into()]),
+                requested_by: "steve".into(),
+                source: None,
+                wait: None,
+            })?;
+            DecisionRows(w).apply_by(
+                &d1,
+                DecisionChange::Resolve,
+                &json!({"choice": "reject"}),
+                None,
+                Some(ME),
+            )?;
+            let d2 = DecisionRows(w).open(&NewDecision {
+                workspace_id: WS.into(),
+                kind: "approve".into(),
+                subject_type: "deploy".into(),
+                subject_id: "dep_exp".into(),
+                item_id: None,
+                session_id: None,
+                question: "Timed out?".into(),
+                question_template: None,
+                draft: None,
+                options: Some(vec!["approve".into(), "reject".into()]),
+                requested_by: "steve".into(),
+                source: None,
+                wait: None,
+            })?;
+            DecisionRows(w).apply_by(
+                &d2,
+                DecisionChange::Expire,
+                &json!({}),
+                None,
+                Some("system"),
+            )?;
+            Ok::<_, StoreError>((d1.id, d2.id))
+        })
+        .unwrap();
+    let step_rej = env.create_steve_step(
+        ME,
+        &goal,
+        "Rejected gate",
+        None,
+        vec![StepWait::Decision(dec_rej.into())],
+    );
+    let step_exp = env.create_steve_step(
+        ME,
+        &goal,
+        "Expired gate",
+        None,
+        vec![StepWait::Decision(dec_exp.into())],
+    );
+
+    // 3. Multi-item wait [finished, open] stays Running (does not short-circuit on finished).
+    let item_done = env.insert_item("Finished precheck");
+    let item_open = env.insert_item("Active soak");
+    env.e
+        .store()
+        .write(|w| {
+            lifecycle_write_in(
+                w,
+                &item_done,
+                &LifecycleWrite {
+                    phase: ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("completed".into()),
+                    acceptance: Some("automatic".into()),
+                    closing: None,
+                    closed_at: Some(env.t0 + 1_000),
+                    closed_reason: None,
+                },
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    let step_multi_item = env.create_steve_step(
+        ME,
+        &goal,
+        "Wait both checks",
+        Some(&item_done),
+        vec![
+            StepWait::Item(item_done.as_str().into()),
+            StepWait::Item(item_open.into()),
+        ],
+    );
+
+    // 4. Multi-decision [approved, open] -> NeedsOwner.
+    let (dec_ok, dec_open) = env
+        .e
+        .store()
+        .write(|w| {
+            let d1 = DecisionRows(w).open(&NewDecision {
+                workspace_id: WS.into(),
+                kind: "approve".into(),
+                subject_type: "deploy".into(),
+                subject_id: "dep_ok".into(),
+                item_id: None,
+                session_id: None,
+                question: "Stage ok?".into(),
+                question_template: None,
+                draft: None,
+                options: Some(vec!["approve".into(), "reject".into()]),
+                requested_by: "steve".into(),
+                source: None,
+                wait: None,
+            })?;
+            DecisionRows(w).apply_by(
+                &d1,
+                DecisionChange::Resolve,
+                &json!({"choice": "approve"}),
+                None,
+                Some(ME),
+            )?;
+            let d2 = DecisionRows(w).open(&NewDecision {
+                workspace_id: WS.into(),
+                kind: "approve".into(),
+                subject_type: "deploy".into(),
+                subject_id: "dep_open".into(),
+                item_id: None,
+                session_id: None,
+                question: "Prod ok?".into(),
+                question_template: None,
+                draft: None,
+                options: Some(vec!["approve".into(), "reject".into()]),
+                requested_by: "steve".into(),
+                source: None,
+                wait: None,
+            })?;
+            Ok::<_, StoreError>((d1.id, d2.id))
+        })
+        .unwrap();
+    let step_multi_dec = env.create_steve_step(
+        ME,
+        &goal,
+        "Dual approval",
+        None,
+        vec![
+            StepWait::Decision(dec_ok.into()),
+            StepWait::Decision(dec_open.into()),
+        ],
+    );
+
+    // 5. Due `time` wait within [until, until + stale_after) -> Running (not NotStarted).
+    let due_at = env.t0 + 10_000;
+    let step_due_time = env.create_steve_step(
+        ME,
+        &goal,
+        "Timed follow-up",
+        None,
+        vec![StepWait::Time(due_at)],
+    );
+
+    // 6. Party wait resolves contact display name from `parties` (never leaks raw pty_*).
+    let (_, party) = steve_modules::contacts::service::start(
+        &env.e.modules,
+        &Caller {
+            ws: WS.into(),
+            me: ME.into(),
+        },
+    )
+    .unwrap();
+    assert!(!party.name.is_empty() && !party.name.starts_with("pty_"));
+    let step_party = env.create_steve_step(
+        ME,
+        &goal,
+        "Wait partner confirmation",
+        None,
+        vec![StepWait::Party(PartyId::from(party.id.as_str()))],
+    );
+
+    let eval_now = env.t0 + 15_000;
+    let goal_row = env
+        .e
+        .store()
+        .read(|r| Todos(r).get(WS, &goal))
+        .unwrap()
+        .unwrap();
+    let summary = env
+        .e
+        .store()
+        .read(|r| compute_goal_summary(r, WS, &goal_row, eval_now))
+        .unwrap();
+    let by_id = |sid: &str| summary.steps.iter().find(|s| s.id == sid).unwrap();
+
+    assert_eq!(by_id(&step_dropped).state, StepState::Cancelled);
+    assert_eq!(by_id(&step_rej).state, StepState::Cancelled);
+    assert_eq!(by_id(&step_exp).state, StepState::Stuck);
+    assert_eq!(by_id(&step_multi_item).state, StepState::Running);
+    assert_eq!(by_id(&step_multi_dec).state, StepState::NeedsOwner);
+    assert_eq!(by_id(&step_due_time).state, StepState::Running);
+
+    let p_step = by_id(&step_party);
+    assert_eq!(
+        p_step.state,
+        StepState::WaitingOn(PartyId::from(party.id.as_str()))
+    );
+    assert_eq!(p_step.waits[0].label.as_deref(), Some(party.name.as_str()));
+}
+
+#[test]
+fn alarms_p1_6_downtime_past_grace_self_heals_closed_goal_suppressed_and_todo_alarms_filtered() {
+    let env = env();
+    let mut sources = env.sources.clone();
+    sources.add(Arc::new(TodoAlarms));
+
+    let goal_open = env.create_steve_goal(ME, "Resilient background goal");
+    let due_time = env.t0 + 60_000;
+    let step = env.create_steve_step(
+        ME,
+        &goal_open,
+        "Wait past downtime",
+        None,
+        vec![StepWait::Time(due_time)],
+    );
+
+    // Queue a pending tick, then simulate downtime longer than PAST_GRACE_MS.
+    env.e
+        .store()
+        .write(|w| {
+            GoalPendingTicks(w).upsert_coalesced(
+                WS,
+                &goal_open,
+                ME,
+                "time_due:manual",
+                env.t0,
+                GOAL_TICK_COALESCE_MS,
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    let after_downtime = env.t0 + GOAL_TICK_COALESCE_MS + PAST_GRACE_MS + 120_000;
+    env.e.clock.set(after_downtime);
+    env.dispatcher.pump(env.e.store(), after_downtime).unwrap();
+    alarms::replan_dirty(env.e.store(), &sources, after_downtime).unwrap();
+    alarms::claim_due(env.e.store(), &sources, after_downtime).unwrap();
+    env.dispatcher.pump(env.e.store(), after_downtime).unwrap();
+
+    // Overdue GoalTick was clamped and fired instead of deadlocking on PAST_GRACE_MS.
+    assert_eq!(env.sink.take_wakes(), vec![WS.to_owned()]);
+    assert_eq!(queued_goal_ticks(&env).len(), 1);
+
+    // Jump past stale window + PAST_GRACE_MS: overdue goal_stale still schedules and fires.
+    let way_late = due_time + STEP_STALE_DEFAULT_MS + PAST_GRACE_MS + 60_000;
+    env.e.clock.set(way_late);
+    env.dispatcher.pump(env.e.store(), way_late).unwrap();
+    alarms::replan_dirty(env.e.store(), &sources, way_late).unwrap();
+    alarms::claim_due(env.e.store(), &sources, way_late).unwrap();
+    env.dispatcher.pump(env.e.store(), way_late).unwrap();
+
+    let tick_after_stale = env
+        .e
+        .store()
+        .read(|r| GoalPendingTicks(r).get(WS, &goal_open))
+        .unwrap()
+        .expect("stale alarm re-queued coalesced tick after downtime");
+    assert!(
+        tick_after_stale
+            .triggers
+            .iter()
+            .any(|t| t.starts_with("step_stale:")),
+        "expected step_stale trigger, got {:?}",
+        tick_after_stale.triggers
+    );
+
+    // Closed Steve goal suppresses late item completion watches & GoalPendingTicks.
+    let closed_goal = env.create_steve_goal(ME, "Already closed goal");
+    let item_late = env.insert_item("Late item completion");
+    let _late_step = env.create_steve_step(
+        ME,
+        &closed_goal,
+        "Step under closed goal",
+        Some(&item_late),
+        vec![StepWait::Item(item_late.as_str().into())],
+    );
+    env.e
+        .store()
+        .write(|w| todo::complete_by(w, WS, &closed_goal, "done", None, ME, way_late + 100))
+        .unwrap();
+    env.e
+        .store()
+        .write(|w| {
+            lifecycle_write_in(
+                w,
+                &item_late,
+                &LifecycleWrite {
+                    phase: ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("completed".into()),
+                    acceptance: Some("automatic".into()),
+                    closing: None,
+                    closed_at: Some(way_late + 200),
+                    closed_reason: None,
+                },
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    env.pump_at(way_late + 200 + GOAL_TICK_COALESCE_MS + 10);
+    assert!(
+        env.e
+            .store()
+            .read(|r| GoalPendingTicks(r).get(WS, &closed_goal))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        queued_goal_ticks(&env)
+            .iter()
+            .all(|(gid, _)| gid != &closed_goal)
+    );
+
+    // TodoAlarms excludes assignee = "steve" steps even when remind_at is set.
+    let reminded_steve_step = env
+        .e
+        .store()
+        .write(|w| {
+            let td_steve = Todos(w).insert(TodoInput {
+                ws: WS,
+                owner: ME,
+                fields: &TodoFields {
+                    text: "Steve reminded step".into(),
+                    kind: "todo".into(),
+                    assignee: "steve".into(),
+                    parent: Some(goal_open.clone()),
+                    remind_at: Some(way_late + 500),
+                    ..Default::default()
+                },
+                source: "agent",
+                writer: "steve",
+                packet: None,
+                inferred_kind: None,
+                now: way_late,
+            })?;
+            steve_store::Alarms(w).mark(WS, &format!("todo:{td_steve}"))?;
+            Ok::<_, StoreError>(td_steve)
+        })
+        .unwrap();
+    let wants_steve = env
+        .e
+        .store()
+        .write(|w| TodoAlarms.plan(w, WS, &reminded_steve_step, way_late + 500))
+        .unwrap();
+    assert!(wants_steve.is_empty());
+    let _ = step;
+}
+
+#[test]
+fn goal_tick_todo_update_limits_assignee_parity_and_personal_handed() {
+    let env = env();
+
+    // 1. GoalTick cannot promote an ordinary todo or owner goal via todo_update.
+    let personal_todo = env
+        .e
+        .store()
+        .write(|w| {
+            todo::create(
+                w,
+                &todo::NewTodo {
+                    ws: WS,
+                    owner: ME,
+                    text: "Normal todo",
+                    source: "you",
+                    writer: ME,
+                    ..Default::default()
+                },
+                env.t0,
+            )
+        })
+        .unwrap();
+    let owner_goal = env
+        .e
+        .store()
+        .write(|w| {
+            todo::create(
+                w,
+                &todo::NewTodo {
+                    ws: WS,
+                    owner: ME,
+                    text: "Owner personal goal",
+                    kind: "goal",
+                    assignee: TodoAssignee::Owner,
+                    source: "you",
+                    writer: ME,
+                    ..Default::default()
+                },
+                env.t0,
+            )
+        })
+        .unwrap();
+
+    assert!(
+        env.tool(
+            ME,
+            TurnCause::GoalTick,
+            todo_tools::UPDATE,
+            json!({ "todo": personal_todo, "kind": "goal", "assignee": "steve" }),
+        )
+        .is_err()
+    );
+    assert!(
+        env.tool(
+            ME,
+            TurnCause::GoalTick,
+            todo_tools::UPDATE,
+            json!({ "todo": owner_goal, "assignee": "steve" }),
+        )
+        .is_err()
+    );
+
+    // 2. Active goal limit (7) & step limit (12) enforced across edit/reopen & assignee parity.
+    let mut active_steve_goals = Vec::new();
+    for i in 0..STEVE_ACTIVE_GOALS_MAX {
+        active_steve_goals.push(env.create_steve_goal(ME, &format!("Steve goal {i}")));
+    }
+    let replacement_steve_goal = env
+        .e
+        .store()
+        .write(|w| {
+            todo::complete_by(
+                w,
+                WS,
+                &active_steve_goals[0],
+                "dropped",
+                None,
+                ME,
+                env.t0 + 1,
+            )?;
+            let extra = todo::create(
+                w,
+                &todo::NewTodo {
+                    ws: WS,
+                    owner: ME,
+                    text: "Replacement Steve goal",
+                    kind: "goal",
+                    assignee: TodoAssignee::Steve,
+                    source: "you",
+                    writer: ME,
+                    ..Default::default()
+                },
+                env.t0 + 2,
+            )?;
+            Ok::<_, StoreError>(extra)
+        })
+        .unwrap();
+    let reopen_err = env
+        .e
+        .store()
+        .write(|w| todo::complete_by(w, WS, &active_steve_goals[0], "open", None, ME, env.t0 + 3))
+        .unwrap_err();
+    assert!(todo::message(&reopen_err).is_some());
+
+    let promote_err = env
+        .e
+        .store()
+        .write(|w| {
+            todo::edit(
+                w,
+                WS,
+                &owner_goal,
+                &todo::Patch {
+                    assignee: Some(TodoAssignee::Steve),
+                    ..Default::default()
+                },
+                env.t0 + 4,
+            )
+        })
+        .unwrap_err();
+    assert!(todo::message(&promote_err).is_some());
+
+    for i in 0..GOAL_STEPS_MAX {
+        env.create_steve_step(
+            ME,
+            &replacement_steve_goal,
+            &format!("Step {i}"),
+            None,
+            vec![],
+        );
+    }
+    let step_13 = env
+        .e
+        .store()
+        .write(|w| {
+            todo::create(
+                w,
+                &todo::NewTodo {
+                    ws: WS,
+                    owner: ME,
+                    text: "Loose Steve todo",
+                    assignee: TodoAssignee::Steve,
+                    source: "agent",
+                    writer: "steve",
+                    ..Default::default()
+                },
+                env.t0 + 5,
+            )
+        })
+        .unwrap();
+    let move_err = env
+        .e
+        .store()
+        .write(|w| {
+            todo::edit(
+                w,
+                WS,
+                &step_13,
+                &todo::Patch {
+                    parent: Some(Some(replacement_steve_goal.clone())),
+                    ..Default::default()
+                },
+                env.t0 + 6,
+            )
+        })
+        .unwrap_err();
+    assert!(todo::message(&move_err).is_some());
+
+    // Owner todo cannot be parented under Steve goal (assignee mismatch).
+    let mismatch_err = env
+        .e
+        .store()
+        .write(|w| {
+            todo::edit(
+                w,
+                WS,
+                &personal_todo,
+                &todo::Patch {
+                    parent: Some(Some(active_steve_goals[1].clone())),
+                    ..Default::default()
+                },
+                env.t0 + 7,
+            )
+        })
+        .unwrap_err();
+    assert!(todo::message(&mismatch_err).is_some());
+
+    // 3. Personal handed todo linked to an open item can still be marked done manually.
+    let handed_item = env.insert_item("Personal handed work");
+    let handed_todo = env
+        .e
+        .store()
+        .write(|w| {
+            let tid = todo::create(
+                w,
+                &todo::NewTodo {
+                    ws: WS,
+                    owner: ME,
+                    text: "Delegate draft review",
+                    assignee: TodoAssignee::Owner,
+                    source: "you",
+                    writer: ME,
+                    ..Default::default()
+                },
+                env.t0 + 8,
+            )?;
+            Todos(w).set_state(WS, &tid, "handed", Some(&handed_item), env.t0 + 9)?;
+            Ok::<_, StoreError>(tid)
+        })
+        .unwrap();
+    assert!(
+        env.e
+            .store()
+            .write(|w| todo::complete_by(w, WS, &handed_todo, "done", None, ME, env.t0 + 10))
+            .is_ok()
+    );
+
+    // 4. Goal log renders human text cleanly (including goal_state.done) with zero internal IDs.
+    env.tool(
+        ME,
+        TurnCause::UserMessage,
+        todo_tools::COMPLETE,
+        json!({ "todo": replacement_steve_goal, "state": "done" }),
+    )
+    .unwrap();
+    let log = env
+        .e
+        .store()
+        .read(|r| goal_log(r, WS, &replacement_steve_goal))
+        .unwrap();
+    assert_no_raw_internal_ids(&log);
+    assert!(
+        log.iter()
+            .any(|l| matches!(l.summary.as_str(), "目标已完成" | "Goal completed"))
+    );
 }

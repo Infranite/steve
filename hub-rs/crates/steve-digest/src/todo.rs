@@ -348,12 +348,29 @@ pub fn check(
             return Err(bad("recur_due"));
         }
     }
+    let existing = match id {
+        Some(id) => Todos(c).get(ws, id)?,
+        None => None,
+    };
     if f.kind == "goal" {
         if f.parent.is_some() || f.due.is_some() || f.due_date.is_some() || f.recur.is_some() {
             return Err(bad("goal_fields"));
         }
-        if id.is_none()
+        if let (Some(goal_id), Some(ex)) = (id, existing.as_ref())
+            && ex.fields.assignee != f.assignee
+            && has_children(c, goal_id)?
+        {
+            return Err(bad("parent"));
+        }
+        let will_be_open = existing.as_ref().is_none_or(|r| r.state == "open");
+        let was_active_steve_goal = existing.as_ref().is_some_and(|r| {
+            r.state == "open"
+                && r.fields.kind == "goal"
+                && r.fields.assignee == TodoAssignee::Steve.as_str()
+        });
+        if will_be_open
             && f.assignee == TodoAssignee::Steve.as_str()
+            && !was_active_steve_goal
             && Todos(c).active_steve_goal_count(ws, owner)? >= STEVE_ACTIVE_GOALS_MAX
         {
             return Err(bad("goal_limit"));
@@ -370,16 +387,18 @@ pub fn check(
     }
     if let Some(p) = &f.parent {
         let parent_row = Todos(c).get(ws, p)?;
-        let ok = parent_row
-            .as_ref()
-            .is_some_and(|row| row.owner == owner && row.fields.kind == "goal");
+        let ok = parent_row.as_ref().is_some_and(|row| {
+            row.owner == owner && row.fields.kind == "goal" && row.fields.assignee == f.assignee
+        });
         if !ok || Some(p.as_str()) == id {
             return Err(bad("parent"));
         }
-        if id.is_none()
-            && parent_row
-                .as_ref()
-                .is_some_and(|row| row.fields.assignee == TodoAssignee::Steve.as_str())
+        let was_under_same_parent =
+            existing.as_ref().and_then(|r| r.fields.parent.as_deref()) == Some(p.as_str());
+        if parent_row
+            .as_ref()
+            .is_some_and(|row| row.fields.assignee == TodoAssignee::Steve.as_str())
+            && !was_under_same_parent
             && Todos(c).step_count(ws, p)? >= GOAL_STEPS_MAX
         {
             return Err(bad("step_limit"));
@@ -760,7 +779,16 @@ pub fn complete_by(
     let Some(row) = Todos(tx).get(ws, id)? else {
         return Ok(None);
     };
+    if state == "open"
+        && row.state != "open"
+        && row.fields.kind == "goal"
+        && row.fields.assignee == TodoAssignee::Steve.as_str()
+        && Todos(tx).active_steve_goal_count(ws, &row.owner)? >= STEVE_ACTIVE_GOALS_MAX
+    {
+        return Err(bad("goal_limit"));
+    }
     if state == "done"
+        && row.fields.assignee == TodoAssignee::Steve.as_str()
         && !actor.starts_with("rule:")
         && crate::goals::has_open_linked_object(tx, ws, &row)?
     {

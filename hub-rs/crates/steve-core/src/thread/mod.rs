@@ -1151,6 +1151,11 @@ impl Core {
         Ok(task.id)
     }
 
+    /// Wakes the per-space serial worker for `(ws, MAIN)`.
+    pub fn wake_main_space(&self, ws: &str) {
+        self.wake_space(ws, MAIN);
+    }
+
     /// Wake (or start) the per-space serial worker for `(ws, space)`.
     pub(crate) fn wake_space(&self, ws: &str, space: &str) {
         if self.store().store().maintenance() {

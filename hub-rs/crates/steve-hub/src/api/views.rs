@@ -149,6 +149,9 @@ async fn snapshot(
     // A client can ask for another workspace with the same local change counter.
     let mut scope = DefaultHasher::new();
     c.ws.hash(&mut scope);
+    if kinds.contains(&ViewKind::Decision) {
+        c.me.hash(&mut scope);
+    }
     let etag = format!(
         r#""{}:{:x}:{}:{}:{}""#,
         st.bus.epoch(),
@@ -164,6 +167,9 @@ async fn snapshot(
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
     }
     let mut out = snap.into_snapshot(st.bus.epoch(), &kinds);
+    if let Some(decisions) = out.views.decision.as_mut() {
+        decisions.retain(|d| d.owner_user.as_deref().is_none_or(|u| u == c.me));
+    }
     if let Some(sessions) = out.views.session.as_mut() {
         enrich_sessions(&st, &c.ws, sessions).await?;
     }
@@ -235,6 +241,11 @@ async fn by_id(
         crate::projection::read_by_id(&store, &routes, k, &ws, &asked).map_err(view_store_error)
     })
     .await?;
+    if k == ViewKind::Decision {
+        views.retain(
+            |v| matches!(v, View::Decision(d) if d.owner_user.as_deref().is_none_or(|u| u == c.me)),
+        );
+    }
     if k == ViewKind::Session {
         enrich_views(&st, &c.ws, &mut views).await?;
     } else if k == ViewKind::Message {
@@ -350,6 +361,11 @@ async fn page(
         if let View::Decision(d) = v {
             super::slim::strip_decision_view_fences(d);
         }
+    }
+    if kind == ViewKind::Decision {
+        views.retain(
+            |v| matches!(v, View::Decision(d) if d.owner_user.as_deref().is_none_or(|u| u == c.me)),
+        );
     }
     if kind == ViewKind::Session {
         enrich_views(&st, &c.ws, &mut views).await?;

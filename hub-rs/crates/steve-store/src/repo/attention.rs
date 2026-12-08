@@ -511,6 +511,7 @@ pub fn since_counts(
             d.status == DecisionStatus::Open
                 && d.tier == DecisionTier::Decide
                 && !(d.kind == "confirm" && d.subject_type == "mem")
+                && d.owner_user.as_deref().is_none_or(|u| u == user)
                 && d.item_id
                     .as_ref()
                     .is_none_or(|id| !hidden_items.contains(id.as_str()))
@@ -658,6 +659,32 @@ mod tests {
                            ('dec_old','default','ask','item','ST-1','ST-1','Old?','[\"yes\"]','open','steve',?2)",
                     params![since + 600, since - 10],
                 )?;
+
+                // Goal proposal owned by u1 counts in u1's away decisions; u2's proposal must not leak to u1.
+                let gp_u1 = crate::goals::GoalProposals(w).insert(&crate::goals::NewGoalProposal {
+                    ws: "default",
+                    owner: "u1",
+                    text: "Alice goal",
+                    target_date: None,
+                    matter_id: None,
+                    reason: None,
+                    now: since + 650,
+                })?;
+                let gp_u2 = crate::goals::GoalProposals(w).insert(&crate::goals::NewGoalProposal {
+                    ws: "default",
+                    owner: "u2",
+                    text: "Bob goal",
+                    target_date: None,
+                    matter_id: None,
+                    reason: None,
+                    now: since + 650,
+                })?;
+                w.conn.execute(
+                    "INSERT INTO decisions(id,workspace_id,kind,subject_type,subject_id,item_id,question,options,status,requested_by,created)
+                     VALUES('dec_gp_u1','default','propose','goal_proposal',?1,NULL,'Goal u1?','[\"accept\",\"dismiss\"]','open','steve',?3),
+                           ('dec_gp_u2','default','propose','goal_proposal',?2,NULL,'Goal u2?','[\"accept\",\"dismiss\"]','open','steve',?3)",
+                    params![gp_u1, gp_u2, since + 660],
+                )?;
                 Ok::<(), crate::StoreError>(())
             })
             .unwrap();
@@ -671,7 +698,7 @@ mod tests {
                 done_count: 2, // td_done + ST-1
                 new_todos_count: 2,
                 inferred_todos_count: 1,
-                new_decisions_count: 1,
+                new_decisions_count: 2, // dec_new + dec_gp_u1 (dec_gp_u2 isolated)
             }
         );
     }

@@ -14,7 +14,8 @@ use steve_store::goals::{
 };
 use steve_store::outbox::{Applied, Consumer, Event, Since};
 use steve_store::{
-    Decision, DecisionRows, ItemReads, R, Read, Store, StoreError, Views, W, decision_repo,
+    Alarms, Decision, DecisionRows, ItemReads, R, Read, Store, StoreError, UserRows, Views, W,
+    decision_repo, parties, thread,
 };
 use steve_types::{
     DecisionStatus, GOAL_LOG_LIMIT, GOAL_TICK_COALESCE_MS, GoalLogEntry, GoalStepPreview,
@@ -40,10 +41,10 @@ pub struct StepSnapshot<'a> {
 /// Resolved external objects referenced by a goal step.
 #[derive(Debug, Clone, Default)]
 pub struct StepLinks {
-    pub item: Option<steve_types::view::ItemView>,
-    pub decision: Option<Decision>,
-    pub party_replied: bool,
-    pub decision_id: Option<String>,
+    pub items: Vec<steve_types::view::ItemView>,
+    pub decisions: Vec<Decision>,
+    pub party_replied: BTreeMap<String, bool>,
+    pub party_names: BTreeMap<String, String>,
     pub last_wait_since: Option<i64>,
 }
 
@@ -51,6 +52,16 @@ fn is_owner_blocking_decision_kind(kind: &str) -> bool {
     matches!(
         kind,
         "accept" | "approve" | "ask" | "propose" | "confirm" | "choose"
+    )
+}
+
+fn decision_choice_is_rejection(d: &Decision) -> bool {
+    let Some(choice) = d.result.get("choice").and_then(Value::as_str) else {
+        return false;
+    };
+    matches!(
+        choice,
+        "no" | "reject" | "dismiss" | "deny" | "cancel" | "discard"
     )
 }
 
@@ -76,100 +87,166 @@ pub fn step_state(
     stale_after_ms: i64,
     now: i64,
 ) -> StepState {
-    // 1. Open decision card on the step wait or linked item always needs the owner first.
-    if let Some(d) = &links.decision
-        && d.status == DecisionStatus::Open
-        && is_owner_blocking_decision_kind(&d.kind)
-    {
-        return StepState::NeedsOwner;
-    }
-    if let Some(item) = &links.item
-        && !matches!(item.state, ItemState::Closed { .. })
-        && item.waits.contains(&ItemWait::Decision)
-    {
-        return StepState::NeedsOwner;
-    }
-
-    // 2. Linked item terminal & paused states take precedence over unclosed todos.state.
-    if let Some(item) = &links.item {
-        match &item.state {
-            ItemState::Closed { outcome, .. } => match outcome {
-                ItemOutcome::Finished => return StepState::Done,
-                ItemOutcome::Cancelled => return StepState::Cancelled,
-                ItemOutcome::Failed => return StepState::Stuck,
-            },
-            ItemState::Paused => return StepState::Stuck,
-            ItemState::Ready | ItemState::Active | ItemState::Closing { .. } => {}
-        }
-    }
-
-    // 3. Explicit terminal state persisted on `todos.state`.
+    // 1. Explicit persisted terminal states take priority so dropped/done steps stay terminal.
     match step.todo.state.as_str() {
-        "done" => return StepState::Done,
         "dropped" => return StepState::Cancelled,
+        "done" => return StepState::Done,
         _ => {}
     }
 
-    // 4. Settled linked decision (with no open item driving ongoing execution).
-    if links.item.is_none()
-        && let Some(d) = &links.decision
-        && d.status != DecisionStatus::Open
+    // 2. Open decision cards on waits or open linked items need the owner first.
+    if links
+        .decisions
+        .iter()
+        .any(|d| d.status == DecisionStatus::Open && is_owner_blocking_decision_kind(&d.kind))
     {
-        return StepState::Done;
+        return StepState::NeedsOwner;
+    }
+    if links.items.iter().any(|item| {
+        !matches!(item.state, ItemState::Closed { .. }) && item.waits.contains(&ItemWait::Decision)
+    }) {
+        return StepState::NeedsOwner;
+    }
+
+    // 3. Failed/paused items or expired/superseded decisions surface as Stuck.
+    if links.items.iter().any(|item| {
+        matches!(
+            &item.state,
+            ItemState::Closed {
+                outcome: ItemOutcome::Failed,
+                ..
+            } | ItemState::Paused
+        )
+    }) || links.decisions.iter().any(|d| {
+        matches!(
+            d.status,
+            DecisionStatus::Expired | DecisionStatus::Superseded
+        )
+    }) {
+        return StepState::Stuck;
+    }
+
+    // 4. Rejected decision settles the step as Cancelled.
+    if links
+        .decisions
+        .iter()
+        .any(|d| d.status == DecisionStatus::Resolved && decision_choice_is_rejection(d))
+    {
+        return StepState::Cancelled;
     }
 
     let stale_after = stale_after_ms.max(MIN_STALE_WINDOW_MS);
-    let last_change = [
-        Some(step.todo.updated),
-        links.item.as_ref().map(|i| i.updated.0),
-        links.last_wait_since,
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .unwrap_or(step.todo.updated);
+    let due_time_max = step
+        .waits
+        .iter()
+        .filter(|w| w.kind == "time")
+        .filter_map(|w| w.r#ref.parse::<i64>().ok())
+        .filter(|&until| until <= now)
+        .max();
+    let last_change = std::iter::once(Some(step.todo.updated))
+        .chain(links.items.iter().map(|i| Some(i.updated.0)))
+        .chain([links.last_wait_since, due_time_max])
+        .flatten()
+        .max()
+        .unwrap_or(step.todo.updated);
 
-    // 5. Open linked item states (Running / Waiting / Stuck on staleness).
-    if let Some(item) = &links.item {
+    // 5. Open linked items drive Waiting / Running / Stuck (when stale).
+    let open_items: Vec<&steve_types::view::ItemView> = links
+        .items
+        .iter()
+        .filter(|i| !matches!(i.state, ItemState::Closed { .. }))
+        .collect();
+    if !open_items.is_empty() {
         if now.saturating_sub(last_change) >= stale_after {
             return StepState::Stuck;
         }
-        return if item_is_waiting(item) {
+        return if open_items.iter().any(|i| item_is_waiting(i)) {
             StepState::Waiting
         } else {
             StepState::Running
         };
     }
 
-    // 6. Durable wait rows on the step (`time` / `party`).
+    // 6. Durable `time` and `party` wait conditions evaluated across all waits.
+    let mut earliest_future_time: Option<i64> = None;
+    let mut has_due_active_time = false;
     for w in step.waits {
         if w.kind == "time"
             && let Ok(until) = w.r#ref.parse::<i64>()
         {
             if until > now {
-                return StepState::WaitingUntil(until);
-            }
-            if now.saturating_sub(until) >= stale_after {
+                earliest_future_time =
+                    Some(earliest_future_time.map_or(until, |cur| cur.min(until)));
+            } else if now.saturating_sub(until) >= stale_after {
                 return StepState::Stuck;
+            } else {
+                has_due_active_time = true;
             }
-        }
-    }
-    for w in step.waits {
-        if w.kind == "party" {
-            if !links.party_replied {
-                if now.saturating_sub(w.since) >= stale_after {
-                    return StepState::Stuck;
-                }
-                return StepState::WaitingOn(PartyId::from(w.r#ref.as_str()));
-            }
-            if now.saturating_sub(last_change) >= stale_after {
-                return StepState::Stuck;
-            }
-            return StepState::Running;
         }
     }
 
-    // 7. Nothing linked yet.
+    let mut first_unanswered_party: Option<PartyId> = None;
+    let mut has_active_party_reply = false;
+    for w in step.waits {
+        if w.kind == "party" {
+            let replied = links.party_replied.get(&w.r#ref).copied().unwrap_or(false);
+            if !replied {
+                if now.saturating_sub(w.since) >= stale_after {
+                    return StepState::Stuck;
+                }
+                if first_unanswered_party.is_none() {
+                    first_unanswered_party = Some(PartyId::from(w.r#ref.as_str()));
+                }
+            } else if now.saturating_sub(last_change) >= stale_after {
+                return StepState::Stuck;
+            } else {
+                has_active_party_reply = true;
+            }
+        }
+    }
+
+    if let Some(until) = earliest_future_time {
+        return StepState::WaitingUntil(until);
+    }
+    if let Some(party) = first_unanswered_party {
+        return StepState::WaitingOn(party);
+    }
+    if has_due_active_time || has_active_party_reply {
+        return StepState::Running;
+    }
+
+    // 7. Terminal linked items & approved settled decisions complete/cancel once all links settled.
+    if !links.items.is_empty() || !links.decisions.is_empty() {
+        if links.items.iter().any(|i| {
+            matches!(
+                i.state,
+                ItemState::Closed {
+                    outcome: ItemOutcome::Cancelled,
+                    ..
+                }
+            )
+        }) {
+            return StepState::Cancelled;
+        }
+        let all_items_finished = links.items.iter().all(|i| {
+            matches!(
+                i.state,
+                ItemState::Closed {
+                    outcome: ItemOutcome::Finished,
+                    ..
+                }
+            )
+        });
+        let all_decisions_approved = links
+            .decisions
+            .iter()
+            .all(|d| d.status == DecisionStatus::Resolved && !decision_choice_is_rejection(d));
+        if all_items_finished && all_decisions_approved {
+            return StepState::Done;
+        }
+    }
+
+    // 8. Nothing linked yet.
     StepState::NotStarted
 }
 
@@ -198,47 +275,72 @@ pub fn load_step_links(
         ..Default::default()
     };
 
-    let item_id = step
-        .item_id
-        .as_deref()
-        .or_else(|| {
-            waits
-                .iter()
-                .find(|w| w.kind == "item")
-                .map(|w| w.r#ref.as_str())
-        })
-        .map(str::to_owned);
-    if let Some(ref item_id) = item_id {
-        links.item = c
-            .item_views()
-            .of(ws, std::slice::from_ref(item_id))?
+    let mut item_ids: Vec<String> = Vec::new();
+    let mut push_item = |id: &str| {
+        if !id.is_empty() && !item_ids.iter().any(|existing| existing == id) {
+            item_ids.push(id.to_owned());
+        }
+    };
+    if let Some(ref item_id) = step.item_id {
+        push_item(item_id);
+    }
+    for w in waits {
+        if w.kind == "item" {
+            push_item(&w.r#ref);
+        }
+    }
+    if !item_ids.is_empty() {
+        let fetched = c.item_views().of(ws, &item_ids)?;
+        let by_id: BTreeMap<String, steve_types::view::ItemView> = fetched
             .into_iter()
-            .next();
+            .map(|it| (it.id.as_str().to_owned(), it))
+            .collect();
+        for id in &item_ids {
+            if let Some(it) = by_id.get(id) {
+                links.items.push(it.clone());
+            }
+        }
     }
 
-    if let Some(dec_wait) = waits.iter().find(|w| w.kind == "decision")
-        && let Some(dec) = DecisionRows(c).get(&dec_wait.r#ref)?
-    {
-        links.decision_id = Some(dec.id.clone());
-        links.decision = Some(dec);
-    }
-    if links.decision.is_none()
-        && let Some(ref item_id) = item_id
-    {
-        let open = decision_repo::open_item_decisions(c, item_id)?;
-        if let Some(dec) = open
-            .into_iter()
-            .find(|d| d.workspace_id == ws && is_owner_blocking_decision_kind(&d.kind))
+    let mut seen_decs: BTreeSet<String> = BTreeSet::new();
+    for w in waits {
+        if w.kind == "decision"
+            && seen_decs.insert(w.r#ref.clone())
+            && let Some(dec) = DecisionRows(c).get(&w.r#ref)?
+            && dec.workspace_id == ws
         {
-            links.decision_id = Some(dec.id.clone());
-            links.decision = Some(dec);
+            links.decisions.push(dec);
+        }
+    }
+    for item_id in &item_ids {
+        for dec in decision_repo::open_item_decisions(c, item_id)? {
+            if dec.workspace_id == ws
+                && is_owner_blocking_decision_kind(&dec.kind)
+                && seen_decs.insert(dec.id.clone())
+            {
+                links.decisions.push(dec);
+            }
         }
     }
 
     for w in waits {
-        if w.kind == "party" && Todos(c).has_party_reply_since(ws, &w.r#ref, w.since)? {
-            links.party_replied = true;
-            break;
+        if w.kind == "party" {
+            let replied = Todos(c).has_party_reply_since(ws, &w.r#ref, w.since)?;
+            links
+                .party_replied
+                .entry(w.r#ref.clone())
+                .and_modify(|prev| *prev &= replied)
+                .or_insert(replied);
+            if !links.party_names.contains_key(&w.r#ref)
+                && let Some(name) = parties::Parties::new(c).name(&w.r#ref)?
+            {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    links
+                        .party_names
+                        .insert(w.r#ref.clone(), trimmed.to_owned());
+                }
+            }
         }
     }
 
@@ -287,16 +389,17 @@ fn waits_to_rows(waits: &[TodoWaitRow], links: &StepLinks) -> Vec<StepWaitRow> {
             let parsed = StepWait::from_parts(&w.kind, &w.r#ref).ok()?;
             let label = match &parsed {
                 StepWait::Item(id) => links
-                    .item
-                    .as_ref()
-                    .filter(|it| it.id.as_str() == id.as_str())
+                    .items
+                    .iter()
+                    .find(|it| it.id.as_str() == id.as_str())
                     .map(|it| it.title.clone()),
                 StepWait::Decision(id) => links
-                    .decision
-                    .as_ref()
-                    .filter(|d| d.id.as_str() == id.as_str())
+                    .decisions
+                    .iter()
+                    .find(|d| d.id.as_str() == id.as_str())
                     .map(|d| d.question.clone()),
-                StepWait::Time(_) | StepWait::Party(_) => None,
+                StepWait::Party(id) => links.party_names.get(id.as_str()).cloned(),
+                StepWait::Time(_) => None,
             };
             Some(StepWaitRow {
                 wait: parsed,
@@ -307,14 +410,16 @@ fn waits_to_rows(waits: &[TodoWaitRow], links: &StepLinks) -> Vec<StepWaitRow> {
         .collect()
 }
 
-fn done_via_for_step(step: &Todo, state: &StepState) -> Option<String> {
+fn done_via_for_step(step: &Todo, links: &StepLinks, state: &StepState) -> Option<String> {
     if *state != StepState::Done {
         return None;
     }
     if step.writer.starts_with("rule:") {
         Some(step.writer.clone())
-    } else if step.item_id.is_some() {
+    } else if !links.items.is_empty() || step.item_id.is_some() {
         Some("rule:item".into())
+    } else if !links.decisions.is_empty() {
+        Some("rule:decision".into())
     } else if step.state == "done" {
         Some("manual".into())
     } else {
@@ -362,9 +467,12 @@ pub fn compute_goal_summary(
             StepState::Cancelled => cancelled_count += 1,
             _ => {}
         }
-        let item_id = links
-            .item
-            .as_ref()
+        let primary_item = links
+            .items
+            .iter()
+            .find(|it| !matches!(it.state, ItemState::Closed { .. }))
+            .or_else(|| links.items.first());
+        let item_id = primary_item
             .map(|it| it.id.as_str().to_owned())
             .or_else(|| step.item_id.clone())
             .or_else(|| {
@@ -373,15 +481,21 @@ pub fn compute_goal_summary(
                     .find(|w| w.kind == "item")
                     .map(|w| w.r#ref.clone())
             });
+        let decision_id = links
+            .decisions
+            .iter()
+            .find(|d| d.status == DecisionStatus::Open && is_owner_blocking_decision_kind(&d.kind))
+            .or_else(|| links.decisions.first())
+            .map(|d| d.id.clone());
         previews.push(GoalStepPreview {
             id: step.id.clone(),
             text: step.fields.text.clone(),
-            item_title: links.item.as_ref().map(|it| it.title.clone()),
+            item_title: primary_item.map(|it| it.title.clone()),
             item_id,
-            decision_id: links.decision_id.clone(),
+            decision_id,
             waits: waits_to_rows(waits, &links),
             updated_at: step.updated,
-            done_via: done_via_for_step(step, &derived),
+            done_via: done_via_for_step(step, &links, &derived),
             state: derived,
         });
     }
@@ -415,55 +529,236 @@ pub fn compute_goal_summary(
     })
 }
 
-fn summarize_change(ch: &Change) -> String {
-    if let Some(s) = ch.after.get("summary").and_then(Value::as_str)
-        && !s.is_empty()
-    {
-        return s.to_owned();
+fn trigger_label(trigger: &str) -> String {
+    let kind = trigger.split(':').next().unwrap_or(trigger).trim();
+    match kind {
+        "step_done" => steve_i18n::t!("digest.goal_log.trigger.step_done"),
+        "step_cancelled" => steve_i18n::t!("digest.goal_log.trigger.step_cancelled"),
+        "step_stuck" => steve_i18n::t!("digest.goal_log.trigger.step_stuck"),
+        "step_stale" | "goal_stale" => steve_i18n::t!("digest.goal_log.trigger.step_stale"),
+        "time_due" | "goal_time" => steve_i18n::t!("digest.goal_log.trigger.time_due"),
+        "decision_settled" => steve_i18n::t!("digest.goal_log.trigger.decision_settled"),
+        "party_replied" => steve_i18n::t!("digest.goal_log.trigger.party_replied"),
+        "all_steps_terminal" => steve_i18n::t!("digest.goal_log.trigger.all_steps_terminal"),
+        _ => steve_i18n::t!("digest.goal_log.trigger.other"),
     }
+}
+
+fn format_trigger_reasons(triggers: &[String]) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    for tr in triggers {
+        let label = trigger_label(tr);
+        if !seen.iter().any(|s| s == &label) {
+            seen.push(label);
+        }
+        if seen.len() >= 3 {
+            break;
+        }
+    }
+    if seen.is_empty() {
+        seen.push(steve_i18n::t!("digest.goal_log.trigger.other"));
+    }
+    seen.join(", ")
+}
+
+fn log_actor_label(
+    c: &mut R<'_>,
+    writer: &str,
+    goal_owner: Option<&str>,
+) -> Result<String, StoreError> {
+    if writer.starts_with("rule:") {
+        return Ok(steve_i18n::t!("digest.goal_log.actor.rule"));
+    }
+    if writer.starts_with("system:") || matches!(writer, "steve" | "agent") {
+        return Ok("Steve".into());
+    }
+    if writer == "you" || goal_owner.is_some_and(|o| o == writer) {
+        return Ok(steve_i18n::t!("digest.goal_log.actor.you"));
+    }
+    if let Some(name) = UserRows(c).name(writer)? {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && trimmed != writer {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    Ok(steve_i18n::t!("digest.goal_log.actor.member"))
+}
+
+fn via_reason_label(via: &str, new_state: &str) -> Option<String> {
+    match via {
+        "rule:item" => Some(if new_state == "dropped" {
+            steve_i18n::t!("digest.goal_log.via.item_cancelled")
+        } else {
+            steve_i18n::t!("digest.goal_log.via.item_done")
+        }),
+        "rule:decision" => Some(if new_state == "dropped" {
+            steve_i18n::t!("digest.goal_log.via.decision_rejected")
+        } else {
+            steve_i18n::t!("digest.goal_log.via.decision")
+        }),
+        _ => None,
+    }
+}
+
+fn summarize_change(ch: &Change, goal_id: &str, step_texts: &BTreeMap<String, String>) -> String {
+    let step_name = || -> String {
+        ch.after
+            .get("step_text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                ch.after
+                    .get("fields")
+                    .and_then(|f| f.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| step_texts.get(&ch.target).cloned())
+            .unwrap_or_else(|| steve_i18n::t!("digest.noun.todo"))
+    };
+
     match ch.op.as_str() {
+        "todo" => {
+            if ch.target == goal_id {
+                steve_i18n::t!("digest.goal_log.goal_created")
+            } else {
+                steve_i18n::t!("digest.goal_log.step_created", step = step_name())
+            }
+        }
+        "todo_edit" => {
+            if ch.target == goal_id {
+                steve_i18n::t!("digest.goal_log.goal_updated")
+            } else {
+                steve_i18n::t!("digest.goal_log.step_updated", step = step_name())
+            }
+        }
         "todo_state" => {
             let state = ch
                 .after
                 .get("state")
                 .and_then(Value::as_str)
-                .unwrap_or("updated");
+                .unwrap_or("done");
             let via = ch.after.get("via").and_then(Value::as_str).unwrap_or("");
-            if via.is_empty() {
-                format!("step -> {state}")
+            if ch.target == goal_id {
+                match state {
+                    "done" => steve_i18n::t!("digest.goal_log.goal_state.done"),
+                    "dropped" => steve_i18n::t!("digest.goal_log.goal_state.dropped"),
+                    _ => steve_i18n::t!("digest.goal_log.goal_state.open"),
+                }
             } else {
-                format!("step -> {state} ({via})")
+                let s = step_name();
+                let reason = via_reason_label(via, state);
+                match (state, reason) {
+                    ("done", Some(v)) => {
+                        steve_i18n::t!("digest.goal_log.step_state.done_via", step = s, via = v)
+                    }
+                    ("done", None) => steve_i18n::t!("digest.goal_log.step_state.done", step = s),
+                    ("dropped", Some(v)) => {
+                        steve_i18n::t!("digest.goal_log.step_state.dropped_via", step = s, via = v)
+                    }
+                    ("dropped", None) => {
+                        steve_i18n::t!("digest.goal_log.step_state.dropped", step = s)
+                    }
+                    _ => steve_i18n::t!("digest.goal_log.step_state.open", step = s),
+                }
             }
         }
-        "todo" => "created".into(),
-        "todo_edit" => "updated".into(),
-        other => other.to_owned(),
+        "goal_wake" => {
+            let event = ch.after.get("event").and_then(Value::as_str).unwrap_or("");
+            match event {
+                "proposal_accepted" => steve_i18n::t!("digest.goal_log.event.proposal_accepted"),
+                "needs_owner" => {
+                    steve_i18n::t!("digest.goal_log.event.needs_owner", step = step_name())
+                }
+                "step_stale" => {
+                    steve_i18n::t!("digest.goal_log.event.step_stale", step = step_name())
+                }
+                "time_due" => {
+                    steve_i18n::t!("digest.goal_log.event.time_due", step = step_name())
+                }
+                "wake_queued" | "tick_queued" => {
+                    let triggers: Vec<String> = ch
+                        .after
+                        .get("triggers")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .or_else(|| {
+                            ch.after
+                                .get("trigger")
+                                .and_then(Value::as_str)
+                                .map(|s| vec![s.to_owned()])
+                        })
+                        .unwrap_or_default();
+                    let reasons = format_trigger_reasons(&triggers);
+                    if event == "tick_queued" {
+                        steve_i18n::t!("digest.goal_log.event.tick_queued", reasons = reasons)
+                    } else {
+                        steve_i18n::t!("digest.goal_log.event.wake_queued", reasons = reasons)
+                    }
+                }
+                _ => {
+                    let trig = ch
+                        .after
+                        .get("trigger")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if trig == "needs_owner" {
+                        steve_i18n::t!("digest.goal_log.event.needs_owner", step = step_name())
+                    } else if trig == "goal_tick" {
+                        let reasons = trigger_label("other");
+                        steve_i18n::t!("digest.goal_log.event.tick_queued", reasons = reasons)
+                    } else if !trig.is_empty() {
+                        let reasons = trigger_label(trig);
+                        steve_i18n::t!("digest.goal_log.event.wake_queued", reasons = reasons)
+                    } else {
+                        steve_i18n::t!("digest.goal_log.trigger.other")
+                    }
+                }
+            }
+        }
+        _ => steve_i18n::t!("digest.goal_log.trigger.other"),
     }
 }
 
 /// Chronological wake-up and state-change audit log for `goal_id` and its steps.
 pub fn goal_log(c: &mut R<'_>, ws: &str, goal_id: &str) -> Result<Vec<GoalLogEntry>, StoreError> {
+    let goal = Todos(c).get(ws, goal_id)?;
+    let goal_owner = goal.as_ref().map(|g| g.owner.clone());
     let steps = Todos(c).steve_steps_of_goal(ws, goal_id)?;
+    let mut step_texts: BTreeMap<String, String> = BTreeMap::new();
     let mut targets = Vec::with_capacity(1 + steps.len());
     targets.push(goal_id.to_owned());
     for s in steps {
+        step_texts.insert(s.id.clone(), s.fields.text.clone());
         targets.push(s.id);
     }
     let mut rows = c
         .digest_changes()
         .for_targets(ws, &targets, GOAL_LOG_LIMIT)?;
     rows.reverse();
-    Ok(rows
-        .into_iter()
-        .map(|ch| GoalLogEntry {
-            summary: summarize_change(&ch),
+    let mut out = Vec::with_capacity(rows.len());
+    for ch in rows {
+        let actor = log_actor_label(c, &ch.writer, goal_owner.as_deref())?;
+        let summary = summarize_change(&ch, goal_id, &step_texts);
+        out.push(GoalLogEntry {
+            summary,
             id: ch.id,
             at: ch.created,
             target_id: ch.target,
             kind: ch.op,
-            actor: ch.writer,
-        })
-        .collect())
+            actor,
+        });
+    }
+    Ok(out)
 }
 
 // ── Derived state for one standalone Steve step ──────────────────────────────
@@ -489,6 +784,14 @@ pub fn derive_single_step(
     Ok((waits_to_rows(&raw_waits, &links), state))
 }
 
+fn is_open_steve_goal(c: &mut impl Read, ws: &str, goal_id: &str) -> Result<bool, StoreError> {
+    Ok(Todos(c).get(ws, goal_id)?.is_some_and(|g| {
+        g.state == "open"
+            && g.fields.kind == "goal"
+            && g.fields.assignee == TodoAssignee::Steve.as_str()
+    }))
+}
+
 // ── Alarm sources (`GoalStepAlarms`, `GoalTickAlarms`) ───────────────────────
 
 pub struct GoalStepAlarms;
@@ -502,10 +805,13 @@ impl AlarmSource for GoalStepAlarms {
         let Some(step) = Todos(c).get(ws, id)? else {
             return Ok(Vec::new());
         };
-        if step.fields.assignee != TodoAssignee::Steve.as_str()
-            || step.fields.parent.is_none()
-            || step.state != "open"
-        {
+        if step.fields.assignee != TodoAssignee::Steve.as_str() || step.state != "open" {
+            return Ok(Vec::new());
+        }
+        let Some(parent_id) = step.fields.parent.as_deref() else {
+            return Ok(Vec::new());
+        };
+        if !is_open_steve_goal(c, ws, parent_id)? {
             return Ok(Vec::new());
         }
         let waits = Todos(c).waits(&step.id)?;
@@ -525,46 +831,38 @@ impl AlarmSource for GoalStepAlarms {
         }
 
         let mut wants = Vec::new();
-        let mut time_due = None;
+        let mut max_time_wait: Option<i64> = None;
         for w in &waits {
             if w.kind == "time"
                 && let Ok(t) = w.r#ref.parse::<i64>()
-                && t > now
             {
-                time_due = Some(t);
+                max_time_wait = Some(max_time_wait.map_or(t, |cur| cur.max(t)));
                 wants.push(Want {
                     owner: step.owner.clone(),
                     kind: "goal_time",
                     planned_for: t,
-                    fire_at: t,
+                    fire_at: t.max(now),
                     stale_at: None,
                 });
             }
         }
 
-        let has_watch = links.item.is_some() || !waits.is_empty();
-        if has_watch && derived != StepState::Stuck {
-            let base = time_due.unwrap_or_else(|| {
-                [
-                    Some(step.updated),
-                    links.item.as_ref().map(|i| i.updated.0),
-                    links.last_wait_since,
-                ]
-                .into_iter()
+        let has_watch = !links.items.is_empty() || !waits.is_empty();
+        if has_watch {
+            let base = std::iter::once(Some(step.updated))
+                .chain(links.items.iter().map(|i| Some(i.updated.0)))
+                .chain([links.last_wait_since, max_time_wait])
                 .flatten()
                 .max()
-                .unwrap_or(step.updated)
-            });
+                .unwrap_or(step.updated);
             let stale_at = base + stale_after_ms;
-            if stale_at > now {
-                wants.push(Want {
-                    owner: step.owner,
-                    kind: "goal_stale",
-                    planned_for: stale_at,
-                    fire_at: stale_at,
-                    stale_at: None,
-                });
-            }
+            wants.push(Want {
+                owner: step.owner,
+                kind: "goal_stale",
+                planned_for: stale_at,
+                fire_at: stale_at.max(now),
+                stale_at: None,
+            });
         }
         Ok(wants)
     }
@@ -582,13 +880,55 @@ impl AlarmSource for GoalStepAlarms {
         if step.state != "open" || step.fields.assignee != TodoAssignee::Steve.as_str() {
             return Ok(None);
         }
+        let Some(parent_id) = step.fields.parent.as_deref() else {
+            return Ok(None);
+        };
+        if !is_open_steve_goal(c, ws, parent_id)? {
+            return Ok(None);
+        }
         Ok(Some(AlarmLine {
             subject: format!("{STEP_ALARM_FAMILY}:{id}"),
             text: step.fields.text,
             detail: None,
-            link: step.fields.parent.map(|g| format!("#/todos/{g}")),
+            link: None,
             planned_for: None,
         }))
+    }
+
+    fn line_at(
+        &self,
+        c: &mut W<'_>,
+        ws: &str,
+        id: &str,
+        kind: &str,
+        now: i64,
+    ) -> FlowResult<Option<AlarmLine>> {
+        let Some(line) = self.line(c, ws, id, kind)? else {
+            return Ok(None);
+        };
+        let Some(step) = Todos(c).get(ws, id)? else {
+            return Ok(None);
+        };
+        let waits = Todos(c).waits(&step.id)?;
+        let links = load_step_links(c, ws, &step, &waits)?;
+        let stale_after_ms = member_stale_after_ms(c, ws, &step.owner)?.max(MIN_STALE_WINDOW_MS);
+        let derived = step_state(
+            &StepSnapshot {
+                todo: &step,
+                waits: &waits,
+            },
+            &links,
+            stale_after_ms,
+            now,
+        );
+        match kind {
+            "goal_stale" if derived != StepState::Stuck => return Ok(None),
+            "goal_time" if derived.is_terminal() || derived == StepState::NeedsOwner => {
+                return Ok(None);
+            }
+            _ => {}
+        }
+        Ok(Some(line))
     }
 }
 
@@ -599,15 +939,19 @@ impl AlarmSource for GoalTickAlarms {
         TICK_ALARM_FAMILY
     }
 
-    fn plan(&self, c: &mut W<'_>, ws: &str, id: &str, _now: i64) -> FlowResult<Vec<Want>> {
+    fn plan(&self, c: &mut W<'_>, ws: &str, id: &str, now: i64) -> FlowResult<Vec<Want>> {
         let Some(tick) = GoalPendingTicks(c).get(ws, id)? else {
             return Ok(Vec::new());
         };
+        if !is_open_steve_goal(c, ws, &tick.goal_id)? {
+            return Ok(Vec::new());
+        }
         Ok(vec![Want {
             owner: tick.owner,
             kind: "goal_tick",
             planned_for: tick.first_at,
-            fire_at: tick.fire_at,
+            // Clamp overdue ticks so restarts beyond `PAST_GRACE_MS` still schedule cleanly.
+            fire_at: tick.fire_at.max(now),
             stale_at: None,
         }])
     }
@@ -622,14 +966,20 @@ impl AlarmSource for GoalTickAlarms {
         let Some(tick) = GoalPendingTicks(c).get(ws, id)? else {
             return Ok(None);
         };
-        let Some(goal) = Todos(c).get(ws, id)? else {
+        let Some(goal) = Todos(c).get(ws, &tick.goal_id)? else {
             return Ok(None);
         };
+        if goal.state != "open"
+            || goal.fields.kind != "goal"
+            || goal.fields.assignee != TodoAssignee::Steve.as_str()
+        {
+            return Ok(None);
+        }
         Ok(Some(AlarmLine {
             subject: format!("{TICK_ALARM_FAMILY}:{id}"),
             text: goal.fields.text,
             detail: None,
-            link: Some(format!("#/todos/{}", tick.goal_id)),
+            link: None,
             planned_for: None,
         }))
     }
@@ -650,14 +1000,24 @@ impl DecisionHandler for GoalProposalDecisions {
         if proposal.workspace_id != cx.ws {
             return Err(ApiError::not_found("goal proposal"));
         }
+        if proposal.owner != cx.actor {
+            return Err(ApiError::forbidden(
+                "only the goal proposal owner can answer this card",
+            ));
+        }
         if proposal.state != "open" {
             return Err(ApiError::conflict(steve_i18n::t!(
                 "modules.decision.already_handled"
             )));
         }
 
-        let now = steve_store::now();
         let accept = matches!(cx.choice, "accept" | "yes" | "allow");
+        let reject = matches!(cx.choice, "dismiss" | "reject" | "no" | "deny");
+        if !accept && !reject {
+            return Err(ApiError::invalid("choice"));
+        }
+
+        let now = steve_store::now();
         if accept {
             if Todos(tx).active_steve_goal_count(cx.ws, &proposal.owner)? >= STEVE_ACTIVE_GOALS_MAX
             {
@@ -697,9 +1057,7 @@ impl DecisionHandler for GoalProposalDecisions {
                 before: &json!({}),
                 after: &json!({
                     "goal": goal_id,
-                    "proposal_id": proposal.id,
-                    "decision_id": d.id,
-                    "summary": format!("goal accepted from proposal ({})", proposal.id),
+                    "event": "proposal_accepted",
                 }),
                 now,
             })?;
@@ -747,17 +1105,10 @@ impl DecisionHandler for GoalProposalDecisions {
 
 // ── Event-driven wake-up consumers & tick dispatcher sink ─────────────────────
 
-/// Enqueues a silent `TurnCause::GoalTick` planning turn in the principal's main thread.
-/// Decoupled from `steve-core` via a trait implemented in `steve-hub` (`layering.rs`).
+/// Wakes the workspace worker after a silent `TurnCause::GoalTick` planning turn is enqueued
+/// inside the store write transaction (`layering.rs`).
 pub trait GoalTickSink: Send + Sync {
-    fn enqueue_goal_tick(
-        &self,
-        ws: &str,
-        owner: &str,
-        goal_id: &str,
-        triggers: &[String],
-        now: i64,
-    ) -> std::result::Result<(), String>;
+    fn wake_goal_tick(&self, ws: &str);
 }
 
 pub struct GoalWatchConsumer {
@@ -787,7 +1138,6 @@ fn record_step_rule_close(
     goal_id: &str,
     new_state: &str,
     rule_writer: &str,
-    reason: &str,
     now: i64,
 ) -> Result<(), StoreError> {
     Todos(w).set_state_with_writer(
@@ -798,7 +1148,6 @@ fn record_step_rule_close(
         Some(rule_writer),
         now,
     )?;
-    let summary = format!("step `{}` -> {} ({})", step.fields.text, new_state, reason);
     w.digest_changes().record(NewChange {
         ws,
         run: &format!("goal:{goal_id}"),
@@ -815,9 +1164,8 @@ fn record_step_rule_close(
             "todo": step.id,
             "goal": goal_id,
             "state": new_state,
-            "item": step.item_id,
+            "step_text": step.fields.text,
             "via": rule_writer,
-            "summary": summary,
         }),
         now,
     })?;
@@ -831,8 +1179,7 @@ fn record_goal_log(
     ws: &str,
     goal_id: &str,
     writer: &str,
-    trigger: &str,
-    summary: &str,
+    after: &Value,
     now: i64,
 ) -> Result<(), StoreError> {
     w.digest_changes().record(NewChange {
@@ -843,11 +1190,7 @@ fn record_goal_log(
         target: goal_id,
         packet: None,
         before: &json!({}),
-        after: &json!({
-            "goal": goal_id,
-            "trigger": trigger,
-            "summary": summary,
-        }),
+        after,
         now,
     })?;
     crate::emit(w, ws, goal_id);
@@ -859,17 +1202,37 @@ fn queue_coalesced_tick(
     ws: &str,
     goal_id: &str,
     owner: &str,
-    trigger: &str,
+    triggers: &[String],
     now: i64,
     coalesce_ms: i64,
-    summary: &str,
 ) -> Result<(), StoreError> {
-    let coalesced =
-        GoalPendingTicks(w).upsert_coalesced(ws, goal_id, owner, trigger, now, coalesce_ms)?;
+    let coalesced = GoalPendingTicks(w).upsert_coalesced_many(
+        ws,
+        goal_id,
+        owner,
+        triggers,
+        now,
+        coalesce_ms,
+    )?;
     if coalesced {
         metrics::counter!("steve_goal_tick_coalesced_total").increment(1);
     }
-    record_goal_log(w, ws, goal_id, "system:goal_watch", trigger, summary, now)?;
+    let trigger_kinds: Vec<String> = triggers
+        .iter()
+        .map(|t| t.split(':').next().unwrap_or(t).to_owned())
+        .collect();
+    record_goal_log(
+        w,
+        ws,
+        goal_id,
+        "system:goal_watch",
+        &json!({
+            "goal": goal_id,
+            "event": "wake_queued",
+            "triggers": trigger_kinds,
+        }),
+        now,
+    )?;
     Ok(())
 }
 
@@ -919,12 +1282,16 @@ impl Consumer for GoalWatchConsumer {
         let mut observed_goals: BTreeMap<String, (String, String)> = BTreeMap::new();
 
         for step in raw_steps {
-            if !seen.insert(step.id.clone()) {
+            if step.state != "open" || !seen.insert(step.id.clone()) {
                 continue;
             }
             let Some(goal_id) = goal_id_of_step(&step).map(str::to_owned) else {
                 continue;
             };
+            if !is_open_steve_goal(w, ws, &goal_id)? {
+                continue;
+            }
+            Alarms(w).mark(ws, &format!("{STEP_ALARM_FAMILY}:{}", step.id))?;
             observed_goals
                 .entry(goal_id.clone())
                 .or_insert_with(|| (step.owner.clone(), format!("watch:{}", step.id)));
@@ -948,18 +1315,9 @@ impl Consumer for GoalWatchConsumer {
             .increment(1);
 
             match &event {
-                GoalWatchEvent::ItemChanged { item_id } => {
+                GoalWatchEvent::ItemChanged { .. } => {
                     if derived == StepState::Done && step.state == "open" {
-                        record_step_rule_close(
-                            w,
-                            ws,
-                            &step,
-                            &goal_id,
-                            "done",
-                            "rule:item",
-                            &format!("item {item_id} finished"),
-                            now,
-                        )?;
+                        record_step_rule_close(w, ws, &step, &goal_id, "done", "rule:item", now)?;
                         wake_goals
                             .entry(goal_id.clone())
                             .or_insert_with(|| (step.owner.clone(), Vec::new()))
@@ -973,7 +1331,6 @@ impl Consumer for GoalWatchConsumer {
                             &goal_id,
                             "dropped",
                             "rule:item",
-                            &format!("item {item_id} cancelled"),
                             now,
                         )?;
                         wake_goals
@@ -989,14 +1346,17 @@ impl Consumer for GoalWatchConsumer {
                             .push(format!("step_stuck:{}", step.id));
                     }
                 }
-                GoalWatchEvent::DecisionOpened { decision_id, .. } => {
+                GoalWatchEvent::DecisionOpened { .. } => {
                     record_goal_log(
                         w,
                         ws,
                         &goal_id,
                         "system:goal_watch",
-                        "needs_owner",
-                        &format!("step `{}` needs owner ({decision_id})", step.fields.text),
+                        &json!({
+                            "goal": goal_id,
+                            "event": "needs_owner",
+                            "step_text": step.fields.text,
+                        }),
                         now,
                     )?;
                 }
@@ -1009,7 +1369,6 @@ impl Consumer for GoalWatchConsumer {
                             &goal_id,
                             "done",
                             "rule:decision",
-                            &format!("decision {decision_id} settled"),
                             now,
                         )?;
                         wake_goals
@@ -1017,6 +1376,21 @@ impl Consumer for GoalWatchConsumer {
                             .or_insert_with(|| (step.owner.clone(), Vec::new()))
                             .1
                             .push(format!("decision_settled:{}", step.id));
+                    } else if derived == StepState::Cancelled && step.state == "open" {
+                        record_step_rule_close(
+                            w,
+                            ws,
+                            &step,
+                            &goal_id,
+                            "dropped",
+                            "rule:decision",
+                            now,
+                        )?;
+                        wake_goals
+                            .entry(goal_id.clone())
+                            .or_insert_with(|| (step.owner.clone(), Vec::new()))
+                            .1
+                            .push(format!("step_cancelled:{}", step.id));
                     } else {
                         wake_goals
                             .entry(goal_id.clone())
@@ -1061,18 +1435,7 @@ impl Consumer for GoalWatchConsumer {
 
         let count = wake_goals.len();
         for (goal_id, (owner, triggers)) in wake_goals {
-            let primary = triggers.first().cloned().unwrap_or_else(|| "watch".into());
-            let summary = format!("wake queued ({})", triggers.join(", "));
-            queue_coalesced_tick(
-                w,
-                ws,
-                &goal_id,
-                &owner,
-                &primary,
-                now,
-                self.coalesce_ms,
-                &summary,
-            )?;
+            queue_coalesced_tick(w, ws, &goal_id, &owner, &triggers, now, self.coalesce_ms)?;
         }
 
         Ok(Applied::noted(format!("watched:{count}")))
@@ -1137,7 +1500,8 @@ impl Consumer for GoalAlarmConsumer {
         };
         let ws = ev.workspace_id.as_str();
         let now = fired.at.unwrap_or(ev.created);
-        let mut dispatches: Vec<(String, String, String, Vec<String>)> = Vec::new();
+        let mut wake_workspaces: BTreeSet<String> = BTreeSet::new();
+        let mut dispatched = 0usize;
 
         match fired.kind.as_str() {
             "goal_stale" | "goal_time" => {
@@ -1148,26 +1512,68 @@ impl Consumer for GoalAlarmConsumer {
                     let Some(step) = Todos(w).get(ws, step_id)? else {
                         continue;
                     };
+                    if step.state != "open" || step.fields.assignee != TodoAssignee::Steve.as_str()
+                    {
+                        continue;
+                    }
                     let Some(goal_id) = goal_id_of_step(&step).map(str::to_owned) else {
                         continue;
                     };
-                    let trigger = if fired.kind == "goal_stale" {
+                    if !is_open_steve_goal(w, ws, &goal_id)? {
+                        continue;
+                    }
+                    let waits = Todos(w).waits(&step.id)?;
+                    let links = load_step_links(w, ws, &step, &waits)?;
+                    let stale_after_ms = member_stale_after_ms(w, ws, &step.owner)?;
+                    let derived = step_state(
+                        &StepSnapshot {
+                            todo: &step,
+                            waits: &waits,
+                        },
+                        &links,
+                        stale_after_ms,
+                        now,
+                    );
+                    if fired.kind == "goal_stale" && derived != StepState::Stuck {
+                        continue;
+                    }
+                    if fired.kind == "goal_time"
+                        && (derived.is_terminal() || derived == StepState::NeedsOwner)
+                    {
+                        continue;
+                    }
+
+                    let (trigger, event_name) = if fired.kind == "goal_stale" {
                         metrics::counter!("steve_goal_step_stale_total").increment(1);
                         metrics::counter!("steve_goal_step_state_total", "state" => "stuck")
                             .increment(1);
-                        format!("step_stale:{step_id}")
+                        (format!("step_stale:{step_id}"), "step_stale")
                     } else {
-                        format!("time_due:{step_id}")
+                        (format!("time_due:{step_id}"), "time_due")
                     };
-                    queue_coalesced_tick(
-                        w,
+                    let triggers = [trigger];
+                    let coalesced = GoalPendingTicks(w).upsert_coalesced_many(
                         ws,
                         &goal_id,
                         &step.owner,
-                        &trigger,
+                        &triggers,
                         now,
                         self.coalesce_ms,
-                        &format!("alarm `{}` for `{}`", fired.kind, step.fields.text),
+                    )?;
+                    if coalesced {
+                        metrics::counter!("steve_goal_tick_coalesced_total").increment(1);
+                    }
+                    record_goal_log(
+                        w,
+                        ws,
+                        &goal_id,
+                        "system:goal_watch",
+                        &json!({
+                            "goal": goal_id,
+                            "event": event_name,
+                            "step_text": step.fields.text,
+                        }),
+                        now,
                     )?;
                 }
             }
@@ -1176,26 +1582,46 @@ impl Consumer for GoalAlarmConsumer {
                     let Some(goal_id) = line.subject.strip_prefix("goal_tick:") else {
                         continue;
                     };
-                    if let Some(tick) = GoalPendingTicks(w).take(ws, goal_id)? {
-                        let bucket = tick_trigger_bucket(&tick.triggers);
-                        metrics::counter!("steve_goal_tick_total", "trigger" => bucket)
-                            .increment(1);
-                        record_goal_log(
-                            w,
-                            ws,
-                            &tick.goal_id,
-                            "system:goal_tick",
-                            "goal_tick",
-                            &format!("planning turn queued ({})", tick.triggers.join(", ")),
-                            now,
-                        )?;
-                        dispatches.push((
-                            tick.workspace_id,
-                            tick.owner,
-                            tick.goal_id,
-                            tick.triggers,
-                        ));
+                    let Some(tick) = GoalPendingTicks(w).take(ws, goal_id)? else {
+                        continue;
+                    };
+                    if !is_open_steve_goal(w, ws, &tick.goal_id)? {
+                        continue;
                     }
+                    let bucket = tick_trigger_bucket(&tick.triggers);
+                    metrics::counter!("steve_goal_tick_total", "trigger" => bucket).increment(1);
+                    let trigger_kinds: Vec<String> = tick
+                        .triggers
+                        .iter()
+                        .map(|t| t.split(':').next().unwrap_or(t).to_owned())
+                        .collect();
+                    let payload = json!({
+                        "goal_id": tick.goal_id,
+                        "triggers": tick.triggers,
+                    })
+                    .to_string();
+                    thread::enqueue_goal_tick_task(
+                        w,
+                        ws,
+                        &tick.owner,
+                        &tick.goal_id,
+                        &payload,
+                        now,
+                    )?;
+                    record_goal_log(
+                        w,
+                        ws,
+                        &tick.goal_id,
+                        "system:goal_tick",
+                        &json!({
+                            "goal": tick.goal_id,
+                            "event": "tick_queued",
+                            "triggers": trigger_kinds,
+                        }),
+                        now,
+                    )?;
+                    wake_workspaces.insert(tick.workspace_id);
+                    dispatched += 1;
                 }
             }
             other => {
@@ -1205,60 +1631,75 @@ impl Consumer for GoalAlarmConsumer {
             }
         }
 
-        if dispatches.is_empty() {
+        if wake_workspaces.is_empty() {
             return Ok(Applied::noted(format!("alarm:{}", fired.kind)));
         }
 
         let sink = self.sink.clone();
-        let count = dispatches.len();
-        Ok(Applied::then(format!("ticks:{count}"), move || {
-            for (ws, owner, goal_id, triggers) in dispatches {
-                if let Err(err) = sink.enqueue_goal_tick(&ws, &owner, &goal_id, &triggers, now) {
-                    tracing::warn!(ws, goal_id, error = %err, "failed to enqueue goal_tick turn");
-                }
+        Ok(Applied::then(format!("ticks:{dispatched}"), move || {
+            for ws in wake_workspaces {
+                sink.wake_goal_tick(&ws);
             }
         }))
     }
 }
 
-/// Deterministic helper for tests and replay harnesses: claims due coalesced planning ticks at `now`
-/// and sends each through `sink` (without needing wall-clock sleeps).
+/// Deterministic helper for tests and replay harnesses: claims due coalesced planning ticks at `now`,
+/// atomically enqueues them in the same write transaction, and wakes each workspace afterwards.
 pub fn flush_due_ticks(
     store: &Store,
     sink: &dyn GoalTickSink,
     now: i64,
 ) -> Result<usize, StoreError> {
-    let taken = store.write(|w| {
+    let (workspaces, dispatched) = store.write(|w| {
         let due = GoalPendingTicks(w).due(now, 100)?;
-        let mut out = Vec::with_capacity(due.len());
+        let mut wake = BTreeSet::new();
+        let mut dispatched = 0usize;
         for tick in due {
             if let Some(t) = GoalPendingTicks(w).take(&tick.workspace_id, &tick.goal_id)? {
+                if !is_open_steve_goal(w, &t.workspace_id, &t.goal_id)? {
+                    continue;
+                }
                 let bucket = tick_trigger_bucket(&t.triggers);
                 metrics::counter!("steve_goal_tick_total", "trigger" => bucket).increment(1);
+                let trigger_kinds: Vec<String> = t
+                    .triggers
+                    .iter()
+                    .map(|tr| tr.split(':').next().unwrap_or(tr).to_owned())
+                    .collect();
+                let payload = json!({
+                    "goal_id": t.goal_id,
+                    "triggers": t.triggers,
+                })
+                .to_string();
+                thread::enqueue_goal_tick_task(
+                    w,
+                    &t.workspace_id,
+                    &t.owner,
+                    &t.goal_id,
+                    &payload,
+                    now,
+                )?;
                 record_goal_log(
                     w,
                     &t.workspace_id,
                     &t.goal_id,
                     "system:goal_tick",
-                    "goal_tick",
-                    &format!("planning turn queued ({})", t.triggers.join(", ")),
+                    &json!({
+                        "goal": t.goal_id,
+                        "event": "tick_queued",
+                        "triggers": trigger_kinds,
+                    }),
                     now,
                 )?;
-                out.push(t);
+                wake.insert(t.workspace_id);
+                dispatched += 1;
             }
         }
-        Ok::<_, StoreError>(out)
+        Ok::<_, StoreError>((wake, dispatched))
     })?;
-    let count = taken.len();
-    for tick in taken {
-        sink.enqueue_goal_tick(
-            &tick.workspace_id,
-            &tick.owner,
-            &tick.goal_id,
-            &tick.triggers,
-            now,
-        )
-        .map_err(StoreError::Hook)?;
+    for ws in workspaces {
+        sink.wake_goal_tick(&ws);
     }
-    Ok(count)
+    Ok(dispatched)
 }

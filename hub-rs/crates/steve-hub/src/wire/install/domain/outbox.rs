@@ -3,18 +3,8 @@ use super::*;
 struct CoreGoalTickSink(steve_core::Core);
 
 impl steve_digest::goals::GoalTickSink for CoreGoalTickSink {
-    fn enqueue_goal_tick(
-        &self,
-        ws: &str,
-        owner: &str,
-        goal_id: &str,
-        triggers: &[String],
-        now: i64,
-    ) -> Result<(), String> {
-        self.0
-            .enqueue_goal_tick(ws, owner, goal_id, triggers, now)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+    fn wake_goal_tick(&self, ws: &str) {
+        self.0.wake_main_space(ws);
     }
 }
 

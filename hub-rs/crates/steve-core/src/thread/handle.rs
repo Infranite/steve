@@ -454,12 +454,14 @@ impl Core {
         meta.insert("stopped".into(), json!(true));
         meta.insert(SYSTEM.into(), json!(true));
         meta.insert("steps".into(), lock(steps).json(now() - t0));
+        let reply_text = (task.turn_cause != steve_types::TurnCause::GoalTick.as_str())
+            .then_some("好，停下了。要我换个方式就直接说。");
         self.commit_simple(
             task,
             lease,
             true,
             "stopped",
-            Some("好，停下了。要我换个方式就直接说。"),
+            reply_text,
             None,
             Value::Object(meta),
             route,
@@ -3001,4 +3003,67 @@ fn config_reply(
         );
     }
     (text, meta)
+}
+
+#[cfg(test)]
+mod goal_tick_stop_tests {
+    use super::*;
+    use crate::repo::WS;
+    use crate::testkit::Kit;
+    use steve_store::thread as store_thread;
+
+    #[test]
+    fn commit_stopped_on_goal_tick_writes_no_main_chat_message() {
+        let k = Kit::new();
+        let store = k.db().store();
+        let queued = store
+            .write(|w| {
+                store_thread::enqueue_goal_tick_task(
+                    w,
+                    WS,
+                    "u1",
+                    "td_g1",
+                    r#"{"goal_id":"td_g1","triggers":["step_done:td_s1"]}"#,
+                    1_000,
+                )
+            })
+            .unwrap();
+        let claimed = store
+            .write(|w| store_thread::claim_head(w, WS, super::super::MAIN, "lease_stop", 1_010))
+            .unwrap()
+            .expect("queued GoalTick claimed");
+        assert_eq!(claimed.id, queued.id);
+        assert_eq!(
+            claimed.turn_cause,
+            steve_types::TurnCause::GoalTick.as_str()
+        );
+
+        let before_msgs = k.core.store().messages(WS).unwrap().len();
+        k.core
+            .commit_stopped(
+                &claimed,
+                "lease_stop",
+                &Mutex::new(Steps::default()),
+                1_010,
+                &RouteInfo::default(),
+            )
+            .unwrap();
+
+        let after_msgs = k.core.store().messages(WS).unwrap().len();
+        assert_eq!(
+            after_msgs, before_msgs,
+            "stopping a GoalTick must not post any visible chat reply"
+        );
+        let final_task = store
+            .read(|r| store_thread::task_by_id(r, &claimed.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_task.status, "settled");
+        let receipt = store
+            .read(|r| store_thread::receipt_by_task(r, &claimed.id))
+            .unwrap()
+            .expect("settled receipt present");
+        assert_eq!(receipt.outcome, "stopped");
+        assert!(receipt.reply_message_id.is_none());
+    }
 }

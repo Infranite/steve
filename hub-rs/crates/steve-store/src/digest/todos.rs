@@ -532,11 +532,12 @@ impl<C: Read> Todos<'_, C> {
             cond = cond.or(Expr::col("id").is_in(by_wait.iter().map(String::as_str)));
         }
         if !linked_goals.is_empty() {
-            cond = cond.or(Expr::col("parent_id").is_in(linked_goals.iter().map(String::as_str)));
+            cond = cond.or(Expr::col("id").is_in(linked_goals.iter().map(String::as_str)));
         }
         self.0.all(
             full(ws)
                 .and_where(Expr::col("assignee").eq("steve"))
+                .and_where(Expr::col("state").eq("open"))
                 .and_where(cond)
                 .order_by("created", Order::Asc),
             todo_row,
@@ -581,6 +582,7 @@ impl<C: Read> Todos<'_, C> {
         self.0.all(
             full(ws)
                 .and_where(Expr::col("assignee").eq("steve"))
+                .and_where(Expr::col("state").eq("open"))
                 .and_where(cond)
                 .order_by("created", Order::Asc),
             todo_row,

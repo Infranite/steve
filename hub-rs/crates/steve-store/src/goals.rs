@@ -38,11 +38,23 @@ fn has_steve_item_watch(w: &mut W<'_>, ws: &str, item_id: &str) -> Result<bool> 
     let direct = w
         .one(
             Query::select()
-                .column("id")
-                .from("todos")
-                .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("assignee").eq("steve"))
-                .and_where(Expr::col("item_id").eq(item_id))
+                .column(("t", "id"))
+                .from_as("todos", "t")
+                .join_as(
+                    sea_query::JoinType::LeftJoin,
+                    "todos",
+                    "p",
+                    Expr::col(("p", "id")).equals(("t", "parent_id")),
+                )
+                .and_where(Expr::col(("t", "workspace_id")).eq(ws))
+                .and_where(Expr::col(("t", "assignee")).eq("steve"))
+                .and_where(Expr::col(("t", "state")).eq("open"))
+                .and_where(
+                    Expr::col(("t", "parent_id"))
+                        .is_null()
+                        .or(Expr::col(("p", "state")).eq("open")),
+                )
+                .and_where(Expr::col(("t", "item_id")).eq(item_id))
                 .limit(1),
             |_| Ok(()),
         )?
@@ -61,8 +73,20 @@ fn has_steve_item_watch(w: &mut W<'_>, ws: &str, item_id: &str) -> Result<bool> 
                     "t",
                     Expr::col(("t", "id")).equals(("tw", "todo_id")),
                 )
+                .join_as(
+                    sea_query::JoinType::LeftJoin,
+                    "todos",
+                    "p",
+                    Expr::col(("p", "id")).equals(("t", "parent_id")),
+                )
                 .and_where(Expr::col(("t", "workspace_id")).eq(ws))
                 .and_where(Expr::col(("t", "assignee")).eq("steve"))
+                .and_where(Expr::col(("t", "state")).eq("open"))
+                .and_where(
+                    Expr::col(("t", "parent_id"))
+                        .is_null()
+                        .or(Expr::col(("p", "state")).eq("open")),
+                )
                 .and_where(Expr::col(("tw", "kind")).eq("item"))
                 .and_where(Expr::col(("tw", "ref")).eq(item_id))
                 .limit(1),
@@ -83,12 +107,24 @@ fn has_steve_item_watch(w: &mut W<'_>, ws: &str, item_id: &str) -> Result<bool> 
                     "t",
                     Expr::col(("t", "id")).equals(("l", "object_id")),
                 )
+                .join_as(
+                    sea_query::JoinType::LeftJoin,
+                    "todos",
+                    "p",
+                    Expr::col(("p", "id")).equals(("t", "parent_id")),
+                )
                 .and_where(Expr::col(("l", "workspace_id")).eq(ws))
                 .and_where(Expr::col(("l", "subject_type")).eq("item"))
                 .and_where(Expr::col(("l", "subject_id")).eq(item_id))
                 .and_where(Expr::col(("l", "predicate")).eq("part_of"))
                 .and_where(Expr::col(("l", "object_type")).eq("todo"))
                 .and_where(Expr::col(("t", "assignee")).eq("steve"))
+                .and_where(Expr::col(("t", "state")).eq("open"))
+                .and_where(
+                    Expr::col(("t", "parent_id"))
+                        .is_null()
+                        .or(Expr::col(("p", "state")).eq("open")),
+                )
                 .limit(1),
             |_| Ok(()),
         )?
@@ -113,8 +149,20 @@ fn has_steve_decision_watch(
                     "t",
                     Expr::col(("t", "id")).equals(("tw", "todo_id")),
                 )
+                .join_as(
+                    sea_query::JoinType::LeftJoin,
+                    "todos",
+                    "p",
+                    Expr::col(("p", "id")).equals(("t", "parent_id")),
+                )
                 .and_where(Expr::col(("t", "workspace_id")).eq(ws))
                 .and_where(Expr::col(("t", "assignee")).eq("steve"))
+                .and_where(Expr::col(("t", "state")).eq("open"))
+                .and_where(
+                    Expr::col(("t", "parent_id"))
+                        .is_null()
+                        .or(Expr::col(("p", "state")).eq("open")),
+                )
                 .and_where(Expr::col(("tw", "kind")).eq("decision"))
                 .and_where(Expr::col(("tw", "ref")).eq(decision_id))
                 .limit(1),
@@ -141,9 +189,20 @@ fn has_steve_party_watch(w: &mut W<'_>, ws: &str, party_id: &str) -> Result<bool
                 "t",
                 Expr::col(("t", "id")).equals(("tw", "todo_id")),
             )
+            .join_as(
+                sea_query::JoinType::LeftJoin,
+                "todos",
+                "p",
+                Expr::col(("p", "id")).equals(("t", "parent_id")),
+            )
             .and_where(Expr::col(("t", "workspace_id")).eq(ws))
             .and_where(Expr::col(("t", "assignee")).eq("steve"))
             .and_where(Expr::col(("t", "state")).eq("open"))
+            .and_where(
+                Expr::col(("t", "parent_id"))
+                    .is_null()
+                    .or(Expr::col(("p", "state")).eq("open")),
+            )
             .and_where(Expr::col(("tw", "kind")).eq("party"))
             .and_where(Expr::col(("tw", "ref")).eq(party_id))
             .limit(1),
@@ -441,10 +500,11 @@ impl<C: Read> GoalPendingTicks<'_, C> {
     }
 }
 
+/// Maximum number of coalesced wake triggers retained on one `goal_pending_ticks` row.
+pub const MAX_COALESCED_TRIGGERS: usize = 32;
+
 impl GoalPendingTicks<'_, W<'_>> {
-    /// Queues or coalesces a planning tick for `goal_id`.
-    /// Returns `Ok(true)` if coalesced into an existing pending tick within `coalesce_ms`,
-    /// or `Ok(false)` if a fresh tick row was inserted.
+    /// Queues or coalesces a single planning trigger for `goal_id`.
     pub fn upsert_coalesced(
         &mut self,
         ws: &str,
@@ -454,27 +514,56 @@ impl GoalPendingTicks<'_, W<'_>> {
         now: i64,
         coalesce_ms: i64,
     ) -> Result<bool> {
-        if let Some(mut existing) = self.get(ws, goal_id)? {
-            if !trigger.trim().is_empty() {
-                existing.triggers.push(trigger.to_owned());
-            }
-            let triggers_json = serde_json::to_string(&existing.triggers)?;
-            self.0.exec(
-                Query::update()
-                    .table("goal_pending_ticks")
-                    .value("triggers_json", triggers_json)
-                    .value("updated_at", now)
-                    .and_where(Expr::col("workspace_id").eq(ws))
-                    .and_where(Expr::col("goal_id").eq(goal_id)),
-            )?;
-            return Ok(true);
-        }
         let triggers = if trigger.trim().is_empty() {
             Vec::new()
         } else {
-            vec![trigger.to_owned()]
+            vec![trigger.trim().to_owned()]
         };
-        let triggers_json = serde_json::to_string(&triggers)?;
+        self.upsert_coalesced_many(ws, goal_id, owner, &triggers, now, coalesce_ms)
+    }
+
+    /// Queues or coalesces one or more planning triggers for `goal_id`, advancing any overdue
+    /// `fire_at < now` so the tick alarm re-arms after downtime.
+    pub fn upsert_coalesced_many(
+        &mut self,
+        ws: &str,
+        goal_id: &str,
+        owner: &str,
+        triggers: &[String],
+        now: i64,
+        coalesce_ms: i64,
+    ) -> Result<bool> {
+        let mut clean_new: Vec<String> = Vec::new();
+        for t in triggers {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !clean_new.iter().any(|x| x == trimmed) {
+                clean_new.push(trimmed.to_owned());
+            }
+        }
+        if let Some(mut existing) = self.get(ws, goal_id)? {
+            for t in clean_new {
+                if existing.triggers.len() >= MAX_COALESCED_TRIGGERS {
+                    break;
+                }
+                if !existing.triggers.iter().any(|x| x == &t) {
+                    existing.triggers.push(t);
+                }
+            }
+            let triggers_json = serde_json::to_string(&existing.triggers)?;
+            let mut q = Query::update();
+            q.table("goal_pending_ticks")
+                .value("triggers_json", triggers_json)
+                .value("updated_at", now)
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("goal_id").eq(goal_id));
+            if existing.fire_at < now {
+                q.value("fire_at", now);
+            }
+            self.0.exec(&q)?;
+            return Ok(true);
+        }
+        clean_new.truncate(MAX_COALESCED_TRIGGERS);
+        let triggers_json = serde_json::to_string(&clean_new)?;
         self.0.exec(
             Query::insert()
                 .into_table("goal_pending_ticks")
