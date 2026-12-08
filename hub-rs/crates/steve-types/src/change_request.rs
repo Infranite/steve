@@ -120,11 +120,11 @@ pub struct ReviewFinding {
 /// Structured output delivered by the independent reviewer Bot for one head commit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
 pub struct ReviewVerdict {
     #[serde(default)]
     pub head_sha: String,
     pub summary: String,
-    #[serde(default)]
     pub findings: Vec<ReviewFinding>,
     #[serde(default)]
     pub prior_items: Vec<PriorItemCheck>,

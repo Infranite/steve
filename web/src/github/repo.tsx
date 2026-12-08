@@ -83,7 +83,7 @@ function Repo({ r: r0, reload }: { r: GhRepo; reload: () => void }) {
                 value={s.required_checks ?? []}
                 onChange={(next) => set("required_checks")(next)}
                 placeholder={t("github:repo.requiredChecksPh")}
-                disabled={!r.enabled || settingsBusy}
+                disabled={!st.owner || !r.enabled || settingsBusy}
                 max={32}
                 labels={{
                   more: t("github:repo.requiredChecksMore"),
@@ -103,7 +103,7 @@ function Repo({ r: r0, reload }: { r: GhRepo; reload: () => void }) {
             <Row title={t("github:automation.autoReviewMerge")} sub={t("github:automation.autoReviewMergeSub")}>
               <AffectSwitch
                 checked={s.auto_review_merge ?? false}
-                disabled={!r.enabled || settingsBusy}
+                disabled={!st.owner || !r.enabled || settingsBusy}
                 onChange={(e) => set("auto_review_merge")(e.target.checked)}
                 placement="end"
                 aria-label={t("github:automation.autoReviewMerge")}
@@ -118,7 +118,7 @@ function Repo({ r: r0, reload }: { r: GhRepo; reload: () => void }) {
                     align="end"
                     aria-label={t("github:automation.reviewerBot")}
                     data-gh-reviewer-bot=""
-                    disabled={!r.enabled || settingsBusy}
+                    disabled={!st.owner || !r.enabled || settingsBusy}
                     value={s.reviewer_bot_id ?? "__auto__"}
                     onChange={(v) => set("reviewer_bot_id")(v === "__auto__" ? null : v)}
                     options={[
@@ -126,6 +126,9 @@ function Repo({ r: r0, reload }: { r: GhRepo; reload: () => void }) {
                       ...Object.keys(st.bots)
                         .filter((k) => st.bots[k].on)
                         .map((k) => ({ value: k, label: st.bots[k].n || k })),
+                      ...(s.reviewer_bot_id && !st.bots[s.reviewer_bot_id]?.on
+                        ? [{ value: s.reviewer_bot_id, label: st.bots[s.reviewer_bot_id]?.n || s.reviewer_bot_id }]
+                        : []),
                     ]}
                   />
                 </Row>

@@ -1,50 +1,23 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react"
+/* Node AI Tools tab: groups tools into in-use / available / collapsed,
+ * simplifies models down to a 2-line summary + searchable drawer, wires OS-accurate
+ * login command fallbacks, and supports auto-upgrade, unmet-minimum notices, and per-tool takeover toggles. */
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import {
   ArrowUpCircleIcon,
   CheckIcon,
   ChevronDownIcon,
   CopyIcon,
-  CpuIcon,
   DownloadIcon,
   RefreshCwIcon,
-  SearchIcon,
 } from "lucide-react"
 import { api, type RNodeHarness, type RNodeHarnessReport, type RRuntime } from "@/api"
-import { Button } from "@/components/ui/button"
+import { ActorAvatar } from "@/components/actor-avatar"
 import { Badge } from "@/components/affect/badge-clean"
-import { Card } from "@/components/affect/card-clean"
-import { EmptyState } from "@/components/affect/empty-state-clean"
-import { TextField } from "@/components/affect/text-field-clean"
+import { HarnessMark } from "@/components/harness-mark"
+import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
-import { IntegrationSection, IntegrationSettings } from "@/components/affect/integration-settings-clean"
-import { HarnessMark, ModelMark } from "@/components/harness-mark"
-import { useFieldLabels } from "@/components/ui/input"
-import { useT } from "@/i18n"
-import { date, monthDayTime } from "@/i18n/format"
 import { isUpgradeOnlyLink, upgradeCard, type NodeView } from "@/device-model"
 import { useDevices } from "@/devices-data"
-import { DCard } from "@/devices-ui"
-import { UpgradeSteps } from "@/devices-upgrade"
-import {
-  filterModelGroups,
-  OTHER_FAMILY,
-  structureHarnessModels,
-  type GroupedModelEntry,
-  type ModelFamilyChip,
-  type ModelSource,
-} from "@/harness-model-list"
-import {
-  adapterInstallCliCommand,
-  attentionActionFor,
-  effectiveDegradedReason,
-  formatInstallCommand,
-  harnessSummary,
-  partitionNodeHarnesses,
-} from "@/node-harness-model"
-import type { NodeTab } from "@/node-detail-model"
-import { canInstallRuntime, supportsPermission } from "@/runtime-status"
-import { setRuntimes, st, toast, useRuntimesQuery, useStore } from "@/store"
-import { go, openSheet } from "@/ui"
 import {
   DEFAULT_AUTO_POLICY,
   ExecDeniedNotice,
@@ -53,17 +26,34 @@ import {
   NodeAutoUpgradeBar,
   type NodeHarnessUpdatesState,
 } from "@/devices-harness-updates"
+import { ModelDrawer } from "@/devices-model-drawer"
+import type { NodeActions } from "@/devices-node-actions"
+import { UpgradeSteps } from "@/devices-upgrade"
 import {
-  effectiveAutoUpgrade,
+  availableUpgradableHarnesses,
+  effectiveTakeover,
   hasUnmetRequirement,
   mergeNodeHarnesses,
   receiptStatus,
-  selfUpdateTargets,
-  supportsAutoUpgrade,
-  updateTargets,
+  type HarnessAutoUpgradePolicy,
   type MergedNodeHarness,
 } from "@/harness-update-status"
-import type { NodeActions } from "@/devices-node-actions"
+import { useT } from "@/i18n"
+import { date } from "@/i18n/format"
+import type { NodeTab } from "@/node-detail-model"
+import {
+  adapterInstallCliCommand,
+  attentionActionFor,
+  authRecoveryMeta,
+  effectiveDegradedReason,
+  formatInstallCommand,
+  harnessState,
+  isManagedAttention,
+  partitionNodeHarnesses,
+} from "@/node-harness-model"
+import { canInstallRuntime, supportsPermission } from "@/runtime-status"
+import { setRuntimes, st, toast, useRuntimesQuery, useStore } from "@/store"
+import { go, openSheet } from "@/ui"
 import { cn } from "cn"
 
 type HarnessActionSlice = Pick<
@@ -75,12 +65,7 @@ const COPY_FEEDBACK_MS = 1800
 const LOCAL_INSTALL_POLL_MS = 1500
 const EMPTY_RUNTIMES: RRuntime[] = []
 
-function stripSourcePrefixForChip(id: string, source: ModelSource): string {
-  if (source === "direct") return id
-  return id.replace(/^(?:passthrough\/local\/|local\/passthrough\/|passthrough\/|local\/)/i, "")
-}
-
-/** Project one local `/api/runtimes` record into the unified `RNodeHarness` contract. */
+/** Project one local `/api/runtimes` record into the strict `RNodeHarness` contract. */
 function runtimeToNodeHarness(
   rt: RRuntime,
   opts: { pending?: boolean; message?: string; restart?: boolean },
@@ -119,6 +104,8 @@ function runtimeToNodeHarness(
     degraded_reason: degraded,
     error: rt.error ?? null,
     install_hint: rt.install_hint ?? undefined,
+    takeover: rt.ok && !active ? "standby" : installed ? "managed" : "unmanaged",
+    sessions_30d: 0,
     setup: setup
       ? {
           state: active ? "installing" : setup.state,
@@ -140,43 +127,19 @@ function runtimeToNodeHarness(
   }
 }
 
-/** Merge per-Node probe evidence with local runtime setup/install metadata into a single coherent report. */
+/** Merge per-Node probe evidence with local runtime setup metadata when `v.local` is true. */
 function buildUnifiedReport(
   v: NodeView,
   report: RNodeHarnessReport | undefined,
   runtimes: readonly RRuntime[] | undefined,
-  pending: readonly string[],
+  pending: string[],
   messages: Record<string, string>,
-  restarts: readonly string[],
-): RNodeHarnessReport | undefined {
-  if (!v.local || !runtimes) {
-    if (!report || (pending.length === 0 && Object.values(messages).every((m) => !m))) return report
-    return {
-      ...report,
-      harnesses: report.harnesses.map((h) => {
-        const isPending = pending.includes(h.id)
-        const msg = messages[h.id]
-        if (!isPending && !msg) return h
-        const active = isPending || h.setup?.state === "installing"
-        return {
-          ...h,
-          available: active ? false : h.available,
-          degraded_reason: active ? "installing" : msg ? "install_failed" : h.degraded_reason,
-          setup: h.setup
-            ? {
-                ...h.setup,
-                state: active ? "installing" : h.setup.state,
-                can_install: active ? false : h.setup.can_install,
-                error: msg || h.setup.error,
-              }
-            : null,
-        }
-      }),
-    }
-  }
-  const byId = new Map(runtimes.map((rt) => [rt.id, rt]))
-  if (report?.state === "reported" && report.harnesses.length > 0) {
-    const merged: RNodeHarness[] = report.harnesses.map((h) => {
+  restarts: string[],
+): RNodeHarnessReport | null {
+  if (!v.local || !runtimes || runtimes.length === 0) return report ?? null
+  if (report && report.state === "reported" && report.harnesses.length > 0) {
+    const byId = new Map(runtimes.map((rt) => [rt.id, rt]))
+    const merged = report.harnesses.map((h) => {
       const rt = byId.get(h.id)
       const isPending = pending.includes(h.id)
       const msg = messages[h.id]
@@ -224,7 +187,7 @@ function buildUnifiedReport(
   }
 }
 
-/** Unified per-Node Harness inventory partitioned into Available, Needs Attention, and Not Installed. */
+/** Unified per-Node AI Tools panel partitioned into in-use / available / collapsed. */
 export function NodeHarnesses({
   v,
   actions,
@@ -237,42 +200,46 @@ export function NodeHarnesses({
   children?: ReactNode
 }) {
   useStore()
-  const t = useT(), { hubVersion, harnesses, harnessesError, refreshHarnesses } = useDevices()
-  const localRuntimesQuery = useRuntimesQuery(v.local)
-  const localRuntimes = v.local ? localRuntimesQuery.data : undefined
-  const localRuntimeById = useMemo(
-    () => new Map((localRuntimes ?? EMPTY_RUNTIMES).map((rt) => [rt.id, rt])),
-    [localRuntimes],
-  )
-  const rawReport = harnesses?.[v.id]
-  const [ownBusy, setOwnBusy] = useState(false), [ownError, setOwnError] = useState("")
+  const t = useT()
+  const { harnesses, harnessesError, hubVersion, refreshHarnesses, reloadHarnesses, reloadMaintenanceLog } = useDevices()
+  const localRuntimesQuery = useRuntimesQuery()
+  const updates = actions?.harnessUpdates
+  const [localBusy, setLocalBusy] = useState(false)
+  const [localError, setLocalError] = useState("")
   const [localRefreshError, setLocalRefreshError] = useState("")
   const [pending, setPending] = useState<string[]>([])
-  const [installMessages, setInstallMessages] = useState<Record<string, string>>({})
+  const [messages, setMessages] = useState<Record<string, string>>({})
   const [restarts, setRestarts] = useState<string[]>([])
+  const [inUseOpen, setInUseOpen] = useState(true)
   const [availableOpen, setAvailableOpen] = useState(true)
-  const [attentionOpen, setAttentionOpen] = useState(true)
-  const [notInstalledOpen, setNotInstalledOpen] = useState(false)
+  const [collapsedOpen, setCollapsedOpen] = useState(false)
+  const [stateBusy, setStateBusy] = useState<string | null>(null)
+  const [drawerTool, setDrawerTool] = useState<RNodeHarness | null>(null)
+  const mounted = useRef(true)
   const installingRef = useRef(new Set<string>())
   const installEpoch = useRef(0)
   const readingLocal = useRef<Promise<RRuntime[] | null> | null>(null)
 
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  const rawReport = harnesses?.[v.id]
+  const localRuntimes = v.local ? localRuntimesQuery.data : undefined
+  const effectiveRuntimes = v.local && localRuntimes && localRuntimes.length > 0 ? localRuntimes : undefined
   const r = useMemo(
-    () => buildUnifiedReport(v, rawReport, localRuntimes, pending, installMessages, restarts),
-    [v, rawReport, localRuntimes, pending, installMessages, restarts],
+    () => buildUnifiedReport(v, rawReport, effectiveRuntimes, pending, messages, restarts),
+    [v, rawReport, effectiveRuntimes, pending, messages, restarts],
   )
   const hasLocalFallback = v.local && localRuntimes !== undefined
   const initialLocalLoading = v.local && !rawReport && localRuntimes === undefined && localRuntimesQuery.isPending
 
-  const busy = (actions ? actions.harnessBusy : ownBusy) || ownBusy
-  const error =
-    localRefreshError ||
-    (hasLocalFallback ? "" : (actions ? actions.harnessError : ownError)) ||
-    (v.local && localRuntimesQuery.error instanceof Error ? localRuntimesQuery.error.message : "")
+  const busy = (actions ? actions.harnessBusy : localBusy) || localBusy
   const effectiveHarnessesError = hasLocalFallback ? "" : harnessesError
-  const updates = actions?.harnessUpdates
   const upgradeOnly = isUpgradeOnlyLink(v) || r?.state === "upgrade_required"
-  const stale = !v.linked || !!r?.stale || !!effectiveHarnessesError || r?.state !== "reported"
+  const offline = !v.linked || r?.state === "offline"
+  const stale = !!r?.stale || offline
 
   const reloadLocalRuntimes = useCallback(async () => {
     if (!v.local) return null
@@ -281,6 +248,7 @@ export function NodeHarnesses({
     const load = (async () => {
       try {
         const result = await api.runtimes(true)
+        if (!mounted.current) return result
         setRuntimes(result)
         setLocalRefreshError("")
         if (epoch === installEpoch.current) {
@@ -290,7 +258,7 @@ export function NodeHarnesses({
         }
         return result
       } catch (e) {
-        setLocalRefreshError((e as Error).message)
+        if (mounted.current) setLocalRefreshError((e as Error).message)
         throw e
       } finally {
         readingLocal.current = null
@@ -301,34 +269,50 @@ export function NodeHarnesses({
   }, [v.local])
 
   const refresh = useCallback(async () => {
+    if (!v.linked || isUpgradeOnlyLink(v) || v.state === "pending" || v.state === "revoked") return
     if (v.local) {
-      setOwnBusy(true)
-      setOwnError("")
+      if (localBusy) return
+      setLocalBusy(true)
+      setLocalError("")
+      setLocalRefreshError("")
       try {
         const nodeProbe = actions
           ? actions.probeHarnesses().catch(() => undefined)
           : refreshHarnesses(v.id).catch(() => undefined)
         await Promise.all([nodeProbe, reloadLocalRuntimes()])
       } catch (e) {
-        setLocalRefreshError((e as Error).message)
+        if (mounted.current) setLocalRefreshError((e as Error).message)
       } finally {
-        setOwnBusy(false)
+        if (mounted.current) setLocalBusy(false)
       }
       return
     }
-    if (actions) { await actions.probeHarnesses(); return }
-    setOwnBusy(true); setOwnError("")
-    try { await refreshHarnesses(v.id) } catch (e) { setOwnError((e as Error).message) } finally { setOwnBusy(false) }
-  }, [v.local, v.id, actions, refreshHarnesses, reloadLocalRuntimes])
+    if (actions) {
+      await actions.probeHarnesses()
+      return
+    }
+    if (localBusy) return
+    setLocalBusy(true)
+    setLocalError("")
+    try {
+      await refreshHarnesses(v.id)
+    } catch (e) {
+      if (mounted.current) setLocalError((e as Error).message)
+    } finally {
+      if (mounted.current) setLocalBusy(false)
+    }
+  }, [actions, localBusy, refreshHarnesses, reloadLocalRuntimes, v])
 
-  const installPolling =
-    pending.length > 0 ||
-    (v.local
-      ? (localRuntimes ?? EMPTY_RUNTIMES).some((rt) => rt.setup?.state === "installing")
-      : (rawReport?.harnesses ?? []).some((h) => h.setup?.state === "installing"))
+  const installingIds = useMemo(() => {
+    const active = new Set(pending)
+    for (const h of r?.harnesses ?? []) {
+      if (h.setup?.state === "installing") active.add(h.id)
+    }
+    return [...active].sort()
+  }, [pending, r])
 
   useEffect(() => {
-    if (!installPolling) return
+    if (installingIds.length === 0 || !v.linked || upgradeOnly) return
     let live = true
     let timer: ReturnType<typeof setTimeout>
     const poll = async () => {
@@ -336,7 +320,7 @@ export function NodeHarnesses({
       if (!document.hidden) {
         try {
           if (v.local) await reloadLocalRuntimes()
-          else await refreshHarnesses(v.id)
+          else reloadHarnesses()
         } catch {
           /* surfaced inline; keep polling while installing */
         }
@@ -345,149 +329,155 @@ export function NodeHarnesses({
     }
     timer = setTimeout(() => void poll(), LOCAL_INSTALL_POLL_MS)
     return () => { live = false; clearTimeout(timer) }
-  }, [installPolling, v.local, v.id, reloadLocalRuntimes, refreshHarnesses])
+  }, [installingIds.length, reloadHarnesses, reloadLocalRuntimes, upgradeOnly, v.linked, v.local])
 
   const canManageInstall = v.local
-    ? st.owner || !!v.device?.can_configure
-    : st.owner && v.linked && v.state === "active"
+    ? (st.owner || !!v.device?.can_configure) && !offline && !upgradeOnly
+    : st.owner && v.linked && v.state === "active" && !offline && !upgradeOnly
 
-  const installAdapter = async (id: string) => {
+  const localRuntimeById = useMemo(() => new Map((localRuntimes ?? EMPTY_RUNTIMES).map((rt) => [rt.id, rt])), [localRuntimes])
+
+  const installAdapter = useCallback(async (id: string) => {
     if (!canManageInstall || installingRef.current.has(id)) return
     if (v.local) {
       const rt = localRuntimeById.get(id)
-      if (rt && (!canInstallRuntime(rt, installMessages[id]) || rt.setup?.state === "installing")) return
+      if (rt && (!canInstallRuntime(rt, messages[id]) || rt.setup?.state === "installing")) return
     } else {
       const probe = rawReport?.harnesses.find((h) => h.id === id)
       if (probe?.setup && (!probe.setup.can_install || probe.setup.state === "installing")) return
     }
     installEpoch.current++
     installingRef.current.add(id)
-    setPending((ids) => [...new Set([...ids, id])])
-    setInstallMessages((ms) => ({ ...ms, [id]: "" }))
+    setPending((p) => (p.includes(id) ? p : [...p, id]))
+    setMessages((m) => { const next = { ...m }; delete next[id]; return next })
     try {
       const res = v.local ? await api.installHarness(id) : await api.installNodeHarness(v.id, id)
-      if ("restart" in res && res.restart) setRestarts((ids) => [...new Set([...ids, id])])
-      if (!res.accepted) {
-        const msg = t("shell:runtimeSetup.notAccepted")
-        setInstallMessages((ms) => ({ ...ms, [id]: msg }))
-        toast(t("devices:harness.action.installNotAccepted"))
+      if (!mounted.current) return
+      if ("restart" in res && res.restart) {
+        setRestarts((list) => (list.includes(id) ? list : [...list, id]))
       }
+      if (!res.accepted) {
+        setPending((p) => p.filter((x) => x !== id))
+        setMessages((m) => ({ ...m, [id]: t("shell:runtimeSetup.notAccepted") }))
+        toast(t("devices:harness.action.installNotAccepted"))
+        return
+      }
+      reloadHarnesses()
+      reloadMaintenanceLog()
     } catch (e) {
-      setInstallMessages((ms) => ({ ...ms, [id]: (e as Error).message }))
+      if (!mounted.current) return
+      setPending((p) => p.filter((x) => x !== id))
+      setMessages((m) => ({ ...m, [id]: (e as Error).message }))
     } finally {
       installingRef.current.delete(id)
       if (v.local) {
         try { await readingLocal.current } catch { /* fresh probe below recovers */ }
       }
       try { await refresh() } catch { /* keep operation and refresh errors visible */ }
-      if (!v.local) {
-        setPending((ids) => ids.filter((item) => item !== id))
+      if (mounted.current && !v.local) {
+        setPending((p) => p.filter((x) => x !== id))
       }
     }
-  }
+  }, [canManageInstall, localRuntimeById, messages, rawReport?.harnesses, refresh, reloadHarnesses, reloadMaintenanceLog, t, v.id, v.local])
 
-  const { available, attention, notInstalled } = useMemo(
-    () => partitionNodeHarnesses(mergeNodeHarnesses(r, updates?.data)),
-    [r, updates?.data],
+  const setToolState = useCallback(async (harnessId: string, nextState: "enabled" | "disabled" | "auto") => {
+    if (!st.owner || stateBusy) return
+    setStateBusy(harnessId)
+    try {
+      await api.setNodeHarnessState(v.id, harnessId, { state: nextState })
+      reloadHarnesses()
+      reloadMaintenanceLog()
+    } catch (e) {
+      toast((e as Error).message)
+    } finally {
+      if (mounted.current) setStateBusy(null)
+    }
+  }, [reloadHarnesses, reloadMaintenanceLog, stateBusy, v.id])
+
+  const error =
+    localRefreshError ||
+    (hasLocalFallback ? "" : (actions ? actions.harnessError : localError)) ||
+    (v.local && localRuntimesQuery.error instanceof Error ? localRuntimesQuery.error.message : "")
+  const showUpdatesChrome = !!updates && !upgradeOnly && !offline
+  const merged = useMemo(
+    () => (upgradeOnly ? [] : mergeNodeHarnesses(r, updates?.data)),
+    [r, updates?.data, upgradeOnly],
   )
-  const totalMerged = available.length + attention.length + notInstalled.length
+  const { inUse, available, collapsed } = useMemo(() => partitionNodeHarnesses(merged), [merged])
   const policy = updates?.data?.auto_upgrade ?? DEFAULT_AUTO_POLICY
-  const showUpdatesChrome = !!updates && v.state !== "revoked" && !upgradeOnly
-  const updatesUnavailable = !!updates?.unavailable
+  const updatesUnavailable = !!updates?.data?.error || !!updates?.error
+  const upgradableCount = showUpdatesChrome ? availableUpgradableHarnesses(updates?.data, r).length : 0
+  const nodeOs = v.node?.host?.os ?? (v.local ? v.device?.os : null) ?? null
+  const execAllowed = r?.exec_allowed !== false
 
-  if (upgradeOnly) {
-    const effectiveHub = v.hubVersion || hubVersion
-    const from = v.version || ""
-    const older = v.protocolOlder ?? v.node?.protocol_older ?? null
-    const up = upgradeCard(v, effectiveHub)
-    const canStart = !v.local && older !== "hub" && !!actions?.canUpgrade && !!v.node?.upgrade?.can && up.kind !== "running"
-    const summaryText = older === "hub"
-      ? t("devices:harness.upgradeRequiredHub", { from: from || "?", to: effectiveHub || "?" })
-      : from && effectiveHub
-        ? t("devices:harness.upgradeRequired", { from, to: effectiveHub })
-        : t("devices:harness.upgradeRequiredUnknown")
-    const hintText = v.local
-      ? t("devices:harness.upgradeRequiredLocalHint")
-      : older === "hub"
-        ? t("devices:harness.upgradeRequiredHubHint")
-        : !canStart && up.kind !== "running"
-          ? t("devices:harness.upgradeRequiredManualHint")
-          : null
+  const effectiveHub = v.hubVersion || hubVersion || ""
+  const older = v.protocolOlder ?? v.node?.protocol_older ?? null
+  const up = upgradeCard(v, effectiveHub)
+  const canUpgradeNode = !v.local && older !== "hub" && !!actions?.canUpgrade && !!v.node?.upgrade?.can
 
-    return (
-      <DCard
-        icon={<CpuIcon />}
-        title={t("devices:harness.title")}
-        sub={summaryText}
-        data-node-harnesses={v.id}
-        data-node-harness-upgrade-required={v.id}
-      >
-        <div className="px-4 pb-5">
-          <EmptyState
-            icon={<ArrowUpCircleIcon />}
-            title={t(older === "hub" ? "devices:harness.upgradeRequiredHubTitle" : "devices:harness.upgradeRequiredTitle")}
-            text={
-              <span className="flex flex-col items-center gap-2">
-                <span>{summaryText}</span>
-                {hintText && <span className="type-footnote text-muted-foreground">{hintText}</span>}
-                {up.kind === "running" && (
-                  <span className="mt-1 w-full max-w-md text-left">
-                    <UpgradeSteps steps={up.steps} />
-                  </span>
-                )}
-              </span>
-            }
-            action={
-              <>
-                {canStart && (
-                  <Button
-                    size="sm"
-                    disabled={actions.upgradeBusy}
-                    onClick={() => void actions.startUpgrade(false)}
-                    data-harness-upgrade-node={v.id}
-                  >
-                    {actions.upgradeBusy ? <Spinner className="size-3.5" /> : <ArrowUpCircleIcon />}
-                    {effectiveHub
-                      ? t("devices:upgrade.nodeTo", { version: effectiveHub })
-                      : t("devices:upgrade.nodeAction")}
-                  </Button>
-                )}
-                {onOpenTab && (
-                  <Button
-                    size="sm"
-                    variant={canStart ? "outline" : "default"}
-                    onClick={() => onOpenTab("version")}
-                    data-harness-open-version
-                  >
-                    {t("devices:nodeTab.version")}
-                  </Button>
-                )}
-              </>
-            }
-          />
-        </div>
-      </DCard>
-    )
-  }
+  const renderToolRow = (item: MergedNodeHarness) => (
+    <ToolRow
+      key={item.id}
+      v={v}
+      item={item}
+      stale={stale}
+      busy={busy}
+      stateBusy={stateBusy === item.id}
+      canManageInstall={canManageInstall}
+      execAllowed={execAllowed}
+      nodeOs={nodeOs}
+      installing={pending.includes(item.id) || item.probe?.setup?.state === "installing"}
+      pendingInstall={pending.includes(item.id)}
+      restart={restarts.includes(item.id)}
+      localRuntime={localRuntimeById.get(item.id)}
+      updates={showUpdatesChrome ? updates : undefined}
+      policy={policy}
+      onOpenTab={onOpenTab}
+      onRefresh={() => void refresh()}
+      onInstall={() => void installAdapter(item.id)}
+      onSetState={(next) => void setToolState(item.id, next)}
+      onOpenDrawer={() => { if (item.probe) setDrawerTool(item.probe) }}
+    />
+  )
 
   return (
-    <DCard
-      icon={<CpuIcon />}
-      title={t("devices:harness.title")}
-      sub={harnessSummary(v, r, hubVersion)}
-      data-node-harnesses={v.id}
-      data-harness-updates={v.id}
-      action={
-        <span className="flex flex-wrap items-center gap-1.5">
+    <section className="flex min-w-0 flex-col gap-4" data-node-harnesses={v.id} data-node-harness-state={stale ? "stale" : r?.state ?? "unreported"}>
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+          <h2 className="type-headline text-foreground">{t("devices:harness.title")}</h2>
+          {execAllowed ? (
+            <Badge tone="neutral" size="sm" data-node-exec-badge="allowed">{t("devices:harness.execAllowed")}</Badge>
+          ) : (
+            <Badge tone="warning" size="sm" data-node-exec-badge="denied">{t("devices:harness.execDenied")}</Badge>
+          )}
+          {r?.checked_at && (
+            <span className="type-footnote text-muted-foreground" data-node-harness-checked>
+              {t("devices:harness.checked", { at: date(r.checked_at, { dateStyle: "short", timeStyle: "medium" }) })}
+            </span>
+          )}
+        </div>
+
+        <span className="flex flex-wrap items-center gap-2">
+          {showUpdatesChrome && st.owner && upgradableCount > 0 && (
+            <Button
+              size="sm"
+              disabled={!v.linked || v.state !== "active" || updatesUnavailable || updates?.requesting !== null}
+              onClick={() => void updates?.upgradeAvailable()}
+              data-harness-upgrade-all
+            >
+              {updates?.requesting === "__all__" ? <Spinner /> : <DownloadIcon />}
+              {t("devices:nodeOverview.actionUpgradeHarnessesAll", { count: upgradableCount })}
+            </Button>
+          )}
           {showUpdatesChrome && st.owner && (
             <Button
               size="sm"
               variant="outline"
-              disabled={!v.linked || updates.busy || !!updates.data?.report?.checking || !!updates.requesting}
-              onClick={() => void updates.reload(true)}
+              disabled={updates?.busy || !v.linked || v.state === "pending" || v.state === "revoked"}
+              onClick={() => void updates?.reload(true)}
               data-harness-update-check
             >
-              {updates.busy || updates.data?.report?.checking ? <Spinner /> : <DownloadIcon />}
+              {updates?.busy || updates?.data?.report?.checking ? <Spinner /> : <RefreshCwIcon />}
               {t("devices:harnessUpdates.check")}
             </Button>
           )}
@@ -502,173 +492,142 @@ export function NodeHarnesses({
             {t("devices:harness.refresh")}
           </Button>
         </span>
-      }
-    >
-      <div className="flex min-w-0 flex-col gap-4 px-3 pb-3" aria-live="polite">
-        {(r?.checked_at || (showUpdatesChrome && (updates.data?.report?.checking || updates.data?.at))) && (
-          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-2 type-footnote text-muted-foreground">
-            {r?.checked_at && (
-              <span data-node-harness-checked>
-                {t("devices:harness.checked", { at: date(r.checked_at, { dateStyle: "short", timeStyle: "medium" }) })}
-              </span>
-            )}
-            {showUpdatesChrome && (updates.data?.report?.checking || updates.data?.at) && (
-              <span role="status">
-                {updates.data?.report?.checking
-                  ? t("devices:harnessUpdates.checking")
-                  : updates.data?.at
-                    ? t("devices:harnessUpdates.observed", { at: monthDayTime(updates.data.at) })
-                    : ""}
-              </span>
-            )}
+      </header>
+
+      <div className="flex min-w-0 flex-col gap-4" aria-live="polite" data-harness-updates={showUpdatesChrome ? v.id : undefined}>
+        {upgradeOnly && (
+          <div className="devices-surface flex flex-col gap-3 px-4 py-3.5" data-node-harness-upgrade-required>
+            <div className="flex items-start gap-2.5">
+              <ArrowUpCircleIcon className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden />
+              <div className="min-w-0 flex-1">
+                <div className="type-callout font-medium text-foreground">
+                  {t(older === "hub" ? "devices:harness.upgradeRequiredHubTitle" : "devices:harness.upgradeRequiredTitle")}
+                </div>
+                <p className="mt-0.5 type-footnote text-pretty text-muted-foreground">
+                  {older === "hub"
+                    ? t("devices:harness.upgradeRequiredHub", { from: v.version || "?", to: effectiveHub || "?" })
+                    : v.version && effectiveHub
+                      ? t("devices:harness.upgradeRequired", { from: v.version, to: effectiveHub })
+                      : t("devices:harness.upgradeRequiredUnknown")}
+                </p>
+              </div>
+              {canUpgradeNode && actions && (
+                <Button
+                  size="sm"
+                  disabled={actions.upgradeBusy}
+                  onClick={() => void actions.startUpgrade(false)}
+                  data-node-harness-upgrade-btn
+                >
+                  {actions.upgradeBusy ? <Spinner /> : <ArrowUpCircleIcon />}
+                  {effectiveHub ? t("devices:upgrade.nodeTo", { version: effectiveHub }) : t("devices:upgrade.nodeAction")}
+                </Button>
+              )}
+            </div>
+            {up.kind === "running" && <UpgradeSteps steps={up.steps} from={up.run.from_version} />}
           </div>
+        )}
+
+        {!upgradeOnly && offline && (
+          <p className="type-footnote text-muted-foreground">
+            {t(r?.checked_at ? "devices:harness.offlineCached" : "devices:harness.offline")}
+          </p>
         )}
 
         {showUpdatesChrome && <NodeAutoUpgradeBar state={updates} />}
 
-        {showUpdatesChrome && !st.owner && (
-          <p className="px-2 type-footnote text-muted-foreground">{t("devices:harnessUpdates.owner")}</p>
-        )}
-
-        {(error || effectiveHarnessesError) && (
-          <p role="alert" className="px-2 type-footnote text-attention" data-node-harness-error>
-            {t("devices:harness.readFailed")}
-          </p>
-        )}
         {(error || effectiveHarnessesError || r?.error) && (
-          <details className="px-2 type-footnote text-muted-foreground" data-node-harness-error-details>
-            <summary className="cursor-pointer">{t("devices:harness.details")}</summary>
-            <p className="mt-1 break-words whitespace-pre-wrap">{error || effectiveHarnessesError || r?.error}</p>
-          </details>
+          <div className="devices-surface px-4 py-2.5 type-footnote text-attention" role="alert" data-node-harness-error>
+            <p className="font-medium">{t("devices:harness.readFailed")}</p>
+            <details className="mt-1 text-muted-foreground" data-node-harness-error-details>
+              <summary className="cursor-pointer">{t("devices:harness.details")}</summary>
+              <p className="mt-1 break-words whitespace-pre-wrap">{error || effectiveHarnessesError || r?.error}</p>
+            </details>
+          </div>
         )}
 
         {showUpdatesChrome && (updatesUnavailable || updates.message) && (
-          <div className="rounded-lg bg-attention/10 px-3 py-2 type-footnote text-attention" role="alert" data-harness-update-error>
+          <div className="rounded-xl bg-attention/10 px-4 py-2.5 type-footnote text-attention" role="alert" data-harness-update-error>
             <p className="font-medium">
-              {t(
-                updates.data?.code === "unsupported"
-                  ? "devices:harnessUpdates.oldNode"
-                  : "devices:harnessUpdates.unavailable",
-              )}
+              {t(updates.data?.code === "unsupported" ? "devices:harnessUpdates.oldNode" : "devices:harnessUpdates.unavailable")}
             </p>
             {(updates.message || updates.error || updates.data?.error) && (
-              <p className="mt-1 break-words whitespace-pre-wrap" data-harness-update-reason>
+              <p className="mt-1 break-words" data-harness-update-reason>
                 {updates.message || updates.error || updates.data?.error}
               </p>
             )}
-            {updates.data?.report && <p className="mt-1 text-muted-foreground">{t("devices:harnessUpdates.stale")}</p>}
           </div>
         )}
 
         {initialLocalLoading && (
-          <div className="flex justify-center px-4 py-6" data-node-harness-loading>
+          <div className="flex justify-center py-6" data-node-harness-loading>
             <Spinner className="size-4 text-muted-foreground" />
           </div>
         )}
 
-        {!initialLocalLoading && v.local && totalMerged === 0 && (
-          <p className="px-2 py-2 type-callout text-muted-foreground" data-node-harness-empty>
-            {t("shell:devices.noRuntimes")}
-          </p>
+        {!upgradeOnly && inUse.length > 0 && (
+          <HarnessSectionGroup
+            kind="in_use"
+            title={t("devices:harness.section.in_use")}
+            count={inUse.length}
+            tone={inUse.some(isManagedAttention) ? "warning" : "success"}
+            open={inUseOpen}
+            onToggle={() => setInUseOpen((o) => !o)}
+          >
+            <div className="harness-tool-list">{inUse.map(renderToolRow)}</div>
+          </HarnessSectionGroup>
         )}
 
-        {available.length > 0 && (
+        {!upgradeOnly && available.length > 0 && (
           <HarnessSectionGroup
             kind="available"
             title={t("devices:harness.section.available")}
             count={available.length}
-            tone="success"
+            tone="neutral"
             open={availableOpen}
             onToggle={() => setAvailableOpen((o) => !o)}
           >
-            <div className="flex min-w-0 flex-col gap-2.5">
-              {available.map((item) => (
-                <AvailableHarnessCard
-                  key={item.id}
-                  v={v}
-                  item={item}
-                  stale={stale}
-                  localRuntime={localRuntimeById.get(item.id)}
-                  updates={showUpdatesChrome ? updates : undefined}
-                  policy={policy}
-                  onOpenTab={onOpenTab}
-                />
-              ))}
-            </div>
+            <div className="harness-tool-list">{available.map(renderToolRow)}</div>
           </HarnessSectionGroup>
         )}
 
-        {attention.length > 0 && (
+        {!upgradeOnly && collapsed.length > 0 && (
           <HarnessSectionGroup
-            kind="attention"
-            title={t("devices:harness.section.attention")}
-            count={attention.length}
-            tone="warning"
-            open={attentionOpen}
-            onToggle={() => setAttentionOpen((o) => !o)}
-          >
-            <div className="flex min-w-0 flex-col gap-2.5">
-              {attention.map((item) => (
-                <AttentionHarnessCard
-                  key={item.id}
-                  v={v}
-                  item={item}
-                  stale={stale}
-                  busy={busy}
-                  canManageInstall={canManageInstall}
-                  execAllowed={r?.exec_allowed}
-                  installing={pending.includes(item.id) || item.probe?.setup?.state === "installing"}
-                  pendingInstall={pending.includes(item.id)}
-                  restart={restarts.includes(item.id)}
-                  localRuntime={localRuntimeById.get(item.id)}
-                  updates={showUpdatesChrome ? updates : undefined}
-                  policy={policy}
-                  onOpenTab={onOpenTab}
-                  onRefresh={() => void refresh()}
-                  onInstall={() => void installAdapter(item.id)}
-                />
-              ))}
-            </div>
-          </HarnessSectionGroup>
-        )}
-
-        {notInstalled.length > 0 && (
-          <HarnessSectionGroup
-            kind="not_installed"
-            title={t("devices:harness.section.not_installed")}
-            count={notInstalled.length}
+            kind="collapsed"
+            title={t("devices:harness.section.collapsed")}
+            count={collapsed.length}
             tone="neutral"
-            open={notInstalledOpen}
-            onToggle={() => setNotInstalledOpen((o) => !o)}
+            open={collapsedOpen}
+            onToggle={() => setCollapsedOpen((o) => !o)}
           >
-            <Card className="steve-card min-w-0 overflow-hidden p-0">
-              <div className="flex min-w-0 flex-col divide-y divide-border/60">
-                {notInstalled.map((item) => (
-                  <NotInstalledHarnessRow
-                    key={item.id}
-                    item={item}
-                    canManageInstall={canManageInstall}
-                    installing={pending.includes(item.id)}
-                    localRuntime={localRuntimeById.get(item.id)}
-                    onInstall={() => void installAdapter(item.id)}
-                  />
-                ))}
-              </div>
-            </Card>
+            <div className="harness-tool-list">{collapsed.map(renderToolRow)}</div>
           </HarnessSectionGroup>
+        )}
+
+        {!upgradeOnly && !initialLocalLoading && merged.length === 0 && (
+          <div className="devices-surface px-4 py-6 text-center type-callout text-muted-foreground" data-node-harness-empty>
+            {t(v.local ? "shell:devices.noRuntimes" : "devices:harness.unreported")}
+          </div>
         )}
 
         {children && (
-          <div className="mt-1 px-2" data-node-harness-manage>
+          <div className="mt-1" data-node-harness-manage>
             {children}
           </div>
         )}
       </div>
-    </DCard>
+
+      {drawerTool && (
+        <ModelDrawer
+          open
+          onClose={() => setDrawerTool(null)}
+          toolName={drawerTool.name}
+          defaultModel={drawerTool.default_model}
+          models={drawerTool.models}
+        />
+      )}
+    </section>
   )
 }
-
-/* ───────────────────── Collapsible Section Chrome ───────────────────── */
 
 function HarnessSectionGroup({
   kind,
@@ -679,7 +638,7 @@ function HarnessSectionGroup({
   onToggle,
   children,
 }: {
-  kind: "available" | "attention" | "not_installed"
+  kind: "in_use" | "available" | "collapsed"
   title: string
   count: number
   tone: "success" | "warning" | "neutral"
@@ -687,178 +646,36 @@ function HarnessSectionGroup({
   onToggle: () => void
   children: ReactNode
 }) {
-  const bodyId = useId()
-  const dotColor =
-    tone === "success" ? "bg-success" : tone === "warning" ? "bg-attention" : "bg-muted-foreground/50"
-
+  const dotColor = tone === "success" ? "bg-success" : tone === "warning" ? "bg-attention" : "bg-muted-foreground/50"
   return (
     <section className="flex min-w-0 flex-col gap-2" data-harness-section={kind} data-open={open ? "true" : "false"}>
       <button
         type="button"
         className="harness-sec-toggle"
         aria-expanded={open}
-        aria-controls={bodyId}
         onClick={onToggle}
         data-harness-section-toggle={kind}
       >
         <span className={cn("size-2 shrink-0 rounded-full", dotColor)} aria-hidden />
         <span className="type-callout font-medium text-foreground">{title}</span>
         <Badge tone={tone} count={count} data-harness-section-count={kind} />
-        <ChevronDownIcon
-          className={cn("ml-auto size-4 shrink-0 text-muted-foreground transition-transform duration-150", open && "rotate-180")}
-          aria-hidden
-        />
+        <ChevronDownIcon className={cn("ml-auto size-4 shrink-0 text-muted-foreground transition-transform duration-150", open && "rotate-180")} aria-hidden />
       </button>
-      {open && (
-        <div id={bodyId} className="min-w-0">
-          {children}
-        </div>
-      )}
+      {open && <div className="min-w-0">{children}</div>}
     </section>
   )
 }
 
-/* ───────────────────── Section 1: Compact Available Card ───────────────────── */
-
-function AvailableHarnessCard({
-  v,
-  item,
-  stale,
-  localRuntime,
-  updates,
-  policy,
-  onOpenTab,
-}: {
-  v: NodeView
-  item: MergedNodeHarness
-  stale: boolean
-  localRuntime?: RRuntime
-  updates?: NodeHarnessUpdatesState
-  policy: typeof DEFAULT_AUTO_POLICY
-  onOpenTab?: (tab: NodeTab) => void
-}) {
-  const t = useT()
-  const { probe, update, receipt } = item
-  const uStatus = receiptStatus(receipt)
-  const hasUpdate = update ? Object.keys(updateTargets(update)).length > 0 : false
-  const selfOnly = update ? !hasUpdate && selfUpdateTargets(update).length > 0 : false
-  const activeSessions = update?.active_sessions ?? 0
-  const autoOn = !!update && supportsAutoUpgrade(update) && effectiveAutoUpgrade(policy, item.id)
-  const bot = v.local && localRuntime
-    ? Object.values(st.bots).find((b) => b.on && b.harness === item.id && supportsPermission(localRuntime, b.permMode))
-    : undefined
-
-  const updateBadge =
-    uStatus === "waiting" ? (
-      <Badge tone="info" dot live>{t("devices:harnessUpdates.badge.waiting")}</Badge>
-    ) : uStatus === "running" ? (
-      <Badge tone="info" dot live>{t("devices:harnessUpdates.badge.running")}</Badge>
-    ) : hasUnmetRequirement(update) ? (
-      <Badge tone="warning" data-harness-requirement="unmet">{t("devices:harnessUpdates.badge.belowMinimum")}</Badge>
-    ) : hasUpdate ? (
-      <Badge tone="warning">{t("devices:harnessUpdates.available")}</Badge>
-    ) : selfOnly ? (
-      <Badge tone="neutral">{t("devices:harnessUpdates.badge.checkOnUpgrade")}</Badge>
-    ) : null
-
-  const badge = (
-    <span className="inline-flex flex-wrap items-center gap-1.5">
-      <Badge
-        tone={stale ? "neutral" : "success"}
-        dot={!stale}
-        data-node-harness-state={stale ? "stale" : "ready"}
-      >
-        {t("devices:harness.state.ready")}
-        {stale && ` · ${t("devices:harness.lastReport")}`}
-      </Badge>
-      {updateBadge}
-    </span>
-  )
-
-  const metaParts: string[] = []
-  if (probe?.version) metaParts.push(`CLI ${probe.version}`)
-  else if (!probe?.adapter_version) metaParts.push(`CLI ${t("devices:harness.versionUnknown")}`)
-  if (probe?.adapter_version) metaParts.push(`ACP ${probe.adapter_version}`)
-  if (activeSessions > 0) metaParts.push(t("devices:harnessUpdates.activeSessionsMeta", { count: activeSessions }))
-  if (autoOn) metaParts.push(t("devices:harnessUpdates.autoEnabledMeta"))
-
-  const upgradeDisabled =
-    !updates ||
-    !st.owner ||
-    !v.linked ||
-    v.state !== "active" ||
-    updates.unavailable ||
-    !!updates.requesting
-
-  return (
-    <IntegrationSettings
-      name={item.name}
-      logo={<HarnessMark harness={item.id} className="size-5" />}
-      badge={badge}
-      meta={
-        <span className="flex flex-wrap gap-x-3 gap-y-0.5" data-node-harness-versions>
-          {metaParts.map((text) => (
-            <span key={text}>{text}</span>
-          ))}
-        </span>
-      }
-      className="harness-card harness-card--compact"
-      data-node-harness-id={item.id}
-      data-harness-update={item.id}
-    >
-      {probe && !stale && (
-        <IntegrationSection>
-          <div className="flex flex-col gap-2">
-            <HarnessModelsSummary models={probe.models} defaultModel={probe.default_model ?? null} />
-            {v.local && localRuntime && (
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={() => (bot ? openSheet("newItem", { bot: bot.id }) : go("#/bots"))}
-                  data-harness-use={item.id}
-                >
-                  {t(bot ? "shell:runtimeSetup.start" : "shell:runtimeSetup.configureBot")}
-                </Button>
-              </div>
-            )}
-          </div>
-        </IntegrationSection>
-      )}
-
-      {update && updates && (
-        <HarnessUpgradeBanner
-          h={update}
-          receipt={receipt}
-          requesting={updates.requesting === item.id || updates.requesting === "__all__"}
-          disabled={upgradeDisabled}
-          retry={!!updates.data?.retryable_unknown?.includes(item.id)}
-          local={v.local}
-          onOpenTab={onOpenTab}
-          upgrade={(retry) => void updates.upgrade(update, retry)}
-        />
-      )}
-
-      <HarnessDetailsSection
-        item={item}
-        localRuntime={localRuntime}
-        updates={updates}
-        policy={policy}
-        showReportedModels={stale}
-      />
-    </IntegrationSettings>
-  )
-}
-
-/* ───────────────────── Section 2: Needs Attention Card ───────────────────── */
-
-function AttentionHarnessCard({
+/** Single unified tool row inside `.harness-tool-list`: 2-line model summary + recovery or details. */
+function ToolRow({
   v,
   item,
   stale,
   busy,
+  stateBusy,
   canManageInstall,
   execAllowed,
+  nodeOs,
   installing,
   pendingInstall,
   restart,
@@ -868,731 +685,445 @@ function AttentionHarnessCard({
   onOpenTab,
   onRefresh,
   onInstall,
+  onSetState,
+  onOpenDrawer,
 }: {
   v: NodeView
   item: MergedNodeHarness
   stale: boolean
   busy: boolean
+  stateBusy: boolean
   canManageInstall: boolean
-  execAllowed?: boolean
+  execAllowed: boolean
+  nodeOs: string | null
   installing: boolean
   pendingInstall: boolean
   restart: boolean
   localRuntime?: RRuntime
   updates?: NodeHarnessUpdatesState
-  policy: typeof DEFAULT_AUTO_POLICY
+  policy: HarnessAutoUpgradePolicy
   onOpenTab?: (tab: NodeTab) => void
   onRefresh: () => void
   onInstall: () => void
+  onSetState: (state: "enabled" | "disabled" | "auto") => void
+  onOpenDrawer: () => void
 }) {
   const t = useT()
-  const [copiedKey, setCopiedKey] = useState<"install" | "refresh" | null>(null)
-  const { probe, update, receipt } = item
-  const reason = effectiveDegradedReason(item) ?? "probe_unknown"
-  const uStatus = receiptStatus(receipt)
-  const hasUpdate = update ? Object.keys(updateTargets(update)).length > 0 : false
-  const missingDiag = probe?.missing_command ?? null
+  const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const { probe, update, receipt, autoFailed } = item
+  const state = probe ? harnessState(probe) : "unknown"
+  const takeover = probe ? effectiveTakeover(probe) : "unmanaged"
+  const reason = effectiveDegradedReason(item)
+  const isDisabled = takeover === "disabled"
+  const managedBroken = isManagedAttention(item)
+  const undoUntil = probe?.disabled_undo_until ?? 0
+  const canUndo = isDisabled && undoUntil > Date.now()
+  const upgradeDisabled = !updates || !st.owner || !v.linked || v.state !== "active" || !!updates.unavailable || updates.requesting !== null
+
+  const copyCommand = async (text: string, which: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedKey(which)
+      window.setTimeout(() => setCopiedKey(null), COPY_FEEDBACK_MS)
+    } catch {
+      toast(t("devices:diagnostics.copyFailed"))
+    }
+  }
+
+  const models = probe?.models ?? []
+  const defaultModel = probe?.default_model?.trim() || models[0] || ""
+  const servingBots = probe?.serving_bots ?? []
 
   const canInstall = canManageInstall && !!probe?.setup?.can_install && !installing
-  const execDenied =
-    probe?.setup?.blocked_reason === "exec_denied" ||
-    update?.blocked_reason === "exec_denied" ||
-    execAllowed === false
-  const upgradeDisabled =
-    !updates ||
-    !st.owner ||
-    !v.linked ||
-    v.state !== "active" ||
-    updates.unavailable ||
-    !!updates.requesting
-  const canUpgradeNow = !!update && !!updates && !upgradeDisabled && update.can_upgrade
-
   const adapterCliCmd = adapterInstallCliCommand(item, v.local)
   const installCmd = formatInstallCommand(probe?.install_hint)
-  const refreshEnvCmd = missingDiag?.refresh_command?.trim() || null
+  const refreshEnvCmd = probe?.missing_command?.refresh_command
+  const authMeta = authRecoveryMeta(item, nodeOs)
+  const primaryAction = reason
+    ? attentionActionFor(item, reason, {
+        canInstall,
+        canUpgrade: !upgradeDisabled,
+        hasAdapterInstallCommand: !!adapterCliCmd,
+      })
+    : null
 
-  const primaryAction = attentionActionFor(item, reason, {
-    canInstall,
-    canUpgrade: canUpgradeNow,
-    hasAdapterInstallCommand: !!adapterCliCmd,
-  })
+  const versionSummary = probe
+    ? [
+        probe.version ? `CLI ${probe.version}` : "",
+        probe.adapter_version ? `ACP ${probe.adapter_version}` : "",
+      ].filter(Boolean).join(" · ")
+    : ""
 
-  const showInstallExecDenied =
-    reason === "adapter_package_missing" && !installing && !canInstall && execDenied && probe?.setup != null
-
-  const copyCommand = async (cmd: string | null, kind: "install" | "refresh") => {
-    if (!cmd) return
-    try {
-      await navigator.clipboard.writeText(cmd)
-      setCopiedKey(kind)
-      window.setTimeout(() => setCopiedKey((cur) => (cur === kind ? null : cur)), COPY_FEEDBACK_MS)
-    } catch {
-      toast(t("devices:diagnostics.copyFailed"))
+  const degradedCopy = (() => {
+    if (!reason) return ""
+    if (reason === "authentication_required") {
+      if (!authMeta.manualCommand) return t("devices:harness.degraded.authentication_required")
+      if (authMeta.keychainApplies) return t("devices:harness.degraded.authMacos", { cmd: authMeta.manualCommand })
+      return t("devices:harness.degraded.authOtherOs", { cmd: authMeta.manualCommand })
     }
-  }
-
-  const badgeTone =
-    reason === "installing" ? "info" : reason === "probe_unknown" || stale ? "neutral" : "warning"
-  const stateAttr =
-    stale
-      ? "stale"
-      : reason === "authentication_required"
-        ? "authentication_required"
-        : reason === "installing"
-          ? "installing"
-          : reason === "probe_unknown"
-            ? "unknown"
-            : "unavailable"
-
-  const metaParts: string[] = []
-  if (probe?.version) metaParts.push(`CLI ${probe.version}`)
-  if (probe?.adapter_version) metaParts.push(`ACP ${probe.adapter_version}`)
-  if (!metaParts.length && update?.components.length) {
-    const installed = update.components.find((c) => c.installed)
-    if (installed?.installed) metaParts.push(`${installed.name} ${installed.installed}`)
-  }
-
-  const degradedCopy =
-    reason === "adapter_package_missing"
-      ? missingDiag?.adapter_package
-        ? t("devices:harness.degraded.adapter_package_missing_pkg", {
-            name: item.name,
-            pkg: missingDiag.adapter_package,
-          })
-        : missingDiag?.command
-          ? t("devices:harness.degraded.adapter_package_missing_cmd", {
-              name: item.name,
-              cmd: missingDiag.command,
-            })
-          : t("devices:harness.degraded.adapter_package_missing", { name: item.name })
-      : t(`devices:harness.degraded.${reason}`)
-
-  // Avoid showing a duplicate "execution policy disables upgrades" banner directly beneath an
-  // adapter-install card that already explains `exec_denied` and has no pending upgrade/receipt.
-  const suppressDuplicateExecDeniedBanner =
-    showInstallExecDenied && !receipt && !hasUpdate && update?.blocked_reason === "exec_denied"
-  const showSeparateUpgradeBanner =
-    !!update &&
-    !!updates &&
-    !suppressDuplicateExecDeniedBanner &&
-    (primaryAction !== "upgrade" || !!receipt || !!update.blocked_reason || hasUnmetRequirement(update))
-
-  return (
-    <IntegrationSettings
-      name={item.name}
-      logo={<HarnessMark harness={item.id} className="size-5" />}
-      badge={
-        <span className="inline-flex flex-wrap items-center gap-1.5">
-          <Badge
-            tone={badgeTone}
-            dot={reason === "installing"}
-            live={reason === "installing"}
-            data-node-harness-state={stateAttr}
-            data-node-harness-reason={reason}
-          >
-            {t(`devices:harness.reasonBadge.${reason}`)}
-            {stale && ` · ${t("devices:harness.lastReport")}`}
-          </Badge>
-          {uStatus === "running" && <Badge tone="info" dot live>{t("devices:harnessUpdates.badge.running")}</Badge>}
-          {uStatus === "waiting" && <Badge tone="info" dot live>{t("devices:harnessUpdates.badge.waiting")}</Badge>}
-          {!uStatus && hasUnmetRequirement(update) && (
-            <Badge tone="warning" data-harness-requirement="unmet">{t("devices:harnessUpdates.badge.belowMinimum")}</Badge>
-          )}
-          {!uStatus && !hasUnmetRequirement(update) && hasUpdate && (
-            <Badge tone="warning">{t("devices:harnessUpdates.available")}</Badge>
-          )}
-        </span>
-      }
-      meta={
-        metaParts.length > 0 ? (
-          <span className="flex flex-wrap gap-x-3 gap-y-0.5" data-node-harness-versions>
-            {metaParts.map((text) => (
-              <span key={text}>{text}</span>
-            ))}
-          </span>
-        ) : undefined
-      }
-      className="harness-card harness-card--attention"
-      data-node-harness-id={item.id}
-      data-harness-update={item.id}
-    >
-      <IntegrationSection>
-        <div className="flex flex-col gap-2.5">
-          <div className="flex flex-col gap-2" data-node-harness-degraded={reason}>
-            <p className="type-footnote text-foreground/90">{degradedCopy}</p>
-            {installing && (
-              <p className="type-footnote text-muted-foreground" role="status" data-harness-installing-status>
-                {t(pendingInstall && localRuntime?.setup?.state !== "installing" ? "shell:runtimeSetup.requesting" : "shell:runtimeSetup.polling")}
-              </p>
-            )}
-            {restart && (
-              <p className="break-words type-callout text-attention" role="status" data-harness-restart>
-                {t("shell:runtimeSetup.restart")}
-              </p>
-            )}
-            {missingDiag && missingDiag.kind === "adapter_package_missing" && (
-              <div
-                className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-muted/40 px-3 py-2 type-footnote"
-                data-node-harness-missing-command
-                data-missing-command-kind={missingDiag.kind}
-              >
-                {missingDiag.cli_service_path ? (
-                  <div className="flex flex-col gap-0.5">
-                    <span className="text-muted-foreground">
-                      {t("devices:harness.missingCommand.cliFoundInServicePath")}
-                    </span>
-                    <code className="break-all font-mono text-foreground" data-missing-command-cli-path>
-                      {missingDiag.cli_service_path}
-                    </code>
-                  </div>
-                ) : missingDiag.login_shell_path ? (
-                  <div className="flex flex-col gap-0.5">
-                    <span className="text-muted-foreground">
-                      {missingDiag.login_shell
-                        ? t("devices:harness.missingCommand.cliFoundInLoginShellWithShell", {
-                            shell: missingDiag.login_shell,
-                          })
-                        : t("devices:harness.missingCommand.cliFoundInLoginShell")}
-                    </span>
-                    <code className="break-all font-mono text-foreground" data-missing-command-login-path>
-                      {missingDiag.login_shell_path}
-                    </code>
-                  </div>
-                ) : null}
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-muted-foreground">
-                    {t(
-                      missingDiag.adapter_package
-                        ? "devices:harness.missingCommand.missingAdapterPackage"
-                        : "devices:harness.missingCommand.missingAdapterCommand",
-                    )}
-                  </span>
-                  <code className="break-all font-mono text-foreground" data-missing-command-adapter-pkg>
-                    {missingDiag.adapter_package ?? missingDiag.command}
-                  </code>
-                </div>
-                {!canInstall && adapterCliCmd && (
-                  <div className="flex flex-col gap-0.5">
-                    <span className="text-muted-foreground">
-                      {t("devices:harness.missingCommand.installAdapterHint")}
-                    </span>
-                    <code className="break-all font-mono text-foreground" data-missing-command-install-cli>
-                      {adapterCliCmd}
-                    </code>
-                  </div>
-                )}
-              </div>
-            )}
-            {missingDiag && missingDiag.kind === "command_not_in_service_path" && (
-              <div
-                className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-muted/40 px-3 py-2 type-footnote"
-                data-node-harness-missing-command
-                data-missing-command-kind={missingDiag.kind}
-              >
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-muted-foreground">
-                    {missingDiag.login_shell_path
-                      ? missingDiag.login_shell
-                        ? t("devices:harness.missingCommand.loginShellFoundWithShell", {
-                            shell: missingDiag.login_shell,
-                          })
-                        : t("devices:harness.missingCommand.loginShellFound")
-                      : t("devices:harness.missingCommand.loginShellMissing")}
-                  </span>
-                  {missingDiag.login_shell_path && (
-                    <code className="break-all font-mono text-foreground" data-missing-command-login-path>
-                      {missingDiag.login_shell_path}
-                    </code>
-                  )}
-                </div>
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-muted-foreground">
-                    {t("devices:harness.missingCommand.servicePath")}
-                  </span>
-                  <code className="break-all font-mono text-foreground/90" data-missing-command-service-path>
-                    {missingDiag.service_path || t("devices:harness.missingCommand.emptyPath")}
-                  </code>
-                </div>
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-muted-foreground">
-                    {t("devices:harness.missingCommand.refreshHint")}
-                  </span>
-                  <code className="break-all font-mono text-foreground" data-missing-command-refresh>
-                    {missingDiag.refresh_command}
-                  </code>
-                </div>
-              </div>
-            )}
-            {missingDiag && missingDiag.kind === "both_missing" && (
-              <div
-                className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-muted/40 px-3 py-2 type-footnote"
-                data-node-harness-missing-command
-                data-missing-command-kind={missingDiag.kind}
-              >
-                <span className="text-muted-foreground">
-                  {t("devices:harness.missingCommand.loginShellMissing")}
-                </span>
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-muted-foreground">
-                    {t("devices:harness.missingCommand.servicePath")}
-                  </span>
-                  <code className="break-all font-mono text-foreground/90" data-missing-command-service-path>
-                    {missingDiag.service_path || t("devices:harness.missingCommand.emptyPath")}
-                  </code>
-                </div>
-              </div>
-            )}
-            {showInstallExecDenied && (
-              <ExecDeniedNotice local={v.local} context="install" onOpenTab={onOpenTab} />
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {primaryAction === "copy_refresh_env" && refreshEnvCmd ? (
-              <>
-                <Button
-                  size="sm"
-                  onClick={() => void copyCommand(refreshEnvCmd, "refresh")}
-                  data-harness-attention-action="copy_refresh_env"
-                  data-harness-refresh-env-copy={item.id}
-                >
-                  {copiedKey === "refresh" ? <CheckIcon /> : <CopyIcon />}
-                  {t(copiedKey === "refresh" ? "devices:harness.action.copiedRefreshEnv" : "devices:harness.action.copyRefreshEnv")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy || !v.linked || v.state === "pending" || v.state === "revoked"}
-                  onClick={onRefresh}
-                  data-harness-attention-action="refresh"
-                >
-                  {busy ? <Spinner /> : <RefreshCwIcon />}
-                  {t("devices:harness.refresh")}
-                </Button>
-              </>
-            ) : primaryAction === "copy_adapter_install" && adapterCliCmd ? (
-              <>
-                <Button
-                  size="sm"
-                  onClick={() => void copyCommand(adapterCliCmd, "install")}
-                  data-harness-attention-action="copy_adapter_install"
-                  data-harness-install-copy={item.id}
-                >
-                  {copiedKey === "install" ? <CheckIcon /> : <CopyIcon />}
-                  {t(copiedKey === "install" ? "devices:harness.action.copiedInstall" : "devices:harness.action.copyInstall")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy || !v.linked || v.state === "pending" || v.state === "revoked"}
-                  onClick={onRefresh}
-                  data-harness-attention-action="refresh"
-                >
-                  {busy ? <Spinner /> : <RefreshCwIcon />}
-                  {t("devices:harness.refresh")}
-                </Button>
-              </>
-            ) : primaryAction === "upgrade" && update && updates ? (
-              <Button
-                size="sm"
-                disabled={upgradeDisabled || uStatus === "running" || uStatus === "waiting"}
-                onClick={() => void updates.upgrade(update, uStatus === "unknown")}
-                data-harness-attention-action="upgrade"
-                data-harness-upgrade={item.id}
-              >
-                {updates.requesting === item.id || uStatus === "running" || uStatus === "waiting" ? <Spinner /> : <DownloadIcon />}
-                {t("devices:harnessUpdates.upgrade")}
-              </Button>
-            ) : installing ? (
-              <Button
-                size="sm"
-                disabled
-                data-harness-attention-action="installing"
-                data-harness-install={item.id}
-              >
-                <Spinner />
-                {t("devices:harness.action.installing")}
-              </Button>
-            ) : primaryAction === "install" || primaryAction === "retry_install" || (reason === "probe_unknown" && canInstall) ? (
-              <>
-                <Button
-                  size="sm"
-                  disabled={installing || !canInstall}
-                  onClick={onInstall}
-                  data-harness-attention-action={primaryAction === "retry_install" ? "retry_install" : "install"}
-                  data-harness-install={item.id}
-                >
-                  {installing ? <Spinner /> : <DownloadIcon />}
-                  {t(
-                    installing
-                      ? "devices:harness.action.installing"
-                      : primaryAction === "retry_install"
-                        ? "devices:harness.action.retryInstall"
-                        : reason === "adapter_package_missing"
-                          ? "devices:harness.action.installAdapter"
-                          : "devices:harness.action.install",
-                  )}
-                </Button>
-                {reason === "adapter_package_missing" && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={busy || !v.linked || v.state === "pending" || v.state === "revoked"}
-                    onClick={onRefresh}
-                    data-harness-attention-action="refresh"
-                  >
-                    {busy ? <Spinner /> : <RefreshCwIcon />}
-                    {t("devices:harness.refresh")}
-                  </Button>
-                )}
-              </>
-            ) : (
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy || !v.linked || v.state === "pending" || v.state === "revoked"}
-                onClick={onRefresh}
-                data-harness-attention-action="refresh"
-              >
-                {busy ? <Spinner /> : <RefreshCwIcon />}
-                {t(
-                  reason === "probe_unknown"
-                    ? "devices:harness.action.probeNow"
-                    : reason === "installing"
-                      ? "devices:harness.action.refreshStatus"
-                      : "devices:harness.refresh",
-                )}
-              </Button>
-            )}
-
-            {reason === "adapter_missing" && installCmd && primaryAction !== "install" && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => void copyCommand(installCmd, "install")}
-                data-harness-install-copy={item.id}
-              >
-                {copiedKey === "install" ? <CheckIcon /> : <CopyIcon />}
-                {t(copiedKey === "install" ? "devices:harness.action.copiedInstall" : "devices:harness.action.copyInstall")}
-              </Button>
-            )}
-          </div>
-        </div>
-      </IntegrationSection>
-
-      {showSeparateUpgradeBanner && update && updates && (
-        <HarnessUpgradeBanner
-          h={update}
-          receipt={receipt}
-          requesting={updates.requesting === item.id || updates.requesting === "__all__"}
-          disabled={upgradeDisabled}
-          retry={!!updates.data?.retryable_unknown?.includes(item.id)}
-          showButton={primaryAction !== "upgrade"}
-          local={v.local}
-          onOpenTab={onOpenTab}
-          upgrade={(retry) => void updates.upgrade(update, retry)}
-        />
-      )}
-
-      <HarnessDetailsSection
-        item={item}
-        localRuntime={localRuntime}
-        updates={updates}
-        policy={policy}
-        showReportedModels
-      />
-    </IntegrationSettings>
-  )
-}
-
-/* ───────────────────── Section 3: Compact Not Installed Row ───────────────────── */
-
-function NotInstalledHarnessRow({
-  item,
-  canManageInstall,
-  installing,
-  localRuntime,
-  onInstall,
-}: {
-  item: MergedNodeHarness
-  canManageInstall: boolean
-  installing: boolean
-  localRuntime?: RRuntime
-  onInstall: () => void
-}) {
-  const t = useT()
-  const [copied, setCopied] = useState(false)
-  const { probe } = item
-  const canInstall = canManageInstall && !!probe?.setup?.can_install
-  const installCmd = formatInstallCommand(probe?.install_hint)
-  const probeDetails = probe
-    ? [...new Set([probe.setup?.reason, probe.setup?.error, probe.error, probe.setup?.help].filter(Boolean))]
-    : []
-  const components = probe?.setup?.components ?? []
-  const hasDetails = probeDetails.length > 0 || components.length > 0 || !!localRuntime?.path
-
-  const copyCommand = async () => {
-    if (!installCmd) return
-    try {
-      await navigator.clipboard.writeText(installCmd)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), COPY_FEEDBACK_MS)
-    } catch {
-      toast(t("devices:diagnostics.copyFailed"))
+    if (reason === "adapter_package_missing") {
+      const pkg = probe?.missing_command?.adapter_package
+      if (pkg) return t("devices:harness.degraded.adapter_package_missing_pkg", { name: item.name, pkg })
+      const cmd = probe?.missing_command?.command
+      if (cmd) return t("devices:harness.degraded.adapter_package_missing_cmd", { name: item.name, cmd })
+      return t("devices:harness.degraded.adapter_package_missing", { name: item.name })
     }
-  }
+    return t(`devices:harness.degraded.${reason}`)
+  })()
 
   return (
     <div
-      className="flex min-w-0 flex-col gap-1.5 px-4 py-2.5"
+      className="harness-tool-row"
       data-node-harness-id={item.id}
-      data-node-harness-state="not_installed"
+      data-node-harness-state={state}
+      data-attention-row={managedBroken ? "true" : undefined}
+      data-attention-tone={managedBroken && reason !== "authentication_required" ? "bad" : undefined}
+      data-harness-update={update?.harness ?? undefined}
     >
-      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-        <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-muted/70 text-muted-foreground">
-          <HarnessMark harness={item.id} className="size-4" />
-        </span>
-        <div className="min-w-0 flex-1 basis-40">
-          <div className="type-callout font-medium text-foreground [overflow-wrap:anywhere]">{item.name}</div>
-          <p className="truncate type-footnote text-muted-foreground" title={installCmd ?? undefined}>
-            {installCmd
-              ? t("devices:harness.notInstalledHint", { cmd: installCmd })
-              : t("devices:harness.notInstalledDesc")}
-          </p>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          {canInstall ? (
-            <Button
-              size="xs"
-              variant="outline"
-              disabled={installing}
-              onClick={onInstall}
-              data-harness-install={item.id}
-            >
-              {installing ? <Spinner className="size-3" /> : <DownloadIcon />}
-              {t(installing ? "devices:harness.action.installing" : "devices:harness.action.install")}
-            </Button>
-          ) : installCmd ? (
-            <Button
-              size="xs"
-              variant="outline"
-              onClick={() => void copyCommand()}
-              data-harness-install-copy={item.id}
-            >
-              {copied ? <CheckIcon /> : <CopyIcon />}
-              {t(copied ? "devices:harness.action.copiedInstall" : "devices:harness.action.copyInstall")}
-            </Button>
+      <div className="flex flex-wrap items-center gap-2.5">
+        <HarnessMark harness={item.id} className="size-4 shrink-0" />
+        <span className="type-callout font-medium text-foreground">{item.name}</span>
+        <span className="contents" data-node-harness-state={state}>
+          {isDisabled ? (
+            <Badge tone="neutral" size="sm">{t("devices:harness.state.disabled")}</Badge>
+          ) : probe?.available && !reason ? (
+            <Badge tone="success" size="sm" dot={!stale}>{t("devices:harness.state.ready")}</Badge>
+          ) : reason ? (
+            <Badge tone={reason === "authentication_required" || reason === "version_outdated" ? "warning" : "danger"} size="sm">
+              {t(`devices:harness.reasonBadge.${reason}`)}
+            </Badge>
+          ) : probe?.installed === false ? (
+            <Badge tone="neutral" size="sm">{t("devices:tools.notInstalled")}</Badge>
           ) : null}
-        </div>
+        </span>
+
+        {!isDisabled && probe?.version && (
+          <span className="type-footnote font-mono tabular-nums text-muted-foreground" data-harness-cli-version>
+            {`CLI ${probe.version}`}
+          </span>
+        )}
+
+        {!isDisabled && hasUnmetRequirement(update) && (
+          <Badge tone="warning" size="sm" data-harness-requirement="unmet">
+            {t("devices:harnessUpdates.badge.belowMinimum")}
+          </Badge>
+        )}
+
+        {probe && probe.sessions_30d > 0 && (
+          <span className="type-footnote tabular-nums text-muted-foreground">
+            {t("devices:card.sessions30d", { count: probe.sessions_30d })}
+          </span>
+        )}
+
+        {(() => {
+          const bot = v.local && localRuntime
+            ? Object.values(st.bots).find((b) => b.on && b.harness === item.id && supportsPermission(localRuntime, b.permMode))
+            : undefined
+          const canUseLocal = v.local && !!localRuntime && !isDisabled && !!probe && !stale && probe.available === true && !reason && !installing && !restart
+          if (!canUseLocal && !(st.owner && probe)) return null
+          return (
+            <div className="ml-auto flex shrink-0 items-center gap-2">
+              {canUseLocal && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => (bot ? openSheet("newItem", { bot: bot.id }) : go("#/bots"))}
+                  data-harness-use={item.id}
+                >
+                  {t(bot ? "shell:runtimeSetup.start" : "shell:runtimeSetup.configureBot")}
+                </Button>
+              )}
+              {st.owner && probe && (
+                <>
+                  {canUndo && (
+                    <Button size="xs" variant="outline" disabled={stateBusy} onClick={() => onSetState("auto")} data-harness-undo={item.id}>
+                      {t("devices:harness.action.undoStop")}
+                    </Button>
+                  )}
+                  {isDisabled ? (
+                    <Button size="xs" variant="outline" disabled={stateBusy} onClick={() => onSetState("enabled")} data-harness-enable={item.id}>
+                      {t("devices:harness.action.enable")}
+                    </Button>
+                  ) : takeover === "managed" ? (
+                    <Button size="xs" variant="ghost" disabled={stateBusy} onClick={() => onSetState("disabled")} data-harness-disable={item.id}>
+                      {t("devices:harness.action.disable")}
+                    </Button>
+                  ) : probe.available ? (
+                    <Button size="xs" variant="outline" disabled={stateBusy} onClick={() => onSetState("enabled")} data-harness-enable={item.id}>
+                      {t("devices:harness.action.pinInUse")}
+                    </Button>
+                  ) : null}
+                </>
+              )}
+            </div>
+          )
+        })()}
       </div>
 
-      {hasDetails && (
-        <details className="pl-10 type-footnote text-muted-foreground" data-node-harness-details>
-          <summary className="cursor-pointer select-none">{t("devices:harness.details")}</summary>
-          <div className="mt-1.5 flex flex-col gap-1.5 break-words whitespace-pre-wrap">
-            {localRuntime?.path && <p className="break-all font-mono">{localRuntime.path}</p>}
-            {probeDetails.map((d) => (
-              <p key={d}>{d}</p>
-            ))}
-            {components.length > 0 && <ComponentEvidenceList components={components} />}
+      {/* Concise 2-line model summary */}
+      {!isDisabled && probe && ((!stale && probe.available) || servingBots.length > 0) && (
+        <div className="flex flex-col gap-1 pl-6 type-footnote" data-node-harness-models>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground">
+            <span>{t("devices:harness.servingLine")}</span>
+            {servingBots.length > 0 ? (
+              servingBots.map((bot) => (
+                <span key={bot.bot_id} className="inline-flex items-center gap-1.5 text-foreground">
+                  <ActorAvatar actorId={bot.bot_id} name={bot.name} size={16} tooltip={false} />
+                  <span>{bot.name}</span>
+                  <span className="font-mono text-[11.5px] text-muted-foreground">
+                    {bot.follows_default || !bot.model ? t("devices:dispatch.followsDefault") : bot.model}
+                  </span>
+                </span>
+              ))
+            ) : (
+              <span>{t("devices:harness.noServingBots")}</span>
+            )}
+          </div>
+          {!stale && probe.available && (defaultModel || models.length > 0) && (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground">
+              <span>{t("devices:harness.localDefaultLine")}</span>
+              {defaultModel && (
+                <code className="font-mono text-foreground" data-harness-default-model={defaultModel}>
+                  {defaultModel}
+                </code>
+              )}
+              {models.length > 0 && (
+                <button
+                  type="button"
+                  className="devices-link ml-1"
+                  onClick={onOpenDrawer}
+                  data-harness-models-toggle
+                >
+                  {t("devices:harness.allModels", { count: models.length })}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Degraded recovery block */}
+      {(() => {
+        const showedExecDeniedInDegraded =
+          !isDisabled &&
+          !!reason &&
+          !execAllowed &&
+          !v.local &&
+          (reason === "install_failed" || reason === "adapter_missing" || reason === "adapter_package_missing")
+        return (
+          <>
+            {!isDisabled && restart && !reason && (
+              <p className="pl-6 type-callout text-attention" role="status" data-harness-restart>
+                {t("shell:runtimeSetup.restart")}
+              </p>
+            )}
+            {!isDisabled && reason && (
+              <div className="flex flex-col gap-2 pl-6" data-node-harness-degraded={reason} data-node-harness-reason={reason}>
+                <p className="type-footnote text-foreground/90">{degradedCopy}</p>
+                {installing && (
+                  <p className="type-footnote text-muted-foreground" role="status" data-harness-installing-status>
+                    {t(pendingInstall && localRuntime?.setup?.state !== "installing" ? "shell:runtimeSetup.requesting" : "shell:runtimeSetup.polling")}
+                  </p>
+                )}
+                {restart && (
+                  <p className="type-callout text-attention" role="status" data-harness-restart>
+                    {t("shell:runtimeSetup.restart")}
+                  </p>
+                )}
+                {probe?.missing_command && (
+                  <div className="flex flex-col gap-1 rounded-lg bg-muted/45 px-3 py-2 type-footnote" data-node-harness-missing-command data-missing-command-kind={probe.missing_command.kind}>
+                    {probe.missing_command.cli_service_path && (
+                      <div>
+                        <span className="text-muted-foreground">{t("devices:harness.missingCommand.cliDetected")}: </span>
+                        <code className="break-all font-mono text-foreground" data-missing-command-cli-path>{probe.missing_command.cli_service_path}</code>
+                      </div>
+                    )}
+                    {probe.missing_command.adapter_package && (
+                      <div>
+                        <span className="text-muted-foreground">{t("devices:harness.missingCommand.adapterPackage")}: </span>
+                        <code className="break-all font-mono text-foreground" data-missing-command-adapter-pkg>{probe.missing_command.adapter_package}</code>
+                      </div>
+                    )}
+                    {probe.missing_command.kind === "adapter_package_missing" && adapterCliCmd && (
+                      <div>
+                        <span className="text-muted-foreground">{t("devices:harness.missingCommand.installCli")}: </span>
+                        <code className="break-all font-mono text-foreground" data-missing-command-install-cli>{adapterCliCmd}</code>
+                      </div>
+                    )}
+                    {probe.missing_command.login_shell_path && (
+                      <div>
+                        <span className="text-muted-foreground">{t("devices:harness.missingCommand.loginShellFound")}: </span>
+                        <code className="break-all font-mono text-foreground" data-missing-command-login-path>{probe.missing_command.login_shell_path}</code>
+                      </div>
+                    )}
+                    {probe.missing_command.service_path != null && (
+                      <div>
+                        <span className="text-muted-foreground">{t("devices:harness.missingCommand.servicePath")}: </span>
+                        <code className="break-all font-mono text-foreground/90" data-missing-command-service-path>{probe.missing_command.service_path || t("devices:harness.missingCommand.emptyPath")}</code>
+                      </div>
+                    )}
+                    {probe.missing_command.kind !== "adapter_package_missing" && refreshEnvCmd && (
+                      <div>
+                        <code className="break-all font-mono text-foreground" data-missing-command-refresh>{refreshEnvCmd}</code>
+                      </div>
+                    )}
+                  </div>
+                )}
+                {showedExecDeniedInDegraded && (
+                  <ExecDeniedNotice local={v.local} context="install" onOpenTab={onOpenTab} />
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {primaryAction === "copy_login_command" && authMeta.manualCommand ? (
+                    <>
+                      <Button size="sm" onClick={() => void copyCommand(authMeta.manualCommand!, "login")} data-harness-attention-action="copy_login_command">
+                        {copiedKey === "login" ? <CheckIcon /> : <CopyIcon />}
+                        {t(copiedKey === "login" ? "devices:harness.action.copiedInstall" : "devices:harness.action.copyLogin")}
+                      </Button>
+                      <code className="font-mono text-xs text-muted-foreground" data-harness-manual-login-cmd>{authMeta.manualCommand}</code>
+                      <Button size="sm" variant="outline" disabled={busy || !v.linked} onClick={onRefresh} data-harness-attention-action="refresh">
+                        {busy ? <Spinner /> : <RefreshCwIcon />}
+                        {t("devices:harness.refresh")}
+                      </Button>
+                    </>
+                  ) : primaryAction === "copy_refresh_env" && refreshEnvCmd ? (
+                    <>
+                      <Button size="sm" onClick={() => void copyCommand(refreshEnvCmd, "refresh")} data-harness-attention-action="copy_refresh_env" data-harness-refresh-env-copy={item.id}>
+                        {copiedKey === "refresh" ? <CheckIcon /> : <CopyIcon />}
+                        {t(copiedKey === "refresh" ? "devices:harness.action.copiedRefreshEnv" : "devices:harness.action.copyRefreshEnv")}
+                      </Button>
+                      <Button size="sm" variant="outline" disabled={busy || !v.linked} onClick={onRefresh} data-harness-attention-action="refresh">
+                        {busy ? <Spinner /> : <RefreshCwIcon />}
+                        {t("devices:harness.refresh")}
+                      </Button>
+                    </>
+                  ) : primaryAction === "copy_adapter_install" && adapterCliCmd ? (
+                    <>
+                      <Button size="sm" onClick={() => void copyCommand(adapterCliCmd, "install")} data-harness-attention-action="copy_adapter_install" data-harness-install-copy={item.id}>
+                        {copiedKey === "install" ? <CheckIcon /> : <CopyIcon />}
+                        {t(copiedKey === "install" ? "devices:harness.action.copiedInstall" : "devices:harness.action.copyInstall")}
+                      </Button>
+                      <Button size="sm" variant="outline" disabled={busy || !v.linked} onClick={onRefresh} data-harness-attention-action="refresh">
+                        {busy ? <Spinner /> : <RefreshCwIcon />}
+                        {t("devices:harness.refresh")}
+                      </Button>
+                    </>
+                  ) : primaryAction === "upgrade" && update && updates ? (
+                    <Button size="sm" disabled={upgradeDisabled} onClick={() => void updates.upgrade(update, receiptStatus(receipt) === "unknown")} data-harness-attention-action="upgrade" data-harness-upgrade={item.id}>
+                      <DownloadIcon />
+                      {t("devices:harnessUpdates.upgrade")}
+                    </Button>
+                  ) : primaryAction === "install" || primaryAction === "retry_install" ? (
+                    <Button size="sm" disabled={installing || !canInstall} onClick={onInstall} data-harness-attention-action={primaryAction} data-harness-install={item.id}>
+                      {installing ? <Spinner /> : <DownloadIcon />}
+                      {t(installing ? "devices:harness.action.installing" : primaryAction === "retry_install" ? "devices:harness.action.retryInstall" : "devices:harness.action.installAdapter")}
+                    </Button>
+                  ) : (
+                    <Button size="sm" variant="outline" disabled={busy || !v.linked} onClick={onRefresh} data-harness-attention-action="refresh">
+                      {busy ? <Spinner /> : <RefreshCwIcon />}
+                      {t("devices:harness.refresh")}
+                    </Button>
+                  )}
+                  {installCmd && reason === "adapter_missing" && primaryAction !== "install" && (
+                    <Button size="sm" variant="ghost" onClick={() => void copyCommand(installCmd, "install")} data-harness-install-copy={item.id}>
+                      {copiedKey === "install" ? <CheckIcon /> : <CopyIcon />}
+                      {t(copiedKey === "install" ? "devices:harness.action.copiedInstall" : "devices:harness.action.copyInstall")}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Install prompt when collapsed / uninstalled & auto-installable */}
+            {!isDisabled && !reason && probe?.installed === false && (canInstall || installCmd) && (
+              <div className="flex flex-wrap items-center gap-2 pl-6 type-footnote text-muted-foreground">
+                <span>{installCmd ? t("devices:harness.notInstalledHint", { cmd: installCmd }) : t("devices:harness.notInstalledDesc")}</span>
+                {canInstall ? (
+                  <Button size="xs" variant="outline" disabled={installing} onClick={onInstall} data-harness-install={item.id}>
+                    {installing ? <Spinner /> : <DownloadIcon />}
+                    {t(installing ? "devices:harness.action.installing" : "devices:harness.action.install")}
+                  </Button>
+                ) : installCmd ? (
+                  <Button size="xs" variant="ghost" onClick={() => void copyCommand(installCmd, "install")} data-harness-install-copy={item.id}>
+                    {copiedKey === "install" ? <CheckIcon /> : <CopyIcon />}
+                    {t(copiedKey === "install" ? "devices:harness.action.copiedInstall" : "devices:harness.action.copyInstall")}
+                  </Button>
+                ) : null}
+              </div>
+            )}
+
+            {/* Upgrade banner */}
+            {!isDisabled && update && updates && (
+              <div className="pl-6">
+                <HarnessUpgradeBanner
+                  h={update}
+                  receipt={receipt}
+                  finishedAtMs={updates.finishedAt[item.id] ?? null}
+                  autoFailed={autoFailed}
+                  requesting={updates.requesting === item.id || updates.requesting === "__all__"}
+                  disabled={upgradeDisabled}
+                  retry={!!updates.data?.retryable_unknown?.includes(item.id)}
+                  showButton={primaryAction !== "upgrade"}
+                  suppressExecDenied={showedExecDeniedInDegraded}
+                  local={v.local}
+                  onOpenTab={onOpenTab}
+                  upgrade={(retry) => void updates.upgrade(update, retry)}
+                />
+              </div>
+            )}
+          </>
+        )
+      })()}
+
+      {/* Technical details (CLI vs ACP versions, component paths, capabilities, error details, auto-upgrade override) */}
+      {(versionSummary || probe?.error || probe?.setup?.error || probe?.setup?.reason || probe?.setup?.help || update || localRuntime || (probe?.setup?.components.length ?? 0) > 0 || ((stale || !probe?.available) && models.length > 0)) && (
+        <details className="pl-6 type-footnote text-muted-foreground" data-node-harness-details>
+          <summary className="cursor-pointer py-0.5 hover:text-foreground">
+            {t("devices:harness.details")}
+          </summary>
+          <div className="mt-2 flex flex-col gap-3 border-t border-border/60 pt-2.5">
+            {versionSummary && (
+              <div className="font-mono text-foreground/90" data-node-harness-versions>{versionSummary}</div>
+            )}
+            {(probe?.error || probe?.setup?.error || probe?.setup?.reason || probe?.setup?.help) && (
+              <div className="flex flex-col gap-1 break-words whitespace-pre-wrap">
+                {probe?.setup?.reason && <p>{probe.setup.reason}</p>}
+                {probe?.setup?.help && !(probe?.available && probe.setup?.state === "ready") && <p data-harness-help>{probe.setup.help}</p>}
+                {probe?.setup?.error && <p className="text-attention">{probe.setup.error}</p>}
+                {probe?.error && <p className="text-attention">{probe.error}</p>}
+              </div>
+            )}
+            {probe?.setup?.components && probe.setup.components.length > 0 && (
+              <ComponentEvidenceList components={probe.setup.components} />
+            )}
+            {localRuntime && (
+              <LocalRuntimeDetails rt={localRuntime} />
+            )}
+            {update && updates && (
+              <HarnessUpgradeDetails
+                h={update}
+                receipt={receipt}
+                policy={policy}
+                requesting={updates.requesting === item.id}
+                disabled={upgradeDisabled}
+                savingAuto={updates.savingAuto === item.id || updates.savingAuto === "__node__"}
+                canEditAuto={st.owner}
+                onSelfUpdate={() => void updates.upgrade(update, false)}
+                onAutoMode={(mode) => void updates.setHarnessAutoUpgrade(item.id, mode)}
+              />
+            )}
+            {(stale || !probe?.available) && models.length > 0 && (
+              <div className="flex flex-col gap-1" data-node-harness-reported-models>
+                <span>{t("devices:harness.reportedModels")}</span>
+                <span className="font-mono text-foreground">{models.slice(0, 6).join(", ")}{models.length > 6 ? ` (+${models.length - 6})` : ""}</span>
+              </div>
+            )}
           </div>
         </details>
       )}
     </div>
   )
 }
-
-/* ───────────────────── Structured Model Summary & Drawer ───────────────────── */
-
-function HarnessModelsSummary({
-  models,
-  defaultModel,
-}: {
-  models: readonly string[]
-  defaultModel: string | null
-}) {
-  const t = useT()
-  const fieldLabels = useFieldLabels()
-  const [open, setOpen] = useState(false)
-  const [query, setQuery] = useState("")
-  const drawerId = useId()
-
-  const structured = useMemo(() => structureHarnessModels(models, defaultModel), [models, defaultModel])
-  const filtered = useMemo(
-    () => (open ? filterModelGroups(structured.groups, query) : { groups: structured.groups, matchedRawCount: structured.totalRaw }),
-    [open, structured.groups, structured.totalRaw, query],
-  )
-
-  if (structured.totalRaw === 0 && !structured.defaultModel) {
-    return (
-      <p className="type-footnote text-muted-foreground" data-node-harness-models>
-        {t("devices:harness.noModels")}
-      </p>
-    )
-  }
-
-  const hasExtraModels =
-    structured.totalRaw > structured.familyChips.length ||
-    structured.groups.some((g) => g.entries.some((e) => e.snapshots.length > 0)) ||
-    (structured.groups.some((g) => g.family === OTHER_FAMILY) &&
-      structured.familyChips.every((c) => c.family !== OTHER_FAMILY))
-
-  return (
-    <div className="flex min-w-0 flex-col gap-2" data-node-harness-models>
-      {structured.defaultModel && (
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5" data-harness-default-model={structured.defaultModel}>
-          <Badge tone="info" size="sm">{t("devices:harness.defaultModel")}</Badge>
-          <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 font-mono text-xs font-medium text-foreground">
-            <ModelMark model={structured.defaultModel} className="size-3.5 shrink-0" />
-            <span className="truncate" title={structured.defaultModel}>{structured.defaultModel}</span>
-          </span>
-        </div>
-      )}
-
-      {structured.familyChips.length > 0 && (
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5" data-harness-family-chips>
-          {structured.familyChips.map((chip) => (
-            <FamilyLatestChip key={`${chip.family}:${chip.latestId}`} chip={chip} />
-          ))}
-          {hasExtraModels && (
-            <Button
-              size="xs"
-              variant="ghost"
-              aria-expanded={open}
-              aria-controls={drawerId}
-              onClick={() => setOpen((v) => !v)}
-              data-harness-models-toggle
-            >
-              {t(open ? "devices:harness.hideModels" : "devices:harness.allModels", { count: structured.totalRaw })}
-              <ChevronDownIcon className={cn("size-3.5 transition-transform duration-150", open && "rotate-180")} aria-hidden />
-            </Button>
-          )}
-        </div>
-      )}
-
-      {open && (
-        <div
-          id={drawerId}
-          className="mt-1 flex min-w-0 flex-col gap-3 rounded-lg border border-border/70 bg-muted/25 p-3"
-          data-harness-models-drawer
-        >
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <TextField
-              size="sm"
-              className="min-w-0 flex-1 basis-48"
-              prefix={<SearchIcon className="size-3.5 text-muted-foreground" aria-hidden />}
-              placeholder={t("devices:harness.modelsSearchPlaceholder")}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onClear={() => setQuery("")}
-              clearable
-              labels={fieldLabels}
-              data-harness-models-search
-            />
-            <span className="shrink-0 type-footnote tabular-nums text-muted-foreground" data-harness-models-match-count>
-              {query.trim()
-                ? t("devices:harness.modelsSearchCount", { shown: filtered.matchedRawCount, total: structured.totalRaw })
-                : t("devices:harness.allModels", { count: structured.totalRaw })}
-            </span>
-          </div>
-
-          {filtered.groups.length === 0 ? (
-            <p className="py-2 text-center type-footnote text-muted-foreground" data-harness-models-empty>
-              {t("devices:harness.modelsSearchEmpty")}
-            </p>
-          ) : (
-            <div className="flex max-h-[420px] min-w-0 flex-col gap-3 overflow-y-auto pr-1">
-              {filtered.groups.map((group) => (
-                <div
-                  key={group.family}
-                  className="flex min-w-0 flex-col gap-1.5"
-                  data-model-family-group={group.family}
-                >
-                  <div className="flex items-center gap-1.5">
-                    <ModelMark model={group.latest.id} className="size-3.5 shrink-0" />
-                    <span className="type-footnote font-semibold text-foreground">
-                      {group.label ?? t("devices:harness.modelFamilyOther")}
-                    </span>
-                    <Badge tone="neutral" count={group.rawCount} />
-                  </div>
-                  <ul className="flex min-w-0 flex-col divide-y divide-border/40 rounded-md border border-border/50 bg-card/60">
-                    {group.entries.map((entry) => (
-                      <ModelEntryRow key={`${entry.source}:${entry.id}`} entry={entry} query={query} />
-                    ))}
-                  </ul>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function FamilyLatestChip({ chip }: { chip: ModelFamilyChip }) {
-  const t = useT()
-  const shownText = chip.family === OTHER_FAMILY ? chip.latestId : stripSourcePrefixForChip(chip.latestId, chip.source)
-  return (
-    <span
-      className="harness-model-chip"
-      title={chip.latestId}
-      data-harness-family-chip={chip.family}
-    >
-      <ModelMark model={chip.latestId} className="size-3 shrink-0" />
-      <span className="truncate font-mono">{shownText}</span>
-      {chip.source !== "direct" && (
-        <span className="harness-chip-source" data-model-source={chip.source}>
-          {t(`devices:harness.modelSource.${chip.source}`)}
-        </span>
-      )}
-      {chip.rawCount > 1 && <span className="harness-chip-count">{chip.rawCount}</span>}
-    </span>
-  )
-}
-
-function ModelEntryRow({ entry, query }: { entry: GroupedModelEntry; query: string }) {
-  const t = useT()
-  const needle = query.trim().toLowerCase()
-  const snapshotMatch = !!needle && entry.snapshots.some((s) => s.id.toLowerCase().includes(needle))
-  const [snapOpen, setSnapOpen] = useState(false)
-  const showSnaps = snapOpen || snapshotMatch
-
-  return (
-    <li className="flex min-w-0 flex-col gap-1 px-2.5 py-1.5" data-model-entry={entry.id}>
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        <span className="min-w-0 break-all font-mono text-xs text-foreground">{entry.id}</span>
-        {entry.isDefault && <Badge tone="info" size="sm">{t("devices:harness.defaultModel")}</Badge>}
-        {entry.source !== "direct" && (
-          <Badge tone={entry.source === "local" ? "neutral" : "purple"} size="sm" data-model-source={entry.source}>
-            {t(`devices:harness.modelSource.${entry.source}`)}
-          </Badge>
-        )}
-        {entry.snapshots.length > 0 && (
-          <button
-            type="button"
-            className="harness-snap-toggle"
-            aria-expanded={showSnaps}
-            onClick={() => setSnapOpen((v) => !v)}
-            data-model-snapshots-toggle={entry.id}
-          >
-            {t("devices:harness.modelSnapshots", { count: entry.snapshots.length })}
-          </button>
-        )}
-      </div>
-      {showSnaps && entry.snapshots.length > 0 && (
-        <ul className="flex flex-wrap gap-1.5 pl-2" data-model-snapshots-list={entry.id}>
-          {entry.snapshots.map((snap) => (
-            <li key={snap.id} className="rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground break-all">
-              {snap.id}
-            </li>
-          ))}
-        </ul>
-      )}
-    </li>
-  )
-}
-
-/* ───────────────────── Unified Secondary Details Fold ───────────────────── */
 
 function ComponentEvidenceList({ components }: { components: NonNullable<RNodeHarness["setup"]>["components"] }) {
   const t = useT()
@@ -1615,7 +1146,7 @@ function ComponentEvidenceList({ components }: { components: NonNullable<RNodeHa
                     : "shell:runtimeSetup.state.not_installed",
               )}
             </Badge>
-            <span className="font-mono text-muted-foreground">{c.version || t("devices:harness.versionUnknown")}</span>
+            <span className="font-mono text-muted-foreground">{c.version || "—"}</span>
           </span>
           {c.package && <span className="break-all font-mono">{c.package}</span>}
           {c.path && (
@@ -1644,30 +1175,9 @@ function ComponentEvidenceList({ components }: { components: NonNullable<RNodeHa
   )
 }
 
-function HarnessDetailsSection({
-  item,
-  localRuntime,
-  updates,
-  policy,
-  showReportedModels,
-}: {
-  item: MergedNodeHarness
-  localRuntime?: RRuntime
-  updates?: NodeHarnessUpdatesState
-  policy: typeof DEFAULT_AUTO_POLICY
-  showReportedModels: boolean
-}) {
+function LocalRuntimeDetails({ rt }: { rt: RRuntime }) {
   const t = useT()
-  const { probe, update, receipt } = item
-  const hideReadyHelp = !!probe?.available && probe.setup?.state === "ready"
-  const helpText = !hideReadyHelp ? probe?.setup?.help : undefined
-  const probeDetails = probe
-    ? [...new Set([probe.setup?.reason, probe.setup?.error, probe.error].filter(Boolean) as string[])]
-    : []
-  const componentMeta = (update?.components ?? []).filter((c) => c.upgrade_command || c.package || c.checked)
-  const reportedModels = showReportedModels && probe?.models.length ? probe.models : []
-  const canEditAuto = st.owner && !!updates?.data && !updates.unavailable
-  const caps = localRuntime?.caps
+  const caps = rt.caps
   const capChips = caps
     ? ([
         ["sessions", caps.sessions],
@@ -1679,98 +1189,24 @@ function HarnessDetailsSection({
         .filter(([, on]) => on)
         .map(([k]) => t(`shell:devices.harness.cap.${k}`))
     : []
-  const modeChips = (localRuntime?.modes ?? []).map((m) => t(`shell:devices.harness.mode.${m}`, { defaultValue: m }))
-  const localChips = [...capChips, ...modeChips]
-
-  const hasDetails =
-    reportedModels.length > 0 ||
-    !!update ||
-    probeDetails.length > 0 ||
-    !!helpText ||
-    !!probe?.setup?.components.length ||
-    componentMeta.length > 0 ||
-    !!receipt ||
-    !!localRuntime
-
-  if (!hasDetails) return null
+  const modeChips = (rt.modes ?? []).map((m) => t(`shell:devices.harness.mode.${m}`, { defaultValue: m }))
+  const chips = [...capChips, ...modeChips]
 
   return (
-    <IntegrationSection>
-      <details className="type-footnote text-muted-foreground" data-node-harness-details>
-        <summary className="cursor-pointer select-none font-medium text-muted-foreground hover:text-foreground">
-          {t("devices:harness.details")}
-        </summary>
-        <div className="mt-2.5 flex min-w-0 flex-col gap-3 break-words">
-          {reportedModels.length > 0 && (
-            <div className="flex min-w-0 flex-col gap-1" data-node-harness-reported-models>
-              <span className="font-medium text-foreground">{t("devices:harness.reportedModels")}</span>
-              <p className="break-words font-mono text-xs text-muted-foreground">{reportedModels.join(" · ")}</p>
-            </div>
-          )}
-
-          {update && updates && (
-            <HarnessUpgradeDetails
-              h={update}
-              policy={policy}
-              savingAuto={updates.savingAuto !== null}
-              canEditAuto={canEditAuto}
-              onAutoMode={(mode) => void updates.setHarnessAutoUpgrade(item.id, mode)}
-            />
-          )}
-
-          {localRuntime && (
-            <div className="flex min-w-0 flex-col gap-1">
-              <span>{t(localRuntime.custom ? "shell:devices.harness.custom" : "shell:devices.harness.builtin")}</span>
-              {localRuntime.auth && localRuntime.auth.length > 0 && (
-                <span data-node-harness-auth>
-                  {t("shell:devices.harness.auth", { methods: localRuntime.auth.map((a) => a.name).join(t("shell:list.sep")) })}
-                </span>
-              )}
-              {localRuntime.note && <span className="break-words whitespace-pre-wrap">{localRuntime.note}</span>}
-              {localRuntime.path && <span className="break-all font-mono">{localRuntime.path}</span>}
-              {localChips.length > 0 && (
-                <span className="mt-0.5 flex flex-wrap gap-1" data-node-harness-caps>
-                  {localChips.map((c) => <Badge key={c}>{c}</Badge>)}
-                </span>
-              )}
-            </div>
-          )}
-
-          {(probeDetails.length > 0 || helpText) && (
-            <div className="flex flex-col gap-1 whitespace-pre-wrap">
-              {probeDetails.map((d) => (
-                <p key={d}>{d}</p>
-              ))}
-              {helpText && <p data-harness-help>{helpText}</p>}
-            </div>
-          )}
-
-          {!!probe?.setup?.components.length && <ComponentEvidenceList components={probe.setup.components} />}
-
-          {componentMeta.length > 0 && (
-            <div className="flex flex-col gap-1.5">
-              {componentMeta.map((c) => (
-                <div key={`meta:${c.id}`} className="flex flex-col gap-0.5">
-                  <span className="font-medium text-foreground">{c.name}</span>
-                  {c.upgrade_command && (
-                    <p className="break-all font-mono" data-component-command>
-                      {t("devices:harnessUpdates.command", { cmd: c.upgrade_command })}
-                    </p>
-                  )}
-                  {c.package && <p className="break-all font-mono">{c.package}</p>}
-                  {c.checked && <p>{t("devices:harnessUpdates.checked", { at: monthDayTime(c.checked) })}</p>}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {receipt && (
-            <p className="break-all font-mono" data-harness-upgrade-operation>
-              {receipt.operation}
-            </p>
-          )}
-        </div>
-      </details>
-    </IntegrationSection>
+    <div className="flex min-w-0 flex-col gap-1">
+      <span>{t(rt.custom ? "shell:devices.harness.custom" : "shell:devices.harness.builtin")}</span>
+      {rt.auth && rt.auth.length > 0 && (
+        <span data-node-harness-auth>
+          {t("shell:devices.harness.auth", { methods: rt.auth.map((a) => a.name).join(t("shell:list.sep")) })}
+        </span>
+      )}
+      {rt.note && <span className="break-words whitespace-pre-wrap">{rt.note}</span>}
+      {rt.path && <span className="break-all font-mono">{rt.path}</span>}
+      {chips.length > 0 && (
+        <span className="mt-0.5 flex flex-wrap gap-1" data-node-harness-caps>
+          {chips.map((c) => <Badge key={c}>{c}</Badge>)}
+        </span>
+      )}
+    </div>
   )
 }

@@ -647,8 +647,6 @@ impl GhConn {
         git_ref: &str,
         required_checks: &std::collections::BTreeSet<String>,
     ) -> Result<(String, bool, Option<String>, String), GhError> {
-        use std::collections::BTreeMap;
-
         let enc_ref = percent_encode(git_ref, false);
         let runs = self
             .get_pages(
@@ -660,108 +658,12 @@ impl GhConn {
         let status_res = self
             .get(&format!("/repos/{full_name}/commits/{enc_ref}/status"))
             .await?;
-
-        // Latest status per check name: `(check_id, state: ok|pending|fail, passing_for_required)`.
-        let mut by_name: BTreeMap<String, (i64, &'static str, bool)> = BTreeMap::new();
-        for r in &runs {
-            let Some(name) = r["name"].as_str().filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let id = r["id"].as_i64().unwrap_or(0);
-            let status = r["status"].as_str().unwrap_or("queued");
-            let parsed = crate::sync::CheckConclusion::parse(r["conclusion"].as_str());
-            let (st, passing) = if status != "completed" {
-                ("pending", false)
-            } else if parsed.is_some_and(crate::sync::CheckConclusion::is_failure) {
-                ("fail", false)
-            } else {
-                (
-                    "ok",
-                    parsed.is_some_and(crate::sync::CheckConclusion::is_passing),
-                )
-            };
-            match by_name.get(name) {
-                Some((prev_id, _, _)) if *prev_id > id => {}
-                _ => {
-                    by_name.insert(name.to_string(), (id, st, passing));
-                }
-            }
-        }
-        if let Some(arr) = status_res["statuses"].as_array() {
-            for s in arr {
-                let Some(ctx) = s["context"].as_str().filter(|c| !c.is_empty()) else {
-                    continue;
-                };
-                let (st, passing) = match s["state"].as_str().unwrap_or("pending") {
-                    "success" => ("ok", true),
-                    "failure" | "error" => ("fail", false),
-                    _ => ("pending", false),
-                };
-                by_name
-                    .entry(ctx.to_string())
-                    .and_modify(|e| {
-                        if st == "fail" || (st == "pending" && e.1 == "ok") {
-                            e.1 = st;
-                        }
-                        if !passing {
-                            e.2 = false;
-                        }
-                    })
-                    .or_insert((i64::MAX, st, passing));
-            }
-        }
-
-        let req_issues: Vec<String> = required_checks
-            .iter()
-            .filter_map(|req_name| match by_name.get(req_name.as_str()) {
-                None => Some(format!("required check `{req_name}` has not reported yet")),
-                Some((_, "pending", _)) => {
-                    Some(format!("required check `{req_name}` is still pending"))
-                }
-                Some((_, "fail", _)) => Some(format!("required check `{req_name}` failed")),
-                Some((_, _, false)) => Some(format!("required check `{req_name}` did not pass")),
-                Some((_, _, true)) => None,
-            })
-            .collect();
-        let req_detail = (!req_issues.is_empty()).then(|| req_issues.join("; "));
-
-        if by_name.is_empty() {
-            return Ok((
-                "none".into(),
-                false,
-                req_detail,
-                format!("no CI checks reported on `{git_ref}` (fail-closed)"),
-            ));
-        }
-        let fails: Vec<&str> = by_name
-            .iter()
-            .filter_map(|(n, (_, st, _))| (*st == "fail").then_some(n.as_str()))
-            .collect();
-        let pendings: Vec<&str> = by_name
-            .iter()
-            .filter_map(|(n, (_, st, _))| (*st == "pending").then_some(n.as_str()))
-            .collect();
-
-        if !fails.is_empty() {
-            let detail = format!("failing checks: {}", fails.join(", "));
-            return Ok((
-                "failed".into(),
-                false,
-                req_detail.or_else(|| Some(detail.clone())),
-                detail,
-            ));
-        }
-        if !pendings.is_empty() {
-            let detail = format!("pending checks: {}", pendings.join(", "));
-            return Ok(("pending".into(), false, req_detail, detail));
-        }
-        let healthy = req_detail.is_none();
-        let detail = if let Some(ref d) = req_detail {
-            d.clone()
-        } else {
-            format!("{} CI check(s) passed", by_name.len())
-        };
-        Ok(("passed".into(), healthy, req_detail, detail))
+        Ok(evaluate_commit_ci_health(
+            &runs,
+            &status_res,
+            git_ref,
+            required_checks,
+        ))
     }
 
     /// A plain-text download behind a redirect (`/actions/jobs/{id}/logs` answers 302 to a
@@ -849,6 +751,135 @@ impl GhConn {
         let tail = &buf[buf.len().saturating_sub(max)..];
         Ok(String::from_utf8_lossy(tail).into_owned())
     }
+}
+
+pub(crate) fn evaluate_commit_ci_health(
+    runs: &[Value],
+    status_res: &Value,
+    git_ref: &str,
+    required_checks: &std::collections::BTreeSet<String>,
+) -> (String, bool, Option<String>, String) {
+    use std::collections::BTreeMap;
+
+    // Latest status per check name: `(check_id, state: ok|pending|fail|non_passing, passing_for_required)`.
+    let mut by_name: BTreeMap<String, (i64, &'static str, bool)> = BTreeMap::new();
+    for r in runs {
+        let Some(name) = r["name"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let id = r["id"].as_i64().unwrap_or(0);
+        let status = r["status"].as_str().unwrap_or("queued");
+        let parsed = crate::sync::CheckConclusion::parse(r["conclusion"].as_str());
+        let (st, passing) = if status != "completed" || parsed.is_none() {
+            ("pending", false)
+        } else if parsed.is_some_and(crate::sync::CheckConclusion::is_failure) {
+            ("fail", false)
+        } else if parsed.is_some_and(crate::sync::CheckConclusion::is_passing) {
+            ("ok", true)
+        } else {
+            ("non_passing", false)
+        };
+        match by_name.get(name) {
+            Some((prev_id, _, _)) if *prev_id > id => {}
+            _ => {
+                by_name.insert(name.to_string(), (id, st, passing));
+            }
+        }
+    }
+    if let Some(arr) = status_res["statuses"].as_array() {
+        for s in arr {
+            let Some(ctx) = s["context"].as_str().filter(|c| !c.is_empty()) else {
+                continue;
+            };
+            let (st, passing) = match s["state"].as_str().unwrap_or("pending") {
+                "success" => ("ok", true),
+                "failure" | "error" => ("fail", false),
+                _ => ("pending", false),
+            };
+            by_name
+                .entry(ctx.to_string())
+                .and_modify(|e| {
+                    if st == "fail" || (st == "pending" && e.1 == "ok") {
+                        e.1 = st;
+                    }
+                    if !passing {
+                        e.2 = false;
+                    }
+                })
+                .or_insert((i64::MAX, st, passing));
+        }
+    }
+
+    let req_issues: Vec<String> = required_checks
+        .iter()
+        .filter_map(|req_name| match by_name.get(req_name.as_str()) {
+            None => Some(format!("required check `{req_name}` has not reported yet")),
+            Some((_, "pending", _)) => {
+                Some(format!("required check `{req_name}` is still pending"))
+            }
+            Some((_, "fail", _)) => Some(format!("required check `{req_name}` failed")),
+            Some((_, _, false)) => Some(format!("required check `{req_name}` did not pass")),
+            Some((_, _, true)) => None,
+        })
+        .collect();
+    let req_detail = (!req_issues.is_empty()).then(|| req_issues.join("; "));
+
+    if by_name.is_empty() {
+        return (
+            "none".into(),
+            false,
+            req_detail,
+            format!("no CI checks reported on `{git_ref}` (fail-closed)"),
+        );
+    }
+    let fails: Vec<&str> = by_name
+        .iter()
+        .filter_map(|(n, (_, st, _))| (*st == "fail").then_some(n.as_str()))
+        .collect();
+    let pendings: Vec<&str> = by_name
+        .iter()
+        .filter_map(|(n, (_, st, _))| (*st == "pending").then_some(n.as_str()))
+        .collect();
+    let non_passing: Vec<&str> = by_name
+        .iter()
+        .filter_map(|(n, (_, st, _))| (*st == "non_passing").then_some(n.as_str()))
+        .collect();
+    let passing_count = by_name
+        .values()
+        .filter(|(_, st, passing)| *st == "ok" && *passing)
+        .count();
+
+    if !fails.is_empty() {
+        let detail = format!("failing checks: {}", fails.join(", "));
+        return (
+            "failed".into(),
+            false,
+            req_detail.or_else(|| Some(detail.clone())),
+            detail,
+        );
+    }
+    if !pendings.is_empty() {
+        let detail = format!("pending checks: {}", pendings.join(", "));
+        return ("pending".into(), false, req_detail, detail);
+    }
+    if !non_passing.is_empty() || passing_count == 0 {
+        let detail = if !non_passing.is_empty() {
+            format!(
+                "non-passing checks (cancelled/stale): {}",
+                non_passing.join(", ")
+            )
+        } else {
+            format!("no passing CI checks on `{git_ref}` (fail-closed)")
+        };
+        return ("none".into(), false, req_detail, detail);
+    }
+    let healthy = req_detail.is_none();
+    let detail = if let Some(ref d) = req_detail {
+        d.clone()
+    } else {
+        format!("{passing_count} CI check(s) passed")
+    };
+    ("passed".into(), healthy, req_detail, detail)
 }
 
 #[cfg(test)]
@@ -942,5 +973,41 @@ mod tests {
             ProviderError::from(want),
             ProviderError::Config(_)
         ));
+    }
+
+    #[test]
+    fn commit_ci_health_fails_closed_on_cancelled_stale_null_and_unknown_conclusions() {
+        use serde_json::json;
+
+        let empty_status = json!({ "statuses": [] });
+        let no_req = std::collections::BTreeSet::new();
+
+        for bad_conclusion in ["cancelled", "stale", "unexpected_value"] {
+            let runs = vec![
+                json!({ "id": 1, "name": "ci", "status": "completed", "conclusion": "success" }),
+                json!({ "id": 2, "name": "extra", "status": "completed", "conclusion": bad_conclusion }),
+            ];
+            let (state, healthy, _, detail) =
+                evaluate_commit_ci_health(&runs, &empty_status, "sha1", &no_req);
+            assert_ne!(state, "passed", "{bad_conclusion}: {detail}");
+            assert!(!healthy, "{bad_conclusion}: {detail}");
+        }
+
+        // Completed with null/missing conclusion is treated as pending (fail-closed).
+        let null_runs =
+            vec![json!({ "id": 1, "name": "ci", "status": "completed", "conclusion": null })];
+        let (state, healthy, _, _) =
+            evaluate_commit_ci_health(&null_runs, &empty_status, "sha1", &no_req);
+        assert_eq!(state, "pending");
+        assert!(!healthy);
+
+        // Passing check without non-passing peers returns passed + healthy.
+        let ok_runs =
+            vec![json!({ "id": 1, "name": "ci", "status": "completed", "conclusion": "success" })];
+        let (state, healthy, req_detail, _) =
+            evaluate_commit_ci_health(&ok_runs, &empty_status, "sha1", &no_req);
+        assert_eq!(state, "passed");
+        assert!(healthy);
+        assert_eq!(req_detail, None);
     }
 }

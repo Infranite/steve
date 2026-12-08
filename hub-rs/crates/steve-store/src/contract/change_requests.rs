@@ -59,6 +59,7 @@ pub enum HeadClaimOutcome {
     Claimed,
     AlreadyReviewed,
     InFlight,
+    Terminal,
 }
 
 impl HeadClaimOutcome {
@@ -67,7 +68,26 @@ impl HeadClaimOutcome {
             Self::Claimed => "claimed",
             Self::AlreadyReviewed => "already_reviewed",
             Self::InFlight => "in_flight",
+            Self::Terminal => "terminal",
         }
+    }
+}
+
+pub const fn is_terminal_stage(stage: ChangeRequestStage) -> bool {
+    matches!(
+        stage,
+        ChangeRequestStage::Merged | ChangeRequestStage::Closed
+    )
+}
+
+fn emit_cr_event(w: &mut W<'_>, ws: &str, platform: &str, cr_id: &str) {
+    if platform == "github" {
+        w.emit(steve_types::DomainEvent::from(
+            steve_types::IntegrationsEvent::Gh {
+                id: cr_id.to_owned(),
+                ws: ws.into(),
+            },
+        ));
     }
 }
 
@@ -284,9 +304,14 @@ impl ChangeRequests<'_, W<'_>> {
                         0_i64.into(),
                         now.into(),
                     ])
-                    .on_conflict(OnConflict::column("cr_id").do_nothing().to_owned()),
+                    .on_conflict(
+                        OnConflict::columns(["workspace_id", "cr_id"])
+                            .do_nothing()
+                            .to_owned(),
+                    ),
             )?;
             if inserted == 1 {
+                emit_cr_event(self.0, ws, platform, cr_id);
                 Self::record_claim_metric(platform, HeadClaimOutcome::Claimed);
                 return Ok(HeadClaimOutcome::Claimed);
             }
@@ -295,6 +320,10 @@ impl ChangeRequests<'_, W<'_>> {
         let Some(cur) = self.get(ws, cr_id)? else {
             return Err(StoreError::NotFound("change_request_state_not_found"));
         };
+        if is_terminal_stage(cur.stage) {
+            Self::record_claim_metric(platform, HeadClaimOutcome::Terminal);
+            return Ok(HeadClaimOutcome::Terminal);
+        }
         if cur.reviewed_head_sha.as_deref() == Some(head_sha) {
             Self::record_claim_metric(platform, HeadClaimOutcome::AlreadyReviewed);
             return Ok(HeadClaimOutcome::AlreadyReviewed);
@@ -318,6 +347,8 @@ impl ChangeRequests<'_, W<'_>> {
                 .value("updated", now)
                 .and_where(Expr::col("workspace_id").eq(ws))
                 .and_where(Expr::col("cr_id").eq(cr_id))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Merged.as_str()))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Closed.as_str()))
                 .and_where(
                     Expr::col("reviewed_head_sha")
                         .is_null()
@@ -330,10 +361,12 @@ impl ChangeRequests<'_, W<'_>> {
                 ),
         )?;
         if updated == 1 {
+            emit_cr_event(self.0, ws, platform, cr_id);
             Self::record_claim_metric(platform, HeadClaimOutcome::Claimed);
             return Ok(HeadClaimOutcome::Claimed);
         }
         let outcome = match self.get(ws, cr_id)? {
+            Some(ref after) if is_terminal_stage(after.stage) => HeadClaimOutcome::Terminal,
             Some(ref after) if after.reviewed_head_sha.as_deref() == Some(head_sha) => {
                 HeadClaimOutcome::AlreadyReviewed
             }
@@ -343,20 +376,27 @@ impl ChangeRequests<'_, W<'_>> {
         Ok(outcome)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn mark_review_started(
         &mut self,
         ws: &str,
         cr_id: &str,
+        expected_head_sha: &str,
         review_item_id: &str,
         reviewer_bot_id: &str,
         origin_item_id: Option<&str>,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(cur) = self.get(ws, cr_id)? else {
             return Err(StoreError::NotFound("change_request_state_not_found"));
         };
+        if is_terminal_stage(cur.stage)
+            || cur.in_flight_head_sha.as_deref() != Some(expected_head_sha)
+        {
+            return Ok(false);
+        }
         let origin = origin_item_id.map(str::to_string).or(cur.origin_item_id);
-        self.0.exec(
+        let updated = self.0.exec(
             Query::update()
                 .table("change_request_states")
                 .value("stage", ChangeRequestStage::Reviewing.as_str())
@@ -366,9 +406,16 @@ impl ChangeRequests<'_, W<'_>> {
                 .value("last_error", Option::<String>::None)
                 .value("updated", now)
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("cr_id").eq(cr_id)),
+                .and_where(Expr::col("cr_id").eq(cr_id))
+                .and_where(Expr::col("in_flight_head_sha").eq(expected_head_sha))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Merged.as_str()))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Closed.as_str())),
         )?;
-        Ok(())
+        if updated == 1 {
+            emit_cr_event(self.0, ws, &cur.platform, cr_id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn mark_head_reviewed(
@@ -378,9 +425,18 @@ impl ChangeRequests<'_, W<'_>> {
         head_sha: &str,
         verdict: &ReviewVerdict,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let Some(cur) = self.get(ws, cr_id)? else {
+            return Ok(false);
+        };
+        if is_terminal_stage(cur.stage)
+            || cur.head_sha != head_sha
+            || cur.in_flight_head_sha.as_deref() != Some(head_sha)
+        {
+            return Ok(false);
+        }
         let verdict_json = serde_json::to_string(verdict)?;
-        self.0.exec(
+        let updated = self.0.exec(
             Query::update()
                 .table("change_request_states")
                 .value("reviewed_head_sha", Some(head_sha.to_string()))
@@ -388,9 +444,17 @@ impl ChangeRequests<'_, W<'_>> {
                 .value("last_verdict", Some(verdict_json))
                 .value("updated", now)
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("cr_id").eq(cr_id)),
+                .and_where(Expr::col("cr_id").eq(cr_id))
+                .and_where(Expr::col("head_sha").eq(head_sha))
+                .and_where(Expr::col("in_flight_head_sha").eq(head_sha))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Merged.as_str()))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Closed.as_str())),
         )?;
-        Ok(())
+        if updated == 1 {
+            emit_cr_event(self.0, ws, &cur.platform, cr_id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn release_in_flight(
@@ -401,26 +465,31 @@ impl ChangeRequests<'_, W<'_>> {
         stage: ChangeRequestStage,
         last_error: Option<&str>,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(cur) = self.get(ws, cr_id)? else {
-            return Ok(());
+            return Ok(false);
         };
-        let next_in_flight = if cur.in_flight_head_sha.as_deref() == Some(head_sha) {
-            None
-        } else {
-            cur.in_flight_head_sha
-        };
-        self.0.exec(
+        if is_terminal_stage(cur.stage) || cur.in_flight_head_sha.as_deref() != Some(head_sha) {
+            return Ok(false);
+        }
+        let updated = self.0.exec(
             Query::update()
                 .table("change_request_states")
                 .value("stage", stage.as_str())
-                .value("in_flight_head_sha", next_in_flight)
+                .value("in_flight_head_sha", Option::<String>::None)
                 .value("last_error", last_error.map(str::to_string))
                 .value("updated", now)
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("cr_id").eq(cr_id)),
+                .and_where(Expr::col("cr_id").eq(cr_id))
+                .and_where(Expr::col("in_flight_head_sha").eq(head_sha))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Merged.as_str()))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Closed.as_str())),
         )?;
-        Ok(())
+        if updated == 1 {
+            emit_cr_event(self.0, ws, &cur.platform, cr_id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Resets pipeline stage to [`ChangeRequestStage::WaitingCi`] when a new head commit arrives.
@@ -465,9 +534,14 @@ impl ChangeRequests<'_, W<'_>> {
                         0_i64.into(),
                         now.into(),
                     ])
-                    .on_conflict(OnConflict::column("cr_id").do_nothing().to_owned()),
+                    .on_conflict(
+                        OnConflict::columns(["workspace_id", "cr_id"])
+                            .do_nothing()
+                            .to_owned(),
+                    ),
             )?;
             if inserted == 1 {
+                emit_cr_event(self.0, ws, platform, cr_id);
                 return Ok(true);
             }
         }
@@ -475,7 +549,7 @@ impl ChangeRequests<'_, W<'_>> {
         let Some(cur) = self.get(ws, cr_id)? else {
             return Err(StoreError::NotFound("change_request_state_not_found"));
         };
-        if cur.head_sha == new_head_sha {
+        if cur.head_sha == new_head_sha || is_terminal_stage(cur.stage) {
             return Ok(false);
         }
         let origin = origin_item_id.map(str::to_string).or(cur.origin_item_id);
@@ -493,11 +567,18 @@ impl ChangeRequests<'_, W<'_>> {
                 .value("updated", now)
                 .and_where(Expr::col("workspace_id").eq(ws))
                 .and_where(Expr::col("cr_id").eq(cr_id))
-                .and_where(Expr::col("head_sha").ne(new_head_sha)),
+                .and_where(Expr::col("head_sha").ne(new_head_sha))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Merged.as_str()))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Closed.as_str())),
         )?;
-        Ok(updated == 1)
+        if updated == 1 {
+            emit_cr_event(self.0, ws, &cur.platform, cr_id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_waiting_ci(
         &mut self,
         ws: &str,
@@ -510,18 +591,23 @@ impl ChangeRequests<'_, W<'_>> {
         now: i64,
     ) -> Result<()> {
         if let Some(cur) = self.get(ws, cr_id)? {
-            if cur.stage == ChangeRequestStage::Closed || cur.stage == ChangeRequestStage::Merged {
+            if is_terminal_stage(cur.stage) {
                 return Ok(());
             }
             let origin = origin_item_id.map(str::to_string).or(cur.origin_item_id);
-            self.0.exec(
+            let updated = self.0.exec(
                 Query::update()
                     .table("change_request_states")
                     .value("origin_item_id", origin)
                     .value("updated", now)
                     .and_where(Expr::col("workspace_id").eq(ws))
-                    .and_where(Expr::col("cr_id").eq(cr_id)),
+                    .and_where(Expr::col("cr_id").eq(cr_id))
+                    .and_where(Expr::col("stage").ne(ChangeRequestStage::Merged.as_str()))
+                    .and_where(Expr::col("stage").ne(ChangeRequestStage::Closed.as_str())),
             )?;
+            if updated == 1 {
+                emit_cr_event(self.0, ws, &cur.platform, cr_id);
+            }
             return Ok(());
         }
         let _ = self.reset_for_new_head(
@@ -540,6 +626,14 @@ impl ChangeRequests<'_, W<'_>> {
     /// Resets an escalated/errored CR back to `waiting_ci` so the next green CI pass (or poll)
     /// can trigger a fresh bounded review cycle.
     pub fn reset_to_waiting_ci(&mut self, ws: &str, cr_id: &str, now: i64) -> Result<()> {
+        let Some(cur) = self.get(ws, cr_id)? else {
+            return Err(StoreError::NotFound("change_request_state_not_found"));
+        };
+        if is_terminal_stage(cur.stage) {
+            return Err(StoreError::Conflict(
+                "change request already merged or closed".into(),
+            ));
+        }
         let n = self.0.exec(
             Query::update()
                 .table("change_request_states")
@@ -551,46 +645,77 @@ impl ChangeRequests<'_, W<'_>> {
                 .value("last_error", Option::<String>::None)
                 .value("updated", now)
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("cr_id").eq(cr_id)),
+                .and_where(Expr::col("cr_id").eq(cr_id))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Merged.as_str()))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Closed.as_str())),
         )?;
         if n == 0 {
-            return Err(StoreError::NotFound("change_request_state_not_found"));
+            return Err(StoreError::Conflict(
+                "change request became terminal before reset".into(),
+            ));
         }
+        emit_cr_event(self.0, ws, &cur.platform, cr_id);
         Ok(())
     }
 
-    pub fn increment_rework_round(&mut self, ws: &str, cr_id: &str, now: i64) -> Result<u32> {
-        let cur = self
-            .get(ws, cr_id)?
-            .ok_or(StoreError::NotFound("change_request_state_not_found"))?;
+    pub fn increment_rework_round_if_head(
+        &mut self,
+        ws: &str,
+        cr_id: &str,
+        expected_head_sha: &str,
+        now: i64,
+    ) -> Result<Option<u32>> {
+        let Some(cur) = self.get(ws, cr_id)? else {
+            return Ok(None);
+        };
+        if is_terminal_stage(cur.stage) || cur.head_sha != expected_head_sha {
+            return Ok(None);
+        }
         let next = cur.rework_rounds.saturating_add(1);
-        self.0.exec(
+        let updated = self.0.exec(
             Query::update()
                 .table("change_request_states")
                 .value("rework_rounds", i64::from(next))
                 .value("updated", now)
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("cr_id").eq(cr_id)),
+                .and_where(Expr::col("cr_id").eq(cr_id))
+                .and_where(Expr::col("head_sha").eq(expected_head_sha))
+                .and_where(Expr::col("rework_rounds").eq(i64::from(cur.rework_rounds)))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Merged.as_str()))
+                .and_where(Expr::col("stage").ne(ChangeRequestStage::Closed.as_str())),
         )?;
-        Ok(next)
+        if updated == 1 {
+            emit_cr_event(self.0, ws, &cur.platform, cr_id);
+            return Ok(Some(next));
+        }
+        Ok(None)
     }
 
-    pub fn set_stage(
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_stage_if_head(
         &mut self,
         ws: &str,
         cr_id: &str,
+        expected_head_sha: &str,
         stage: ChangeRequestStage,
         active_rework_item_id: Option<Option<&str>>,
         last_error: Option<Option<&str>>,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let Some(cur) = self.get(ws, cr_id)? else {
+            return Ok(false);
+        };
+        if is_terminal_stage(cur.stage) || cur.head_sha != expected_head_sha {
+            return Ok(false);
+        }
         let mut q = Query::update();
         q.table("change_request_states")
             .value("stage", stage.as_str())
             .value("updated", now);
         if matches!(
             stage,
-            ChangeRequestStage::UpdatingBranch
+            ChangeRequestStage::WaitingCi
+                | ChangeRequestStage::UpdatingBranch
                 | ChangeRequestStage::Merged
                 | ChangeRequestStage::Closed
         ) {
@@ -603,9 +728,48 @@ impl ChangeRequests<'_, W<'_>> {
             q.value("last_error", err.map(str::to_string));
         }
         q.and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("cr_id").eq(cr_id));
-        self.0.exec(&q)?;
-        Ok(())
+            .and_where(Expr::col("cr_id").eq(cr_id))
+            .and_where(Expr::col("head_sha").eq(expected_head_sha))
+            .and_where(Expr::col("stage").ne(ChangeRequestStage::Merged.as_str()))
+            .and_where(Expr::col("stage").ne(ChangeRequestStage::Closed.as_str()));
+        let updated = self.0.exec(&q)?;
+        if updated == 1 {
+            emit_cr_event(self.0, ws, &cur.platform, cr_id);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn mark_terminal(
+        &mut self,
+        ws: &str,
+        cr_id: &str,
+        stage: ChangeRequestStage,
+        now: i64,
+    ) -> Result<bool> {
+        if !is_terminal_stage(stage) {
+            return Err(StoreError::Conflict(
+                "mark_terminal requires Merged or Closed stage".into(),
+            ));
+        }
+        let Some(cur) = self.get(ws, cr_id)? else {
+            return Ok(false);
+        };
+        let updated = self.0.exec(
+            Query::update()
+                .table("change_request_states")
+                .value("stage", stage.as_str())
+                .value("in_flight_head_sha", Option::<String>::None)
+                .value("active_rework_item_id", Option::<String>::None)
+                .value("updated", now)
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("cr_id").eq(cr_id)),
+        )?;
+        if updated == 1 {
+            emit_cr_event(self.0, ws, &cur.platform, cr_id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -694,6 +858,22 @@ mod tests {
                 HeadClaimOutcome::InFlight
             );
 
+            assert!(
+                cr.mark_review_started("default", "cr_1", "sha_a", "ST-rev", "bot_rev", None, 101)?
+            );
+            assert!(!cr.mark_review_started(
+                "default",
+                "cr_1",
+                "sha_stale",
+                "ST-rev2",
+                "bot_rev",
+                None,
+                101
+            )?);
+            assert!(cr.is_review_item("default", "ST-rev")?);
+            assert!(!cr.is_review_item("default", "ST-1")?);
+            assert!(!cr.is_review_item("other_ws", "ST-rev")?);
+
             let verdict = ReviewVerdict {
                 head_sha: "sha_a".into(),
                 summary: "needs rework".into(),
@@ -702,7 +882,8 @@ mod tests {
                 ui_checked: false,
                 reproduced_checks: vec![],
             };
-            cr.mark_head_reviewed("default", "cr_1", "sha_a", &verdict, 102)?;
+            assert!(!cr.mark_head_reviewed("default", "cr_1", "sha_stale", &verdict, 102)?);
+            assert!(cr.mark_head_reviewed("default", "cr_1", "sha_a", &verdict, 102)?);
             assert_eq!(
                 cr.claim_head_for_review(
                     "default",
@@ -717,12 +898,13 @@ mod tests {
                 HeadClaimOutcome::AlreadyReviewed
             );
 
-            cr.mark_review_started("default", "cr_1", "ST-rev", "bot_rev", None, 103)?;
-            assert!(cr.is_review_item("default", "ST-rev")?);
-            assert!(!cr.is_review_item("default", "ST-1")?);
-            assert!(!cr.is_review_item("other_ws", "ST-rev")?);
-
-            let round = cr.increment_rework_round("default", "cr_1", 104)?;
+            assert_eq!(
+                cr.increment_rework_round_if_head("default", "cr_1", "sha_stale", 104)?,
+                None
+            );
+            let round = cr
+                .increment_rework_round_if_head("default", "cr_1", "sha_a", 104)?
+                .unwrap();
             assert_eq!(round, 1);
 
             assert!(cr.reset_for_new_head(
@@ -740,6 +922,28 @@ mod tests {
                 )?,
                 HeadClaimOutcome::Claimed
             );
+            // Stale head release/stage mutation must be rejected without touching state.
+            assert!(!cr.release_in_flight(
+                "default",
+                "cr_1",
+                "sha_a",
+                ChangeRequestStage::Escalated,
+                Some("stale"),
+                106,
+            )?);
+            assert!(!cr.set_stage_if_head(
+                "default",
+                "cr_1",
+                "sha_a",
+                ChangeRequestStage::Escalated,
+                None,
+                Some(Some("stale")),
+                106,
+            )?);
+            let still_reviewing = cr.get("default", "cr_1")?.unwrap();
+            assert_eq!(still_reviewing.stage, ChangeRequestStage::Reviewing);
+            assert_eq!(still_reviewing.last_error, None);
+            assert_eq!(still_reviewing.in_flight_head_sha.as_deref(), Some("sha_b"));
 
             cr.append_timeline(
                 "default",
@@ -763,6 +967,74 @@ mod tests {
             assert_eq!(reset.rework_rounds, 0);
             assert_eq!(reset.reviewed_head_sha, None);
             assert_eq!(reset.in_flight_head_sha, None);
+
+            // Terminal PRs refuse non-terminal transitions and head claims.
+            assert!(cr.mark_terminal("default", "cr_1", ChangeRequestStage::Merged, 109)?);
+            assert_eq!(
+                cr.claim_head_for_review(
+                    "default", "github", "repo_1", "cr_1", 10, "sha_c", None, 110,
+                )?,
+                HeadClaimOutcome::Terminal
+            );
+            assert!(!cr.reset_for_new_head(
+                "default", "github", "repo_1", "cr_1", 10, "sha_c", None, 111,
+            )?);
+            assert!(!cr.set_stage_if_head(
+                "default",
+                "cr_1",
+                "sha_b",
+                ChangeRequestStage::WaitingCi,
+                None,
+                None,
+                112,
+            )?);
+            assert!(cr.reset_to_waiting_ci("default", "cr_1", 113).is_err());
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn composite_pk_isolates_cr_state_across_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().join("steve_ws.db"), crate::NoPublisher).unwrap();
+        s.write(|w| {
+            w.exec(
+                Query::insert()
+                    .into_table("workspaces")
+                    .columns(["id", "name", "created"])
+                    .values_panic(["ws_b".into(), "WS B".into(), 1_i64.into()])
+                    .on_conflict(OnConflict::columns(["id"]).do_nothing().to_owned()),
+            )?;
+            let mut cr = ChangeRequests(w);
+            assert_eq!(
+                cr.claim_head_for_review(
+                    "default",
+                    "github",
+                    "repo_1",
+                    "cr_shared",
+                    7,
+                    "sha_1",
+                    None,
+                    10,
+                )?,
+                HeadClaimOutcome::Claimed
+            );
+            assert_eq!(
+                cr.claim_head_for_review(
+                    "ws_b",
+                    "github",
+                    "repo_1",
+                    "cr_shared",
+                    7,
+                    "sha_2",
+                    None,
+                    11,
+                )?,
+                HeadClaimOutcome::Claimed
+            );
+            assert_eq!(cr.get("default", "cr_shared")?.unwrap().head_sha, "sha_1");
+            assert_eq!(cr.get("ws_b", "cr_shared")?.unwrap().head_sha, "sha_2");
             Ok::<_, StoreError>(())
         })
         .unwrap();

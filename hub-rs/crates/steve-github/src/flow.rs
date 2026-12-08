@@ -1333,7 +1333,7 @@ mod tests {
 
     async fn wait_signal_settled(
         env: &TestEnv,
-        flow: &FlowCx,
+        flow: &std::sync::Arc<FlowCx>,
         event_id: &str,
     ) -> steve_store::SignalRow {
         let viewer = steve_store::base::Viewer::bare(WS, "me");

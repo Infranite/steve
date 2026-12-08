@@ -1,4 +1,5 @@
 import { getItems, useDeviceInventory, useHubEvents, useShellStore } from "@/store"
+import { excludeFoldedDigestChildren } from "@/items-hierarchy"
 import { useViewKinds } from "@/data/sync"
 /* 工作空间与项目：工作空间是数据边界，切换后所有页面只显示这个空间的内容；一个工作空间管理多个项目，每个项目一个独立目录 */
 import { api, type CloneProgress, type RBrowse, type RNode, type RProject } from "@/api"
@@ -62,7 +63,7 @@ export function ProjectsView() {
   useShellStore()
   useViewKinds(["item", "session", "decision"])
   const t = useT()
-  const ps = st.projects, running = (id: string) => getItems().filter((i) => i.project === id && ["run", "wait", "block"].includes(itemDisplayStatus(i)) && !i.arch).length
+  const ps = st.projects, running = (id: string) => excludeFoldedDigestChildren(getItems()).filter((i) => i.project === id && ["run", "wait", "block"].includes(itemDisplayStatus(i)) && !i.arch).length
   return (
     <Page title={t("pages:projects.title")} sub={t("pages:projects.sub", { space: st.workspace?.name })} max={720}
       actions={<Button size="sm" onClick={() => openSheet("newProject")} data-new-project><PlusIcon />{t("pages:projects.newProject")}</Button>}>
@@ -92,7 +93,7 @@ const RECENT = 6
 const RANK: Partial<Record<Item["st"], number>> = { wait: 0, prop: 0, fail: 1, block: 1, pause: 2 }
 /** a project's items for its page: the open ones in that order, then the latest finished up to six in all */
 export function projectItems(project: string, items: Item[]) {
-  const mine = items.filter((i) => i.project === project && !i.arch)
+  const mine = excludeFoldedDigestChildren(items).filter((i) => i.project === project && !i.arch)
   const open = mine.filter((i) => !closedSt(i.st)).map((i) => ({ i, r: RANK[itemDisplayStatus(i)] ?? 3 })).sort((a, b) => a.r - b.r || b.i.updated - a.i.updated)
   const closed = mine.filter((i) => closedSt(i.st)).sort((a, b) => b.updated - a.updated)
   return { open: open.length, yours: open.filter((x) => x.r === 0).length, list: [...open.map((x) => x.i), ...closed.slice(0, Math.max(0, RECENT - open.length))] }
@@ -250,7 +251,9 @@ function Where({ p, gh, ghError, onSettings }: Parts & { onSettings: () => void 
 function PreMergeChecksEditor({ p }: { p: RProject }) {
   const t = useT()
   const rules = p.pre_merge_checks ?? []
+  const canEdit = st.owner
   const [adding, setAdding] = useState(false)
+  const [saving, setSaving] = useState(false)
   const [kind, setKind] = useState<"monotonic_lock_file" | "review_requirement">("monotonic_lock_file")
   const [name, setName] = useState("")
   const [path, setPath] = useState("")
@@ -261,7 +264,8 @@ function PreMergeChecksEditor({ p }: { p: RProject }) {
   const resetForm = () => {
     setAdding(false); setName(""); setPath(""); setRegex(""); setGlobs(""); setInstruction(""); setErr("")
   }
-  const saveRule = () => {
+  const saveRule = async () => {
+    if (!canEdit || saving) return
     const ruleName = name.trim()
     if (!ruleName) { setErr(t("pages:projects.preMergeInvalid")); return }
     let rule: PreMergeCheckRule
@@ -275,8 +279,30 @@ function PreMergeChecksEditor({ p }: { p: RProject }) {
       const path_globs = globs.split(",").map((g) => g.trim()).filter(Boolean)
       rule = { kind: "review_requirement", name: ruleName, path_globs, instruction: ruleInstruction }
     }
-    patchProject(p.id, { pre_merge_checks: [...rules, rule] })
-    resetForm()
+    setSaving(true); setErr("")
+    try {
+      await api.patchProject(p.id, { pre_merge_checks: [...rules, rule] })
+      await refresh()
+      toast(t("common:state.saved"))
+      resetForm()
+    } catch (e) {
+      setErr(errMsg(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+  const removeRule = async (idx: number) => {
+    if (!canEdit || saving) return
+    setSaving(true); setErr("")
+    try {
+      await api.patchProject(p.id, { pre_merge_checks: rules.filter((_, j) => j !== idx) })
+      await refresh()
+      toast(t("common:state.saved"))
+    } catch (e) {
+      setErr(errMsg(e))
+    } finally {
+      setSaving(false)
+    }
   }
   return (
     <Section label={t("pages:projects.preMergeTitle")} note={t("pages:projects.preMergeSub")} data-proj-pre-merge>
@@ -298,17 +324,19 @@ function PreMergeChecksEditor({ p }: { p: RProject }) {
             <AffectButton
               size="sm"
               variant="ghost"
+              disabled={!canEdit || saving}
               aria-label={t("pages:projects.preMergeRemove")}
               data-proj-pre-merge-remove={idx}
-              onClick={() => patchProject(p.id, { pre_merge_checks: rules.filter((_, j) => j !== idx) })}
+              onClick={() => void removeRule(idx)}
             >
               {t("pages:projects.preMergeRemove")}
             </AffectButton>
           </Row>
         ))}
         <div className="px-3 py-2.5">
+          {!adding && err && <div role="alert" className="mb-2 type-footnote text-destructive">{err}</div>}
           {!adding ? (
-            <AffectButton size="sm" variant="ghost" icon={<PlusIcon className="size-3.5" />} onClick={() => setAdding(true)} data-proj-pre-merge-add-toggle>
+            <AffectButton size="sm" variant="ghost" disabled={!canEdit || saving} icon={<PlusIcon className="size-3.5" />} onClick={() => setAdding(true)} data-proj-pre-merge-add-toggle>
               {t("pages:projects.preMergeAdd")}
             </AffectButton>
           ) : (
@@ -371,10 +399,10 @@ function PreMergeChecksEditor({ p }: { p: RProject }) {
               )}
               {err && <div role="alert" className="type-footnote text-destructive">{err}</div>}
               <div className="flex flex-wrap gap-2">
-                <AffectButton size="sm" variant="primary" onClick={saveRule} data-proj-pre-merge-save>
+                <AffectButton size="sm" variant="primary" disabled={!canEdit || saving} onClick={() => void saveRule()} data-proj-pre-merge-save>
                   {t("common:action.save")}
                 </AffectButton>
-                <AffectButton size="sm" variant="ghost" onClick={resetForm}>
+                <AffectButton size="sm" variant="ghost" disabled={saving} onClick={resetForm}>
                   {t("common:action.cancel")}
                 </AffectButton>
               </div>
@@ -419,6 +447,7 @@ function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => v
               <AffectSelect
                 size="sm"
                 align="end"
+                disabled={!st.owner}
                 aria-label={t("pages:projects.reviewSkill")}
                 data-proj-review-skill=""
                 value={p.review_skill_id ?? "__none__"}
@@ -429,7 +458,7 @@ function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => v
           )}
         </Panel>
       </Section>
-      {p.kind === "git" && <PreMergeChecksEditor p={p} />}
+      {p.kind === "git" && <PreMergeChecksEditor key={`pre-merge:${p.id}`} p={p} />}
       {p.kind === "git" && <Section label="GitHub">
         {ghError ? <p role="alert" className="type-callout text-destructive">{ghError}</p> : gh ? <Panel><GitHubLine project={p.id} ov={gh} onOv={onGh} /></Panel> : <Loading />}
       </Section>}

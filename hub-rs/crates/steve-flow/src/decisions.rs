@@ -12,12 +12,13 @@ use steve_modules::decisions::{DecisionCx, DecisionHandler, DecisionOutcome, cho
 use steve_modules::{ApiError, ApiResult};
 use steve_store::base::ObjRef;
 use steve_store::base::links::{Links, NewLink};
-use steve_store::change_requests::ChangeRequests;
+use steve_store::change_requests::{ChangeRequests, is_terminal_stage};
 use steve_store::{Decision, DecisionRows, SignalRows, W};
 use steve_types::ChangeRequestStage;
 use tokio::sync::{Notify, mpsc};
 
 use crate::LateClock;
+use crate::adapter::RawEvent;
 
 use crate::engine::{self, GATE_YES};
 use crate::nodes::action::NOTIFY_OPTIONS;
@@ -151,7 +152,7 @@ pub(crate) async fn committed(cx: &FlowCx, decision_id: &str) -> bool {
 }
 
 /// Runs one follow-up after its decision committed.
-pub(crate) async fn followup(cx: &FlowCx, f: Followup) {
+pub(crate) async fn followup(cx: &Arc<FlowCx>, f: Followup) {
     match f {
         Followup::Resume { .. } => crate::budget::followup(cx, f).await,
         Followup::Drive {
@@ -178,7 +179,96 @@ pub(crate) async fn followup(cx: &FlowCx, f: Followup) {
                 tracing::warn!(event = %event_id, "转成事项 failed: {e}");
             }
         }
+        Followup::RetryChangeRequest {
+            ws,
+            platform,
+            repo_id,
+            cr_id,
+            number,
+            head_sha,
+            decision_id,
+        } => {
+            if !committed(cx, &decision_id).await {
+                return;
+            }
+            if let Err(e) = retry_change_request(
+                cx,
+                &ws,
+                &platform,
+                &repo_id,
+                &cr_id,
+                number,
+                &head_sha,
+                &decision_id,
+            )
+            .await
+            {
+                tracing::warn!(
+                    cr_id,
+                    head_sha,
+                    decision_id,
+                    "change_request retry followup failed: {e}"
+                );
+            }
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn retry_change_request(
+    cx: &Arc<FlowCx>,
+    ws: &str,
+    platform: &str,
+    repo_id: &str,
+    cr_id: &str,
+    number: i64,
+    head_sha: &str,
+    decision_id: &str,
+) -> FlowResult<()> {
+    let host = cx
+        .change_request_hosts
+        .get(platform)
+        .map_err(|e| ApiError::rule(e.to_string()))?;
+    let live = host
+        .get_live_cr(ws, cr_id)
+        .await
+        .map_err(|e| ApiError::rule(e.to_string()))?;
+    if live.state != "open" || live.merged || live.head_sha != head_sha {
+        return Ok(());
+    }
+    let linked = host
+        .find_linked_item(ws, cr_id)
+        .await
+        .map_err(|e| ApiError::rule(e.to_string()))?;
+    let mut ev = RawEvent::new(
+        crate::change_request::SOURCE,
+        crate::change_request::CHECKS_PASSED,
+        format!("cr_retry:{cr_id}:{head_sha}:{decision_id}"),
+        cx.now(),
+        format!("PR #{number} manual retry checks_passed"),
+    );
+    ev.also = vec![crate::change_request::CHECKS_PASSED.to_string()];
+    ev.thread_key = Some(format!("pr:{cr_id}"));
+    ev.group_key = Some(format!("repo:{repo_id}"));
+    ev.scope_ext_id = Some(live.repo_name.clone());
+    ev.payload = json!({
+        "platform": platform,
+        "cr_id": cr_id,
+        "repo_id": repo_id,
+        "repo_name": live.repo_name,
+        "number": live.number,
+        "title": live.title,
+        "url": live.url,
+        "head_sha": live.head_sha,
+        "head_branch": live.head_branch,
+        "base_branch": live.base_branch,
+        "default_branch": live.default_branch,
+        "is_draft": live.is_draft,
+        "ci_state": live.ci_state,
+        "origin_item_id": linked.map(|l| l.item_id),
+    });
+    crate::ingest::ingest(cx, ws, None, ev).await?;
+    Ok(())
 }
 
 /// “转成事项”: an item from the event's summary and text, linked `from` it and `raised_by` the
@@ -287,27 +377,56 @@ pub(crate) fn retry(tx: &mut W<'_>, run: &mut runs::RunRow) -> FlowResult<()> {
 
 /// Decision handler for escalated automated change-request reviews/merges (`subject_type =
 /// "change_request"`).
+fn parse_cr_subject(subject_id: &str) -> (&str, Option<&str>) {
+    // Subjects use either `<cr_id>:<sha>`, `<cr_id>:rework_limit:<sha>`, `<cr_id>:rework_limit`, or `<cr_id>`.
+    let mut parts = subject_id.split(':');
+    let cr_id = parts.next().unwrap_or(subject_id);
+    let expected_sha = match (parts.next(), parts.next()) {
+        (Some("rework_limit"), Some(sha)) if !sha.is_empty() => Some(sha),
+        (Some("rework_limit"), None) | (None, _) => None,
+        (Some(sha), None) if !sha.is_empty() => Some(sha),
+        _ => None,
+    };
+    (cr_id, expected_sha)
+}
+
 pub(crate) struct ChangeRequestDecisions {
     clock: Arc<LateClock>,
+    followups: mpsc::UnboundedSender<Followup>,
+    wake: Arc<Notify>,
 }
 
 impl ChangeRequestDecisions {
-    pub(crate) fn new(clock: Arc<LateClock>) -> Self {
-        Self { clock }
+    pub(crate) fn new(
+        clock: Arc<LateClock>,
+        followups: mpsc::UnboundedSender<Followup>,
+        wake: Arc<Notify>,
+    ) -> Self {
+        Self {
+            clock,
+            followups,
+            wake,
+        }
     }
 }
 
 impl DecisionHandler for ChangeRequestDecisions {
     fn resolve(&self, tx: &mut W<'_>, cx: &DecisionCx, d: &Decision) -> ApiResult<DecisionOutcome> {
-        // Escalation subjects encode `<cr_id>:<reason_or_sha>` for per-incident deduplication.
-        let cr_id = d
-            .subject_id
-            .rsplit_once(':')
-            .map_or(d.subject_id.as_str(), |(id, _)| id);
+        let (cr_id, expected_sha) = parse_cr_subject(&d.subject_id);
         let mut repo = ChangeRequests(tx);
         let row = repo
             .get(cx.ws, cr_id)?
             .ok_or_else(|| ApiError::not_found("change_request"))?;
+        if is_terminal_stage(row.stage) {
+            return Err(ApiError::conflict(
+                "change request already merged or closed",
+            ));
+        }
+        if expected_sha.is_some_and(|sha| sha != row.head_sha) {
+            return Err(ApiError::conflict(
+                "change request moved to a newer commit head",
+            ));
+        }
         let now = self.clock.now();
         match cx.choice {
             "retry" => {
@@ -319,10 +438,20 @@ impl DecisionHandler for ChangeRequestDecisions {
                     "manual_retry",
                     "Owner requested retry of automated PR review pipeline",
                     &json!({ "decision_id": d.id, "actor": cx.actor, "note": cx.text }),
-                    row.in_flight_head_sha.as_deref(),
+                    Some(row.head_sha.as_str()),
                     cx.actor,
                     now,
                 )?;
+                let _ = self.followups.send(Followup::RetryChangeRequest {
+                    ws: cx.ws.to_string(),
+                    platform: row.platform,
+                    repo_id: row.repo_id,
+                    cr_id: cr_id.to_string(),
+                    number: row.number,
+                    head_sha: row.head_sha,
+                    decision_id: d.id.clone(),
+                });
+                self.wake.notify_one();
                 metrics::counter!(
                     "steve_change_request_actions_total",
                     "action" => "decision",
@@ -338,7 +467,7 @@ impl DecisionHandler for ChangeRequestDecisions {
                     "decision_resolved",
                     &format!("Owner resolved escalation with choice `{}`", cx.choice),
                     &json!({ "decision_id": d.id, "choice": cx.choice, "actor": cx.actor, "note": cx.text }),
-                    row.in_flight_head_sha.as_deref(),
+                    Some(row.head_sha.as_str()),
                     cx.actor,
                     now,
                 )?;

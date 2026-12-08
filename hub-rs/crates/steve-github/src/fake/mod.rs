@@ -468,6 +468,8 @@ impl FakeGitHub {
                 base_ref,
                 base_sha,
                 user: user.into(),
+                author_association: "NONE".into(),
+                head_repo_id: None,
                 mergeable_state: "clean".into(),
                 merge_commit_sha: None,
                 created: t,
@@ -477,6 +479,45 @@ impl FakeGitHub {
             });
             Some(number)
         })
+    }
+
+    /// Opens a fork PR (`head.repo.id != base.repo.id`) authored by `user` with explicit association.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_fork_pr(
+        &self,
+        repo: &str,
+        head: &str,
+        head_sha: &str,
+        title: &str,
+        body: &str,
+        user: &str,
+        author_association: &str,
+    ) -> Option<u64> {
+        let number = self.open_pr(repo, head, head_sha, title, body, user)?;
+        self.with(|w| {
+            let fork_repo_id = w.id() + 90_000;
+            if let Some(p) = w
+                .pulls
+                .iter_mut()
+                .find(|p| p.repo == repo && p.number == number)
+            {
+                p.head_repo_id = Some(fork_repo_id);
+                p.author_association = author_association.to_string();
+            }
+        });
+        Some(number)
+    }
+
+    pub fn set_author_association(&self, repo: &str, number: u64, author_association: &str) {
+        self.with(|w| {
+            if let Some(p) = w
+                .pulls
+                .iter_mut()
+                .find(|p| p.repo == repo && p.number == number)
+            {
+                p.author_association = author_association.to_string();
+            }
+        });
     }
 
     pub fn set_compare(&self, repo: &str, base: &str, head: &str, comparison: Value) {

@@ -8,6 +8,53 @@ use serde::{Deserialize, Serialize};
 
 use super::error::ChangeRequestError;
 
+/// Host trust classification of a change request's author.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChangeRequestAuthorAssociation {
+    Owner,
+    Member,
+    Collaborator,
+    Contributor,
+    FirstTimer,
+    FirstTimeContributor,
+    Mannequin,
+    #[default]
+    None,
+}
+
+impl ChangeRequestAuthorAssociation {
+    /// Parses a hosting-platform `author_association` string; unknown values fail closed to `None`.
+    pub fn parse_github(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_uppercase).as_deref() {
+            Some("OWNER") => Self::Owner,
+            Some("MEMBER") => Self::Member,
+            Some("COLLABORATOR") => Self::Collaborator,
+            Some("CONTRIBUTOR") => Self::Contributor,
+            Some("FIRST_TIMER") => Self::FirstTimer,
+            Some("FIRST_TIME_CONTRIBUTOR") => Self::FirstTimeContributor,
+            Some("MANNEQUIN") => Self::Mannequin,
+            _ => Self::None,
+        }
+    }
+
+    pub fn is_maintainer(self) -> bool {
+        matches!(self, Self::Owner | Self::Member | Self::Collaborator)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Member => "member",
+            Self::Collaborator => "collaborator",
+            Self::Contributor => "contributor",
+            Self::FirstTimer => "first_timer",
+            Self::FirstTimeContributor => "first_time_contributor",
+            Self::Mannequin => "mannequin",
+            Self::None => "none",
+        }
+    }
+}
+
 /// Per-repository configuration for automated review & merge.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RepoReviewConfig {
@@ -17,6 +64,7 @@ pub struct RepoReviewConfig {
     pub reviewer_bot_id: Option<String>,
     pub project_id: Option<String>,
     pub default_branch: String,
+    pub allow_external_pr_review: bool,
 }
 
 /// Live metadata of a change request fetched directly from the hosting platform.
@@ -41,6 +89,9 @@ pub struct LiveChangeRequest {
     /// `None` = passed or not applicable; `Some(reason)` = specific failing/pending check detail.
     pub required_check_detail: Option<String>,
     pub project_id: Option<String>,
+    pub is_fork: bool,
+    pub author_login: Option<String>,
+    pub author_association: ChangeRequestAuthorAssociation,
 }
 
 /// Health of required CI checks on the target branch (e.g. `main`).
@@ -124,6 +175,18 @@ pub struct LinkedItemInfo {
     pub bot_id: Option<String>,
     pub harness: Option<String>,
     pub project_id: Option<String>,
+    pub link_source: Option<String>,
+}
+
+impl LinkedItemInfo {
+    /// Only explicit links (`steve`, `rework`, `branch`, `manual`) authorize automated
+    /// review/rework; untrusted free-text PR body `ref` links or unknown sources fail closed.
+    pub fn is_trusted_for_automation(&self) -> bool {
+        matches!(
+            self.link_source.as_deref(),
+            Some("steve" | "rework" | "branch" | "manual")
+        )
+    }
 }
 
 /// Hosting-platform capability contract implemented by plugins such as `steve-github`.

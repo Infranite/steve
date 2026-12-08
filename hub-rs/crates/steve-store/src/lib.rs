@@ -30,6 +30,8 @@ pub mod compact;
 mod contract;
 pub use contract::approval;
 pub use contract::audit as audit_repo;
+pub use contract::auto_outputs;
+pub use contract::auto_outputs::{AutoOutputError, NewAutoOutput};
 pub use contract::backup_policy;
 pub use contract::change_requests;
 pub use contract::channel_feed;

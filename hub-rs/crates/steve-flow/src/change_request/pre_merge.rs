@@ -279,9 +279,8 @@ fn check_monotonic_lock_contents_with_siblings(
     }
 
     // Also check new additions strictly increase sequentially without gaps relative to base_max.
-    let mut expected = base_max + 1;
-    for n in &added {
-        if *n != expected {
+    for (expected, &n) in (base_max + 1..).zip(added.iter()) {
+        if n != expected {
             return PreMergeCheckResult {
                 name: name.to_string(),
                 passed: false,
@@ -291,17 +290,25 @@ fn check_monotonic_lock_contents_with_siblings(
                 blocking_rework: true,
             };
         }
-        expected += 1;
     }
 
-    // Fail closed if a changed file in the sibling directory matches `line_regex` without being
-    // listed in the LOCK file at head.
+    // Fail closed if a changed file in the sibling directory uses a numeric entry omitted from
+    // `head_map` (including when `line_regex` targets LOCK-line metadata and returns `None` on the
+    // bare sibling filename), or when LOCK added no entries while an unmatched sibling changed.
     for sibling in siblings {
         let filename = sibling.rsplit('/').next().unwrap_or(sibling);
-        if let Some(caps) = re.captures(filename)
-            && let Some(m) = caps.get(1)
-        {
-            match m.as_str().parse::<u64>() {
+        let captured = re
+            .captures(filename)
+            .and_then(|caps| caps.get(1))
+            .map(|m| m.as_str());
+        let leading_digits: String = filename
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let entry_str =
+            captured.or_else(|| (!leading_digits.is_empty()).then_some(leading_digits.as_str()));
+        if let Some(raw_num) = entry_str {
+            match raw_num.parse::<u64>() {
                 Ok(n) if head_map.contains_key(&n) => {}
                 Ok(n) => {
                     return PreMergeCheckResult {
@@ -322,6 +329,15 @@ fn check_monotonic_lock_contents_with_siblings(
                     };
                 }
             }
+        } else if added.is_empty() {
+            return PreMergeCheckResult {
+                name: name.to_string(),
+                passed: false,
+                detail: format!(
+                    "{path} unchanged while sibling file `{sibling}` changed without matching entry"
+                ),
+                blocking_rework: true,
+            };
         }
     }
 
@@ -540,5 +556,30 @@ mod tests {
         );
         assert!(!res.passed);
         assert!(res.blocking_rework);
+
+        // Even when `line_regex` expects trailing hash/text on LOCK lines (so `captures(filename)`
+        // returns `None` on bare sibling filenames), numbered and unnumbered siblings fail closed.
+        let strict_lock_re = compile_pre_merge_regex("lock", r"^(\d+)\.sql\s+[0-9a-f]+$").unwrap();
+        let numbered_missing = check_monotonic_lock_contents_with_siblings(
+            "migration_lock",
+            "migrations/LOCK",
+            &strict_lock_re,
+            "152.sql aaaa\n",
+            "152.sql aaaa\n",
+            &["migrations/153.sql"],
+        );
+        assert!(!numbered_missing.passed);
+        assert!(numbered_missing.blocking_rework);
+
+        let unnumbered_sibling = check_monotonic_lock_contents_with_siblings(
+            "migration_lock",
+            "migrations/LOCK",
+            &strict_lock_re,
+            "152.sql aaaa\n",
+            "152.sql aaaa\n",
+            &["migrations/untracked.sql"],
+        );
+        assert!(!unnumbered_sibling.passed);
+        assert!(unnumbered_sibling.blocking_rework);
     }
 }

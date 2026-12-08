@@ -126,8 +126,8 @@ pub use link::ItemFinder;
 pub use nodes::action::Action;
 pub use nodes::{NodeKind, NodeOutcome, RunCx};
 pub use ports::{
-    Core, EscalationDecisionRequest, ItemCandidateRequest, ItemRequest, ItemSummary, ScheduleGate,
-    ScheduleGuard, SupplementError,
+    Core, DigestBatchCreated, DigestBatchRequest, EscalationDecisionRequest, ItemCandidateRequest,
+    ItemRequest, ItemSummary, ScheduleGate, ScheduleGuard, SupplementError,
 };
 pub use scheduler::Scheduler;
 
@@ -153,6 +153,16 @@ pub enum Followup {
         event_id: String,
         decision_id: String,
         actor: String,
+    },
+    /// `retry` on an escalated `change_request` decision: re-trigger the pipeline for the head.
+    RetryChangeRequest {
+        ws: String,
+        platform: String,
+        repo_id: String,
+        cr_id: String,
+        number: i64,
+        head_sha: String,
+        decision_id: String,
     },
 }
 
@@ -250,7 +260,7 @@ impl FlowCx {
 
     /// Runs the queued [`Followup`]s one after another and returns when they are done (tests, and
     /// callers that want the work finished).
-    pub async fn run_followups(&self) {
+    pub async fn run_followups(self: &Arc<Self>) {
         let mut rx = self.followups.lock().await;
         while let Ok(f) = rx.try_recv() {
             decisions::followup(self, f).await;
@@ -402,7 +412,11 @@ impl FlowSetup {
         );
         r.decision(
             change_request::ESCALATION_SUBJECT_TYPE,
-            Box::new(decisions::ChangeRequestDecisions::new(self.clock.clone())),
+            Box::new(decisions::ChangeRequestDecisions::new(
+                self.clock.clone(),
+                self.tx.clone(),
+                self.followup_wake.clone(),
+            )),
         );
     }
 

@@ -850,6 +850,8 @@ async fn create_pull(
         base_ref: base,
         base_sha,
         user,
+        author_association: "NONE".into(),
+        head_repo_id: None,
         mergeable_state: "clean".into(),
         merge_commit_sha: None,
         created: t,

@@ -16,6 +16,7 @@ use steve_runtime::testkit::eventually_sync;
 use steve_store::account_rows::NewAccount;
 use steve_store::base::mems::NewMem;
 use steve_store::base::{Level, Visibility};
+use steve_store::change_requests::ChangeRequests;
 use steve_store::channel_message_repo::outbound::{self as chan_out, NewMessage};
 use steve_store::channel_spaces::registration::{self as space_reg, Space as NewSpace};
 use steve_store::decision_repo::{DecisionChange, choice_receipt};
@@ -29,7 +30,7 @@ use steve_store::{
     NewMergeProposal, NewParty, NewRun, NewSession, NewSignal, NewValue, NewWait, RunRows,
     SignalRows, Steward, Stewards, Store, StoreError, UserRows,
 };
-use steve_types::DecisionStatus;
+use steve_types::{ChangeRequestStage, DecisionStatus};
 
 use super::node_runtime::{Binding, NodeDomain, NodeRuntime, Sink};
 use super::{Vars, Wired, wire_with};
@@ -1685,6 +1686,122 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                 .unwrap()
                 .status,
             "accepted"
+        );
+    }
+
+    // 18. change_request (module)
+    {
+        covered_modules.insert("change_request".into());
+        let cr_id = "ghp_accept_cr_1";
+        let sha = "sha_accept_cr_1";
+        store
+            .write(|tx| {
+                ChangeRequests(tx).ensure_waiting_ci(
+                    ws,
+                    "github",
+                    "ghr_accept_1",
+                    cr_id,
+                    1,
+                    sha,
+                    None,
+                    now,
+                )
+            })
+            .unwrap();
+
+        let d_stale = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "confirm".into(),
+                subject_type: "change_request".into(),
+                subject_id: format!("{cr_id}:stale_sha"),
+                question: "Retry stale PR pipeline?".into(),
+                options: Some(vec!["retry".into(), "close".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "accept:change_request:stale".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &owner,
+            &d_stale.id,
+            d_stale.revision,
+            "retry",
+            "",
+            "change_request stale sha",
+        );
+
+        let d = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "confirm".into(),
+                subject_type: "change_request".into(),
+                subject_id: format!("{cr_id}:{sha}"),
+                question: "Retry PR pipeline?".into(),
+                options: Some(vec!["retry".into(), "close".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "accept:change_request:1".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &owner,
+            &d.id,
+            d.revision,
+            "bogus",
+            "",
+            "change_request invalid choice",
+        );
+        assert_success_replay_and_conflict(
+            &h.w,
+            store,
+            &owner,
+            &d.id,
+            "retry",
+            "close",
+            "change_request",
+        );
+
+        store
+            .write(|tx| {
+                ChangeRequests(tx).mark_terminal(ws, cr_id, ChangeRequestStage::Merged, now + 1)
+            })
+            .unwrap();
+        let d_term = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "confirm".into(),
+                subject_type: "change_request".into(),
+                subject_id: format!("{cr_id}:{sha}"),
+                question: "Retry merged PR?".into(),
+                options: Some(vec!["retry".into(), "close".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "accept:change_request:terminal".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &owner,
+            &d_term.id,
+            d_term.revision,
+            "retry",
+            "",
+            "change_request terminal",
         );
     }
 

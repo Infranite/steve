@@ -475,14 +475,7 @@ async fn pass_merges_head_pinned_and_creates_followup_items_while_should_fix_non
 
     let n = h
         .fake
-        .open_pr(
-            REPO,
-            branch,
-            sha,
-            "feat: A",
-            &format!("{origin_item}"),
-            defaults::USER,
-        )
+        .open_pr(REPO, branch, sha, "feat: A", &origin_item, defaults::USER)
         .expect("open pr");
     emit_pr_webhook(&h, n, "opened").await;
     let id = pr_id(&h, n);
@@ -586,14 +579,7 @@ async fn fail_reworks_open_origin_item_then_passes_on_new_push() {
 
     let n = h
         .fake
-        .open_pr(
-            REPO,
-            branch,
-            sha1,
-            "feat: B",
-            &format!("{origin_item}"),
-            defaults::USER,
-        )
+        .open_pr(REPO, branch, sha1, "feat: B", &origin_item, defaults::USER)
         .unwrap();
     emit_pr_webhook(&h, n, "opened").await;
     let id = pr_id(&h, n);
@@ -647,7 +633,10 @@ async fn fail_reworks_open_origin_item_then_passes_on_new_push() {
     emit_check_run_webhook(&h, sha2, branch, "CI gate", "success").await;
     let st2 = wait_cr_state(&h, &id, "Reviewing R2", |s| {
         s.stage == ChangeRequestStage::Reviewing
-            && s.review_item_id.as_deref() != Some(rev1.as_str())
+            && s.head_sha == sha2
+            && s.review_item_id
+                .as_deref()
+                .is_some_and(|r| r != rev1.as_str())
     })
     .await;
     let rev2 = st2.review_item_id.unwrap();
@@ -730,14 +719,7 @@ async fn fail_reworks_closed_origin_item_on_same_pr_branch() {
 
     let n = h
         .fake
-        .open_pr(
-            REPO,
-            branch,
-            sha1,
-            "feat: C",
-            &format!("{origin_item}"),
-            defaults::USER,
-        )
+        .open_pr(REPO, branch, sha1, "feat: C", &origin_item, defaults::USER)
         .unwrap();
     emit_pr_webhook(&h, n, "opened").await;
     let id = pr_id(&h, n);
@@ -781,14 +763,7 @@ async fn rework_exceeding_3_rounds_escalates_with_owner_decision_card() {
     let sha0 = "4444444444444444444444444444444444444440";
     let n = h
         .fake
-        .open_pr(
-            REPO,
-            branch,
-            sha0,
-            "feat: D",
-            &format!("{origin_item}"),
-            defaults::USER,
-        )
+        .open_pr(REPO, branch, sha0, "feat: D", &origin_item, defaults::USER)
         .unwrap();
     emit_pr_webhook(&h, n, "opened").await;
     let id = pr_id(&h, n);
@@ -911,6 +886,88 @@ async fn external_non_steve_pr_comments_only_without_merging_or_reworking() {
     let h = setup(true).await;
     enable_auto_review_merge(&h, true).await;
 
+    // 1. Default fail-closed: fork PR and external non-Steve PR (even when spoofing `<item-id>` in
+    //    PR title) must never be admitted for review or merged when `allow_external_pr_review` is off.
+    let origin = create_author_item(&h, "Target item", "steve/real-branch");
+    let fork_sha = "6666666666666666666666666666666666666661";
+    let n_fork = h
+        .fake
+        .open_fork_pr(
+            REPO,
+            "steve/real-branch",
+            fork_sha,
+            &format!("Hijack {origin}"),
+            &origin,
+            "external-contributor",
+            "NONE",
+        )
+        .unwrap();
+    emit_pr_webhook(&h, n_fork, "opened").await;
+    emit_check_run_webhook(&h, fork_sha, "steve/real-branch", "CI gate", "success").await;
+
+    let ref_sha = "6666666666666666666666666666666666666662";
+    let n_ref = h
+        .fake
+        .open_pr(
+            REPO,
+            "contrib/ref-spoof",
+            ref_sha,
+            &format!("Ref spoof {origin}"),
+            &origin,
+            "external-contributor",
+        )
+        .unwrap();
+    h.fake.set_author_association(REPO, n_ref, "MEMBER");
+    emit_pr_webhook(&h, n_ref, "opened").await;
+    emit_check_run_webhook(&h, ref_sha, "contrib/ref-spoof", "CI gate", "success").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let id_fork = pr_id(&h, n_fork);
+    let id_ref = pr_id(&h, n_ref);
+    assert!(
+        cr_state(&h, &id_fork).is_none_or(|s| s.stage == ChangeRequestStage::WaitingCi),
+        "fork PR must not start review by default"
+    );
+    assert!(
+        cr_state(&h, &id_ref).is_none_or(|s| s.stage == ChangeRequestStage::WaitingCi),
+        "ref-spoofed external PR must not start review by default"
+    );
+
+    // 2. Opt in `allow_external_pr_review`: untrusted CONTRIBUTOR still skipped, while same-repo
+    //    MEMBER external PR receives comment-only review (never merged or reworked).
+    let me = caller(WS, ME);
+    let (s_allow, v_allow) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{}", h.repo_id),
+        Some(&json!({ "settings": { "allow_external_pr_review": true } })),
+    )
+    .await;
+    assert_eq!(s_allow, 200, "{v_allow}");
+
+    let contrib_sha = "6666666666666666666666666666666666666663";
+    let n_contrib = h
+        .fake
+        .open_pr(
+            REPO,
+            "contrib/untrusted",
+            contrib_sha,
+            "External contributor PR",
+            "Change",
+            "random-user",
+        )
+        .unwrap();
+    h.fake
+        .set_author_association(REPO, n_contrib, "CONTRIBUTOR");
+    emit_pr_webhook(&h, n_contrib, "opened").await;
+    emit_check_run_webhook(&h, contrib_sha, "contrib/untrusted", "CI gate", "success").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        cr_state(&h, &pr_id(&h, n_contrib))
+            .is_none_or(|s| s.stage == ChangeRequestStage::WaitingCi),
+        "non-maintainer external PR must be skipped even when allow_external_pr_review=true"
+    );
+
     let sha = "6666666666666666666666666666666666666666";
     let n = h
         .fake
@@ -920,9 +977,10 @@ async fn external_non_steve_pr_comments_only_without_merging_or_reworking() {
             sha,
             "External PR",
             "Clean fix",
-            "external-contributor",
+            "repo-maintainer",
         )
         .unwrap();
+    h.fake.set_author_association(REPO, n, "MEMBER");
     emit_pr_webhook(&h, n, "opened").await;
     let id = pr_id(&h, n);
     emit_check_run_webhook(&h, sha, "contrib/fix", "CI gate", "success").await;
@@ -1088,8 +1146,9 @@ async fn blocks_merge_on_unhealthy_main_ci_and_migration_lock_collision() {
         )
         .unwrap();
     let agents_md = "```steve-pre-merge\n[{\"kind\":\"monotonic_lock_file\",\"name\":\"migration_lock\",\"path\":\"migrations/LOCK\",\"line_regex\":\"^(\\\\d+)\\\\.sql\\\\b\"}]\n```\n";
-    h2.fake
-        .set_repo_file(REPO, lock_sha, "AGENTS.md", agents_md);
+    h2.fake.set_repo_file(REPO, "main", "AGENTS.md", agents_md);
+    // PR modifying/deleting AGENTS.md at its head must not bypass target-branch pre-merge gates (P0-2).
+    h2.fake.set_repo_file(REPO, lock_sha, "AGENTS.md", "");
     h2.fake.set_repo_file(
         REPO,
         "main",
@@ -1327,7 +1386,9 @@ async fn collect_verdict_transient_error_releases_in_flight_head_and_allows_retr
 
     let readmitted = wait_cr_state(&h, &id, "Re-admitted after transient failure", |s| {
         s.stage == ChangeRequestStage::Reviewing
-            && s.review_item_id.as_deref() != Some(rev1.as_str())
+            && s.review_item_id
+                .as_deref()
+                .is_some_and(|r| r != rev1.as_str())
     })
     .await;
     assert_eq!(readmitted.in_flight_head_sha.as_deref(), Some(sha));
@@ -1599,6 +1660,34 @@ async fn escalation_decision_retry_resets_state_to_waiting_ci() {
         }
     };
     let me = caller(WS, ME);
+    // Stale-SHA change_request card must conflict cleanly (409) without resetting newer head.
+    let d_stale = h
+        .env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            steve_store::DecisionRows(tx).open(&steve_store::NewDecision {
+                workspace_id: WS.into(),
+                kind: "confirm".into(),
+                subject_type: "change_request".into(),
+                subject_id: format!("{id}:old_deadbeef"),
+                question: "Stale card".into(),
+                options: Some(vec!["retry".into(), "close".into()]),
+                requested_by: "steve".into(),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let stale_err = steve_modules::decisions::resolve(
+        &h.env.modules,
+        &me,
+        &d_stale.id,
+        d_stale.revision,
+        "retry",
+        "",
+    )
+    .unwrap_err();
+    assert_eq!(stale_err.status(), 409, "{stale_err}");
+
     steve_modules::decisions::resolve(&h.env.modules, &me, &dec.id, dec.revision, "retry", "")
         .expect("resolve retry decision");
 
@@ -1606,6 +1695,30 @@ async fn escalation_decision_retry_resets_state_to_waiting_ci() {
     assert_eq!(reset.stage, ChangeRequestStage::WaitingCi);
     assert_eq!(reset.rework_rounds, 0);
     assert_eq!(reset.in_flight_head_sha, None);
+
+    // Resolving "retry" queues a RetryChangeRequest followup; add a reviewer and drain followups
+    // to verify the pipeline actually re-triggers review on the current head.
+    h.env
+        .store()
+        .bots()
+        .create(
+            WS,
+            &NewBot {
+                name: "ReviewerAfterRetry".into(),
+                harness: "codex".into(),
+                specialties: Some(vec!["code_review".into()]),
+                ..Default::default()
+            },
+            ME,
+        )
+        .unwrap()
+        .unwrap();
+    h.flow.run_followups().await;
+    let retried = wait_cr_state(&h, &id, "Re-admitted after manual retry", |s| {
+        s.stage == ChangeRequestStage::Reviewing && s.review_item_id.is_some()
+    })
+    .await;
+    assert_eq!(retried.head_sha, sha);
 
     let (s, tl) = call(
         &h.api,
@@ -1706,6 +1819,13 @@ async fn required_checks_plural_gating_and_cancelled_check_parity() {
         .set_check(REPO, sha, "optional-job", Some("cancelled"));
 
     let host = GitHubHost::new(h.gh.clone());
+    // Cancelled check prevents overall "passed" (fail-closed, parity with sync checks_state).
+    let cancelled_live = host.get_live_cr(WS, &id).await.unwrap();
+    assert_ne!(cancelled_live.ci_state, "passed");
+    assert_eq!(cancelled_live.required_check_detail, None);
+
+    // Explicitly passing/skipped optional job yields "passed" when all required checks pass.
+    h.fake.set_check(REPO, sha, "optional-job", Some("skipped"));
     let live = host.get_live_cr(WS, &id).await.unwrap();
     assert_eq!(live.ci_state, "passed");
     assert_eq!(live.required_check_detail, None);
@@ -1741,5 +1861,149 @@ async fn required_checks_plural_gating_and_cancelled_check_parity() {
             .is_some_and(|d| d.contains("docs")),
         "expected docs in required_check_detail: {:?}",
         missing_req.required_check_detail
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_owner_cannot_mutate_review_settings_or_manual_pr_link() {
+    let h = setup(true).await;
+    let member_id = "usr_non_owner";
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(member_id, WS, "bob", "Bob", "member", 1)?;
+            w.members().add(WS, member_id, "member", 1)?;
+            Ok(())
+        })
+        .unwrap();
+    let bob = caller(WS, member_id);
+
+    for patch in [
+        json!({ "settings": { "auto_review_merge": true } }),
+        json!({ "settings": { "required_checks": ["ci"] } }),
+        json!({ "settings": { "reviewer_bot_id": h.reviewer_bot_id } }),
+        json!({ "settings": { "allow_external_pr_review": true } }),
+    ] {
+        let (s, v) = call(
+            &h.api,
+            Some(&bob),
+            "PATCH",
+            &format!("/github/repos/{}", h.repo_id),
+            Some(&patch),
+        )
+        .await;
+        assert_eq!(s, 403, "non-owner PATCH {patch} must return 403, got {v}");
+    }
+
+    let sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let origin = create_author_item(&h, "Authz PR", "steve/authz-pr");
+    let n = h
+        .fake
+        .open_pr(
+            REPO,
+            "steve/authz-pr",
+            sha,
+            "feat: authz",
+            &origin,
+            defaults::USER,
+        )
+        .unwrap();
+    emit_pr_webhook(&h, n, "opened").await;
+    let id = pr_id(&h, n);
+
+    let (s_link, v_link) = call(
+        &h.api,
+        Some(&bob),
+        "POST",
+        &format!("/github/prs/{id}/link"),
+        Some(&json!({ "item_id": null })),
+    )
+    .await;
+    assert_eq!(
+        s_link, 403,
+        "non-owner link_pr must return 403, got {v_link}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mismatched_verdict_head_sha_escalates_and_head_push_expires_cr_decisions() {
+    let h = setup(true).await;
+    enable_auto_review_merge(&h, true).await;
+
+    let branch = "steve/st-bad-verdict-sha";
+    let sha1 = "fffffffffffffffffffffffffffffffffffffff1";
+    let origin = create_author_item(&h, "Bad verdict SHA", branch);
+    let n = h
+        .fake
+        .open_pr(
+            REPO,
+            branch,
+            sha1,
+            "feat: sha guard",
+            &origin,
+            defaults::USER,
+        )
+        .unwrap();
+    emit_pr_webhook(&h, n, "opened").await;
+    let id = pr_id(&h, n);
+    emit_check_run_webhook(&h, sha1, branch, "CI gate", "success").await;
+
+    let st = wait_cr_state(&h, &id, "Reviewing sha1", |s| {
+        s.stage == ChangeRequestStage::Reviewing && s.review_item_id.is_some()
+    })
+    .await;
+    complete_review_item(
+        &h,
+        &st.review_item_id.unwrap(),
+        json!({ "head_sha": "stale_wrong_sha", "summary": "ok", "findings": [] }),
+    )
+    .await;
+
+    wait_cr_state(&h, &id, "Escalated on mismatched verdict head_sha", |s| {
+        s.stage == ChangeRequestStage::Escalated
+    })
+    .await;
+    assert!(
+        h.fake
+            .calls_to("PUT", &format!("/repos/{REPO}/pulls/{n}/merge"))
+            .is_empty()
+    );
+
+    let dec = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        loop {
+            if let Some(d) = h
+                .env
+                .store()
+                .decisions()
+                .open(WS)
+                .unwrap()
+                .into_iter()
+                .find(|d| d.subject_type == "change_request" && d.subject_id.starts_with(&id))
+            {
+                break d;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected open change_request escalation card"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+
+    // Pushing a new commit must expire the open change_request escalation card and reset to WaitingCi.
+    let sha2 = "fffffffffffffffffffffffffffffffffffffff2";
+    h.fake.push_to_pr(REPO, n, sha2);
+    emit_pr_webhook(&h, n, "synchronize").await;
+    wait_cr_state(&h, &id, "Reset to WaitingCi after push", |s| {
+        s.stage == ChangeRequestStage::WaitingCi && s.head_sha == sha2
+    })
+    .await;
+
+    let expired = h.env.store().decisions().get(&dec.id).unwrap().unwrap();
+    assert_eq!(expired.status, steve_types::DecisionStatus::Expired);
+    assert_eq!(
+        expired.result.get("expire_reason").and_then(Value::as_str),
+        Some("head_updated")
     );
 }

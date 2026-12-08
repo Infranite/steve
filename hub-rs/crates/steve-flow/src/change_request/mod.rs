@@ -19,9 +19,9 @@ pub use events::{
     REVIEW_SOURCE_LABEL, REWORK_SOURCE_LABEL, SOURCE, UPDATED,
 };
 pub use host::{
-    BranchCiHealth, BranchComparison, ChangeRequestComment, ChangeRequestHost, ChangeRequestHosts,
-    LinkedItemInfo, LiveChangeRequest, MergeMethod, MergeOutcome, MergeRequest, PostedComment,
-    RepoReviewConfig, UpdateBranchOutcome,
+    BranchCiHealth, BranchComparison, ChangeRequestAuthorAssociation, ChangeRequestComment,
+    ChangeRequestHost, ChangeRequestHosts, LinkedItemInfo, LiveChangeRequest, MergeMethod,
+    MergeOutcome, MergeRequest, PostedComment, RepoReviewConfig, UpdateBranchOutcome,
 };
 pub use reviewer::{
     REVIEW_SPECIALTIES, ReviewerCandidate, ReviewerSelectionError, SelectedReviewer,

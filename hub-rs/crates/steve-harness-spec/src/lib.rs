@@ -470,6 +470,14 @@ pub enum BrandMark {
     Other,
 }
 
+/// Login CLI instruction declared by a built-in harness for operator recovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginCliSpec {
+    /// Manual CLI command operators can run on their machine to sign in or refresh credentials.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub manual_command: String,
+}
+
 /// Harness-native settings merged into a session's isolated state directory before launch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -772,6 +780,8 @@ adapter_properties! {
     /// user's own `CLAUDE.md` / `AGENTS.md`. `None`: delivered in the opening protocol under
     /// `## User Context`.
     append_system_context: Option<AppendSystemContext> = None => Option<AppendSystemContext>, "Option::is_none", state;
+    /// Official CLI login instruction (`manual_command`).
+    login_cli: Option<LoginCliSpec> = None => Option<LoginCliSpec>, "Option::is_none", state;
 }
 /// What a manifest declares about an adapter besides its command.
 /// Environment variables are never accepted from custom manifests (harness credentials and

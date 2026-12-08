@@ -690,7 +690,7 @@ export default {
     preMergePath: "文件路径",
     preMergePathPh: "例如：migrations/LOCK",
     preMergeRegex: "序号提取正则",
-    preMergeRegexPh: "例如：^(\\d+):",
+    preMergeRegexPh: "例如：^(\\d+)\\.sql\\b",
     preMergeGlobs: "匹配路径（逗号分隔）",
     preMergeGlobsPh: "例如：migrations/**, *.sql",
     preMergeInstruction: "额外评审要求",

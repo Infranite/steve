@@ -715,7 +715,7 @@ export default {
     preMergePath: "File path",
     preMergePathPh: "e.g. migrations/LOCK",
     preMergeRegex: "Line number regex",
-    preMergeRegexPh: "e.g. ^(\\d+):",
+    preMergeRegexPh: "e.g. ^(\\d+)\\.sql\\b",
     preMergeGlobs: "Path globs (comma-separated)",
     preMergeGlobsPh: "e.g. migrations/**, *.sql",
     preMergeInstruction: "Review requirement",

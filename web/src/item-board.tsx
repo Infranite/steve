@@ -2,6 +2,7 @@
  * itemDisplayState) decides its column the way the items page counts and filters it (item-lanes.ts).
  * Plan counts are projected with the list. The plan text is loaded when the item is opened. */
 import { AgentInbox, type AgentTask } from "@/components/affect/agent-inbox"
+import { excludeFoldedDigestChildren } from "@/items-hierarchy"
 import { besideState, laneOf } from "@/item-lanes"
 import { stepOf } from "@/running-pill"
 import { botName, itemDisplayState, type Item } from "@/store"
@@ -12,7 +13,7 @@ import { useT } from "@/i18n"
 /** `cap`: the Done column shows this many until you ask for all of them, as the list folds its closed groups */
 export function ItemsBoard({ xs, cap }: { xs: Item[]; cap: number }) {
   const t = useT()
-  const tasks: AgentTask[] = xs.flatMap((i) => {
+  const tasks: AgentTask[] = excludeFoldedDigestChildren(xs).flatMap((i) => {
     const s = itemDisplayState(i), lane = laneOf(s)
     if (!lane) return []
     const said = t(`views:itemState.${s.kind}`)

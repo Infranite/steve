@@ -100,6 +100,35 @@ pub(crate) fn normalize_node_tags(tags: &[String]) -> Result<Vec<String>> {
     Ok(normalized)
 }
 
+/// Request to atomically ensure/reopen today's daily digest parent and create a child batch (#1202).
+#[derive(Debug, Clone)]
+pub struct DigestBatchCreateRequest {
+    pub ws: String,
+    pub flow_id: String,
+    pub flow_run_id: String,
+    pub schedule_name: String,
+    pub local_day: String,
+    pub mm_dd: String,
+    pub what: String,
+    pub planned: String,
+    pub last: String,
+    pub bot: String,
+    pub project: Option<String>,
+    pub tag_ids: Vec<String>,
+    pub requester: Option<String>,
+    pub propose: bool,
+    pub accept_auto: bool,
+    pub now: i64,
+}
+
+/// Outcome returned by [`Core::create_digest_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestBatchCreated {
+    pub parent_item_id: String,
+    pub child_item_id: String,
+    pub batch_no: i64,
+}
+
 /// What to create (orchestrator `NewItem`).
 #[derive(Debug, Clone)]
 pub struct CreateItem {
@@ -211,6 +240,8 @@ pub(crate) struct MaterializeItemSpec {
     pub placement_reason: Option<steve_types::PlacementReason>,
     pub placement_why: Option<String>,
     pub title_fallback: bool,
+    /// True for container-only parent items that aggregate child items without launching a Bot session.
+    pub container_only: bool,
     pub origin: steve_types::ItemOrigin,
 }
 
@@ -510,6 +541,279 @@ impl Core {
 
     pub fn create_item(&self, n: CreateItem) -> Result<Item> {
         self.tx().create_item(n)
+    }
+
+    /// Atomically create/reuse/reopen today's daily digest parent container and create a child
+    /// batch item with `digest_batch_runs` and `from` link strictly before starting its session (#1202).
+    pub fn create_digest_batch(&self, req: DigestBatchCreateRequest) -> Result<DigestBatchCreated> {
+        enum ParentRace {
+            Winner(String),
+            Core(CoreError),
+        }
+        impl From<steve_store::StoreError> for ParentRace {
+            fn from(e: steve_store::StoreError) -> Self {
+                Self::Core(e.into())
+            }
+        }
+
+        let mut tx = self.tx();
+        let store = tx.db().store().clone();
+        let ws = req.ws.as_str();
+        let parent_spec = MaterializeItemSpec {
+            ws: req.ws.clone(),
+            title: format!("{} · {}", req.schedule_name, req.mm_dd),
+            goal: format!("{}（{} 每日汇总）", req.schedule_name, req.local_day),
+            bot: Some(req.bot.clone()),
+            team: None,
+            node: None,
+            node_tags: Vec::new(),
+            required_specialties: Vec::new(),
+            excluded_bots: Vec::new(),
+            project: req.project.clone().map(Some),
+            branch: None,
+            source: Some(("定时整理".into(), steve_types::ItemSourceKind::DigestParent)),
+            parent: None,
+            tag_ids: req.tag_ids.clone(),
+            deps: Vec::new(),
+            propose: false,
+            accept_auto: false,
+            opening: None,
+            files: Vec::new(),
+            actor: Some("steve".into()),
+            requester: req.requester.clone(),
+            placement_reason: None,
+            placement_why: None,
+            title_fallback: false,
+            container_only: true,
+            origin: CoreItemOrigin::Requested(steve_types::RequestedBy::Schedule {
+                flow_id: req.flow_id.clone(),
+            })
+            .into_store_origin(),
+        };
+
+        struct PreparedBatch {
+            parent_id: String,
+            parent_mat: Option<MaterializedItem>,
+            child_spec: MaterializeItemSpec,
+            child_mat: MaterializedItem,
+            batch_no: i64,
+            stale_parent_ids: Vec<String>,
+        }
+
+        let prepared = store.write::<_, CoreError>(|w| {
+            let (queued, leased, _) = steve_store::digest::packets_on(w).backlog_counts(ws)?;
+            let backlog_now = queued + leased;
+
+            let mut stale_parent_ids = Vec::new();
+            for stale in steve_store::digest::batches_on(w).active_stale_parents(
+                ws,
+                &req.flow_id,
+                &req.local_day,
+            )? {
+                if !steve_store::digest::batches_on(w)
+                    .has_open_batches(ws, &stale.parent_item_id)?
+                {
+                    stale_parent_ids.push(stale.parent_item_id);
+                }
+            }
+
+            let mut parent_mat: Option<MaterializedItem> = None;
+            let parent_id = match steve_store::digest::batches_on(w).daily_parent(
+                ws,
+                &req.flow_id,
+                &req.local_day,
+            )? {
+                Some(existing) => existing.parent_item_id,
+                None => {
+                    let created_in_scope = w.scope::<_, ParentRace>(|sw| {
+                        let mat = tx
+                            .materialize_item_in_tx(sw, &parent_spec)
+                            .map_err(ParentRace::Core)?;
+                        let created_id = mat.item.id.clone();
+                        let winning_id = steve_store::digest::batches_on(sw).insert_daily_parent(
+                            &steve_store::digest::NewDailyParent {
+                                ws,
+                                flow_id: &req.flow_id,
+                                local_day: &req.local_day,
+                                parent_item_id: &created_id,
+                                schedule_name: &req.schedule_name,
+                                backlog_initial: backlog_now,
+                                now: req.now,
+                            },
+                        )?;
+                        if winning_id != created_id {
+                            return Err(ParentRace::Winner(winning_id));
+                        }
+                        Ok((created_id, mat))
+                    });
+                    match created_in_scope {
+                        Ok((created_id, mat)) => {
+                            parent_mat = Some(mat);
+                            created_id
+                        }
+                        Err(ParentRace::Winner(winner)) => winner,
+                        Err(ParentRace::Core(e)) => return Err(e),
+                    }
+                }
+            };
+
+            if parent_mat.is_none()
+                && steve_store::item_repo::item_brief(w, ws, &parent_id)?
+                    .is_some_and(|(_, ph)| ph == "closed")
+            {
+                tx.start_new_cycle(&parent_id, "steve", None)?;
+                tx.start_item_work(&parent_id)?;
+            }
+
+            let batch_no = steve_store::digest::batches_on(w).next_batch_no(ws, &parent_id)?;
+            let child_spec = MaterializeItemSpec {
+                ws: req.ws.clone(),
+                title: format!("{} · {} · 第 {} 批", req.schedule_name, req.mm_dd, batch_no),
+                goal: format!(
+                    "{}\n\n（定时整理 · {} · 第 {} 批，{}{}）",
+                    req.what, req.local_day, batch_no, req.planned, req.last
+                ),
+                bot: Some(req.bot.clone()),
+                team: None,
+                node: None,
+                node_tags: Vec::new(),
+                required_specialties: Vec::new(),
+                excluded_bots: Vec::new(),
+                project: req.project.clone().map(Some),
+                branch: None,
+                source: Some(("整理批次".into(), steve_types::ItemSourceKind::DigestBatch)),
+                parent: Some(Parent {
+                    item: Some(Some(parent_id.clone())),
+                    ..Default::default()
+                }),
+                tag_ids: req.tag_ids.clone(),
+                deps: Vec::new(),
+                propose: req.propose,
+                accept_auto: req.accept_auto,
+                opening: None,
+                files: Vec::new(),
+                actor: Some("steve".into()),
+                requester: req.requester.clone(),
+                placement_reason: None,
+                placement_why: None,
+                title_fallback: false,
+                container_only: false,
+                origin: CoreItemOrigin::Derived {
+                    parent: parent_id.clone(),
+                }
+                .into_store_origin(),
+            };
+
+            let child_mat = tx.materialize_item_in_tx(w, &child_spec)?;
+            let child_id = child_mat.item.id.clone();
+            if child_spec.propose {
+                let proposal_draft = strip_untrusted_fences(&child_spec.goal);
+                steve_store::DecisionRows(w).open(&NewDecision {
+                    workspace_id: child_spec.ws.clone(),
+                    kind: "propose".into(),
+                    subject_type: "item".into(),
+                    subject_id: child_id.clone(),
+                    item_id: Some(child_id.clone()),
+                    question: "先给你方案：按这个方向做？".into(),
+                    question_template: None,
+                    draft: Some(proposal_draft),
+                    options: Some(vec!["yes".into(), "no".into()]),
+                    requested_by: "steve".into(),
+                    source: Some(steve_store::DecisionSource::Revision {
+                        revision: format!("create:{}", child_mat.item.cycle),
+                    }),
+                    wait: None,
+                    ..Default::default()
+                })?;
+            }
+            let prior = steve_store::digest::batches_on(w).batches_for_parent(ws, &parent_id)?;
+            let done_so_far: i64 = prior.iter().map(|b| b.packets_done).sum();
+            let failed_so_far: i64 = prior.iter().map(|b| b.packets_failed).sum();
+            steve_store::digest::batches_on(w).insert_batch_run(
+                &steve_store::digest::NewBatchRun {
+                    child_item_id: &child_id,
+                    parent_item_id: &parent_id,
+                    ws,
+                    flow_id: &req.flow_id,
+                    flow_run_id: &req.flow_run_id,
+                    batch_no,
+                    backlog_at_start: backlog_now,
+                    now: req.now,
+                },
+            )?;
+            let total_segments = (done_so_far + backlog_now + failed_so_far).max(done_so_far);
+            let line = format!("已整理 {done_so_far} / {total_segments} 段（{batch_no} 批）");
+            if steve_store::item_repo::latest_progress(w, &parent_id)?.as_deref()
+                != Some(line.as_str())
+            {
+                steve_store::item_repo::add_progress(w, &parent_id, "steve", &line, req.now)?;
+                w.emit(steve_types::DomainEvent::from(
+                    steve_types::WorkEvent::Item {
+                        ws: req.ws.clone().into(),
+                        id: parent_id.clone().into(),
+                    },
+                ));
+            }
+            steve_store::base::links::Links(w).add(
+                ws,
+                &steve_store::base::links::NewLink::new(
+                    steve_store::base::ObjRef::new("item", &child_id),
+                    "from",
+                    steve_store::base::ObjRef::new("flow_run", &req.flow_run_id),
+                    "sched",
+                ),
+            )?;
+
+            Ok(PreparedBatch {
+                parent_id,
+                parent_mat,
+                child_spec,
+                child_mat,
+                batch_no,
+                stale_parent_ids,
+            })
+        })?;
+
+        for stale_id in prepared.stale_parent_ids {
+            if let Err(err) = tx.converge_digest_parent(ws, &stale_id, true, req.now) {
+                tracing::warn!(
+                    ws,
+                    parent_item_id = %stale_id,
+                    "closing stale daily digest parent skipped: {err}"
+                );
+            }
+        }
+        if let Some(parent_mat) = prepared.parent_mat {
+            tx.post_commit_created_item(parent_mat, &parent_spec, &parent_spec.origin)?;
+        }
+        let child_id = prepared.child_mat.item.id.clone();
+        let child_origin = prepared.child_spec.origin.clone();
+        tx.post_commit_created_item(prepared.child_mat, &prepared.child_spec, &child_origin)?;
+        metrics::counter!("steve_digest_batches_total", "outcome" => "started").increment(1);
+        metrics::counter!(
+            "steve_digest_parent_summary_updates_total",
+            "trigger" => "batch_started"
+        )
+        .increment(1);
+
+        Ok(DigestBatchCreated {
+            parent_item_id: prepared.parent_id,
+            child_item_id: child_id,
+            batch_no: prepared.batch_no,
+        })
+    }
+
+    /// Converge a daily digest parent container to terminal state once all open child batches have
+    /// closed and either no runnable same-day backlog remains or the schedule was unbound/paused (#1202).
+    pub fn converge_digest_parent(
+        &self,
+        ws: &str,
+        item_id: &str,
+        force_stale_or_unbound: bool,
+        now: i64,
+    ) -> Result<bool> {
+        self.tx()
+            .converge_digest_parent(ws, item_id, force_stale_or_unbound, now)
     }
     pub fn start_session(
         &self,
@@ -2306,6 +2610,110 @@ impl Tx<'_> {
         }
     }
 
+    pub(crate) fn converge_digest_parent(
+        &mut self,
+        ws: &str,
+        item_id: &str,
+        force_stale_or_unbound: bool,
+        now: i64,
+    ) -> Result<bool> {
+        let item = self.item(item_id)?;
+        if item.workspace_id != ws || item.phase == crate::cycle::CLOSED {
+            return Ok(false);
+        }
+        let decision = self.db().store().read(
+            |r| -> steve_store::Result<Option<(crate::cycle::CloseKind, &'static str)>> {
+                if steve_store::digest::batches_on(r).has_open_batches(ws, item_id)? {
+                    return Ok(None);
+                }
+                let has_runnable_backlog = if force_stale_or_unbound {
+                    false
+                } else if let Some(parent) =
+                    steve_store::digest::batches_on(r).parent_by_item(ws, item_id)?
+                {
+                    let bound_id = steve_store::digest::packets_on(r).schedule(ws)?;
+                    let bound_matches = bound_id.as_deref() == Some(parent.flow_id.as_str());
+                    let schedule_row = steve_store::FlowRows(r).get(&parent.flow_id)?;
+                    let schedule_active =
+                        schedule_row.is_some_and(|row| row.enabled && !row.deleted);
+                    let tz_name = steve_store::FlowRows(r)
+                        .schedule_config(&parent.flow_id)?
+                        .and_then(|v| v.get("tz").and_then(|t| t.as_str()).map(str::to_owned));
+                    let zone = tz_name
+                        .as_deref()
+                        .and_then(|name| steve_runtime::tz::Zone::parse(name).ok())
+                        .unwrap_or_else(steve_runtime::tz::Zone::system);
+                    let today_local_day = zone
+                        .local(now)
+                        .map(|dt| dt.format("%Y-%m-%d").to_string())
+                        .unwrap_or_default();
+                    let same_day =
+                        today_local_day.is_empty() || parent.local_day == today_local_day;
+                    let (queued, leased, _) =
+                        steve_store::digest::packets_on(r).backlog_counts(ws)?;
+                    let batching = steve_store::digest::packets_on(r).batching(ws)?;
+                    let due_now = queued > 0
+                        && steve_store::digest::packets_on(r)
+                            .due(ws, now, &batching)?
+                            .is_some();
+                    bound_matches
+                        && schedule_active
+                        && batching.enabled
+                        && same_day
+                        && (leased > 0 || due_now)
+                } else {
+                    false
+                };
+                if has_runnable_backlog {
+                    return Ok(None);
+                }
+
+                let batches = steve_store::digest::batches_on(r).batches_for_parent(ws, item_id)?;
+                let heads = steve_store::digest::batches_on(r).child_item_heads(ws, item_id)?;
+                let done_total: i64 = batches.iter().map(|b| b.packets_done).sum();
+                let failed_total: i64 = batches.iter().map(|b| b.packets_failed).sum();
+                let any_child_failed = heads
+                    .values()
+                    .any(|(_, _, outcome)| outcome.as_deref() == Some("failed"));
+                let all_children_cancelled = !heads.is_empty()
+                    && heads
+                        .values()
+                        .all(|(_, _, outcome)| outcome.as_deref() == Some("cancelled"));
+
+                let (kind, reason) = if done_total > 0 {
+                    (
+                        crate::cycle::CloseKind::Complete,
+                        if failed_total > 0 {
+                            "digest_day_drained_with_failures"
+                        } else {
+                            "digest_day_drained"
+                        },
+                    )
+                } else if failed_total > 0 || any_child_failed {
+                    (crate::cycle::CloseKind::Fail, "digest_batch_failed")
+                } else if all_children_cancelled {
+                    (crate::cycle::CloseKind::Cancel, "digest_batch_cancelled")
+                } else {
+                    (crate::cycle::CloseKind::Complete, "digest_day_drained")
+                };
+                Ok(Some((kind, reason)))
+            },
+        )?;
+
+        let Some((kind, reason)) = decision else {
+            return Ok(false);
+        };
+        let close = crate::cycle::CloseRequest {
+            kind,
+            reason: reason.into(),
+            policy: Some(crate::cycle::ClosePolicy::Automatic),
+            ..crate::cycle::CloseRequest::default()
+        };
+        self.commit_cycle_with_guard(&item, &close, None, None, |tx| {
+            Ok(!steve_store::digest::batches_on(tx).has_open_batches(ws, item_id)?)
+        })
+    }
+
     pub(crate) fn materialize_item_in_tx(
         &self,
         w: &mut steve_store::W<'_>,
@@ -2337,7 +2745,8 @@ impl Tx<'_> {
             .then(|| steve_store::nodes::with_all_tags(w, &node_tags))
             .transpose()?;
         let explicit_bot = spec.bot.as_deref().filter(|b| !b.is_empty());
-        if explicit_bot.is_none()
+        if !spec.container_only
+            && explicit_bot.is_none()
             && let Some(Some(pid)) = &spec.project
             && !pid.is_empty()
             && db
@@ -2370,7 +2779,17 @@ impl Tx<'_> {
         };
         let default_model = |rt_id: &str| self.c.models().agent_model(ws, rt_id);
         let (placement, bot, project, blocked, dispatching, deferred_by_setting) =
-            if explicit_bot.is_some() {
+            if spec.container_only {
+                let bot = match explicit_bot {
+                    Some(id) => db.bot(id)?,
+                    None => None,
+                };
+                let project = match &spec.project {
+                    Some(Some(pid)) => db.project(Some(pid))?,
+                    _ => None,
+                };
+                (None, bot, project, None, false, false)
+            } else if explicit_bot.is_some() {
                 let (placement, project) = crate::placement::validate(
                     db,
                     self.rt(),
@@ -2423,7 +2842,9 @@ impl Tx<'_> {
                 bot_id: bot.as_ref().map(|b| b.id.clone()).unwrap_or_default(),
                 project_id: project.as_ref().map(|p| p.id.clone()),
                 kind: None,
-                phase: None,
+                phase: spec
+                    .container_only
+                    .then_some(steve_types::ItemPhase::Active),
                 source: spec.source.clone(),
                 parent: spec.parent.clone(),
                 tags,
@@ -2575,8 +2996,8 @@ impl Tx<'_> {
                 &steve_types::DispatchEvent::Queued,
             )?;
         }
-        if spec.propose {
-            // Proposal decision already opened atomically in the create transaction above.
+        if spec.propose || spec.container_only {
+            // Container parents never launch a session; proposal decisions already opened above.
         } else if let Some(ref blocked) = mat.blocked {
             let probe = CreateItem {
                 ws: mat.item.workspace_id.clone(),
@@ -2671,6 +3092,7 @@ impl Tx<'_> {
             placement_reason: n.placement_reason,
             placement_why: n.placement_why,
             title_fallback: n.title_fallback,
+            container_only: false,
             origin: origin.clone(),
         };
         let mut proposal_prompt = n.proposal_prompt;
@@ -6698,6 +7120,7 @@ impl Tx<'_> {
                     placement_reason: row.candidate.placement_reason,
                     placement_why: row.candidate.placement_why.clone(),
                     title_fallback: row.candidate.title_fallback,
+                    container_only: false,
                     origin: origin.clone(),
                 };
                 let mat = self.materialize_item_in_tx(w, &spec)?;

@@ -3,7 +3,7 @@ import { modReq as req, qs as q } from "@/api"
 
 import type { ChangeRequestPipelineView, ChangeRequestTimelineResponse } from "../gen"
 
-export type GhSettings = { merge_method: "squash" | "merge" | "rebase"; delete_branch: boolean; ci_fail: "supplement" | "signal"; required_checks?: string[]; auto_review_merge?: boolean; reviewer_bot_id?: string | null }
+export type GhSettings = { merge_method: "squash" | "merge" | "rebase"; delete_branch: boolean; ci_fail: "supplement" | "signal"; required_checks?: string[]; auto_review_merge?: boolean; reviewer_bot_id?: string | null; allow_external_pr_review?: boolean }
 export type GhApp = {
   app_id: number
   slug: string

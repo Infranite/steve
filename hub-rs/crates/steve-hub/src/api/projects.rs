@@ -310,10 +310,15 @@ pub async fn patch_one(
         Patch::Value(None) => Some("clear"),
         Patch::Value(Some(_)) => Some("update"),
     };
-    if let Some(action) = release_action
+    let review_config_changed =
+        !matches!(req.review_skill_id, Patch::Missing) || req.pre_merge_checks.is_some();
+    let owner_gated = release_action.is_some() || review_config_changed;
+    if owner_gated
         && (steve_store::base::Viewer::bare(&c.ws, &c.me).is_service() || !super::is_hub_admin(&c))
     {
-        record_release_config_metric(action, "forbidden");
+        if let Some(action) = release_action {
+            record_release_config_metric(action, "forbidden");
+        }
         return Err(ApiError::Json(
             403,
             steve_i18n::t!("hub.project.release_owner_only"),
@@ -399,16 +404,24 @@ pub async fn patch_one(
         }
         return Err(ApiError::Invalid(bad));
     }
+    let review_detail = review_config_changed.then(|| {
+        json!({
+            "review_skill_id": p.get("review_skill_id").cloned().unwrap_or(Value::Null),
+            "pre_merge_checks_updated": p.contains_key("pre_merge_checks"),
+        })
+    });
     let resp = st
         .write(move |r| {
-            if let Some(action) = release_action {
+            if owner_gated {
                 let is_release_owner =
                     r.0.read::<_, StoreError>(|tx| {
                         steve_store::approval::release_owner(tx, &c.ws, &c.me)
                     })
                     .map_err(|e| ApiError::internal(e.to_string()))?;
                 if !is_release_owner {
-                    record_release_config_metric(action, "forbidden");
+                    if let Some(action) = release_action {
+                        record_release_config_metric(action, "forbidden");
+                    }
                     return Err(ApiError::Json(
                         403,
                         steve_i18n::t!("hub.project.release_owner_only"),
@@ -428,6 +441,9 @@ pub async fn patch_one(
             let updated = r.project_patch(&id, &p, &c.me)?;
             if let Some((audit_action, detail)) = release_audit {
                 r.audit(&c.me, audit_action, &id, &detail, &c.ws)?;
+            }
+            if let Some(detail) = review_detail {
+                r.audit(&c.me, "project.review_config.update", &id, &detail, &c.ws)?;
             }
             if let Some(action) = release_action {
                 record_release_config_metric(action, "ok");

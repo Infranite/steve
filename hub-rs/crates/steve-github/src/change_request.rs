@@ -80,6 +80,7 @@ impl GitHubHost {
         &self,
         ws: &str,
         item_id: &str,
+        link_source: Option<String>,
     ) -> Result<Option<LinkedItemInfo>, ChangeRequestError> {
         let ws_owned = ws.to_string();
         let item_owned = item_id.to_string();
@@ -118,6 +119,7 @@ impl GitHubHost {
             bot_id: item.bot_id,
             harness,
             project_id: item.project_id,
+            link_source,
         }))
     }
 }
@@ -172,6 +174,7 @@ impl ChangeRequestHost for GitHubHost {
             reviewer_bot_id: s.reviewer_bot_id,
             project_id: repo.project_id,
             default_branch: repo.default_branch,
+            allow_external_pr_review: s.allow_external_pr_review,
         })
     }
 
@@ -211,6 +214,16 @@ impl ChangeRequestHost for GitHubHost {
             .to_string();
         let title = live["title"].as_str().unwrap_or(&pr.title).to_string();
         let url = live["html_url"].as_str().unwrap_or(&pr.url).to_string();
+        let base_repo_id = live["base"]["repo"]["id"].as_i64();
+        let head_repo_id = live["head"]["repo"]["id"].as_i64();
+        let is_fork = live["head"]["repo"].is_null()
+            || base_repo_id.is_none()
+            || head_repo_id != base_repo_id;
+        let author_login = live["user"]["login"].as_str().map(str::to_string);
+        let author_association =
+            steve_flow::change_request::ChangeRequestAuthorAssociation::parse_github(
+                live["author_association"].as_str(),
+            );
 
         let s = Settings::of(&repo.settings);
         let required = crate::ci_triage::effective_required_checks(
@@ -241,6 +254,9 @@ impl ChangeRequestHost for GitHubHost {
             ci_state,
             required_check_detail,
             project_id: repo.project_id,
+            is_fork,
+            author_login,
+            author_association,
         })
     }
 
@@ -577,34 +593,48 @@ impl ChangeRequestHost for GitHubHost {
     ) -> Result<Option<LinkedItemInfo>, ChangeRequestError> {
         let ws_owned = ws.to_string();
         let cr_id_owned = cr_id.to_string();
-        let (pr_item, link_items): (Option<String>, Vec<String>) = self
-            .gh
-            .store()
-            .read::<_, steve_store::StoreError>(|r| {
-                let Some(pr) = pr_get(r, &cr_id_owned)?.filter(|p| p.workspace_id == ws_owned)
-                else {
-                    return Ok((None, Vec::new()));
-                };
-                let links = Links(r).to(
-                    &ws_owned,
-                    &ObjRef::new("gh_pr", &cr_id_owned),
-                    Some("output"),
-                )?;
-                let ids = links.into_iter().map(|l| l.subject_id).collect();
-                Ok((pr.item_id, ids))
-            })
-            .map_err(ChangeRequestError::from)?;
+        let (pr_item, link_source, link_items): (Option<String>, Option<String>, Vec<String>) =
+            self.gh
+                .store()
+                .read::<_, steve_store::StoreError>(|r| {
+                    let Some(pr) = pr_get(r, &cr_id_owned)?.filter(|p| p.workspace_id == ws_owned)
+                    else {
+                        return Ok((None, None, Vec::new()));
+                    };
+                    if !matches!(
+                        pr.link_source.as_deref(),
+                        None | Some("steve" | "rework" | "branch" | "manual")
+                    ) {
+                        return Ok((None, pr.link_source, Vec::new()));
+                    }
+                    let links = Links(r).to(
+                        &ws_owned,
+                        &ObjRef::new("gh_pr", &cr_id_owned),
+                        Some("output"),
+                    )?;
+                    let ids = links.into_iter().map(|l| l.subject_id).collect();
+                    Ok((pr.item_id, pr.link_source, ids))
+                })
+                .map_err(ChangeRequestError::from)?;
 
         if let Some(ref item_id) = pr_item
-            && let Some(info) = self.resolve_non_review_item(ws, item_id)?
+            && matches!(
+                link_source.as_deref(),
+                Some("steve" | "rework" | "branch" | "manual")
+            )
+            && let Some(info) = self.resolve_non_review_item(ws, item_id, link_source.clone())?
         {
             host_metric("find_linked_item", "found");
             return Ok(Some(info));
         }
-        for item_id in link_items {
-            if let Some(info) = self.resolve_non_review_item(ws, &item_id)? {
-                host_metric("find_linked_item", "found");
-                return Ok(Some(info));
+        if link_source.is_none() {
+            for item_id in link_items {
+                if let Some(info) =
+                    self.resolve_non_review_item(ws, &item_id, Some("steve".into()))?
+                {
+                    host_metric("find_linked_item", "found");
+                    return Ok(Some(info));
+                }
             }
         }
         host_metric("find_linked_item", "none");

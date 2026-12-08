@@ -297,6 +297,16 @@ pub fn ts(v: &Value) -> Option<i64> {
     }
 }
 
+/// GitHub REST and webhook `updated_at` timestamps use RFC 3339 with 1-second resolution.
+const GITHUB_TIMESTAMP_PRECISION_MS: i64 = 1_000;
+
+/// Truncates a Unix-ms timestamp down to GitHub's 1-second precision so local millisecond
+/// updates to `gh_prs.updated` (e.g. from `check_run`, `review`, or linking) do not make a
+/// same-second GitHub `pull_request` webhook appear stale.
+fn floor_to_github_sec_ms(ms: i64) -> i64 {
+    ms.div_euclid(GITHUB_TIMESTAMP_PRECISION_MS) * GITHUB_TIMESTAMP_PRECISION_MS
+}
+
 fn s(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
@@ -1372,6 +1382,46 @@ async fn inspect_actions_run(
     }
 }
 
+fn expire_stale_cr_decisions(
+    tx: &mut steve_store::W<'_>,
+    ws: &str,
+    cr_id: &str,
+    reason: &str,
+    now: i64,
+) -> Result<usize, ApiError> {
+    let prefix = format!("{cr_id}:");
+    let open = steve_store::decision_repo::open_for_type(
+        tx,
+        ws,
+        steve_flow::change_request::ESCALATION_SUBJECT_TYPE,
+    )?;
+    let mut expired = 0;
+    for d in open {
+        if d.subject_id != cr_id && !d.subject_id.starts_with(&prefix) {
+            continue;
+        }
+        if d.result.get("expire_reason").is_some() {
+            continue;
+        }
+        let mut meta = match d.result.clone() {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        meta.insert("expire_reason".into(), json!(reason));
+        meta.insert("expired_at".into(), json!(now));
+        let meta_val = Value::Object(meta);
+        if steve_store::DecisionRows(tx).apply(
+            &d,
+            steve_store::decision_repo::DecisionChange::Expire,
+            &meta_val,
+            None,
+        )? {
+            expired += 1;
+        }
+    }
+    Ok(expired)
+}
+
 impl GitHub {
     async fn verify_heads(
         &self,
@@ -2023,7 +2073,7 @@ impl GitHub {
         // nothing: GitHub's `updated_at` orders them
         if fx.late
             && let (Some(p), Some(t)) = (&prev, ts(&v["updated_at"]))
-            && t < p.updated
+            && t < floor_to_github_sec_ms(p.updated)
         {
             return Ok(Some(p.clone()));
         }
@@ -2100,11 +2150,14 @@ impl GitHub {
             merged_at: ts(&v["merged_at"]),
             closed_at: ts(&v["closed_at"]),
         };
+        let is_fork = v["head"]["repo"].is_null()
+            || v["base"]["repo"]["id"].as_i64().is_none()
+            || v["head"]["repo"]["id"].as_i64() != v["base"]["repo"]["id"].as_i64();
         // Steve's own PR, else a match for one nobody linked (or unlinked) yet.
         let linked = match steve {
             Some(item) => Some((item.to_string(), "steve")),
             None if row.item_id.is_none() && row.link_source.is_none() => {
-                link::match_item(tx, repo, &row)?
+                link::match_item(tx, repo, &row, is_fork)?
             }
             None => None,
         };
@@ -2143,7 +2196,7 @@ impl GitHub {
         });
         let is_open = row.state == "open";
         let is_fresh_pr_view = match (&prev, ts(&v["updated_at"])) {
-            (Some(p), Some(t)) => t >= p.updated,
+            (Some(p), Some(t)) => t >= floor_to_github_sec_ms(p.updated),
             (Some(_), None) => false,
             (None, _) => true,
         };
@@ -2175,14 +2228,30 @@ impl GitHub {
                 },
                 now,
             )?;
+            expire_stale_cr_decisions(
+                tx,
+                &repo.workspace_id,
+                &row.id,
+                if row.state == "merged" {
+                    "pr_merged"
+                } else {
+                    "pr_closed"
+                },
+                now,
+            )?;
         }
         let head_changed = prev.as_ref().is_some_and(|p| p.head_sha != row.head_sha);
         let draft_to_ready = prev.as_ref().is_some_and(|p| p.draft) && !row.draft;
         let auto_rm = Settings::of(&repo.settings).auto_review_merge;
         if is_open && is_fresh_pr_view {
-            let mut cr_repo = steve_store::change_requests::ChangeRequests(tx);
-            let mut tracked = cr_repo.get(&repo.workspace_id, &row.id)?.is_some();
+            let mut tracked = steve_store::change_requests::ChangeRequests(tx)
+                .get(&repo.workspace_id, &row.id)?
+                .is_some();
+            if head_changed {
+                expire_stale_cr_decisions(tx, &repo.workspace_id, &row.id, "head_updated", now)?;
+            }
             if head_changed && (tracked || auto_rm) {
+                let mut cr_repo = steve_store::change_requests::ChangeRequests(tx);
                 cr_repo.reset_for_new_head(
                     &repo.workspace_id,
                     "github",
@@ -2265,22 +2334,23 @@ impl GitHub {
                 } else {
                     steve_types::ChangeRequestStage::Closed
                 };
-                cr_repo.set_stage(&repo.workspace_id, &row.id, cr_stage, Some(None), None, now)?;
-                cr_repo.append_timeline(
-                    &repo.workspace_id,
-                    &row.id,
-                    cr_stage,
-                    if row.state == "merged" {
-                        "merged_on_host"
-                    } else {
-                        "closed_on_host"
-                    },
-                    &summary,
-                    &json!({ "state": row.state }),
-                    Some(&row.head_sha),
-                    "github",
-                    now,
-                )?;
+                if cr_repo.mark_terminal(&repo.workspace_id, &row.id, cr_stage, now)? {
+                    cr_repo.append_timeline(
+                        &repo.workspace_id,
+                        &row.id,
+                        cr_stage,
+                        if row.state == "merged" {
+                            "merged_on_host"
+                        } else {
+                            "closed_on_host"
+                        },
+                        &summary,
+                        &json!({ "state": row.state }),
+                        Some(&row.head_sha),
+                        "github",
+                        now,
+                    )?;
+                }
             }
             fx.signals.push(self.pr_signal(
                 repo,
@@ -3159,15 +3229,17 @@ impl GitHub {
                         }
                     }
                     let mut cr_repo = steve_store::change_requests::ChangeRequests(tx);
-                    if cr_repo.get(&repo.workspace_id, &pr.id)?.is_some() {
-                        cr_repo.set_stage(
+                    if cr_repo.get(&repo.workspace_id, &pr.id)?.is_some()
+                        && cr_repo.set_stage_if_head(
                             &repo.workspace_id,
                             &pr.id,
+                            sha,
                             steve_types::ChangeRequestStage::WaitingCi,
                             None,
                             None,
                             now,
-                        )?;
+                        )?
+                    {
                         cr_repo.append_timeline(
                             &repo.workspace_id,
                             &pr.id,
@@ -3882,5 +3954,16 @@ mod tests {
         assert!(mixed.has_failed_step);
         assert!(mixed.has_cancelled_step);
         assert!(!mixed.has_timed_out_step);
+    }
+
+    #[test]
+    fn floor_to_github_sec_ms_matches_github_second_precision() {
+        let local_ms = 1_796_722_554_054;
+        let floored = floor_to_github_sec_ms(local_ms);
+        assert_eq!(floored, 1_796_722_554_000);
+        // Same-second GitHub `updated_at` is treated as fresh (`>=`).
+        assert!(1_796_722_554_000 >= floored);
+        // Strictly older second remains rejected (`<`).
+        assert!(1_796_722_553_000 < floored);
     }
 }

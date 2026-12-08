@@ -3,6 +3,7 @@ import { VirtualList } from "@/components/virtual-list"
 import type { Virtualizer } from "@tanstack/react-virtual"
 import { observeChatLive, presentedChatLive, useChatLive } from "@/data/live"
 import { getItem, getItems } from "@/store"
+import { excludeFoldedDigestChildren } from "@/items-hierarchy"
 import type { RFile } from "@/api"
 import { Files } from "@/attach"
 import { MineButton } from "@/mine"
@@ -257,8 +258,9 @@ function MeActions({ m, last }: { m: Msg; last: boolean }) {
 function Away({ from }: { from: number }) {
   const t = useT()
   const waiting = new Set(pendingCards().map((c) => c.i.id).filter(Boolean))
-  const done = getItems().filter((i) => i.st === "done" && i.updated >= from && !i.arch)
-  const failed = getItems().filter((i) => i.st === "fail" && i.updated >= from && !i.arch && !waiting.has(i.id))
+  const visibleItems = excludeFoldedDigestChildren(getItems())
+  const done = visibleItems.filter((i) => i.st === "done" && i.updated >= from && !i.arch)
+  const failed = visibleItems.filter((i) => i.st === "fail" && i.updated >= from && !i.arch && !waiting.has(i.id))
   const name = (i: Item) => `${i.id} ${i.t}`
   const items: AwayItem[] = [
     ...failed.map((i) => ({ id: i.id, title: name(i), kind: "failed" as const, detail: i.progress || undefined, action: t("pages:chat.away.look") })),
@@ -914,7 +916,7 @@ const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing,
       aria-label={t("pages:chat.msgBy", { author: steveName })}
       className={cn("group/sm relative flex min-w-0 flex-col gap-2.5 rounded-xl outline-none transition-[background-color,box-shadow] duration-260 ease-(--ease-out)", lit)}
       data-msg={id} data-attention-reply={m.k === "steve" && !drafted ? id : undefined} data-flash={lit ? "" : undefined}>
-      <QuoteHead id={replyTo} />
+      <QuoteHead id={replyTo} itemId={m.card?.item ?? m.item} />
       <TurnInterruption m={m} />
       <SteveSays still={drafted}>
         {!m.update && !m.cardOnly && !delivered && <A2uiHost msg={id} records={m.a2ui}>
