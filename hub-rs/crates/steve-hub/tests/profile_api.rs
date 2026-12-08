@@ -1310,11 +1310,15 @@ async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
             )?;
 
             // Open & done matters: owner's vs member2's.
-            let _owner_open_matter = Matters(w).create(WS, "Owner Active Matter", &env.owner_id, now)?;
-            let _m2_open_matter = Matters(w).create(WS, "Member2 Secret Matter", &member2_id, now)?;
-            let owner_done_matter = Matters(w).create(WS, "Owner Done Matter", &env.owner_id, now)?;
+            let _owner_open_matter =
+                Matters(w).create(WS, "Owner Active Matter", &env.owner_id, now)?;
+            let _m2_open_matter =
+                Matters(w).create(WS, "Member2 Secret Matter", &member2_id, now)?;
+            let owner_done_matter =
+                Matters(w).create(WS, "Owner Done Matter", &env.owner_id, now)?;
             Matters(w).set_state(&owner_done_matter, "done", now)?;
-            let m2_done_matter = Matters(w).create(WS, "Member2 Secret Done Matter", &member2_id, now)?;
+            let m2_done_matter =
+                Matters(w).create(WS, "Member2 Secret Done Matter", &member2_id, now)?;
             Matters(w).set_state(&m2_done_matter, "done", now)?;
             Ok::<_, steve_store::StoreError>(())
         })
@@ -1340,10 +1344,22 @@ async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
         .iter()
         .filter_map(|x| x["title"].as_str())
         .collect();
-    assert!(focus_titles.contains(&"Owner Active Goal"), "{focus_titles:?}");
-    assert!(focus_titles.contains(&"Owner Active Matter"), "{focus_titles:?}");
-    assert!(!focus_titles.contains(&"Member2 Secret Open Goal"), "{focus_titles:?}");
-    assert!(!focus_titles.contains(&"Member2 Secret Matter"), "{focus_titles:?}");
+    assert!(
+        focus_titles.contains(&"Owner Active Goal"),
+        "{focus_titles:?}"
+    );
+    assert!(
+        focus_titles.contains(&"Owner Active Matter"),
+        "{focus_titles:?}"
+    );
+    assert!(
+        !focus_titles.contains(&"Member2 Secret Open Goal"),
+        "{focus_titles:?}"
+    );
+    assert!(
+        !focus_titles.contains(&"Member2 Secret Matter"),
+        "{focus_titles:?}"
+    );
 
     let result_titles: Vec<&str> = p["recent_results"]["value"]["items"]
         .as_array()
@@ -1351,12 +1367,30 @@ async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
         .iter()
         .filter_map(|x| x["title"].as_str())
         .collect();
-    assert!(result_titles.contains(&"Owner Completed Goal"), "{result_titles:?}");
-    assert!(result_titles.contains(&"Owner Completed Task"), "{result_titles:?}");
-    assert!(result_titles.contains(&"Owner Done Matter"), "{result_titles:?}");
-    assert!(!result_titles.contains(&"Member2 Secret Completed Goal"), "{result_titles:?}");
-    assert!(!result_titles.contains(&"Member2 Private Task"), "{result_titles:?}");
-    assert!(!result_titles.contains(&"Member2 Secret Done Matter"), "{result_titles:?}");
+    assert!(
+        result_titles.contains(&"Owner Completed Goal"),
+        "{result_titles:?}"
+    );
+    assert!(
+        result_titles.contains(&"Owner Completed Task"),
+        "{result_titles:?}"
+    );
+    assert!(
+        result_titles.contains(&"Owner Done Matter"),
+        "{result_titles:?}"
+    );
+    assert!(
+        !result_titles.contains(&"Member2 Secret Completed Goal"),
+        "{result_titles:?}"
+    );
+    assert!(
+        !result_titles.contains(&"Member2 Private Task"),
+        "{result_titles:?}"
+    );
+    assert!(
+        !result_titles.contains(&"Member2 Secret Done Matter"),
+        "{result_titles:?}"
+    );
 }
 
 #[tokio::test]
@@ -1435,13 +1469,8 @@ async fn create_line_clears_tombstone_and_read_only_source_returns_4xx() {
 async fn fields_patch_atomic_timezone_recomputes_online_hours_and_rejects_dup_languages() {
     let env = start_env().await;
     let now = env.modules.clock.now();
-    let (conn_id, acc_id, space_id) = ensure_owner_channel_and_space(
-        &env.store,
-        &env.owner_id,
-        "ext_sp_tz",
-        "TZ Chat",
-        now,
-    );
+    let (conn_id, acc_id, space_id) =
+        ensure_owner_channel_and_space(&env.store, &env.owner_id, "ext_sp_tz", "TZ Chat", now);
 
     let today_utc = now.div_euclid(DAY_MS);
     let mut events = Vec::new();
@@ -1450,7 +1479,10 @@ async fn fields_patch_atomic_timezone_recomputes_online_hours_and_rejects_dup_la
     while weekdays_seeded < 20 {
         if !is_utc_weekend(day_cursor) {
             for hr in [1u32, 3, 5, 7, 9] {
-                events.push((utc_day_ms(day_cursor, hr, 0), "Checking UTC morning build logs."));
+                events.push((
+                    utc_day_ms(day_cursor, hr, 0),
+                    "Checking UTC morning build logs.",
+                ));
             }
             weekdays_seeded += 1;
         }
@@ -1478,7 +1510,10 @@ async fn fields_patch_atomic_timezone_recomputes_online_hours_and_rejects_dup_la
     let utc_start = res_ref["profile"]["online_hours"]["value"]["weekdays"]["start_minute"]
         .as_u64()
         .expect("utc start_minute");
-    assert!(utc_start <= 300, "expected UTC start <= 300, got {utc_start}");
+    assert!(
+        utc_start <= 300,
+        "expected UTC start <= 300, got {utc_start}"
+    );
     let initial_tz = res_ref["profile"]["time_zone"].as_str().unwrap().to_owned();
     assert_eq!(initial_tz, "UTC");
 
@@ -1498,7 +1533,10 @@ async fn fields_patch_atomic_timezone_recomputes_online_hours_and_rejects_dup_la
             })),
         )
         .await;
-    assert_eq!(st_bad, 400, "expected 400 for duplicate language codes: {res_bad}");
+    assert_eq!(
+        st_bad, 400,
+        "expected 400 for duplicate language codes: {res_bad}"
+    );
 
     let (st_check, view_after_bad) = env.call("GET", "/api/me/profile", None).await;
     assert_eq!(st_check, 200);
@@ -1586,5 +1624,8 @@ async fn patch_line_text_and_confirm_preserves_owner_edited_and_revert_update_re
             None,
         )
         .await;
-    assert_eq!(st_rev, 409, "revert update revision must fail 409: {rev_err}");
+    assert_eq!(
+        st_rev, 409,
+        "revert update revision must fail 409: {rev_err}"
+    );
 }

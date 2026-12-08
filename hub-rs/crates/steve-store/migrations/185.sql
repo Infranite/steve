@@ -1,47 +1,71 @@
--- 185: private owner profile derived cache (`profile_facts`) and per-source exclusion switches (`profile_source_exclusions`) (#1208).
+-- 185: remove automatic GitHub PR review and issue triage analysis settings, links,
+-- template flows, source type entries, open approvals, pending comment effects, and
+-- gh_deliveries.automation (#1204).
 
-CREATE TABLE profile_facts (
-    workspace_id TEXT NOT NULL,
-    user_id      TEXT NOT NULL,
-    field        TEXT NOT NULL CHECK (field IN (
-        'online_hours',
-        'languages',
-        'recent_results',
-        'directory_work_location',
-        'directory_manager',
-        'directory_department_chain',
-        'override_name',
-        'override_title',
-        'override_department_chain',
-        'override_manager',
-        'override_work_location',
-        'owner_help_with',
-        'owner_interests'
-    )),
-    origin_class TEXT NOT NULL CHECK (origin_class IN (
-        'computed',
-        'directory_sync',
-        'owner_explicit'
-    )),
-    value_json   TEXT NOT NULL,
-    computed_at  INTEGER NOT NULL,
-    sample_days  INTEGER NOT NULL DEFAULT 0 CHECK (sample_days >= 0),
-    updated_at   INTEGER NOT NULL,
-    PRIMARY KEY (workspace_id, user_id, field)
-);
+-- 1. Strip retired repository analysis settings while preserving merge_method, delete_branch, ci_fail, and required_checks.
+UPDATE gh_repos
+   SET settings = json_remove(settings, '$.pr_review', '$.issue_triage', '$.pr_review_scope')
+ WHERE json_valid(settings)
+   AND json_type(settings) = 'object'
+   AND (
+     json_type(settings, '$.pr_review') IS NOT NULL
+     OR json_type(settings, '$.issue_triage') IS NOT NULL
+     OR json_type(settings, '$.pr_review_scope') IS NOT NULL
+   );
 
-CREATE INDEX profile_facts_ws_computed
-    ON profile_facts (workspace_id, field, computed_at);
+-- 2. Delete analysis links while leaving historical report items intact as ordinary closed items.
+DELETE FROM links
+ WHERE predicate IN (
+   'github_analysis',
+   'github_analysis_target',
+   'github_analysis_repo',
+   'github_pr_review_carrier'
+ );
 
-CREATE TABLE profile_source_exclusions (
-    workspace_id TEXT NOT NULL,
-    user_id      TEXT NOT NULL,
-    source_kind  TEXT NOT NULL CHECK (source_kind IN (
-        'channel_space',
-        'mail_connection',
-        'steve_chat'
-    )),
-    source_id    TEXT NOT NULL,
-    created_at   INTEGER NOT NULL,
-    PRIMARY KEY (workspace_id, user_id, source_kind, source_id)
-);
+-- 3. Remove triggers and disable + soft-delete retired template flows (retaining flow rows for flow_versions FK integrity).
+DELETE FROM flow_triggers
+ WHERE flow_id IN (
+   SELECT id FROM flows
+    WHERE origin IN ('template:github-pr-review', 'template:github-issue-triage')
+ );
+
+UPDATE flows
+   SET enabled = 0,
+       deleted = 1,
+       updated = updated + 1
+ WHERE origin IN ('template:github-pr-review', 'template:github-issue-triage')
+   AND (enabled <> 0 OR deleted <> 1);
+
+-- 4. Strip retired event types from source_settings.types.
+UPDATE source_settings
+   SET types = json_remove(types, '$."github.pr_review"', '$."github.issue_triage"')
+ WHERE json_valid(types)
+   AND json_type(types) = 'object'
+   AND (
+     json_type(types, '$."github.pr_review"') IS NOT NULL
+     OR json_type(types, '$."github.issue_triage"') IS NOT NULL
+   );
+
+-- 5. Dismiss any still-open github_analysis approval decisions while keeping settled history.
+UPDATE decisions
+   SET status = 'dismissed',
+       result = COALESCE(result, '{"dismissed":true}'),
+       resolved = COALESCE(resolved, created)
+ WHERE requested_by = 'github_analysis'
+   AND status = 'open';
+
+-- 6. Retire pending github_analysis comment effects and clear scheduling while preserving unknown state.
+UPDATE gh_effects
+   SET state = CASE WHEN state = 'pending' THEN 'failed' ELSE state END,
+       next_at = NULL,
+       last_error = 'github_analysis_retired'
+ WHERE state IN ('pending', 'unknown')
+   AND kind = 'comment'
+   AND decision_id IN (
+     SELECT id FROM decisions WHERE requested_by = 'github_analysis'
+   );
+
+-- 7. Drop the gh_deliveries.automation expression indexes from migration 107 and the column itself.
+DROP INDEX IF EXISTS gh_deliveries_automation_event;
+DROP INDEX IF EXISTS gh_deliveries_automation_key;
+ALTER TABLE gh_deliveries DROP COLUMN automation;

@@ -230,11 +230,7 @@ pub fn owner_personal_mems(
 /// Returns only the owner's `me` personal memory hits without assembling or charging budget for
 /// the deterministic profile header. Used by channel cross-context composition where only the
 /// `me` hits enter the outbound reasoning prompt.
-pub fn owner_personal_mem_hits(
-    c: &mut R<'_>,
-    viewer: &Viewer,
-    now: i64,
-) -> ApiResult<Vec<Hit>> {
+pub fn owner_personal_mem_hits(c: &mut R<'_>, viewer: &Viewer, now: i64) -> ApiResult<Vec<Hit>> {
     let (hits, _) = owner_personal_mems_inner(c, viewer, now, false)?;
     Ok(hits)
 }

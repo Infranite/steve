@@ -52,8 +52,8 @@ const NEW_TABLES: [(&str, i64); 44] = [
     ("channel_proactive_outbox", 164),
     ("member_settings", 172),
     ("item_proposals", 184),
-    ("profile_facts", 185),
-    ("profile_source_exclusions", 185),
+    ("profile_facts", 186),
+    ("profile_source_exclusions", 186),
 ];
 
 fn has_table(c: &Connection, name: &str) -> bool {

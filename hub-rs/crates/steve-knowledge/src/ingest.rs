@@ -200,7 +200,8 @@ pub fn ingest_in(
 
     // Gate 2b: Honor per-source profile exclusions on personal (`me`) memories so disabled IM
     // spaces, mail accounts, or Steve chat do not feed `me.md`.
-    if item.subject_type == "me" && !matches!(item.origin_kind.as_str(), "profile_ui" | "owner_file")
+    if item.subject_type == "me"
+        && !matches!(item.origin_kind.as_str(), "profile_ui" | "owner_file")
     {
         let target_user = if !item.created_by.trim().is_empty() {
             Some(item.created_by.clone())

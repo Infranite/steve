@@ -249,7 +249,6 @@ fn emit(w: &mut W<'_>, d: &Decision) {
         id: d.id.clone().into(),
         item_id: Some(d.item_id.clone().map(Into::into)),
     }));
-    super::github::emit_analysis_item_if_comment_decision(w, d);
 }
 
 impl DecisionRows<'_, W<'_>> {
@@ -751,31 +750,6 @@ pub fn all_for_item_actor(
             .from("decisions")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("item_id").eq(item))
-            .and_where(Expr::col("subject_type").eq(kind))
-            .and_where(Expr::col("requested_by").eq(actor))
-            .order_by("created", Order::Desc)
-            .order_by_expr(tie, Order::Desc),
-        decode,
-    )
-}
-
-pub(crate) fn all_for_items_actor(
-    c: &mut impl Read,
-    ws: &str,
-    items: &[&str],
-    kind: &str,
-    actor: &str,
-) -> Result<Vec<Decision>> {
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    let tie = c.db().dialect().insertion_order(Some("decisions"));
-    c.all(
-        Query::select()
-            .columns(COLUMNS)
-            .from("decisions")
-            .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("item_id").is_in(items.iter().copied()))
             .and_where(Expr::col("subject_type").eq(kind))
             .and_where(Expr::col("requested_by").eq(actor))
             .order_by("created", Order::Desc)

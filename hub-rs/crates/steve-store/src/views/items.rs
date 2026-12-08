@@ -47,7 +47,6 @@ fn select() -> SelectStatement {
         .expr(Expr::cust("EXISTS (SELECT 1 FROM item_dispatch_jobs d WHERE d.item_id=items.id)"))
         .expr(Expr::cust("EXISTS (SELECT 1 FROM wf_runs r WHERE r.parent_item_id=items.id AND r.parent_cycle=items.cycle AND r.status='running' AND r.single_session_override=0)"))
         .column(Alias::new("title_fallback"))
-        .expr(crate::github::has_analysis_report_link("items"))
         .expr(Expr::cust("EXISTS (SELECT 1 FROM decisions d WHERE d.workspace_id=items.workspace_id AND d.item_id=items.id AND d.status='open')"))
         .expr(Expr::cust("EXISTS (SELECT 1 FROM queued q JOIN sessions s ON s.id=q.session_id WHERE s.workspace_id=items.workspace_id AND s.item_id=items.id AND s.status<>'ended')"))
         .expr(Expr::cust("items.cwd IS NULL AND EXISTS (SELECT 1 FROM sessions s WHERE s.workspace_id=items.workspace_id AND s.item_id=items.id AND s.status<>'ended')"))
@@ -201,15 +200,15 @@ fn row(r: &Row<'_>) -> Result<ItemView> {
         if r.get::<bool>(37)? {
             waits.push(ItemWait::Workflow);
         }
-        if r.get::<bool>(40)? {
+        if r.get::<bool>(39)? {
             waits.push(ItemWait::Decision);
         }
-        if r.get::<bool>(41)? {
+        if r.get::<bool>(40)? {
             waits.push(ItemWait::Queued);
         }
     }
     let project_pending_next_session =
-        !matches!(state, ItemState::Closed { .. }) && r.get::<bool>(42)?;
+        !matches!(state, ItemState::Closed { .. }) && r.get::<bool>(41)?;
     let prerequisite_wait = if !matches!(state, ItemState::Closed { .. }) {
         r.get::<Option<Json<StoredWait>>>(35)
             .ok()
@@ -258,8 +257,6 @@ fn row(r: &Row<'_>) -> Result<ItemView> {
         detail_stamp: stamp.finish() & ((1 << 53) - 1),
         has_branch: r.get(22)?,
         title_fallback: r.get(38)?,
-        is_analysis_report: r.get(39)?,
-        analysis_report: None,
         project_pending_next_session,
         release_status: None,
     };
@@ -482,23 +479,7 @@ fn hydrate_release_statuses(c: &mut impl Read, mut rows: Vec<ItemView>) -> Resul
     Ok(rows)
 }
 
-fn hydrate_analysis_reports(c: &mut impl Read, mut rows: Vec<ItemView>) -> Result<Vec<ItemView>> {
-    let targets: Vec<(&str, &str)> = rows
-        .iter()
-        .filter(|v| v.is_analysis_report)
-        .map(|v| (v.ws.as_str(), v.id.as_str()))
-        .collect();
-    let mut reports = crate::github::analysis_report_views_batch(c, &targets)?;
-    for v in &mut rows {
-        if v.is_analysis_report {
-            v.analysis_report = reports.remove(&(v.ws.to_string(), v.id.to_string()));
-        }
-    }
-    Ok(rows)
-}
-
 fn hydrate(c: &mut impl Read, rows: Vec<ItemView>) -> Result<Vec<ItemView>> {
-    let rows = hydrate_analysis_reports(c, rows)?;
     hydrate_release_statuses(c, rows)
 }
 

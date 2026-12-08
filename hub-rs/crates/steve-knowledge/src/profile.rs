@@ -836,10 +836,7 @@ fn resolve_fields(
         || title.value.is_some()
         || !department.chain.is_empty()
         || manager.value.is_some()
-        || work_location
-            .value
-            .as_ref()
-            .is_some_and(|l| !l.is_empty())
+        || work_location.value.as_ref().is_some_and(|l| !l.is_empty())
         || online_hours.status != ProfileOnlineHoursStatus::NotEnoughData
         || !languages.shares.is_empty()
         || !recent_results.items.is_empty()
@@ -1091,10 +1088,7 @@ fn load_me_profile_lines(
         || title.value.is_some()
         || !department.chain.is_empty()
         || manager.value.is_some()
-        || work_location
-            .value
-            .as_ref()
-            .is_some_and(|l| !l.is_empty())
+        || work_location.value.as_ref().is_some_and(|l| !l.is_empty())
         || online_hours.status != ProfileOnlineHoursStatus::NotEnoughData
         || !languages.shares.is_empty()
         || !recent_results.items.is_empty()
@@ -1486,7 +1480,8 @@ mod tests {
     #[test]
     fn zero_activity_member_keeps_header_empty_after_facts_refresh() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("store.sqlite3"), steve_store::NoPublisher).unwrap();
+        let store =
+            Store::open(dir.path().join("store.sqlite3"), steve_store::NoPublisher).unwrap();
         let now = utc_ms(2026, 12, 1, 10, 0);
         store
             .write(|tx| {

@@ -218,11 +218,10 @@ async fn run_overview_synthesis(
                 let Some(uid) = target_user else {
                     return Ok::<_, ApiError>(ExcludedBlocks::default());
                 };
-                let exclusions: HashSet<(ProfileSourceKind, String)> =
-                    ProfileSourceExclusions(c)
-                        .list_for_user(&ws, &uid)?
-                        .into_iter()
-                        .collect();
+                let exclusions: HashSet<(ProfileSourceKind, String)> = ProfileSourceExclusions(c)
+                    .list_for_user(&ws, &uid)?
+                    .into_iter()
+                    .collect();
                 if exclusions.is_empty() {
                     return Ok(ExcludedBlocks::default());
                 }
@@ -234,13 +233,18 @@ async fn run_overview_synthesis(
                     Vec<&steve_store::knowledge::MemoryEvidenceRow>,
                 > = std::collections::HashMap::new();
                 for ev in &evs {
-                    ev_by_entry.entry(ev.entry_id.as_str()).or_default().push(ev);
+                    ev_by_entry
+                        .entry(ev.entry_id.as_str())
+                        .or_default()
+                        .push(ev);
                 }
                 let mut out = ExcludedBlocks::default();
                 for entry in &entries {
                     if matches!(
                         entry.origin_class,
-                        OriginClass::OwnerExplicit | OriginClass::OwnerEdited | OriginClass::OwnerFile
+                        OriginClass::OwnerExplicit
+                            | OriginClass::OwnerEdited
+                            | OriginClass::OwnerFile
                     ) {
                         continue;
                     }
@@ -550,7 +554,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn excluded_sources_drop_me_ingest_and_omit_non_owner_blocks_from_me_overview_synthesis() {
+    async fn excluded_sources_drop_me_ingest_and_omit_non_owner_blocks_from_me_overview_synthesis()
+    {
         use steve_modules::testkit::{ME, TestEnv, WS};
         use steve_store::base::{Level, Visibility};
         use steve_store::knowledge::{ConfidenceTier, OriginClass, SourceTrustTier};
@@ -570,7 +575,8 @@ mod tests {
         let policy = FolderPolicy::new(env.dir.path(), env.dir.path().join(".steve"));
         let now = env.clock.now();
 
-        steve_store::testkit::knowledge::seed_mail_threads(env.store()).expect("seed mail threads 1");
+        steve_store::testkit::knowledge::seed_mail_threads(env.store())
+            .expect("seed mail threads 1");
         steve_store::testkit::knowledge::seed_scoped_mail_threads(env.store())
             .expect("seed mail threads 2");
 
@@ -755,7 +761,8 @@ mod tests {
             })
             .expect("seed entries and exclude");
 
-        env.gateway.reply("Focused on kept active workspace signals.");
+        env.gateway
+            .reply("Focused on kept active workspace signals.");
         let status = refresh_overview_now(&env.modules, &source, "me.md", Some(ME), now)
             .await
             .expect("refresh_overview_now");

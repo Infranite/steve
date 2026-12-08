@@ -1343,7 +1343,6 @@ pub fn query_recent_results(
         .and_where(Expr::col(("i", "workspace_id")).eq(ws))
         .and_where(Expr::col(("i", "phase")).eq("closed"))
         .and_where(Expr::col(("i", "outcome")).eq("completed"))
-        .and_where(crate::github::has_analysis_report_link("i").not())
         .and_where(Expr::from(item_ts.clone()).gte(since_ms))
         .order_by_expr(Expr::from(item_ts), Order::Desc)
         .limit(limit as u64);
@@ -1376,8 +1375,9 @@ pub fn query_recent_results(
     if multi_member {
         apply_multi_member_matter_scope(&mut matters_q, ws, user_id, is_owner);
     }
-    let matters: Vec<(String, String, i64)> =
-        r.all(&matters_q, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let matters: Vec<(String, String, i64)> = r.all(&matters_q, |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })?;
 
     // Map each matter id to related item ids (via `links(about)` or `todos.matter_id -> item_id`).
     let matter_ids: Vec<&str> = matters.iter().map(|(id, _, _)| id.as_str()).collect();
@@ -1419,7 +1419,9 @@ pub fn query_recent_results(
                 links_q.and_where(Expr::col(("i", "requested_by")).eq(user_id));
             }
         }
-        for (mid, iid) in r.all(&links_q, |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)))? {
+        for (mid, iid) in r.all(&links_q, |row| {
+            Ok((row.get::<String>(0)?, row.get::<String>(1)?))
+        })? {
             all_item_ids.insert(iid.clone());
             matter_item_ids.entry(mid).or_default().push(iid);
         }
