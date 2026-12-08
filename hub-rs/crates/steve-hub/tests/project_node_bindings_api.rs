@@ -2318,17 +2318,6 @@ async fn remote_project_security_and_consistency_guards() {
     );
     let access_svc = ProjectAccessService::from_workspaces(hub.workspaces.clone());
 
-    let member_token = "tok_member_cop1";
-    steve_store::testkit::hub::api::seed_member_session(
-        &hub.store,
-        "sub_member_cop1",
-        "MemberCop1",
-        &[steve_store::WS],
-        member_token,
-    )
-    .unwrap();
-    let member_cookie = format!("steve_session={member_token}");
-
     // --- Copilot #1: owner-only PATCH on remote_url/default_branch, dup guard, RemoteGit invalidation ---
     let (s, p1) = hub
         .call(
@@ -2385,7 +2374,18 @@ async fn remote_project_security_and_consistency_guards() {
         (dec_id, ())
     };
 
-    // Member cannot PATCH remote_url or default_branch (403).
+    // Member cannot PATCH remote_url or default_branch (403); remove temporary member afterwards
+    // so the workspace returns to solo-owner mode for single-owner remote Node tests below.
+    let member_token = "tok_member_cop1";
+    let member_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_member_cop1",
+        "MemberCop1",
+        &[steve_store::WS],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
     for body in [
         json!({ "remote_url": "https://evil.example/repo.git" }),
         json!({ "default_branch": "evil" }),
@@ -2401,6 +2401,8 @@ async fn remote_project_security_and_consistency_guards() {
             .await;
         assert_eq!(s_mem, 403, "member must not edit git target: {err_mem}");
     }
+    steve_store::testkit::hub::authority::remove_member(&hub.store, steve_store::WS, &member_id)
+        .unwrap();
 
     // Owner cannot set duplicate active remote_url (400), and Active binding remains Active.
     let (s_dup, dup_err) = hub

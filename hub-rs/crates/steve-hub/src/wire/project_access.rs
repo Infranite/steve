@@ -212,8 +212,14 @@ impl ProjectAccessService {
             return Ok(());
         }
         let (_, caps) = self.resolve_remote_project_caps(node_id).await?;
-        if !caps.supports_remote_git_workspace() {
+        if !caps.supports_project_ops() {
             return Err(remote_project_ops_gate_error(&caps));
+        }
+        if !caps.supports_remote_git_workspace() {
+            return Err(ApiError::Json(
+                409,
+                steve_i18n::t!("hub.project.node_upgrade_required"),
+            ));
         }
         Ok(())
     }
