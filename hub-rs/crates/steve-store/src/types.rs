@@ -243,10 +243,10 @@ pub struct Project {
     pub remote_url: Option<String>,
     /// Project-level integration branch (`None` falls back to the linked GitHub repo's `default_branch`).
     pub default_branch: Option<String>,
-    #[serde(default)]
-    pub build_artifact_paths: Vec<String>,
     pub review_skill_id: Option<String>,
     pub pre_merge_checks: Vec<steve_types::PreMergeCheckRule>,
+    #[serde(default)]
+    pub build_artifact_paths: Vec<String>,
 }
 
 impl Project {
@@ -267,9 +267,9 @@ impl Project {
             updated: r.get("updated")?,
             remote_url: r.get("remote_url")?,
             default_branch: r.get("default_branch")?,
-            build_artifact_paths: json_col(r, "build_artifact_paths", Vec::new())?,
             review_skill_id: r.get("review_skill_id")?,
             pre_merge_checks: json_col(r, "pre_merge_checks", Vec::new())?,
+            build_artifact_paths: json_col(r, "build_artifact_paths", Vec::new())?,
         })
     }
 
