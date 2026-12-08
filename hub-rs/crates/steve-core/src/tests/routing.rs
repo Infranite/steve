@@ -2787,8 +2787,8 @@ async fn batch_offer_posts_dedicated_cards_so_flowback_never_collides_and_suppor
         .unwrap();
     assert!(retry_handled.already);
 
-    // Blocker #1 + Should-Fix #5: One uncarded batch summary message (with `reply_to`) +
-    // one dedicated `card_only` card message per item (with `origin`, no `reply_to` quote).
+    // #1225: One uncarded batch summary message + one dedicated `card_only` card message per item,
+    // all quoting `offer_msg_id` so batch cards and later flow-back relocations show their offer title.
     let origin_id = ms[0].id.clone();
     let all_msgs = k.db().messages(WS).unwrap();
     let summary = all_msgs
@@ -2808,8 +2808,10 @@ async fn batch_offer_posts_dedicated_cards_so_flowback_never_collides_and_suppor
         .collect();
     assert_eq!(card_msgs.len(), 2, "{all_msgs:#?}");
     assert!(
-        card_msgs.iter().all(|m| m.meta.get("reply_to").is_none()),
-        "batch card_only messages must omit reply_to so they do not repeat the user quote: {card_msgs:#?}"
+        card_msgs
+            .iter()
+            .all(|m| m.meta.get("reply_to").and_then(Value::as_str) == Some(offer_msg_id.as_str())),
+        "batch card_only messages must quote the offer message: {card_msgs:#?}"
     );
     let card_a_id = card_msgs
         .iter()
