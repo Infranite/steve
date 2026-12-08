@@ -750,10 +750,15 @@ impl Channels {
                         .existing
                         .as_ref()
                         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
-                    // Mark this connection's identity as left and remove its bot member row so
-                    // `own_active_bot_count` drops immediately and cannot mask a silent third-party bot.
-                    registration::leave_identity(w, &s.id, &cx.conn, cx.now)?;
-                    member_repo::remove(w, &s.id, &cx.facts.account_id)?;
+                    if !archived {
+                        // Mark this connection's identity as left and remove its bot member row so
+                        // `own_active_bot_count` drops immediately and cannot mask a silent third-party bot.
+                        // Archiving/disbanding is chat-level (`spaces.status = "archived"`) and preserves
+                        // per-connection `left_at` so unarchiving neither resurrects departed connections
+                        // nor strands active sibling connections.
+                        registration::leave_identity(w, &s.id, &cx.conn, cx.now)?;
+                        member_repo::remove(w, &s.id, &cx.facts.account_id)?;
+                    }
                     if s.kind != "dm" {
                         registration::reset_membership(w, &s.id, cx.now)?;
                     }
@@ -1084,12 +1089,19 @@ impl Channels {
         )?;
         if !created {
             // added back after leaving (or a space first seen through a message): refresh it
-            registration::rejoin_identity(w, &space.id, conn)?;
-            if space.via.is_empty() {
-                registration::restore_connection(w, ws, &space.id, conn, &space.external_id, now)?;
-            }
-            registration::set_state(w, &space.id, registration::State::Active, now)?;
-            if !fresh_info && space.kind != "dm" {
+            let rejoined = registration::rejoin_identity(w, &space.id, conn)?;
+            let attached = space.via.is_empty()
+                && registration::restore_connection(
+                    w,
+                    ws,
+                    &space.id,
+                    conn,
+                    &space.external_id,
+                    now,
+                )?;
+            let reactivated = space.status != "active"
+                && registration::set_state(w, &space.id, registration::State::Active, now)?;
+            if (!fresh_info || rejoined || attached || reactivated) && space.kind != "dm" {
                 registration::reset_membership(w, &space.id, now)?;
             }
             apply_info(

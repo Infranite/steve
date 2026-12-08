@@ -3067,17 +3067,10 @@ async fn handle_space_updated(
                     ev.metadata.as_ref(),
                     now,
                 )?;
-                let unarchived = if matches!(ev.change, SpaceChangeKind::Unarchived)
-                    && space.status != "active"
-                {
-                    let rejoined = space.status == "archived"
-                        && registration::rejoin_identity(w, &space.id, conn)?;
-                    let activated =
-                        registration::set_state(w, &space.id, registration::State::Active, now)?;
-                    rejoined || activated
-                } else {
-                    false
-                };
+                let unarchived = matches!(ev.change, SpaceChangeKind::Unarchived)
+                    && space.status == "archived"
+                    && steve_store::channel_spaces::is_active_connection(w, &space.id, conn)?
+                    && registration::set_state(w, &space.id, registration::State::Active, now)?;
                 let mut renamed_avatar_changed = false;
                 if let Some(meta) = ev.metadata.as_ref() {
                     match ev.change {

@@ -271,6 +271,11 @@ pub fn see(
         },
     )?;
     if let Some((left_at, old_owner, old_platform)) = existing {
+        let owner = if left_at.is_some() {
+            owner.or_else(|| old_owner.clone())
+        } else {
+            owner
+        };
         let platform = platform.or(old_platform.as_deref());
         let meta_changed = old_owner != owner || platform != old_platform.as_deref();
         if meta_changed {
@@ -531,7 +536,7 @@ pub fn leave_identity(w: &mut W<'_>, space: &str, conn: &str, now: i64) -> Resul
 }
 
 /// Clears `space_identities.left_at` when `conn` explicitly rejoins `space`
-/// (e.g. `SpaceEvent::Joined` or unarchiving an archived space).
+/// (e.g. `SpaceEvent::Joined`).
 pub fn rejoin_identity(w: &mut W<'_>, space: &str, conn: &str) -> Result<bool> {
     Ok(w.exec(
         Query::update()
