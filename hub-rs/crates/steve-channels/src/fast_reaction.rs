@@ -97,6 +97,7 @@ const INSPECT_CJK: &[&str] = &[
     "为啥",
     "怎么回事",
     "什么原因",
+    "你好像",
     "进展",
     "状态",
 ];
@@ -334,7 +335,7 @@ pub fn pick(text: &str) -> ReactionIntent {
     {
         return ReactionIntent::Approve;
     }
-    if contains_greeting_cjk(&lower)
+    if matches_any_sub(&lower, GREETING_CJK)
         || matches_any_ascii_phrase(&lower, GREETING_ASCII_PHRASES)
         || matches_any_ascii_word(&lower, GREETING_ASCII_WORDS)
     {
@@ -351,23 +352,6 @@ fn strip_leading_mentions(mut s: &str) -> &str {
         }
     }
     s
-}
-
-fn contains_greeting_cjk(haystack: &str) -> bool {
-    GREETING_CJK.iter().any(|&needle| {
-        if needle != "你好" {
-            return haystack.contains(needle);
-        }
-        let mut offset = 0;
-        while let Some(rel) = haystack[offset..].find(needle) {
-            let after = offset + rel + needle.len();
-            if !haystack[after..].starts_with('像') {
-                return true;
-            }
-            offset = after;
-        }
-        false
-    })
 }
 
 fn starts_with_control_command(lower: &str) -> bool {
