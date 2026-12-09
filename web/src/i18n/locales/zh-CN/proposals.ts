@@ -174,6 +174,7 @@ export default {
     capTokenUnlimited: "不限",
     capTokenLimit: "每周 {{count}} 条",
     actorYou: "你",
+    actorMember: "成员",
     actorSteve: "Steve",
     action: {
       auto_ingested: "自动收入提议池",

@@ -10,10 +10,24 @@ import { Empty, go, Loading, Page, Panel, Row } from "@/ui"
 import { auditActionLabel, safeHref, sourceLabel, type Translate } from "./shared"
 
 const PROPOSAL_EVENTS = ["proposal"] as const
-const CAP_DIFF_RE = /^(unlimited|limit:(\d+))\s*(?:→|->)\s*(unlimited|limit:(\d+))$/
+const CAP_DIFF_RE = /^(unlimited(?::\d+)?|limit:(\d+))\s*(?:→|->)\s*(unlimited(?::\d+)?|limit:(\d+))$/
+const INTERNAL_AUDIT_REASON_CODES = new Set([
+  "recorded_in_pool",
+  "auto_ingested",
+  "weekly_cap_exceeded",
+  "restored_to_pool",
+  "owner_pulled_into_pool",
+  "manual_merge",
+  "owner_updated_settings",
+  "structured_parent_synthesis",
+  "parent_or_linked_item_dropped",
+  "undo_settings_update",
+])
 
 function formatCapToken(token: string, digits: string | undefined, t: Translate): string {
-  if (token === "unlimited") return t("proposals:audit.capTokenUnlimited")
+  if (token === "unlimited" || token.startsWith("unlimited:")) {
+    return t("proposals:audit.capTokenUnlimited")
+  }
   return t("proposals:audit.capTokenLimit", { count: Number(digits ?? 0) })
 }
 
@@ -35,9 +49,11 @@ function formatAuditActor(
     trimmed === "me"
     || trimmed === me?.user_id
     || trimmed === me?.party_id
-    || trimmed.startsWith("usr_")
   ) {
     return me?.name?.trim() || t("proposals:audit.actorYou")
+  }
+  if (trimmed.startsWith("usr_")) {
+    return t("proposals:audit.actorMember")
   }
   return trimmed
 }
@@ -87,7 +103,9 @@ export function ProposalAuditViewPage() {
             const title = log.action === "settings_updated" && log.title === "settings"
               ? t("proposals:audit.settingsTitle")
               : (log.title || auditActionLabel(log.action, t))
-            const rawDetail = (log.summary || log.reason || "").trim()
+            const summaryText = (log.summary || "").trim()
+            const reasonText = (log.reason || "").trim()
+            const rawDetail = summaryText || (INTERNAL_AUDIT_REASON_CODES.has(reasonText) ? "" : reasonText)
             const detailLine = !rawDetail
               ? ""
               : log.action === "settings_updated"

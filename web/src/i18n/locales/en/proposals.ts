@@ -174,6 +174,7 @@ export default {
     capTokenUnlimited: "Unlimited",
     capTokenLimit: "{{count}}/week",
     actorYou: "You",
+    actorMember: "Member",
     actorSteve: "Steve",
     action: {
       auto_ingested: "Auto-ingested",

@@ -210,7 +210,8 @@ export function ProposalsSettingsPane() {
         note={t("proposals:settings.capSub")}
         data-proposal-cap-settings
       >
-        <Panel className="flex flex-col gap-4 p-4">
+        <Panel>
+          <div className="flex flex-col gap-4 p-3">
           <div className="flex flex-col gap-2">
             <SegmentedControl<ProposalWeeklyCapMode>
               value={capMode}
@@ -296,11 +297,13 @@ export function ProposalsSettingsPane() {
               {t("proposals:settings.capDirtySave")}
             </Button>
           </div>
+          </div>
         </Panel>
       </Section>
 
       <Section label={t("proposals:settings.automationTitle")}>
-        <Panel className="flex flex-col gap-4 p-4">
+        <Panel>
+          <div className="flex flex-col gap-4 p-3">
           <Switch
             checked={digestEnabled}
             onChange={(e) => setDigestEnabled(e.currentTarget.checked)}
@@ -337,11 +340,13 @@ export function ProposalsSettingsPane() {
               }}
             />
           </div>
+          </div>
         </Panel>
       </Section>
 
       <Section label={t("proposals:settings.rulesTitle")}>
-        <Panel className="flex flex-col gap-3 p-4">
+        <Panel>
+          <div className="flex flex-col gap-3 p-3">
           {rules.length === 0 ? (
             <p className="type-footnote text-muted-foreground">{t("proposals:settings.rulesEmpty")}</p>
           ) : (
@@ -394,6 +399,7 @@ export function ProposalsSettingsPane() {
             >
               {t("proposals:settings.ruleAdd")}
             </Button>
+          </div>
           </div>
         </Panel>
       </Section>

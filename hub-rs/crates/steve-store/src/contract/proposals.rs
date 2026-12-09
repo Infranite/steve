@@ -462,10 +462,10 @@ fn compute_attention(
     if raw.status != ProposalStatus::Resting {
         return (false, None);
     }
-    if let Some(snooze_until) = raw.snooze_until {
-        if snooze_until > now {
-            return (false, None);
-        }
+    if let Some(snooze_until) = raw.snooze_until
+        && snooze_until > now
+    {
+        return (false, None);
     }
     if raw.wake_triggered_at.is_some() {
         return (true, Some(ProposalAttentionReason::EventTriggered));
@@ -713,6 +713,7 @@ fn record_audit(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upsert_link(
     w: &mut W<'_>,
     ws: &str,
@@ -927,12 +928,12 @@ pub fn update_settings(
         )));
     }
     let before = get_settings(w, ws)?;
-    if let Some(expected) = req.expected_revision {
-        if before.revision != expected {
-            return Err(StoreError::Conflict(
-                "proposal_settings_changed_reload_first".into(),
-            ));
-        }
+    if let Some(expected) = req.expected_revision
+        && before.revision != expected
+    {
+        return Err(StoreError::Conflict(
+            "proposal_settings_changed_reload_first".into(),
+        ));
     }
     let auto_archive_days = req.auto_archive_days.unwrap_or(before.auto_archive_days);
     if !(MIN_AUTO_ARCHIVE_DAYS..=MAX_AUTO_ARCHIVE_DAYS).contains(&auto_archive_days) {
@@ -992,7 +993,7 @@ pub fn update_settings(
         &summary,
         "owner_updated_settings",
         "settings",
-        "#/manage/proposals",
+        "#/settings/proposals",
         actor,
         Some(ProposalUndoKind::RestoreSettings),
         Some(before_json),
@@ -1109,7 +1110,7 @@ fn find_rule(
             })
         },
     )?
-    .ok_or_else(|| StoreError::NotFound("filter rule not found".into()))
+    .ok_or_else(|| StoreError::NotFound("filter rule not found"))
 }
 
 pub fn delete_filter_rule(w: &mut W<'_>, ws: &str, id: &str) -> Result<bool> {
@@ -1176,40 +1177,37 @@ fn find_deterministic_merge_target(
         read_raw_proposal,
     )?;
 
-    if let Some(ref ext) = req.source_external_ref {
-        if !ext.trim().is_empty() {
-            if let Some(hit) = candidates
-                .iter()
-                .find(|p| p.source_external_ref.as_deref() == Some(ext.as_str()))
-            {
-                return Ok(Some(clone_raw(hit)));
-            }
-        }
+    if let Some(ref ext) = req.source_external_ref
+        && !ext.trim().is_empty()
+        && let Some(hit) = candidates
+            .iter()
+            .find(|p| p.source_external_ref.as_deref() == Some(ext.as_str()))
+    {
+        return Ok(Some(clone_raw(hit)));
     }
-    if let Some(ref target_id) = req.related_proposal_id {
-        if let Some(hit) = candidates.iter().find(|p| p.id == target_id.as_str()) {
-            return Ok(Some(clone_raw(hit)));
-        }
+    if let Some(ref target_id) = req.related_proposal_id
+        && let Some(hit) = candidates.iter().find(|p| p.id == target_id.as_str())
+    {
+        return Ok(Some(clone_raw(hit)));
     }
     let norm_title = normalize_title(&req.title);
     if !norm_title.is_empty() {
-        if let Some(ref thread_key) = req.source_thread_key {
-            if !thread_key.trim().is_empty() {
-                if let Some(hit) = candidates.iter().find(|p| {
-                    p.source_thread_key.as_deref() == Some(thread_key.as_str())
-                        && normalize_title(&p.title) == norm_title
-                }) {
-                    return Ok(Some(clone_raw(hit)));
-                }
-            }
+        if let Some(ref thread_key) = req.source_thread_key
+            && !thread_key.trim().is_empty()
+            && let Some(hit) = candidates.iter().find(|p| {
+                p.source_thread_key.as_deref() == Some(thread_key.as_str())
+                    && normalize_title(&p.title) == norm_title
+            })
+        {
+            return Ok(Some(clone_raw(hit)));
         }
-        if let Some(ref party) = req.proposer_party_id {
-            if let Some(hit) = candidates.iter().find(|p| {
+        if let Some(ref party) = req.proposer_party_id
+            && let Some(hit) = candidates.iter().find(|p| {
                 p.proposer_party_id.as_deref() == Some(party.as_str())
                     && normalize_title(&p.title) == norm_title
-            }) {
-                return Ok(Some(clone_raw(hit)));
-            }
+            })
+        {
+            return Ok(Some(clone_raw(hit)));
         }
         if !req.proposer_name.trim().is_empty() {
             let pname = req.proposer_name.trim();
@@ -1569,16 +1567,15 @@ pub fn ingest_proposal(
         .map_err(|e| StoreError::Storage(format!("serialize options: {e}")))?;
     let capability_kind = req.capability_kind.unwrap_or(ProposalCapabilityKind::CanDo);
     let wake_kind = req.wake_kind.unwrap_or(ProposalWakeKind::None);
-    let wake_lead_ms = req.wake_lead_ms.unwrap_or_else(|| {
-        if matches!(
-            wake_kind,
-            ProposalWakeKind::Date | ProposalWakeKind::CalendarDay
-        ) {
-            steve_types::DEFAULT_CALENDAR_WAKE_LEAD_MS
-        } else {
-            0
-        }
-    });
+    let default_wake_lead_ms = if matches!(
+        wake_kind,
+        ProposalWakeKind::Date | ProposalWakeKind::CalendarDay
+    ) {
+        steve_types::DEFAULT_CALENDAR_WAKE_LEAD_MS
+    } else {
+        0
+    };
+    let wake_lead_ms = req.wake_lead_ms.unwrap_or(default_wake_lead_ms);
     let conclusion = if req.conclusion.trim().is_empty() {
         req.recommendation.trim().to_owned()
     } else {
@@ -2074,7 +2071,7 @@ pub fn upsert_external_link(
     links
         .into_iter()
         .find(|l| l.provider == provider && l.external_id == external_id)
-        .ok_or_else(|| StoreError::NotFound("external link missing after upsert".into()))
+        .ok_or_else(|| StoreError::NotFound("external link missing after upsert"))
 }
 
 pub fn find_by_external_id(
@@ -2142,10 +2139,11 @@ pub fn update_proposal(
             .collect();
     }
     if req.accept_suggested_tag {
-        if let Some(sug) = raw.suggested_tag.take() {
-            if !sug.trim().is_empty() && !raw.tags.iter().any(|t| t == sug.trim()) {
-                raw.tags.push(sug.trim().to_owned());
-            }
+        if let Some(sug) = raw.suggested_tag.take()
+            && !sug.trim().is_empty()
+            && !raw.tags.iter().any(|t| t == sug.trim())
+        {
+            raw.tags.push(sug.trim().to_owned());
         }
     } else if req.clear_suggested_tag {
         raw.suggested_tag = None;
@@ -2867,7 +2865,7 @@ pub fn mark_started_parent_synthesis(
         &codes.join(","),
         "structured_parent_synthesis",
         "synthesis",
-        &format!("#/item/{parent_item_id}"),
+        &format!("#/items/{parent_item_id}"),
         actor,
         None,
         None,
@@ -3183,12 +3181,12 @@ pub fn proposals_for_item(
     let mut seen: HashSet<String> = started_raws.iter().map(|p| p.id.clone()).collect();
     let mut all_raws = started_raws;
     for (pid, role) in linked_ids {
-        if role == ProposalLinkRole::ReturnedFrom.as_str() && seen.insert(pid.clone()) {
-            if let Ok(raw) = get_raw_proposal(r, ws, &pid) {
-                if raw.started_item_id.is_none() {
-                    all_raws.push(raw);
-                }
-            }
+        if role == ProposalLinkRole::ReturnedFrom.as_str()
+            && seen.insert(pid.clone())
+            && let Ok(raw) = get_raw_proposal(r, ws, &pid)
+            && raw.started_item_id.is_none()
+        {
+            all_raws.push(raw);
         }
     }
 
@@ -3636,7 +3634,7 @@ pub fn undo_audit(
     list_audit_logs(w, ws, 50)?
         .into_iter()
         .find(|a| a.id == audit_id)
-        .ok_or_else(|| StoreError::NotFound("audit missing after undo".into()))
+        .ok_or_else(|| StoreError::NotFound("audit missing after undo"))
 }
 
 pub fn weekly_digest(r: &mut impl Read, ws: &str, now: i64) -> Result<ProposalWeeklyDigestView> {
