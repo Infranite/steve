@@ -982,6 +982,11 @@ pub async fn complete_running_turn_with_reply(
     candidate_text: &str,
     now_ms: i64,
 ) -> ChannelResult<TurnCompletionOutcome> {
+    // Skip without awaiting `send_lock` when another settler already holds `settling_turns`
+    // (non-final `scope_send` does not acquire `settling_turns`, so it still serializes first).
+    if rt.is_turn_settling(turn_id) {
+        return Ok(TurnCompletionOutcome::NotRunning);
+    }
     let send_guard = rt.send_lock(turn_id).lock_owned().await;
     let Some(settling_guard) = rt.try_begin_settling(turn_id) else {
         return Ok(TurnCompletionOutcome::NotRunning);
@@ -1698,6 +1703,11 @@ pub(crate) async fn on_session_event(
             // Keep the exact same lock order as `ScopeRuntime::scope_send` (`send_lock` -> `try_begin_settling`)
             // while preserving the Dekker handshake loop paired with `DispatchingGuard::finish_and_take_saw_event`.
             let (send_guard, settling_guard) = loop {
+                // Non-final `scope_send` never sets `settling_turns`, so checking first avoids
+                // blocking duplicate idle events behind an active settler's disclosure wait.
+                if rt.is_turn_settling(&turn.id) {
+                    return Ok(());
+                }
                 let send_guard = rt.send_lock(&turn.id).lock_owned().await;
                 let Some(guard) = rt.try_begin_settling(&turn.id) else {
                     drop(send_guard);
