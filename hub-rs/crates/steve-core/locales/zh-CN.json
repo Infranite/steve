@@ -419,6 +419,7 @@
   "core.thread.route_failed_harness_unavailable": "（消息判断失败：路由运行环境 %{harness} 无法初始化会话。请到「设备」页查看诊断详情，或在「设置 → 模型」切换路由模型）",
   "core.thread.route_failed_installing": "（消息判断暂时不可用：路由运行环境 %{harness} 正在安装或更新，完成后会自动恢复，请稍后再试）",
   "core.thread.route_failed_missing": "（消息判断失败：路由运行环境 %{harness} 未安装或找不到适配器命令。请到「设备」页安装/刷新服务环境，或在「设置 → 模型」切换路由模型）",
+  "core.thread.route_failed_needs_tools": "（消息判断失败：当前路由模型在禁用工具时仍尝试调用工具。请到「设置 → 模型」切换支持强制关闭工具的路由运行环境或模型）",
   "core.thread.route_failed_startup": "（消息判断失败：路由模型进程无法启动。请到「设备」页检查运行环境状态，或在「设置 → 模型」切换路由模型）",
   "core.thread.route_failed_timeout": "（消息判断超时：路由模型未在规定时间内响应。请稍后重试，或在「设置 → 模型」检查路由模型配置）",
   "core.thread.route_failed_version_too_old": "（消息判断失败：路由运行环境 %{harness} 版本低于最低要求（%{minimum}）。请到「设备」页更新该运行环境，或在「设置 → 模型」切换路由模型）",

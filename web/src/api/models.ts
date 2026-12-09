@@ -29,7 +29,7 @@ export type ModelSteve = {
   note: string | null
   model_note: string | null
 }
-export type ModelHarness = { id: string; name: string; efforts: { key: ReasoningEffort; label: string }[]; effort_mode?: EffortMode; effort_map?: EffortMapping[]; default_models: string[] }
+export type ModelHarness = { id: string; name: string; tools_off_enforced?: boolean; efforts: { key: ReasoningEffort; label: string }[]; effort_mode?: EffortMode; effort_map?: EffortMapping[]; default_models: string[] }
 export type ModelAgent = { harness: string; name: string; models: string[]; default: string | null; value: string | null }
 export type ModelsSettingsView = {
   lightweight?: ModelChoice | null
@@ -46,13 +46,13 @@ export type ModelSetupView = {
   lightweight?: ModelChoice | null
   lightweight_effective?: ModelChoice
   bot_revision: number
-  harnesses: { id: string; name: string; ready: boolean | null; judgments: boolean }[]
+  harnesses: { id: string; name: string; ready: boolean | null; judgments: boolean; tools_off_enforced?: boolean }[]
   purposes: { key: string; label: string; role?: "primary" | "lightweight"; follows: boolean; effective: { harness: string; models: string[] } }[]
 }
 
 export type Used = { calls: number; ok_at: number | null; failed_at: number | null }
 export type CatalogModel = { id: string; label: string; family: string; via: string | null; note: string | null; efforts: string[]; effort_map?: EffortMapping[]; used?: Used }
-export type Catalog = { harness: string; name: string; source: string; default: string | null; efforts?: string[]; effort_mode?: EffortMode; effort_map?: EffortMapping[]; families: string[]; models: CatalogModel[] }
+export type Catalog = { harness: string; name: string; tools_off_enforced?: boolean; source: string; default: string | null; efforts?: string[]; effort_mode?: EffortMode; effort_map?: EffortMapping[]; families: string[]; models: CatalogModel[] }
 
 export const modelsApi = {
   get: () => modReq<ModelsSettingsView>("GET", "/settings/models"),

@@ -886,7 +886,7 @@ export function AskChips({ m }: { m: Msg }) {
 export function Rerun({ m }: { m: Msg }) {
   const t = useT(), clientId = useRef(newClientId()), inFlight = useRef(false)
   const [busy, setBusy] = useState(false), [error, setError] = useState("")
-  const failed = m.steps?.answer?.failed || m.steps?.research?.stopped === "failed"
+  const failed = m.steps?.answer?.failed || m.steps?.research?.stopped === "failed" || (m.error === true && !m.offers?.length)
   if (!m.rerun && !failed) return null
   const q = threadMsg(m.rerun ?? m.origin ?? m.replyTo ?? "")
   if (q?.k !== "me" || !q.t || m.item) return null

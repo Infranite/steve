@@ -322,6 +322,11 @@ pub enum SystemPromptMode<'a> {
     AcpAppend,
     /// Standard ACP `systemPrompt` with `mode = "override"`.
     AcpOverride,
+    /// Prefer ACP `systemPrompt` `mode = "override"`, falling back to the adapter's declared
+    /// `append_system_context` (`AcpSystemPrompt` or `MetaAppend`) when `override` is unavailable;
+    /// otherwise leaves `Opened.system_prompt = false` so the caller prepends into the first user
+    /// prompt.
+    AcpOverrideOrAppend(Option<&'a steve_harness_spec::AppendSystemContext>),
     /// Adapter `_meta.<namespace>.systemPrompt = { "append": text }` when
     /// `agentCapabilities._meta.<namespace>.systemPrompt.append` is truthy.
     MetaAppend(&'a str),
@@ -608,49 +613,27 @@ async fn initialize_session(l: &Conn, c: &OpenConfig<'_>) -> Result<Initialized,
     // - `_meta.<namespace>.systemPrompt.append` requires truthy capability under `_meta`.
     let (system_prompt_json, system_prompt_meta) = match c.system_prompt {
         Some(sp) => match sp.mode {
-            SystemPromptMode::AcpAppend => {
-                let cap = init.pointer("/agentCapabilities/sessionCapabilities/systemPrompt");
-                let supported = cap.is_some_and(|v| {
-                    !v.is_null()
-                        && v != &Value::Bool(false)
-                        && v.pointer("/mode/append") != Some(&Value::Bool(false))
-                });
-                let payload = supported.then(|| {
-                    json!({
-                        "mode": "append",
-                        "content": [{"type": "text", "text": sp.text}],
-                    })
-                });
-                (payload, None)
-            }
-            SystemPromptMode::AcpOverride => {
-                let supported = init
-                    .pointer("/agentCapabilities/sessionCapabilities/systemPrompt/mode/override")
-                    .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
-                let payload = supported.then(|| {
-                    json!({
-                        "mode": "override",
-                        "content": [{"type": "text", "text": sp.text}],
-                    })
-                });
-                (payload, None)
+            SystemPromptMode::AcpAppend => (acp_append_payload(&init, sp.text), None),
+            SystemPromptMode::AcpOverride => (acp_override_payload(&init, sp.text), None),
+            SystemPromptMode::AcpOverrideOrAppend(fallback) => {
+                if let Some(payload) = acp_override_payload(&init, sp.text) {
+                    (Some(payload), None)
+                } else {
+                    match fallback {
+                        Some(steve_harness_spec::AppendSystemContext::AcpSystemPrompt) => {
+                            (acp_append_payload(&init, sp.text), None)
+                        }
+                        Some(steve_harness_spec::AppendSystemContext::MetaAppend { namespace }) => {
+                            (None, meta_append_payload(&init, namespace, sp.text))
+                        }
+                        Some(steve_harness_spec::AppendSystemContext::CliFlag { .. }) | None => {
+                            (None, None)
+                        }
+                    }
+                }
             }
             SystemPromptMode::MetaAppend(namespace) => {
-                let supported = init
-                    .pointer(&format!(
-                        "/agentCapabilities/_meta/{namespace}/systemPrompt/append"
-                    ))
-                    .is_some_and(truthy);
-                let payload = supported.then(|| {
-                    json!({
-                        namespace: {
-                            "systemPrompt": {
-                                "append": sp.text,
-                            }
-                        }
-                    })
-                });
-                (None, payload)
+                (None, meta_append_payload(&init, namespace, sp.text))
             }
         },
         None => (None, None),
@@ -660,6 +643,50 @@ async fn initialize_session(l: &Conn, c: &OpenConfig<'_>) -> Result<Initialized,
         system_prompt: system_prompt_json.is_some() || system_prompt_meta.is_some(),
         system_prompt_json,
         system_prompt_meta,
+    })
+}
+
+fn acp_append_payload(init: &Value, text: &str) -> Option<Value> {
+    let cap = init.pointer("/agentCapabilities/sessionCapabilities/systemPrompt");
+    let supported = cap.is_some_and(|v| {
+        !v.is_null()
+            && v != &Value::Bool(false)
+            && v.pointer("/mode/append") != Some(&Value::Bool(false))
+    });
+    supported.then(|| {
+        json!({
+            "mode": "append",
+            "content": [{"type": "text", "text": text}],
+        })
+    })
+}
+
+fn acp_override_payload(init: &Value, text: &str) -> Option<Value> {
+    let supported = init
+        .pointer("/agentCapabilities/sessionCapabilities/systemPrompt/mode/override")
+        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+    supported.then(|| {
+        json!({
+            "mode": "override",
+            "content": [{"type": "text", "text": text}],
+        })
+    })
+}
+
+fn meta_append_payload(init: &Value, namespace: &str, text: &str) -> Option<Value> {
+    let supported = init
+        .pointer("/agentCapabilities/_meta")
+        .and_then(|meta| meta.get(namespace))
+        .and_then(|ns| ns.pointer("/systemPrompt/append"))
+        .is_some_and(truthy);
+    supported.then(|| {
+        json!({
+            namespace: {
+                "systemPrompt": {
+                    "append": text,
+                }
+            }
+        })
     })
 }
 

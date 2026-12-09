@@ -96,7 +96,7 @@ export type Msg = { id?: string; clientId?: string; k: "me" | "steve" | "thinkin
   /* said while Steve was on a turn: waits in the queue above the composer (editable, withdrawable) until the turn ends;
    * `stopped`: a reply the user stopped */
   held?: boolean; stopped?: boolean
-  update?: Update; updates?: Update[]; rerun?: string
+  update?: Update; updates?: Update[]; rerun?: string; error?: boolean; errorCode?: string
   /** an item's one living card (§5.2): on its announcement, on the acknowledgement of your latest message to it, or on its own
    * message at the bottom when it needs you and the card was far up (`cardOnly`) */
   card?: ItemCardState; cardOnly?: boolean; wasCard?: boolean
@@ -670,6 +670,7 @@ export function msgOf(m: ConversationMessage): Msg {
     held: !!x.held || undefined, stopped: !!x.stopped || undefined, meet: x.onboard === true || undefined,
     offers: Array.isArray(x.offers) && x.offers.length ? x.offers : undefined, batchItems: Array.isArray(x.batch_items) ? x.batch_items : undefined, ask: x.ask ?? undefined, queued: x.queued ?? undefined, replyTo: x.reply_to ?? undefined, origin: x.origin ?? undefined, answer: x.answer ?? undefined,
     update: x.update ?? undefined, updates: Array.isArray(x.updates) ? x.updates : undefined, rerun: x.rerun ?? undefined,
+    error: x.error === true || undefined, errorCode: typeof x.error_code === "string" ? x.error_code : undefined,
     card: x.card?.item ? x.card : undefined, cardOnly: !!x.card_only, wasCard: !!x.was_card,
     a2ui: x.a2ui && typeof x.a2ui === "object" ? x.a2ui : undefined, a2uiAction: x.a2ui_action?.name ? x.a2ui_action : undefined,
     refs: Array.isArray(x.refs) && x.refs.length ? x.refs : undefined,

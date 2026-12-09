@@ -51,6 +51,8 @@ pub struct Harness {
     pub variant_models: Vec<String>,
     /// Steve's judgments fall back down Steve's model lists after the bot's model (declared).
     pub model_fallback: bool,
+    /// Whether `tools_off` is natively enforced (`tools_off_meta` or `tools_off_args` declared).
+    pub tools_off_enforced: bool,
     /// Words that name its quick, cheap models, best first (declared).
     #[serde(skip)]
     pub fast_models: Vec<String>,
@@ -106,6 +108,7 @@ impl Harness {
             effort_mode: p.effort_mode,
             variant_models: vec![],
             model_fallback: p.model_fallback,
+            tools_off_enforced: p.tools_off_enforced(),
             fast_models: p.fast_models.clone(),
         }
     }
