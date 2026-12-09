@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use sea_query::{Expr, ExprTrait, Query};
+use sea_query::{Expr, ExprTrait, Func, JoinType, Order, Query};
 use steve_channel_api::{AccountMode, ChannelCapabilities, TenantInfo, TenantKind};
 
 use crate::contract::Q;
@@ -75,6 +75,43 @@ pub enum SaveConnectionV2Outcome {
     NonEnterpriseCannotBindOrg {
         kind: TenantKind,
     },
+}
+
+/// Connection statuses considered active when deriving a space's enterprise organization party
+/// (aligned with `Connections::live`: transient transport `error` remains attached, whereas
+/// `paused`, `reauth`, and `revoked` connections are excluded).
+const ACTIVE_ENTERPRISE_CONNECTION_STATUSES: [&str; 2] = ["ok", "error"];
+
+/// Returns distinct non-empty `connections.org_party_id` values joined from active
+/// (`left_at IS NULL`) `space_identities` rows for `space_id` in `ws` whose connection is active
+/// (`ok` or `error`) and marked [`TenantKind::Enterprise`].
+pub fn active_space_enterprise_org_parties(
+    r: &mut impl Read,
+    ws: &str,
+    space_id: &str,
+) -> Result<Vec<String>> {
+    r.all(
+        Query::select()
+            .distinct()
+            .column(("c", "org_party_id"))
+            .from_as("space_identities", "si")
+            .join_as(
+                JoinType::InnerJoin,
+                "connections",
+                "c",
+                Expr::col(("c", "id")).equals(("si", "connection_id")),
+            )
+            .and_where(Expr::col(("si", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("si", "space_id")).eq(space_id))
+            .and_where(Expr::col(("si", "left_at")).is_null())
+            .and_where(Expr::col(("c", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("c", "status")).is_in(ACTIVE_ENTERPRISE_CONNECTION_STATUSES))
+            .and_where(Expr::col(("c", "tenant_kind")).eq(tenant_kind_str(TenantKind::Enterprise)))
+            .and_where(Expr::col(("c", "org_party_id")).is_not_null())
+            .and_where(Expr::from(Func::cust("trim").arg(Expr::col(("c", "org_party_id")))).ne(""))
+            .order_by(("c", "org_party_id"), Order::Asc),
+        |row| row.get(0),
+    )
 }
 
 /// Loads `channel.v2` state (`account_mode`, `tenant_kind`, `tenant_name`, `org_party_id`,

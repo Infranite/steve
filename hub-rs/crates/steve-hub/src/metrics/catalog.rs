@@ -810,6 +810,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Digest Bot binding rejections. Label: reason (outside_team).",
     ),
     MetricSpec::counter(
+        "steve_digest_memory_subject_rejected_total",
+        Count,
+        "Digest memory entries rejected during explicit subject validation. Label: reason (existing_memory, empty_id, not_in_candidates, invalid_target).",
+    ),
+    MetricSpec::counter(
+        "steve_digest_memory_subject_total",
+        Count,
+        "Digest memory entries accepted into ingestion by resolved subject attribution (covers both explicit about targets and inferred span attribution). Labels: subject_type (me, party, project), via (participant, space_team, connection_org, item_project, matter_project, matter_item_project, inferred).",
+    ),
+    MetricSpec::counter(
         "steve_digest_parent_summary_updates_total",
         Count,
         "Recomputations of daily digest parent summary progress. Label: trigger (batch_started, batch_lease, batch_closed, packet_finish, packet_failed, chunk).",

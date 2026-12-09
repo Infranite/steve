@@ -24,7 +24,7 @@ use steve_store::knowledge::{
     RejectedPatterns, RejectionReason, RevisionOp, RevisionStatus, SourceRole, SourceRow,
     SourceTrustTier, WriteMode,
 };
-use steve_store::{R, Read, Result, StoreError, W, sha, uid};
+use steve_store::{R, Read, References, Result, StoreError, W, sha, uid};
 
 use crate::chunk::Chunk;
 use crate::extract_text::{self, Extracted, FrontMatter};
@@ -434,19 +434,35 @@ pub fn safe_slug(raw: &str) -> String {
     }
 }
 
-/// Maps `(subject_type, subject_id)` to a clean, tool-agnostic relative path inside a memory dir.
-pub fn target_rel_path(subject_type: &str, subject_id: &str) -> String {
+/// Maps `(subject_type, subject_id, party_kind)` to a clean, tool-agnostic relative path inside
+/// a memory dir. Organization and team `party` entities stay stored with `subject_type = "party"`
+/// in the database and YAML front matter while residing under `orgs/{slug}.md`.
+pub fn target_rel_path_for_subject(
+    subject_type: &str,
+    subject_id: &str,
+    party_kind: Option<&str>,
+) -> String {
     let clean_id = subject_id
         .strip_prefix(UNRESOLVED_PREFIX)
         .unwrap_or(subject_id);
+    if (subject_type == "party" && matches!(party_kind, Some("org" | "team")))
+        || subject_type == "org"
+    {
+        return format!("orgs/{}.md", safe_slug(clean_id));
+    }
     match subject_type {
         "me" => "me.md".to_string(),
         "party" => format!("people/{}.md", safe_slug(clean_id)),
         "project" => format!("projects/{}.md", safe_slug(clean_id)),
         "repo" => format!("repos/{}.md", safe_slug(clean_id)),
-        "topic" | "org" => format!("topics/{}.md", safe_slug(clean_id)),
+        "topic" => format!("topics/{}.md", safe_slug(clean_id)),
         other => format!("{}/{}.md", safe_slug(other), safe_slug(clean_id)),
     }
+}
+
+/// Maps `(subject_type, subject_id)` to a clean, tool-agnostic relative path inside a memory dir.
+pub fn target_rel_path(subject_type: &str, subject_id: &str) -> String {
+    target_rel_path_for_subject(subject_type, subject_id, None)
 }
 
 /// Determines `(subject_type, subject_id)` from YAML front matter, falling back to directory layout.
@@ -474,6 +490,9 @@ pub fn infer_subject(rel_path: &str, front: &FrontMatter) -> (String, String) {
     if let Some(rest) = norm.strip_prefix("people/") {
         return ("party".to_string(), stem_of(rest));
     }
+    if let Some(rest) = norm.strip_prefix("orgs/") {
+        return ("org".to_string(), stem_of(rest));
+    }
     if let Some(rest) = norm.strip_prefix("projects/") {
         return ("project".to_string(), stem_of(rest));
     }
@@ -484,6 +503,29 @@ pub fn infer_subject(rel_path: &str, front: &FrontMatter) -> (String, String) {
         return ("topic".to_string(), stem_of(rest));
     }
     ("topic".to_string(), stem_of(&norm))
+}
+
+/// Determines `(subject_type, subject_id)` from YAML front matter or directory layout, promoting
+/// front-matter-less `orgs/<party_id>.md` files whose stem matches an `"org"` or `"team"` `party`
+/// in `ws` to `("party", stem)` while preserving `"org"` for standalone files outside `parties`.
+pub fn infer_subject_in_workspace(
+    r: &mut impl Read,
+    ws: &str,
+    rel_path: &str,
+    front: &FrontMatter,
+) -> Result<(String, String)> {
+    let (subject_type, subject_id) = infer_subject(rel_path, front);
+    let has_explicit_type = front.subject_type.as_deref().is_some_and(|s| !s.is_empty());
+    if !has_explicit_type
+        && subject_type == "org"
+        && matches!(
+            References(r).party_kind(ws, &subject_id)?.as_deref(),
+            Some("org" | "team")
+        )
+    {
+        return Ok(("party".to_string(), subject_id));
+    }
+    Ok((subject_type, subject_id))
 }
 
 fn stem_of(path: &str) -> String {
@@ -807,6 +849,8 @@ fn reconcile_parsed(
     doc_sha: &str,
     now: i64,
 ) -> Result<ReconcileReport> {
+    let (resolved_subject_type, resolved_subject_id) =
+        infer_subject_in_workspace(tx, &src.workspace_id, &doc.r#ref, &parsed.front)?;
     let existing: Vec<MemoryEntryRow> = MemoryEntries(tx)
         .by_source_path(&src.id, &doc.r#ref)?
         .into_iter()
@@ -1099,8 +1143,8 @@ fn reconcile_parsed(
                     simhash: blk.simhash,
                     bigram_fingerprint: &blk.bigram_fingerprint,
                     kind: blk.kind,
-                    subject_type: &parsed.subject_type,
-                    subject_id: &parsed.subject_id,
+                    subject_type: &resolved_subject_type,
+                    subject_id: &resolved_subject_id,
                     confidence_tier,
                     origin_class,
                     correction_count,
@@ -1133,8 +1177,8 @@ fn reconcile_parsed(
                 simhash: blk.simhash,
                 bigram_fingerprint: &blk.bigram_fingerprint,
                 kind: blk.kind,
-                subject_type: &parsed.subject_type,
-                subject_id: &parsed.subject_id,
+                subject_type: &resolved_subject_type,
+                subject_id: &resolved_subject_id,
                 scope_hint: "",
                 confidence_tier: ConfidenceTier::Verified,
                 origin_class: OriginClass::OwnerFile,
@@ -2170,11 +2214,13 @@ pub fn apply_overview_refresh(
     if before_overview.trim() == clean_overview {
         return Ok(None);
     }
+    let (before_subject_type, before_subject_id) =
+        infer_subject_in_workspace(tx, &source.workspace_id, rel_path, &parsed_before.front)?;
     if matches_tombstone(
         tx,
         &source.workspace_id,
-        &parsed_before.subject_type,
-        &parsed_before.subject_id,
+        &before_subject_type,
+        &before_subject_id,
         clean_overview,
     )? {
         metrics::counter!(
@@ -2455,7 +2501,8 @@ pub fn apply_proposed_revision(
     let root =
         folder_root(&src).ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
     let existing_raw = read_memory_file_from_disk(&src, &rev.rel_path)?;
-    let (subject_type, subject_id) = infer_subject(&rev.rel_path, &FrontMatter::default());
+    let (subject_type, subject_id) =
+        infer_subject_in_workspace(tx, ws, &rev.rel_path, &FrontMatter::default())?;
     let updated_md = if rev.reason == REASON_MIGRATE_SPLIT_RULES_PREFS {
         match existing_raw.as_deref() {
             Some(cur) if cur == rev.before_block => rev.after_block.clone(),
@@ -2625,7 +2672,8 @@ pub fn write_owner_overview(
     }
     let root = folder_root(source)
         .ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
-    let (subject_type, subject_id) = infer_subject(rel_path, &FrontMatter::default());
+    let (subject_type, subject_id) =
+        infer_subject_in_workspace(tx, &source.workspace_id, rel_path, &FrontMatter::default())?;
     let updated_md = match read_memory_file_from_disk(source, rel_path)? {
         Some(raw) if !raw.trim().is_empty() => render_replace_overview(&raw, clean),
         _ => render_new_memory_doc(
@@ -3965,5 +4013,57 @@ subject_id: me
             read_memory_file_at_root(&root_link_slash, "secret.md"),
             Err(ApiError::Invalid(_))
         ));
+
+        // Pre-seeded `orgs` directory symlink pointing outside root must be rejected before write.
+        let orgs_link = root_dir.path().join("orgs");
+        symlink(outside_dir.path(), &orgs_link).unwrap();
+        assert!(matches!(
+            atomic_write_file(root_dir.path(), "orgs/team-alpha.md", "escape"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            read_memory_file_at_root(root_dir.path(), "orgs/secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            remove_memory_file_if_exists(root_dir.path(), "orgs/secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(!outside_dir.path().join("team-alpha.md").exists());
+    }
+
+    #[test]
+    fn target_rel_path_for_subject_routes_orgs_and_infers_orgs_dir() {
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_team_1", Some("team")),
+            "orgs/pt_team_1.md"
+        );
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_org_1", Some("org")),
+            "orgs/pt_org_1.md"
+        );
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_person_1", Some("contact")),
+            "people/pt_person_1.md"
+        );
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_person_1", None),
+            "people/pt_person_1.md"
+        );
+        assert_eq!(target_rel_path("org", "acme"), "orgs/acme.md");
+        assert_eq!(target_rel_path("project", "prj_1"), "projects/prj_1.md");
+        assert_eq!(
+            infer_subject("orgs/acme.md", &FrontMatter::default()),
+            ("org".to_string(), "acme".to_string())
+        );
+        let party_front = FrontMatter {
+            subject_type: Some("party".to_string()),
+            subject_id: Some("pt_team_1".to_string()),
+            ..FrontMatter::default()
+        };
+        assert_eq!(
+            infer_subject("orgs/pt_team_1.md", &party_front),
+            ("party".to_string(), "pt_team_1".to_string())
+        );
     }
 }

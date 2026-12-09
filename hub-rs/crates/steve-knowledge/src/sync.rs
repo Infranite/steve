@@ -23,8 +23,8 @@ use steve_modules::contacts::memory::record_name;
 pub const SWEEP_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// Names of the objects a memory is about, “、”-joined; unknown objects are left out.
-pub fn about_names(c: &mut impl Read, about: &[ObjRef]) -> Result<String> {
-    joined_names(about, |a| References(c).name(a))
+pub fn about_names(c: &mut impl Read, ws: &str, about: &[ObjRef]) -> Result<String> {
+    joined_names(about, |a| References(c).name_in_workspace(ws, a))
 }
 
 fn joined_names(
@@ -76,7 +76,9 @@ pub fn sync_mem(tx: &mut W<'_>, id: &str, now: i64) -> Result<bool> {
         index::remove(tx, "mem", id)?;
         return Ok(false);
     }
-    let names = joined_names(&m.about, |a| References(tx).name(a))?;
+    let names = joined_names(&m.about, |a| {
+        References(tx).name_in_workspace(&m.workspace_id, a)
+    })?;
     let text = if names.is_empty() {
         m.text.clone()
     } else {
