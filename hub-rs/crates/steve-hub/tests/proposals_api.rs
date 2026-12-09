@@ -878,14 +878,23 @@ async fn proposal_pool_security_boundaries_null_clear_and_validation() {
     let party_default = e
         .store
         .write(|w| {
-            Contacts(w).create(
+            Contacts::new(w).insert(
                 "default",
                 &NewParty {
                     kind: "person".into(),
                     name: "Dana".into(),
-                    ..Default::default()
+                    aliases: vec![],
+                    rels: vec!["colleague".into()],
+                    important: false,
+                    note: String::new(),
+                    contact_kind: None,
+                    org_kind: None,
+                    user_id: None,
+                    visibility: steve_store::base::Visibility::Workspace,
+                    source: "manual".into(),
+                    source_ref: None,
+                    created_by: "owner".into(),
                 },
-                "owner",
             )
         })
         .unwrap();
