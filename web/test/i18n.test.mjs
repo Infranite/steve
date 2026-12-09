@@ -225,8 +225,14 @@ test("zh-CN puts a space between Chinese and Latin letters or digits, as everywh
   assert.deepEqual(bad, [])
 })
 
-/* keys read as whole objects rather than through t(): the built-in themes' names (themes/builtin.ts) */
-const READ_AS_OBJECTS = ["manage:look.names."]
+/* keys read as whole objects rather than through t(): built-in theme names (themes/builtin.ts) and
+ * AttentionSpec dictionaries read with Object.hasOwn in i18n/decision.ts to prevent dot-path traversal */
+const READ_AS_OBJECTS = [
+  "manage:look.names.",
+  "manage:notify.attentionSourceLabels.",
+  "manage:notify.attentionTypeLabels.",
+  "manage:notify.attentionTypeDescs.",
+]
 
 test("every key is used: a redesign that drops a text drops its key", () => {
   const code = sources(SRC).map((f) => readFileSync(f, "utf8")).join("\n")
@@ -240,6 +246,22 @@ test("every key is used: a redesign that drops a text drops its key", () => {
     unused.push(full)
   }
   assert.deepEqual(unused, [], "remove these from both languages")
+})
+
+test("attentionSpecText scopes types by sourceId:id and blocks dot-path traversal and prototype keys", async () => {
+  const { attentionSpecText } = await import("../src/i18n/decision.ts")
+  await inLang("zh-CN", () => {
+    assert.equal(attentionSpecText("attentionSourceLabels", "github", "GH"), "GitHub")
+    assert.equal(attentionSpecText("attentionTypeLabels", "review_requested", "Review", "github"), "请求我评审 PR")
+    assert.equal(attentionSpecText("attentionTypeLabels", "review_requested", "Jira review", "jira"), "Jira review")
+    assert.equal(attentionSpecText("attentionTypeLabels", "asked_me", "Custom asked", "third_party"), "Custom asked")
+    assert.equal(attentionSpecText("attentionSourceLabels", "toString", "Literal"), "Literal")
+    assert.equal(attentionSpecText("attentionSourceLabels", "github.nested", "Dotted"), "Dotted")
+  })
+  await inLang("en", () => {
+    assert.equal(attentionSpecText("attentionTypeLabels", "review_requested", "Fallback", "github"), "Review requested")
+    assert.equal(attentionSpecText("attentionTypeLabels", "review_requested", "Jira review", "jira"), "Jira review")
+  })
 })
 
 test("turn stall decision prompts format duration and blocker details in zh-CN and en", async () => {

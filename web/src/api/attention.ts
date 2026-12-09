@@ -1,6 +1,11 @@
 /* Personal reply reading and away tracking use server state, never a client-only timestamp. */
 import { modReq, qs } from "@/api"
-import type { AttentionSeenResponse, AttentionSinceResponse } from "@/gen"
+import type {
+  AttentionNotedBucket,
+  AttentionSeenResponse,
+  AttentionSinceResponse,
+  AttentionSourceSettingView,
+} from "@/gen"
 import { currentHub } from "@/hub"
 
 export type AttentionKind = "replies" | "pending" | "feed" | "channels"
@@ -42,6 +47,20 @@ export const attentionApi = {
       read: (snapshot: string, through_id: string, signal: AbortSignal) => req<unknown>("POST", "/me/attention/read", { snapshot, through_id }, signal),
       seen: (signal?: AbortSignal, opts?: { keepalive?: boolean }) => req<AttentionSeenResponse>("PUT", "/me/attention/seen", {}, signal, opts),
       since: (signal?: AbortSignal) => req<AttentionSinceResponse>("GET", "/me/attention/since", undefined, signal),
+      sources: (signal?: AbortSignal) => req<AttentionSourceSettingView[]>("GET", "/me/attention/sources", undefined, signal),
+      updateSourceType: (
+        sourceId: string,
+        candidateType: string,
+        patch: { enabled?: boolean; complete_upstream?: boolean },
+        signal?: AbortSignal,
+      ) => req<AttentionSourceSettingView>(
+        "PUT",
+        `/me/attention/sources/${encodeURIComponent(sourceId)}/types/${encodeURIComponent(candidateType)}`,
+        patch,
+        signal,
+      ),
+      noted: (signal?: AbortSignal) => req<AttentionNotedBucket[]>("GET", "/me/attention/noted", undefined, signal),
+      dismissNoted: (sourceKey: string, signal?: AbortSignal) => req<{ ok: true; dismissed: number }>("POST", "/me/attention/noted/dismiss", { source_key: sourceKey }, signal),
     }
   },
 }

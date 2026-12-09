@@ -78,7 +78,7 @@ pub fn tools() -> Vec<Value> {
         let wait_schema = json!({
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["item", "decision", "time", "party"]},
+                "kind": {"type": "string", "enum": ["item", "decision", "time", "party", "source"]},
                 "ref": {}
             },
             "required": ["kind", "ref"],
@@ -204,7 +204,7 @@ fn view(z: todo::Zone, t: &Value) -> Value {
         "id": t["id"], "text": t["text"], "kind": t["kind"], "assignee": t["assignee"],
         "state": t["state"], "due": due,
         "remind_at": at("remind_at"), "snooze_until": at("snooze_until"),
-        "pri": t["pri"], "star": t["star"], "recur": t["recur"], "source": t["source"],
+        "pri": t["pri"], "star": t["star"], "recur": t["recur"], "origin": t["origin"],
     });
     for (k, src) in [
         ("goal", "parent"),
@@ -501,6 +501,10 @@ impl TodoCall<'_> {
                     _ => TodoAssignee::Owner,
                 },
             };
+            let origin = match a.goal.as_deref() {
+                Some(parent_id) => steve_types::TodoOrigin::derived(parent_id),
+                None => steve_types::TodoOrigin::requested_agent(),
+            };
             let id = todo::create(
                 tx,
                 &todo::NewTodo {
@@ -520,9 +524,8 @@ impl TodoCall<'_> {
                     pri: a.pri,
                     star: a.star,
                     recur: a.recur.as_deref(),
-                    source: "agent",
                     writer,
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(origin)
                 },
                 now,
             )

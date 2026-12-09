@@ -1126,10 +1126,11 @@ fn goals_round_trip(f: &mut Fixture) -> Result<()> {
                 assignee: "steve".into(),
                 ..Default::default()
             },
-            source: "you",
+            origin: steve_types::TodoOrigin::requested_owner(),
             writer: "user",
             packet: None,
             inferred_kind: None,
+            sync: Default::default(),
             now: at,
         })?;
         let step_id = Todos(w).insert(TodoInput {
@@ -1142,10 +1143,11 @@ fn goals_round_trip(f: &mut Fixture) -> Result<()> {
                 parent: Some(goal_id.clone()),
                 ..Default::default()
             },
-            source: "agent",
+            origin: steve_types::TodoOrigin::derived(goal_id.clone()),
             writer: "steve",
             packet: None,
             inferred_kind: None,
+            sync: Default::default(),
             now: at + 1,
         })?;
         let prop_id = GoalProposals(w).insert(&NewGoalProposal {
@@ -1209,6 +1211,191 @@ fn goals_round_trip(f: &mut Fixture) -> Result<()> {
         GoalProposals(w).mark_rejected(&prop_id, at + 22)?;
         assert!(GoalPendingTicks(w).take("w", &goal_id)?.is_some());
         assert!(GoalPendingTicks(w).get("w", &goal_id)?.is_none());
+
+        // Attention P3 (#1207): typed Inferred todo, StepWait::Source, settings, tombstone, ledger, review.
+        let src = steve_types::SourceRef::GithubRepo {
+            connection_id: "conn_gh_pg".into(),
+            repo_id: "ghr_pg".into(),
+            repo_full_name: "acme/pg".into(),
+            event_type: "review_requested".into(),
+        };
+        let inf_id = Todos(w).insert(TodoInput {
+            ws: "w",
+            owner: "user",
+            fields: &TodoFields {
+                text: "Review PG PR".into(),
+                kind: "todo".into(),
+                ..Default::default()
+            },
+            origin: steve_types::TodoOrigin::inferred(src.clone()),
+            writer: "source:conn_gh_pg",
+            packet: None,
+            inferred_kind: Some(steve_types::InferredTodoKind::ApprovalWaiting),
+            sync: crate::digest::TodoSyncMeta {
+                connection: Some("conn_gh_pg"),
+                dedupe_key: Some("pr:pg:1"),
+                candidate_type: Some("review_requested"),
+                link: Some("https://github.com/acme/pg/pull/1"),
+                link_label: Some("acme/pg#1"),
+                closed_label: None,
+                upstream_state: Some(steve_types::UpstreamState::Open),
+                requester: Some("alice"),
+            },
+            now: at + 30,
+        })?;
+        assert!(Todos(w).add_wait(&step_id, "source", &serde_json::to_string(&src)?, at + 31)?);
+        crate::attention_intake::upsert_type_setting(
+            w,
+            "w",
+            "user",
+            "github",
+            "review_requested",
+            true,
+            false,
+            at + 32,
+        )?;
+        crate::attention_intake::insert_tombstone(
+            w,
+            "w",
+            "user",
+            &src.scope_key(),
+            "pr_assigned",
+            at + 33,
+        )?;
+        crate::attention_intake::record_candidate(
+            w,
+            &crate::attention_intake::NewCandidateLog {
+                ws: "w",
+                owner: "user",
+                source_id: "github",
+                source_connection: "conn_gh_pg",
+                source_kind: "github",
+                source_label: "GitHub",
+                scope_key: &src.scope_key(),
+                candidate_type: "review_requested",
+                kind: "owner_todo",
+                dedupe_key: "pr:pg:1",
+                title: "Review PG PR",
+                link: Some("https://github.com/acme/pg/pull/1"),
+                outcome: "created",
+                reason: None,
+                todo_id: Some(&inf_id),
+                now: at + 34,
+            },
+        )?;
+        assert_eq!(
+            crate::attention_intake::mark_todo_acted(w, "w", &inf_id, at + 35)?,
+            1
+        );
+        // Active capped dedupe, dismiss, retention prune, expired review state, and cooldown by updated_at.
+        let capped_entry = crate::attention_intake::NewCandidateLog {
+            ws: "w",
+            owner: "user",
+            source_id: "github",
+            source_connection: "conn_gh_pg",
+            source_kind: "github",
+            source_label: "GitHub",
+            scope_key: &src.scope_key(),
+            candidate_type: "review_requested",
+            kind: "owner_todo",
+            dedupe_key: "pr:pg:capped",
+            title: "Capped PG PR v1",
+            link: Some("https://github.com/acme/pg/pull/2"),
+            outcome: "capped",
+            reason: None,
+            todo_id: None,
+            now: at + 36,
+        };
+        assert!(crate::attention_intake::upsert_active_capped(
+            w,
+            &capped_entry
+        )?);
+        assert!(!crate::attention_intake::upsert_active_capped(
+            w,
+            &crate::attention_intake::NewCandidateLog {
+                title: "Capped PG PR v2",
+                now: at + 37,
+                ..capped_entry
+            },
+        )?);
+        assert_eq!(
+            crate::attention_intake::count_active_noted_for_connection(
+                w,
+                "w",
+                "user",
+                "conn_gh_pg",
+            )?,
+            1
+        );
+        assert_eq!(
+            crate::attention_intake::list_noted_buckets(w, "w", "user")?.len(),
+            1
+        );
+        // Pruning with limit 0 deletes nothing, and pruning never removes active undismissed capped rows.
+        assert_eq!(
+            crate::attention_intake::prune_candidate_log(w, "w", at + 100, 0)?,
+            0
+        );
+        assert_eq!(
+            crate::attention_intake::prune_candidate_log(w, "w", at + 100, 10)?,
+            1
+        );
+        assert_eq!(
+            crate::attention_intake::dismiss_capped_for_dedupe(
+                w,
+                "w",
+                "user",
+                "conn_gh_pg",
+                "pr:pg:capped",
+                at + 38,
+            )?,
+            1
+        );
+        crate::attention_intake::insert_type_review(
+            w,
+            &crate::attention_intake::NewTypeReview {
+                id: "atr_pg_1",
+                ws: "w",
+                owner: "user",
+                source_id: "github",
+                candidate_type: "review_requested",
+                decision_id: None,
+                acted_count: 0,
+                total_count: 5,
+                window_start: at,
+                now: at,
+            },
+        )?;
+        assert!(crate::attention_intake::set_type_review_state(
+            w,
+            "w",
+            "atr_pg_1",
+            "expired",
+            at + 1000,
+        )?);
+        assert!(crate::attention_intake::has_recent_or_open_review(
+            w,
+            "w",
+            "user",
+            "github",
+            "review_requested",
+            at + 500,
+        )?);
+        assert!(!crate::attention_intake::has_recent_or_open_review(
+            w,
+            "w",
+            "user",
+            "github",
+            "review_requested",
+            at + 1001,
+        )?);
+        // Indexed EXISTS query for open_asked_me_for_conv works identically on PostgreSQL.
+        Todos(w).add_source(&inf_id, "space:pg_conv", "msg_pg_1")?;
+        assert!(
+            Todos(w)
+                .open_asked_me_for_conv("w", "user", "space:pg_conv")?
+                .is_empty()
+        );
         Ok(())
     })?;
     Ok(())

@@ -232,7 +232,20 @@ pub fn mark_acted_for_target(
     target_id: &str,
     now: i64,
 ) -> std::result::Result<u64, StoreError> {
-    w.exec(
+    let producers: Vec<String> = w.all(
+        Query::select()
+            .column("producer_kind")
+            .from("auto_outputs")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("target_kind").eq(target_kind))
+            .and_where(Expr::col("target_id").eq(target_id))
+            .and_where(Expr::col("acted_at").is_null()),
+        |r| r.get(0),
+    )?;
+    if producers.is_empty() {
+        return Ok(0);
+    }
+    let updated = w.exec(
         Query::update()
             .table("auto_outputs")
             .value("acted_at", now)
@@ -240,7 +253,16 @@ pub fn mark_acted_for_target(
             .and_where(Expr::col("target_kind").eq(target_kind))
             .and_where(Expr::col("target_id").eq(target_id))
             .and_where(Expr::col("acted_at").is_null()),
-    )
+    )?;
+    if updated > 0 {
+        for producer in producers {
+            let label = ProducerKind::parse(&producer)
+                .map(ProducerKind::as_str)
+                .unwrap_or("module");
+            metrics::counter!("steve_auto_output_acted_total", "producer" => label).increment(1);
+        }
+    }
+    Ok(updated)
 }
 
 pub fn delete_for_target(

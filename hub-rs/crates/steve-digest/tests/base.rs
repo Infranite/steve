@@ -544,12 +544,17 @@ fn personal_todo_deadlines_need_source_words_and_handoff_needs_real_item() {
                 matter: None,
                 due: Some(NOW + window::DAY_MS),
                 due_quote: None,
-                source: "steve",
                 writer: "steve",
                 packet: None,
                 refs: vec![(cv("s1"), "m1".into())],
                 parties: vec!["alice".into()],
-                ..Default::default()
+                ..todo::NewTodo::with_origin(steve_types::TodoOrigin::inferred(
+                    steve_types::SourceRef::FlowSource {
+                        connection_id: None,
+                        source: "digest".into(),
+                        scope_ext_id: Some("space:s1".into()),
+                    },
+                ))
             };
             assert!(todo::create(tx, &t, NOW).is_err());
             t.due_quote = Some("next week");

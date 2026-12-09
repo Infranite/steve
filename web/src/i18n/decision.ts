@@ -2,9 +2,37 @@ import type { CiFailedCheck } from "../gen/CiFailedCheck.ts"
 import type { CiFailureProposalData } from "../gen/CiFailureProposalData.ts"
 import type { ProjectNodeAccessReason } from "../gen/ProjectNodeAccessReason.ts"
 import type { Said } from "../gen/Said.ts"
+import i18n from "i18next"
 import { t } from "./index.ts"
 
 const CI_HEADLINE_MAX_CHECKS = 3
+
+/**
+ * Optional UI translation for declared `AttentionSpec` labels/descriptions; falls back verbatim
+ * for third-party plugins. Reads the dictionary directly with `Object.hasOwn` (disabling `.` key
+ * path traversal) and scopes type labels/descriptions by `${sourceId}:${id}` so third-party
+ * plugins cannot collide with built-in sources.
+ */
+export function attentionSpecText(
+  bucket: "attentionSourceLabels" | "attentionTypeLabels" | "attentionTypeDescs",
+  id: string,
+  fallback: string,
+  sourceId?: string,
+): string {
+  const lookupKey = bucket === "attentionSourceLabels" ? id : sourceId ? `${sourceId}:${id}` : id
+  const langs = [i18n.resolvedLanguage, i18n.language, "en"].filter((x): x is string => Boolean(x))
+  for (const lng of langs) {
+    const bundle = i18n.getResourceBundle(lng, "manage") as
+      | { notify?: Record<string, Record<string, unknown>> }
+      | undefined
+    const dict = bundle?.notify?.[bucket]
+    if (dict && Object.prototype.hasOwnProperty.call(dict, lookupKey)) {
+      const value = dict[lookupKey]
+      if (typeof value === "string") return value
+    }
+  }
+  return fallback
+}
 
 function formatCiChecks(failed: ReadonlyArray<CiFailedCheck>): string {
   const names = failed.map((c) => c.name.trim()).filter(Boolean)
@@ -230,6 +258,14 @@ export function decisionText(said: Said): string {
       return t("views:decision.partyMerge", {
         handle: prompt.handle,
         intoName: prompt.into_name,
+      })
+    case "attention_type_review":
+      return t("views:decision.attentionTypeReview", {
+        source: attentionSpecText("attentionSourceLabels", prompt.source_id, prompt.source_label),
+        type: attentionSpecText("attentionTypeLabels", prompt.candidate_type, prompt.candidate_type_label, prompt.source_id),
+        acted: Number(prompt.acted_count),
+        total: Number(prompt.total_count),
+        days: Number(prompt.window_days),
       })
   }
 }

@@ -333,6 +333,8 @@
   "hub.nodes.install_unsupported": "目标平台没有发布包：%{platform}（支持 Apple 芯片 macOS 和 x86_64 Linux）",
   "hub.nodes.maintenance_owner_only": "仅实例管理员可查看 Node 维护记录",
   "hub.nodes.tailcat_owner_only": "仅实例管理员可开关经 tailcat 接入 Node",
+  "hub.not_found.attention_source": "没有这个注意力来源",
+  "hub.not_found.attention_type": "没有这个候选类型",
   "hub.not_found.bot": "没有这个 Bot",
   "hub.not_found.decision": "没有这个决定",
   "hub.not_found.file": "没有这个附件",

@@ -53,6 +53,8 @@ export default {
       showingLatest: "Showing latest {{shown}} of {{total}}",
       silentExpiry24h: "Expires automatically after 24 hours if left unhandled",
     },
+    attentionTypeReview: "{{source}} · {{type}}: {{acted}} of {{total}} acted on in the last {{days}} days — turn this type off?",
+    attentionTypeReviewDetail: "Only {{acted}} of {{total}} automatic to-dos were acted on over the past {{days}} days (below the {{threshold}}% threshold). Turn it off to stop creating new to-dos of this type; you can re-enable it anytime in Settings › Notifications.",
     openGitHubPullRequestDraft: "Open a draft PR ({{repo}} → {{base}}) before acceptance: {{title}}",
     openGitHubPullRequest: "Open a PR ({{repo}} → {{base}}) before acceptance: {{title}}",
     openGitHubIssuePrivate: "Open an issue in {{repo}}: {{title}}",

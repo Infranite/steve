@@ -1540,17 +1540,17 @@ pub fn effective_required_checks(
     out
 }
 
-/// Stores or removes the latest known GitHub assignees for an open PR inside `gh_repos.poll_state`.
-pub fn update_pr_assignees_in_poll_state(
+fn update_login_map_in_poll_state(
     poll_state: &mut Value,
-    pr_id: &str,
+    bucket: &str,
+    entity_id: &str,
     is_open: bool,
-    assignees: &[String],
+    logins: &[String],
 ) -> bool {
     if !poll_state.is_object() {
         *poll_state = json!({});
     }
-    let clean: Vec<String> = assignees
+    let clean: Vec<String> = logins
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -1558,20 +1558,83 @@ pub fn update_pr_assignees_in_poll_state(
         .collect();
     if !is_open || clean.is_empty() {
         return poll_state
-            .get_mut("pr_assignees")
+            .get_mut(bucket)
             .and_then(Value::as_object_mut)
-            .and_then(|m| m.remove(pr_id))
+            .and_then(|m| m.remove(entity_id))
             .is_some();
     }
-    if !poll_state["pr_assignees"].is_object() {
-        poll_state["pr_assignees"] = json!({});
+    if !poll_state[bucket].is_object() {
+        poll_state[bucket] = json!({});
     }
     let next = json!(clean);
-    if poll_state["pr_assignees"][pr_id] == next {
+    if poll_state[bucket][entity_id] == next {
         return false;
     }
-    poll_state["pr_assignees"][pr_id] = next;
+    poll_state[bucket][entity_id] = next;
     true
+}
+
+fn read_login_map_from_poll_state(
+    poll_state: &Value,
+    bucket: &str,
+    entity_id: &str,
+) -> Vec<String> {
+    poll_state[bucket][entity_id]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Stores or removes the latest known GitHub assignees for an open PR inside `gh_repos.poll_state`.
+pub fn update_pr_assignees_in_poll_state(
+    poll_state: &mut Value,
+    pr_id: &str,
+    is_open: bool,
+    assignees: &[String],
+) -> bool {
+    update_login_map_in_poll_state(poll_state, "pr_assignees", pr_id, is_open, assignees)
+}
+
+/// Stores or removes the latest known requested reviewers for an open PR inside `gh_repos.poll_state`.
+pub fn update_pr_requested_reviewers_in_poll_state(
+    poll_state: &mut Value,
+    pr_id: &str,
+    is_open: bool,
+    reviewers: &[String],
+) -> bool {
+    update_login_map_in_poll_state(
+        poll_state,
+        "pr_requested_reviewers",
+        pr_id,
+        is_open,
+        reviewers,
+    )
+}
+
+/// Reads stored requested reviewers for `pr_id` from `gh_repos.poll_state`.
+pub fn pr_requested_reviewers_from_poll_state(poll_state: &Value, pr_id: &str) -> Vec<String> {
+    read_login_map_from_poll_state(poll_state, "pr_requested_reviewers", pr_id)
+}
+
+/// Stores or removes the latest known GitHub assignees for an open issue inside `gh_repos.poll_state`.
+pub fn update_issue_assignees_in_poll_state(
+    poll_state: &mut Value,
+    issue_id: &str,
+    is_open: bool,
+    assignees: &[String],
+) -> bool {
+    update_login_map_in_poll_state(poll_state, "issue_assignees", issue_id, is_open, assignees)
+}
+
+/// Reads stored GitHub assignees for `issue_id` from `gh_repos.poll_state`.
+pub fn issue_assignees_from_poll_state(poll_state: &Value, issue_id: &str) -> Vec<String> {
+    read_login_map_from_poll_state(poll_state, "issue_assignees", issue_id)
 }
 
 /// Reads stored GitHub assignees for `pr_id` from `gh_repos.poll_state`.

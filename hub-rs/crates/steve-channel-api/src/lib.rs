@@ -14,6 +14,7 @@
 //! - Zero platform-specific logic or branching (`PlatformCode` is metadata only).
 //! - Single unified [`ChannelDriver`] + [`AccountMode`] replacing legacy split channel traits.
 
+pub mod attention;
 pub mod capabilities;
 pub mod content;
 pub mod driver;

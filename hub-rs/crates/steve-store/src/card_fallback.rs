@@ -221,6 +221,22 @@ fn prompt_title_and_impact(prompt: &DecisionPrompt) -> (String, String, String) 
             "同意合并会把两条联系人档案合为同一人（事后仍可拆分）".into(),
             format!("- **待合并标识**：{}\n- **目标联系人**：{}", pm.handle, pm.into_name),
         ),
+        DecisionPrompt::AttentionTypeReview(review) => (
+            format!("还要继续自动创建「{}」这类待办吗？", review.candidate_type_label),
+            format!(
+                "关闭后，来自 {} 的同类提醒将不再自动进入你的待办列表",
+                review.source_label
+            ),
+            format!(
+                "- **来源**：{} · {}\n- **近 {} 天响应**：{} / {} 条（低于 {}% 阈值）",
+                review.source_label,
+                review.candidate_type_label,
+                review.window_days,
+                review.acted_count,
+                review.total_count,
+                review.min_act_rate_pct
+            ),
+        ),
     }
 }
 
@@ -243,6 +259,9 @@ fn default_impact(kind: &str, subject_type: &str) -> &'static str {
         ("propose", "space") => "同意后，这类低频提醒在当前会话里只做记录，不再打扰你",
         ("propose", "item_proposal") => "同意后将按摘要新建独立事项并开始跟进",
         ("propose", "goal_proposal") => "同意后将把这项提议正式加入你的 Steve 目标列表",
+        ("propose", "attention_type_review") => {
+            "选择后将决定关闭这类自动待办，或继续保留进入待办列表"
+        }
         ("propose", "gh_ci_rerun") => "同意后将重新触发失败的 GitHub CI 任务",
         ("propose", "project_node_binding_proposal") => "同意后将把该项目绑定到指定执行节点",
         ("propose", _) => "同意后将立即按这个方案新建或启动后续执行",
@@ -448,6 +467,16 @@ fn describe_option(
         }
         (_, "goal_proposal", "accept") => ("采纳目标", "正式创建这条 Steve 目标并开始跟进", true),
         (_, "goal_proposal", "dismiss") => ("暂不需要", "忽略这条目标提议，不加入目标列表", false),
+        (_, "attention_type_review", "disable") => (
+            "关闭这类待办",
+            "以后不再自动创建此类待办，可在通知设置中随时重新打开",
+            true,
+        ),
+        (_, "attention_type_review", "keep") => (
+            "继续保留",
+            "继续将这类提醒自动加入待办列表，短期内不再重复询问",
+            false,
+        ),
         (_, "gh_ci_rerun", "yes") => ("重跑失败任务", "在 GitHub 上重新运行失败的 CI 任务", true),
         (_, "gh_ci_rerun", "no") => ("暂不重跑", "忽略此次失败，不触发重跑", false),
         (_, "unpushed_commits", "open_pr") => (
@@ -586,6 +615,7 @@ fn draft_is_opaque_metadata(
             | "health_alert"
             | "party_merge"
             | "plugin_install"
+            | "attention_type_review"
     ) || matches!(
         question_template,
         Some(
@@ -597,6 +627,7 @@ fn draft_is_opaque_metadata(
                 | DecisionPrompt::HealthAlert(_)
                 | DecisionPrompt::PartyMerge(_)
                 | DecisionPrompt::UnpushedCommits { .. }
+                | DecisionPrompt::AttentionTypeReview(_)
         )
     )
 }
@@ -968,6 +999,37 @@ mod tests {
         assert!(!proposal.body.contains("opaque"));
         assert_eq!(
             validate_card(&proposal, ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+
+        let review_prompt =
+            DecisionPrompt::AttentionTypeReview(Box::new(steve_types::AttentionTypeReviewPrompt {
+                source_id: "github".into(),
+                source_label: "GitHub".into(),
+                candidate_type: "pr_review_requested".into(),
+                candidate_type_label: "PR 评审请求".into(),
+                acted_count: 1,
+                total_count: 10,
+                window_days: 14,
+                min_act_rate_pct: 20,
+            }));
+        let review_card = synthesize_card(
+            "propose",
+            "attention_type_review",
+            "atr_1",
+            None,
+            None,
+            "",
+            Some(&review_prompt),
+            "{\"opaque\":true}",
+            &["disable".into(), "keep".into()],
+            false,
+        );
+        assert_eq!(review_card.options[0].label, "关闭这类待办");
+        assert_eq!(review_card.options[1].label, "继续保留");
+        assert!(!review_card.body.contains("opaque"));
+        assert_eq!(
+            validate_card(&review_card, ValidationProfile::SystemBuilt),
             Ok(())
         );
     }

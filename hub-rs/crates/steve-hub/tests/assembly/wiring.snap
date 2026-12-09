@@ -120,8 +120,10 @@ api GET /mail/threads
 api GET /mail/threads/x
 api GET /match-rules
 api GET /me/attention
+api GET /me/attention/noted
 api GET /me/attention/replies/x
 api GET /me/attention/since
+api GET /me/attention/sources
 api GET /me/contact
 api GET /me/feed
 api GET /me/feed/x
@@ -255,6 +257,7 @@ api POST /digest/packets/x/retry
 api POST /digest/todos
 api POST /digest/todos/x
 api POST /digest/todos/x/items
+api POST /digest/todos/x/keep
 api POST /flows
 api POST /flows/draft
 api POST /flows/x/dry-run
@@ -291,6 +294,7 @@ api POST /mail/threads/x/draft
 api POST /mail/threads/x/read
 api POST /mail/threads/x/to-item
 api POST /mail/threads/x/to-knowledge
+api POST /me/attention/noted/dismiss
 api POST /me/attention/read
 api POST /me/feed/read
 api POST /me/notifications/x/seen
@@ -340,6 +344,7 @@ api PUT /kb/notes/x
 api PUT /kb/steward
 api PUT /mail/drafts/x
 api PUT /me/attention/seen
+api PUT /me/attention/sources/x/types/x
 api PUT /me/notification-policy
 api PUT /permission-policy
 api PUT /permission-policy/delegated

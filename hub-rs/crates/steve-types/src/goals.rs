@@ -1,6 +1,6 @@
 //! Shared contract types for Steve's goals (`#1206`).
 
-use crate::{DecisionId, ItemId, PartyId};
+use crate::{DecisionId, ItemId, PartyId, SourceRef};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
@@ -78,6 +78,7 @@ pub enum StepWait {
     Decision(DecisionId),
     Time(UnixMs),
     Party(PartyId),
+    Source(Box<SourceRef>),
 }
 
 impl StepWait {
@@ -87,6 +88,7 @@ impl StepWait {
             Self::Decision(_) => "decision",
             Self::Time(_) => "time",
             Self::Party(_) => "party",
+            Self::Source(_) => "source",
         }
     }
 
@@ -96,6 +98,7 @@ impl StepWait {
             Self::Decision(id) => id.as_str().to_owned(),
             Self::Time(ts) => ts.to_string(),
             Self::Party(id) => id.as_str().to_owned(),
+            Self::Source(source) => serde_json::to_string(source).unwrap_or_default(),
         }
     }
 
@@ -109,6 +112,9 @@ impl StepWait {
                 .map(Self::Time)
                 .map_err(|_| format!("invalid time wait ref `{value}`")),
             "party" if !value.is_empty() => Ok(Self::Party(PartyId::from(value))),
+            "source" if !value.is_empty() => serde_json::from_str::<SourceRef>(value)
+                .map(|s| Self::Source(Box::new(s)))
+                .map_err(|err| format!("invalid source wait ref `{value}`: {err}")),
             other => Err(format!("invalid step wait (`{other}`, `{value}`)")),
         }
     }

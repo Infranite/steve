@@ -21,7 +21,7 @@ pub use packets::{Batching, Chunk, ChunkRow, NewPacket, Packet, Packets, packets
 pub use profiles::{Profiles, Stored};
 pub use segments::{Segment, SegmentInput, Segments};
 pub use summaries::{NewSummary, Summaries, Summary};
-pub use todos::{Todo, TodoFields, TodoFilter, TodoInput, TodoWaitRow, Todos};
+pub use todos::{Todo, TodoFields, TodoFilter, TodoInput, TodoSyncMeta, TodoWaitRow, Todos};
 pub use windows::{Cursor, Windows};
 
 use crate::W;
