@@ -24,6 +24,7 @@ import { useT } from "@/i18n"
 import { st, useShellSelector } from "@/store"
 import { change, loadTodos, todosApi, useTodos } from "@/todos/data"
 import type { Todo, TodoState } from "@/todos/model"
+import type { TodoOrigin } from "@/gen"
 import { StatusDot, go } from "@/ui"
 
 function childDotStatus(phase: string, outcome: string | null): "run" | "done" | "fail" | "drop" {
@@ -36,10 +37,11 @@ function childDotStatus(phase: string, outcome: string | null): "run" | "done" |
 export function inferredTodoBadgeLabel(
   t: ReturnType<typeof useT>,
   kind?: InferredTodoKind | null,
-  source?: "steve" | "you" | "agent",
+  origin?: TodoOrigin | null,
 ): string {
   if (kind) return t(`todos:inferred.${kind}`)
-  if (source === "agent") return t("todos:origin.agent")
+  if (origin?.kind === "requested" && origin.by === "agent") return t("todos:origin.agent")
+  if (origin?.kind === "derived") return t("todos:origin.derived")
   return t("todos:origin.steve")
 }
 
@@ -128,7 +130,7 @@ function NeedsOwnerList({
                   icon={<SparklesIcon className="size-3" aria-hidden />}
                   className="shrink-0"
                 >
-                  {inferredTodoBadgeLabel(t, item.inferred_kind, "steve")}
+                  {inferredTodoBadgeLabel(t, item.inferred_kind)}
                 </Badge>
                 {item.todo_id ? (
                   <a

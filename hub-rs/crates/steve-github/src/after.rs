@@ -31,6 +31,9 @@ struct After {
     /// Automatic infrastructure CI workflow reruns queued for the owner's own pull requests.
     #[serde(default)]
     auto_reruns: Vec<AutoRerun>,
+    /// Owner to-do candidates and upstream completion sync transitions (`#1207`).
+    #[serde(default)]
+    attention: Vec<steve_types::AttentionCandidate>,
 }
 
 /// An automatic `rerun-failed-jobs` execution queued for a workspace user's PR on a platform
@@ -72,7 +75,11 @@ pub(crate) fn emit(
     for id in &fx.gh {
         crate::events::emit(tx, ws, id);
     }
-    if fx.signals.is_empty() && fx.supplements.is_empty() && fx.auto_reruns.is_empty() {
+    if fx.signals.is_empty()
+        && fx.supplements.is_empty()
+        && fx.auto_reruns.is_empty()
+        && fx.attention.is_empty()
+    {
         return Ok(());
     }
     let a = After {
@@ -80,6 +87,7 @@ pub(crate) fn emit(
         signals: std::mem::take(&mut fx.signals),
         supplements: std::mem::take(&mut fx.supplements),
         auto_reruns: std::mem::take(&mut fx.auto_reruns),
+        attention: std::mem::take(&mut fx.attention),
     };
     let payload = serde_json::to_value(&a).map_err(|e| ApiError::Internal(e.to_string()))?;
     outbox::append(tx, ws, TOPIC, VERSION, &payload)?;
@@ -137,6 +145,9 @@ impl Consumer for GitHubAfter {
             for r in &a.auto_reruns {
                 self.gh.run_auto_rerun(ws, &a.connection, r).await?;
             }
+            for cand in a.attention {
+                self.gh.deliver_attention(ws, cand)?;
+            }
             Ok::<(), String>(())
         })
         .map_err(ConsumeError::Retry)
@@ -149,6 +160,34 @@ impl Consumer for GitHubAfter {
 }
 
 impl GitHub {
+    fn deliver_attention(
+        &self,
+        ws: &str,
+        cand: steve_types::AttentionCandidate,
+    ) -> Result<(), String> {
+        let res = if let Some(submitter) = self.attention_submitter() {
+            submitter.submit_attention(ws, cand)
+        } else {
+            let now = self.now();
+            let reg = &self.connections().modules().registry;
+            self.store().write(|w| {
+                steve_modules::attention::submit_owner_todo_in_tx(w, reg, ws, &cand, now)
+            })
+        };
+        match res {
+            Ok(_) => Ok(()),
+            Err(ApiError::Forbidden(msg) | ApiError::Rule(msg) | ApiError::NotFound(msg)) => {
+                tracing::debug!(ws, "github attention candidate skipped: {msg}");
+                Ok(())
+            }
+            Err(ApiError::Invalid(fields)) => {
+                tracing::debug!(ws, ?fields, "github attention candidate invalid, skipped");
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
     /// Passes a PR comment on to its item, once: done when the item already has it (a link from
     /// `gh_signal:<connection>:<external_id>`). A closed item does not take it; record an item-scoped
     /// typed warning notice atomically with the dedupe link instead of writing to the main thread.

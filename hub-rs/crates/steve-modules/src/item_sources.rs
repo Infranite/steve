@@ -4,7 +4,9 @@
 //! schema and composes any card options directly from its capabilities; `steve-core` calls this trait
 //! without importing channel, mail, or GitHub storage tables or hardcoding per-source policies.
 
-use steve_types::{SourceDecisionOption, SourceRef};
+use steve_types::{
+    AttentionCandidate, AttentionSpec, AttentionSubmitOutcome, SourceDecisionOption, SourceRef,
+};
 
 use crate::ApiResult;
 
@@ -75,4 +77,35 @@ pub trait ItemSourceProvider: Send + Sync {
     ) -> ApiResult<()> {
         Ok(())
     }
+
+    /// Declares attention candidate types and sync capabilities (#1207). Settings switches are
+    /// generated purely from this declaration without platform-specific branches in core.
+    fn attention_spec(&self) -> Option<AttentionSpec> {
+        None
+    }
+
+    /// Optional upstream completion write-back invoked **outside** any database write transaction
+    /// ONLY when `attention_spec()` sets `supports_complete_upstream = true` AND the owner
+    /// explicitly turned the switch on. Returns `true` when the completion was dispatched/queued
+    /// upstream; errors are logged and never roll back the owner's local completion.
+    fn complete_upstream(
+        &self,
+        _ws: &str,
+        _source: &SourceRef,
+        _dedupe_key: &str,
+        _candidate_type: &str,
+    ) -> ApiResult<bool> {
+        Ok(false)
+    }
+}
+
+/// Port implemented by `steve-core` so domain modules (`steve-github`, etc.) can submit
+/// [`AttentionCandidate`] records through the single unified intake gate without adding a
+/// reverse crate edge to `steve-core`.
+pub trait AttentionSubmitter: Send + Sync {
+    fn submit_attention(
+        &self,
+        ws: &str,
+        candidate: AttentionCandidate,
+    ) -> ApiResult<AttentionSubmitOutcome>;
 }

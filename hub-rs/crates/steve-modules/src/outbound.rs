@@ -260,6 +260,12 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
                 clean_opt(&mut card.system_name);
             }
         }
+        DecisionPrompt::AttentionTypeReview(review) => {
+            clean(&mut review.source_id);
+            clean(&mut review.source_label);
+            clean(&mut review.candidate_type);
+            clean(&mut review.candidate_type_label);
+        }
         _ => {}
     }
 }

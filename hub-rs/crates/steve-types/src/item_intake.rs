@@ -211,6 +211,34 @@ pub enum SourceRef {
 }
 
 impl SourceRef {
+    /// Deterministic connection identifier key used for per-source deduplication and hourly
+    /// inferred to-do rate limits.
+    pub fn connection_key(&self) -> &str {
+        match self {
+            Self::ChannelSpace { connection_id, .. }
+            | Self::MailFolder { connection_id, .. }
+            | Self::GithubRepo { connection_id, .. } => connection_id.as_str(),
+            Self::FlowSource {
+                connection_id,
+                source,
+                ..
+            } => connection_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(source.as_str()),
+        }
+    }
+
+    /// Bounded low-cardinality kind label used by metrics and UI badges.
+    pub const fn source_kind(&self) -> &'static str {
+        match self {
+            Self::ChannelSpace { .. } => "chat",
+            Self::MailFolder { .. } => "mail",
+            Self::GithubRepo { .. } => "github",
+            Self::FlowSource { .. } => "flow",
+        }
+    }
+
     /// Default folding bucket key for candidates sharing this source reference.
     pub fn fold_key(&self) -> String {
         match self {

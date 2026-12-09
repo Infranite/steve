@@ -199,9 +199,8 @@ impl Env {
                         text,
                         kind: "goal",
                         assignee: TodoAssignee::Steve,
-                        source: "you",
                         writer: owner,
-                        ..Default::default()
+                        ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                     },
                     self.t0,
                 )
@@ -230,9 +229,8 @@ impl Env {
                         assignee: TodoAssignee::Steve,
                         waits,
                         parent: Some(goal_id),
-                        source: "agent",
                         writer: "steve",
-                        ..Default::default()
+                        ..todo::NewTodo::with_origin(steve_types::TodoOrigin::derived(goal_id))
                     },
                     self.t0,
                 )?;
@@ -731,10 +729,11 @@ fn pure_step_state_covers_all_9_states_and_p90_stale() {
                         parent: Some(goal.clone()),
                         ..Default::default()
                     },
-                    source: "agent",
+                    origin: steve_types::TodoOrigin::derived(&goal),
                     writer: "steve",
                     packet: None,
                     inferred_kind: None,
+                    sync: Default::default(),
                     now: env.t0,
                 })?;
                 Todos(w).add_wait(&tid, "time", "0", env.t0)?;
@@ -1153,10 +1152,11 @@ fn alarms_p1_6_downtime_past_grace_self_heals_closed_goal_suppressed_and_todo_al
                     remind_at: Some(way_late + 500),
                     ..Default::default()
                 },
-                source: "agent",
+                origin: steve_types::TodoOrigin::derived(&goal_open),
                 writer: "steve",
                 packet: None,
                 inferred_kind: None,
+                sync: Default::default(),
                 now: way_late,
             })?;
             steve_store::Alarms(w).mark(WS, &format!("todo:{td_steve}"))?;
@@ -1187,9 +1187,8 @@ fn goal_tick_todo_update_limits_assignee_parity_and_personal_handed() {
                     ws: WS,
                     owner: ME,
                     text: "Normal todo",
-                    source: "you",
                     writer: ME,
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                 },
                 env.t0,
             )
@@ -1207,9 +1206,8 @@ fn goal_tick_todo_update_limits_assignee_parity_and_personal_handed() {
                     text: "Owner personal goal",
                     kind: "goal",
                     assignee: TodoAssignee::Owner,
-                    source: "you",
                     writer: ME,
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                 },
                 env.t0,
             )
@@ -1261,9 +1259,8 @@ fn goal_tick_todo_update_limits_assignee_parity_and_personal_handed() {
                     text: "Replacement Steve goal",
                     kind: "goal",
                     assignee: TodoAssignee::Steve,
-                    source: "you",
                     writer: ME,
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                 },
                 env.t0 + 2,
             )?;
@@ -1315,9 +1312,8 @@ fn goal_tick_todo_update_limits_assignee_parity_and_personal_handed() {
                     owner: ME,
                     text: "Loose Steve todo",
                     assignee: TodoAssignee::Steve,
-                    source: "agent",
                     writer: "steve",
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_agent())
                 },
                 env.t0 + 5,
             )
@@ -1373,9 +1369,8 @@ fn goal_tick_todo_update_limits_assignee_parity_and_personal_handed() {
                     owner: ME,
                     text: "Delegate draft review",
                     assignee: TodoAssignee::Owner,
-                    source: "you",
                     writer: ME,
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                 },
                 env.t0 + 8,
             )?;

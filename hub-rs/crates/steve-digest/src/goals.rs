@@ -400,6 +400,22 @@ fn waits_to_rows(waits: &[TodoWaitRow], links: &StepLinks) -> Vec<StepWaitRow> {
                     .map(|d| d.question.clone()),
                 StepWait::Party(id) => links.party_names.get(id.as_str()).cloned(),
                 StepWait::Time(_) => None,
+                StepWait::Source(src) => Some(match src.as_ref() {
+                    steve_types::SourceRef::GithubRepo {
+                        repo_full_name,
+                        event_type,
+                        ..
+                    } => format!("{repo_full_name} ({event_type})"),
+                    steve_types::SourceRef::ChannelSpace {
+                        adapter, space_id, ..
+                    } => format!("{adapter}:{space_id}"),
+                    steve_types::SourceRef::MailFolder {
+                        adapter,
+                        folder_ext_id,
+                        ..
+                    } => format!("{adapter}:{folder_ext_id}"),
+                    steve_types::SourceRef::FlowSource { source, .. } => source.clone(),
+                }),
             };
             Some(StepWaitRow {
                 wait: parsed,
@@ -1036,9 +1052,8 @@ impl DecisionHandler for GoalProposalDecisions {
                     assignee: TodoAssignee::Steve,
                     target_date: proposal.target_date.as_deref(),
                     matter: proposal.matter_id.as_deref(),
-                    source: "agent",
                     writer: "steve",
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_agent())
                 },
                 now,
             )
@@ -1275,6 +1290,9 @@ impl Consumer for GoalWatchConsumer {
             GoalWatchEvent::PartyReplied { party_id, .. } => {
                 Todos(w).steps_watching_party(ws, party_id)?
             }
+            GoalWatchEvent::SourceChanged { source_ref, .. } => {
+                Todos(w).steps_watching_source(ws, source_ref)?
+            }
         };
 
         let mut seen = BTreeSet::new();
@@ -1408,6 +1426,17 @@ impl Consumer for GoalWatchConsumer {
                         .or_insert_with(|| (step.owner.clone(), Vec::new()))
                         .1
                         .push(format!("party_replied:{party_id}:{message_id}"));
+                }
+                GoalWatchEvent::SourceChanged {
+                    candidate_type,
+                    upstream_state,
+                    ..
+                } => {
+                    wake_goals
+                        .entry(goal_id.clone())
+                        .or_insert_with(|| (step.owner.clone(), Vec::new()))
+                        .1
+                        .push(format!("source_changed:{candidate_type}:{upstream_state}"));
                 }
             }
         }

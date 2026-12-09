@@ -50,6 +50,7 @@ export default {
     project_node_access_alert: { recheck: "Re-verify access", unbind: "Unbind Node" },
     project_node_binding_proposal: { confirm: "Verify and bind", reject: "Reject" },
     unpushed_commits: { open_pr: "Open PR", discard: "Discard" },
+    attention_type_review: { disable: "Turn off", keep: "Keep on" },
   },
   rel: {
     releasing: "Approved, releasing now. You'll be notified when it's done",
@@ -116,6 +117,7 @@ export default {
     project_node_access_alert: { recheck: "Access verified, binding restored", unbind: "Unbound this Node", dismiss: "Dismissed for now; will alert again if the reason changes or after recovery" },
     project_node_binding_proposal: { confirm: "Binding verified and activated", reject: "Binding proposal rejected" },
     unpushed_commits: { open_pr: "Asked agent to push and open a PR", discard: "Discarded unpushed commits, item done" },
+    attention_type_review: { disable: "Turned this to-do type off", keep: "Kept this to-do type on", dismiss: "Kept this to-do type on" },
     any: { wait: "Waiting for quota recovery", pass: "Accepted, item done", rework: "Sent back for rework", yes: "Confirmed", no: "Handled", continue: "Let it continue", delivered: "Delivery confirmed and accepted", look: "Paused, waiting for you", tosteve: "Handed to Steve", drop: "Dropped", deny: "Denied" },
     confirmYes: "Confirmed",
     confirmNo: "Noted: not right",

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { addDays, bucketOf, dayOf, dueCount, dueWhen, groups, handClientId, parseQuick, snoozeChoices, upcoming, weekEnd } from "../src/todos/model.ts"
+import { addDays, bucketOf, dayOf, dueCount, dueWhen, groups, handClientId, isClosedBySource, isExternalTodoLink, parseQuick, safeTodoLink, snoozeChoices, upcoming, weekEnd } from "../src/todos/model.ts"
 
 /* Wednesday 18 November 2026, 10:00 local time: every date below is a local day, synthetic */
 const NOW = new Date(2026, 10, 18, 10, 0).getTime()
@@ -8,7 +8,7 @@ const at = (d, h = 0, m = 0) => new Date(2026, 10, d, h, m).getTime()
 let n = 0
 const todo = (extra = {}) => ({
   id: "td" + ++n, text: "todo " + n, state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: null, due_date: null,
-  source: "you", writer: "u1", created: NOW - n * 1000, updated: NOW - n * 1000, closed: null, kind: "todo", parent: null, target_date: null,
+  origin: { kind: "requested", by: "owner" }, writer: "u1", created: NOW - n * 1000, updated: NOW - n * 1000, closed: null, kind: "todo", parent: null, target_date: null,
   remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [], ...extra,
 })
 
@@ -127,4 +127,23 @@ test("personal todo buckets, dueCount, and upcoming ignore assignee='steve' entr
   assert.deepEqual(flatIds, ["mine_today"])
   assert.equal(dueCount(xs, NOW), 1)
   assert.deepEqual(upcoming(xs, NOW, 7).map((x) => x.id), ["mine_today"])
+})
+
+test("isClosedBySource requires writer prefix source: even if source_closed_label is set", () => {
+  assert.equal(isClosedBySource({ writer: "usr_owner", source_closed_label: "GitHub" }), false)
+  assert.equal(isClosedBySource({ writer: "you", source_closed_label: "replied" }), false)
+  assert.equal(isClosedBySource({ writer: "source:conn_gh", source_closed_label: "GitHub" }), true)
+  assert.equal(isClosedBySource({ writer: "source:conn_chat" }), true)
+})
+
+test("safeTodoLink normalizes uppercase HTTP(S) schemes and rejects unsafe protocols", () => {
+  const upper = safeTodoLink("  HTTPS://EXAMPLE.COM/org/repo/pull/1  ")
+  assert.equal(upper, "https://example.com/org/repo/pull/1")
+  assert.equal(isExternalTodoLink(upper), true)
+  const internal = safeTodoLink("#/items/ST-1")
+  assert.equal(internal, "#/items/ST-1")
+  assert.equal(isExternalTodoLink(internal), false)
+  assert.equal(safeTodoLink("javascript:alert(1)"), null)
+  assert.equal(safeTodoLink("data:text/html,hi"), null)
+  assert.equal(safeTodoLink("file:///etc/passwd"), null)
 })

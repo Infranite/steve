@@ -10,7 +10,7 @@ import {
   zoned,
   type CalEvent,
 } from "../calendar/model.ts"
-import { dueDay, type Todo } from "../todos/model.ts"
+import { dueDay, isInferredTodo, safeTodoLink, type Todo } from "../todos/model.ts"
 import type { Ev } from "../data/transcript-model.ts"
 import { describeSteveTool, unwrapSteveTool } from "../data/steve-tool-display.ts"
 import type { ItemOriginView } from "../gen/ItemOriginView.ts"
@@ -624,9 +624,9 @@ export function buildTodayChecklistModel(input: {
       entityId: todo.id,
       actor: "you" as const,
       title: todo.text,
-      isInferred: todo.source === "steve",
-      sourceLabel: firstSource?.name ?? todo.matter?.title ?? undefined,
-      sourceHref: firstSource?.href ?? null,
+      isInferred: isInferredTodo(todo),
+      sourceLabel: todo.source_link_label?.trim() || firstSource?.name || todo.matter?.title || undefined,
+      sourceHref: safeTodoLink(todo.source_link) ?? safeTodoLink(firstSource?.href),
       sourceAccount: firstSource?.account ?? null,
       goalTitle: todo.parent?.text ?? null,
       todo,

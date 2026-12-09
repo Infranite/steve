@@ -7,7 +7,8 @@
 //! approves (or explicitly authorizes direct creation on that source).
 
 use serde_json::json;
-use steve_modules::item_sources::SourceIntakeState;
+use steve_modules::attention as attention_gate;
+use steve_modules::item_sources::{AttentionSubmitter, SourceIntakeState};
 use steve_modules::outbound::{strip_decision_prompt_fences, strip_untrusted_fences};
 use steve_store::base::ObjRef;
 use steve_store::base::links::{Links, NewLink};
@@ -17,6 +18,7 @@ use steve_store::{
     PendingLinkSpec, ProposalStatus, StoredProposalCandidate, item_proposal_repo,
 };
 use steve_types::{
+    AttentionCandidate, AttentionRecordReason, AttentionSubmitOutcome, CandidateKind,
     CiFailureIdentity, CiFailureProposalData, DecisionPrompt, InferredApproval, IntakeOutcome,
     ItemIntakePath, ItemOrigin, ItemProposalPrompt, ItemProposalSample, PlacementReason,
     RequestedBy, SourceDecisionOption, SourceRef, WaitContract, WaitOwner, WaitTimeoutAction,
@@ -260,6 +262,128 @@ impl Core {
     /// Submits an inferred item candidate through the single domain intake gate.
     pub fn submit_item_candidate(&self, candidate: ItemCandidate) -> Result<IntakeOutcome> {
         self.tx().submit_item_candidate(candidate)
+    }
+
+    /// Submits a plugin/source [`AttentionCandidate`] through the single unified intake gate
+    /// shared with [`Core::submit_item_candidate`] (`#1207` + `#1191`).
+    ///
+    /// - `RecordOnly` sources record EVERY `CandidateKind` (`OwnerTodo`, `ItemCandidate`, `Fyi`).
+    /// - `Fyi` records without creating a to-do or proposal card.
+    /// - `ItemCandidate` delegates straight to [`Core::submit_item_candidate`] (or records as
+    ///   `RecordOnlySource` when suppressed).
+    /// - `OwnerTodo` executes `steve_modules::attention::submit_owner_todo_in_tx`.
+    pub fn submit_attention_candidate(
+        &self,
+        ws: &str,
+        candidate: AttentionCandidate,
+        item_candidate: Option<ItemCandidate>,
+    ) -> Result<AttentionSubmitOutcome> {
+        let now = crate::util::now();
+        let fallback_registry = steve_modules::Registry::new();
+        let registry = self
+            .modules()
+            .map(|m| &m.registry)
+            .unwrap_or(&fallback_registry);
+
+        match candidate.kind {
+            CandidateKind::OwnerTodo | CandidateKind::Fyi => {
+                let db = self.store().clone();
+                db.store().write::<_, CoreError>(|w| {
+                    attention_gate::submit_owner_todo_in_tx(w, registry, ws, &candidate, now)
+                        .map_err(CoreError::from)
+                })
+            }
+            CandidateKind::ItemCandidate => {
+                let is_record_only = self.store().store().write::<_, CoreError>(|w| {
+                    if attention_gate::resolve_intake_state(w, registry, ws, &candidate.source)?
+                        == SourceIntakeState::RecordOnly
+                    {
+                        attention_gate::record_candidate_in_tx(
+                            w,
+                            registry,
+                            ws,
+                            &candidate,
+                            AttentionRecordReason::RecordOnlySource,
+                            now,
+                        )?;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                })?;
+                if is_record_only {
+                    return Ok(AttentionSubmitOutcome::Recorded {
+                        reason: AttentionRecordReason::RecordOnlySource,
+                    });
+                }
+                let Some(item_cand) = item_candidate else {
+                    return Err(CoreError::from(steve_modules::ApiError::Invalid(vec![
+                        "item_candidate".to_owned(),
+                    ])));
+                };
+                let conn = candidate.source.connection_key().to_owned();
+                let ctype = candidate.candidate_type.clone();
+                let intake_outcome = self.submit_item_candidate(item_cand)?;
+                let mapped = match intake_outcome {
+                    IntakeOutcome::Created { item_id } => {
+                        AttentionSubmitOutcome::ItemCreated { item_id }
+                    }
+                    IntakeOutcome::Proposed { decision_id } => {
+                        AttentionSubmitOutcome::Proposed { decision_id }
+                    }
+                    IntakeOutcome::Folded { decision_id } => {
+                        AttentionSubmitOutcome::Folded { decision_id }
+                    }
+                    IntakeOutcome::Muted => AttentionSubmitOutcome::Recorded {
+                        reason: AttentionRecordReason::RecordOnlySource,
+                    },
+                    IntakeOutcome::RateLimited => AttentionSubmitOutcome::Capped {
+                        source_key: conn.clone(),
+                        count: 1,
+                    },
+                };
+                metrics::counter!(
+                    "steve_attention_candidates_total",
+                    "connection" => conn,
+                    "type" => ctype,
+                    "kind" => CandidateKind::ItemCandidate.as_str(),
+                    "outcome" => mapped.metric_outcome(),
+                )
+                .increment(1);
+                Ok(mapped)
+            }
+        }
+    }
+
+    /// Evaluates 14-day inferred owner to-do act rates for `owner` and opens at most one
+    /// `attention_type_review` decision card per type below `AUTO_OUTPUT_MIN_ACT_RATE`.
+    pub fn evaluate_attention_act_rates(&self, ws: &str, owner: &str) -> Result<Vec<String>> {
+        let Some(modules) = self.modules() else {
+            return Ok(Vec::new());
+        };
+        let now = crate::util::now();
+        self.store().store().write::<_, CoreError>(|w| {
+            attention_gate::evaluate_attention_act_rates(w, &modules.registry, ws, owner, now)
+                .map_err(CoreError::from)
+        })
+    }
+}
+
+impl AttentionSubmitter for Core {
+    fn submit_attention(
+        &self,
+        ws: &str,
+        candidate: AttentionCandidate,
+    ) -> steve_modules::ApiResult<AttentionSubmitOutcome> {
+        self.submit_attention_candidate(ws, candidate, None)
+            .map_err(|err| match err {
+                CoreError::Module(api) => api,
+                CoreError::Status(400, msg) => steve_modules::ApiError::Rule(msg),
+                CoreError::Status(403, msg) => steve_modules::ApiError::Forbidden(msg),
+                CoreError::Status(404, msg) => steve_modules::ApiError::NotFound(msg),
+                CoreError::Status(409, msg) => steve_modules::ApiError::Conflict(msg),
+                other => steve_modules::ApiError::Internal(other.to_string()),
+            })
     }
 }
 

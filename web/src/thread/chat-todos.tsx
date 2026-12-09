@@ -13,6 +13,7 @@ import {
   ChevronRightIcon,
   CircleCheckIcon,
   FileTextIcon,
+  GitPullRequestIcon,
   ListTodoIcon,
   MessagesSquareIcon,
   MailIcon,
@@ -39,7 +40,8 @@ import { permissionQuestion } from "@/permission-question"
 import { useWorkSummary } from "@/running-pill"
 import { getItems, itemRunning, st, useShellSelector, useUserTimezone } from "@/store"
 import { loadTodos, todosApi, useMinute } from "@/todos/data"
-import { dueWhen, type Goal, type Todo } from "@/todos/model"
+import { dueWhen, isExternalTodoLink, isOwnerRequestedTodo, type Goal, type Todo } from "@/todos/model"
+import { AttentionNotedRows, formatClosedByLabel } from "@/todos/noted"
 import { QuickAdd, complete, dropNotMine, useDueText } from "@/todos/parts"
 import { openSheet, useScrollMore } from "@/ui"
 import {
@@ -80,6 +82,7 @@ const SOURCE_ICON: Record<ChatTodoSourceKind, typeof MailIcon> = {
   calendar: CalendarIcon,
   mail: MailIcon,
   chat: MessagesSquareIcon,
+  github: GitPullRequestIcon,
   doc: FileTextIcon,
   session: SquareTerminalIcon,
   personal: ListTodoIcon,
@@ -107,15 +110,15 @@ function SourceBadge({ row }: { row: ChatTodoRow }) {
   }
   const Icon = SOURCE_ICON[row.sourceKind] ?? MessagesSquareIcon
   const inferred =
-    row.group === "todo" && row.todo && row.todo.source !== "you"
-      ? inferredTodoBadgeLabel(t, row.todo.inferred_kind, row.todo.source)
+    row.group === "todo" && row.todo && !row.isInferred && !isOwnerRequestedTodo(row.todo)
+      ? inferredTodoBadgeLabel(t, row.todo.inferred_kind, row.todo.origin)
       : null
   const rawLabel = row.sourceLabel || t(`pages:chatTodos.source.${row.sourceKind}`)
   const label = inferred ? `${inferred} · ${rawLabel}` : rawLabel
   return (
     <span className="inline-flex min-w-0 shrink-0 items-center gap-1" data-chat-todo-source={row.sourceKind}>
       <Icon className="size-3 shrink-0 text-tertiary" strokeWidth={1.75} aria-hidden />
-      <span className="max-w-[9rem] truncate">{label}</span>
+      <span className="max-w-[11rem] truncate">{label}</span>
     </span>
   )
 }
@@ -732,7 +735,11 @@ function AttentionRowItem({
       <span className="flex min-w-0 items-center gap-1 type-footnote text-muted-foreground">
         {variant === "done" ? (
           <span className="min-w-0 truncate" data-chat-todo-done-by={row.doneBy ?? "item"}>
-            ✓ {row.doneBy === "you" ? t("pages:chatTodos.doneByYou") : t("pages:chatTodos.doneByItem")}
+            ✓ {row.doneBy === "source"
+              ? (formatClosedByLabel(t, row.doneLabel) ?? row.sourceLabel ?? t("pages:chatTodos.doneBySource"))
+              : row.doneBy === "you"
+                ? t("pages:chatTodos.doneByYou")
+                : t("pages:chatTodos.doneByItem")}
             {row.projectName && ` · ${row.projectName}`}
           </span>
         ) : (
@@ -748,6 +755,8 @@ function AttentionRowItem({
             {hasSourceLink && row.sourceHref ? (
               <a
                 href={row.sourceHref}
+                target={isExternalTodoLink(row.sourceHref) ? "_blank" : undefined}
+                rel={isExternalTodoLink(row.sourceHref) ? "noopener noreferrer" : undefined}
                 onClick={(e) => {
                   e.stopPropagation()
                   onFirstAction?.()
@@ -772,7 +781,7 @@ function AttentionRowItem({
       </span>
       <span className="flex justify-end pl-1">
         {variant === "done" ? (
-          row.doneBy === "you" && row.todo ? (
+          (row.doneBy === "you" || row.doneBy === "source") && row.todo ? (
             <button
               type="button"
               onClick={(e) => {
@@ -1081,6 +1090,8 @@ function AttentionSectionsList({
                       </span>
                     </button>
                   )}
+
+                  {isMine && <AttentionNotedRows workspace={wsId} compact />}
                 </div>
               )}
             </section>

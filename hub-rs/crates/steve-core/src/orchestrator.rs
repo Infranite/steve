@@ -1106,6 +1106,37 @@ impl Core {
                 ));
             }
         }
+        if d.subject_type == steve_types::ATTENTION_TYPE_REVIEW_SUBJECT_TYPE {
+            if !self
+                .store()
+                .store()
+                .read(|r| steve_store::approval::owner(r, &caller.ws, &caller.me))?
+            {
+                return Err(CoreError::Status(
+                    403,
+                    "only the workspace owner can answer an attention type review card".into(),
+                ));
+            }
+            let review = self.store().store().read(|r| {
+                let row = if let Some(row) =
+                    steve_store::attention_intake::get_type_review_by_decision(
+                        r, &caller.ws, &d.id,
+                    )? {
+                    Some(row)
+                } else {
+                    steve_store::attention_intake::get_type_review(r, &caller.ws, &d.subject_id)?
+                };
+                Ok::<_, steve_store::StoreError>(row)
+            })?;
+            if let Some(review) = review
+                && review.owner != caller.me
+            {
+                return Err(CoreError::Status(
+                    403,
+                    "only the attention review owner can answer this card".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1178,6 +1209,18 @@ impl Core {
                     if d.subject_type == steve_types::GOAL_PROPOSAL_SUBJECT_TYPE =>
                 {
                     return Ok(decisions::resolve(m, caller, id, revision, "dismiss", "")?);
+                }
+                DecisionCommand::Dismiss
+                    if d.subject_type == steve_types::ATTENTION_TYPE_REVIEW_SUBJECT_TYPE =>
+                {
+                    return Ok(decisions::resolve(
+                        m,
+                        caller,
+                        id,
+                        revision,
+                        steve_types::ATTENTION_TYPE_REVIEW_CHOICE_KEEP,
+                        "",
+                    )?);
                 }
                 DecisionCommand::Dismiss | DecisionCommand::Undo => {}
             }
