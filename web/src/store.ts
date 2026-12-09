@@ -72,6 +72,7 @@ export type Item = {
   rel?: Rel
   dependencyWait?: RItemDetail["dependency_wait"]
   dispatch?: RItemDetail["dispatch"]
+  diskUsage?: RItemDetail["disk_usage"]
   dispatching?: boolean
   waitingSubtasks?: boolean
   placement?: PlacementExplanation
@@ -497,6 +498,9 @@ function choiceLabel(d: DecisionView) {
     if (r.choice === "confirm_proposal") return t("core:choice.noExecutorProposal", { bot: botName(r.bot ?? null) })
     if (r.choice === "assign_bot") return t("core:choice.noExecutorAssign", { bot: botName(r.bot ?? null) })
   }
+  if (d.subject_type === "disk_low") {
+    return r.choice === "reclaim_all" ? t("core:choice.diskLowReclaimAll") : t("core:choice.diskLowLater")
+  }
   if (d.kind === "ask") return d.card?.options.find((opt) => opt.id === r.answer)?.label ?? String(r.answer ?? "")
   if (d.subject_type === "party_merge") return r.choice === "merge" ? t("core:choice.merge") : t("core:choice.notSame")
   if (d.subject_type === "agents_proposal") {
@@ -638,6 +642,7 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
     rounds: (det?.planRounds ?? []).map((r) => ({ n: r.round, steps: steps(r.steps), end: r.end, at: tm(r.created) })),
     dependencyWait: det?.dependency_wait,
     dispatch: det?.dispatch,
+    diskUsage: det?.disk_usage,
     awaitingDecision: !!i.waits?.includes("decision"),
     dispatching: !!i.waits?.includes("dispatching"),
     hasQueued: !!i.waits?.includes("queued"),
@@ -1571,6 +1576,7 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
   party_merge: ["merge", "not_same"],
   release: ["no"],
   no_executor: ["assign_bot", "join_bot", "confirm_proposal", "later"],
+  disk_low: ["reclaim_all", "later"],
   health_alert: ["reclaim_disk", "recheck", "dismiss"],
   chan_message: OPTION_IDS.chan_message,
   wf_run: OPTION_IDS.wf_run,

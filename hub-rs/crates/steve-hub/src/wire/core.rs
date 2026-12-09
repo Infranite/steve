@@ -1624,8 +1624,40 @@ impl CoreDomain {
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
     }
     pub async fn reclaim_workspaces(&self) -> BResult<Value> {
-        let r = self.core.reclaim_workspaces_async().await.map_err(cerr)?;
+        self.reclaim_workspaces_as(steve_core::ReclaimTrigger::Manual, "system")
+            .await
+    }
+    pub async fn reclaim_workspaces_as(
+        &self,
+        trigger: steve_core::ReclaimTrigger,
+        actor: &str,
+    ) -> BResult<Value> {
+        // Keep manual/HTTP reclaim to a single bounded `disk_reclaim` RPC (the Settings page
+        // immediately follows up with `GET /api/system/workspaces`, and `watch_workspaces`
+        // reconciles `disk_low` alerts periodically).
+        let r = self
+            .core
+            .reclaim_workspaces_as_async(trigger, actor, None, None, false)
+            .await
+            .map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
+    }
+    pub async fn reclaim_item_artifacts(&self, id: &str, actor: &str) -> BResult<Value> {
+        let r = self
+            .core
+            .reclaim_item_artifacts_async(id, actor)
+            .await
+            .map_err(cerr)?;
+        serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
+    }
+    pub async fn sync_disk_alert_decision(&self) -> BResult<()> {
+        self.core
+            .sync_disk_alert_decision_async()
+            .await
+            .map_err(cerr)
+    }
+    pub fn item_disk_usage(&self, id: &str) -> Option<steve_core::ItemDiskUsage> {
+        self.core.item_disk_usage(id)
     }
     pub async fn route(&self, ws: &str, text: &str) -> BResult<Option<Route>> {
         self.route_for_team(ws, text, None).await
@@ -1751,6 +1783,12 @@ impl CoreDomain {
     pub async fn backfill_closed_worktrees(&self) -> BResult<steve_core::WorktreeBackfillReport> {
         self.core
             .backfill_closed_worktrees_async()
+            .await
+            .map_err(cerr)
+    }
+    pub async fn backfill_closed_artifacts(&self) -> BResult<steve_core::ArtifactBackfillReport> {
+        self.core
+            .backfill_closed_artifacts_async()
             .await
             .map_err(cerr)
     }

@@ -69,6 +69,7 @@ impl RemoteNodeFixture {
                 path: root_work.to_path_buf(),
                 display: "~/work".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 4,

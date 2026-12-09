@@ -815,6 +815,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Recomputations of daily digest parent summary progress. Label: trigger (batch_started, batch_lease, batch_closed, packet_finish, packet_failed, chunk).",
     ),
     MetricSpec::counter(
+        "steve_disk_backfill_freed_bytes_total",
+        Bytes,
+        "Bytes of closed-item build artifacts freed by the one-time closed-artifacts backfill maintenance pass.",
+    ),
+    MetricSpec::counter(
         "steve_dispatch_invalid_choice_total",
         Count,
         "Bot choices proposed by Steve that failed hard validation. Labels: source (offer, job), reason.",
@@ -1567,6 +1572,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::unitless_gauge(
         "steve_node_cpu_load_ratio",
         "One-minute machine load per logical CPU. Label: node.",
+    ),
+    MetricSpec::counter(
+        "steve_node_disk_cache_requests_total",
+        Count,
+        "Incremental Node disk size cache lookups. Label: result (hit, miss).",
+    ),
+    MetricSpec::histogram(
+        "steve_node_disk_inspect_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of a Node workspace disk inspection pass. Label: mode (full, branch, presence).",
+    ),
+    MetricSpec::counter(
+        "steve_node_disk_reclaim_bytes_total",
+        Bytes,
+        "Bytes of rebuildable build artifacts and trash reclaimed by the Node.",
     ),
     MetricSpec::gauge(
         "steve_node_disk_written_bytes",

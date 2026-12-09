@@ -994,6 +994,36 @@ fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
         )
         .map_err(|e| StoreError::Storage(e.to_string()))?;
     assert_eq!(excl_count, 1);
+
+    // Verify Postgres 001.sql `projects` includes `build_artifact_paths` defaulting to '[]'.
+    check_conn
+        .execute(
+            "INSERT INTO projects (id, workspace_id) VALUES ('prj_default', 'w')",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    let default_paths: String = check_conn
+        .query_row(
+            "SELECT build_artifact_paths FROM projects WHERE id = 'prj_default'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    assert_eq!(default_paths, "[]");
+    check_conn
+        .execute(
+            "INSERT INTO projects (id, workspace_id, build_artifact_paths) VALUES ('prj_custom', 'w', '[\"dist\",\"out\"]')",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    let custom_paths: String = check_conn
+        .query_row(
+            "SELECT build_artifact_paths FROM projects WHERE id = 'prj_custom'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    assert_eq!(custom_paths, "[\"dist\",\"out\"]");
     Ok(())
 }
 

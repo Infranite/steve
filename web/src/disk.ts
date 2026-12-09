@@ -1,8 +1,9 @@
 /** Settings · 数据 · 工作区与磁盘: the Hub's `/api/system/workspaces` report and what the page says about it. */
 /* a relative .ts import so node --test loads this file without a bundler */
 import { t } from "./i18n/index.ts"
+import type { VolumeVitals } from "./gen/VolumeVitals.ts"
 
-export type DiskPolicy = { floor: number; low: number; idle_ms: number }
+export type DiskPolicy = { floor: number; low: number; idle_ms: number; alert_bytes?: number | null; item_warn_bytes?: number }
 export type Pressure = "ok" | "low" | "floor"
 export type DiskEntry = {
   item: string; workspace: string; title: string; status: string; phase: string; archived: boolean; branch: string | null
@@ -13,6 +14,11 @@ export type DiskReport = {
   trash: number; entries: DiskEntry[]; orphans: { path: string; bytes: number }[]; measured_at: number
   /** items without a project, in their scratch directory */
   scratch: DiskEntry[]
+  volume_id?: string | null
+  mount_point?: string | null
+  volume_name?: string | null
+  volumes?: VolumeVitals[]
+  alert_threshold?: number | null
 }
 export type Freed = { item: string; caches: string[]; bytes: number }
 export type Reclaimed = { skipped: boolean; free_before: number | null; free_after: number | null; freed: Freed[]; removed: string[]; kept: { item: string; reason: string }[] }

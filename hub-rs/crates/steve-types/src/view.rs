@@ -706,6 +706,21 @@ pub enum OutboundDisclosureWarning {
     Unchecked,
 }
 
+/// Per-item reclaimable build artifacts summarized on [`DecisionPrompt::DiskLow`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DiskReclaimCandidate {
+    pub item_id: ItemId,
+    pub title: String,
+    pub phase: String,
+    /// `"worktree"`, `"scratch"`, or `"both"`.
+    pub location: String,
+    pub reclaimable_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub paths: Vec<String>,
+}
+
 /// Source that selected a pull request's target `base` branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -893,6 +908,15 @@ pub enum DecisionPrompt {
     /// Low act-rate review card proposing to disable an attention candidate type (`#1207`).
     /// Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
     AttentionTypeReview(Box<crate::AttentionTypeReviewPrompt>),
+    DiskLow {
+        volume: String,
+        mount_point: String,
+        free_bytes: u64,
+        total_bytes: u64,
+        threshold_bytes: u64,
+        reclaimable_total_bytes: u64,
+        items: Vec<DiskReclaimCandidate>,
+    },
 }
 
 /// `decisions.subject_type` for GitHub CI infrastructure rerun proposals (no repair item created).

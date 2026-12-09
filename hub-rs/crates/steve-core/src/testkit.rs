@@ -784,6 +784,8 @@ impl Kit {
             floor: 0,
             low: 0,
             idle_ms: i64::MAX,
+            alert_bytes: Some(0),
+            item_warn_bytes: u64::MAX,
         };
         f(&mut cfg);
         for d in [&cfg.worktrees, &cfg.scratch] {
@@ -1168,6 +1170,7 @@ impl TestReleaseExecutor {
                 path: self.root.clone(),
                 display: "~".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 0,
@@ -1558,6 +1561,7 @@ impl TestNodeGit {
                 path: root.clone(),
                 display: "~".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 0,

@@ -1863,6 +1863,7 @@ mod tests {
                 display: "allowed".into(),
                 path: allowed_root.clone(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             steve_home: root.join("steve"),
             node_home: node_home.clone(),

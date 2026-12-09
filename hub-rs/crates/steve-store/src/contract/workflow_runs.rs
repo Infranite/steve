@@ -746,6 +746,13 @@ impl<C: Read> WorkflowRuns<'_, C> {
         )
     }
 
+    /// Returns whether `item_id` is a workflow review child item (`wf_calls.is_review = 1`).
+    pub fn is_review_item(&mut self, item_id: &str) -> Result<bool> {
+        Ok(self
+            .child_attempt_and_call(item_id)?
+            .is_some_and(|(_, call)| call.is_review))
+    }
+
     pub fn list_version_calls(
         &mut self,
         run_id: &str,

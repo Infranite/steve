@@ -5,7 +5,7 @@ import { getItems, getItem } from "@/store"
  * The filters (by who) and the search work on the pages read so far. An action this page has
  * no words for goes by its code. */
 import { useEffect, useMemo, useState } from "react"
-import { BotIcon, BrainIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, HistoryIcon, KeyRoundIcon, ListTodoIcon, LockIcon, PlugIcon, SettingsIcon, ShieldCheckIcon, SparklesIcon, WorkflowIcon } from "lucide-react"
+import { BotIcon, BrainIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, HardDriveIcon, HistoryIcon, KeyRoundIcon, ListTodoIcon, LockIcon, PlugIcon, SettingsIcon, ShieldCheckIcon, SparklesIcon, WorkflowIcon } from "lucide-react"
 import { api, HubError } from "@/api"
 import { modelsApi } from "@/api/models"
 import { systemApi } from "@/api/system"
@@ -36,14 +36,14 @@ function dayOf(ts: number) {
 }
 
 /** what kind of thing an action is about, as the row's glyph */
-const MARKS: [RegExp, typeof HistoryIcon][] = [[/^decision\./, CircleCheckIcon], [/^preauthorized\.|^permission_policy\./, ShieldCheckIcon], [/^workflow\.|^flow\.|^run\./, WorkflowIcon], [/^item\./, ListTodoIcon], [/^project\./, FolderIcon], [/^bot\./, BotIcon], [/^mm\./, BrainIcon], [/^(pair|client|token|passkey|oidc|user)\./, KeyRoundIcon], [/^(party|team|steward)\./, ContactRoundIcon], [/^vault\./, LockIcon], [/^plugin\./, PlugIcon], [/^onboard\./, SparklesIcon], [/^(settings|config|workspace)\./, SettingsIcon]]
+const MARKS: [RegExp, typeof HistoryIcon][] = [[/^decision\./, CircleCheckIcon], [/^preauthorized\.|^permission_policy\./, ShieldCheckIcon], [/^workflow\.|^flow\.|^run\./, WorkflowIcon], [/^item\./, ListTodoIcon], [/^project\./, FolderIcon], [/^disk\./, HardDriveIcon], [/^bot\./, BotIcon], [/^mm\./, BrainIcon], [/^(pair|client|token|passkey|oidc|user)\./, KeyRoundIcon], [/^(party|team|steward)\./, ContactRoundIcon], [/^vault\./, LockIcon], [/^plugin\./, PlugIcon], [/^onboard\./, SparklesIcon], [/^(settings|config|workspace)\./, SettingsIcon]]
 const markOf = (action: string) => { const I = MARKS.find(([r]) => r.test(action))?.[1] ?? HistoryIcon; return <I /> }
 
 /** who did it: you, another member, a Bot on its own, or the Hub itself. The Hub writes its
  *  own upkeep (a migration, an expiry, a restart's cleanup, a send attempt, what it seeds) under the main Bot's id,
  *  so that goes by the action, not the actor */
 type Who = "me" | "bot" | "member" | "hub"
-const UPKEEP = /\.(migrate|expire)$|^vault\.use_(failed|expired)$|^mail\.send\.attempt$/
+const UPKEEP = /\.(migrate|expire)$|^vault\.use_(failed|expired)$|^mail\.send\.attempt$|^disk\.(reclaim|backfill)$/
 function whoOf(e: AuditEntry, me: string | null): Who {
   const actor = e.actor
   if (me && actor === me) return "me"

@@ -237,6 +237,60 @@ fn prompt_title_and_impact(prompt: &DecisionPrompt) -> (String, String, String) 
                 review.min_act_rate_pct
             ),
         ),
+        DecisionPrompt::DiskLow {
+            volume,
+            mount_point,
+            free_bytes,
+            total_bytes,
+            threshold_bytes,
+            reclaimable_total_bytes,
+            items,
+        } => {
+            const BYTES_PER_MIB: u64 = 1024 * 1024;
+            const BYTES_PER_GIB: u64 = 1024 * BYTES_PER_MIB;
+            const MAX_PREVIEW_ITEMS: usize = 5;
+            let fmt_bytes = |b: u64| -> String {
+                if b >= BYTES_PER_GIB {
+                    format!("{:.1} GiB", b as f64 / BYTES_PER_GIB as f64)
+                } else if b >= BYTES_PER_MIB {
+                    format!("{:.1} MiB", b as f64 / BYTES_PER_MIB as f64)
+                } else {
+                    format!("{b} B")
+                }
+            };
+            let target = if volume.trim().is_empty() {
+                mount_point.as_str()
+            } else {
+                volume.as_str()
+            };
+            let mut lines = vec![
+                format!("- **磁盘卷**：`{target}`"),
+                format!(
+                    "- **可用 / 总量**：{} / {}（告警阈值 {}）",
+                    fmt_bytes(*free_bytes),
+                    fmt_bytes(*total_bytes),
+                    fmt_bytes(*threshold_bytes),
+                ),
+                format!(
+                    "- **可回收构建缓存**：{}（{} 个事项）",
+                    fmt_bytes(*reclaimable_total_bytes),
+                    items.len(),
+                ),
+            ];
+            for it in items.iter().take(MAX_PREVIEW_ITEMS) {
+                lines.push(format!(
+                    "- `{}` {}（{}）",
+                    it.item_id,
+                    it.title,
+                    fmt_bytes(it.reclaimable_bytes),
+                ));
+            }
+            (
+                "磁盘空间不足，要清理构建缓存吗？".into(),
+                "同意后将仅清理所列事项的可回收构建缓存，不影响源码与产出".into(),
+                lines.join("\n"),
+            )
+        }
     }
 }
 
@@ -275,6 +329,7 @@ fn default_impact(kind: &str, subject_type: &str) -> &'static str {
         ("ask", "unpushed_commits") => "选择后将决定推送分支开 PR 还是丢弃未推送提交",
         ("ask", "project_node_access_alert") => "选择后将决定重新验证节点目录访问或解绑该节点",
         ("ask", "health_alert") => "选择后将决定恢复处理或暂时忽略该巡检告警",
+        ("ask", "disk_low") => "同意后将仅清理所列事项的可回收构建缓存，不影响源码与产出",
         ("fail", "connection") => "选择后将重新授权恢复同步，或暂停接收该账号的新消息",
         ("fail", _) => "选择后将按你的指令重试恢复、人工接手或结束当前等待",
         _ => "选择后，助手会立即按你的决定继续推进当前任务",
@@ -377,6 +432,16 @@ fn describe_option(
         (_, "no_executor", "later") => (
             "改由 Steve 接手",
             "由协调者 Steve 直接接管后续无空闲执行器的事项",
+            false,
+        ),
+        (_, "disk_low", "reclaim_all") => (
+            "立即清理缓存",
+            "仅回收当前列表中的构建缓存目录，保留代码与交付产物",
+            true,
+        ),
+        (_, "disk_low", "later") => (
+            "暂不清理",
+            "暂时保留当前构建缓存，冷却期内不再重复提醒",
             false,
         ),
         (_, "wf_run", "retry") => ("重试这一步", "重新执行当前出错的编排脚本步骤", true),
@@ -629,6 +694,7 @@ fn draft_is_opaque_metadata(
             | "project_node_access_alert"
             | "project_node_binding_proposal"
             | "health_alert"
+            | "disk_low"
             | "party_merge"
             | "plugin_install"
             | "attention_type_review"
@@ -641,6 +707,7 @@ fn draft_is_opaque_metadata(
                 | DecisionPrompt::ProjectNodeAccessAlert { .. }
                 | DecisionPrompt::ProjectNodeBindingProposal { .. }
                 | DecisionPrompt::HealthAlert(_)
+                | DecisionPrompt::DiskLow { .. }
                 | DecisionPrompt::PartyMerge(_)
                 | DecisionPrompt::UnpushedCommits { .. }
                 | DecisionPrompt::AttentionTypeReview(_)
@@ -1087,5 +1154,45 @@ mod tests {
             validate_card(&review_card, ValidationProfile::SystemBuilt),
             Ok(())
         );
+    }
+
+    #[test]
+    fn synthesizes_valid_card_for_disk_low_prompt() {
+        let prompt = DecisionPrompt::DiskLow {
+            volume: "Data".into(),
+            mount_point: "/data".into(),
+            free_bytes: 5 * 1024 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024 * 1024,
+            threshold_bytes: 10 * 1024 * 1024 * 1024,
+            reclaimable_total_bytes: 512 * 1024 * 1024,
+            items: vec![steve_types::DiskReclaimCandidate {
+                item_id: "ST-7".into(),
+                title: "Build demo".into(),
+                phase: "closed".into(),
+                location: "scratch".into(),
+                reclaimable_bytes: 512 * 1024 * 1024,
+                paths: vec!["target".into()],
+            }],
+        };
+        let card = synthesize_card(
+            "ask",
+            steve_types::DISK_LOW,
+            "dev:1",
+            None,
+            None,
+            "",
+            Some(&prompt),
+            "{\"opaque_disk\":true}",
+            &["reclaim_all".into(), "later".into()],
+            false,
+        );
+        assert_eq!(card.options[0].label, "立即清理缓存");
+        assert!(card.options[0].recommended);
+        assert_eq!(card.options[1].label, "暂不清理");
+        assert!(!card.options[1].recommended);
+        assert!(card.body.contains("Data"));
+        assert!(card.body.contains("ST-7"));
+        assert!(!card.body.contains("opaque_disk"));
+        assert_eq!(validate_card(&card, ValidationProfile::SystemBuilt), Ok(()));
     }
 }

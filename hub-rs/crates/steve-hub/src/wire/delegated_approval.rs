@@ -2482,6 +2482,7 @@ mod tests {
                     default_branch: None,
                     review_skill_id: None,
                     pre_merge_checks: Vec::new(),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -2598,6 +2599,7 @@ mod tests {
                     default_branch: None,
                     review_skill_id: None,
                     pre_merge_checks: Vec::new(),
+                    ..Default::default()
                 },
             )
             .unwrap();

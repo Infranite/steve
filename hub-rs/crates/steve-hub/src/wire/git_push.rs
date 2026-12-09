@@ -1337,6 +1337,7 @@ mod tests {
                     path: remote_root,
                     display: "~/work".into(),
                     access: RootAccess::ReadWrite,
+                    category: None,
                 }],
                 capacity: Capacity {
                     sessions: 0,

@@ -461,6 +461,7 @@ pub async fn get_one(
     let item_obj = own_item(&st, &c.ws, &id).await?;
     let lifecycle = st.domain.lifecycle_view(&id).await?;
     let dependency_wait = st.domain.dependency_get(&id).await?;
+    let disk_usage = st.domain.item_disk_usage(&id);
     let relations = if item_obj.get("kind").and_then(Value::as_str) == Some("task") {
         st.domain.item_relations(&c.ws, &id).await?
     } else {
@@ -487,6 +488,12 @@ pub async fn get_one(
         out.extend(text);
         if let Some(dispatch) = dispatch {
             out.insert("dispatch".into(), dispatch);
+        }
+        if let Some(usage) = disk_usage {
+            out.insert(
+                "disk_usage".into(),
+                serde_json::to_value(usage).map_err(|e| ApiError::internal(e.to_string()))?,
+            );
         }
         if let Some(l) = lifecycle {
             out.insert("lifecycle".into(), l);
@@ -2272,6 +2279,41 @@ pub async fn git_diff(
     }
 }
 
+/// Reclaim build artifacts inside one item's worktree and/or scratch directory while keeping source and deliverables.
+#[allow(clippy::result_large_err)]
+pub async fn reclaim_artifacts(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    own_item(&st, &c.ws, &id).await?;
+    if steve_store::base::Viewer::bare(&c.ws, &c.me).is_service() {
+        return Err(ApiError::Json(
+            403,
+            steve_i18n::t!("hub.item.reclaim_owner_only"),
+        ));
+    }
+    let (ws, me) = (c.ws.clone(), c.me.clone());
+    let allowed = st
+        .read(move |r| {
+            r.0.read(|tx| {
+                Ok::<_, steve_store::StoreError>(
+                    steve_store::Members::new(tx).is_owner(&ws, &me)?
+                        || super::is_hub_admin_in_db(tx, &me)?,
+                )
+            })
+            .map_err(|e| ApiError::internal(e.to_string()))
+        })
+        .await?;
+    if !allowed {
+        return Err(ApiError::Json(
+            403,
+            steve_i18n::t!("hub.item.reclaim_owner_only"),
+        ));
+    }
+    ok(st.domain.reclaim_item_artifacts(&id, &c.me).await?)
+}
+
 /// Routes mounted behind the shared API login and body-limit layers.
 pub(crate) fn routes() -> axum::Router<super::AppState> {
     use super::*;
@@ -2288,6 +2330,10 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route("/items/{id}/git", get(items::git))
         .route("/items/{id}/git/diff", get(items::git_diff))
         .route("/items/{id}/actions", post(items::actions))
+        .route(
+            "/items/{id}/reclaim-artifacts",
+            post(items::reclaim_artifacts),
+        )
         .route("/items/{id}/lifecycle", post(items::lifecycle))
         .route(
             "/items/{id}/dependency-wait",

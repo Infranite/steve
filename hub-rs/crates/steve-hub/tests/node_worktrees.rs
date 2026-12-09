@@ -76,6 +76,7 @@ fn worktree() -> PrepareKind {
         branch: format!("steve/{ITEM}"),
         base: None,
         at: Some(root("worktrees", ITEM)),
+        review: false,
     }
 }
 

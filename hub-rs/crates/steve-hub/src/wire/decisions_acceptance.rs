@@ -3191,6 +3191,112 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         assert!(store.items().get(&ts_item.id).unwrap().unwrap().is_closed());
     }
 
+    // Core 10: disk_low (DISK_LOW: owner-only, invalid choice, cross-workspace, stale revision,
+    // idempotent replay, conflicting choice, and empty-items reclaim_all returns 0 freed).
+    {
+        let open_disk = |rev_tag: &str| {
+            open_with_dedupe(
+                store,
+                NewDecision {
+                    workspace_id: ws.into(),
+                    kind: "ask".into(),
+                    subject_type: steve_types::DISK_LOW.into(),
+                    subject_id: format!("dev:{rev_tag}"),
+                    question: String::new(),
+                    question_template: Some(steve_types::DecisionPrompt::DiskLow {
+                        volume: "/".into(),
+                        mount_point: "/".into(),
+                        free_bytes: 512,
+                        total_bytes: 4096,
+                        threshold_bytes: 1024,
+                        reclaimable_total_bytes: 0,
+                        items: vec![],
+                    }),
+                    options: Some(vec!["reclaim_all".into(), "later".into()]),
+                    requested_by: "steve".into(),
+                    source: Some(DecisionSource::Revision {
+                        revision: format!("disk_low:{rev_tag}"),
+                    }),
+                    ..Default::default()
+                },
+            )
+        };
+        let d_later = open_disk("accept_later");
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &owner,
+            &d_later.id,
+            d_later.revision,
+            "bogus_choice",
+            "",
+            "core disk_low invalid choice",
+        );
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &caller(ws, "member"),
+            &d_later.id,
+            d_later.revision,
+            "later",
+            "",
+            "core disk_low non-owner",
+        );
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &caller("other_ws", "owner"),
+            &d_later.id,
+            d_later.revision,
+            "later",
+            "",
+            "core disk_low cross-workspace",
+        );
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &owner,
+            &d_later.id,
+            d_later.revision + 99,
+            "later",
+            "",
+            "core disk_low stale revision",
+        );
+        assert_success_replay_and_conflict(
+            &h.w,
+            store,
+            &owner,
+            &d_later.id,
+            "later",
+            "reclaim_all",
+            "core disk_low later",
+        );
+
+        let d_reclaim = open_disk("accept_reclaim_empty");
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &caller(ws, "member"),
+            &d_reclaim.id,
+            d_reclaim.revision,
+            "reclaim_all",
+            "",
+            "core disk_low reclaim_all non-owner",
+        );
+        assert_success_replay_and_conflict(
+            &h.w,
+            store,
+            &owner,
+            &d_reclaim.id,
+            "reclaim_all",
+            "later",
+            "core disk_low reclaim_all empty items",
+        );
+        let settled = store.decisions().get(&d_reclaim.id).unwrap().unwrap();
+        assert_eq!(settled.result["freed_bytes"], 0);
+        assert_eq!(settled.result["removed_count"], 0);
+    }
+
     h.w.domain.shutdown().await;
 }
 

@@ -93,6 +93,7 @@ import { resumableStream } from "./stream-cursor"
 import { clientInfo, hello, hubBase, hubUrl, signedIn } from "./hub"
 import type { ItemDispatch } from "./bot-dispatch"
 import type { Delivery, DeliveryShare } from "./delivery"
+import type { Reclaimed } from "./disk"
 export type OfferOverrideReq = { bot?: string; node?: string | null; node_tags?: string[]; project?: string | null }
 export type OfferActionReq = {
   take: boolean
@@ -113,9 +114,11 @@ export type DependencyWait = {
   waiting: boolean; wait_state: string | null; reason: string | null; active_turn: boolean
   can_register: boolean; register_blocker: string | null
 }
+export type ItemDiskUsage = { bytes: number; cache_bytes: number; caches: string[]; warn_bytes: number; exceeds_warn: boolean; measured_at: number }
 export type RItemDetail = { id: string; source?: [string, string]; cwd?: string | null; branch?: string | null; plan: PlanStep[]; goalsList: { version: number; text: string; created: number; has_untrusted?: boolean; editable_text?: string; untrusted_context?: string }[]; planRounds?: { round: number; steps: PlanStep[]; end: "done" | "replaced"; created: number }[]; timeline: { id: number; ts: number; actor: string; kind: string; text: string; session_id: string | null; files?: RFile[]; via?: string }[]; artifacts: { id: string; kind: string; title: string; location: string | null; created: number; delivery_id: string | null }[]; decisions: DecisionView[]; dependents: string[]; relations?: ItemRelation[]
   dependency_wait?: DependencyWait | null
   dispatch?: ItemDispatch
+  disk_usage?: ItemDiskUsage | null
   /** outputs delivered as records of the work (self-check screenshots, logs): `{artifact id: "record"}` */
   artifactRoles?: Record<string, string>
   /** the user's notes on the outputs, drafts and sent (ST-38) */
@@ -134,8 +137,8 @@ export type RExecutionSurface = { harness: string; model?: string | null; reason
 export type RBot = { selection_validation?: "supported" | "unsupported" | "unknown" | "default"; id: string; owner?: string | null; name: string; role: string; specialties?: string[]; main: boolean; harness: string; model: string | null; reasoning_effort?: ReasoningEffort | null; fallback_surfaces?: RExecutionSurface[]; rules: string; persona: string; proactive: number; accept_mode: string; perm_mode: string; avatar: { color?: string; round?: number; accessory?: BotAccessory | null }; default_project: string | null; prompt: string | null; device: string | null; enabled: boolean; revision: number; updated: number; workspaces: string[] }
 /** GET /sessions/:id/resume: the harness's own session, how to resume it there, and whether its transcript is on the Hub's machine */
 export type RResume = { harness: string; id: string | null; cwd: string; cwd_exists: boolean; command: string | null; fork_command?: string | null; transcript_checked?: boolean; transcript: { path: string; updated: number | null; id: string | null; cwd: string | null; matches: boolean } | null }
-export type RProject = { id: string; workspace_id: string; name: string; description: string; device_id: string; path: string; kind: "git" | "dir"; worktree: boolean; default_bot: string | null; remote_url?: string | null; default_branch?: string | null; release: { kind: string; cmd: string } | null; review_skill_id?: string | null; pre_merge_checks?: PreMergeCheckRule[]; archived: boolean; created: number; updated: number }
-export type NewProjectInput = { name: string; path?: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string; remote_url?: string; default_branch?: string }
+export type RProject = { id: string; workspace_id: string; name: string; description: string; device_id: string; path: string; kind: "git" | "dir"; worktree: boolean; default_bot: string | null; remote_url?: string | null; default_branch?: string | null; release: { kind: string; cmd: string } | null; build_artifact_paths?: string[]; review_skill_id?: string | null; pre_merge_checks?: PreMergeCheckRule[]; archived: boolean; created: number; updated: number }
+export type NewProjectInput = { name: string; path?: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string; remote_url?: string; default_branch?: string; build_artifact_paths?: string[] }
 export type ProjectDestination = { parent: string; directory: string; node: string }
 export type ProjectSetup = Omit<NewProjectInput, "path"> & ProjectDestination & { preview: string } & (
   { mode: "empty" } | { mode: "clone"; remote: string; branch?: string }
@@ -589,6 +592,7 @@ export const api = {
   designGate: (id: string, on: boolean) => put<{ id: string }>(`/items/${encodeURIComponent(id)}/design-gate`, { on }),
   deleteItem: (id: string) => del(`/items/${id}`),
   supplement: (id: string, text: string, mode: "auto" | "steer" | "new", files: string[] = []) => post(`/items/${id}/supplement`, { text, mode, files }), deliver: (id: string) => post(`/items/${id}/deliver`),
+  reclaimItemArtifacts: (id: string) => post<Reclaimed>(`/items/${encodeURIComponent(id)}/reclaim-artifacts`, {}),
   reassign: (id: string, bot: string) => post(`/items/${id}/reassign`, { bot }),
   handoffItem: (id: string, p: { bot?: string; harness?: string; model?: string; effort?: ReasoningEffort; make_bot_default?: boolean }) =>
     post<{ session: string; bot_default_updated?: { bot: string; previous: { harness: string; model: string | null; reasoning_effort: ReasoningEffort | null } }; bot_default_skipped?: "instance_owner_required" }>(`/items/${id}/handoff`, p),
