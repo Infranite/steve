@@ -25,7 +25,7 @@ const open = async (pane, { width = 1440, theme = "light", role = "owner", owner
     if (u.pathname === "/api/vault/passkeys" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify([]) })
     if (u.pathname === "/api/vault/items" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify([]) })
     if (u.pathname === "/api/vault/uses" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify([]) })
-    if (u.pathname === "/api/permission-policy" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ policy: { mode: "ask", revision: 0, actor: null }, editable: true, harnesses: [], unconfined_harnesses: ["Codex"] }) })
+    if (u.pathname === "/api/permission-policy" && r.method() === "GET") return route.fulfill({ contentType: "application/json", body: JSON.stringify({ policy: { mode: "ask", preauthorized: { public_repo_push: true, plugin_repo_merge: true, plugin_install: true }, revision: 0, actor: null }, editable: true, harnesses: [], unconfined_harnesses: ["Codex"] }) })
     if (["PATCH", "DELETE", "POST"].includes(r.method())) return route.fulfill({ contentType: "application/json", body: "{}" })
     return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "fixture" }) })
   })

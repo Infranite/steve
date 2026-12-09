@@ -33,6 +33,7 @@ export type ActorResolveContext = {
   fallbackName?: string
   systemName?: string
   delegatedApprovalName?: string
+  preauthorizedApprovalName?: string
 }
 
 export const MAX_AVATAR_URL_CHARS = 2048
@@ -204,6 +205,14 @@ export function resolveActor(rawId: string | null | undefined, ctx: ActorResolve
       id,
       seed: id,
       name: ctx.names?.[id] || ctx.delegatedApprovalName || systemLabel,
+    }
+  }
+  if (id === "steve:preauthorized") {
+    return {
+      kind: "system",
+      id,
+      seed: id,
+      name: ctx.names?.[id] || ctx.preauthorizedApprovalName || systemLabel,
     }
   }
   return { kind: "system", id, name: ctx.names?.[id] || ctx.fallbackName || id }

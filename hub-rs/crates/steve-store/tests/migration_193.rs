@@ -1,116 +1,94 @@
-use rusqlite::Connection;
-use steve_store::{NoPublisher, Store, db};
-use steve_types::{
-    CreateProposalRequest, ProposalIngestOutcome, ProposalSourceKind, ProposalStatus,
-    ProposalWeeklyCapMode, UpdateProposalSettingsRequest,
-};
+//! 193: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
 
-const WS: &str = steve_store::WS;
+use rusqlite::{Connection, params};
+use steve_store::{NoPublisher, Store, approval, db};
 
 #[test]
-fn migration_193_creates_proposal_pool_tables_and_round_trips() {
-    let idx = db::MIGRATIONS
+fn migration_193_adds_preauth_defaults_and_plugin_install_effects_table() {
+    let migration_sql = include_str!("../migrations/193.sql");
+    let before = db::MIGRATIONS
         .iter()
-        .position(|sql| sql.contains("CREATE TABLE proposals ("))
-        .expect("proposal pool migration registered");
+        .position(|sql| *sql == migration_sql)
+        .expect("193.sql registered in db::MIGRATIONS");
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("hub.db");
+    let path = dir.path().join("steve_193.sqlite3");
+    db::testkit::migrate_to(&path, before).unwrap();
 
     {
-        db::testkit::migrate_to(&path, idx).unwrap();
         let c = Connection::open(&path).unwrap();
-        c.execute(
-            "INSERT INTO workspaces(id, name, created) VALUES (?1, 'W', 1)",
-            [WS],
+        c.execute_batch(
+            "INSERT INTO workspaces(id,name,created)
+               VALUES('default','Fixture',1),('ws_auto','Auto WS',1);
+             INSERT INTO approval_policies(workspace_id,mode,revision,actor)
+               VALUES('default','ask',3,'usr_owner'),
+                     ('ws_auto','auto',1,'usr_owner');",
         )
         .unwrap();
     }
 
     let store = Store::open(&path, NoPublisher).unwrap();
-    let now = 1_700_000_000_000_i64;
+    assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
 
-    let res = store
-        .write(|w| {
-            steve_store::proposals::ingest_proposal(
-                w,
-                WS,
-                "owner",
-                &CreateProposalRequest {
-                    title: "Upgrade smoke proposal".into(),
-                    source_kind: ProposalSourceKind::Manual,
-                    source_quote: "quote".into(),
-                    source_link: "#/".into(),
-                    source_thread_key: None,
-                    source_external_ref: None,
-                    project_id: None,
-                    project_assign_mode: None,
-                    tags: vec!["ops".into()],
-                    suggested_tag: None,
-                    proposer_party_id: None,
-                    proposer_name: "Alex".into(),
-                    beneficiary_party_id: None,
-                    beneficiary_name: String::new(),
-                    owner_party_id: None,
-                    owner_name: "Steve".into(),
-                    conclusion: String::new(),
-                    known_context: String::new(),
-                    options: Vec::new(),
-                    recommendation: String::new(),
-                    why_parked: "later".into(),
-                    capability_kind: None,
-                    capability_hint: String::new(),
-                    capability_connect_target: None,
-                    wake_kind: None,
-                    wake_at: None,
-                    wake_lead_ms: None,
-                    wake_condition_label: String::new(),
-                    wake_target_ref: None,
-                    link_reason: String::new(),
-                    related_item_id: None,
-                    related_proposal_id: None,
-                    origin_offer_message_id: None,
-                    origin_offer_id: None,
-                    is_auto: false,
-                    is_maintenance: false,
-                    maintenance_reason: String::new(),
-                },
-                now,
+    // Existing rows receive default `1` (enabled) on all three routine pre-authorization switches.
+    let (default_policy, auto_policy) = store
+        .read(|r| {
+            Ok::<_, steve_store::StoreError>((
+                approval::policy(r, "default")?,
+                approval::policy(r, "ws_auto")?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(default_policy.revision, 3);
+    assert!(default_policy.preauthorized.public_repo_push);
+    assert!(default_policy.preauthorized.plugin_repo_merge);
+    assert!(default_policy.preauthorized.plugin_install);
+    assert_eq!(auto_policy.revision, 1);
+    assert!(auto_policy.preauthorized.public_repo_push);
+    assert!(auto_policy.preauthorized.plugin_repo_merge);
+    assert!(auto_policy.preauthorized.plugin_install);
+    drop(store);
+
+    // Verify table, CHECK constraints, and covering index exist.
+    {
+        let c = Connection::open(&path).unwrap();
+        let idx_count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_plugin_install_effects_state'",
+                [],
+                |r| r.get(0),
             )
-        })
-        .unwrap();
-    assert_eq!(res.outcome, ProposalIngestOutcome::CreatedResting);
-    let pid = res.proposal.expect("created proposal").id;
+            .unwrap();
+        assert_eq!(idx_count, 1);
 
-    let listed = store
-        .read(|r| steve_store::proposals::list_proposals(r, WS, now))
+        c.execute_batch(
+            "INSERT INTO items(id,workspace_id,no,title,bot_id,phase,created,updated)
+               VALUES('ST-1','default',1,'Item',NULL,'active',1,1);
+             INSERT INTO decisions(id,workspace_id,kind,subject_type,subject_id,item_id,question,status,requested_by,created,resolved)
+               VALUES('dec_1','default','approve','plugin_install','plug_1','ST-1','Install plugin?','resolved','steve',1,2);",
+        )
         .unwrap();
-    assert_eq!(listed.resting.len(), 1);
-    assert_eq!(listed.resting[0].id, pid);
-
-    let (settings, _) = store
-        .write(|w| {
-            steve_store::proposals::update_settings(
-                w,
-                WS,
-                "owner",
-                &UpdateProposalSettingsRequest {
-                    weekly_cap_mode: ProposalWeeklyCapMode::Unlimited,
-                    weekly_cap_limit: 35,
-                    weekly_digest_enabled: false,
-                    auto_archive_days: None,
-                    repetition_wake_threshold: None,
-                    expected_revision: Some(0),
-                },
-                now + 1,
+        c.execute(
+            "INSERT INTO plugin_install_effects(decision_id,workspace_id,choice,state,attempts,error,created,updated)
+             VALUES(?1,?2,?3,'pending',0,NULL,10,10)",
+            params!["dec_1", "default", "yes"],
+        )
+        .unwrap();
+        let err = c
+            .execute(
+                "INSERT INTO plugin_install_effects(decision_id,workspace_id,choice,state,attempts,error,created,updated)
+                 VALUES('dec_1','default','yes','bogus',0,NULL,10,10)",
+                [],
             )
-        })
-        .unwrap();
-    assert_eq!(settings.weekly_cap_mode, ProposalWeeklyCapMode::Unlimited);
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("CHECK constraint"),
+            "unexpected error for invalid state: {err}"
+        );
+    }
 
-    let dismissed = store
-        .write(|w| {
-            steve_store::proposals::dismiss_proposal(w, WS, "owner", pid.as_str(), "done", now + 2)
-        })
-        .unwrap();
-    assert_eq!(dismissed.status, ProposalStatus::Dismissed);
+    // Reopening Store is idempotent and preserves existing data.
+    let reopened = Store::open(&path, NoPublisher).unwrap();
+    assert_eq!(reopened.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
+    let reopened_policy = reopened.read(|r| approval::policy(r, "default")).unwrap();
+    assert_eq!(reopened_policy, default_policy);
 }

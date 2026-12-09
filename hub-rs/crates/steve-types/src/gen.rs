@@ -66,6 +66,8 @@ fn bindings_match() {
         CalendarId,
         ApprovalMode,
         ApprovalPolicy,
+        PreauthorizedActionClass,
+        RoutinePreauthorizations,
         DelegatedApprovalCategory,
         DelegatedApprovalCategories,
         DelegatedApprovalPolicy,

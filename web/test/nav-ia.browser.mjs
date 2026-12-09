@@ -115,7 +115,7 @@ async function open({ lang = "zh-CN", width = 1440, height = 900, hash = "/#/inb
     if (path === "/api/proposals") return json({ attention: [], attention_total: 0, resting: [], observing: [], started_or_closed: [], projects: [], unassigned_count: 0, stale_cleanup_hint: null, weekly_auto_used: 0, settings: { workspace_id: ws.id, weekly_cap_mode: "limit", weekly_cap_limit: 35, weekly_digest_enabled: true, auto_archive_days: 90, repetition_wake_threshold: 3, last_digest_sent_at: null, revision: 1, updated_by: "owner", updated_at: 0 } })
     if (path === "/api/calendar/sources") return json(calSources)
     if (path === "/api/calendar/events") return json({ range: { from: "2026-11-18 00:00", to: "2026-11-18 24:00", tz: TZ, from_ms: 0, to_ms: 0 }, events: calEvents, calendars: [] })
-    if (path === "/api/permission-policy") return json({ policy: { mode: "ask", revision: 1, actor: null }, editable: owner, harnesses: [], unconfined_harnesses: ["Codex"] })
+    if (path === "/api/permission-policy") return json({ policy: { mode: "ask", preauthorized: { public_repo_push: true, plugin_repo_merge: true, plugin_install: true }, revision: 1, actor: null }, editable: owner, harnesses: [], unconfined_harnesses: ["Codex"] })
     if (path === "/api/github/repos") return json([])
     if (path === "/api/github/overview") return json({ connections: [], apps: [], repos: [], suggestions: [] })
     if (path === "/api/connections/integrations") {

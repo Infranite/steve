@@ -741,6 +741,13 @@ pub enum DecisionPrompt {
         number: i64,
         repo: String,
     },
+    InstallPlugin {
+        store: String,
+        plugin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        version: Option<String>,
+    },
     CiFailureProposal {
         repo: String,
         target: CiFailureTarget,

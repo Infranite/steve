@@ -112,7 +112,7 @@ mod tests {
         }
         walk(&zh);
         let tools = session_tools();
-        assert_eq!(tools.len(), 53);
+        assert_eq!(tools.len(), 55);
         assert_eq!(tools.iter().filter(|t| t["core"] == true).count(), 9);
         let open_issue = tools
             .iter()
@@ -132,6 +132,59 @@ mod tests {
             .as_str()
             .expect("english first sentence");
         assert!(!desc.is_empty() && !desc.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
+
+        let merge_pr = tools
+            .iter()
+            .find(|t| t["name"] == steve_github::mcp::MERGE_PR)
+            .expect("steve_github_merge_pr is listed in session_tools");
+        assert_eq!(merge_pr["core"], json!(false));
+        assert_eq!(merge_pr["as_you"], json!(true));
+        assert_eq!(merge_pr["annotations"]["steve"]["kind"], json!("write"));
+        let merge_resources = merge_pr["resources"]
+            .as_array()
+            .expect("steve_github_merge_pr resources");
+        assert!(
+            merge_resources.iter().any(|r| r == "github")
+                && merge_resources.iter().any(|r| r == "pull_request"),
+            "unexpected resources for steve_github_merge_pr: {merge_resources:?}"
+        );
+        let merge_desc = merge_pr["description"]
+            .as_str()
+            .expect("english first sentence for merge_pr");
+        assert!(
+            !merge_desc.is_empty()
+                && !merge_desc
+                    .chars()
+                    .any(|c| ('\u{3400}'..='\u{9fff}').contains(&c))
+        );
+
+        let plugin_install = tools
+            .iter()
+            .find(|t| t["name"] == crate::plugins::mcp::INSTALL)
+            .expect("steve_plugin_install is listed in session_tools");
+        assert_eq!(plugin_install["core"], json!(false));
+        assert_eq!(plugin_install["as_you"], json!(false));
+        assert_eq!(
+            plugin_install["annotations"]["steve"]["kind"],
+            json!("write")
+        );
+        let plugin_resources = plugin_install["resources"]
+            .as_array()
+            .expect("steve_plugin_install resources");
+        assert!(
+            plugin_resources.iter().any(|r| r == "plugin")
+                && plugin_resources.iter().any(|r| r == "store"),
+            "unexpected resources for steve_plugin_install: {plugin_resources:?}"
+        );
+        let plugin_desc = plugin_install["description"]
+            .as_str()
+            .expect("english first sentence for plugin_install");
+        assert!(
+            !plugin_desc.is_empty()
+                && !plugin_desc
+                    .chars()
+                    .any(|c| ('\u{3400}'..='\u{9fff}').contains(&c))
+        );
     }
 
     #[test]

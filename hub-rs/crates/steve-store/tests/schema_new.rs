@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use steve_store::{NoPublisher, Store, db};
 
 /// One table of each module migration, in migration order.
-const NEW_TABLES: [(&str, i64); 62] = [
+const NEW_TABLES: [(&str, i64); 63] = [
     ("connections", 5),
     ("ext_events", 6),
     ("spaces", 7),
@@ -65,13 +65,14 @@ const NEW_TABLES: [(&str, i64); 62] = [
     ("todo_waits", 192),
     ("goal_proposals", 192),
     ("goal_pending_ticks", 192),
-    ("proposals", 193),
-    ("proposal_links", 193),
-    ("proposal_mentions", 193),
-    ("proposal_settings", 193),
-    ("proposal_audit_logs", 193),
-    ("proposal_filter_rules", 193),
-    ("proposal_external_links", 193),
+    ("plugin_install_effects", 193),
+    ("proposals", 194),
+    ("proposal_links", 194),
+    ("proposal_mentions", 194),
+    ("proposal_settings", 194),
+    ("proposal_audit_logs", 194),
+    ("proposal_filter_rules", 194),
+    ("proposal_external_links", 194),
 ];
 
 fn has_table(c: &Connection, name: &str) -> bool {
@@ -950,31 +951,50 @@ fn approval_policy_is_an_owner_cas_and_only_emits_changes() {
         Ok(())
     }).unwrap();
     while receiver.try_recv().is_ok() {}
-    let set = |who, revision, mode| {
-        store.write(|w| steve_store::approval::set(w, "default", who, revision, mode))
+    let set = |who, revision, mode, preauth| {
+        store.write(|w| steve_store::approval::set(w, "default", who, revision, mode, preauth))
     };
+    let all_on = steve_types::RoutinePreauthorizations::default();
+    assert!(all_on.public_repo_push && all_on.plugin_repo_merge && all_on.plugin_install);
     assert!(matches!(
-        set("m", 0, Auto),
+        set("m", 0, Auto, all_on.clone()),
         Err(steve_store::StoreError::Rejected(_))
     ));
     assert!(receiver.try_recv().is_err());
-    let policy = set("o", 0, Auto).unwrap();
+    let policy = set("o", 0, Auto, all_on.clone()).unwrap();
     assert_eq!(
         (
             policy.mode,
+            policy.preauthorized.clone(),
             policy.revision,
             policy.actor.as_ref().map(|s| s.as_str())
         ),
-        (Auto, 1, Some("o"))
+        (Auto, all_on.clone(), 1, Some("o"))
     );
-    assert_eq!(set("o", 1, Auto).unwrap(), policy);
+    assert_eq!(set("o", 1, Auto, all_on.clone()).unwrap(), policy);
     assert!(matches!(
-        set("o", 0, Ask),
+        set("o", 0, Ask, all_on.clone()),
         Err(steve_store::StoreError::Conflict(_))
     ));
-    let full = set("o", 1, FullAccess).unwrap();
+    let full = set("o", 1, FullAccess, all_on.clone()).unwrap();
     assert_eq!((full.mode, full.revision), (FullAccess, 2));
-    assert_eq!(set("o", 2, Ask).unwrap().revision, 3);
+    let restricted = steve_types::RoutinePreauthorizations {
+        public_repo_push: false,
+        plugin_repo_merge: true,
+        plugin_install: false,
+    };
+    let toggled = set("o", 2, Ask, restricted.clone()).unwrap();
+    assert_eq!(
+        (toggled.revision, toggled.preauthorized.clone()),
+        (3, restricted.clone())
+    );
+    assert_eq!(
+        store
+            .read(|r| steve_store::approval::policy(r, "default"))
+            .unwrap()
+            .preauthorized,
+        restricted
+    );
     let mut emitted = Vec::new();
     while let Ok(ev) = receiver.try_recv() {
         let value = serde_json::to_value(ev).unwrap();
