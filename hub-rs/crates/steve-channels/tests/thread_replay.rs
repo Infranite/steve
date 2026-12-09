@@ -137,6 +137,12 @@ impl Core for NoopCore {
     ) -> Result<(), steve_types::ScopeTaskError> {
         Err(steve_types::ScopeTaskError::Unwired)
     }
+    async fn route_scope_turn(
+        &self,
+        _req: steve_flow::ScopeRouteRequest,
+    ) -> Result<steve_flow::ScopeRouteOutcome, steve_flow::ScopeRouteError> {
+        Err(steve_flow::ScopeRouteError::Unwired)
+    }
 }
 
 async fn setup_with(composed: &str) -> H {

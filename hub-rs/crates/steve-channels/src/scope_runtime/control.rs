@@ -443,6 +443,15 @@ pub async fn handle_membership_changed(
             .await
             {
                 Ok(ResetOutcome::Reset { .. }) => {
+                    super::promote::cancel_running_research_tasks_silently(
+                        rt,
+                        ch,
+                        core.clone(),
+                        ws,
+                        &scope.scope_hash,
+                        now_ms,
+                    )
+                    .await?;
                     reset_count += 1;
                 }
                 Ok(_) => {}

@@ -31,6 +31,19 @@ pub enum ForegroundKnowledgeDecision {
     AbortStaleGeneration,
 }
 
+/// Outcome of persisting one task-scoped [`KnowledgeUse`] record for a promoted background
+/// `research` scope task (#1276).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskKnowledgeDecision {
+    /// Entry inserted or deduplicated within the task's knowledge budget.
+    Continue,
+    /// Task knowledge cap reached; subsequent task disclosure checks fail closed to draft.
+    Truncated,
+    /// The promoted task no longer exists or is no longer `running`; withhold the read output
+    /// without touching or aborting the active foreground scope generation.
+    TaskNotRunning,
+}
+
 /// Decision returned by [`check_cumulative_disclosure`] prior to emitting a final scope reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisclosureDecision {
@@ -70,6 +83,43 @@ pub fn record_foreground_knowledge_entry(
         Err(StoreError::Conflict(_)) => {
             record_disclosure_verdict("foreground_record", "stale_generation");
             Ok(ForegroundKnowledgeDecision::AbortStaleGeneration)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Persists `knowledge` onto a currently `running` promoted background task in `ws`, never writing
+/// to the foreground generation knowledge pool or signalling `AbortStaleGeneration`.
+pub fn record_task_knowledge_entry(
+    store: &Store,
+    ws: &str,
+    task_id: &str,
+    knowledge: &KnowledgeUse,
+    now_ms: i64,
+) -> ChannelResult<TaskKnowledgeDecision> {
+    let record = ScopeKnowledgeRecord::from(knowledge);
+    let outcome = store.write(|w| {
+        let recorded = conversation_scopes::record_task_knowledge(w, ws, task_id, &record, now_ms)?;
+        // Re-check task status while holding the L2 scope and L3 task locks acquired above so a
+        // concurrent stop/cancellation rolls back the insert and withholds the tool output.
+        let still_running = conversation_scopes::get_task(w, ws, task_id)?
+            .is_some_and(|task| task.status == ScopeTaskStatus::Running);
+        if !still_running {
+            return Err(StoreError::Conflict("scope_task_not_running".into()));
+        }
+        Ok::<_, StoreError>(recorded)
+    });
+    match outcome {
+        Ok(RecordKnowledgeOutcome::Inserted { .. } | RecordKnowledgeOutcome::Duplicate { .. }) => {
+            Ok(TaskKnowledgeDecision::Continue)
+        }
+        Ok(RecordKnowledgeOutcome::Truncated) => {
+            record_disclosure_verdict("task_record", "knowledge_truncated");
+            Ok(TaskKnowledgeDecision::Truncated)
+        }
+        Err(StoreError::NotFound(_) | StoreError::Conflict(_)) => {
+            record_disclosure_verdict("task_record", "task_not_running");
+            Ok(TaskKnowledgeDecision::TaskNotRunning)
         }
         Err(err) => Err(err.into()),
     }
@@ -449,6 +499,38 @@ pub async fn check_effective_task_disclosure(
     audience_said: Option<String>,
     now_ms: i64,
 ) -> DisclosureDecision {
+    check_effective_task_disclosure_with_budget(
+        ch,
+        ws,
+        connection_id,
+        space_id,
+        scope_hash,
+        task_id,
+        "scope_task_terminal",
+        SCOPE_DISCLOSURE_CHECK_TIMEOUT,
+        candidate_text,
+        audience_said,
+        now_ms,
+    )
+    .await
+}
+
+/// Variant of [`check_effective_task_disclosure`] allowing callers (such as
+/// `ScopeRuntime::scope_send_for_promoted_task`) to supply the metric stage tag and timeout budget.
+#[allow(clippy::too_many_arguments)]
+pub async fn check_effective_task_disclosure_with_budget(
+    ch: &Channels,
+    ws: &str,
+    connection_id: &str,
+    space_id: &str,
+    scope_hash: &str,
+    task_id: &str,
+    stage: &'static str,
+    budget: Duration,
+    candidate_text: &str,
+    audience_said: Option<String>,
+    now_ms: i64,
+) -> DisclosureDecision {
     let prep = ch.store().read(|r| -> steve_store::Result<SnapshotPrep> {
         let Some(task) = conversation_scopes::get_task(r, ws, task_id)? else {
             return Ok(SnapshotPrep::Stale);
@@ -480,8 +562,8 @@ pub async fn check_effective_task_disclosure(
         ch,
         ws,
         scope_hash,
-        "scope_task_terminal",
-        SCOPE_DISCLOSURE_CHECK_TIMEOUT,
+        stage,
+        budget,
         candidate_text,
         audience_said,
         prep,

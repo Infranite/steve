@@ -1152,6 +1152,12 @@ mod tests {
         ) -> Result<(), steve_types::ScopeTaskError> {
             self.0.drop_item(ws, item_id, actor).await
         }
+        async fn route_scope_turn(
+            &self,
+            req: steve_flow::ScopeRouteRequest,
+        ) -> Result<steve_flow::ScopeRouteOutcome, steve_flow::ScopeRouteError> {
+            self.0.route_scope_turn(req).await
+        }
     }
 
     #[tokio::test]
@@ -1744,6 +1750,12 @@ mod tests {
             actor: &str,
         ) -> Result<(), steve_types::ScopeTaskError> {
             self.inner.drop_item(ws, item_id, actor).await
+        }
+        async fn route_scope_turn(
+            &self,
+            req: steve_flow::ScopeRouteRequest,
+        ) -> Result<steve_flow::ScopeRouteOutcome, steve_flow::ScopeRouteError> {
+            self.inner.route_scope_turn(req).await
         }
     }
 

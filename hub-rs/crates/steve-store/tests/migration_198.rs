@@ -6071,3 +6071,435 @@ fn pr4a_bounded_turn_send_task_cap_workspace_busy_and_cas_helpers() {
         })
         .expect("verify unrelated constraint rejections while workspace_key is busy");
 }
+
+#[test]
+fn pr4b_validate_live_scope_session_promote_prior_turns_and_task_counters() {
+    use steve_store::conversation_scopes::{
+        self, LiveScopeSessionState, NewScopeTask, NewScopeTurn, OpenScope, PromoteTurnOutcome,
+        ResetGeneration, ScopeSessionRole, ScopeTaskKind, ScopeTaskOrigin, ScopeTaskStatus,
+        TurnRouteKind, TurnStatus,
+    };
+    use steve_types::{
+        CommandBoundary, CommandToolScope, CommandToolTier, ConversationScopeRef, Level,
+        mutation_hash,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pr4b_store.sqlite3");
+    let store = Store::open(&path, NoPublisher).unwrap();
+    store.ensure_workspace().unwrap();
+    {
+        let conn = open_fk_conn(&path);
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO parties(id, workspace_id, type, name, created_by, created, updated) VALUES
+                ('p_pr4b', 'default', 'person', 'Owner', 'u_owner', 1, 1);
+             INSERT OR IGNORE INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, display_name, source, created, updated) VALUES
+                ('acc_pr4b', 'default', 'chat', 'other', 'p_pr4b', 'personal', 'u_pr4b', 'u_pr4b', 'Owner', 'connect', 1, 1);
+             INSERT OR IGNORE INTO connections(id, workspace_id, account_id, adapter, auth, status, caps, created_by, created, updated) VALUES
+                ('conn_pr4b', 'default', 'acc_pr4b', 'ext_ws', 'credential', 'ok', '[]', 'u_owner', 1, 1);",
+        )
+        .unwrap();
+    }
+    let ts_priv = CommandToolScope {
+        tier: CommandToolTier::FullReadOnly,
+        boundary: CommandBoundary::Private,
+        space_disclosure: Level::Conclusion,
+        ws: "default".into(),
+        space_id: "sp_pr4b".into(),
+        connection_id: "conn_pr4b".into(),
+        user_id: "u_owner".into(),
+        owner_only: true,
+        has_cal_read: true,
+        external_or_unknown: false,
+    };
+    let ts_wide = CommandToolScope {
+        boundary: CommandBoundary::External,
+        owner_only: false,
+        external_or_unknown: true,
+        ..ts_priv.clone()
+    };
+    let sref = ConversationScopeRef::im_topic("default", "sp_pr4b", "th_pr4b");
+    let sh = store
+        .write(|w| {
+            Ok::<_, StoreError>(
+                conversation_scopes::open_or_get(
+                    w,
+                    &OpenScope {
+                        scope_ref: &sref,
+                        title: Some("PR4b Scope"),
+                        connection_id: Some("conn_pr4b"),
+                        owner_user_id: "u_owner",
+                        parent_scope_hash: None,
+                        tool_scope: Some(&ts_priv),
+                        now_ms: 1_000,
+                    },
+                )?
+                .scope
+                .scope_hash,
+            )
+        })
+        .unwrap();
+
+    for sid in ["sess_fg_1", "sess_fg_2", "sess_nobind", "sess_dup_task"] {
+        let created = store
+            .sessions()
+            .create(&steve_store::NewSession {
+                workspace_id: "default".into(),
+                item_id: None,
+                cycle: 1,
+                bot_id: None,
+                harness: "codex".into(),
+                model: None,
+                reasoning_effort: Default::default(),
+                cwd: "/tmp".into(),
+                title: sid.into(),
+                token: format!("tok_{sid}"),
+            })
+            .unwrap();
+        let conn = open_fk_conn(&path);
+        conn.execute(
+            "UPDATE sessions SET id = ?1 WHERE id = ?2",
+            rusqlite::params![sid, created.id],
+        )
+        .unwrap();
+    }
+    for sid in ["sess_fg_1", "sess_fg_2", "sess_dup_task"] {
+        store
+            .events()
+            .add(
+                sid,
+                "system",
+                serde_json::json!({
+                    "scope_session": true,
+                    "scope_hash": sh,
+                    "generation": 0,
+                    "read_only": true,
+                    "tool_scope": ts_priv,
+                }),
+            )
+            .unwrap();
+    }
+
+    store
+        .write(|w| {
+            // Pre-CAS window (`active_session_id = None`) stays Active foreground.
+            assert!(matches!(
+                conversation_scopes::validate_live_scope_session_in(w, "default", "sess_fg_1")?,
+                LiveScopeSessionState::Active {
+                    role: ScopeSessionRole::Foreground,
+                    ..
+                }
+            ));
+            // Binding `sess_fg_2` in the same generation supersedes `sess_fg_1`.
+            assert!(conversation_scopes::set_active_session_if_generation(
+                w,
+                "default",
+                &sh,
+                0,
+                Some("sess_fg_2"),
+                1_001,
+            )?);
+            assert!(matches!(
+                conversation_scopes::validate_live_scope_session_in(w, "default", "sess_fg_1")?,
+                LiveScopeSessionState::Denied {
+                    reason: "scope_session_superseded"
+                }
+            ));
+            assert!(matches!(
+                conversation_scopes::validate_live_scope_session_in(w, "default", "sess_fg_2")?,
+                LiveScopeSessionState::Active {
+                    role: ScopeSessionRole::Foreground,
+                    ..
+                }
+            ));
+
+            let t1 = conversation_scopes::enqueue_turn(
+                w,
+                "default",
+                &NewScopeTurn {
+                    scope_hash: &sh,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: "m1",
+                    trigger_external_id: Some("e1"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: 1_002,
+                },
+            )?;
+            let t2 = conversation_scopes::enqueue_turn(
+                w,
+                "default",
+                &NewScopeTurn {
+                    scope_hash: &sh,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: "m2",
+                    trigger_external_id: Some("e2"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: 1_003,
+                },
+            )?;
+            let t3 = conversation_scopes::enqueue_turn(
+                w,
+                "default",
+                &NewScopeTurn {
+                    scope_hash: &sh,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: "m3",
+                    trigger_external_id: Some("e3"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: 1_004,
+                },
+            )?;
+            let prior = conversation_scopes::list_prior_turns_in_generation(
+                w,
+                "default",
+                &sh,
+                0,
+                t3.turn_seq,
+                1,
+            )?;
+            assert_eq!(prior.len(), 1);
+            assert_eq!(prior[0].id, t2.id, "must keep most recent turn in ascending order");
+
+            assert!(matches!(
+                conversation_scopes::claim_next_queued_turn(w, "default", &sh)?,
+                conversation_scopes::ClaimNextTurnOutcome::Claimed { .. }
+            ));
+            assert!(conversation_scopes::update_turn_route(
+                w,
+                "default",
+                &t1.id,
+                0,
+                TurnRouteKind::Research,
+                None,
+            )?);
+            assert_eq!(
+                conversation_scopes::get_turn(w, "default", &t1.id)?
+                    .unwrap()
+                    .route_kind,
+                TurnRouteKind::Research
+            );
+            assert_eq!(
+                conversation_scopes::promote_running_turn_to_research_task(
+                    w,
+                    "default",
+                    &sh,
+                    &t1.id,
+                    0,
+                    "refprom00001",
+                    "Deep check",
+                    0,
+                    1_005,
+                )?,
+                PromoteTurnOutcome::CapExceeded
+            );
+            let task = match conversation_scopes::promote_running_turn_to_research_task(
+                w,
+                "default",
+                &sh,
+                &t1.id,
+                0,
+                "refprom00001",
+                "Deep check",
+                2,
+                1_005,
+            )? {
+                PromoteTurnOutcome::Promoted { task, session_id } => {
+                    assert_eq!(session_id, "sess_fg_2");
+                    task
+                }
+                other => panic!("expected Promoted, got {other:?}"),
+            };
+            let scope_after = conversation_scopes::get(w, "default", &sh)?.unwrap();
+            assert_eq!(scope_after.generation, 0, "promote must not bump generation");
+            assert_eq!(scope_after.active_session_id, None);
+            assert_eq!(
+                conversation_scopes::get_turn(w, "default", &t1.id)?
+                    .unwrap()
+                    .status,
+                TurnStatus::Promoted
+            );
+
+            // Milestone cap and monotonic final delivery lock.
+            assert!(conversation_scopes::try_increment_task_milestone(
+                w,
+                "default",
+                &task.id,
+                2,
+                1_006,
+            )?);
+            assert!(conversation_scopes::try_increment_task_milestone(
+                w,
+                "default",
+                &task.id,
+                2,
+                1_007,
+            )?);
+            assert!(!conversation_scopes::try_increment_task_milestone(
+                w,
+                "default",
+                &task.id,
+                2,
+                1_008,
+            )?);
+
+            // Same-generation promoted research is Active.
+            assert!(matches!(
+                conversation_scopes::validate_live_scope_session_in(w, "default", "sess_fg_2")?,
+                LiveScopeSessionState::Active {
+                    role: ScopeSessionRole::PromotedResearch { ref task_id, task_generation: 0 },
+                    ..
+                } if task_id == &task.id
+            ));
+
+            // Surviving `/new` (G=0 -> G=1) remains Active.
+            let mh = mutation_hash(&sh, "pr4b_reset").unwrap();
+            let _ = conversation_scopes::reset_generation(
+                w,
+                "default",
+                &ResetGeneration {
+                    scope_hash: &sh,
+                    mutation_hash: &mh,
+                    suffix_tail: "550e8400-e29b-41d4-a716-446655440991",
+                    now_ms: 1_009,
+                },
+            )?;
+            assert!(matches!(
+                conversation_scopes::validate_live_scope_session_in(w, "default", "sess_fg_2")?,
+                LiveScopeSessionState::Active {
+                    role: ScopeSessionRole::PromotedResearch { task_generation: 0, .. },
+                    ..
+                }
+            ));
+
+            // Audience widening immediately revokes promoted research authorization.
+            assert!(conversation_scopes::set_tool_scope(
+                w,
+                "default",
+                &sh,
+                Some(&ts_wide),
+                1_010,
+            )?);
+            assert!(matches!(
+                conversation_scopes::validate_live_scope_session_in(w, "default", "sess_fg_2")?,
+                LiveScopeSessionState::Denied {
+                    reason: "scope_audience_widened"
+                }
+            ));
+            assert!(conversation_scopes::set_tool_scope(
+                w,
+                "default",
+                &sh,
+                Some(&ts_priv),
+                1_011,
+            )?);
+
+            assert!(conversation_scopes::try_mark_task_final_delivered(
+                w,
+                "default",
+                &task.id,
+                1_012,
+            )?);
+            assert!(!conversation_scopes::try_increment_task_milestone(
+                w,
+                "default",
+                &task.id,
+                8,
+                1_013,
+            )?);
+            assert!(!conversation_scopes::try_mark_task_final_delivered(
+                w,
+                "default",
+                &task.id,
+                1_014,
+            )?);
+
+            assert!(conversation_scopes::transition_task_status(
+                w,
+                "default",
+                &task.id,
+                ScopeTaskStatus::Running,
+                ScopeTaskStatus::Cancelled,
+                None,
+                1_015,
+            )?);
+            assert!(matches!(
+                conversation_scopes::validate_live_scope_session_in(w, "default", "sess_fg_2")?,
+                LiveScopeSessionState::Denied {
+                    reason: "scope_task_not_running"
+                }
+            ));
+
+            // Unmarked `NotScope` session referenced by `conversation_scope_tasks` fails closed.
+            let _ = conversation_scopes::create_task(
+                w,
+                "default",
+                &NewScopeTask {
+                    scope_hash: &sh,
+                    generation: 1,
+                    task_kind: ScopeTaskKind::Research,
+                    item_id: None,
+                    session_id: Some("sess_nobind"),
+                    ref_code: "refprom00002",
+                    origin: ScopeTaskOrigin::Promoted,
+                    title: "Missing marker",
+                    workspace_key: None,
+                    trigger_message_id: "m4",
+                    trigger_external_id: None,
+                    now_ms: 1_016,
+                },
+            )?;
+            assert!(matches!(
+                conversation_scopes::validate_live_scope_session_in(w, "default", "sess_nobind")?,
+                LiveScopeSessionState::Denied {
+                    reason: "task_scope_session_missing_binding"
+                }
+            ));
+
+            // Duplicate task rows mapped to the same `session_id` fail closed.
+            for (code, msg) in [("refprom00003", "m5"), ("refprom00004", "m6")] {
+                let _ = conversation_scopes::create_task(
+                    w,
+                    "default",
+                    &NewScopeTask {
+                        scope_hash: &sh,
+                        generation: 1,
+                        task_kind: ScopeTaskKind::Research,
+                        item_id: None,
+                        session_id: Some("sess_dup_task"),
+                        ref_code: code,
+                        origin: ScopeTaskOrigin::Promoted,
+                        title: "Duplicate session row",
+                        workspace_key: None,
+                        trigger_message_id: msg,
+                        trigger_external_id: None,
+                        now_ms: 1_017,
+                    },
+                )?;
+            }
+            assert!(matches!(
+                conversation_scopes::get_latest_task_by_session(w, "default", "sess_dup_task"),
+                Err(StoreError::Conflict(_))
+            ));
+            assert!(matches!(
+                conversation_scopes::validate_live_scope_session_in(
+                    w,
+                    "default",
+                    "sess_dup_task",
+                )?,
+                LiveScopeSessionState::Denied {
+                    reason: "scope_task_ambiguous"
+                }
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+}

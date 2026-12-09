@@ -2418,6 +2418,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Deterministic instant acknowledgment and append-only terminal channel reactions. Labels: surface (channel, web), intent (inspect, action, questioning, approve, thanks, greeting, done, failed, cleared), outcome (sent, appended_done, appended_failed, fallback_ack, skipped, silent_guard).",
     ),
+    MetricSpec::counter(
+        "steve_scope_route_total",
+        Count,
+        "Owner persistent conversation scope routing outcomes. Labels: surface (channel), kind (answer, research, item, supplement, ask, status), origin (auto, explicit, promoted).",
+    ),
     MetricSpec::histogram(
         "steve_scope_turn_duration_seconds",
         Seconds,
@@ -2852,5 +2857,13 @@ pub(super) fn describe() {
                 describe_histogram!(spec.name, spec.description);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod count_tests {
+    #[test]
+    fn metrics_catalog_count_matches_pr4b_addition() {
+        assert_eq!(super::METRICS.len(), 530);
     }
 }

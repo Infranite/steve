@@ -46,6 +46,12 @@ pub const DEFAULT_MAX_MILESTONES_PER_TURN: i64 = 5;
 pub const DEFAULT_MAX_APPENDS_PER_TASK: i64 = 8;
 /// Cumulative mid-turn disclosure check budget in milliseconds before non-final beats are deferred.
 pub const TURN_DISCLOSURE_TOTAL_BUDGET_MS: u64 = 45_000;
+/// Foreground `research` turn elapsed threshold in milliseconds before auto-promoting to a
+/// background scope research task (#1276, part of #1262).
+pub const AUTO_BACKGROUND_RESEARCH_MS: u64 = 10_000;
+/// Minimum router confidence required before automatically routing a turn as `supplement`
+/// (rule 5 in `steve-core::thread::decide`, #1276).
+pub const CONFIDENCE_AUTO_SUPPLEMENT: f64 = 0.80;
 
 /// Typed errors raised when spawning, inspecting, or stopping persistent scope background tasks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

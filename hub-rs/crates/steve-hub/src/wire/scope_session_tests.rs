@@ -414,7 +414,10 @@ async fn scope_session_routed_runtime_binding_approval_tool_scope_and_knowledge_
     let local_plan =
         node_binding::plan(&store, &sess_int.id, Some("full_access"), &deny_all, None).unwrap();
     assert_eq!(local_plan.prepare, PrepareKind::Scratch);
-    assert_eq!(local_plan.resource, format!("scope:{sh_int}:0"));
+    assert_eq!(
+        local_plan.resource,
+        format!("scope:{sh_int}:0:{}", sess_int.id)
+    );
     assert_eq!(local_plan.policy.permissions, PermissionMode::Plan);
 
     let remote_plan = node_binding::remote_plan(
@@ -426,7 +429,10 @@ async fn scope_session_routed_runtime_binding_approval_tool_scope_and_knowledge_
     )
     .unwrap();
     assert_eq!(remote_plan.prepare, PrepareKind::Scratch);
-    assert_eq!(remote_plan.resource, format!("scope:{sh_int}:0"));
+    assert_eq!(
+        remote_plan.resource,
+        format!("scope:{sh_int}:0:{}", sess_int.id)
+    );
     assert_eq!(remote_plan.policy.permissions, PermissionMode::Plan);
 
     // P0-2: approval::Catalog::desired forces `PermissionMode::Plan` over Bot `full_access` and
@@ -688,6 +694,12 @@ impl Core for NoopCore {
         _actor: &str,
     ) -> Result<(), steve_types::ScopeTaskError> {
         Err(steve_types::ScopeTaskError::Unwired)
+    }
+    async fn route_scope_turn(
+        &self,
+        _req: steve_flow::ScopeRouteRequest,
+    ) -> Result<steve_flow::ScopeRouteOutcome, steve_flow::ScopeRouteError> {
+        Err(steve_flow::ScopeRouteError::Unwired)
     }
 }
 
@@ -1277,6 +1289,18 @@ async fn r3_node_tools_cached_replay_status_cancel_and_fenced_refuse_stale_scope
             }),
         )
         .unwrap();
+    store
+        .write(|w| {
+            conversation_scopes::set_active_session_if_generation(
+                w,
+                steve_store::WS,
+                &sh,
+                0,
+                Some(&no_bot_sess.id),
+                now + 1,
+            )
+        })
+        .unwrap();
     let deny_all = |_: &steve_node_api::RootPath| false;
     assert!(matches!(
         super::node_binding::plan(
@@ -1288,6 +1312,18 @@ async fn r3_node_tools_cached_replay_status_cancel_and_fenced_refuse_stale_scope
         ),
         Err(super::node_binding::Unbound::Bot)
     ));
+    store
+        .write(|w| {
+            conversation_scopes::set_active_session_if_generation(
+                w,
+                steve_store::WS,
+                &sh,
+                0,
+                Some(&sess.id),
+                now + 1,
+            )
+        })
+        .unwrap();
 
     let node = FakeNode::new("local");
     let rt = NodeRuntime::new(
@@ -1301,7 +1337,7 @@ async fn r3_node_tools_cached_replay_status_cancel_and_fenced_refuse_stale_scope
     policy.tools = GrantId::new("hub").unwrap();
     rt.bind(&Binding {
         session: sess.id.clone(),
-        resource: format!("scope:{sh}:0"),
+        resource: format!("scope:{sh}:0:{}", sess.id),
         prepare: PrepareKind::Scratch,
         choice: build::choice(),
         policy: policy.clone(),
@@ -1694,4 +1730,329 @@ async fn scope_pr4a_direct_tools_g4_g8_and_non_scope_isolation() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn scope_pr4b_promoted_research_tools_knowledge_binding_approval_and_metric_catalog() {
+    use steve_store::conversation_scopes::{
+        NewScopeTask, ResetGeneration, ScopeTaskKind, ScopeTaskOrigin, ScopeTaskStatus,
+    };
+
+    let (_dir, wired) = assemble_test_hub(18996);
+    let store = wired.tool_service.extra.store.clone();
+    let now = 5_200_000_i64;
+    store.ensure_workspace().unwrap();
+    let owner_id = store
+        .users()
+        .create("u_owner_pr4b", "Owner PR4b", None, "owner")
+        .unwrap();
+    store
+        .write(|w| {
+            steve_store::Systems(w).upsert_declared("ext_ws", "Ext", "ext_ws", now)?;
+            let owner_party = steve_store::Contacts::new(w).insert(
+                steve_store::WS,
+                &steve_store::NewParty::new("contact", "Owner PR4b", &owner_id),
+            )?;
+            let owner_acc = steve_store::Accounts(w).insert(
+                steve_store::WS,
+                &NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: owner_party.id,
+                    kind: "personal".into(),
+                    handle: "fake-realm-1:id:owner_pr4b".into(),
+                    handle_display: "Owner PR4b".into(),
+                    display_name: "Owner PR4b".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            steve_store::Connections(w).insert(&ConnRow {
+                id: "conn_pr4b".into(),
+                workspace_id: steve_store::WS.into(),
+                account_id: owner_acc.id,
+                adapter: "ext_ws".into(),
+                auth: "none".into(),
+                granted_scopes: Vec::new(),
+                caps: vec![
+                    "msg.receive".into(),
+                    "msg.send".into(),
+                    "msg.send_as_user".into(),
+                ],
+                disabled_caps: Vec::new(),
+                credential_item: None,
+                status: "ok".into(),
+                health: HealthState::default(),
+                config: json!({}),
+                last_sync: None,
+                created_by: owner_id.clone(),
+                revision: 1,
+                created: now,
+                updated: now,
+            })?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let bot = store
+        .bots()
+        .create(
+            steve_store::WS,
+            &NewBot {
+                name: "ScopePR4bBot".into(),
+                harness: "codex".into(),
+                perm_mode: Some(PermissionMode::FullAccess.as_str().into()),
+                ..Default::default()
+            },
+            &owner_id,
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .write(|w| {
+            steve_store::bot_dispatch::join_bot_to_workspace(w, steve_store::WS, &bot.id, &[])
+        })
+        .unwrap();
+    store
+        .items()
+        .create(
+            steve_store::WS,
+            &steve_store::NewItem {
+                title: "PromotedResearchNeedle".into(),
+                goal: "Check task knowledge write".into(),
+                bot_id: String::new(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: Some(owner_id.clone()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: owner_id.clone(),
+                    },
+                },
+            },
+        )
+        .unwrap();
+
+    let ts_priv = CommandToolScope {
+        tier: CommandToolTier::FullReadOnly,
+        boundary: CommandBoundary::Private,
+        space_disclosure: Level::Conclusion,
+        ws: steve_store::WS.into(),
+        space_id: "spc_pr4b_priv".into(),
+        connection_id: "conn_pr4b".into(),
+        user_id: owner_id.clone(),
+        owner_only: true,
+        has_cal_read: false,
+        external_or_unknown: false,
+    };
+    let (sh, sess_prom) =
+        seed_scope_and_session(&store, &bot.id, "spc_pr4b_priv", "th_pr4b", &ts_priv, now);
+
+    // G5: promoted session and a second same-generation foreground session yield distinct resources.
+    let task = store
+        .write(|w| {
+            let t = conversation_scopes::create_task(
+                w,
+                steve_store::WS,
+                &NewScopeTask {
+                    scope_hash: &sh,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Research,
+                    item_id: None,
+                    session_id: Some(&sess_prom.id),
+                    ref_code: "hubprom00001",
+                    origin: ScopeTaskOrigin::Promoted,
+                    title: "Promoted hub check",
+                    workspace_key: None,
+                    trigger_message_id: "cm_hub_pr4b",
+                    trigger_external_id: Some("ext_hub_pr4b"),
+                    now_ms: now + 2,
+                },
+            )?;
+            conversation_scopes::set_active_session_if_generation(
+                w,
+                steve_store::WS,
+                &sh,
+                0,
+                None,
+                now + 2,
+            )?;
+            Ok::<_, steve_store::StoreError>(t)
+        })
+        .unwrap();
+
+    let sess_fg_2 = store
+        .sessions()
+        .create(&NewSession {
+            workspace_id: steve_store::WS.into(),
+            item_id: None,
+            cycle: 1,
+            bot_id: Some(bot.id.clone()),
+            harness: "codex".into(),
+            cwd: "/etc".into(),
+            title: "FG 2".into(),
+            token: "tok_pr4b_fg2".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .events()
+        .add(
+            &sess_fg_2.id,
+            "system",
+            json!({
+                "scope_session": true,
+                "scope_hash": sh,
+                "generation": 0,
+                "read_only": true,
+                "tool_scope": ts_priv,
+            }),
+        )
+        .unwrap();
+    let deny_all = |_: &steve_node_api::RootPath| false;
+    let plan_prom =
+        node_binding::plan(&store, &sess_prom.id, Some("full_access"), &deny_all, None).unwrap();
+    let plan_fg2 =
+        node_binding::plan(&store, &sess_fg_2.id, Some("full_access"), &deny_all, None).unwrap();
+    assert_ne!(plan_prom.resource, plan_fg2.resource);
+    assert_eq!(plan_prom.resource, format!("scope:{sh}:0:{}", sess_prom.id));
+    assert_eq!(plan_fg2.resource, format!("scope:{sh}:0:{}", sess_fg_2.id));
+
+    // G4 recursive spawn guard: PromotedResearch hides and refuses `steve_scope_spawn_task`.
+    let reg = wired.tool_service.registry(&sess_prom, Reach::All).await;
+    assert!(reg.listed.iter().any(|n| n == "steve_scope_send"));
+    assert!(
+        !reg.entries
+            .iter()
+            .any(|e| e.name == "steve_scope_spawn_task")
+    );
+    let spawn_err = wired
+        .tool_service
+        .call(
+            sess_prom.clone(),
+            "steve_scope_spawn_task",
+            json!({"prompt": "nested fanout"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(spawn_err, super::research_mcp::REFUSED);
+
+    // G3 cross-`/new`: advance scope to generation 1; promoted research read writes task knowledge
+    // without touching generation 1 foreground knowledge or triggering stale-generation abort.
+    store
+        .write(|w| {
+            let mh = steve_types::mutation_hash(&sh, "hub_pr4b_reset").unwrap();
+            let _ = conversation_scopes::reset_generation(
+                w,
+                steve_store::WS,
+                &ResetGeneration {
+                    scope_hash: &sh,
+                    mutation_hash: &mh,
+                    suffix_tail: "550e8400-e29b-41d4-a716-446655440992",
+                    now_ms: now + 3,
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let read_out = wired
+        .tool_service
+        .call(
+            sess_prom.clone(),
+            "steve_tool_call",
+            json!({"name": "steve_items_search", "arguments": {"query": "PromotedResearchNeedle"}}),
+        )
+        .await
+        .expect("promoted research read should succeed across /new");
+    assert!(read_out.contains("PromotedResearchNeedle"));
+    let (fg_g1_count, task_count) = store
+        .read(|r| {
+            let fg = conversation_scopes::list_foreground_knowledge(r, steve_store::WS, &sh, 1)?;
+            let tk = conversation_scopes::list_task_knowledge(r, steve_store::WS, &task.id)?;
+            Ok::<_, steve_store::StoreError>((fg.len(), tk.len()))
+        })
+        .unwrap();
+    assert_eq!(
+        fg_g1_count, 0,
+        "promoted research read must not write into generation 1 foreground pool"
+    );
+    assert_eq!(
+        task_count, 1,
+        "promoted research read must persist into task knowledge"
+    );
+
+    // Stopping the task revokes tool execution immediately (`scope_task_not_running`).
+    store
+        .write(|w| {
+            conversation_scopes::transition_task_status(
+                w,
+                steve_store::WS,
+                &task.id,
+                ScopeTaskStatus::Running,
+                ScopeTaskStatus::Cancelled,
+                Some(now + 4),
+                now + 4,
+            )
+        })
+        .unwrap();
+    let stopped_err = wired
+        .tool_service
+        .call(
+            sess_prom,
+            "steve_scope_send",
+            json!({"text": "late update"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stopped_err, super::research_mcp::REFUSED);
+
+    // Unmarked session referenced by `conversation_scope_tasks.session_id` is locked to `Plan`.
+    let sess_unmarked = store
+        .sessions()
+        .create(&NewSession {
+            workspace_id: steve_store::WS.into(),
+            item_id: None,
+            cycle: 1,
+            bot_id: Some(bot.id.clone()),
+            harness: "codex".into(),
+            cwd: "/etc".into(),
+            title: "Unmarked task session".into(),
+            token: "tok_pr4b_unmarked".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .write(|w| {
+            conversation_scopes::create_task(
+                w,
+                steve_store::WS,
+                &NewScopeTask {
+                    scope_hash: &sh,
+                    generation: 1,
+                    task_kind: ScopeTaskKind::Research,
+                    item_id: None,
+                    session_id: Some(&sess_unmarked.id),
+                    ref_code: "hubprom00002",
+                    origin: ScopeTaskOrigin::Promoted,
+                    title: "Unmarked lock check",
+                    workspace_key: None,
+                    trigger_message_id: "cm_hub_pr4b_2",
+                    trigger_external_id: None,
+                    now_ms: now + 5,
+                },
+            )
+        })
+        .unwrap();
+    let approval = ApprovalModes::default();
+    let desired = approval
+        .desired(&store, &sess_unmarked.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(desired.mode, PermissionMode::Plan);
 }

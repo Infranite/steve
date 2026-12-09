@@ -583,6 +583,13 @@ impl Core for FakeCore {
         Err(steve_types::ScopeTaskError::Unwired)
     }
 
+    async fn route_scope_turn(
+        &self,
+        _req: crate::ScopeRouteRequest,
+    ) -> Result<crate::ScopeRouteOutcome, crate::ScopeRouteError> {
+        Err(crate::ScopeRouteError::Unwired)
+    }
+
     async fn supplement(
         &self,
         ws: &str,

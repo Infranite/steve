@@ -8758,3 +8758,334 @@ async fn router_needs_tools_retry_switches_to_fallback_model_when_configured() {
         ]
     );
 }
+
+#[tokio::test]
+async fn route_scope_turn_reuses_tools_off_retry_refs_and_research_task_namespace() {
+    use async_trait::async_trait;
+    use std::collections::VecDeque;
+    use std::sync::Mutex as StdMutex;
+
+    struct CallRecord {
+        model: String,
+        purpose: &'static str,
+        required_tools: crate::gateway::ThinkTools,
+        auth_scope: crate::gateway::ThinkTools,
+        prompt: String,
+    }
+
+    struct ScriptScopeRouter {
+        calls: Arc<StdMutex<Vec<CallRecord>>>,
+        replies: Arc<StdMutex<VecDeque<std::result::Result<String, crate::gateway::OneShotError>>>>,
+    }
+
+    #[async_trait]
+    impl crate::gateway::OneModel for ScriptScopeRouter {
+        async fn once(
+            &self,
+            call: &crate::gateway::OneCall<'_>,
+            model: &str,
+            _effort: Option<steve_types::ReasoningEffort>,
+            _on_text: Option<crate::gateway::OnText<'_>>,
+        ) -> crate::gateway::Tried {
+            self.calls.lock().unwrap().push(CallRecord {
+                model: model.to_string(),
+                purpose: call.spec.purpose,
+                required_tools: call.spec.required_tools.clone(),
+                auth_scope: call.spec.auth_scope.clone(),
+                prompt: call.prompt.to_string(),
+            });
+            let next = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Err(crate::gateway::OneShotError::ToolRefused));
+            crate::gateway::Tried::of(next.map(|s| (s, None)), vec![])
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::CoreConfig::for_home(dir.path());
+    cfg.resume_delay = Duration::from_secs(3600);
+    cfg.takeover_continues = 0;
+    cfg.gh = "/nonexistent/gh".into();
+    cfg.disk = crate::workspace::DiskPolicy {
+        floor: 0,
+        low: 0,
+        idle_ms: i64::MAX,
+        alert_bytes: Some(0),
+        item_warn_bytes: u64::MAX,
+    };
+    for d in [&cfg.worktrees, &cfg.scratch] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let raw = steve_store::Store::open(
+        dir.path().join("data/steve.sqlite3"),
+        steve_store::NoPublisher,
+    )
+    .unwrap();
+    let store = crate::repo::Db::new(raw.clone());
+    let rt = Arc::new(crate::testkit::FakeRuntime {
+        store: store.clone(),
+        s: StdMutex::new(crate::testkit::FakeState::default()),
+        flushed: tokio::sync::Notify::new(),
+        stopped: tokio::sync::Notify::new(),
+        stop_gate: std::sync::RwLock::new(()),
+    });
+    let models = crate::models::Models::new(raw, crate::models::Defaults::of(&cfg));
+    models.set_harnesses(Arc::new(|| {
+        let mut list = crate::harnesses::builtin();
+        for h in list.iter_mut().filter(|h| h.id == "antigravity") {
+            h.ready = Some(true);
+            h.models = ["gemini-flash-lite", "gemini-flash"]
+                .into_iter()
+                .map(|m| crate::harnesses::HarnessModel {
+                    id: m.into(),
+                    name: None,
+                    description: None,
+                    efforts: None,
+                })
+                .collect();
+        }
+        list
+    }));
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    let replies = Arc::new(StdMutex::new(VecDeque::new()));
+    let gw = Arc::new(crate::gateway::SingleModelGateway {
+        one: ScriptScopeRouter {
+            calls: calls.clone(),
+            replies: replies.clone(),
+        },
+        fast: vec![],
+        smart: vec![],
+        models: Some(models.clone()),
+    });
+    let core = crate::Core::new(store, rt, gw, cfg);
+    core.seed().unwrap();
+    models
+        .apply(
+            WS,
+            &json!({
+                "purposes": {
+                    "route": {
+                        "harness": "antigravity",
+                        "models": ["gemini-flash-lite", "gemini-flash"]
+                    }
+                }
+            }),
+            "me",
+        )
+        .unwrap();
+
+    // 1. Obvious reply executes with zero model calls.
+    let obvious = core
+        .route_scope_turn(crate::ScopeRouteRequest {
+            ws: WS.into(),
+            text: "谢谢！".into(),
+            history: vec![],
+            active_tasks: vec![],
+            refs: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(obvious.kind, crate::ScopeRouteKind::Answer);
+    assert!(!obvious.used_model);
+    assert!(calls.lock().unwrap().is_empty());
+
+    // 2. NeedsTools retries strictly once with alternate model, ThinkTools::None, no-tools reminder,
+    //    passes ThreadRef text through, and resolves `task:<ref_code>` separately from `items.id`.
+    replies
+        .lock()
+        .unwrap()
+        .push_back(Err(crate::gateway::OneShotError::ToolRefused));
+    replies.lock().unwrap().push_back(Ok(json!({
+        "kind": "supplement",
+        "confidence": 0.92,
+        "item": "task:aabbccddeef1",
+        "signals": []
+    })
+    .to_string()));
+    let needs_tools_retries = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    struct RetryCounter(Arc<std::sync::atomic::AtomicU64>);
+    impl metrics::CounterFn for RetryCounter {
+        fn increment(&self, v: u64) {
+            self.0.fetch_add(v, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn absolute(&self, _v: u64) {}
+    }
+    struct RetryRecorder(Arc<std::sync::atomic::AtomicU64>);
+    impl metrics::Recorder for RetryRecorder {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            let is_needs_tools = key.name() == "steve_router_retries_total"
+                && key
+                    .labels()
+                    .any(|l| l.key() == "reason" && l.value() == "needs_tools");
+            if is_needs_tools {
+                metrics::Counter::from_arc(Arc::new(RetryCounter(self.0.clone())))
+            } else {
+                metrics::Counter::noop()
+            }
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+    struct WithRec<F> {
+        rec: Arc<RetryRecorder>,
+        fut: std::pin::Pin<Box<F>>,
+    }
+    impl<F: std::future::Future> std::future::Future for WithRec<F> {
+        type Output = F::Output;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            let rec = self.rec.clone();
+            metrics::with_local_recorder(rec.as_ref(), || self.fut.as_mut().poll(cx))
+        }
+    }
+    let rec = Arc::new(RetryRecorder(needs_tools_retries.clone()));
+    let routed = WithRec {
+        rec: rec.clone(),
+        fut: Box::pin(core.route_scope_turn(crate::ScopeRouteRequest {
+            ws: WS.into(),
+            text: "把超时日志也一起查一下".into(),
+            history: vec![],
+            active_tasks: vec![
+                crate::ScopeRouteTask::ResearchTask {
+                    ref_code: "aabbccddeef1".into(),
+                    title: "排查网关超时".into(),
+                    origin: "帮我查下网关超时".into(),
+                },
+                crate::ScopeRouteTask::Item {
+                    item_id: "ST-7".into(),
+                    ref_code: "112233445566".into(),
+                    title: "修复脚本".into(),
+                    status: "run".into(),
+                    origin: "修一下脚本".into(),
+                },
+            ],
+            refs: vec![steve_types::ThreadRef::Item {
+                id: steve_types::ItemId::from("ST-7"),
+                title: Some("修复脚本".into()),
+                relation: None,
+                why: Some("quoted_message".into()),
+            }],
+        })),
+    }
+    .await
+    .unwrap();
+    assert_eq!(
+        needs_tools_retries.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "expected steve_router_retries_total{{reason=\"needs_tools\"}} == 1"
+    );
+    assert_eq!(routed.kind, crate::ScopeRouteKind::Supplement);
+    assert_eq!(
+        routed.target,
+        Some(crate::ScopeRouteTarget::ResearchTask {
+            ref_code: "aabbccddeef1".into(),
+        })
+    );
+    assert!(routed.used_model);
+    {
+        let log = calls.lock().unwrap();
+        assert_eq!(log.len(), 2, "expected exactly 1 NeedsTools retry");
+        assert_eq!(log[0].model, "gemini-flash-lite");
+        assert_eq!(log[1].model, "gemini-flash");
+        assert_eq!(log[0].purpose, "route");
+        assert_eq!(log[1].purpose, "route");
+        assert_eq!(log[0].required_tools, crate::gateway::ThinkTools::None);
+        assert_eq!(log[0].auth_scope, crate::gateway::ThinkTools::None);
+        assert_eq!(log[1].required_tools, crate::gateway::ThinkTools::None);
+        assert_eq!(log[1].auth_scope, crate::gateway::ThinkTools::None);
+        assert!(log[0].prompt.contains("ST-7"));
+        assert!(log[0].prompt.contains("task:aabbccddeef1"));
+        assert!(
+            log[1].prompt.len() > log[0].prompt.len(),
+            "retry should include no-tools reminder"
+        );
+    }
+
+    // 3. Second consecutive ToolRefused returns explicit error with zero items created.
+    calls.lock().unwrap().clear();
+    replies
+        .lock()
+        .unwrap()
+        .push_back(Err(crate::gateway::OneShotError::ToolRefused));
+    replies
+        .lock()
+        .unwrap()
+        .push_back(Err(crate::gateway::OneShotError::ToolRefused));
+    let err = core
+        .route_scope_turn(crate::ScopeRouteRequest {
+            ws: WS.into(),
+            text: "帮我排查磁盘告警".into(),
+            history: vec![],
+            active_tasks: vec![],
+            refs: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::ScopeRouteError::Failed(_)));
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    assert!(core.store().items(WS).unwrap().is_empty());
+
+    // 4. Bare ref_code without `task:` prefix must never match a ResearchTask; with >=2 tasks ask.
+    replies.lock().unwrap().push_back(Ok(json!({
+        "kind": "supplement",
+        "confidence": 0.95,
+        "item": "aabbccddeef1",
+        "signals": []
+    })
+    .to_string()));
+    let isolated = core
+        .route_scope_turn(crate::ScopeRouteRequest {
+            ws: WS.into(),
+            text: "顺便加一下过滤".into(),
+            history: vec![],
+            active_tasks: vec![crate::ScopeRouteTask::ResearchTask {
+                ref_code: "aabbccddeef1".into(),
+                title: "排查网关超时".into(),
+                origin: "帮我查下网关超时".into(),
+            }],
+            refs: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(isolated.target, None);
+    assert_eq!(isolated.kind, crate::ScopeRouteKind::Research);
+}

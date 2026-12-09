@@ -199,13 +199,55 @@ pub fn decide(r: &Route, text: &str, cx: DecideCtx) -> Decision {
         }
     }
     /* 5: an unsure supplement stays inline with a clickable offer rather than popping a 2-choice card */
-    if model == "supplement" && r.confidence < 0.8 {
+    if model == "supplement" && r.confidence < steve_types::CONFIDENCE_AUTO_SUPPLEMENT {
         return Decision {
             offers: work_offers(),
             ..d("research", Some("5"))
         };
     }
     d(model, None)
+}
+
+/// Narrows a thread routing [`Decision`] to the action surface allowed inside a persistent owner
+/// IM command scope (#1276, part of #1262).
+///
+/// Unlike [`for_guest`], external owner scopes continue permitting `item` (task creation enforces
+/// `propose = true` when `external_or_unknown` is set). Never introduces regex overrides.
+pub fn for_owner_command_scope(d: Decision, r: &Route, active_task_count: usize) -> Decision {
+    match d.kind.as_str() {
+        "answer" | "research" | "item" | "ask" | "status" => {
+            if d.guard == Some("5") && active_task_count >= 2 {
+                Decision {
+                    kind: "ask".into(),
+                    guard: Some("5"),
+                    offers: d.offers,
+                }
+            } else {
+                d
+            }
+        }
+        "supplement" => {
+            if active_task_count > 0 {
+                d
+            } else {
+                let kind = if wants_lookup_research(r) {
+                    "research"
+                } else {
+                    "answer"
+                };
+                Decision {
+                    kind: kind.into(),
+                    guard: Some("owner_scope"),
+                    offers: vec![],
+                }
+            }
+        }
+        _ => Decision {
+            kind: "answer".into(),
+            guard: Some("owner_scope"),
+            offers: vec![],
+        },
+    }
 }
 
 #[cfg(test)]
@@ -461,6 +503,90 @@ mod tests {
                 !wants_lookup_research(&route("answer", 0.9, &["lookup", work_signal])),
                 "work signal {work_signal:?} must prevent lookup research upgrade"
             );
+        }
+    }
+
+    #[test]
+    fn for_owner_command_scope_table_driven_and_keeps_for_guest_unchanged() {
+        // External owner scopes permit `item` (propose gating is applied downstream by tool_scope).
+        let item_route = route("item", 0.92, &["explicit"]);
+        let item_base = decide(&item_route, "帮我重构发布脚本", DecideCtx::default());
+        assert_eq!(item_base.kind, "item");
+        assert_eq!(
+            for_owner_command_scope(item_base.clone(), &item_route, 0).kind,
+            "item"
+        );
+        assert_eq!(
+            for_guest(item_base, &item_route, true, false).kind,
+            "research",
+            "for_guest restriction must remain unchanged"
+        );
+
+        // `supplement` with high confidence is preserved only when active_task_count > 0.
+        let sup_hi = route("supplement", steve_types::CONFIDENCE_AUTO_SUPPLEMENT, &[]);
+        let sup_hi_base = decide(&sup_hi, "补充给 ST-3：记得加指标", DecideCtx::default());
+        assert_eq!(sup_hi_base.kind, "supplement");
+        assert_eq!(
+            for_owner_command_scope(sup_hi_base.clone(), &sup_hi, 1).kind,
+            "supplement"
+        );
+        let sup_zero = for_owner_command_scope(sup_hi_base, &sup_hi, 0);
+        assert_eq!(
+            (sup_zero.kind.as_str(), sup_zero.guard),
+            ("answer", Some("owner_scope"))
+        );
+
+        let sup_zero_lookup = route(
+            "supplement",
+            steve_types::CONFIDENCE_AUTO_SUPPLEMENT,
+            &["lookup"],
+        );
+        let sup_zero_lookup_base =
+            decide(&sup_zero_lookup, "查下刚才那个日志", DecideCtx::default());
+        let sup_zero_lookup_out =
+            for_owner_command_scope(sup_zero_lookup_base, &sup_zero_lookup, 0);
+        assert_eq!(
+            (sup_zero_lookup_out.kind.as_str(), sup_zero_lookup_out.guard),
+            ("research", Some("owner_scope"))
+        );
+
+        // Rule 5 (< CONFIDENCE_AUTO_SUPPLEMENT) stays research for 0..=1 tasks, becomes ask for >= 2.
+        let sup_low = route("supplement", 0.65, &[]);
+        let sup_low_base = decide(&sup_low, "那个也改一下", DecideCtx::default());
+        assert_eq!(
+            (sup_low_base.kind.as_str(), sup_low_base.guard),
+            ("research", Some("5"))
+        );
+        for n in [0usize, 1usize] {
+            let out = for_owner_command_scope(sup_low_base.clone(), &sup_low, n);
+            assert_eq!((out.kind.as_str(), out.guard), ("research", Some("5")));
+            assert!(!out.offers.is_empty());
+        }
+        let ask_out = for_owner_command_scope(sup_low_base, &sup_low, 2);
+        assert_eq!((ask_out.kind.as_str(), ask_out.guard), ("ask", Some("5")));
+
+        // `config`, `reroute`, `offer` narrow to `answer` with `guard = Some("owner_scope")`.
+        for kind in ["config", "reroute", "offer"] {
+            let r = route(kind, 0.95, &[]);
+            let base = Decision {
+                kind: kind.into(),
+                guard: None,
+                offers: vec![],
+            };
+            let out = for_owner_command_scope(base, &r, 1);
+            assert_eq!(
+                (out.kind.as_str(), out.guard),
+                ("answer", Some("owner_scope")),
+                "kind={kind}"
+            );
+        }
+
+        // `answer`, `research`, `ask`, `status` pass through intact; no EXPLICIT regex override.
+        for kind in ["answer", "research", "ask", "status"] {
+            let r = route(kind, 0.4, &[]);
+            let base = decide(&r, "这个建个事项吧", DecideCtx::default());
+            let out = for_owner_command_scope(base, &r, 1);
+            assert_eq!(out.kind, kind, "kind={kind} must stay unchanged");
         }
     }
 }

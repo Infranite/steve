@@ -137,8 +137,17 @@ impl ApprovalModes {
                 lookup,
                 steve_store::conversation_scopes::ScopeSessionLookup::NotScope
             );
+            let linked_to_task = !matches!(
+                steve_store::conversation_scopes::get_latest_task_by_session(
+                    r,
+                    &s.workspace_id,
+                    &s.id,
+                ),
+                Ok(None)
+            );
             Ok::<_, steve_store::StoreError>(
                 is_marked
+                    || linked_to_task
                     || steve_store::conversation_scopes::get_by_active_session(
                         r,
                         &s.workspace_id,

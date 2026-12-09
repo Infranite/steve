@@ -14,17 +14,19 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use steve_store::conversation_scopes::{
-    self, ConversationScope, RecordTurnSendOutcome, ScopeState, ScopeTurn, TurnStatus,
+    self, ConversationScope, RecordTurnSendOutcome, ScopeState, ScopeTaskKind, ScopeTaskStatus,
+    ScopeTurn, TurnStatus,
 };
 use steve_types::{
-    DEFAULT_MAX_MILESTONES_PER_TURN, MAX_MESSAGES_PER_TURN, TURN_DISCLOSURE_TOTAL_BUDGET_MS,
+    DEFAULT_MAX_APPENDS_PER_TASK, DEFAULT_MAX_MILESTONES_PER_TURN, MAX_MESSAGES_PER_TURN,
+    TURN_DISCLOSURE_TOTAL_BUDGET_MS,
 };
 
 use super::disclosure::{self, DisclosureDecision};
 use super::queue::verify_turn_still_dispatchable;
 use super::tasks::{
     ChunkSendError, persist_scope_draft, resolve_message_requester, send_chunked_scope_message,
-    sha256_hex,
+    sha256_hex, task_settling_key,
 };
 use super::{SCOPE_DISCLOSURE_CHECK_TIMEOUT, ScopeRuntime, load_scope_surface_target};
 use crate::Channels;
@@ -205,6 +207,76 @@ fn draft_op_id_for_send(turn_id: &str, next_seq: i64, is_final: bool) -> String 
 }
 
 impl ScopeRuntime {
+    fn check_non_final_limiter(
+        &self,
+        key: &str,
+        kind: ScopeSendKind,
+        is_milestone: bool,
+        content_hash: &str,
+        now_ms: i64,
+    ) -> Result<Duration, ScopeSendOutcome> {
+        let map = self.send_limiters.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(lim) = map.get(key) else {
+            return Ok(SCOPE_DISCLOSURE_CHECK_TIMEOUT);
+        };
+        if kind == ScopeSendKind::Notice {
+            if let Some(&prev) = lim.notice_sent_at.get(content_hash) {
+                let elapsed = now_ms.saturating_sub(prev);
+                if elapsed < THREAD_APPEND_SAME_ERROR_COOLDOWN_MS {
+                    return Err(ScopeSendOutcome::CooldownActive {
+                        retry_after_ms: THREAD_APPEND_SAME_ERROR_COOLDOWN_MS - elapsed,
+                    });
+                }
+            }
+        } else {
+            if lim.seen_content_hashes.contains(content_hash) {
+                return Err(ScopeSendOutcome::Deduped);
+            }
+            if is_milestone && let Some(prev) = lim.last_milestone_at_ms {
+                let elapsed = now_ms.saturating_sub(prev);
+                if elapsed < THREAD_APPEND_MILESTONE_COOLDOWN_MS {
+                    return Err(ScopeSendOutcome::CooldownActive {
+                        retry_after_ms: THREAD_APPEND_MILESTONE_COOLDOWN_MS - elapsed,
+                    });
+                }
+            }
+        }
+        let elapsed_u64 = u64::try_from(lim.disclosure_elapsed_ms.max(0)).unwrap_or(u64::MAX);
+        if elapsed_u64 >= TURN_DISCLOSURE_TOTAL_BUDGET_MS {
+            return Err(ScopeSendOutcome::DeferredBudget);
+        }
+        let remaining_ms = TURN_DISCLOSURE_TOTAL_BUDGET_MS.saturating_sub(elapsed_u64);
+        Ok(Duration::from_millis(remaining_ms).min(SCOPE_DISCLOSURE_CHECK_TIMEOUT))
+    }
+
+    fn next_send_attempt_seq(&self, key: &str, persisted_count: i64) -> i64 {
+        let mut map = self.send_limiters.lock().unwrap_or_else(|e| e.into_inner());
+        let lim = map.touch(key);
+        let seq = lim.next_attempt_seq.max(persisted_count).saturating_add(1);
+        lim.next_attempt_seq = seq;
+        seq
+    }
+
+    fn record_limiter_sent(
+        &self,
+        key: &str,
+        kind: ScopeSendKind,
+        is_milestone: bool,
+        content_hash: String,
+        now_ms: i64,
+    ) {
+        let mut map = self.send_limiters.lock().unwrap_or_else(|e| e.into_inner());
+        let lim = map.touch(key);
+        if kind == ScopeSendKind::Notice {
+            lim.notice_sent_at.insert(content_hash, now_ms);
+        } else {
+            lim.seen_content_hashes.insert(content_hash);
+            if is_milestone {
+                lim.last_milestone_at_ms = Some(now_ms);
+            }
+        }
+    }
+
     /// Sends a mid-turn progress message or final reply for the active running turn of
     /// `(ws, scope_hash)` at `expected_generation`.
     #[allow(clippy::too_many_arguments)]
@@ -292,39 +364,15 @@ impl ScopeRuntime {
         let disclosure_budget = if req.is_final {
             SCOPE_DISCLOSURE_CHECK_TIMEOUT
         } else {
-            let map = self.send_limiters.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(lim) = map.get(&turn_id) {
-                if req.kind == ScopeSendKind::Notice {
-                    if let Some(&prev) = lim.notice_sent_at.get(&content_hash) {
-                        let elapsed = now_ms.saturating_sub(prev);
-                        if elapsed < THREAD_APPEND_SAME_ERROR_COOLDOWN_MS {
-                            return Ok(ScopeSendOutcome::CooldownActive {
-                                retry_after_ms: THREAD_APPEND_SAME_ERROR_COOLDOWN_MS - elapsed,
-                            });
-                        }
-                    }
-                } else {
-                    if lim.seen_content_hashes.contains(&content_hash) {
-                        return Ok(ScopeSendOutcome::Deduped);
-                    }
-                    if is_milestone && let Some(prev) = lim.last_milestone_at_ms {
-                        let elapsed = now_ms.saturating_sub(prev);
-                        if elapsed < THREAD_APPEND_MILESTONE_COOLDOWN_MS {
-                            return Ok(ScopeSendOutcome::CooldownActive {
-                                retry_after_ms: THREAD_APPEND_MILESTONE_COOLDOWN_MS - elapsed,
-                            });
-                        }
-                    }
-                }
-                let elapsed_u64 =
-                    u64::try_from(lim.disclosure_elapsed_ms.max(0)).unwrap_or(u64::MAX);
-                if elapsed_u64 >= TURN_DISCLOSURE_TOTAL_BUDGET_MS {
-                    return Ok(ScopeSendOutcome::DeferredBudget);
-                }
-                let remaining_ms = TURN_DISCLOSURE_TOTAL_BUDGET_MS.saturating_sub(elapsed_u64);
-                Duration::from_millis(remaining_ms).min(SCOPE_DISCLOSURE_CHECK_TIMEOUT)
-            } else {
-                SCOPE_DISCLOSURE_CHECK_TIMEOUT
+            match self.check_non_final_limiter(
+                &turn_id,
+                req.kind,
+                is_milestone,
+                &content_hash,
+                now_ms,
+            ) {
+                Ok(budget) => budget,
+                Err(outcome) => return Ok(outcome),
             }
         };
 
@@ -431,16 +479,7 @@ impl ScopeRuntime {
             return Ok(ScopeSendOutcome::StaleGeneration);
         }
 
-        let attempt_seq = {
-            let mut map = self.send_limiters.lock().unwrap_or_else(|e| e.into_inner());
-            let lim = map.touch(&turn_id);
-            let seq = lim
-                .next_attempt_seq
-                .max(turn.sent_message_count)
-                .saturating_add(1);
-            lim.next_attempt_seq = seq;
-            seq
-        };
+        let attempt_seq = self.next_send_attempt_seq(&turn_id, turn.sent_message_count);
         let idempotency_base = format!("scope_turn:{turn_id}:msg:{attempt_seq}");
         let (message_id, chunks) = match send_chunked_scope_message(
             ch,
@@ -567,16 +606,7 @@ impl ScopeRuntime {
 
         match recorded {
             RecordTurnSendOutcome::Recorded => {
-                let mut map = self.send_limiters.lock().unwrap_or_else(|e| e.into_inner());
-                let lim = map.touch(&turn_id);
-                if req.kind == ScopeSendKind::Notice {
-                    lim.notice_sent_at.insert(content_hash, now_ms);
-                } else {
-                    lim.seen_content_hashes.insert(content_hash);
-                    if is_milestone {
-                        lim.last_milestone_at_ms = Some(now_ms);
-                    }
-                }
+                self.record_limiter_sent(&turn_id, req.kind, is_milestone, content_hash, now_ms);
                 Ok(ScopeSendOutcome::Sent {
                     message_id,
                     chunks,
@@ -598,5 +628,284 @@ impl ScopeRuntime {
             RecordTurnSendOutcome::NotRunning => Ok(ScopeSendOutcome::NotRunning),
             RecordTurnSendOutcome::StaleGeneration => Ok(ScopeSendOutcome::StaleGeneration),
         }
+    }
+
+    /// Sends a mid-task update or final reply on behalf of a promoted background `research` task,
+    /// reusing the same per-key limiter, chunked write-gate sender, and strict lock order
+    /// (`send_lock(task_key)` -> `try_begin_settling(task_key)`) as [`Self::scope_send`], while
+    /// checking cumulative effective task knowledge across `/new` resets (#1276).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scope_send_for_promoted_task(
+        &self,
+        ch: &Channels,
+        ws: &str,
+        scope_hash: &str,
+        task_id: &str,
+        req: ScopeSendRequest,
+        now_ms: i64,
+    ) -> Result<ScopeSendOutcome, String> {
+        let text = req.text.trim();
+        if text.is_empty() {
+            return Err("`text` must not be empty or whitespace.".to_string());
+        }
+        let task_key = task_settling_key(task_id);
+        let is_milestone = req.kind == ScopeSendKind::Milestone && !req.is_final;
+        if is_milestone && self.is_turn_disclosure_in_flight(&task_key) {
+            return Ok(ScopeSendOutcome::Coalesced);
+        }
+
+        let lock = self.send_lock(&task_key);
+        let _send_guard = lock.lock().await;
+        let _settling_guard = if req.is_final {
+            match self.try_begin_settling(&task_key) {
+                Some(guard) => Some(guard),
+                None => return Ok(ScopeSendOutcome::AlreadyFinal),
+            }
+        } else {
+            None
+        };
+
+        let (scope, task) = match ch
+            .store()
+            .read(|r| -> steve_store::Result<_> {
+                Ok((
+                    conversation_scopes::get(r, ws, scope_hash)?,
+                    conversation_scopes::get_task(r, ws, task_id)?,
+                ))
+            })
+            .map_err(|e| format!("Failed to load promoted scope task state: {e}"))?
+        {
+            (Some(scope), Some(task)) => (scope, task),
+            _ => return Ok(ScopeSendOutcome::NotRunning),
+        };
+        if task.scope_hash != scope_hash || task.task_kind != ScopeTaskKind::Research {
+            return Ok(ScopeSendOutcome::NotRunning);
+        }
+        if scope.effective_state() != ScopeState::Open || scope.generation < task.generation {
+            return Ok(ScopeSendOutcome::StaleGeneration);
+        }
+        if task.result_delivered_at.is_some() {
+            return Ok(ScopeSendOutcome::AlreadyFinal);
+        }
+        if task.status != ScopeTaskStatus::Running {
+            return Ok(ScopeSendOutcome::NotRunning);
+        }
+        if !req.is_final && task.milestone_count >= DEFAULT_MAX_APPENDS_PER_TASK {
+            return Ok(ScopeSendOutcome::MilestoneLimitReached {
+                limit: DEFAULT_MAX_APPENDS_PER_TASK,
+            });
+        }
+
+        let content_hash = sha256_hex(text);
+        let disclosure_budget = if req.is_final {
+            SCOPE_DISCLOSURE_CHECK_TIMEOUT
+        } else {
+            match self.check_non_final_limiter(
+                &task_key,
+                req.kind,
+                is_milestone,
+                &content_hash,
+                now_ms,
+            ) {
+                Ok(budget) => budget,
+                Err(outcome) => return Ok(outcome),
+            }
+        };
+
+        let Some(connection_id) = scope.connection_id.as_deref() else {
+            return Err("Conversation scope has no bound channel connection.".to_string());
+        };
+        let Some((space, trigger_ext, audience_said)) =
+            load_scope_surface_target(ch, ws, &scope, &task.trigger_message_id)
+                .map_err(|e| format!("Failed to resolve scope channel target: {e}"))?
+        else {
+            return Ok(ScopeSendOutcome::NotRunning);
+        };
+        let requester_mention = if req.mention_requester {
+            ch.store()
+                .read(|r| resolve_message_requester(r, ws, &task.trigger_message_id))
+                .map_err(|e| format!("Failed to inspect requester identity: {e}"))?
+                .0
+        } else {
+            None
+        };
+        let effective_ext = trigger_ext.or_else(|| task.trigger_external_id.clone());
+        let next_seq = task.milestone_count.saturating_add(1);
+        let stage = if req.is_final {
+            "scope_task_terminal"
+        } else {
+            "scope_mid_turn"
+        };
+
+        let in_flight_flag = self.turn_disclosure_flag(&task_key);
+        in_flight_flag.store(true, Ordering::Release);
+        let in_flight_guard = InFlightDisclosureGuard {
+            flag: in_flight_flag,
+        };
+        let started_instant = Instant::now();
+        let verdict = disclosure::check_effective_task_disclosure_with_budget(
+            ch,
+            ws,
+            connection_id,
+            &space.id,
+            scope_hash,
+            task_id,
+            stage,
+            disclosure_budget,
+            text,
+            audience_said,
+            now_ms,
+        )
+        .await;
+        let elapsed_ms = i64::try_from(started_instant.elapsed().as_millis()).unwrap_or(i64::MAX);
+        drop(in_flight_guard);
+        if !req.is_final {
+            self.add_turn_disclosure_elapsed_ms(&task_key, elapsed_ms);
+        }
+
+        let op_id = if req.is_final {
+            format!("scope_task:{task_id}:draft")
+        } else {
+            format!("scope_task:{task_id}:msg:{next_seq}:draft")
+        };
+        let persist_and_lock_draft = |reason: &'static str, ext: Option<String>| {
+            let (_msg_id, decision_id) = persist_scope_draft(
+                ch,
+                ws,
+                connection_id,
+                &space,
+                &scope,
+                &task.trigger_message_id,
+                ext,
+                &op_id,
+                text,
+                now_ms,
+            )
+            .map_err(|e| format!("Failed to persist fail-closed draft: {e}"))?;
+            if req.is_final {
+                let _ = ch
+                    .store()
+                    .write(|w| {
+                        conversation_scopes::try_mark_task_final_delivered(w, ws, task_id, now_ms)
+                    })
+                    .map_err(|e| format!("Failed to mark drafted final task state: {e}"))?;
+            }
+            Ok(ScopeSendOutcome::BlockedByDisclosure {
+                reason,
+                decision_id,
+            })
+        };
+
+        match verdict {
+            DisclosureDecision::AbortStaleGeneration => {
+                return Ok(ScopeSendOutcome::StaleGeneration);
+            }
+            DisclosureDecision::Draft { reason } => {
+                return persist_and_lock_draft(reason, effective_ext);
+            }
+            DisclosureDecision::Allow => {}
+        }
+
+        let recheck = ch
+            .store()
+            .read(|r| -> steve_store::Result<_> {
+                Ok((
+                    conversation_scopes::get(r, ws, scope_hash)?,
+                    conversation_scopes::get_task(r, ws, task_id)?,
+                ))
+            })
+            .map_err(|e| format!("Failed to verify promoted scope task state: {e}"))?;
+        match recheck {
+            (Some(s), Some(t))
+                if s.effective_state() == ScopeState::Open
+                    && s.generation >= t.generation
+                    && t.scope_hash == scope_hash
+                    && t.task_kind == ScopeTaskKind::Research =>
+            {
+                if t.result_delivered_at.is_some() {
+                    return Ok(ScopeSendOutcome::AlreadyFinal);
+                }
+                if t.status != ScopeTaskStatus::Running {
+                    return Ok(ScopeSendOutcome::NotRunning);
+                }
+            }
+            _ => return Ok(ScopeSendOutcome::StaleGeneration),
+        }
+
+        let attempt_seq = self.next_send_attempt_seq(&task_key, task.milestone_count);
+        let idempotency_base = format!("scope_task:{task_id}:msg:{attempt_seq}");
+        let (message_id, chunks) = match send_chunked_scope_message(
+            ch,
+            ws,
+            connection_id,
+            &space,
+            &scope,
+            &task.trigger_message_id,
+            effective_ext.as_deref(),
+            None,
+            requester_mention.as_ref(),
+            &idempotency_base,
+            text,
+            now_ms,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(ChunkSendError::DriverUnavailable) => {
+                return persist_and_lock_draft("driver_unavailable", effective_ext);
+            }
+            Err(ChunkSendError::WriteGateBlocked(err)) => {
+                tracing::warn!(
+                    ws,
+                    scope_hash,
+                    task_id,
+                    "promoted scope task send blocked by write gate: {err}"
+                );
+                return persist_and_lock_draft("write_gate_blocked", effective_ext);
+            }
+            Err(ChunkSendError::SendFailed(err)) => {
+                return Err(format!(
+                    "Failed to deliver promoted scope task message: {err}"
+                ));
+            }
+        };
+
+        let updated = ch
+            .store()
+            .write(|w| {
+                let ok = if req.is_final {
+                    conversation_scopes::try_mark_task_final_delivered(w, ws, task_id, now_ms)?
+                } else {
+                    conversation_scopes::try_increment_task_milestone(
+                        w,
+                        ws,
+                        task_id,
+                        DEFAULT_MAX_APPENDS_PER_TASK,
+                        now_ms,
+                    )?
+                };
+                if ok {
+                    let _ = conversation_scopes::touch_activity(w, ws, scope_hash, now_ms)?;
+                }
+                Ok::<_, steve_store::StoreError>(ok)
+            })
+            .map_err(|e| format!("Failed to persist promoted scope task send state: {e}"))?;
+
+        if !updated {
+            return Ok(if req.is_final {
+                ScopeSendOutcome::AlreadyFinal
+            } else {
+                ScopeSendOutcome::MilestoneLimitReached {
+                    limit: DEFAULT_MAX_APPENDS_PER_TASK,
+                }
+            });
+        }
+        self.record_limiter_sent(&task_key, req.kind, is_milestone, content_hash, now_ms);
+        Ok(ScopeSendOutcome::Sent {
+            message_id,
+            chunks,
+            seq: next_seq,
+            is_final: req.is_final,
+        })
     }
 }

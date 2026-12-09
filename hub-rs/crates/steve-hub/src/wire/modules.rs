@@ -484,6 +484,88 @@ impl steve_flow::Core for FlowCore {
             .await
             .map_err(|e| steve_types::ScopeTaskError::Internal(e.to_string()))?
     }
+    async fn route_scope_turn(
+        &self,
+        req: steve_flow::ScopeRouteRequest,
+    ) -> Result<steve_flow::ScopeRouteOutcome, steve_flow::ScopeRouteError> {
+        let core_req = steve_core::ScopeRouteRequest {
+            ws: req.ws,
+            text: req.text,
+            history: req
+                .history
+                .into_iter()
+                .map(|entry| steve_core::ScopeRouteSaid {
+                    author: entry.author,
+                    text: entry.text,
+                })
+                .collect(),
+            active_tasks: req
+                .active_tasks
+                .into_iter()
+                .map(|task| match task {
+                    steve_flow::ScopeRouteTask::Item {
+                        item_id,
+                        ref_code,
+                        title,
+                        status,
+                        origin,
+                    } => steve_core::ScopeRouteTask::Item {
+                        item_id,
+                        ref_code,
+                        title,
+                        status,
+                        origin,
+                    },
+                    steve_flow::ScopeRouteTask::ResearchTask {
+                        ref_code,
+                        title,
+                        origin,
+                    } => steve_core::ScopeRouteTask::ResearchTask {
+                        ref_code,
+                        title,
+                        origin,
+                    },
+                })
+                .collect(),
+            refs: req.refs,
+        };
+        let out = self
+            .core
+            .route_scope_turn(core_req)
+            .await
+            .map_err(|err| match err {
+                steve_core::ScopeRouteError::LocalNodeUpdating(msg) => {
+                    steve_flow::ScopeRouteError::LocalNodeUpdating(msg)
+                }
+                steve_core::ScopeRouteError::Failed(msg) => {
+                    steve_flow::ScopeRouteError::Failed(msg)
+                }
+            })?;
+        Ok(steve_flow::ScopeRouteOutcome {
+            kind: match out.kind {
+                steve_core::ScopeRouteKind::Answer => steve_flow::ScopeRouteKind::Answer,
+                steve_core::ScopeRouteKind::Research => steve_flow::ScopeRouteKind::Research,
+                steve_core::ScopeRouteKind::Item => steve_flow::ScopeRouteKind::Item,
+                steve_core::ScopeRouteKind::Supplement => steve_flow::ScopeRouteKind::Supplement,
+                steve_core::ScopeRouteKind::Ask => steve_flow::ScopeRouteKind::Ask,
+                steve_core::ScopeRouteKind::Status => steve_flow::ScopeRouteKind::Status,
+            },
+            target: out.target.map(|t| match t {
+                steve_core::ScopeRouteTarget::Item { item_id } => {
+                    steve_flow::ScopeRouteTarget::Item { item_id }
+                }
+                steve_core::ScopeRouteTarget::ResearchTask { ref_code } => {
+                    steve_flow::ScopeRouteTarget::ResearchTask { ref_code }
+                }
+            }),
+            title: out.title,
+            goal: out.goal,
+            reply: out.reply,
+            project: out.project,
+            needs_task_clarify: out.needs_task_clarify,
+            used_model: out.used_model,
+        })
+    }
 }
 
 fn map_scope_session_error(err: steve_core::CoreError) -> steve_flow::ScopeSessionError {

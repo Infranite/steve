@@ -297,10 +297,127 @@ pub async fn reconcile_running_tasks(
             }
             after = batch.last().map(|t| (t.created_at, t.id.clone()));
             for task in batch {
-                if !seen_ids.insert(task.id.clone())
-                    || task.task_kind != ScopeTaskKind::Item
-                    || task.result_delivered_at.is_some()
-                {
+                if !seen_ids.insert(task.id.clone()) {
+                    continue;
+                }
+                if task.task_kind == ScopeTaskKind::Research {
+                    let missing_status = if task.result_delivered_at.is_some() {
+                        ScopeTaskStatus::Completed
+                    } else {
+                        ScopeTaskStatus::Orphaned
+                    };
+                    let Some(sid) = task.session_id.as_deref() else {
+                        let key = super::tasks::task_settling_key(&task.id);
+                        let send_lock = rt.send_lock(&key);
+                        let _send_guard = send_lock.lock().await;
+                        let Some(_guard) = rt.try_begin_settling(&key) else {
+                            continue;
+                        };
+                        match ch.store().write(|w| {
+                            conversation_scopes::transition_task_status(
+                                w,
+                                &ws,
+                                &task.id,
+                                ScopeTaskStatus::Running,
+                                missing_status,
+                                None,
+                                now_ms,
+                            )
+                        }) {
+                            Ok(true) if missing_status == ScopeTaskStatus::Completed => {
+                                report.settled += 1;
+                            }
+                            Ok(true) => report.orphaned += 1,
+                            Ok(false) => {}
+                            Err(err) => tracing::warn!(
+                                ws = %ws,
+                                task_id = %task.id,
+                                "failed to close session-less background research task: {err}"
+                            ),
+                        }
+                        continue;
+                    };
+                    let session = match ch.store().sessions().get(sid) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            tracing::warn!(
+                                ws = %ws,
+                                task_id = %task.id,
+                                session_id = sid,
+                                "failed to query background research task session during recovery: {err}"
+                            );
+                            continue;
+                        }
+                    };
+                    match session {
+                        Some(s) if s.workspace_id == ws && s.item_id.is_none() => {
+                            if matches!(s.status.as_str(), "idle" | "ended" | "failed" | "error") {
+                                if let Err(err) = super::promote::settle_promoted_research_task(
+                                    rt,
+                                    ch,
+                                    core.clone(),
+                                    &ws,
+                                    &task.id,
+                                    sid,
+                                    s.status.as_str(),
+                                    now_ms,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        ws = %ws,
+                                        task_id = %task.id,
+                                        session_id = sid,
+                                        "failed to reconcile terminal background research task: {err}"
+                                    );
+                                    continue;
+                                }
+                                if ch
+                                    .store()
+                                    .read(|r| conversation_scopes::get_task(r, &ws, &task.id))
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|t| t.status != ScopeTaskStatus::Running)
+                                {
+                                    report.settled += 1;
+                                }
+                            }
+                        }
+                        _ => {
+                            let key = super::tasks::task_settling_key(&task.id);
+                            let send_lock = rt.send_lock(&key);
+                            let _send_guard = send_lock.lock().await;
+                            let Some(_guard) = rt.try_begin_settling(&key) else {
+                                continue;
+                            };
+                            match ch.store().write(|w| {
+                                conversation_scopes::transition_task_status(
+                                    w,
+                                    &ws,
+                                    &task.id,
+                                    ScopeTaskStatus::Running,
+                                    missing_status,
+                                    None,
+                                    now_ms,
+                                )
+                            }) {
+                                Ok(true) if missing_status == ScopeTaskStatus::Completed => {
+                                    report.settled += 1;
+                                }
+                                Ok(true) => report.orphaned += 1,
+                                Ok(false) => {}
+                                Err(err) => tracing::warn!(
+                                    ws = %ws,
+                                    task_id = %task.id,
+                                    session_id = sid,
+                                    "failed to mark missing background research task orphaned: {err}"
+                                ),
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if task.task_kind != ScopeTaskKind::Item || task.result_delivered_at.is_some() {
                     continue;
                 }
                 let Some(item_id) = task.item_id.as_deref() else {
