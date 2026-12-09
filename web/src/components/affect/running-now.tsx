@@ -27,6 +27,8 @@ export type RunningTask = {
   state: RunningTaskState;
   /** Steve: a paused task that can't be resumed from here (it needs its own page) offers Open instead of Resume */
   resumable?: boolean;
+  /** Steve: per-task cancel/pause opt-out when mixed active subtasks vary in cancellability */
+  pausable?: boolean;
 };
 
 export type RunningNowLabels = {
@@ -409,7 +411,7 @@ function Row({
           <button type="button" className="ui-rnc__btn ui-rnc__btn--text" aria-label={`${labels.open} ${t.title} – ${(t.state === "paused" ? labels.paused : labels.needsYouBadge).toLowerCase()}`} onClick={() => onOpen?.(t.id)}>
             {labels.open}
           </button>
-        ) : t.state === "running" && onPause ? (
+        ) : t.state === "running" && onPause && t.pausable !== false ? (
           <button type="button" className="ui-rnc__btn" aria-label={`${labels.pause} ${t.title}`} title={labels.pause} onClick={() => onPause?.(t.id)}>
             <PauseIcon />
           </button>

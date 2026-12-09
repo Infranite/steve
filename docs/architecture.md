@@ -100,7 +100,8 @@ Steve isolates coding-CLI differences inside `steve-harness-spec` and `steve-acp
     - **Antigravity CLI (`agy`)**: Tool-fallback subagents (`invoke_subagent`, `manage_subagents`, `swarm`), background tasks (`run_command`, `manage_task`, `schedule`), native workflows (`run_workflow`), turn-level usage, verified external CLI upgrade (`agy update`).
     - **Kimi Code**: Tool-fallback subagents and background tasks, context-only usage, verified external CLI upgrade.
     - **Pi**: Full-access-only runtime (`@earendil-works/pi-coding-agent` + `@openma/pi-acp`), optional `pi-subagents` extension with per-subtask usage attribution, managed npm + verified external CLI upgrades.
-  - All other built-in and custom harnesses run through `GenericAdapter` with forward-compatible support for RFD `subagent_update` / `session_message` events.
+  - All other built-in and custom harnesses (including **Cursor**, **Gemini CLI**, **GitHub Copilot CLI**, etc.) run through `GenericAdapter`: **subagents are not shown yet** (**暂不展示子代理**) unless a runtime emits standard RFD `subagent_update` events — Steve never guesses subagents from arbitrary tool names.
+  - At the Item layer, `GET /api/items/{id}` (`sessionSubtasks`) and `GET /api/items/{id}/workflow` (`ItemWorkflowAttempt.child_sessions`) project persisted session subtasks onto item session blocks and workflow child items so `Parent -> Child Item -> Child Session Subagents` share one status/folding model and hover-only `UsageScope::Subtask` breakdown when explicitly reported.
 
 ## Security, confinement, and backups
 

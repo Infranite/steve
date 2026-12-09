@@ -109,7 +109,9 @@ When a session hits a provider quota limit, repeated provider errors, or an expl
 Steve tracks subagents, background tasks, and harness-native workflows through structured `subtask` events in the `steve.v1` transcript rather than matching hardcoded tool names in the UI:
 
 - Child tool calls nest under their parent subtask and deduplicate launcher rows.
-- Verified runtime adapters (`Claude Code`, `Codex`, `Antigravity CLI`, `Kimi Code`, `Pi`) surface live status, step counts, elapsed time, and adapter-reported token/cost figures without fabricating unreported fields.
+- Verified runtime adapters (`Claude Code`, `Codex`, `Antigravity CLI`, `Kimi Code`, `Pi`) surface live status, step counts, elapsed time, and settle open subtasks when a turn ends. Explicitly reported per-subtask usage (`UsageScope::Subtask`) appears only in a row hover tooltip; unreported usage is omitted and never estimated.
+- Item views unify both layers (`Parent item -> Workflow child items -> Child session subagents`) under the same status dots and title/progress layout, keeping active and failed subtasks visible while folding completed entries past `3`.
+- Harnesses running without a verified subagent adapter (**Cursor**, **Gemini CLI**, **GitHub Copilot CLI**, and other `GenericAdapter` runtimes) **do not show subagents yet** (**Subagents are not shown yet** / 暂不展示子代理) unless they emit standard RFD `subagent_update` events — Steve never guesses from raw tool names.
 - Active subtasks appear in the session header's running capsule and expose per-subtask **Cancel** whenever the adapter advertises `can_cancel`.
 
 ## Script workflows (`steve_workflow_run`)
