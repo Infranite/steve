@@ -1,4 +1,4 @@
-import type { ItemWorkflowAttempt, ItemWorkflowCall, ItemWorkflowRun } from "../gen/index.ts"
+import type { ItemWorkflowAttempt, ItemWorkflowCall, ItemWorkflowChildSession, ItemWorkflowRun } from "../gen/index.ts"
 import { WORKFLOW_SUBTASK_TITLE_MAX_CHARS } from "./constants.ts"
 
 export type WorkflowSubtaskStatus = "running" | "done" | "failed" | "waiting" | "queued" | "stopped" | "rejected"
@@ -43,6 +43,7 @@ export interface WorkflowSubtaskModel {
   attemptCount: number
   isReview: boolean
   reviewApproved: boolean | null
+  childSessions: ItemWorkflowChildSession[]
 }
 
 function clipTitle(raw: string): string {
@@ -199,6 +200,7 @@ export function buildWorkflowSubtaskModels(
       attemptCount: atts.length,
       isReview: call.is_review,
       reviewApproved: call.review_approved ?? null,
+      childSessions: latest?.child_sessions ?? [],
     }
   })
 }

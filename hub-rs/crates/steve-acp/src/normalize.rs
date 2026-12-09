@@ -17,7 +17,9 @@ use steve_node_api::{
     UsageScope,
 };
 
-use crate::adapter::{AdapterContext, AdapterOutcome, HarnessAdapter, SubtaskState};
+use crate::adapter::{
+    AdapterContext, AdapterOutcome, HarnessAdapter, SubtaskState, TurnEndOutcome,
+};
 
 /// Text kept of a tool's output or input preview (characters).
 pub const TEXT_MAX: usize = 4000;
@@ -252,6 +254,18 @@ impl Normalizer {
         self.subtasks.has_rfd_subagent(session_id)
     }
 
+    /// Seed settled subtasks from prior turns in the same live ACP session so trailing updates
+    /// on later turns preserve prior titles/durations and avoid duplicate fallback events.
+    pub fn seed_subtasks(mut self, prev: &HashMap<String, SubtaskView>) -> Self {
+        self.subtasks.seed(prev);
+        self
+    }
+
+    /// Snapshot currently tracked subtasks for cross-turn preservation on the live session actor.
+    pub fn export_subtasks(&self) -> HashMap<String, SubtaskView> {
+        self.subtasks.export()
+    }
+
     /// Current view of a tracked subtask by its Steve [`CallId`].
     pub fn subtask(&self, id: &CallId) -> Option<&SubtaskView> {
         self.subtasks.lookup_by_call_id(id)
@@ -430,9 +444,24 @@ impl Normalizer {
         }
     }
 
-    /// The attempt is over: close the message still open.
+    /// The attempt is over: close the message still open and settle any non-terminal subtasks
+    /// according to `outcome`.
+    pub fn finish_with_outcome(&mut self, outcome: TurnEndOutcome) -> Vec<Fact> {
+        let mut out = self.close();
+        let mut ctx = AdapterContext {
+            state: &mut self.subtasks,
+            root_session_id: self.root_session_id.as_deref(),
+            prefix: &self.prefix,
+            meter: &self.meter,
+            input_includes_cache: self.input_includes_cache,
+        };
+        out.extend(self.adapter.settle_on_turn_end(&mut ctx, outcome));
+        out
+    }
+
+    /// The attempt succeeded: close the open message and settle remaining non-terminal subtasks.
     pub fn finish(&mut self) -> Vec<Fact> {
-        self.close()
+        self.finish_with_outcome(TurnEndOutcome::Succeeded)
     }
 
     /// Final token accounting from `session/prompt`, distinct from usage_update's context meter.

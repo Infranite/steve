@@ -31,6 +31,7 @@ pub mod usage;
 mod util;
 pub use state_dir::StateDirRuntime;
 
+pub use adapter::TurnEndOutcome;
 pub use capacity::{capacity_error_tail, is_capacity_error};
 pub use config::{
     AcpConfig, default_claude_adapter, default_claude_executable,
