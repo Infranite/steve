@@ -21,8 +21,16 @@ const QUESTIONING_CJK: &[&str] = &[
     "不行",
     "不可以",
     "不同意",
+    "不赞同",
+    "不赞成",
     "不通过",
     "不建议",
+    "不要改",
+    "不要修改",
+    "别改",
+    "别删",
+    "别合并",
+    "别部署",
     "怎么还是",
     "为啥还是",
     "没生效",
@@ -37,6 +45,13 @@ const QUESTIONING_CJK: &[&str] = &[
 ];
 
 const QUESTIONING_ASCII_PHRASES: &[&str] = &[
+    "not ok",
+    "not good",
+    "not lgtm",
+    "don't agree",
+    "do not approve",
+    "don't",
+    "do not",
     "not expected",
     "does not look right",
     "doesn't look right",
@@ -69,6 +84,8 @@ const INSPECT_CJK: &[&str] = &[
     "查下",
     "检查",
     "查询",
+    "确认一下",
+    "确认下",
     "搜索",
     "总结",
     "梳理",
@@ -271,7 +288,10 @@ pub fn pick(text: &str) -> ReactionIntent {
         return ReactionIntent::Inspect;
     }
     let end = trimmed.floor_char_boundary(MAX_CLASSIFY_BYTES.min(trimmed.len()));
-    let slice = &trimmed[..end];
+    let slice = strip_leading_mentions(&trimmed[..end]);
+    if slice.is_empty() {
+        return ReactionIntent::Inspect;
+    }
     let lower = slice.to_ascii_lowercase();
 
     if starts_with_control_command(&lower) {
@@ -314,13 +334,40 @@ pub fn pick(text: &str) -> ReactionIntent {
     {
         return ReactionIntent::Approve;
     }
-    if matches_any_sub(&lower, GREETING_CJK)
+    if contains_greeting_cjk(&lower)
         || matches_any_ascii_phrase(&lower, GREETING_ASCII_PHRASES)
         || matches_any_ascii_word(&lower, GREETING_ASCII_WORDS)
     {
         return ReactionIntent::Greeting;
     }
     ReactionIntent::Inspect
+}
+
+fn strip_leading_mentions(mut s: &str) -> &str {
+    while let Some(rest) = s.strip_prefix('@') {
+        match rest.find(char::is_whitespace) {
+            Some(ws_idx) => s = rest[ws_idx..].trim_start(),
+            None => return "",
+        }
+    }
+    s
+}
+
+fn contains_greeting_cjk(haystack: &str) -> bool {
+    GREETING_CJK.iter().any(|&needle| {
+        if needle != "你好" {
+            return haystack.contains(needle);
+        }
+        let mut offset = 0;
+        while let Some(rel) = haystack[offset..].find(needle) {
+            let after = offset + rel + needle.len();
+            if !haystack[after..].starts_with('像') {
+                return true;
+            }
+            offset = after;
+        }
+        false
+    })
 }
 
 fn starts_with_control_command(lower: &str) -> bool {
@@ -447,6 +494,27 @@ mod tests {
         assert_eq!(pick("this book has an address"), ReactionIntent::Inspect);
         assert_eq!(pick("prefix description"), ReactionIntent::Inspect);
         assert_eq!(pick("银行账户说明"), ReactionIntent::Inspect);
+        // P2-4: leading @mentions, negation guards, and ambiguous CJK phrases.
+        assert_eq!(pick("@steve /new"), ReactionIntent::Action);
+        assert_eq!(pick("@alice @bob LGTM"), ReactionIntent::Approve);
+        assert_eq!(pick("@steve"), ReactionIntent::Inspect);
+        assert_eq!(pick("不赞同这个方案"), ReactionIntent::Questioning);
+        assert_eq!(pick("不赞成现在发布"), ReactionIntent::Questioning);
+        assert_eq!(pick("不要改这个接口"), ReactionIntent::Questioning);
+        assert_eq!(pick("不要修改线上配置"), ReactionIntent::Questioning);
+        assert_eq!(pick("别删那张表"), ReactionIntent::Questioning);
+        assert_eq!(pick("别合并这个 PR"), ReactionIntent::Questioning);
+        assert_eq!(pick("别部署"), ReactionIntent::Questioning);
+        assert_eq!(pick("not ok with this"), ReactionIntent::Questioning);
+        assert_eq!(pick("not good yet"), ReactionIntent::Questioning);
+        assert_eq!(pick("not lgtm"), ReactionIntent::Questioning);
+        assert_eq!(pick("don't agree"), ReactionIntent::Questioning);
+        assert_eq!(pick("do not approve"), ReactionIntent::Questioning);
+        assert_eq!(pick("don't merge this"), ReactionIntent::Questioning);
+        assert_eq!(pick("do not deploy yet"), ReactionIntent::Questioning);
+        assert_eq!(pick("帮我确认一下"), ReactionIntent::Inspect);
+        assert_eq!(pick("你好像漏了一条"), ReactionIntent::Inspect);
+        assert_eq!(pick("你好，早上好"), ReactionIntent::Greeting);
     }
 
     #[test]

@@ -493,7 +493,13 @@ impl Replies {
         };
         ch.store()
             .write(|w| crate::conversations::link_channel_item(w, &ws, plan, &item))?;
-        let should_ack = acknowledge && !sender_is_bot;
+        let should_ack = acknowledge
+            && !sender_is_bot
+            && matches!(
+                requester_kind,
+                steve_channel_api::PrincipalKind::Human
+                    | steve_channel_api::PrincipalKind::ExternalGuest
+            );
         let reaction_allowed = crate::reactions::check_silence_guard(
             crate::reactions::ReactionSilenceInput {
                 is_bot_notice: false,

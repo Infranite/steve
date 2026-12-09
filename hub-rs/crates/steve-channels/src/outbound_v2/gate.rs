@@ -650,7 +650,7 @@ pub fn enforce_write_gate_detailed(
                 )));
             }
             let allow_owner_cmd = hub_mode == Mode::Own
-                && path == WriteGatePath::SendIntent
+                && matches!(path, WriteGatePath::SendIntent | WriteGatePath::Reaction)
                 && cx.requirement == WriteGateRequirement::OwnerCommand;
             if participation_mode == ParticipationMode::Off && !allow_owner_cmd {
                 return Ok(Err(WriteGateDenial::write_forbidden(

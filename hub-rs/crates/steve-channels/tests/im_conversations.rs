@@ -437,9 +437,12 @@ async fn an_item_keeps_the_ack_until_it_ends() {
         [ReactionKind::Ack],
         "still working on it"
     );
-    // the item ends: done
+    // the item ends: done appended while preserving initial ack
     h.ch.react_item_ended(WS, &item, true).await;
-    assert_eq!(h.fake.reactions_on("o1"), [ReactionKind::Done]);
+    assert_eq!(
+        h.fake.reactions_on("o1"),
+        [ReactionKind::Ack, ReactionKind::Done]
+    );
 
     // a dropped item takes the ack off instead
     let j = push(
@@ -906,7 +909,10 @@ async fn each_space_has_one_conversation_that_continues() {
         json!(1)
     );
     h.ch.react_item_ended(WS, "ST-7", true).await;
-    assert_eq!(h.fake.reactions_on("o2"), [ReactionKind::Done]);
+    assert_eq!(
+        h.fake.reactions_on("o2"),
+        [ReactionKind::Ack, ReactionKind::Done]
+    );
 
     // the conversation list: three conversations with their badges
     let list = conversations::list(h.env.store(), WS, &Viewer::bare(WS, ME)).unwrap();
@@ -2461,7 +2467,7 @@ async fn a_command_answered_in_your_web_conversation_shows_that_answer() {
     seed::connections::set_connection_caps(h.env.store(), &h.me).unwrap();
     assert!(h.ch.conv_deliver(WS, &answer).await.unwrap().is_none());
     assert_eq!(state(&h, &a.message_id), "done");
-    assert_eq!(h.fake.reactions_on("d1"), [ReactionKind::Done]);
+    assert_eq!(h.fake.reactions_on("d1"), [ReactionKind::Ack]);
     let x = handling(&h, &a.message_id);
     assert_eq!(
         (x["state"].clone(), x["main_turn"].clone()),
@@ -2488,7 +2494,10 @@ async fn a_command_answered_in_your_web_conversation_shows_that_answer() {
         .unwrap();
     assert!(h.ch.conv_deliver(WS, &error).await.unwrap().is_none());
     assert_eq!(state(&h, &b.message_id), "failed");
-    assert_eq!(h.fake.reactions_on("d2"), [ReactionKind::Failed]);
+    assert_eq!(
+        h.fake.reactions_on("d2"),
+        [ReactionKind::Ack, ReactionKind::Failed]
+    );
     let x = handling(&h, &b.message_id);
     assert_eq!(
         (x["state"].clone(), x["main_turn"].clone()),
@@ -7091,6 +7100,7 @@ async fn owner_only_gate_regressions_fail_closed_bots_counts_refresh_and_trigger
         participation_mode: steve_types::ParticipationMode::Active,
         trigger: Some(String::new()),
         burst_message_ids: vec![bare_msg.message_id.clone()],
+        instant_intent: None,
     };
     let bare_layers = compose::gather(
         h.env.store(),
@@ -7912,6 +7922,7 @@ async fn command_tool_results_feed_disclosure_check_and_persist_through_later_of
         participation_mode: steve_types::ParticipationMode::Active,
         trigger: Some("查下我的日程与群聊".into()),
         burst_message_ids: Vec::new(),
+        instant_intent: None,
     };
     let d_trigger = h
         .outbox
@@ -8066,6 +8077,7 @@ async fn command_tool_results_feed_disclosure_check_and_persist_through_later_of
         participation_mode: steve_types::ParticipationMode::Active,
         trigger: Some("总结刚才群聊".into()),
         burst_message_ids: Vec::new(),
+        instant_intent: None,
     };
     let d_hist = h
         .outbox
@@ -8184,6 +8196,7 @@ async fn command_tool_results_feed_disclosure_check_and_persist_through_later_of
         participation_mode: steve_types::ParticipationMode::Active,
         trigger: Some("查下我的日程".into()),
         burst_message_ids: Vec::new(),
+        instant_intent: None,
     };
     let d_dm = h
         .outbox
@@ -8242,6 +8255,7 @@ async fn must_3_private_tool_knowledge_truncation_and_corrupt_meta_force_owner_a
         participation_mode: steve_types::ParticipationMode::Active,
         trigger: Some("查下我的私密资料".into()),
         burst_message_ids: Vec::new(),
+        instant_intent: None,
     };
 
     // Case (a): Single private tool_result exceeding 6,000 chars (`MAX_PRIVATE_TOOL_KNOWLEDGE_ENTRY_CHARS`)

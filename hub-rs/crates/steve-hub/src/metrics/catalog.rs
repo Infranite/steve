@@ -2361,7 +2361,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_scope_reaction_total",
         Count,
-        "Deterministic instant acknowledgment and append-only terminal channel reactions. Labels: surface (channel, web), intent (inspect, action, questioning, approve, thanks, greeting, done, failed), outcome (sent, appended_done, appended_failed, fallback_ack, skipped, silent_guard).",
+        "Deterministic instant acknowledgment and append-only terminal channel reactions. Labels: surface (channel, web), intent (inspect, action, questioning, approve, thanks, greeting, done, failed, cleared), outcome (sent, appended_done, appended_failed, fallback_ack, skipped, silent_guard).",
     ),
     MetricSpec::counter(
         "steve_security_refusals_total",

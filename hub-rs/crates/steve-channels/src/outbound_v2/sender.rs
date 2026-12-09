@@ -3,9 +3,10 @@
 //! `content_json` + `reply_to_message_id` + `source_id` into `steve-store`.
 
 use steve_channel_api::{
-    ChannelError, ChannelErrorCode, EditMessageReq, EditReceipt, EmojiRef, IdempotencyKey,
-    MessageContent, MessageLocator, MessageReceipt, OutboundTarget, ReactionOp, ReactionReceipt,
-    ReactionReq, ReactionValue, SemanticReaction, SendMessageReq, ThreadId, ThreadTarget,
+    ChannelError, ChannelErrorCode, EditMessageReq, EditReceipt, EmojiRef, ErrorDetail, ErrorScope,
+    IdempotencyKey, MessageContent, MessageLocator, MessageReceipt, OutboundTarget, ReactionOp,
+    ReactionReceipt, ReactionReq, ReactionValue, RetryDirective, SemanticReaction, SendMessageReq,
+    ThreadId, ThreadTarget,
 };
 use steve_store::Store;
 use steve_store::channel_message_repo::v2::{SentOutboundV2, apply_sent_edit, record_sent_v2};
@@ -507,7 +508,7 @@ pub async fn react_emoji_or_ack(
             reaction_id: receipt.map(|r| r.reaction_id.as_str().to_owned()),
         },
         Err(MutationFailure::Precondition(reason)) => EmojiReactionOutcome::Skipped { reason },
-        Err(MutationFailure::Driver(err)) if !should_fallback_to_ack(err.code) => {
+        Err(MutationFailure::Driver(err)) if !should_fallback_to_ack(&err) => {
             EmojiReactionOutcome::Skipped {
                 reason: err.to_string(),
             }
@@ -606,23 +607,19 @@ impl MutationFailure {
     }
 }
 
-fn should_fallback_to_ack(code: ChannelErrorCode) -> bool {
-    !matches!(
-        code,
-        ChannelErrorCode::AuthExpired
-            | ChannelErrorCode::AuthRevoked
-            | ChannelErrorCode::SessionLocked
-            | ChannelErrorCode::AccountChanged
-            | ChannelErrorCode::PermissionDenied
-            | ChannelErrorCode::WriteForbidden
-            | ChannelErrorCode::TargetForbidden
-            | ChannelErrorCode::SpaceNotFound
-            | ChannelErrorCode::ThreadNotFound
-            | ChannelErrorCode::MessageNotFound
-            | ChannelErrorCode::NotSpaceMember
-            | ChannelErrorCode::SpaceArchived
-            | ChannelErrorCode::RateLimited
-    )
+fn should_fallback_to_ack(err: &ChannelError) -> bool {
+    if err.retry != RetryDirective::Never || err.scope != ErrorScope::Operation {
+        return false;
+    }
+    match err.code {
+        ChannelErrorCode::UnsupportedContent | ChannelErrorCode::CapabilityUnsupported => true,
+        ChannelErrorCode::InvalidRequest => !matches!(
+            &err.detail,
+            ErrorDetail::InvalidField { field, .. }
+                if field == "idempotency_key" || field == "space_id"
+        ),
+        _ => false,
+    }
 }
 
 async fn mutate_semantic_reaction(
@@ -668,8 +665,10 @@ async fn mutate_reaction_value(
         ReactionOp::Add => "add",
         ReactionOp::Remove => "remove",
     };
+    let raw_key = idempotency_key.into();
+    let normalized_key = crate::adapters::ext_ws::wire::idempotency_key(&raw_key);
     let req = ReactionReq {
-        idempotency_key: IdempotencyKey::from(idempotency_key.into()),
+        idempotency_key: IdempotencyKey::from(normalized_key),
         expected_sender: hello.self_principal.id,
         expected_mode: hello.account_mode,
         target: target.clone(),
@@ -711,9 +710,9 @@ pub(crate) mod tests {
         ChannelHello, CloseTurnReq, ConfigureCapabilitiesReq, DeleteMessageReq, DepartmentListPage,
         DepartmentListReq, DepartmentMembersReq, DirectoryLookupReq, DirectoryLookupRes,
         DirectorySearchReq, DirectorySelfContext, DisconnectReq, DisconnectRes, DriverHealth,
-        EditMessageReq, EditReceipt, EmojiRef, ErrorScope, ExpandForwardReq, ForwardedBundle,
-        GetMessagesReq, HistoryPage, HistoryReq, InboundBatch, InteractionAck, InteractionId,
-        MarkReadReq, MediaDownloadReq, MediaPayload, MediaUploadReq, MediaUploadRes,
+        EditMessageReq, EditReceipt, EmojiRef, ErrorDetail, ErrorScope, ExpandForwardReq,
+        ForwardedBundle, GetMessagesReq, HistoryPage, HistoryReq, InboundBatch, InteractionAck,
+        InteractionId, MarkReadReq, MediaDownloadReq, MediaPayload, MediaUploadReq, MediaUploadRes,
         MemberListPage, MemberListReq, MessageCreatedEvent, MessageLocator, MessageReceipt,
         OpenDirectSpaceReq, OpenTurnReq, OrgPersonPage, PlatformMessageId, ProactiveNotifyReq,
         ProfileCallReq, ProfileCallRes, ProfileLookupReq, ProfileLookupRes, PromptApprovalReq,
@@ -739,7 +738,7 @@ pub(crate) mod tests {
     pub(crate) struct RecordingReactionDriver {
         inner: FakeChannelDriver,
         calls: Mutex<Vec<ReactionReq>>,
-        reject_emoji: Mutex<Option<ChannelErrorCode>>,
+        reject_emoji: Mutex<Option<ChannelError>>,
         next_gate: Mutex<Option<ReactionGate>>,
         next_id: AtomicU64,
     }
@@ -756,7 +755,12 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn set_reject_emoji(&self, code: Option<ChannelErrorCode>) {
-            *self.reject_emoji.lock().unwrap() = code;
+            *self.reject_emoji.lock().unwrap() =
+                code.map(|c| ChannelError::simple(c, RetryDirective::Never, ErrorScope::Operation));
+        }
+
+        pub(crate) fn set_reject_emoji_error(&self, err: Option<ChannelError>) {
+            *self.reject_emoji.lock().unwrap() = err;
         }
 
         pub(crate) fn gate_next_reaction(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -893,13 +897,9 @@ pub(crate) mod tests {
                 let _ = release_rx.await;
             }
             if matches!(req.reaction, ReactionValue::Emoji { .. })
-                && let Some(code) = *self.reject_emoji.lock().unwrap()
+                && let Some(err) = self.reject_emoji.lock().unwrap().clone()
             {
-                return Err(ChannelError::simple(
-                    code,
-                    RetryDirective::Never,
-                    ErrorScope::Operation,
-                ));
+                return Err(err);
             }
             let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
             Ok(Some(ReactionReceipt {
@@ -1079,6 +1079,127 @@ pub(crate) mod tests {
             ReactionValue::Semantic {
                 semantic: SemanticReaction::Failed,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn should_fallback_to_ack_strict_whitelist_skips_transient_and_key_errors() {
+        let non_fallback_errors = [
+            ChannelError::simple(
+                ChannelErrorCode::NetworkTimeout,
+                RetryDirective::Backoff,
+                ErrorScope::Operation,
+            ),
+            ChannelError::simple(
+                ChannelErrorCode::NetworkTimeout,
+                RetryDirective::Never,
+                ErrorScope::Operation,
+            ),
+            ChannelError::simple(
+                ChannelErrorCode::UpstreamUnavailable,
+                RetryDirective::Backoff,
+                ErrorScope::Operation,
+            ),
+            ChannelError::simple(
+                ChannelErrorCode::InternalError,
+                RetryDirective::Never,
+                ErrorScope::Operation,
+            ),
+            ChannelError::simple(
+                ChannelErrorCode::IdempotencyConflict,
+                RetryDirective::Never,
+                ErrorScope::Operation,
+            ),
+            ChannelError::simple(
+                ChannelErrorCode::UnsupportedContent,
+                RetryDirective::Backoff,
+                ErrorScope::Operation,
+            ),
+            ChannelError::simple(
+                ChannelErrorCode::UnsupportedContent,
+                RetryDirective::Never,
+                ErrorScope::Connection,
+            ),
+            ChannelError {
+                code: ChannelErrorCode::InvalidRequest,
+                retry: RetryDirective::Never,
+                scope: ErrorScope::Operation,
+                detail: ErrorDetail::InvalidField {
+                    field: "idempotency_key".into(),
+                    reason_code: "too_long".into(),
+                },
+                platform_raw_code: None,
+            },
+            ChannelError {
+                code: ChannelErrorCode::InvalidRequest,
+                retry: RetryDirective::Never,
+                scope: ErrorScope::Operation,
+                detail: ErrorDetail::InvalidField {
+                    field: "space_id".into(),
+                    reason_code: "invalid".into(),
+                },
+                platform_raw_code: None,
+            },
+        ];
+        for (idx, err) in non_fallback_errors.into_iter().enumerate() {
+            let (driver, bound) = bound_driver(CapabilityProfile::FullBot).await;
+            driver.set_reject_emoji_error(Some(err.clone()));
+            let outcome =
+                react_emoji_or_ack(&bound, &locator(), "🤔", format!("scope-rx:nf-{idx}")).await;
+            assert!(
+                matches!(outcome, EmojiReactionOutcome::Skipped { .. }),
+                "case {idx} ({err:?}) must not fall back to semantic ack"
+            );
+            assert_eq!(driver.recorded().len(), 1, "case {idx} must issue 1 RPC");
+        }
+
+        for err in [
+            ChannelError::simple(
+                ChannelErrorCode::CapabilityUnsupported,
+                RetryDirective::Never,
+                ErrorScope::Operation,
+            ),
+            ChannelError {
+                code: ChannelErrorCode::InvalidRequest,
+                retry: RetryDirective::Never,
+                scope: ErrorScope::Operation,
+                detail: ErrorDetail::InvalidField {
+                    field: "reaction".into(),
+                    reason_code: "unknown_emoji".into(),
+                },
+                platform_raw_code: None,
+            },
+        ] {
+            let (driver, bound) = bound_driver(CapabilityProfile::FullBot).await;
+            driver.set_reject_emoji_error(Some(err.clone()));
+            let outcome = react_emoji_or_ack(&bound, &locator(), "🤔", "scope-rx:ok-fb").await;
+            assert!(
+                matches!(outcome, EmojiReactionOutcome::FallbackAck { .. }),
+                "{err:?} must fall back to semantic ack"
+            );
+            assert_eq!(driver.recorded().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn mutate_reaction_value_normalizes_overlong_idempotency_keys() {
+        let (driver, bound) = bound_driver(CapabilityProfile::FullBot).await;
+        driver.set_reject_emoji(Some(ChannelErrorCode::UnsupportedContent));
+        let long_base = format!("scope-rx:{}", "a".repeat(126));
+        let outcome = react_emoji_or_ack(&bound, &locator(), "👌", &long_base).await;
+        assert!(matches!(outcome, EmojiReactionOutcome::FallbackAck { .. }));
+        let calls = driver.recorded();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].idempotency_key.as_str().len() <= 128);
+        assert!(calls[1].idempotency_key.as_str().len() <= 128);
+        assert_ne!(calls[0].idempotency_key, calls[1].idempotency_key);
+        assert_eq!(
+            calls[0].idempotency_key.as_str(),
+            crate::adapters::ext_ws::wire::idempotency_key(&format!("{long_base}:emoji"))
+        );
+        assert_eq!(
+            calls[1].idempotency_key.as_str(),
+            crate::adapters::ext_ws::wire::idempotency_key(&format!("{long_base}:ack"))
         );
     }
 }

@@ -2539,6 +2539,7 @@ impl Channels {
             participation_mode: set.participation_mode,
             trigger: None,
             burst_message_ids: Vec::new(),
+            instant_intent: None,
         };
 
         Ok(ResponseContext {

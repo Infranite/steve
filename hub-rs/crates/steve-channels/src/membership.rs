@@ -150,6 +150,23 @@ pub(crate) fn is_bot_message_sender(
     is_bot_sender(r, source.account.as_deref(), source.party.as_deref())
 }
 
+/// Returns `true` when `message_id` in `ws` was authored by a principal outside
+/// `Human | ExternalGuest` (for example `Bot` or `System`).
+pub(crate) fn is_non_human_message_sender(
+    r: &mut impl Read,
+    ws: &str,
+    message_id: &str,
+) -> ChannelResult<bool> {
+    let Some(source) = steve_store::channel_message_repo::ingress::source(r, ws, message_id)?
+    else {
+        return Ok(false);
+    };
+    Ok(!matches!(
+        classify_sender_kind(r, source.account.as_deref(), source.party.as_deref())?,
+        steve_channel_api::PrincipalKind::Human | steve_channel_api::PrincipalKind::ExternalGuest
+    ))
+}
+
 /// The space's row after an update.
 fn reload(w: &mut W<'_>, id: &str) -> ChannelResult<SpaceRow> {
     steve_store::channel_spaces::rows::get(w, id)?

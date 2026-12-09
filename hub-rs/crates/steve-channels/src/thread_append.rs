@@ -40,7 +40,7 @@ use steve_channel_api::{
     ChannelError, ChannelErrorCode, ContentBlock, ContentProvenance, IdempotencyKey, InlineNode,
     MAX_TEXT_CHARS_DEFAULT, MentionTarget, MessageContent, MessageLocator, MessageSourceId,
     OutboundTarget, PlatformMessageId, PrincipalId, PrincipalKind, PrincipalRef, RemoteSpaceId,
-    SemanticReaction, SendMessageReq, SpaceKind, ThreadId, ThreadTarget,
+    SendMessageReq, SpaceKind, ThreadId, ThreadTarget,
 };
 use steve_store::channel_message_repo::v2::{SentOutboundV2, record_sent_v2};
 use steve_store::channel_task_bindings::{
@@ -54,10 +54,9 @@ use crate::ChannelResult;
 use crate::drivers::{BoundDriver, DriverRegistry};
 use crate::outbound_v2::{WriteGateCx, WriteGatePath, WriteGateRequirement, enforce_write_gate};
 use crate::reactions::{
-    Finish, Locks as ReactionLocks, REACTION_SURFACE_CHANNEL, ReactionMessageRef,
-    ScopeReactionOutcome, persist_v2_append_outcome, persist_v2_instant_outcome,
-    record_append_outcome, record_emoji_outcome, record_scope_reaction, run_timed_append_semantic,
-    run_timed_emoji_or_ack,
+    AppendV2Terminal, Finish, Locks as ReactionLocks, REACTION_SURFACE_CHANNEL, ReactionMessageRef,
+    ScopeReactionOutcome, append_v2_terminal, persist_v2_instant_outcome, record_emoji_outcome,
+    record_scope_reaction, run_timed_emoji_or_ack,
 };
 
 /// Visual AI attribution prefix placed at the start of every delegated-user append when
@@ -557,49 +556,68 @@ impl ThreadAppendCoordinator {
                 })?;
 
                 // Best-effort instant intent reaction on the trigger message when not already
-                // acknowledged via `Channels::react_instant_intent` (serialized on the shared
-                // per-message lock to avoid duplicates or racing with terminal appends).
+                // acknowledged via `Channels::react_instant_intent`. Fast-path read before taking
+                // `reaction_locks` avoids blocking under `task_mu` while an async instant reaction
+                // RPC is already in flight; store read errors fail closed to avoid double-sending
+                // or resetting settled terminal state.
                 if let Some(trigger_loc) = &params.trigger_locator {
-                    let intent = crate::fast_reaction::pick(&params.trigger_text);
-                    let msg_guard = match params.trigger_message_id.as_deref() {
-                        Some(mid) => Some(self.reaction_locks.of(mid).lock_owned().await),
-                        None => None,
-                    };
-                    let already_acked = match params.trigger_message_id.as_deref() {
-                        Some(mid) => store
+                    let read_skip = |phase: &str| -> bool {
+                        let Some(mid) = params.trigger_message_id.as_deref() else {
+                            return false;
+                        };
+                        match store
                             .read(|r| steve_store::channel_message_repo::reactions::get(r, mid))
-                            .ok()
-                            .flatten()
-                            .is_some_and(|row| row.state != "cleared"),
-                        None => false,
-                    };
-                    if !already_acked {
-                        let outcome = run_timed_emoji_or_ack(
-                            bound,
-                            trigger_loc,
-                            intent,
-                            format!("ta-ack:{}", params.task_id),
-                        )
-                        .await;
-                        if let Some(mid) = params.trigger_message_id.as_deref()
-                            && let Err(err) = persist_v2_instant_outcome(
-                                store,
-                                &params.workspace_id,
-                                &params.hub_space_id,
-                                mid,
-                                hello.account_mode == steve_channel_api::AccountMode::DelegatedUser,
-                                &outcome,
-                                now_ms,
-                            )
                         {
-                            tracing::debug!(
-                                message = mid,
-                                "thread_append instant reaction state not persisted: {err}"
-                            );
+                            Ok(Some(row)) => row.state != "cleared",
+                            Ok(None) => false,
+                            Err(err) => {
+                                tracing::warn!(
+                                    message = mid,
+                                    task = %params.task_id,
+                                    phase,
+                                    "thread_append instant reaction skipped on chan_reactions read error: {err}"
+                                );
+                                true
+                            }
                         }
-                        record_emoji_outcome(intent, &outcome);
+                    };
+                    if !read_skip("fast_path") {
+                        let intent = crate::fast_reaction::pick(&params.trigger_text);
+                        let msg_guard = match params.trigger_message_id.as_deref() {
+                            Some(mid) => Some(self.reaction_locks.of(mid).lock_owned().await),
+                            None => None,
+                        };
+                        if !read_skip("locked") {
+                            let outcome = run_timed_emoji_or_ack(
+                                bound,
+                                trigger_loc,
+                                intent,
+                                format!("ta-ack:{}", params.task_id),
+                            )
+                            .await;
+                            if let Some(mid) = params.trigger_message_id.as_deref()
+                                && let Err(err) = persist_v2_instant_outcome(
+                                    store,
+                                    ReactionMessageRef {
+                                        ws: &params.workspace_id,
+                                        space_id: &params.hub_space_id,
+                                        message_id: mid,
+                                    },
+                                    hello.account_mode
+                                        == steve_channel_api::AccountMode::DelegatedUser,
+                                    &outcome,
+                                    now_ms,
+                                )
+                            {
+                                tracing::debug!(
+                                    message = mid,
+                                    "thread_append instant reaction state not persisted: {err}"
+                                );
+                            }
+                            record_emoji_outcome(intent, &outcome);
+                        }
+                        drop(msg_guard);
                     }
-                    drop(msg_guard);
                 }
 
                 record_append_metrics(TaskStage::Started, "sent", sent_count);
@@ -918,9 +936,9 @@ impl ThreadAppendCoordinator {
                 self.record_sent_stage_hash(ws, task_id, stage, &sum_hash, now_ms);
 
                 if is_terminal {
-                    let (reaction, how, intent_label) = match stage {
-                        TaskStage::Completed => (SemanticReaction::Done, Finish::Done, "done"),
-                        _ => (SemanticReaction::Failed, Finish::Failed, "failed"),
+                    let (how, intent_label) = match stage {
+                        TaskStage::Completed => (Finish::Done, "done"),
+                        _ => (Finish::Failed, "failed"),
                     };
                     if requester_is_bot {
                         record_scope_reaction(
@@ -929,38 +947,36 @@ impl ThreadAppendCoordinator {
                             ScopeReactionOutcome::SilentGuard,
                         );
                     } else if let Some(root_loc) = &root_locator {
-                        let msg_guard = match binding.root_message_id.as_deref() {
-                            Some(mid) => Some(self.reaction_locks.of(mid).lock_owned().await),
-                            None => None,
-                        };
-                        let outcome = run_timed_append_semantic(
-                            bound,
-                            root_loc,
-                            reaction,
-                            format!("ta-done:{}:{}", task_id, stage.as_str()),
-                        )
-                        .await;
-                        if let Some(mid) = binding.root_message_id.as_deref()
-                            && let Err(err) = persist_v2_append_outcome(
-                                store,
-                                ReactionMessageRef {
+                        let target_ids =
+                            binding
+                                .root_message_id
+                                .as_deref()
+                                .map(|mid| ReactionMessageRef {
                                     ws,
                                     space_id: &binding.space_id,
                                     message_id: mid,
-                                },
+                                });
+                        if let Err(err) = append_v2_terminal(
+                            store,
+                            &self.reaction_locks,
+                            AppendV2Terminal {
+                                bound,
+                                target_ids,
+                                locator: root_loc,
                                 how,
-                                hello.account_mode == steve_channel_api::AccountMode::DelegatedUser,
-                                &outcome,
+                                idempotency_key: format!("ta-done:{}:{}", task_id, stage.as_str()),
+                                require_existing_row: false,
                                 now_ms,
-                            )
+                            },
+                            || Ok(()),
+                        )
+                        .await
                         {
                             tracing::debug!(
-                                message = mid,
+                                message = binding.root_message_id.as_deref().unwrap_or(""),
                                 "thread_append terminal reaction state not persisted: {err}"
                             );
                         }
-                        record_append_outcome(how, &outcome);
-                        drop(msg_guard);
                     }
                     self.cleanup_task(ws, task_id);
                 }
@@ -1027,7 +1043,7 @@ impl ThreadAppendCoordinator {
             }
             let fail = latest_failure_summary(r, item_id, b.last_diag_seq)?;
             let is_bot = match b.root_message_id.as_deref() {
-                Some(mid) => crate::membership::is_bot_message_sender(r, ws, mid)?,
+                Some(mid) => crate::membership::is_non_human_message_sender(r, ws, mid)?,
                 None => false,
             };
             Ok(Some(ItemEventBinding {
@@ -1764,7 +1780,8 @@ fn resolve_binding_context(
     let mut root_text = None;
     let mut requester_is_bot = false;
     let root_locator = if let Some(mid) = binding.root_message_id.as_deref() {
-        requester_is_bot = crate::membership::is_bot_message_sender(r, &binding.workspace_id, mid)?;
+        requester_is_bot =
+            crate::membership::is_non_human_message_sender(r, &binding.workspace_id, mid)?;
         let ext = steve_store::channel_message_repo::ingress::external_id_in_space(
             r,
             &binding.workspace_id,
