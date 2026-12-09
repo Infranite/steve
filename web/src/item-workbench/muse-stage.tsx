@@ -180,7 +180,7 @@ export function MuseItemStage({
       }
       const permWait = item.waits.find((w) => w.type === "approve" && w.subject === "tool_call")
       if (permWait) {
-        const permCmd = oneLine(permissionCommand(permWait.q))
+        const permCmd = oneLine(permissionCommand(permWait.rawQ ?? permWait.q))
         return (
           <div
             role="status"
@@ -378,7 +378,7 @@ export function MuseItemStage({
       {/* a placement is said on this line only when it is out of the ordinary: none could be made (below), or Steve took
        *  the work itself because no Bot could (above, beside the state). Why an ordinary choice was made is under 执行 */}
       {!item.b && item.dispatch?.blocked && (
-        <div className="mt-3"><BlockedPlacement blocked={item.dispatch.blocked} /></div>
+        <div className="mt-3"><BlockedPlacement blocked={item.dispatch.blocked} projectId={item.project} /></div>
       )}
 
       {/* Unified Pending Action Deck: single card renders directly; 2+ waits switch cleanly via 1 / N tabs */}

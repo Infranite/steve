@@ -123,6 +123,80 @@ try {
       await page.close()
     }
   }
+
+  // r2 regression checks: P0 href protocol whitelist, P1-2 DecisionPrompt locale/labels + done()/choiceLabel,
+  // P1-3 truncated card.title with rawQ parsers, P2 ST-104 null bot placeholder.
+  for (const [locale, query] of [
+    ["zh-CN", "light&regressions"],
+    ["en-US", "light&en&regressions"],
+  ]) {
+    const page = await browser.newPage({
+      locale,
+      viewport: { width: 1280, height: 900 },
+      colorScheme: "light",
+      reducedMotion: "reduce",
+    })
+    page.setDefaultTimeout(10_000)
+    const errors = []
+    page.on("pageerror", (e) => errors.push(e.message))
+    try {
+      await page.goto(`${base}/test/fixtures/decision-cards.html?${query}`)
+      await page.locator('[data-decision-id="dec_xss_sources"]').waitFor()
+
+      // P0-1: unsafe href schemes degrade to non-clickable <span>; safe #/ and uppercase HTTPS:// stay <a>
+      const xss = page.locator('[data-decision-id="dec_xss_sources"]')
+      assert.equal(await xss.locator('[data-card-sources] a[href="#/items/ST-265"]').count(), 1)
+      const extLink = xss.locator('[data-card-sources] a[href="HTTPS://example.com/pr/9"]')
+      assert.equal(await extLink.count(), 1)
+      assert.equal(await extLink.getAttribute("target"), "_blank")
+      assert.equal(await extLink.getAttribute("rel"), "noopener noreferrer")
+      assert.equal(await xss.locator("[data-card-sources] a").count(), 2)
+      assert.equal(await xss.locator("[data-card-sources] span[data-card-source]").count(), 3)
+
+      // P1-2: keyed DecisionPrompt buttons honor UI locale and never leak hardcoded Chinese card labels or raw IDs
+      const binding = page.locator('[data-decision-id="dec_prompt_binding"]')
+      const confirmText = (await binding.locator('[data-option="confirm"]').innerText()).trim()
+      const rejectText = (await binding.locator('[data-option="reject"]').innerText()).trim()
+      assert.notEqual(confirmText, rejectText)
+      assert.doesNotMatch(confirmText, /硬编码中文/)
+      assert.doesNotMatch(rejectText, /硬编码中文/)
+      const unpushed = page.locator('[data-decision-id="dec_prompt_unpushed"]')
+      const openPrText = (await unpushed.locator('[data-option="open_pr"]').innerText()).trim()
+      assert.notEqual(openPrText, "open_pr")
+      const doneRows = await page.evaluate(() => window.__doneSummary())
+      const doneKey = doneRows.find((r) => r.decision === "dec_done_key")
+      const doneAsk = doneRows.find((r) => r.decision === "dec_done_ask")
+      assert.ok(doneKey && !doneKey.q.includes("硬编码中文"), `unexpected done().q: ${JSON.stringify(doneKey)}`)
+      assert.equal(doneAsk?.choice, "默认 4 核并支持环境变量")
+      if (locale === "en-US") {
+        assert.doesNotMatch(confirmText, /[\u4e00-\u9fff]/)
+        assert.doesNotMatch(rejectText, /[\u4e00-\u9fff]/)
+        assert.doesNotMatch(openPrText, /[\u4e00-\u9fff]/)
+        assert.doesNotMatch(doneKey.q, /[\u4e00-\u9fff]/)
+      }
+
+      // P1-3: truncated card.title must not corrupt handoffContent, MemConfirm, or permissionCommand
+      const handoff = page.locator('[data-decision-id="dec_trunc_handoff"]')
+      const handoffText = await handoff.innerText()
+      assert.match(handoffText, /今天能把发布窗口延后到晚上九点再执行吗？/)
+      assert.match(handoffText, /Alice/)
+      const mem = page.locator('[data-decision-id="dec_trunc_mem"]')
+      const memText = await mem.innerText()
+      assert.match(memText, /所有发给 Acme 的外部邮件必须使用英文并附带变更摘要/)
+      assert.match(memText, /存为长期记忆吗？/)
+      const tool = page.locator('[data-decision-id="dec_trunc_tool"]')
+      assert.match(await tool.innerText(), /cargo test --workspace --exclude slow-browser-e2e -- --nocapture/)
+
+      // P2 ST-104: accept card with i.b === null falls back to w.by bot name in rework placeholder
+      const acceptNull = page.locator('[data-decision-id="dec_accept_null_bot"]')
+      const ph = (await acceptNull.locator("[data-rework]").getAttribute("placeholder")) ?? ""
+      assert.match(ph, /开发 Bot/, `expected fallback bot name in placeholder, got: ${JSON.stringify(ph)}`)
+
+      assert.deepEqual(errors, [], `unexpected page errors (${locale}): ${errors.join("; ")}`)
+    } finally {
+      await page.close()
+    }
+  }
 } finally {
   await browser.close()
 }

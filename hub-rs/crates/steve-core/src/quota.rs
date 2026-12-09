@@ -199,11 +199,11 @@ impl Tx<'_> {
             let Some(i) = self.db().item(&item)? else {
                 continue;
             };
-            let idle = self
-                .db()
-                .session(&w.session)?
-                .is_some_and(|s| s.status != "ended")
-                && !self.busy(&w.session)
+            let idle = self.db().session(&w.session)?.is_some_and(|s| {
+                s.status != "ended"
+                    && s.item_id.as_deref() == Some(i.id.as_str())
+                    && s.cycle == i.cycle
+            }) && !self.busy(&w.session)
                 && self.db().queued(&w.session)?.is_empty();
             if i.phase != crate::cycle::ACTIVE
                 || self.waits_on_user(Some(&i.id))?

@@ -24,7 +24,7 @@ import type { Cite } from "./api/knowledge"
 import { nextNoticeSeen, reconcileReadNotificationsAck, reconcileReadNotificationsError, sameNoticeScope, scopeOfShell, type NoticeCursorScope } from "./notify-cursor"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
-import type { BotAccessory, DecisionCard, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemRelation, ItemRelationDirection, ItemRelationInput, ItemRelationKind, ItemReleaseStatus, ItemSourceKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadSupplementSummary, UserTimezone, ViewKind } from "./gen"
+import type { BotAccessory, DecisionCard, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemRelation, ItemRelationDirection, ItemRelationInput, ItemRelationKind, ItemReleaseStatus, ItemSourceKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadRouteAction, ThreadRouteActionResponse, ThreadSupplementSummary, UserTimezone, ViewKind } from "./gen"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, clearAllSpaceLive, setSpaceLive, spaceLive, updateChat } from "./data/live"
 import { EMPTY_SPACE_LIVE, SPACE_LIVE_CLEAR_DELAY_MS, isChannelLiveSpace, reduceSpaceLiveState } from "./channels/live-state"
@@ -38,7 +38,7 @@ export type Sess = { id: string; n: number; item: string | null; b: string | nul
   tokens?: number; costUsd?: number
   /** latest live CPU, memory, and disk-write snapshot for an active session */
   vitals?: SessionLiveVitals }
-export type Wait = { type: "approve" | "ask" | "accept" | "propose" | "fail" | "confirm"; subjectId?: string; q: string; prompt?: DecisionPrompt; draft?: string; opts?: string[]; since: string; decision: string; subject: string; session: string | null; options: string[]; by: string; busy?: boolean
+export type Wait = { type: "approve" | "ask" | "accept" | "propose" | "fail" | "confirm"; subjectId?: string; q: string; /** Untruncated decision text (`decisionText(d.question)`) for structured client parsers. */ rawQ?: string; prompt?: DecisionPrompt; draft?: string; opts?: string[]; since: string; decision: string; subject: string; session: string | null; options: string[]; by: string; busy?: boolean
   card?: DecisionCard
   recovery?: SendRecoveryInfo
   /** True when an unhandled @-mention or DM draft escalated to Inbox after 4 working hours (#213). */
@@ -110,7 +110,7 @@ export type Offer = ThreadOffer
 /** a key moment of an item made from the conversation, posted back to it (§5.2) */
 export type Update = { kind: "ask" | "reply" | "deliver" | "done" | "drop" | "fail"; item: string; text?: string; decision?: string; full?: boolean; ref?: string }
 /** what Steve did for one message (hub meta.steps): routing, the reasoning behind a direct answer, a research run, tools; times in ms */
-export type Steps = { route?: { kind: string; modelKind?: string; guard?: string | null; confidence?: number; title: string; bot: string; project: string | null; tags: string[]; newTags: string[]; why: string; model: string | null; fallback: boolean; ms: number; picked?: string }; answer?: { thought: string; model: string | null; ms: number; failed: boolean }
+export type Steps = { route?: { kind: string; modelKind?: string; guard?: string | null; confidence?: number; title?: string; bot?: string; project?: string | null; tags?: string[]; newTags?: string[]; why?: string; model?: string | null; fallback?: boolean; ms?: number; picked?: string }; answer?: { thought: string; model: string | null; ms: number; failed: boolean }
   research?: { run: string; model: string | null; ms: number; turns: number; tools: number; stopped?: "user" | "budget" | "violation" | "restart" | "failed" }
   plan?: ThreadPlanEntry[]
   thoughts?: ThreadLiveThought[]
@@ -383,7 +383,7 @@ let waitsByView = new WeakMap<DecisionView, Wait>()
 function waitOf(d: DecisionView): Wait {
   const cached = waitsByView.get(d)
   if (cached) return cached
-  const w: Wait = { type: d.kind as Wait["type"], get q() { return d.question.kind === "key" ? decisionText(d.question) : (d.card?.title || decisionText(d.question)) }, prompt: d.question.kind === "key" ? d.question.template : undefined, draft: d.draft, opts: d.kind === "ask" ? d.options : undefined, since: since(d.created), decision: d.id, subject: d.subject_type, subjectId: d.subject_id, session: d.session_id, options: d.options, by: d.requested_by, card: d.card, get busy() { return agentBusy(d) }, tier: d.tier, folded: d.folded ?? undefined, space: d.space_id ?? undefined,
+  const w: Wait = { type: d.kind as Wait["type"], get rawQ() { return decisionText(d.question) }, get q() { return d.question.kind === "key" ? decisionText(d.question) : (d.card?.title || decisionText(d.question)) }, prompt: d.question.kind === "key" ? d.question.template : undefined, draft: d.draft, opts: d.kind === "ask" ? d.options : undefined, since: since(d.created), decision: d.id, subject: d.subject_type, subjectId: d.subject_id, session: d.session_id, options: d.options, by: d.requested_by, card: d.card, get busy() { return agentBusy(d) }, tier: d.tier, folded: d.folded ?? undefined, space: d.space_id ?? undefined,
     recovery: d.subject_type === "chan_message" && d.kind === "fail" ? resultOf(d).recovery : undefined,
     escalated: d.subject_type === "chan_message" && d.kind === "approve" ? resultOf(d).escalated === true : undefined }
   waitsByView.set(d, w)
@@ -495,7 +495,7 @@ function choiceLabel(d: DecisionView) {
     if (r.choice === "confirm_proposal") return t("core:choice.noExecutorProposal", { bot: botName(r.bot ?? null) })
     if (r.choice === "assign_bot") return t("core:choice.noExecutorAssign", { bot: botName(r.bot ?? null) })
   }
-  if (d.kind === "ask") return String(r.answer ?? "")
+  if (d.kind === "ask") return d.card?.options.find((opt) => opt.id === r.answer)?.label ?? String(r.answer ?? "")
   if (d.subject_type === "party_merge") return r.choice === "merge" ? t("core:choice.merge") : t("core:choice.notSame")
   if (d.subject_type === "agents_proposal") {
     const matched = d.card?.options.find((opt) => opt.id === r.choice)?.label
@@ -1474,6 +1474,9 @@ export async function reroute(m: Msg, to: string) {
   const r = await call(api.reroute(m.id, to))
   if (r) toast(to === "inline" ? t("core:toast.answerHere") : r.item ? t(to.startsWith("item:") ? "core:toast.sentTo" : "core:toast.madeItem", { id: r.item.id }) : t("core:toast.changed"))
 }
+export async function runThreadRouteAction(msgId: string, itemId: string, action: ThreadRouteAction): Promise<ThreadRouteActionResponse | undefined> {
+  return call(api.threadRouteAction(msgId, itemId, action))
+}
 /** 做成事项 on an answer: the old promote when it is a chat answer, else a correction to an item */
 export function makeItem(m: Msg) { if (m.chat) void promote(m); else void reroute(m, "item") }
 export function cancelQueued(run: string) { void call(api.cancelRun(run), t("core:toast.withdrawn")) }
@@ -1691,7 +1694,7 @@ export function done(): Done[] {
   const xs = settled()
   let out = doneLists.get(xs)
   if (!out) {
-    out = xs.map((d) => { const r = resultOf(d); const resolvedBy = d.resolved_by ?? (typeof r.decided_by === "string" ? r.decided_by : undefined); return { id: d.item_id ?? "", type: d.kind as Wait["type"], get q() { return d.card?.title || decisionText(d.question) }, choice: choiceLabel(d), tm: tm(d.resolved), at: d.resolved ?? 0, decision: d.id, revision: d.revision, canUndo: (d.undo_until ?? 0) > Date.now(), rel: relOf(d),
+    out = xs.map((d) => { const r = resultOf(d); const resolvedBy = d.resolved_by ?? (typeof r.decided_by === "string" ? r.decided_by : undefined); return { id: d.item_id ?? "", type: d.kind as Wait["type"], get q() { return d.question.kind === "key" ? decisionText(d.question) : (d.card?.title || decisionText(d.question)) }, choice: choiceLabel(d), tm: tm(d.resolved), at: d.resolved ?? 0, decision: d.id, revision: d.revision, canUndo: (d.undo_until ?? 0) > Date.now(), rel: relOf(d),
       resolvedBy,
       how: r.dismissed ? "dismissed" : ["expired", "superseded"].includes(d.status) ? "expired" : "chose",
       via: typeof r.via?.name === "string" ? r.via.name : undefined } satisfies Done })
@@ -1948,8 +1951,8 @@ export async function switchWorkspace(id: string) {
   try { await api.switchWs(id); setPageWorkspace(id); st.ready = false; emit(); resetTranscripts(); pendingNoticeReads.clear(); confirmedNoticeSeen = 0; st.noticeSeen = 0; st.hold = null; st.localNodeUpdating = undefined; resetViews(); updateChat({}); clearAllSpaceLive(); closeStream(); await loadReadSide(); connect(); location.hash = "#/"; toast(t("core:toast.switchedWorkspace", { name: st.workspace?.name ?? "" })); return st.ready && st.workspace?.id === id } catch (e) { fail(e); return false }
 }
 export async function newWorkspace(name: string, description: string, item_prefix?: string) { const w = await call(api.newWs({ name, description, item_prefix })); if (w) await switchWorkspace(w.id) }
-export async function newProject(p: { name: string; path: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string }) { const r = await shellCall(api.newProject(p), t("core:toast.projectAdded", { name: p.name })); return r?.id }
-export function patchProject(id: string, p: Partial<RProject>, msg = t("common:state.saved")) { void shellCall(api.patchProject(id, p), msg) }
+export async function newProject(p: Parameters<typeof api.newProject>[0]) { const r = await shellCall(api.newProject(p), t("core:toast.projectAdded", { name: p.name })); return r?.id }
+export function patchProject(id: string, p: Partial<RProject>, msg = t("common:state.saved")) { return shellCall(api.patchProject(id, p), msg) }
 
 /* ───────── tags ───────── */
 export const tag = (id: string) => st.tags.find((t) => t.id === id)

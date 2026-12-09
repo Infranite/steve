@@ -22,7 +22,7 @@ const PROMPT_RULES: &str = "\
 1. `title`（必填，单行）：一句话问主人要定什么，不超过 22 个中文字符（约 44 个半角字符），确保手机 390px 宽一行显示完（例：`把「修偶发测试」存成通用技能？`）。\n\
 2. `impact`（必填，单行）：一句话说明选了会怎样，不超过 60 个中文字符（例：`同意后，以后修偶发测试的 Bot 都按这 4 步做`）。\n\
 3. `body`（可选，Markdown）：只放做决定需要的事实和步骤，使用无序列表 `- `、编号步骤 `1. `、加粗关键词 `**...**`；单个自然段/条目不超过 160 字；不贴大段原话。\n\
-4. `options`（必填，2~5 个对象 `{\"id\":\"...\",\"label\":\"...\",\"effect\":\"...\",\"recommended\":bool}`）：禁止 `yes`/`no`/`ok`/`是`/`否` 等裸选项；`label` 必须说清动作（2~20 字），`effect` 必须写清后果（4~60 字），最多 1 个设 `recommended: true`。\n\
+4. `options`（必填，2~5 个对象 `{\"id\":\"...\",\"label\":\"...\",\"effect\":\"...\",\"recommended\":bool}`）：禁止把 `label` 写成 `yes`/`no`/`ok`/`是`/`否` 等裸词（若调用方指定了固定 `id` 如 `yes`/`no`，`id` 必须原样保留，不要改写 `id`）；`label` 必须说清动作（2~20 字），`effect` 必须写清后果（4~60 字），最多 1 个设 `recommended: true`。\n\
 5. `terms`（数组 `{\"term\":\"...\",\"plain\":\"...\"}`）：首次出现的内部名词（如 `SKILL.md`、`AGENTS.md`、`worktree`、`harness`、`MCP`、`ACP`、`PAT`）必须在 `terms` 用一句大白话解释清楚。\n\
 只输出一个 JSON 对象，不要包含额外解释文字。";
 
@@ -93,6 +93,8 @@ pub struct CardAuthorInput<'a> {
     pub initial_draft: Option<DecisionCard>,
     /// Deterministic structured fallback used when initial + rewrite attempts still violate the spec.
     pub fallback: TemplateCardInput,
+    /// When true, option IDs must match `fallback.options` as an exact set (no renamed, missing, or extra IDs).
+    pub lock_option_ids: bool,
 }
 
 fn extract_json_slice(raw: &str) -> Option<&str> {
@@ -115,7 +117,11 @@ pub fn parse_card_json(
             .into_iter()
             .enumerate()
             .map(|(idx, opt)| {
-                let id = match opt.id {
+                let id = match opt
+                    .id
+                    .map(|explicit| explicit.trim().to_owned())
+                    .filter(|explicit| !explicit.is_empty())
+                {
                     Some(explicit) => explicit,
                     None => default_option_ids
                         .get(idx)
@@ -159,6 +165,47 @@ fn record_violation_metrics(producer: &'static str, reason: &'static str) {
         "reason" => reason
     )
     .increment(1);
+}
+
+fn has_exact_option_ids(options: &[CardOption], required_ids: &[String]) -> bool {
+    options.len() == required_ids.len()
+        && required_ids
+            .iter()
+            .all(|req| options.iter().any(|opt| opt.id == *req))
+}
+
+fn validate_authored_card(
+    producer: &'static str,
+    card: &DecisionCard,
+    required_option_ids: Option<&[String]>,
+) -> Result<(), String> {
+    let mut feedback = String::new();
+    let mut failed = false;
+    if let Err(violations) = validate_card(card, ValidationProfile::ModelGenerated) {
+        failed = true;
+        for v in &violations {
+            record_violation_metrics(producer, v.code());
+        }
+        feedback = format_violations_for_rewrite(&violations);
+    }
+    if let Some(required) = required_option_ids
+        && !has_exact_option_ids(&card.options, required)
+    {
+        failed = true;
+        record_violation_metrics(producer, "invalid_option_ids");
+        let actual: Vec<&str> = card.options.iter().map(|o| o.id.as_str()).collect();
+        let line = format!(
+            "[invalid_option_ids] options must contain exact ids {:?} (got {:?}); keep fixed ids verbatim and write concrete action labels in `label`",
+            required, actual
+        );
+        if feedback.is_empty() {
+            feedback = format!("1. {line}");
+        } else {
+            let next_idx = feedback.lines().count() + 1;
+            feedback.push_str(&format!("\n{next_idx}. {line}"));
+        }
+    }
+    if failed { Err(feedback) } else { Ok(()) }
 }
 
 fn build_rewrite_prompt(
@@ -207,12 +254,16 @@ pub async fn author_or_fallback(
         input.sources
     };
 
+    let required_option_ids = input
+        .lock_option_ids
+        .then_some(default_option_ids.as_slice());
+
     let (mut previous_json, mut pending_feedback) = match input.initial_draft {
         Some(mut card) => {
             if card.sources.is_empty() {
                 card.sources = sources.clone();
             }
-            match validate_card(&card, ValidationProfile::ModelGenerated) {
+            match validate_authored_card(input.producer, &card, required_option_ids) {
                 Ok(()) => {
                     metrics::counter!(
                         "steve_decision_card_authoring_total",
@@ -227,12 +278,8 @@ pub async fn author_or_fallback(
                         outcome_code: "valid",
                     };
                 }
-                Err(violations) => {
-                    for v in &violations {
-                        record_violation_metrics(input.producer, v.code());
-                    }
+                Err(feedback) => {
                     let json = serde_json::to_string(&card).unwrap_or_default();
-                    let feedback = format_violations_for_rewrite(&violations);
                     (json, feedback)
                 }
             }
@@ -273,29 +320,28 @@ pub async fn author_or_fallback(
         match reply {
             Ok(out) => {
                 match parse_card_json(&out.text, &sources, &default_option_ids, allow_free_text) {
-                    Ok(card) => match validate_card(&card, ValidationProfile::ModelGenerated) {
-                        Ok(()) => {
-                            metrics::counter!(
-                                "steve_decision_card_authoring_total",
-                                "producer" => input.producer,
-                                "outcome" => "rewritten"
-                            )
-                            .increment(1);
-                            return CardAuthorOutcome {
-                                card,
-                                rewrite_attempts: attempt,
-                                fallback_used: false,
-                                outcome_code: "rewritten",
-                            };
-                        }
-                        Err(violations) => {
-                            for v in &violations {
-                                record_violation_metrics(input.producer, v.code());
+                    Ok(card) => {
+                        match validate_authored_card(input.producer, &card, required_option_ids) {
+                            Ok(()) => {
+                                metrics::counter!(
+                                    "steve_decision_card_authoring_total",
+                                    "producer" => input.producer,
+                                    "outcome" => "rewritten"
+                                )
+                                .increment(1);
+                                return CardAuthorOutcome {
+                                    card,
+                                    rewrite_attempts: attempt,
+                                    fallback_used: false,
+                                    outcome_code: "rewritten",
+                                };
                             }
-                            previous_json = out.text;
-                            pending_feedback = format_violations_for_rewrite(&violations);
+                            Err(feedback) => {
+                                previous_json = out.text;
+                                pending_feedback = feedback;
+                            }
                         }
-                    },
+                    }
                     Err(parse_err) => {
                         record_violation_metrics(input.producer, parse_err);
                         previous_json = out.text;
@@ -389,6 +435,7 @@ mod tests {
                 sources: vec![],
                 initial_draft: Some(valid.clone()),
                 fallback: sample_fallback(),
+                lock_option_ids: true,
             },
         )
         .await;
@@ -453,6 +500,7 @@ mod tests {
                 }],
                 initial_draft: Some(invalid),
                 fallback: sample_fallback(),
+                lock_option_ids: true,
             },
         )
         .await;
@@ -502,6 +550,7 @@ mod tests {
                 sources: vec![],
                 initial_draft: Some(invalid),
                 fallback: sample_fallback(),
+                lock_option_ids: true,
             },
         )
         .await;
@@ -515,5 +564,47 @@ mod tests {
             validate_card(&outcome.card, ValidationProfile::SystemBuilt),
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn falls_back_when_locked_option_ids_drift() {
+        let gw = FakeGateway::new();
+        for _ in 0..CARD_REWRITE_MAX_ATTEMPTS {
+            gw.reply(
+                r#"{
+                  "title": "把「修偶发测试」存成通用技能？",
+                  "impact": "同意后，以后修偶发测试的 Bot 都按这 3 步做",
+                  "body": "- **结论**：写入 SKILL.md 方便复用",
+                  "options": [
+                    {"id": "save_skill", "label": "存成技能", "effect": "写入通用技能，后续项目直接复用", "recommended": true},
+                    {"id": "skip", "label": "不用", "effect": "放弃建议，不写通用技能", "recommended": false}
+                  ],
+                  "terms": [
+                    {"term": "SKILL.md", "plain": "跨项目通用技能手册：以后同类任务都会先参考这里"}
+                  ]
+                }"#,
+            );
+        }
+        let mut drifted = build_template_card(&sample_fallback());
+        drifted.options[0].id = "save_skill".into();
+        drifted.options[1].id = "skip".into();
+        let outcome = author_or_fallback(
+            gw.as_ref(),
+            CardAuthorInput {
+                producer: "knowledge_proposal",
+                workspace_id: "default",
+                context_hint: "SKILL.md",
+                sources: vec![],
+                initial_draft: Some(drifted),
+                fallback: sample_fallback(),
+                lock_option_ids: true,
+            },
+        )
+        .await;
+        assert!(outcome.fallback_used);
+        let calls = gw.calls.lock().unwrap();
+        assert!(calls[0].1.contains("invalid_option_ids"));
+        let ids: Vec<&str> = outcome.card.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, vec!["yes", "no"]);
     }
 }

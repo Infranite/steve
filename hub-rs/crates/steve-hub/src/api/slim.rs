@@ -128,14 +128,19 @@ fn strip_decision_card_fences(card: &mut steve_types::DecisionCard, strip_body: 
         card.body = steve_core::strip_untrusted_fences(&card.body);
     }
     for opt in &mut card.options {
+        opt.id = steve_core::strip_untrusted_fences(&opt.id);
         opt.label = steve_core::strip_untrusted_fences(&opt.label);
         opt.effect = steve_core::strip_untrusted_fences(&opt.effect);
     }
     for term in &mut card.terms {
+        term.term = steve_core::strip_untrusted_fences(&term.term);
         term.plain = steve_core::strip_untrusted_fences(&term.plain);
     }
     for src in &mut card.sources {
         src.label = steve_core::strip_untrusted_fences(&src.label);
+        if let Some(href) = &mut src.href {
+            *href = steve_core::strip_untrusted_fences(href);
+        }
     }
 }
 
@@ -464,9 +469,21 @@ mod tests {
                 title: quote_untrusted("先给你方案"),
                 impact: quote_untrusted("影响"),
                 body: fenced.clone(),
-                sources: vec![],
-                options: vec![],
-                terms: vec![],
+                sources: vec![steve_types::CardSource {
+                    kind: steve_types::CardSourceKind::PullRequest,
+                    label: quote_untrusted("PR #7"),
+                    href: Some(quote_untrusted("https://example.com/pr/7")),
+                }],
+                options: vec![steve_types::CardOption {
+                    id: quote_untrusted("yes"),
+                    label: quote_untrusted("批准执行"),
+                    effect: quote_untrusted("立即执行方案"),
+                    recommended: true,
+                }],
+                terms: vec![steve_types::CardTerm {
+                    term: quote_untrusted("worktree"),
+                    plain: quote_untrusted("独立工作副本"),
+                }],
                 allow_free_text: false,
                 fallback_used: false,
             },
@@ -479,6 +496,19 @@ mod tests {
         assert_eq!(view.card.title, "先给你方案");
         assert_eq!(view.card.impact, "影响");
         assert_eq!(view.card.body, "处理：{\"repo\":\"acme/widget\"}");
+        assert_eq!(view.card.options[0].id, "yes");
+        assert_eq!(view.card.options[0].label, "批准执行");
+        assert_eq!(view.card.options[0].effect, "立即执行方案");
+        assert_eq!(view.card.terms[0].term, "worktree");
+        assert_eq!(view.card.terms[0].plain, "独立工作副本");
+        assert_eq!(view.card.sources[0].label, "PR #7");
+        assert_eq!(
+            view.card.sources[0].href.as_deref(),
+            Some("https://example.com/pr/7")
+        );
+        let card_json = serde_json::to_string(&view.card).unwrap();
+        assert!(!card_json.contains(UNTRUSTED_OPEN), "{card_json}");
+        assert!(!card_json.contains(UNTRUSTED_CLOSE), "{card_json}");
         assert_eq!(
             view.question,
             Said::Raw {

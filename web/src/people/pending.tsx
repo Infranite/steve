@@ -314,7 +314,7 @@ export function PeopleDecisionBody({ w, busy, act: choose }: { w: Wait; busy: bo
     : w.draft
   const noId = merge ? "not_same" : "no", yesId = merge ? "merge" : "yes"
   const noOpt = cardOptionById(w.card, noId), yesOpt = cardOptionById(w.card, yesId)
-  const useCardLabel = !w.prompt || !w.card?.fallback_used
+  const useCardLabel = !w.prompt
   return <>
     <CardContent className="flex flex-col gap-2 pb-4">
       {line && <div className="type-footnote text-muted-foreground">{line}</div>}

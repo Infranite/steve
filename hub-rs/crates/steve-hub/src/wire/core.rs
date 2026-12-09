@@ -2276,6 +2276,23 @@ impl CoreDomain {
                 .map_err(cerr)?,
         )
     }
+    pub async fn thread_route_action(
+        &self,
+        ws: &str,
+        msg_id: &str,
+        item_id: &str,
+        action: steve_types::ThreadRouteAction,
+        by: &str,
+    ) -> BResult<steve_types::ThreadRouteActionResponse> {
+        let (c, ws, msg_id, item_id, by) = (
+            self.core.clone(),
+            ws.to_string(),
+            msg_id.to_string(),
+            item_id.to_string(),
+            by.to_string(),
+        );
+        blocking(move || c.thread_route_action(&ws, &msg_id, &item_id, action, Some(&by))).await
+    }
     pub async fn offer(
         &self,
         ws: &str,
@@ -2529,13 +2546,55 @@ impl CoreDomain {
 
 // ── steve-mcp backend ──
 
+/// Bounded per-`(session_id, producer)` rewrite-retry tracker that evicts the oldest entry
+/// instead of clearing all active sessions once [`CARD_RETRY_TRACKER_MAX_ENTRIES`] is reached.
+#[derive(Default)]
+pub struct CardRetryTracker {
+    next_seq: u64,
+    entries: HashMap<(String, &'static str), (u64, usize)>,
+}
+
+impl CardRetryTracker {
+    fn clear_key(&mut self, session_id: &str, producer: &'static str) -> usize {
+        self.entries
+            .remove(&(session_id.to_owned(), producer))
+            .map_or(0, |(_, count)| count)
+    }
+
+    fn record_failure(&mut self, session_id: &str, producer: &'static str) -> Option<usize> {
+        let key = (session_id.to_owned(), producer);
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= CARD_RETRY_TRACKER_MAX_ENTRIES
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        let entry = self.entries.entry(key).or_insert((seq, 0));
+        entry.0 = seq;
+        entry.1 += 1;
+        let count = entry.1;
+        if count > steve_types::CARD_REWRITE_MAX_ATTEMPTS {
+            self.entries.remove(&(session_id.to_owned(), producer));
+            None
+        } else {
+            Some(count)
+        }
+    }
+}
+
 pub struct CoreMcp {
     pub store: Store,
     pub core: Core,
     pub home: PathBuf,
     pub public_url: String,
     pub workspaces: Arc<super::workspaces::Workspaces>,
-    pub card_retries: Arc<Mutex<HashMap<(String, &'static str), usize>>>,
+    pub card_retries: Arc<Mutex<CardRetryTracker>>,
 }
 
 /// Upper bound on tracked `(session_id, producer)` rewrite-retry counters so abandoned sessions
@@ -2562,7 +2621,7 @@ fn session_card_sources(s: &steve_store::Session) -> Vec<steve_types::CardSource
 }
 
 fn validate_card_with_retries(
-    card_retries: &Mutex<HashMap<(String, &'static str), usize>>,
+    card_retries: &Mutex<CardRetryTracker>,
     session_id: &str,
     producer: &'static str,
     tool_name: &'static str,
@@ -2573,8 +2632,7 @@ fn validate_card_with_retries(
             let prev = card_retries
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&(session_id.to_owned(), producer))
-                .unwrap_or(0);
+                .clear_key(session_id, producer);
             let outcome = if prev > 0 { "rewritten" } else { "valid" };
             metrics::counter!(
                 "steve_decision_card_authoring_total",
@@ -2593,21 +2651,10 @@ fn validate_card_with_retries(
                 )
                 .increment(1);
             }
-            let attempt = {
-                let mut map = card_retries.lock().unwrap_or_else(|e| e.into_inner());
-                let key = (session_id.to_owned(), producer);
-                if !map.contains_key(&key) && map.len() >= CARD_RETRY_TRACKER_MAX_ENTRIES {
-                    map.clear();
-                }
-                let count = map.entry(key).or_insert(0);
-                *count += 1;
-                if *count > steve_types::CARD_REWRITE_MAX_ATTEMPTS {
-                    map.remove(&(session_id.to_owned(), producer));
-                    None
-                } else {
-                    Some(*count)
-                }
-            };
+            let attempt = card_retries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_failure(session_id, producer);
             if let Some(attempt) = attempt {
                 let attempt_label: &'static str = match attempt {
                     1 => "1",
@@ -3567,8 +3614,7 @@ mod routed_tests {
 
     #[test]
     fn mcp_card_validation_rejects_up_to_limit_then_falls_back_to_template() {
-        let retries: super::Mutex<super::HashMap<(String, &'static str), usize>> =
-            Default::default();
+        let retries: super::Mutex<super::CardRetryTracker> = Default::default();
         let bad_ask = || steve_types::DecisionCard {
             title: "这是一条明显超过了二十二个字符显示宽度的提问标题导致手机一屏幕根本放不下？"
                 .into(),
@@ -3620,5 +3666,28 @@ mod routed_tests {
             steve_types::validate_card(&fallback, steve_types::ValidationProfile::SystemBuilt),
             Ok(())
         );
+    }
+
+    #[test]
+    fn mcp_card_validation_evicts_oldest_retry_entry_at_capacity() {
+        let mut tracker = super::CardRetryTracker::default();
+        for idx in 0..super::CARD_RETRY_TRACKER_MAX_ENTRIES {
+            assert_eq!(
+                tracker.record_failure(&format!("ses_{idx}"), "mcp_ask"),
+                Some(1)
+            );
+        }
+        assert_eq!(tracker.entries.len(), super::CARD_RETRY_TRACKER_MAX_ENTRIES);
+        // Inserting one more session evicts only the oldest entry (`ses_0`), keeping active sessions.
+        assert_eq!(tracker.record_failure("ses_overflow", "mcp_ask"), Some(1));
+        assert_eq!(tracker.entries.len(), super::CARD_RETRY_TRACKER_MAX_ENTRIES);
+        assert!(!tracker.entries.contains_key(&("ses_0".into(), "mcp_ask")));
+        assert!(tracker.entries.contains_key(&("ses_1".into(), "mcp_ask")));
+        assert!(
+            tracker
+                .entries
+                .contains_key(&("ses_overflow".into(), "mcp_ask"))
+        );
+        assert_eq!(tracker.record_failure("ses_1", "mcp_ask"), Some(2));
     }
 }

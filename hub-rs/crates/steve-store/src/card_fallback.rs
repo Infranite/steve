@@ -154,7 +154,7 @@ fn prompt_title_and_impact(prompt: &DecisionPrompt) -> (String, String, String) 
             ..
         } => (
             format!("分支 {branch} 有未推送提交，怎么处理？"),
-            "选择后将决定推送远端、继续补充改动还是丢弃未推送提交".into(),
+            "选择后将决定推送分支开 PR 还是丢弃未推送提交".into(),
             format!(
                 "- **分支**：`{branch}`\n- **未推送提交**：{unpushed_commits} 个\n- **改动文件**：{files_changed} 个"
             ),
@@ -230,12 +230,12 @@ fn default_impact(kind: &str, subject_type: &str) -> &'static str {
         ("propose", "gh_ci_rerun") => "同意后将重新触发失败的 GitHub CI 任务",
         ("propose", "project_node_binding_proposal") => "同意后将把该项目绑定到指定执行节点",
         ("propose", _) => "同意后将立即按这个方案新建或启动后续执行",
-        ("confirm", "change_request") => "选择后将重试评审合并流水线或关闭当前变更请求跟踪",
+        (_, "change_request") => "选择后将人工接管、重试评审合并流水线或关闭当前变更请求跟踪",
         ("confirm", "agents_proposal") => "同意后，后续匹配范围内的助手都会按这条经验或规范工作",
         ("confirm", "mem") => "同意后，这条记忆会写入长期知识档案并在后续对话生效",
         ("confirm", _) => "确认后将正式保存或生效这条记录",
-        ("ask", "unpushed_commits") => "选择后将决定推送未提交改动、继续修改还是丢弃提交",
-        ("ask", "project_node_access_alert") => "选择后将决定更新节点目录访问权限或暂缓执行",
+        ("ask", "unpushed_commits") => "选择后将决定推送分支开 PR 还是丢弃未推送提交",
+        ("ask", "project_node_access_alert") => "选择后将决定重新验证节点目录访问或解绑该节点",
         ("ask", "health_alert") => "选择后将决定恢复处理或暂时忽略该巡检告警",
         ("fail", "connection") => "选择后将重新授权恢复同步，或暂停接收该账号的新消息",
         ("fail", _) => "选择后将按你的指令重试恢复、人工接手或结束当前等待",
@@ -243,7 +243,13 @@ fn default_impact(kind: &str, subject_type: &str) -> &'static str {
     }
 }
 
-fn describe_option(kind: &str, subject_type: &str, raw: &str, idx: usize) -> CardOption {
+fn describe_option(
+    kind: &str,
+    subject_type: &str,
+    question_template: Option<&DecisionPrompt>,
+    raw: &str,
+    idx: usize,
+) -> CardOption {
     // tool_call carries `<id>|<label>|<kind>`
     if subject_type == "tool_call" && raw.contains('|') {
         let parts: Vec<&str> = raw.splitn(3, '|').collect();
@@ -371,17 +377,65 @@ fn describe_option(kind: &str, subject_type: &str, raw: &str, idx: usize) -> Car
             ("批准创建 Issue", "允许在 GitHub 上发布这个 Issue", true)
         }
         ("approve", "gh_issue_open", "no") => ("暂不创建", "取消发布这个 Issue", false),
+        (_, "project_node_binding_proposal", "confirm") => {
+            ("验证并绑定", "验证节点可访问该目录并启用项目绑定", true)
+        }
+        (_, "project_node_binding_proposal", "reject") => {
+            ("拒绝绑定", "拒绝这次节点绑定提议，保持当前配置", false)
+        }
+        (_, "project_node_access_alert", "recheck") => {
+            ("重新验证", "立即重新检查节点对该项目目录的访问权限", true)
+        }
+        (_, "project_node_access_alert", "unbind") => {
+            ("解绑节点", "解除该项目与当前失效节点的绑定关系", false)
+        }
+        (_, "change_request", "take_over") => {
+            ("人工接管", "暂停自动流水线，由你亲自接手处理该 PR", true)
+        }
         (_, "change_request", "retry") => ("重试流水线", "重新执行当前 PR 评审与合并检查", true),
         (_, "change_request", "close") => ("关闭跟踪", "停止自动评审与合并跟踪", false),
         (_, "item_proposal", "create") => ("创建事项", "按提议摘要新建独立事项并跟进", true),
         (_, "item_proposal", "dismiss") => ("暂不需要", "忽略这条提议，不新建事项", false),
+        (_, "item_proposal", other) => {
+            let extra_label = match question_template {
+                Some(DecisionPrompt::ItemProposal(prop)) => prop
+                    .extra_options
+                    .iter()
+                    .find(|opt| opt.id == other)
+                    .map(|opt| opt.label.trim())
+                    .filter(|label| {
+                        label.chars().count() >= steve_types::CARD_OPTION_LABEL_MIN_CHARS
+                            && !steve_types::is_bare_option_label(label)
+                    }),
+                _ => None,
+            };
+            let label = extra_label.unwrap_or_else(|| {
+                let trimmed = other.trim();
+                if trimmed.chars().count() < steve_types::CARD_OPTION_LABEL_MIN_CHARS
+                    || steve_types::is_bare_option_label(trimmed)
+                {
+                    "按此方式继续"
+                } else {
+                    trimmed
+                }
+            });
+            return CardOption {
+                id: raw.to_owned(),
+                label: clip_display_chars(label, steve_types::CARD_OPTION_LABEL_MAX_CHARS),
+                effect: "按这项补充操作处理当前事项提议".into(),
+                recommended: false,
+            };
+        }
         (_, "goal_proposal", "accept") => ("采纳目标", "正式创建这条 Steve 目标并开始跟进", true),
         (_, "goal_proposal", "dismiss") => ("暂不需要", "忽略这条目标提议，不加入目标列表", false),
         (_, "gh_ci_rerun", "yes") => ("重跑失败任务", "在 GitHub 上重新运行失败的 CI 任务", true),
         (_, "gh_ci_rerun", "no") => ("暂不重跑", "忽略此次失败，不触发重跑", false),
-        (_, "unpushed_commits", "push") => ("推送提交", "将本地未推送提交推送到远端分支", true),
+        (_, "unpushed_commits", "open_pr") => (
+            "推送并开 PR",
+            "将本地未推送提交推送到远端并创建拉取请求",
+            true,
+        ),
         (_, "unpushed_commits", "discard") => ("丢弃提交", "放弃未推送的本地提交并继续收尾", false),
-        (_, "unpushed_commits", "continue") => ("继续处理", "保持当前分支提交并继续修改", false),
         ("approve", "gh_comment", "yes") => {
             ("批准发布评论", "在 GitHub 上公开这条分析或回复评论", true)
         }
@@ -506,7 +560,6 @@ fn draft_is_opaque_metadata(
         "gh_ci_rerun"
             | "gh_pr_merge"
             | "item_proposal"
-            | "change_request"
             | "unpushed_commits"
             | "project_node_access_alert"
             | "project_node_binding_proposal"
@@ -578,20 +631,26 @@ pub fn synthesize_card(
     let card_options: Vec<CardOption> = if options.is_empty() {
         match kind {
             "approve" => vec![
-                describe_option(kind, subject_type, "yes", 0),
-                describe_option(kind, subject_type, "no", 1),
+                describe_option(kind, subject_type, question_template, "yes", 0),
+                describe_option(kind, subject_type, question_template, "no", 1),
             ],
             "accept" => vec![
-                describe_option(kind, subject_type, "pass", 0),
-                describe_option(kind, subject_type, "rework", 1),
+                describe_option(kind, subject_type, question_template, "pass", 0),
+                describe_option(kind, subject_type, question_template, "rework", 1),
             ],
-            _ => vec![describe_option(kind, subject_type, "confirm", 0)],
+            _ => vec![describe_option(
+                kind,
+                subject_type,
+                question_template,
+                "confirm",
+                0,
+            )],
         }
     } else {
         options
             .iter()
             .enumerate()
-            .map(|(idx, opt)| describe_option(kind, subject_type, opt, idx))
+            .map(|(idx, opt)| describe_option(kind, subject_type, question_template, opt, idx))
             .collect()
     };
 
@@ -759,5 +818,135 @@ mod tests {
         assert!(card.terms.iter().any(|t| t.term.contains("SKILL.md")));
         assert!(!card.sources.is_empty());
         assert_eq!(card.options[0].label, "写入规范");
+    }
+
+    #[test]
+    fn maps_domain_option_labels_and_preserves_change_request_draft() {
+        let binding = synthesize_card(
+            "propose",
+            "project_node_binding_proposal",
+            "bind_1",
+            None,
+            None,
+            "将 steve 绑定到 mac-mini？",
+            None,
+            "",
+            &["confirm".into(), "reject".into()],
+            false,
+        );
+        assert_eq!(binding.options[0].label, "验证并绑定");
+        assert_eq!(binding.options[1].label, "拒绝绑定");
+        assert_ne!(binding.options[0].label, binding.options[1].label);
+        assert_eq!(
+            validate_card(&binding, ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+
+        let access = synthesize_card(
+            "ask",
+            "project_node_access_alert",
+            "acc_1",
+            None,
+            None,
+            "节点无法访问目录",
+            None,
+            "",
+            &["recheck".into(), "unbind".into()],
+            false,
+        );
+        assert_eq!(access.options[0].label, "重新验证");
+        assert_eq!(access.options[1].label, "解绑节点");
+        assert_eq!(
+            validate_card(&access, ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+
+        let unpushed = synthesize_card(
+            "ask",
+            "unpushed_commits",
+            "ST-9",
+            Some("ST-9"),
+            None,
+            "分支有未推送提交",
+            None,
+            "",
+            &["open_pr".into(), "discard".into()],
+            false,
+        );
+        assert_eq!(unpushed.options[0].label, "推送并开 PR");
+        assert_eq!(unpushed.options[1].label, "丢弃提交");
+        assert_eq!(
+            validate_card(&unpushed, ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+
+        let escalation = synthesize_card(
+            "ask",
+            "change_request",
+            "cr_1:rework_limit:abc1234",
+            Some("ST-10"),
+            None,
+            "PR #42 返工已达到上限",
+            None,
+            "- **失败原因**：集成测试在第 3 轮仍报连接拒绝",
+            &["take_over".into(), "retry".into(), "close".into()],
+            false,
+        );
+        assert_eq!(escalation.options[0].label, "人工接管");
+        assert_eq!(escalation.options[1].label, "重试流水线");
+        assert_eq!(escalation.options[2].label, "关闭跟踪");
+        assert!(escalation.impact.contains("人工接管"));
+        assert!(escalation.body.contains("集成测试在第 3 轮仍报连接拒绝"));
+        assert_eq!(
+            validate_card(&escalation, ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+
+        let prompt = DecisionPrompt::ItemProposal(Box::new(steve_types::ItemProposalPrompt {
+            path: steve_types::ItemIntakePath::GithubTemplate,
+            source_ref: steve_types::SourceRef::GithubRepo {
+                connection_id: "conn_1".into(),
+                repo_id: "repo_1".into(),
+                repo_full_name: "acme/repo".into(),
+                event_type: "check_suite".into(),
+            },
+            source_label: "GitHub".into(),
+            sender_name: None,
+            space_id: None,
+            title: "修复 CI 失败".into(),
+            summary: "单测超时".into(),
+            link_host: None,
+            recent: vec![],
+            total_count: 1,
+            first_at: 1,
+            last_at: 1,
+            tier_decide: true,
+            extra_options: vec![steve_types::SourceDecisionOption {
+                id: "rerun_only".into(),
+                label: "仅重跑失败任务".into(),
+                creates_item: false,
+                supersedes_scope: false,
+                requires_owner: false,
+            }],
+            ci_failure: None,
+        }));
+        let proposal = synthesize_card(
+            "propose",
+            "item_proposal",
+            "ip_1",
+            None,
+            None,
+            "创建事项",
+            Some(&prompt),
+            "{\"opaque\":true}",
+            &["create".into(), "dismiss".into(), "rerun_only".into()],
+            false,
+        );
+        assert_eq!(proposal.options[2].label, "仅重跑失败任务");
+        assert!(!proposal.body.contains("opaque"));
+        assert_eq!(
+            validate_card(&proposal, ValidationProfile::SystemBuilt),
+            Ok(())
+        );
     }
 }

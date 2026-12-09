@@ -5,6 +5,7 @@ import { useState, type ReactNode } from "react"
 import { ExternalLinkIcon, Link2Icon } from "lucide-react"
 import { cn } from "cn"
 import {
+  classifyCardHref,
   needsCardBodyFold,
   optionEffectRows,
   previewFoldedBody,
@@ -21,21 +22,20 @@ export { displayChars, needsCardBodyFold, previewFoldedBody } from "@/card-forma
 
 function SourceChip({ s }: { s: CardSource }) {
   const prefix = sourceBadgePrefix(s.kind)
-  const href = s.href?.trim()
-  const external = !!href && (href.startsWith("https://") || href.startsWith("http://"))
+  const link = classifyCardHref(s.href)
   const baseCls =
     "inline-flex min-w-0 max-w-full items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 type-footnote text-muted-foreground transition-colors"
-  if (!href) {
+  if (!link) {
     return (
       <span className={baseCls} data-card-source={s.kind} title={`${prefix}: ${s.label}`}>
         <span className="truncate">{s.label}</span>
       </span>
     )
   }
-  if (external) {
+  if (link.kind === "external") {
     return (
       <a
-        href={href}
+        href={link.href}
         target="_blank"
         rel="noopener noreferrer"
         className={cn(baseCls, "hover:bg-muted hover:text-foreground hover:underline")}
@@ -48,10 +48,10 @@ function SourceChip({ s }: { s: CardSource }) {
   }
   return (
     <a
-      href={href}
+      href={link.href}
       onClick={(e) => {
         e.preventDefault()
-        go(href)
+        go(link.href)
       }}
       className={cn(baseCls, "hover:bg-muted hover:text-foreground hover:underline")}
       data-card-source={s.kind}
@@ -156,8 +156,8 @@ export function StructuredCardBody({
           className="flex flex-col gap-1 rounded-lg border border-border/50 bg-muted/30 px-2.5 py-1.5 type-footnote"
           data-card-terms
         >
-          {card.terms.map((item) => (
-            <div key={item.term} className="min-w-0 break-words leading-snug" data-card-term={item.term}>
+          {card.terms.map((item, idx) => (
+            <div key={`${item.term}:${idx}`} className="min-w-0 break-words leading-snug" data-card-term={item.term}>
               <span className="font-mono font-medium text-foreground">{item.term}</span>
               <span className="text-muted-foreground">
                 {t("core:card.pairSeparator")}

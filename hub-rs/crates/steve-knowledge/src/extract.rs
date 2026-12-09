@@ -340,7 +340,7 @@ pub fn prompt(label: &str, text: &str, similar: &[Similar], names: &Names, task:
         2. decision (scope = project|organization|person): key architectural, product, or business decision AND its rationale (`why` required, `when` optional; `basis = explicit` when directly decided by the owner). Example: \"Project Atlas stores memory prose in plain Markdown files instead of SQLite blobs so the owner can inspect and edit directly\".\n\
         3. fact (scope = person|organization|project): durable role, ownership, relationship, or background context about a person, organization, or project (`why` required, `when` optional; `basis = explicit` when stated by the owner). Example: \"Sarah Chen leads platform procurement at Acme\".\n\
         4. agents_proposal (scope = codebase) / skill_proposal (scope = skill): repository-specific engineering constraint for a `project(git)` in Known Names (routed to AGENTS.md Propose), or cross-repo reusable Bot methodology (routed to SKILL.md Propose). Both MUST include a structured `card` object.{event_line}\n\n\
-        For every `agents_proposal` or `skill_proposal`, `card` MUST obey:\n{card_rules}\n\n\
+        For every `agents_proposal` or `skill_proposal`, `card.options` MUST contain exactly 2 items with fixed `id` values \"yes\" (accept/save) and \"no\" (dismiss/skip) — never rename `id`, and put concrete action wording (not bare yes/no) in `label`. `card` MUST also obey:\n{card_rules}\n\n\
         Known Names (prefer exact name or id in `about`; for a fact, decision, or event about the owner themselves set `about` to [\"me\"]; for a person, organization, or project explicitly named in Source text that is not yet listed below, put its exact name from Source text in `about` so it can be filed as an unresolved entity; `codebase` proposals still require an existing `project(git)`):\n{names}\n\n\
         Existing active/buffered memories (set `dup_of` if duplicate, `conflicts` if replacing):\n{similar}\n\n\
         Source text:\n<<<\n{text}\n>>>\n\n\
@@ -930,11 +930,15 @@ fn draft_to_unvalidated_card(draft: DecisionCardDraft) -> DecisionCard {
             .into_iter()
             .enumerate()
             .map(|(idx, opt)| CardOption {
-                id: opt.id.unwrap_or_else(|| match idx {
-                    0 => "yes".into(),
-                    1 => "no".into(),
-                    _ => format!("opt_{idx}"),
-                }),
+                id: opt
+                    .id
+                    .map(|explicit| explicit.trim().to_owned())
+                    .filter(|explicit| !explicit.is_empty())
+                    .unwrap_or_else(|| match idx {
+                        0 => "yes".into(),
+                        1 => "no".into(),
+                        _ => format!("opt_{idx}"),
+                    }),
                 label: opt.label,
                 effect: opt.effect,
                 recommended: opt.recommended,
@@ -1492,6 +1496,7 @@ pub(crate) async fn prepare(
                     sources,
                     initial_draft: prop.card.take(),
                     fallback,
+                    lock_option_ids: true,
                 },
             )
             .await;

@@ -124,7 +124,8 @@ pub fn proposal_sources(
             ),
             OriginKind::Mail => (
                 CardSourceKind::Mail,
-                (!o.id.trim().is_empty()).then(|| format!("#/mail/t/{}", o.id.trim())),
+                (!o.id.trim().is_empty())
+                    .then(|| steve_types::routes::mail_thread_href(o.id.trim())),
             ),
             OriginKind::Space => (
                 CardSourceKind::Chat,
@@ -248,6 +249,12 @@ pub fn fallback_template_for_proposal(
     }
 }
 
+fn has_exact_proposal_option_ids(options: &[CardOption]) -> bool {
+    options.len() == 2
+        && options.iter().any(|opt| opt.id == "yes")
+        && options.iter().any(|opt| opt.id == "no")
+}
+
 /// Persists a project `AGENTS.md` or cross-repo `SKILL.md` proposal and opens its `confirm` decision.
 pub fn propose_in(tx: &mut W<'_>, o: &Origin, p: &NewProposal) -> ApiResult<ProjectProposal> {
     let evidence = cut(&p.evidence, EVIDENCE_MAX);
@@ -289,6 +296,10 @@ pub fn propose_in(tx: &mut W<'_>, o: &Origin, p: &NewProposal) -> ApiResult<Proj
             let mut c = authored.clone();
             if c.sources.is_empty() {
                 c.sources = fallback.sources.clone();
+            }
+            if !has_exact_proposal_option_ids(&c.options) {
+                c.options = fallback.options.clone();
+                c.fallback_used = true;
             }
             attach_missing_terms(&mut c);
             if validate_card(&c, ValidationProfile::SystemBuilt).is_ok() {
@@ -478,4 +489,110 @@ pub fn resolve_one(m: &Modules, who: &Caller, id: &str, choice: &str) -> ApiResu
             .ok_or_else(|| ApiError::not_found(NOUN))?;
         proposal_out(c, &row)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proposal_option_id_guard_requires_exact_yes_and_no_set() {
+        let opt = |id: &str| CardOption {
+            id: id.into(),
+            label: "存成技能".into(),
+            effect: "写入通用技能目录".into(),
+            recommended: false,
+        };
+        assert!(has_exact_proposal_option_ids(&[opt("yes"), opt("no")]));
+        assert!(has_exact_proposal_option_ids(&[opt("no"), opt("yes")]));
+        assert!(!has_exact_proposal_option_ids(&[
+            opt("save_skill"),
+            opt("skip")
+        ]));
+        assert!(!has_exact_proposal_option_ids(&[opt("yes"), opt("yes")]));
+        assert!(!has_exact_proposal_option_ids(&[
+            opt("yes"),
+            opt("no"),
+            opt("later")
+        ]));
+    }
+
+    #[test]
+    fn propose_in_replaces_drifted_option_ids_with_answerable_yes_no() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = steve_store::Store::open(
+            dir.path().join("proposals.sqlite3"),
+            steve_store::NoPublisher,
+        )
+        .unwrap();
+        let origin = Origin {
+            ws: "default".into(),
+            kind: OriginKind::Item,
+            id: "ST-746".into(),
+            label: "ST-746 提议测试".into(),
+            writer: "steve".into(),
+            user: "owner".into(),
+            default_level: steve_store::base::Level::Reasoning,
+            item_id: Some("ST-746".into()),
+            session_id: None,
+            origin_class: steve_store::knowledge::OriginClass::OwnerExplicit,
+            source_tier: steve_store::knowledge::SourceTrustTier::Tier1Owner,
+        };
+        let drifted_card = DecisionCard {
+            title: "把这条方法存成技能？".into(),
+            impact: "同意后，以后同类任务都复用这套排查流程。".into(),
+            body: "- **步骤**：先复现再修根因".into(),
+            sources: vec![],
+            options: vec![
+                CardOption {
+                    id: "skip".into(),
+                    label: "暂不保存".into(),
+                    effect: "放弃这次技能建议".into(),
+                    recommended: false,
+                },
+                CardOption {
+                    id: "save_skill".into(),
+                    label: "存成通用技能".into(),
+                    effect: "写入 SKILL.md 供后续复用".into(),
+                    recommended: true,
+                },
+            ],
+            terms: vec![],
+            allow_free_text: false,
+            fallback_used: false,
+        };
+        let proposal = NewProposal {
+            project_id: None,
+            kind: KIND_SKILL_MD.into(),
+            target_path: "SKILL.md".into(),
+            text: "先复现再修根因".into(),
+            reason: "减少误改".into(),
+            evidence: "复现后一次修通".into(),
+            card: Some(drifted_card),
+        };
+        let (row, decision) = store
+            .write(|tx| {
+                if steve_store::Workspaces(tx).name("default")?.is_none() {
+                    steve_store::Workspaces(tx).insert("default", "Default", 1)?;
+                }
+                let row = propose_in(tx, &origin, &proposal)?;
+                let dec = DecisionRows(tx)
+                    .get(row.decision_id.as_deref().unwrap())?
+                    .unwrap();
+                Ok::<_, ApiError>((row, dec))
+            })
+            .unwrap();
+        assert_eq!(decision.options, vec!["yes", "no"]);
+        let card = decision.card.expect("stored card");
+        assert!(card.fallback_used);
+        let ids: Vec<&str> = card.options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, vec!["yes", "no"]);
+        // Verify option labels were reset from fallback (never inverted from reversed model output).
+        assert_ne!(card.options[0].label, "暂不保存");
+        assert!(
+            store
+                .write(|tx| answer(tx, "default", "owner", &row.id, "yes"))
+                .is_ok()
+        );
+    }
 }

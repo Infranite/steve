@@ -284,7 +284,7 @@ function QuestionMarkdown({ text }: { text: string }) {
 export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", showItem = true): Mapped | null {
   const act = (c: string, text?: string) => void decide(i.id, c, text, w.decision)
   const opt = (id: string, title: string, attrs?: Record<string, string | undefined>): DecisionOption => ({ id, title, attrs })
-  const useCardLabel = !w.prompt || !w.card?.fallback_used
+  const useCardLabel = !w.prompt
   const cardOpt = (id: string, fallbackTitle: string, attrs?: Record<string, string | undefined>): DecisionOption => {
     const matched = cardOptionById(w.card, id)
     return {
@@ -320,7 +320,7 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
       ...(always ? [cardOpt(always.id, tr("core:card.allowAlways"))] : []),
       cardOpt("deny", tr("core:card.deny")),
     ]
-    return { d: { ...base, question: w.card?.title || tr("core:card.allowTool"), detail: <Detail w={w} hideBody extra={<PermissionDetails title={permissionCommand(w.q)} input={w.draft} />} />, options: rows, own: false }, answer: (a) => typeof a === "object" && a.option && act(a.option) }
+    return { d: { ...base, question: w.card?.title || tr("core:card.allowTool"), detail: <Detail w={w} hideBody extra={<PermissionDetails title={permissionCommand(w.rawQ ?? w.q)} input={w.draft} />} />, options: rows, own: false }, answer: (a) => typeof a === "object" && a.option && act(a.option) }
   }
   if (channelAnswer(w) && w.type !== "approve") return {
     d: { ...base, detail: <Detail w={w} extra={<ChannelResult w={w} />} />, options: [], own: false }, answer: () => {},
@@ -328,7 +328,7 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
   if (w.type === "accept") {
     const rows = [cardOpt("pass", tr("core:card.pass"), { "data-pass": "" })]
     return {
-      d: { ...base, options: rows, own: { placeholder: tr("core:card.reworkPlaceholder", { bot: botName(i.b) }), send: tr("core:card.sendRework"), attrs: { "data-rework": "" } } },
+      d: { ...base, options: rows, own: { placeholder: tr("core:card.reworkPlaceholder", { bot: botName(i.b || w.by) || "Bot" }), send: tr("core:card.sendRework"), attrs: { "data-rework": "" } } },
       answer: (a) => pick(a, { pass: () => act("pass") }, (x) => act("rework", x)),
     }
   }
@@ -353,7 +353,7 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
     ]
     /* rejecting is the field: its button sends with or without a reason */
     return {
-      d: { ...base, options: rows, own: { placeholder: tr("core:card.rejectPlaceholder"), send: cardOptionById(w.card, "no")?.label || tr("core:card.reject"), required: false, attrs: { "data-reject-reason": "" }, sendAttrs: { "data-reject": "" } } },
+      d: { ...base, options: rows, own: { placeholder: tr("core:card.rejectPlaceholder"), send: (useCardLabel && cardOptionById(w.card, "no")?.label) || tr("core:card.reject"), required: false, attrs: { "data-reject-reason": "" }, sendAttrs: { "data-reject": "" } } },
       answer: (a) => pick(a, { yes: () => act("yes"), rewrite: () => act("rewrite") }, (x) => act("no", x || undefined)),
     }
   }
@@ -445,7 +445,7 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
         ? tr("core:card.retrySession")
         : FAIL_CHOICE[o]
     return {
-      d: { ...base, options: ordered.map((o) => cardOpt(o, labelFor(o), { "data-fail": o })), own: go ? { placeholder: tr("core:card.nextPlaceholder"), send: cardOptionById(w.card, "continue")?.label || FAIL_CHOICE.continue, required: false, attrs: { "data-fail-note": "" }, sendAttrs: { "data-fail": "continue" } } : false },
+      d: { ...base, options: ordered.map((o) => cardOpt(o, labelFor(o), { "data-fail": o })), own: go ? { placeholder: tr("core:card.nextPlaceholder"), send: (useCardLabel && cardOptionById(w.card, "continue")?.label) || FAIL_CHOICE.continue, required: false, attrs: { "data-fail-note": "" }, sendAttrs: { "data-fail": "continue" } } : false },
       answer: (a) => { if (typeof a !== "object") return; if (a.option) act(a.option); else if (go) act("continue", a.text) },
     }
   }
@@ -466,16 +466,17 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
      * button; an option that sends your words as they are (按原文发) takes what you typed along. The card's first line
      * is its question; the lines under it (why you, the conversation) and the candidate draft are its detail */
     const words = (WORDS_OPTIONS[w.subject] ?? []).find((o) => w.options.includes(o)), withWords = WITH_WORDS[w.subject] ?? []
-    const [head, ...rest] = w.q.split("\n")
+    const rawQ = w.rawQ ?? w.q
+    const [head, ...rest] = rawQ.split("\n")
     const channel = w.subject === "chan_message"
     const draftLabel = w.subject === "unpushed_commits" ? tr("core:card.unpushedChangesLabel") : tr("core:card.candidateDraft")
     const ownPlaceholder = w.subject === "unpushed_commits" ? tr("core:card.unpushedDiscardPlaceholder") : tr("core:card.instructPlaceholder")
-    const detail = <Detail w={{ ...w, draft: undefined }} hideBody={channel} ownChannelLinks={channel} extra={channel ? <HandoffPreview key={w.decision} question={w.q} draft={w.draft} subjectId={w.subjectId} spaceId={w.space} /> : <>
+    const detail = <Detail w={{ ...w, draft: undefined }} hideBody={channel} ownChannelLinks={channel} extra={channel ? <HandoffPreview key={w.decision} question={rawQ} draft={w.draft} subjectId={w.subjectId} spaceId={w.space} /> : <>
       {rest.length > 0 && <div className="whitespace-pre-line type-footnote text-muted-foreground" data-card-context>{rest.join("\n")}</div>}
       {w.draft && <div className="flex flex-col gap-1" data-card-draft><span className="type-footnote text-muted-foreground">{draftLabel}</span><div className="break-words whitespace-pre-line">{w.draft}</div></div>}
     </>} />
     return {
-      d: { ...base, question: (channel && handoffContent(w.q)?.question) || head, detail, options: w.options.filter((o) => o !== words).map((o) => cardOpt(o, optionLabel(w.subject, o), { "data-option": o })),
+      d: { ...base, question: (channel && handoffContent(rawQ)?.question) || (w.prompt ? head : (w.card?.title || head)), detail, options: w.options.filter((o) => o !== words).map((o) => cardOpt(o, optionLabel(w.subject, o), { "data-option": o })),
         own: words ? { placeholder: ownPlaceholder, send: (useCardLabel && cardOptionById(w.card, words)?.label) || optionLabel(w.subject, words), attrs: { "data-option-words": words }, sendAttrs: { "data-option": words } } : false },
       answer: (a) => {
         if (typeof a !== "object") return
@@ -533,7 +534,7 @@ export function ToolApproval({ i, w, showItem }: { i: Item; w: Wait; showItem: b
   return <ApprovalCard
     className="steve-ap" title={t("core:card.allowTool")} description={showItem ? <TaskLink i={i} w={w} /> : botName(w.by === "steve" ? "steve" : w.by)}
     label={<span className="flex w-full min-w-0 items-center justify-between gap-2"><span className="truncate">{kindLabel(w)}</span><CardTools i={i} w={w} /></span>}
-    preview={<div className="flex min-w-0 flex-col gap-2 empty:hidden [&>:empty]:hidden"><PermissionDetails className="-m-3 rounded-none bg-transparent" title={permissionCommand(w.q)} input={w.draft} /><div className="flex flex-col gap-2 pt-3 empty:hidden"><Detail w={w} hideBody /></div></div>}
+    preview={<div className="flex min-w-0 flex-col gap-2 empty:hidden [&>:empty]:hidden"><PermissionDetails className="-m-3 rounded-none bg-transparent" title={permissionCommand(w.rawQ ?? w.q)} input={w.draft} /><div className="flex flex-col gap-2 pt-3 empty:hidden"><Detail w={w} hideBody /></div></div>}
     status="pending" allowAlways={!!always && !!once} alwaysLabel={t("core:card.allowAlwaysCheck")}
     approveLabel={once ? t("core:card.allowOnce") : t("core:card.allowAlways")} denyLabel={t("core:card.deny")}
     resolvedLabels={{ approved: t("core:card.allowed"), denied: t("core:card.denied"), expired: t("core:card.expired") }}
@@ -591,7 +592,7 @@ export function PlainApproval({ i, w, showItem }: { i: Item; w: Wait; showItem: 
   const busy = busyOf(w)
   const isIssueOpen = w.subject === GITHUB_ISSUE_OPEN
   const risk: ApprovalRisk = w.subject === "release" || w.subject === GITHUB_PR_MERGE || isPublicIssueRisk(w.prompt) ? "high" : "medium"
-  const useCardLabel = !w.prompt || !w.card?.fallback_used
+  const useCardLabel = !w.prompt
   const approveOpt = cardOptionById(w.card, "yes")
   const approveText = (useCardLabel && approveOpt?.label) || t(w.subject === "release" ? "core:card.approveRelease" : w.subject === GITHUB_PR_MERGE ? "core:card.approveMerge" : "core:card.approve")
   const rejectOpt = cardOptionById(w.card, "no")

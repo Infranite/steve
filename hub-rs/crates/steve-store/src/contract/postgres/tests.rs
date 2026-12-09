@@ -167,7 +167,7 @@ fn postgres_contract() -> Result<()> {
         attempt: Some("a"),
     };
     let seen = f.seen.clone();
-    let (seq, decision) = f.write(|w| {
+    let (seq, decision, expected_card) = f.write(|w| {
         assert_eq!(w.streams().open(k, Some("s"))?.applied, 0);
         w.streams().applied(k, source.seq)?;
         w.streams().applied(k, 1)?;
@@ -261,7 +261,7 @@ fn postgres_contract() -> Result<()> {
             "test",
         )?;
         assert!(seen.lock().unwrap().is_empty());
-        Ok((seq, decision.id))
+        Ok((seq, decision.id, expected_card))
     })?;
     assert_eq!(seen.lock().unwrap().len(), 4);
     f.read(|r| {
@@ -299,10 +299,7 @@ fn postgres_contract() -> Result<()> {
         assert_eq!(r.transcript().marks("s", 1)?.marks, [seq]);
         let stored_decision = DecisionRows(r).get(&decision)?.unwrap();
         assert_eq!(stored_decision.result, json!({"choice":"yes"}));
-        assert_eq!(
-            stored_decision.card.as_ref().map(|c| c.title.as_str()),
-            Some("确认执行测试操作？")
-        );
+        assert_eq!(stored_decision.card.as_ref(), Some(&expected_card));
         assert_eq!(
             policy::active(r, "c", "chat", 5)?.as_deref(),
             Some("read-only")

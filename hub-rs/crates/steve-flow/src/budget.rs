@@ -129,7 +129,11 @@ fn account(cx: &FlowCx, session_id: &str) -> FlowResult<Option<(String, String, 
                     subject_id: run.id.clone(),
                     item_id: Some(item.clone()),
                     session_id: None,
-                    question: card.title.clone(),
+                    question: format!(
+                        "「{name}」这次花了 {}，超过预算 {}，已暂停 {item}",
+                        usd(cost),
+                        usd(limit)
+                    ),
                     draft: None,
                     options: Some(vec![CONTINUE_ONCE.into(), STOP.into()]),
                     requested_by: "steve".into(),

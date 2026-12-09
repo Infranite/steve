@@ -163,7 +163,9 @@ pub(crate) fn decode(r: &Row<'_>) -> Result<Decision> {
         resolved_by: r.get(23)?,
         wait,
         card: r
-            .get::<Option<Json<steve_types::DecisionCard>>>(24)?
+            .get::<Option<Json<steve_types::DecisionCard>>>(24)
+            .ok()
+            .flatten()
             .map(|value| value.0),
     })
 }
@@ -431,22 +433,6 @@ impl DecisionRows<'_, W<'_>> {
         )?;
         if updated != 0 {
             self.resync_card(id)?;
-            let d = crate::repo::must(self.get(id)?)?;
-            emit(self.0, &d);
-        }
-        Ok(updated != 0)
-    }
-
-    /// Updates the structured [`steve_types::DecisionCard`] stored on an open decision in place.
-    pub fn update_card(&mut self, id: &str, card: &steve_types::DecisionCard) -> Result<bool> {
-        let updated = self.0.exec(
-            Query::update()
-                .table("decisions")
-                .value("card", serde_json::to_string(card)?)
-                .and_where(Expr::col("id").eq(id))
-                .and_where(Expr::col("status").eq("open")),
-        )?;
-        if updated != 0 {
             let d = crate::repo::must(self.get(id)?)?;
             emit(self.0, &d);
         }

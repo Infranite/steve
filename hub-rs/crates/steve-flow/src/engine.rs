@@ -586,7 +586,11 @@ fn gate_wait(
             subject_id: String::new(),
             item_id: run.work_item_id.clone(),
             session_id: None,
-            question: card.title.clone(),
+            question: format!(
+                "「{flow_name}」要执行「{}」，这是对外动作。要执行吗？{}",
+                node.name(),
+                note.unwrap_or("")
+            ),
             draft: Some(draft),
             options: Some(options),
             requested_by: "steve".into(),
@@ -1005,7 +1009,9 @@ pub fn recover(cx: &FlowCx) -> FlowResult<Vec<String>> {
                     subject_id: r.id.clone(),
                     item_id: r.work_item_id.clone(),
                     session_id: None,
-                    question: recover_card.title.clone(),
+                    question: format!(
+                        "「{flow_name}」停在「{node_name}」这一步时 Hub 重启了，这一步可能没有完成。要重试吗？"
+                    ),
                     draft: None,
                     options: Some(recover_opts),
                     requested_by: "steve".into(),

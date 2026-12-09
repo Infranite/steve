@@ -485,7 +485,10 @@ fn secret_gate(
             subject_id: String::new(),
             item_id: cx.run.work_item_id.clone(),
             session_id: None,
-            question: card.title.clone(),
+            question: format!(
+                "「{flow_name}」的「{}」要用保险箱里的{names}。要执行吗？",
+                cx.node.name()
+            ),
             draft: Some(draft),
             options: Some(opts),
             requested_by: "steve".into(),

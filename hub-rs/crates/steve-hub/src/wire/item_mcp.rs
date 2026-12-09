@@ -119,11 +119,16 @@ pub(super) fn scope(store: &Store, session: &Session) -> Result<(Session, ItemSc
         })
         .ok_or_else(denied)?;
     let id = s.item_id.as_deref().ok_or_else(denied)?;
-    let _item = store
+    let item = store
         .items()
         .get(id)
         .map_err(|e| e.to_string())?
-        .filter(|i| i.workspace_id == s.workspace_id && i.bot_id.is_some() && i.bot_id == s.bot_id)
+        .filter(|i| {
+            i.workspace_id == s.workspace_id
+                && i.bot_id.is_some()
+                && i.bot_id == s.bot_id
+                && s.cycle == i.cycle
+        })
         .ok_or_else(denied)?;
     store
         .bots()
@@ -144,8 +149,12 @@ pub(super) fn scope(store: &Store, session: &Session) -> Result<(Session, ItemSc
         .map_err(|e| e.to_string())?
         .into_iter()
         .rev()
-        .find(|s| {
-            s.status != "ended" && s.readonly == 0 && s.device_id == "hub" && s.source == "Steve"
+        .find(|cand| {
+            cand.cycle == item.cycle
+                && cand.status != "ended"
+                && cand.readonly == 0
+                && cand.device_id == "hub"
+                && cand.source == "Steve"
         });
     if current.is_none_or(|c| c.id != s.id) {
         return Err(denied());

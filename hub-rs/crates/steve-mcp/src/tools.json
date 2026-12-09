@@ -80,7 +80,7 @@
               "effect"
             ]
           },
-          "description": "2–5 concrete action options stating consequence; at most one recommended=true."
+          "description": "2..5 concrete action options stating consequence; at most one recommended=true."
         },
         "terms": {
           "type": "array",
@@ -135,11 +135,11 @@
         },
         "approve_label": {
           "type": "string",
-          "description": "Optional verb label for approving (2..20 chars, e.g. '批准推送', never bare 'yes')."
+          "description": "Optional verb label for approving (2..20 chars, e.g. 'Push branch', never bare 'yes')."
         },
         "reject_label": {
           "type": "string",
-          "description": "Optional verb label for rejecting (2..20 chars, e.g. '暂不推送', never bare 'no')."
+          "description": "Optional verb label for rejecting (2..20 chars, e.g. 'Hold push', never bare 'no')."
         },
         "reject_effect": {
           "type": "string",

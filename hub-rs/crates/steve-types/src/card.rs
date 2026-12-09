@@ -280,6 +280,9 @@ pub enum CardViolation {
         actual: usize,
         limit: usize,
     },
+    SourceInvalidHref {
+        index: usize,
+    },
 }
 
 impl CardViolation {
@@ -311,6 +314,7 @@ impl CardViolation {
             Self::SourceMissingLabel { .. } => "source_missing_label",
             Self::SourceMultilineLabel { .. } => "source_multiline_label",
             Self::SourceLabelTooLong { .. } => "source_label_too_long",
+            Self::SourceInvalidHref { .. } => "source_invalid_href",
         }
     }
 
@@ -388,6 +392,9 @@ impl CardViolation {
                 limit,
             } => format!(
                 "sources[{index}].label length {actual} exceeds CARD_SOURCE_LABEL_MAX_CHARS ({limit})"
+            ),
+            Self::SourceInvalidHref { index } => format!(
+                "sources[{index}].href must use http://, https://, or in-app #/ without whitespace or control characters"
             ),
         }
     }
@@ -714,6 +721,11 @@ pub fn validate_card(
                 });
             }
         }
+        if let Some(href) = src.href.as_deref()
+            && !is_safe_card_href(href)
+        {
+            out.push(CardViolation::SourceInvalidHref { index: idx });
+        }
     }
 
     for term in &card.terms {
@@ -838,8 +850,107 @@ pub fn format_structured_markdown_body(raw: &str) -> String {
     if display_chars(&joined) <= CARD_BODY_MAX_CHARS {
         joined
     } else {
-        clip_display_chars(&joined, CARD_BODY_MAX_CHARS)
+        clip_markdown_lines(&lines, CARD_BODY_MAX_CHARS)
     }
+}
+
+/// Returns true when a [`CardSource::href`] uses an allowed protocol prefix (`http://`,
+/// `https://` ASCII case-insensitively with a non-empty target, or in-app `#/`) and contains
+/// no whitespace or control characters.
+pub fn is_safe_card_href(href: &str) -> bool {
+    if href.is_empty() || href.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if href.starts_with("#/") {
+        return true;
+    }
+    let has_http_scheme = |prefix: &str| {
+        href.len() > prefix.len()
+            && href.is_char_boundary(prefix.len())
+            && href[..prefix.len()].eq_ignore_ascii_case(prefix)
+    };
+    has_http_scheme("https://") || has_http_scheme("http://")
+}
+
+fn display_units(s: &str) -> usize {
+    s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+fn clip_single_line_units(s: &str, max_units: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        if used + w > max_units {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.trim_end().to_owned()
+}
+
+fn clip_markdown_lines(lines: &[String], max_chars: usize) -> String {
+    const CLOSE_FENCE: &str = "\n```";
+    const ELLIPSIS_LINE: &str = "\n…";
+    let max_units = max_chars.saturating_mul(2);
+    let close_units = display_units(CLOSE_FENCE);
+    let ellipsis_units = display_units(ELLIPSIS_LINE);
+    let mut kept: Vec<String> = Vec::new();
+    let mut used_units = 0usize;
+    let mut in_fence = false;
+    let mut truncated = false;
+
+    for line in lines {
+        let is_fence = line.trim_start().starts_with("```");
+        let next_in_fence = if is_fence { !in_fence } else { in_fence };
+        let sep_units = usize::from(!kept.is_empty());
+        let line_units = display_units(line);
+        let reserve_units = ellipsis_units + if next_in_fence { close_units } else { 0 };
+        if used_units + sep_units + line_units + reserve_units <= max_units {
+            kept.push(line.clone());
+            used_units += sep_units + line_units;
+            in_fence = next_in_fence;
+            continue;
+        }
+        if !is_fence && (in_fence || kept.is_empty()) {
+            let room = max_units.saturating_sub(used_units + sep_units + reserve_units);
+            if room > 0 {
+                let clipped = clip_single_line_units(line, room);
+                if !clipped.is_empty() {
+                    kept.push(clipped);
+                }
+            }
+        }
+        truncated = true;
+        break;
+    }
+
+    if in_fence {
+        if kept
+            .last()
+            .is_some_and(|l| l.trim_start().starts_with("```"))
+        {
+            kept.pop();
+        } else {
+            kept.push("```".to_owned());
+        }
+    }
+    if truncated && !kept.is_empty() {
+        let mut out = kept.join("\n");
+        if display_chars(&out) + 1 <= max_chars {
+            out.push_str(ELLIPSIS_LINE);
+        }
+        if display_chars(&out) <= max_chars {
+            return out;
+        }
+    }
+    let mut out = kept.join("\n");
+    while display_chars(&out) > max_chars && !kept.is_empty() {
+        kept.pop();
+        out = kept.join("\n");
+    }
+    out
 }
 
 /// Ensures every internal term appearing in the card has a plain-language explanation.
@@ -915,7 +1026,7 @@ pub fn build_template_card(input: &TemplateCardInput) -> DecisionCard {
                     .href
                     .as_deref()
                     .map(str::trim)
-                    .filter(|h| !h.is_empty())
+                    .filter(|h| is_safe_card_href(h))
                     .map(str::to_owned),
             })
         })
@@ -1242,6 +1353,170 @@ mod tests {
         );
         assert_eq!(
             validate_card(&custom_fallback, ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn validates_and_filters_source_href_protocol_whitelist() {
+        for safe in [
+            "https://example.com/pr/1",
+            "HTTPS://EXAMPLE.COM/PR/2",
+            "http://localhost:8080/health",
+            "#/items/ST-1",
+            "#/",
+        ] {
+            assert!(is_safe_card_href(safe), "expected safe href: {safe:?}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "//evil.com/phish",
+            "/relative/path",
+            "http://",
+            "https://",
+            "https://example.com/a b",
+            "https://example.com/\nfoo",
+            "\thttps://example.com",
+            "https://example.com\x07",
+        ] {
+            assert!(!is_safe_card_href(bad), "expected rejected href: {bad:?}");
+        }
+
+        let card = DecisionCard {
+            title: "确认来源链接？".into(),
+            impact: "确认后仅保留安全协议来源链接。".into(),
+            body: "- **说明**：检查来源协议白名单".into(),
+            sources: vec![
+                CardSource {
+                    kind: CardSourceKind::Item,
+                    label: "合法内链".into(),
+                    href: Some("#/items/ST-1".into()),
+                },
+                CardSource {
+                    kind: CardSourceKind::PullRequest,
+                    label: "非法脚本".into(),
+                    href: Some("javascript:alert(1)".into()),
+                },
+                CardSource {
+                    kind: CardSourceKind::PullRequest,
+                    label: "大写外链".into(),
+                    href: Some("HTTPS://example.com/pr/9".into()),
+                },
+            ],
+            options: vec![
+                CardOption {
+                    id: "yes".into(),
+                    label: "批准执行".into(),
+                    effect: "按当前配置继续执行".into(),
+                    recommended: true,
+                },
+                CardOption {
+                    id: "no".into(),
+                    label: "暂不执行".into(),
+                    effect: "取消本次操作保持现状".into(),
+                    recommended: false,
+                },
+            ],
+            terms: vec![],
+            allow_free_text: false,
+            fallback_used: false,
+        };
+        let err = validate_card(&card, ValidationProfile::SystemBuilt).unwrap_err();
+        assert_eq!(err, vec![CardViolation::SourceInvalidHref { index: 1 }]);
+
+        let built = build_template_card(&TemplateCardInput {
+            title: card.title,
+            impact: card.impact,
+            body: card.body,
+            sources: card.sources,
+            options: card.options,
+            terms: vec![],
+            allow_free_text: false,
+            fallback_used: false,
+        });
+        assert_eq!(built.sources[0].href.as_deref(), Some("#/items/ST-1"));
+        assert_eq!(built.sources[1].href, None);
+        assert_eq!(
+            built.sources[2].href.as_deref(),
+            Some("HTTPS://example.com/pr/9")
+        );
+        assert_eq!(
+            validate_card(&built, ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn format_structured_markdown_body_preserves_lines_and_closes_fence_above_limit() {
+        let long_bullets = (0..180)
+            .map(|i| format!("- **步骤 {i}**：检查模块状态并确认回归用例全部通过，保留独立换行。"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(display_chars(&long_bullets) > CARD_BODY_MAX_CHARS);
+        let built_bullets = build_template_card(&TemplateCardInput {
+            title: "确认执行长清单？".into(),
+            impact: "确认后将按截断后的结构化清单继续处理。".into(),
+            body: long_bullets,
+            sources: vec![],
+            options: vec![CardOption {
+                id: "yes".into(),
+                label: "继续执行".into(),
+                effect: "按步骤逐条完成校验".into(),
+                recommended: true,
+            }],
+            terms: vec![],
+            allow_free_text: false,
+            fallback_used: false,
+        });
+        assert!(built_bullets.body.contains('\n'));
+        assert!(display_chars(&built_bullets.body) <= CARD_BODY_MAX_CHARS);
+        assert_eq!(
+            validate_card(&built_bullets, ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+
+        let long_fence = format!(
+            "- **摘要**：以下是超长日志片段\n```text\n{}\n```",
+            (0..220)
+                .map(|i| format!("line-{i:03}: 输出包含大量诊断字符用于触发四千字截断边界检测"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(display_chars(&long_fence) > CARD_BODY_MAX_CHARS);
+        let built_fence = build_template_card(&TemplateCardInput {
+            title: "查看超长日志后继续？".into(),
+            impact: "确认后将保留闭合代码块并继续排查。".into(),
+            body: long_fence,
+            sources: vec![],
+            options: vec![CardOption {
+                id: "yes".into(),
+                label: "继续排查".into(),
+                effect: "带着当前日志继续定位问题".into(),
+                recommended: true,
+            }],
+            terms: vec![],
+            allow_free_text: false,
+            fallback_used: false,
+        });
+        let fence_count = built_fence
+            .body
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count();
+        assert_eq!(
+            fence_count % 2,
+            0,
+            "unclosed fence in:\n{}",
+            built_fence.body
+        );
+        assert!(display_chars(&built_fence.body) <= CARD_BODY_MAX_CHARS);
+        assert_eq!(
+            validate_card(&built_fence, ValidationProfile::SystemBuilt),
             Ok(())
         );
     }

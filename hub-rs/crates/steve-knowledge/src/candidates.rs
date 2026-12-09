@@ -518,7 +518,7 @@ pub fn restore(m: &Modules, who: &Caller, id: &str) -> ApiResult<Value> {
                 allow_free_text: false,
                 fallback_used: false,
             });
-            let mut spec = decisions::confirm(&who.ws, SUBJECT, id, &card.title, &d.requested_by);
+            let mut spec = decisions::confirm(&who.ws, SUBJECT, id, &d.question, &d.requested_by);
             spec.draft = Some(d.draft);
             spec.session_id = d.session_id;
             spec.source = Some(steve_store::DecisionSource::Revision { revision: d.id });

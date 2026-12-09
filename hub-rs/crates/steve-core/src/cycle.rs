@@ -786,6 +786,11 @@ impl Tx<'_> {
             steve_store::item_repo::unarchive(tx, item_id)?;
             Ok(())
         })?;
+        for s in self.db().sessions_of_item(item_id)? {
+            if s.status != "ended" && s.cycle != i.cycle + 1 {
+                self.end_and_release(&s.id)?;
+            }
+        }
         self.archive_cycle_plan(&i, by)?;
         self.db().timeline_add(
             item_id,
@@ -1242,6 +1247,11 @@ impl Tx<'_> {
             None,
         )?;
         /* observers: after the commit, never deciding anything about this cycle any more */
+        for s in self.db().sessions_of_item(&i.id)? {
+            if s.status != "ended" {
+                self.end_and_release(&s.id)?;
+            }
+        }
         match outcome {
             "completed" => {
                 flow_quiet(
@@ -1277,9 +1287,6 @@ impl Tx<'_> {
                         ..Default::default()
                     },
                 );
-                if let Some(s) = self.active_session(&i.id)? {
-                    self.end_and_release(&s.id)?;
-                }
                 self.hook(crate::modules::Point::Dropped, &i.id)?;
             }
         }
