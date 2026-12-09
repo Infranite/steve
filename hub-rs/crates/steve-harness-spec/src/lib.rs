@@ -681,11 +681,14 @@ impl AdapterProperties {
         self.full_access_mode().is_some()
     }
 
-    /// Whether this adapter enforces `tools_off` natively via `tools_off_meta` or
-    /// `tools_off_args` (instead of relying on ACP permission rejection alone).
+    /// Whether this adapter enforces `tools_off` natively via `tools_off_meta` (non-empty JSON
+    /// object) or `tools_off_args` (at least one non-blank flag), instead of relying on ACP
+    /// permission rejection alone.
     pub fn tools_off_enforced(&self) -> bool {
-        self.tools_off_meta.as_ref().is_some_and(|v| !v.is_null())
-            || !self.tools_off_args.is_empty()
+        self.tools_off_meta
+            .as_ref()
+            .is_some_and(|v| matches!(v, Value::Object(map) if !map.is_empty()))
+            || self.tools_off_args.iter().any(|arg| !arg.trim().is_empty())
     }
 }
 
@@ -749,7 +752,9 @@ adapter_properties! {
     /// a call that uses none (a model call of Steve's own: cheaper, and nothing to guard).
     tools_off_meta: Option<Value> = None => Option<Value>, "Option::is_none", json;
     /// Extra CLI flags appended on launch when `tools_off` is active (for adapters whose tool-off
-    /// switch is a verified CLI flag rather than `tools_off_meta`).
+    /// switch is a verified CLI flag rather than `tools_off_meta`). Flags MUST disable only the
+    /// adapter's built-in tools and MUST NOT disable configured MCP server tools, so calls such as
+    /// `ThinkTools::Dispatch` with `allow_steve_mcp_tools` remain functional.
     tools_off_args: Vec<String> = vec![] => Option<Vec<String>>, "Option::is_none", cloned;
     /// Its `inputTokens` include the cache reads (OpenAI's convention).
     usage_input_includes_cache: bool = false => Option<bool>, "Option::is_none", copied;

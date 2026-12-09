@@ -750,7 +750,7 @@ impl Models {
         let primary = self.harness(&self.steve().runs_on);
         if let Some(c) = primary
             .as_ref()
-            .filter(|h| h.tools_off_enforced)
+            .filter(|h| h.tools_off_enforced && h.offers_mode(steve_node_api::PermissionMode::Plan))
             .and_then(Self::fast_choice)
         {
             return Some(c);
@@ -758,12 +758,19 @@ impl Models {
         if let Some(c) = self
             .harnesses()
             .into_iter()
-            .filter(|h| h.ready == Some(true) && h.tools_off_enforced)
+            .filter(|h| {
+                h.ready == Some(true)
+                    && h.tools_off_enforced
+                    && h.offers_mode(steve_node_api::PermissionMode::Plan)
+            })
             .find_map(|h| Self::fast_choice(&h))
         {
             return Some(c);
         }
-        primary.as_ref().and_then(Self::fast_choice)
+        primary
+            .as_ref()
+            .filter(|h| h.offers_mode(steve_node_api::PermissionMode::Plan))
+            .and_then(Self::fast_choice)
     }
 
     fn fast_choice(h: &Harness) -> Option<Choice> {
@@ -831,7 +838,7 @@ impl Models {
             (!c.models.is_empty()).then_some(c)
         };
         if let Some(p) = purpose_of(purpose)
-            && let Some(c) = without(self.recommended(p))
+            && let Some(c) = without(self.recommended(p)).filter(|c| c.harness == choice.harness)
         {
             return c;
         }
@@ -2177,5 +2184,154 @@ mod tests {
         let agy = harnesses.iter().find(|h| h["id"] == "antigravity").unwrap();
         assert_eq!(claude["tools_off_enforced"], json!(true));
         assert_eq!(agy["tools_off_enforced"], json!(false));
+    }
+
+    #[test]
+    fn for_call_excluding_never_crosses_to_unconfigured_recommended_harness() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        steve_bot(&s, "antigravity", Some("gemini-pro"));
+        let m = Models::new(s, Defaults::default());
+        m.set_harnesses(Arc::new(|| {
+            let mut list = crate::harnesses::builtin();
+            for h in &mut list {
+                match h.id.as_str() {
+                    "antigravity" => {
+                        h.ready = Some(true);
+                        h.modes = Some(vec![steve_node_api::PermissionMode::Plan]);
+                        h.models = ["gemini-pro", "gemini-flash"]
+                            .into_iter()
+                            .map(|id| HarnessModel {
+                                id: id.into(),
+                                name: None,
+                                description: None,
+                                efforts: None,
+                            })
+                            .collect();
+                    }
+                    CLAUDE_CODE => {
+                        h.ready = Some(true);
+                        h.modes = Some(vec![steve_node_api::PermissionMode::Plan]);
+                        h.models = ["claude-opus-5-5", "claude-haiku-5-5"]
+                            .into_iter()
+                            .map(|id| HarnessModel {
+                                id: id.into(),
+                                name: None,
+                                description: None,
+                                efforts: None,
+                            })
+                            .collect();
+                    }
+                    _ => {}
+                }
+            }
+            list
+        }));
+
+        // UI recommendation still points to ready tools_off_enforced claude-code with Plan mode.
+        assert_eq!(
+            m.recommended(purpose_of("route").unwrap()).unwrap().harness,
+            CLAUDE_CODE
+        );
+
+        // Runtime disclosure exclusion stays on antigravity instead of silently crossing providers.
+        let disc = m.for_call_excluding("default", "disclosure", Tier::Fast, Some("gemini-pro"));
+        assert_eq!(disc.harness, "antigravity");
+        assert_eq!(disc.models, vec!["gemini-flash"]);
+
+        // Single-model pinned route retry stays on antigravity (picks antigravity alternate or retains pinned).
+        m.apply(
+            "default",
+            &json!({"purposes": {"route": {"harness": "antigravity", "models": ["gemini-pro"]}}}),
+            "u1",
+        )
+        .unwrap();
+        let route_alt = m.for_call_excluding("default", "route", Tier::Fast, Some("gemini-pro"));
+        assert_eq!(route_alt.harness, "antigravity");
+        assert_eq!(route_alt.models, vec!["gemini-flash"]);
+
+        // Even when antigravity has no alternate model at all, do not fail over to unconfigured claude-code.
+        m.set_harnesses(Arc::new(|| {
+            let mut list = crate::harnesses::builtin();
+            for h in &mut list {
+                match h.id.as_str() {
+                    "antigravity" => {
+                        h.ready = Some(true);
+                        h.modes = Some(vec![steve_node_api::PermissionMode::Plan]);
+                        h.models = vec![HarnessModel {
+                            id: "gemini-pro".into(),
+                            name: None,
+                            description: None,
+                            efforts: None,
+                        }];
+                    }
+                    CLAUDE_CODE => {
+                        h.ready = Some(true);
+                        h.modes = Some(vec![steve_node_api::PermissionMode::Plan]);
+                        h.models = vec![HarnessModel {
+                            id: "claude-haiku-5-5".into(),
+                            name: None,
+                            description: None,
+                            efforts: None,
+                        }];
+                    }
+                    _ => {}
+                }
+            }
+            list
+        }));
+        let route_single = m.for_call_excluding("default", "route", Tier::Fast, Some("gemini-pro"));
+        assert_eq!(route_single.harness, "antigravity");
+        assert_eq!(route_single.models, vec!["gemini-pro"]);
+        let disc_single =
+            m.for_call_excluding("default", "disclosure", Tier::Fast, Some("gemini-pro"));
+        assert_eq!(disc_single.harness, "antigravity");
+        assert_eq!(disc_single.models, vec!["gemini-pro"]);
+    }
+
+    #[test]
+    fn recommended_skips_tools_off_enforced_harness_without_plan_mode() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        steve_bot(&s, "antigravity", Some("gemini-pro"));
+        let m = Models::new(s, Defaults::default());
+        m.set_harnesses(Arc::new(|| {
+            let mut list = crate::harnesses::builtin();
+            for h in &mut list {
+                match h.id.as_str() {
+                    "antigravity" => {
+                        h.ready = Some(true);
+                        h.modes = Some(vec![steve_node_api::PermissionMode::Plan]);
+                        h.models = ["gemini-pro", "gemini-flash"]
+                            .into_iter()
+                            .map(|id| HarnessModel {
+                                id: id.into(),
+                                name: None,
+                                description: None,
+                                efforts: None,
+                            })
+                            .collect();
+                    }
+                    CLAUDE_CODE => {
+                        h.ready = Some(true);
+                        h.modes = Some(vec![steve_node_api::PermissionMode::FullAccess]);
+                        h.models = vec![HarnessModel {
+                            id: "claude-haiku-5-5".into(),
+                            name: None,
+                            description: None,
+                            efforts: None,
+                        }];
+                    }
+                    _ => {}
+                }
+            }
+            list
+        }));
+
+        let rec = m
+            .recommended(purpose_of("route").unwrap())
+            .expect("falls back to primary harness offering Plan");
+        assert_eq!(rec.harness, "antigravity");
+        assert_eq!(rec.models, vec!["gemini-flash"]);
     }
 }

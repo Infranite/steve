@@ -712,4 +712,26 @@ fn tools_off_args_property_key_is_declared() {
     let custom = spec("custom-tools-off", declared.get("custom-tools-off"));
     assert!(custom.properties.tools_off_enforced());
     assert_eq!(custom.properties.tools_off_args, vec!["--no-tools"]);
+
+    for (label, props) in [
+        ("null meta", json!({"tools_off_meta": null})),
+        ("empty object meta", json!({"tools_off_meta": {}})),
+        ("bool false meta", json!({"tools_off_meta": false})),
+        ("empty array meta", json!({"tools_off_meta": []})),
+        ("empty string meta", json!({"tools_off_meta": ""})),
+        ("empty arg", json!({"tools_off_args": [""]})),
+        ("whitespace arg", json!({"tools_off_args": ["  \t "]})),
+    ] {
+        let entry: AdapterEntry = serde_json::from_value(json!({
+            "command": "/fixture/adapter",
+            "properties": props,
+        }))
+        .unwrap();
+        let (_, decl) = split_entries([("neg".into(), entry)]);
+        let s = spec("neg", decl.get("neg"));
+        assert!(
+            !s.properties.tools_off_enforced(),
+            "{label} must not report tools_off_enforced = true"
+        );
+    }
 }

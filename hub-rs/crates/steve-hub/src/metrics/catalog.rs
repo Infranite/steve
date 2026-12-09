@@ -1884,7 +1884,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_permission_refused_total",
         Count,
-        "One-shot ACP permission requests refused without interactive approval. Labels: surface, harness, category.",
+        "One-shot ACP permission requests refused without interactive approval and auto-approved session/update tool-call aborts under tools_off. Labels: surface, harness, category.",
     ),
     MetricSpec::gauge(
         "steve_permission_sessions",
