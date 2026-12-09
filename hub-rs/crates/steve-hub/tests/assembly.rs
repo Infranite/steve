@@ -487,7 +487,7 @@ async fn feishu_self_wires_without_feishu_bot() {
     let rt = w.lifecycle.as_ref().expect("a connection runtime");
     assert_eq!(rt.adapters(), ["ext_ws", "ext_ws.bot", "feishu_user"]);
     // Base jobs and the connection runtime; no legacy approval sweeps or trigger_report poller.
-    assert_eq!(w.jobs.len(), 22 + 21);
+    assert_eq!(w.jobs.len(), 22 + 23);
     // without both, the rest still wires
     let h = home();
     let asm = Assembly::builtin()
@@ -596,7 +596,7 @@ async fn an_extension_runs_its_own_connection_hook() {
     let rt = w.lifecycle.as_ref().expect("a connection runtime");
     assert_eq!(rt.adapters(), ["github_pat"]);
     // Base jobs and the connection runtime; no legacy approval sweeps or trigger_report poller.
-    assert_eq!(w.jobs.len(), 22 + 21);
+    assert_eq!(w.jobs.len(), 22 + 23);
 }
 
 #[tokio::test]
@@ -637,7 +637,7 @@ async fn an_assembly_registers_only_its_extensions() {
     );
     assert_eq!(w.tools.outbox.as_user_ids(), ["ext_ws"]);
     // Built-in jobs with this extension set, plus the probe's.
-    assert_eq!(w.jobs.len(), 24 + 21);
+    assert_eq!(w.jobs.len(), 24 + 23);
     // the device flow and the OAuth start of you on Feishu went with it; the bot's stayed, and
     // another extension's routes are under its own prefix
     let paths: BTreeSet<String> = [
@@ -679,7 +679,7 @@ async fn an_empty_assembly_still_wires_the_hub() {
     // the built-in extensions' two (registrations resumed, the connection runtime) are gone;
     // library MCP idle cleanup, the digest queue, personal notifications, proactive outbox, calendar sync and the
     // alarm clock remain in the base wiring.
-    assert_eq!(w.jobs.len(), 21 + 21);
+    assert_eq!(w.jobs.len(), 21 + 23);
     assert!(w.lifecycle.is_none());
 }
 
@@ -829,6 +829,8 @@ async fn all_hub_jobs_are_named_owned_and_stopped_together() {
         "plugins.supervise",
         "prices.sync",
         "profile_facts_refresh",
+        "proposals.events",
+        "proposals.housekeeping",
         "stats.refresh",
         "storage.retention",
     ];

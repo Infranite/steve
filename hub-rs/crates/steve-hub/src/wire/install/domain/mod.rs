@@ -28,6 +28,7 @@ ordered_installers! { MODULES: Install;
     flow::hooks,
     mod knowledge; prepare,
     mod digest; prepare,
+    mod proposals; prepare,
     mod vault; prepare,
     mod caps; install,
     vault::uses,
@@ -89,6 +90,7 @@ ordered_installers! { MODULES: Install;
     knowledge::start,
     digest::start,
     knowledge::sync,
+    proposals::sync,
     handles::finish,
 }
 type Install = for<'a> fn(&mut ModuleRegistry<'a>, &Env<'a>) -> Result<(), BackendError>;
@@ -104,6 +106,7 @@ pub(crate) struct ModuleRegistry<'a> {
     ov: Option<Option<Arc<steve_knowledge::openviking::OpenViking>>>,
     kstore: Option<Arc<dyn steve_knowledge::port::KnowledgeStore>>,
     kb_hooks: Option<steve_knowledge::sources::items::KnowledgeHooks>,
+    proposal_modules: Option<Arc<std::sync::OnceLock<Modules>>>,
     vault: Option<steve_modules::vault::Vault>,
     caps: Option<steve_modules::caps::Capabilities>,
     library: Option<Arc<crate::wire::library_mcp::LibraryMcp>>,

@@ -20,6 +20,7 @@ import {
   HourglassIcon,
   InfoIcon,
   LayersIcon,
+  LightbulbIcon,
   LinkIcon,
   MonitorSmartphoneIcon,
   NetworkIcon,
@@ -76,6 +77,7 @@ export const SETTINGS_ICONS: Record<SettingsCatId, LucideIcon> = {
   workspace: LayersIcon,
   permissions: ShieldCheckIcon,
   items: ClipboardCheckIcon,
+  proposals: LightbulbIcon,
   tags: TagIcon,
   models: CpuIcon,
   connections: PlugIcon,
@@ -106,6 +108,7 @@ export function settingsCategoryCopy(t: T, id: SettingsCatId): { label: string; 
     case "workspace": return { label: t("manage:settings.catWorkspace"), sub: t("manage:settings.catWorkspaceSub") }
     case "permissions": return { label: t("manage:settings.catPermissions"), sub: t("manage:settings.catPermissionsSub") }
     case "items": return { label: t("manage:settings.catItems"), sub: t("manage:settings.catItemsSub") }
+    case "proposals": return { label: t("manage:settings.catProposals"), sub: t("manage:settings.catProposalsSub") }
     case "tags": return { label: t("manage:settings.catTags"), sub: t("manage:settings.catTagsSub") }
     case "models": return { label: t("pages:models.cat.title"), sub: t("pages:models.cat.desc") }
     case "connections": return { label: t("manage:settings.catConnections"), sub: t("manage:settings.catConnectionsSub") }

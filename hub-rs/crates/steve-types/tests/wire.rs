@@ -311,6 +311,16 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
     fixtures.insert("workflow.run.json".to_owned());
     workevent.insert("workflow.run");
     check(
+        WorkEvent::Proposal {
+            id: "entity-1".into(),
+            ws: "workspace-a".into(),
+        },
+        "proposal",
+        Scope::Ws("workspace-a".into()),
+    );
+    fixtures.insert("proposal.json".to_owned());
+    workevent.insert("proposal");
+    check(
         DevicesEvent::ReleaseHold { hold: None },
         "release.hold",
         Scope::Hub,

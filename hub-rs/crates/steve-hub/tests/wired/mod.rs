@@ -891,8 +891,8 @@ async fn module_draft_kinds_are_reachable() {
     );
 }
 
-/// D2: a GitHub workspace has the "新 issue" flow; a new issue becomes a suggestion (a proposed item
-/// the user starts), and installing again adds nothing.
+/// D2: a GitHub workspace has the "新 issue" flow; a new issue creates an itemless
+/// `item_proposal` decision card, leaving work-item creation until the user accepts it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_issue_becomes_a_suggestion() {
     let e = start_with_model(&[], true).await;

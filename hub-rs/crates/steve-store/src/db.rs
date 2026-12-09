@@ -408,6 +408,9 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/195.sql"),
     // 196: project-level custom reclaimable build artifact paths (#740).
     include_str!("../migrations/196.sql"),
+    // 197: Proposal Pool (#723): proposals ledger, links, mentions, settings, audit logs,
+    // filter rules, and optional external sync links.
+    include_str!("../migrations/197.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

@@ -4,7 +4,9 @@ import { api, type BotPlacementError, type RAnnotation } from "@/api"
 import { reclaimText } from "@/disk"
 import { fmtBytes } from "@/stats/format"
 import { useTranscript } from "@/data/transcript"
+import { useHubQuery } from "@/data/use-hub-query"
 import { useItemState, useViewKinds } from "@/data/sync"
+import { proposalsApi } from "@/api/proposals"
 import { useItemDetail, useSessionQueue, useShellStore } from "@/store"
 import { getItem, getItems, getSession, isMainBotId, itemDisplayStatus } from "@/store"
 import { isWorkflowChildItem } from "@/items-hierarchy"
@@ -57,6 +59,7 @@ import { ClosedItemCycleComposer, MuseItemStage } from "@/item-workbench/muse-st
 import { recallItemScroll, rememberItemScroll } from "@/item-workbench/scroll-memory"
 import { useDesktopLayout, useItemGit, useItemWorkflow, useWorkbenchState, type ComposerRefAttachment } from "@/item-workbench/state"
 import { WorkflowSubtasks } from "@/item-workbench/workflow-subtasks"
+import { ParentSynthesisPanel } from "@/item-workbench/parent-synthesis-panel"
 import { ItemPeopleProp } from "@/people/item-people"
 import { QueuedComment, queuedComments, queueNote, QueueStrip } from "@/queue"
 import { homeTilde } from "@/lib/path"
@@ -586,6 +589,16 @@ export function ItemView({ id }: { id: string }) {
 
   const wfQuery = useItemWorkflow(i?.id, i?.up, !!i)
   const wfData = wfQuery.data ?? null
+  const itemProposalsQuery = useHubQuery(
+    ["item-proposals", i?.id ?? "none"],
+    (sig) => (i?.id ? proposalsApi.forItem(i.id, sig) : Promise.resolve(null)),
+    { enabled: !!i?.id, events: ["proposal", "item"] },
+  )
+  const itemProposals = itemProposalsQuery.data ?? null
+  const isParentSynthesis =
+    !!itemProposals &&
+    (itemProposals.is_parent_synthesis ||
+      (!!wfData?.run && wfData.run.calls.length > 0 && itemProposals.proposals.length > 0))
 
   const hasActiveWorkflow = wfData?.run?.status === "running" || wfData?.run?.status === "paused"
   const wb = useWorkbenchState({
@@ -1146,12 +1159,22 @@ export function ItemView({ id }: { id: string }) {
             hoverDone={hoverDone}
             phone={!desktop}
           />
-          {wfData?.run && wfData.run.calls.length > 0 && (
-            <WorkflowSubtasks
-              run={wfData.run}
-              hideReviewGate={desktop && wb.workbenchOpen && wb.activeTab === "workflow"}
+          {i && isParentSynthesis && itemProposals ? (
+            <ParentSynthesisPanel
+              item={i}
+              itemProposals={itemProposals}
+              run={wfData?.run ?? null}
+              onReloadProposals={itemProposalsQuery.reload}
               onOpenWorkflow={() => (desktop ? wb.focusPinnedTab("workflow") : setMobileTab("workflow"))}
             />
+          ) : (
+            wfData?.run && wfData.run.calls.length > 0 && (
+              <WorkflowSubtasks
+                run={wfData.run}
+                hideReviewGate={desktop && wb.workbenchOpen && wb.activeTab === "workflow"}
+                onOpenWorkflow={() => (desktop ? wb.focusPinnedTab("workflow") : setMobileTab("workflow"))}
+              />
+            )
           )}
           <section className="flex flex-col gap-3 border-t border-border pt-5" data-item-blockers={work.blockers.map((b) => b.kind).join(" ")} data-item-closing-waits={work.waiting.join(" ")}>
             <div className="flex items-center justify-between">

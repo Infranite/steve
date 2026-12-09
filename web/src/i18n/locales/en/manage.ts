@@ -456,6 +456,8 @@ export default {
     catPermissionsSub: "Approval policy and delegated approval; workspace owner only",
     catItems: "Items and acceptance",
     catItemsSub: "Unassigned work, acceptance, dependencies, handoff, archive",
+    catProposals: "Proposal Pool",
+    catProposalsSub: "Weekly auto-ingest cap, digest, archive & filter rules",
     catTags: "Tags",
     catTagsSub: "Item tags: name, category, description",
     catNotify: "Notifications",

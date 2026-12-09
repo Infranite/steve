@@ -221,6 +221,8 @@ pub enum WorkEvent {
         item_id: ItemId,
         ws: WorkspaceId,
     },
+    #[serde(rename = "proposal")]
+    Proposal { id: ProposalId, ws: WorkspaceId },
 }
 
 impl Scoped for WorkEvent {
@@ -231,6 +233,7 @@ impl Scoped for WorkEvent {
             Self::Session { ws, .. } => Scope::Ws(ws.clone()),
             Self::Message { ws, .. } => Scope::Ws(ws.clone()),
             Self::WorkflowRun { ws, .. } => Scope::Ws(ws.clone()),
+            Self::Proposal { ws, .. } => Scope::Ws(ws.clone()),
         }
     }
 }
@@ -357,6 +360,7 @@ impl WorkEvent {
             Self::Session { .. } => "session",
             Self::Message { .. } => "message",
             Self::WorkflowRun { .. } => "workflow.run",
+            Self::Proposal { .. } => "proposal",
         }
     }
 }
@@ -394,6 +398,7 @@ impl WorkEvent {
             Self::Session { id, .. } => Some(id.as_str()),
             Self::Message { id, .. } => Some(id.as_str()),
             Self::WorkflowRun { id, .. } => Some(id.as_str()),
+            Self::Proposal { id, .. } => Some(id.as_str()),
         }
     }
 }

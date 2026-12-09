@@ -153,6 +153,7 @@ mod personas_api;
 pub mod pipeline;
 pub mod presence;
 pub mod proactive_outbox;
+pub mod proposals;
 pub mod queries;
 pub mod reactions;
 pub mod recovery;

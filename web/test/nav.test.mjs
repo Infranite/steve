@@ -4,14 +4,14 @@ import { test } from "node:test"
 import { isChatRoute, MOBILE_TAB_KEYS, NAV_GROUPS, SIDEBAR_NAV, SIDEBAR_SCROLL_GROUPS, navItemOf, navMetaOf } from "../src/nav.ts"
 import { flushNavOpens, recordNavOpen, resetNavTracker } from "../src/perf.ts"
 
-test("sidebar IA has 4 groups totaling 15 items matching the Phase 1 A1 layout", () => {
+test("sidebar IA has 4 groups totaling 16 items matching the Phase 1 A1 layout plus proposals", () => {
   assert.deepEqual([...NAV_GROUPS], ["today", "work", "messages", "automate"])
   assert.deepEqual([...SIDEBAR_SCROLL_GROUPS], ["today", "work", "messages", "automate"])
-  assert.equal(SIDEBAR_NAV.length, 15)
+  assert.equal(SIDEBAR_NAV.length, 16)
   const byGroup = Object.fromEntries(NAV_GROUPS.map((g) => [g, SIDEBAR_NAV.filter((x) => x.group === g).map((x) => x.l)]))
   assert.deepEqual(byGroup, {
     today: ["chat", "inbox", "items", "calendar", "todos"],
-    work: ["projects", "knowledge"],
+    work: ["proposals", "projects", "knowledge"],
     messages: ["feed", "channels", "mail", "contacts"],
     automate: ["bots", "sessions", "auto", "stats"],
   })
@@ -27,6 +27,8 @@ test("navItemOf and isChatRoute map routes, DMs, channel threads, and legacy key
     ["#/im/con_1", "chat"],
     ["#/inbox", "inbox"],
     ["#/items/ST-42", "items"],
+    ["#/proposals", "proposals"],
+    ["#/proposals/prp_1", "proposals"],
     ["#/todos?view=goals", "todos"],
     ["#/calendar/e/ev_1", "calendar"],
     ["#/contacts", "contacts"],
@@ -51,6 +53,7 @@ test("navItemOf and isChatRoute map routes, DMs, channel threads, and legacy key
   assert.equal(isChatRoute("inbox"), false)
 
   assert.deepEqual(navMetaOf("inbox"), { href: "#/inbox", group: "today" })
+  assert.deepEqual(navMetaOf("proposals"), { href: "#/proposals", group: "work" })
   assert.deepEqual(navMetaOf("projects"), { href: "#/projects", group: "work" })
   assert.deepEqual(navMetaOf("stats"), { href: "#/stats", group: "automate" })
   assert.deepEqual(navMetaOf("settings"), { href: "#/settings", group: "account" })

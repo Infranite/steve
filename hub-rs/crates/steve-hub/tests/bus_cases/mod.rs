@@ -8,6 +8,11 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
             ws: ws.into(),
         })
         .into(),
+        "proposal" => DomainEvent::from(WorkEvent::Proposal {
+            id: "entity".into(),
+            ws: ws.into(),
+        })
+        .into(),
         "decision" => DomainEvent::from(WorkEvent::Decision {
             id: "entity".into(),
             item_id: None,

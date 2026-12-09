@@ -451,6 +451,8 @@ export default {
     catPermissionsSub: "审批策略、替我审批；只有工作空间主人能改",
     catItems: "事项与验收",
     catItemsSub: "无人可接时、验收、前置、交接、归档",
+    catProposals: "提议池",
+    catProposalsSub: "每周自动入池上限、摘要、归档与排除规则",
     catTags: "标签",
     catTagsSub: "事项标签：名称、分类、描述",
     catNotify: "通知",

@@ -56,6 +56,7 @@ pub mod people;
 pub mod placement;
 pub mod profile;
 pub mod projects;
+pub mod proposals;
 pub mod raw;
 pub mod routes;
 pub mod settings;
@@ -204,6 +205,7 @@ pub use people::{
     TimezoneSource, UserTimezone,
 };
 pub use profile::*;
+pub use proposals::*;
 pub use stats::StatsEvent;
 pub use thread_routing::{
     ItemRelation, ItemRelationDirection, ItemRelationInput, ItemRelationKind, MAX_ITEM_RELATIONS,
