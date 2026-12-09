@@ -1001,6 +1001,40 @@ fn propose(
     let into_viewer = Viewer::bare(ws, into.user_id.as_deref().unwrap_or(&into.created_by));
     let from_card = build_merge_party_card(w, &from_viewer, from, Some(a), &platforms)?;
     let into_card = build_merge_party_card(w, &into_viewer, into, None, &platforms)?;
+    let card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+        title: format!(
+            "把 {} 合进「{}」？",
+            steve_types::clip_display_chars(&a.handle_display, 7),
+            steve_types::clip_display_chars(&into.name, 7)
+        ),
+        impact: "同意后，两条账号记录会合并为同一位联系人（可随时再拆分）".into(),
+        body: format!(
+            "- **外部账号**：{}\n- **目标联系人**：{}",
+            a.handle_display, into.name
+        ),
+        sources: vec![steve_types::CardSource {
+            kind: steve_types::CardSourceKind::Account,
+            label: "联系人档案".into(),
+            href: Some(format!("#/people/{}", into.id)),
+        }],
+        options: vec![
+            steve_types::CardOption {
+                id: "merge".into(),
+                label: "合并联系人".into(),
+                effect: "把这两个身份合为同一位联系人".into(),
+                recommended: true,
+            },
+            steve_types::CardOption {
+                id: "not_same".into(),
+                label: "不是同一人".into(),
+                effect: "分开保留这两条联系人档案，不再重复提醒".into(),
+                recommended: false,
+            },
+        ],
+        terms: vec![],
+        allow_free_text: false,
+        fallback_used: false,
+    });
     let d = DecisionRows(w).open(&NewDecision {
         workspace_id: ws.into(),
         kind: DecisionKind::Propose.code().into(),
@@ -1021,6 +1055,7 @@ fn propose(
         }))),
         source: Some(steve_store::DecisionSource::Record),
         wait: None,
+        card: Some(card),
     })?;
     MergeProposals(w).set_decision(&id, &d.id)?;
     Ok(Some(id))

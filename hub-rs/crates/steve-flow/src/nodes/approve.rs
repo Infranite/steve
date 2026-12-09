@@ -87,6 +87,40 @@ impl NodeKind for Approve {
             .map(|d| cx.render(d, input))
             .filter(|d| !d.is_empty());
         let opts = options(cx, cfg);
+        let mut sources = vec![steve_types::CardSource {
+            kind: steve_types::CardSourceKind::Flow,
+            label: "自动化流程".into(),
+            href: Some(format!("#/flows/{}", cx.run.flow_id)),
+        }];
+        if let Some(item_id) = cx.run.work_item_id.as_deref() {
+            sources.push(steve_types::CardSource {
+                kind: steve_types::CardSourceKind::Item,
+                label: format!("事项 {item_id}"),
+                href: Some(format!("#/items/{item_id}")),
+            });
+        }
+        let synth = steve_store::card_fallback::synthesize_card(
+            "approve",
+            SUBJECT,
+            &cx.run.id,
+            cx.run.work_item_id.as_deref(),
+            None,
+            &question,
+            None,
+            draft.as_deref().unwrap_or_default(),
+            &opts,
+            false,
+        );
+        let card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+            title: question.clone(),
+            impact: "选择后，自动化流程将按你的决定继续执行".into(),
+            body: synth.body,
+            sources,
+            options: synth.options,
+            terms: synth.terms,
+            allow_free_text: false,
+            fallback_used: false,
+        });
         cx.effects.outcome = Some("need".into());
         cx.effects.label = Some(waiting_label(&question));
         NodeOutcome::Wait(Box::new(WaitSpec {
@@ -107,6 +141,7 @@ impl NodeKind for Approve {
                 question_template: None,
                 source: None,
                 wait: None,
+                card: Some(card),
             }),
             output: json!({ "waiting": "decision", "options": opts }),
         }))

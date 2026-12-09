@@ -35,6 +35,7 @@ steve_i18n::init!();
 pub mod accounts;
 pub mod attention;
 pub mod caps;
+pub mod card_author;
 pub mod changes;
 pub mod clock;
 pub mod contacts;

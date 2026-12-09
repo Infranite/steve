@@ -797,6 +797,59 @@ pub fn open_card(w: &mut W<'_>, plan: &Plan, card: &Card) -> ChannelResult<Strin
         HANDOFF_OPTIONS.map(String::from).to_vec()
     };
     let previous = repo::outbound::decision_id(w, &plan.message_id)?;
+    let mut synth = steve_store::card_fallback::synthesize_card(
+        DecisionKind::Ask.code(),
+        SUBJECT_MESSAGE,
+        &plan.message_id,
+        None,
+        None,
+        &question,
+        None,
+        draft,
+        &options,
+        false,
+    );
+    let space_short = steve_types::clip_display_chars(&name, 8);
+    let sender_short = steve_types::clip_display_chars(&plan.sender_name, 6);
+    let because = card
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or(card.reason.label());
+    let mut body = format!(
+        "- **会话**：{name}\n- **来信人**：{}\n- **说明**：{because}",
+        if plan.sender_name.trim().is_empty() {
+            "有人"
+        } else {
+            plan.sender_name.trim()
+        }
+    );
+    if !draft.is_empty() {
+        body.push_str(&format!("\n- **拟定回复**：{draft}"));
+    }
+    if !lines.is_empty() {
+        body.push_str("\n\n**最近对话**\n");
+        body.push_str(&lines.join("\n"));
+    }
+    let ask_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+        title: if sender_short.is_empty() {
+            format!("「{space_short}」有新消息，处理吗？")
+        } else {
+            format!("回复 {sender_short} 在「{space_short}」的消息？")
+        },
+        impact: "选择后将按草稿回复、根据你补充的话起草或转成跟进事项".into(),
+        body,
+        sources: vec![steve_types::CardSource {
+            kind: steve_types::CardSourceKind::Chat,
+            label: format!("对话：{name}"),
+            href: Some(format!("#/channels/space/{}", plan.space_id)),
+        }],
+        options: std::mem::take(&mut synth.options),
+        terms: synth.terms,
+        allow_free_text: true,
+        fallback_used: false,
+    });
     let d = DecisionRows(w).open(&NewDecision {
         workspace_id: plan.ws.clone(),
         kind: DecisionKind::Ask.code().into(),
@@ -817,6 +870,7 @@ pub fn open_card(w: &mut W<'_>, plan: &Plan, card: &Card) -> ChannelResult<Strin
             ),
         }),
         wait: None,
+        card: Some(ask_card),
     })?;
     repo::outbound::link_decision(w, &plan.message_id, &d.id)?;
     repo::emit(w, &plan.ws, &plan.space_id, &plan.message_id);

@@ -706,6 +706,7 @@ async fn acceptance_4_cooldown_dedup_and_single_delivery_terminal_guard() {
             requested_by: "steve".to_owned(),
             source: None,
             wait: None,
+            card: None,
         })
         .unwrap();
     store

@@ -115,6 +115,7 @@ CREATE TABLE decisions (
     wait_deadline BIGINT NOT NULL DEFAULT 0,
     wait_on_timeout TEXT NOT NULL DEFAULT 'close',
     resolved_by TEXT,
+    card TEXT,
     UNIQUE (workspace_id, subject_type, subject_id, kind, source_revision)
 );
 CREATE TABLE decision_choice_receipts (

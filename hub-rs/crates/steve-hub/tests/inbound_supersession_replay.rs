@@ -339,6 +339,7 @@ fn inbound_replay_15k_space_keeps_snapshot_and_ws_heartbeats_responsive() {
                     question_template: None,
                     source: None,
                     wait: None,
+                    card: None,
                 })?;
 
                 Ok((draft_ids, ask.id))

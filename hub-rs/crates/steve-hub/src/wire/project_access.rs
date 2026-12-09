@@ -2725,6 +2725,7 @@ fn upsert_alert_card_tx(
             revision: format!("{subject_id}:{settled}"),
         }),
         wait: None,
+        card: None,
     })?;
     metrics::counter!(
         "steve_project_binding_alerts_total",
@@ -2811,6 +2812,7 @@ fn upsert_proposal_card_tx(
             revision: format!("{subject_id}:{settled}"),
         }),
         wait: None,
+        card: None,
     })?;
     Ok(opened.id)
 }

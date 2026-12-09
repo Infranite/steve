@@ -2563,6 +2563,7 @@ pub fn open_or_merge_ci_rerun_decision(
             revision: format!("ci_rerun:{settled}:{fail_key}"),
         }),
         wait: None,
+        card: None,
     })?;
     metrics::counter!(
         "steve_github_ci_dedupe_total",

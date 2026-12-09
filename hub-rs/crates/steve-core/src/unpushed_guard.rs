@@ -382,6 +382,7 @@ impl Tx<'_> {
             requested_by: requested_by.to_string(),
             source: None,
             wait: None,
+            card: None,
         })
     }
 }

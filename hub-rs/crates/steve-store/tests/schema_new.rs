@@ -66,10 +66,10 @@ const NEW_TABLES: [(&str, i64); 60] = [
     ("goal_proposals", 192),
     ("goal_pending_ticks", 192),
     ("plugin_install_effects", 193),
-    ("attention_type_settings", 194),
-    ("attention_tombstones", 194),
-    ("attention_candidates_log", 194),
-    ("attention_type_reviews", 194),
+    ("attention_type_settings", 195),
+    ("attention_tombstones", 195),
+    ("attention_candidates_log", 195),
+    ("attention_type_reviews", 195),
 ];
 
 fn has_table(c: &Connection, name: &str) -> bool {

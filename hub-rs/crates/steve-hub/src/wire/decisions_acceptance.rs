@@ -2527,6 +2527,7 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                     ]),
                     requested_by: "steve".into(),
                     source: Some(DecisionSource::Record),
+                    card: None,
                     ..Default::default()
                 })?;
                 attention_intake::insert_type_review(

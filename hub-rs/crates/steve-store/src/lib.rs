@@ -26,6 +26,7 @@ pub mod bot_dispatch;
 mod bus;
 pub mod calendar;
 pub mod caps;
+pub mod card_fallback;
 pub mod compact;
 mod contract;
 pub use contract::approval;

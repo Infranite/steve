@@ -29,7 +29,9 @@ export const WITH_WORDS: Record<string, readonly string[]> = { chan_message: ["v
 
 
 export const FLOW_SUBJECTS = ["flow_step", "signal", "flow_run"]
-export const isPeopleDecision = (w: { type: string; subject: string }) => w.subject === "party_merge" || w.type === "confirm"
+export const PEOPLE_CONFIRM_SUBJECTS = new Set(["party_merge", "attr_value", "attr_def", "steward"])
+export const isPeopleDecision = (w: { type: string; subject: string }) =>
+  w.subject === "party_merge" || (w.type === "confirm" && PEOPLE_CONFIRM_SUBJECTS.has(w.subject))
 const MODULE_SUBJECTS = ["secret_use", "connection", "space"] as const
 export type ModuleCardSubject = typeof MODULE_SUBJECTS[number]
 export const isModuleCard = (subject: string): subject is ModuleCardSubject => (MODULE_SUBJECTS as readonly string[]).includes(subject)

@@ -856,6 +856,7 @@ pub fn evaluate_attention_act_rates(
                     ATTENTION_TYPE_REVIEW_CHOICE_KEEP.to_owned(),
                 ]),
                 requested_by: "steve".to_owned(),
+                card: None,
                 ..Default::default()
             })?;
             attention_intake::insert_type_review(
