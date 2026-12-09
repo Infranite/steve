@@ -101,6 +101,8 @@ pub(crate) struct Effects {
     pub(crate) supplements: Vec<crate::after::PrSupplement>,
     /// Automatic infrastructure CI workflow reruns on the owner's own pull requests.
     pub(crate) auto_reruns: Vec<crate::after::AutoRerun>,
+    /// Owner to-do candidates and upstream completion sync transitions (`#1207`).
+    pub(crate) attention: Vec<steve_types::AttentionCandidate>,
     /// Processed late (a retry, the recovery after a restart): its view may be older than what is
     /// stored meanwhile, which then stays.
     pub(crate) late: bool,
@@ -1946,23 +1948,24 @@ impl GitHub {
         let action = p["action"].as_str().unwrap_or_default();
         match event {
             "pull_request" => {
-                let requested: Vec<String> = if action == "review_requested" {
-                    p["requested_reviewer"]["login"]
-                        .as_str()
-                        .map(|l| vec![l.to_string()])
-                        .unwrap_or_default()
-                } else if action == "poll" {
-                    p["pull_request"]["requested_reviewers"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|u| u["login"].as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                let requested: Vec<String> =
+                    if action == "review_requested" || action == "review_request_removed" {
+                        p["requested_reviewer"]["login"]
+                            .as_str()
+                            .map(|l| vec![l.to_string()])
+                            .unwrap_or_default()
+                    } else if action == "poll" {
+                        p["pull_request"]["requested_reviewers"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|u| u["login"].as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                 self.sync_pr(
                     tx,
                     repo,
@@ -2206,11 +2209,34 @@ impl GitHub {
             (Some(_), None) => false,
             (None, _) => true,
         };
-        if assignees_opt.is_some() || (!is_open && is_fresh_pr_view) {
-            let mut repos = steve_store::github::Repositories::new(tx);
-            if let Some(mut st) = repos.poll_state(&repo.id)? {
+        let has_review_payload = v["requested_reviewers"].is_array()
+            || matches!(action, "review_requested" | "review_request_removed");
+        if assignees_opt.is_some() || has_review_payload || (!is_open && is_fresh_pr_view) {
+            let poll_opt = steve_store::github::Repositories::new(tx).poll_state(&repo.id)?;
+            if let Some(mut st) = poll_opt {
                 let mut dirty = false;
-                if let Some(assignees) = assignees_opt.as_deref() {
+                if is_fresh_pr_view {
+                    let removed_rev = (action == "review_request_removed")
+                        .then(|| requested.first().map(String::as_str))
+                        .flatten();
+                    let added_rev = if action == "review_request_removed" {
+                        &[]
+                    } else {
+                        requested
+                    };
+                    dirty |= crate::attention::sync_pr_attention(
+                        tx,
+                        repo,
+                        &row,
+                        v,
+                        action,
+                        added_rev,
+                        removed_rev,
+                        sender["login"].as_str(),
+                        &mut st,
+                        &mut fx.attention,
+                    )?;
+                } else if let Some(assignees) = assignees_opt.as_deref() {
                     dirty |= crate::ci_triage::update_pr_assignees_in_poll_state(
                         &mut st, &row.id, is_open, assignees,
                     );
@@ -2219,7 +2245,7 @@ impl GitHub {
                     dirty |= crate::ci_triage::clear_pr_auto_rerun_state(&mut st, &row.id);
                 }
                 if dirty {
-                    repos.set_poll_state(&repo.id, &st)?;
+                    steve_store::github::Repositories::new(tx).set_poll_state(&repo.id, &st)?;
                 }
             }
         }
@@ -2379,7 +2405,7 @@ impl GitHub {
         // Review requested from one of the workspace's users.
         let fresh = prev.is_none() && updated >= repo.created;
         let newly = prev.as_ref().is_some_and(|p| p.review_state != "requested") || fresh;
-        if row.state == "open" && newly {
+        if row.state == "open" && newly && action != "review_request_removed" {
             for login in requested {
                 if steve_store::accounts::is_user_handle(tx, &repo.workspace_id, login)? {
                     let summary = format!(
@@ -2510,6 +2536,7 @@ impl GitHub {
         }
         let (_, bot) = self.conn_login(tx, repo);
         let reviewer = s(&r["user"]["login"]);
+        crate::attention::on_review_submitted(tx, repo, &pr, &reviewer, &mut fx.attention)?;
         let watched = pr.opened_by == "steve" || pr.item_id.is_some();
         let body = r["body"].as_str().unwrap_or_default().trim();
         let verb = match state.as_str() {
@@ -2704,6 +2731,14 @@ impl GitHub {
             steve_store::github::upsert_issue(tx, &row)?;
             fx.gh.insert(row.id.clone());
         }
+        crate::attention::sync_issue_attention(
+            tx,
+            repo,
+            &row,
+            v,
+            sender["login"].as_str(),
+            &mut fx.attention,
+        )?;
         if prev.is_none() && row.state == "open" && created >= repo.created {
             fx.signals.push(SignalEvent {
                 type_key: "github.issue_opened".into(),
@@ -3004,6 +3039,7 @@ impl GitHub {
                         },
                         now,
                     )?;
+                    crate::attention::on_pr_checks_passed(tx, repo, &pr, &mut fx.attention)?;
                     if !before_passed {
                         fx.check_metrics.push(("pr", "passed"));
                         fx.signals.push(self.pr_signal(
@@ -3062,6 +3098,13 @@ impl GitHub {
                         CiFailureOwner::Item { item_id } => Some(item_id.clone()),
                         _ => pr.item_id.clone(),
                     };
+                    crate::attention::on_pr_checks_failed(
+                        tx,
+                        repo,
+                        &pr,
+                        resolved_item_id.as_deref(),
+                        &mut fx.attention,
+                    )?;
                     let mut ev = self.pr_signal(
                         repo,
                         &pr,

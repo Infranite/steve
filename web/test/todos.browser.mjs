@@ -18,18 +18,18 @@ const itemViews = [itemView(402, "Coordinator skeleton", "done"), itemView(427, 
 const state = { version: "fixture", web_version: "fixture", owner: false, workspace: ws, workspaces: [ws], items: [item(402, "Coordinator skeleton", "done"), item(427, "Node heartbeat and reconnect", "run"), item(433, "Sort the November receipts", "run"), item(440, "Load test for 100 Nodes", "prop")], decisions: [], recent: [], bots: [], allBots: [], projects: [], tags: [], tagUses: {}, thread: [], settings: { theme: "light" }, sessions: [], devices: [], runtimes: [], notifications: [], notifySeen: 0 }
 
 let seq = 0
-const todo = (text, extra = {}) => ({ id: "td_" + ++seq, text, state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: null, due_date: null, source: "you", writer: "reader", created: at(10) + seq, updated: at(10) + seq, closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [], ...extra })
+const todo = (text, extra = {}) => ({ id: "td_" + ++seq, text, state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: null, due_date: null, origin: { kind: "requested", by: "owner" }, writer: "reader", created: at(10) + seq, updated: at(10) + seq, closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [], ...extra })
 function fixture() {
   seq = 0
   const goal = todo("Ship the Hub coordinator by end of December", { id: "goal1", kind: "goal", target_date: "2026-12-31" })
   const review = todo("Q4 review", { id: "goal2", kind: "goal", target_date: "2026-12-05" })
   const g = { id: goal.id, text: goal.text }
   const todos = [goal, review,
-    todo("Reply to Morgan about the Q3 data definitions", { due_date: "2026-11-14", source: "steve", sources: [{ conv: "mail_thread:m1", message: "mm1", name: "Mail", href: null, excerpt: "Can you confirm the Q3 numbers?" }] }),
+    todo("Reply to Morgan about the Q3 data definitions", { due_date: "2026-11-14", origin: { kind: "inferred", source: { kind: "flow_source", source: "digest" } }, sources: [{ conv: "mail_thread:m1", message: "mm1", name: "Mail", href: null, excerpt: "Can you confirm the Q3 numbers?" }] }),
     todo("Prepare a one-page funding update", { due: at(18, 10, 30), pri: 3 }),
     todo("Submit the expense report", { due: at(18, 18), star: true }),
     todo("Write the beta release notes", { due_date: "2026-11-20", parent: g }),
-    todo("Book a badminton court for Saturday", { due_date: "2026-11-20", source: "agent" }),
+    todo("Book a badminton court for Saturday", { due_date: "2026-11-20", origin: { kind: "requested", by: "agent" } }),
     todo("Invite three early users", { due_date: "2026-11-25", parent: g }),
     todo("Read up on CalDAV incremental sync"),
     todo("Replace the home router", { snooze_until: at(23, 9) }),

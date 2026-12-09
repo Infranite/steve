@@ -17,7 +17,7 @@ import {
   isStandaloneSessionActive,
   placement,
 } from "./attention-placement.ts"
-import { byUrgency, type Todo } from "../todos/model.ts"
+import { byUrgency, isClosedBySource, isInferredTodo, safeTodoLink, type Todo } from "../todos/model.ts"
 import type { DecisionView } from "../gen/DecisionView.ts"
 import type { GoalStepPreview } from "../gen/GoalStepPreview.ts"
 import type { GoalSummary } from "../gen/GoalSummary.ts"
@@ -40,7 +40,7 @@ export type ChatTodoGroupId = "decide" | "todo" | "running" | "idle" | "done"
 export const DEFAULT_COLLAPSED_GROUPS: ReadonlySet<ChatTodoGroupId> = new Set<ChatTodoGroupId>(
   DEFAULT_COLLAPSED_SLOT_KEYS,
 )
-export type ChatTodoSourceKind = "chat" | "mail" | "calendar" | "doc" | "session" | "personal" | "signal" | "integration"
+export type ChatTodoSourceKind = "chat" | "mail" | "calendar" | "github" | "doc" | "session" | "personal" | "signal" | "integration"
 export type ProjectFilter =
   | { kind: "all" }
   | { kind: "none" }
@@ -123,7 +123,8 @@ export type ChatTodoRow = {
   isInferred?: boolean
   goalProgress?: { done: number; total: number } | null
   steveGoal?: SteveGoalRowData
-  doneBy?: "you" | "item"
+  doneBy?: "you" | "item" | "source"
+  doneLabel?: string
   href: string
   harness: string | null
   time: ChatTodoTime
@@ -258,20 +259,35 @@ export function sourceKindForTodo(todo: Todo): { kind: ChatTodoSourceKind; label
   const first = todo.sources?.[0]
   const conv = first?.conv ?? ""
   const href = first?.href ?? ""
+  const linkLabel = todo.source_link_label?.trim() || undefined
+  if (todo.origin.kind === "inferred" && todo.origin.source.kind === "github_repo") {
+    return { kind: "github", label: linkLabel ?? todo.origin.source.repo_full_name }
+  }
   if (
     todo.block_event ||
     conv.startsWith("calendar:") ||
     conv.startsWith("cal:") ||
     href.startsWith("#/calendar")
   ) {
-    return { kind: "calendar", label: first?.name ?? undefined }
+    return { kind: "calendar", label: linkLabel ?? first?.name ?? undefined }
   }
-  if (conv.startsWith("mail_thread:") || conv.startsWith("mail:") || href.startsWith("#/mail")) {
-    return { kind: "mail", label: first?.name ?? undefined }
+  if (
+    (todo.origin.kind === "inferred" && todo.origin.source.kind === "mail_folder") ||
+    conv.startsWith("mail_thread:") ||
+    conv.startsWith("mail:") ||
+    href.startsWith("#/mail")
+  ) {
+    return { kind: "mail", label: linkLabel ?? first?.name ?? undefined }
   }
-  if (conv.startsWith("space:") || href.startsWith("#/channels") || href.startsWith("#/c/")) {
-    return { kind: "chat", label: first?.name ?? undefined }
+  if (
+    (todo.origin.kind === "inferred" && todo.origin.source.kind === "channel_space") ||
+    conv.startsWith("space:") ||
+    href.startsWith("#/channels") ||
+    href.startsWith("#/c/")
+  ) {
+    return { kind: "chat", label: linkLabel ?? first?.name ?? undefined }
   }
+  if (linkLabel) return { kind: "integration", label: linkLabel }
   if (first?.name) return { kind: "doc", label: first.name }
   if (todo.matter?.title) return { kind: "doc", label: todo.matter.title }
   return { kind: "personal" }
@@ -585,10 +601,11 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
         ...proj,
         sourceKind: src.kind,
         sourceLabel: src.label,
-        sourceHref: firstSource?.href ?? null,
+        sourceHref: safeTodoLink(td.source_link) ?? safeTodoLink(firstSource?.href),
         sourceAccount: firstSource?.account ?? null,
-        isInferred: td.source === "steve",
-        doneBy: "you",
+        isInferred: isInferredTodo(td),
+        doneBy: isClosedBySource(td) ? "source" : "you",
+        doneLabel: td.source_closed_label ?? undefined,
         href: `#/todos/${td.id}`,
         harness: null,
         time: { kind: "hm", at: closedAt },
@@ -625,9 +642,9 @@ export function buildChatTodoRows(input: BuildChatTodosInput): BuiltChatTodos {
       ...proj,
       sourceKind: src.kind,
       sourceLabel: src.label,
-      sourceHref: firstSource?.href ?? null,
+      sourceHref: safeTodoLink(td.source_link) ?? safeTodoLink(firstSource?.href),
       sourceAccount: firstSource?.account ?? null,
-      isInferred: td.source === "steve",
+      isInferred: isInferredTodo(td),
       goalProgress: td.kind === "goal" && td.progress ? { done: td.progress.done, total: td.progress.total } : null,
       href: `#/todos/${td.id}`,
       harness: null,

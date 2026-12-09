@@ -121,8 +121,11 @@ pub(crate) fn pending_on(c: &Connection, ws: &str, user: &str, now: i64) -> Resu
        LEFT JOIN items i ON i.id=d.item_id AND i.workspace_id=d.workspace_id
        LEFT JOIN goal_proposals gp
          ON gp.id=d.subject_id AND gp.workspace_id=d.workspace_id AND d.subject_type=?4
+       LEFT JOIN attention_type_reviews atr
+         ON atr.id=d.subject_id AND atr.workspace_id=d.workspace_id AND d.subject_type=?5
        WHERE d.workspace_id=?1 AND d.status='open' AND NOT(d.kind='confirm' AND d.subject_type='mem')
          AND (d.subject_type<>?4 OR gp.owner=?3)
+         AND (d.subject_type<>?5 OR atr.owner=?3)
          AND (i.id IS NULL OR (i.archived=0 AND NOT(
            json_valid(i.snooze) AND coalesce(json_extract(i.snooze,'$.until'),0)>?2
            AND coalesce(json_extract(i.snooze,'$.label'),'')<>'')))
@@ -130,7 +133,13 @@ pub(crate) fn pending_on(c: &Connection, ws: &str, user: &str, now: i64) -> Resu
     )?;
     Ok(st
         .query_map(
-            params![ws, now, user, steve_types::GOAL_PROPOSAL_SUBJECT_TYPE],
+            params![
+                ws,
+                now,
+                user,
+                steve_types::GOAL_PROPOSAL_SUBJECT_TYPE,
+                steve_types::ATTENTION_TYPE_REVIEW_SUBJECT_TYPE,
+            ],
             |r| {
                 let id: String = r.get(0)?;
                 Ok(Entry::new(id.clone(), r.get(1)?, "inbox", id))
@@ -486,7 +495,7 @@ pub fn since_counts(
         let inferred_todos: i64 = conn.query_row(
             "SELECT count(*) FROM todos
              WHERE workspace_id = ?1 AND owner = ?2 AND kind = 'todo'
-               AND state = 'open' AND source = 'steve' AND created > ?3
+               AND state = 'open' AND origin_kind = 'inferred' AND created > ?3
                AND (snooze_until IS NULL OR snooze_until <= ?4)",
             params![ws, user, since, now],
             |row| row.get(0),
@@ -555,6 +564,11 @@ mod tests {
                 w.members().add("default", "u1", "owner", 1)?;
                 w.members().add("default", "u2", "member", 1)?;
 
+                let sample_src = || steve_types::SourceRef::FlowSource {
+                    connection_id: Some("digest".into()),
+                    source: "digest".into(),
+                    scope_ext_id: Some("sp_test".into()),
+                };
                 // Todos for u1: 1 completed after `since`, 2 open after `since` (1 inferred), 1 before `since`.
                 let td_old = Todos(w).insert(TodoInput {
                     ws: "default",
@@ -564,10 +578,11 @@ mod tests {
                         kind: "todo".into(),
                         ..Default::default()
                     },
-                    source: "you",
+                    origin: steve_types::TodoOrigin::requested_owner(),
                     writer: "u1",
                     packet: None,
                     inferred_kind: None,
+                    sync: Default::default(),
                     now: since - 100,
                 })?;
                 let _ = td_old;
@@ -579,10 +594,11 @@ mod tests {
                         kind: "todo".into(),
                         ..Default::default()
                     },
-                    source: "you",
+                    origin: steve_types::TodoOrigin::requested_owner(),
                     writer: "u1",
                     packet: None,
                     inferred_kind: None,
+                    sync: Default::default(),
                     now: since + 50,
                 })?;
                 Todos(w).set_state("default", &td_done, "done", None, since + 200)?;
@@ -594,10 +610,11 @@ mod tests {
                         kind: "todo".into(),
                         ..Default::default()
                     },
-                    source: "you",
+                    origin: steve_types::TodoOrigin::requested_owner(),
                     writer: "u1",
                     packet: None,
                     inferred_kind: None,
+                    sync: Default::default(),
                     now: since + 300,
                 })?;
                 Todos(w).insert(TodoInput {
@@ -608,10 +625,11 @@ mod tests {
                         kind: "todo".into(),
                         ..Default::default()
                     },
-                    source: "steve",
+                    origin: steve_types::TodoOrigin::inferred(sample_src()),
                     writer: "bot_digest",
                     packet: None,
                     inferred_kind: None,
+                    sync: Default::default(),
                     now: since + 400,
                 })?;
                 // Snoozed todo past `now` must be excluded from new & inferred away counts.
@@ -624,10 +642,11 @@ mod tests {
                         snooze_until: Some(now + 60_000),
                         ..Default::default()
                     },
-                    source: "steve",
+                    origin: steve_types::TodoOrigin::inferred(sample_src()),
                     writer: "bot_digest",
                     packet: None,
                     inferred_kind: None,
+                    sync: Default::default(),
                     now: since + 420,
                 })?;
                 // Another user's todo must not leak into u1's counts.
@@ -639,10 +658,11 @@ mod tests {
                         kind: "todo".into(),
                         ..Default::default()
                     },
-                    source: "steve",
+                    origin: steve_types::TodoOrigin::inferred(sample_src()),
                     writer: "bot_digest",
                     packet: None,
                     inferred_kind: None,
+                    sync: Default::default(),
                     now: since + 450,
                 })?;
 

@@ -51,6 +51,8 @@ export default {
       showingLatest: "仅显示最新 {{shown}} 条，共 {{total}} 条",
       silentExpiry24h: "24 小时后若未处理将自动过期",
     },
+    attentionTypeReview: "{{source}} · {{type}} 近 {{days}} 天仅处理 {{acted}}/{{total}} 条，要关闭这类自动待办吗？",
+    attentionTypeReviewDetail: "过去 {{days}} 天共生成 {{total}} 条自动待办，你处理了 {{acted}} 条（低于 {{threshold}}%）。关闭后不再自动创建这类待办，随时可在「设置 › 通知」重新打开。",
     openGitHubPullRequestDraft: "在验收前开一个草稿 PR（{{repo}} → {{base}}）：{{title}}",
     openGitHubPullRequest: "在验收前开一个 PR（{{repo}} → {{base}}）：{{title}}",
     openGitHubIssuePrivate: "在仓库 {{repo}} 开一个 Issue：{{title}}",

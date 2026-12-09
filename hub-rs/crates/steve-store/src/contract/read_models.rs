@@ -458,6 +458,7 @@ impl<C: Read> AttentionReads<'_, C> {
             .eq("confirm")
             .and(Expr::col(("decisions", "subject_type")).eq("mem"));
         let goal_proposal_subject = steve_types::GOAL_PROPOSAL_SUBJECT_TYPE;
+        let attention_review_subject = steve_types::ATTENTION_TYPE_REVIEW_SUBJECT_TYPE;
         let count = self
             .0
             .one(
@@ -483,6 +484,19 @@ impl<C: Read> AttentionReads<'_, C> {
                                 Expr::col(("decisions", "subject_type")).eq(goal_proposal_subject),
                             ),
                     )
+                    .left_join(
+                        "attention_type_reviews",
+                        Expr::col(("attention_type_reviews", "id"))
+                            .equals(("decisions", "subject_id"))
+                            .and(
+                                Expr::col(("attention_type_reviews", "workspace_id"))
+                                    .equals(("decisions", "workspace_id")),
+                            )
+                            .and(
+                                Expr::col(("decisions", "subject_type"))
+                                    .eq(attention_review_subject),
+                            ),
+                    )
                     .and_where(Expr::col(("decisions", "workspace_id")).eq(ws))
                     .and_where(Expr::col(("decisions", "status")).eq("open"))
                     .and_where(memory_confirm.not())
@@ -490,6 +504,11 @@ impl<C: Read> AttentionReads<'_, C> {
                         Expr::col(("decisions", "subject_type"))
                             .ne(goal_proposal_subject)
                             .or(Expr::col(("goal_proposals", "owner")).eq(user)),
+                    )
+                    .and_where(
+                        Expr::col(("decisions", "subject_type"))
+                            .ne(attention_review_subject)
+                            .or(Expr::col(("attention_type_reviews", "owner")).eq(user)),
                     )
                     .and_where(
                         item.is_null().or(Expr::col(("items", "archived"))

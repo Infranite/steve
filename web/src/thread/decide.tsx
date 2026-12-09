@@ -21,6 +21,7 @@ import { CardOptionEffects, StructuredCardBody, cardOptionById, mapCardOptions }
 import { SendRecovery } from "@/channels/send-recovery"
 import { outContext, type ROutContext } from "@/api/channels"
 import { t as tr, useT } from "@/i18n"
+import { attentionSpecText } from "@/i18n/decision"
 import { inboxDecisionHref } from "@/inbox-link"
 import { FLOW_SUBJECTS, hasOptionIds, isModuleCard, isPeopleDecision, optionKey, WITH_WORDS, WORDS_OPTIONS } from "@/decision-options"
 import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
@@ -137,6 +138,23 @@ function Detail({ w, extra, reply = false, hideBody = false, ownChannelLinks = f
           ? <><ProjectNodeBindingProposalDetail prompt={w.prompt} />{w.card ? <StructuredCardBody card={w.card} hideBody extra={extra} /> : extra}</>
           : w.prompt?.code === "project_node_access_alert"
             ? <><ProjectNodeAccessAlertDetail prompt={w.prompt} />{w.card ? <StructuredCardBody card={w.card} hideBody extra={extra} /> : extra}</>
+            : w.prompt?.code === "attention_type_review"
+              ? <>
+                  <div className="flex flex-col gap-1 rounded-lg bg-muted/55 px-3 py-2 type-footnote text-muted-foreground" data-attention-type-review>
+                    <div className="font-medium text-foreground">
+                      {attentionSpecText("attentionSourceLabels", w.prompt.source_id, w.prompt.source_label)} · {attentionSpecText("attentionTypeLabels", w.prompt.candidate_type, w.prompt.candidate_type_label, w.prompt.source_id)}
+                    </div>
+                    <div>
+                      {t("views:decision.attentionTypeReviewDetail", {
+                        acted: Number(w.prompt.acted_count),
+                        total: Number(w.prompt.total_count),
+                        days: Number(w.prompt.window_days),
+                        threshold: Number(w.prompt.min_act_rate_pct),
+                      })}
+                    </div>
+                  </div>
+                  {w.card ? <StructuredCardBody card={w.card} hideBody extra={extra} /> : extra}
+                </>
             : w.prompt?.code === "install_plugin" || w.subject === "plugin_install"
               ? (w.card ? <StructuredCardBody card={w.card} hideBody extra={extra} /> : extra)
               : <>

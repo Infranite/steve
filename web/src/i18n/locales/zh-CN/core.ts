@@ -60,6 +60,7 @@ export default {
     project_node_access_alert: { recheck: "重新验证", unbind: "解绑节点" },
     project_node_binding_proposal: { confirm: "验证并绑定", reject: "拒绝" },
     unpushed_commits: { open_pr: "开 PR", discard: "不要了" },
+    attention_type_review: { disable: "关闭这类待办", keep: "继续保留" },
   },
   /* what became of an approved release */
   rel: {
@@ -135,6 +136,7 @@ export default {
     project_node_access_alert: { recheck: "访问验证通过，绑定已恢复", unbind: "已解绑该节点", dismiss: "已暂时忽略，原因变化或恢复后再次失效会再提醒" },
     project_node_binding_proposal: { confirm: "已验证并启用节点绑定", reject: "已拒绝节点绑定提议" },
     unpushed_commits: { open_pr: "已通知 Agent 推送并开 PR", discard: "已放弃未推送提交，事项完成" },
+    attention_type_review: { disable: "已关闭这类自动待办", keep: "已保留这类自动待办", dismiss: "已保留这类自动待办" },
     any: { wait: "已安排等待配额恢复", pass: "已验收，事项完成", rework: "已发回返工", yes: "已确认", no: "已处理", continue: "已让它继续", delivered: "已确认交付并验收", look: "已暂停，等你处理", tosteve: "已交给 Steve", drop: "已放弃", deny: "已拒绝" },
     confirmYes: "已确认",
     confirmNo: "已记下：不对",

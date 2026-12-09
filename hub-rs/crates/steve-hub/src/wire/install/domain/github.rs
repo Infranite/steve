@@ -34,6 +34,7 @@ install! { install(reg, cx) [conns, gh_env, gh_slot, plugins] => [conns, gh, plu
     gh.set_plugin_repos(Arc::new(HubPluginRepos(plugins.clone())));
     gh.set_core(Arc::new(hp::GhItems(core.clone())));
     gh.set_session_sink(Arc::new(hp::CoreSessions(core.clone())));
+    gh.set_attention_submitter(Arc::new(core.clone()));
 }}
 
 install! { start(reg, _cx) [flow, gh, mut jobs, sink] => [flow, gh, gh_sink, jobs, sink] {

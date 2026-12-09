@@ -18,7 +18,7 @@ const ev = (start, end, extra = {}) => ({
 const allDay = (from, to, extra = {}) => ev(0, 0, { all_day: true, start: from, end: to, ...extra })
 const todo = (extra = {}) => ({
   id: "td" + ++n, text: "todo " + n, state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: null, due_date: null,
-  source: "you", writer: "u1", created: 0, updated: 0, closed: null, kind: "todo", parent: null, target_date: null,
+  origin: { kind: "requested", by: "owner" }, writer: "u1", created: 0, updated: 0, closed: null, kind: "todo", parent: null, target_date: null,
   remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [], ...extra,
 })
 

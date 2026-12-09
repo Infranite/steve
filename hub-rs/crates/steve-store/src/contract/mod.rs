@@ -16,6 +16,7 @@ pub mod account_rows;
 pub mod accounts;
 pub(crate) mod alarms;
 pub mod approval;
+pub mod attention_intake;
 mod attribute_rows;
 pub mod audit;
 pub mod auto_outputs;

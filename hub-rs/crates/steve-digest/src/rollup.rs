@@ -735,16 +735,22 @@ mod tests {
         let (t1, t2, t3) = env
             .store()
             .write(|w| -> Result<(String, String, String)> {
+                let digest_src = steve_types::SourceRef::FlowSource {
+                    connection_id: None,
+                    source: "digest".into(),
+                    scope_ext_id: Some("space:sp_test".into()),
+                };
                 let t1 = crate::todo::create(
                     w,
                     &crate::todo::NewTodo {
                         ws: WS,
                         owner: ME,
                         text: "Send spec to team",
-                        source: "steve",
                         writer: "steve",
                         inferred_kind: Some(InferredTodoKind::SelfCommitment),
-                        ..Default::default()
+                        ..crate::todo::NewTodo::with_origin(steve_types::TodoOrigin::inferred(
+                            digest_src.clone(),
+                        ))
                     },
                     NOW,
                 )?;
@@ -754,10 +760,11 @@ mod tests {
                         ws: WS,
                         owner: ME,
                         text: "Approve release budget",
-                        source: "steve",
                         writer: "steve",
                         inferred_kind: Some(InferredTodoKind::ApprovalWaiting),
-                        ..Default::default()
+                        ..crate::todo::NewTodo::with_origin(steve_types::TodoOrigin::inferred(
+                            digest_src.clone(),
+                        ))
                     },
                     NOW + 1,
                 )?;
@@ -767,10 +774,11 @@ mod tests {
                         ws: WS,
                         owner: ME,
                         text: "Share API docs",
-                        source: "steve",
                         writer: "steve",
                         inferred_kind: Some(InferredTodoKind::RequestToOwner),
-                        ..Default::default()
+                        ..crate::todo::NewTodo::with_origin(steve_types::TodoOrigin::inferred(
+                            digest_src,
+                        ))
                     },
                     NOW + 2,
                 )?;

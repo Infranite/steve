@@ -271,8 +271,8 @@ fn migration_186_creates_digest_hierarchy_and_enforces_auto_output_contracts() {
         let c = Connection::open(&path).unwrap();
         let bad_kind = c
             .execute(
-                "INSERT INTO todos(id,workspace_id,owner,text,source,writer,created,updated,inferred_kind)
-                 VALUES('td_bad','default','owner','x','steve','steve',1,1,'noise')",
+                "INSERT INTO todos(id,workspace_id,owner,text,origin_kind,origin_source_ref,writer,created,updated,inferred_kind)
+                 VALUES('td_bad','default','owner','x','inferred','{\"kind\":\"flow_source\",\"source\":\"digest\"}','steve',1,1,'noise')",
                 [],
             )
             .unwrap_err();
@@ -294,8 +294,8 @@ fn migration_186_creates_digest_hierarchy_and_enforces_auto_output_contracts() {
         );
 
         c.execute(
-            "INSERT INTO todos(id,workspace_id,owner,text,source,writer,created,updated,inferred_kind)
-             VALUES(?1,'default','owner','Please review','steve','steve',1,1,?2)",
+            "INSERT INTO todos(id,workspace_id,owner,text,origin_kind,origin_source_ref,writer,created,updated,inferred_kind)
+             VALUES(?1,'default','owner','Please review','inferred','{\"kind\":\"flow_source\",\"source\":\"digest\"}','steve',1,1,?2)",
             params!["td_ok", InferredTodoKind::RequestToOwner.as_str()],
         )
         .unwrap();

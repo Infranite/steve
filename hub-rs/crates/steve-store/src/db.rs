@@ -403,8 +403,11 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/193.sql"),
     // 194: Structured owner-facing decision card payload column on decisions (#730).
     include_str!("../migrations/194.sql"),
-    // 195: project-level custom reclaimable build artifact paths (#740).
+    // 195: Attention P3 (#1207): typed TodoOrigin, upstream sync metadata, StepWait::Source,
+    // per-type settings, Not-mine tombstones, candidate ledger, and act-rate reviews.
     include_str!("../migrations/195.sql"),
+    // 196: project-level custom reclaimable build artifact paths (#740).
+    include_str!("../migrations/196.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).
