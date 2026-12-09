@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use steve_flow::Core;
 use steve_store::StoreError;
-use steve_store::conversation_scopes::{self, ScopeState, TurnStatus};
+use steve_store::channel_task_bindings;
+use steve_store::conversation_scopes::{
+    self, ScopeState, ScopeTaskKind, ScopeTaskStatus, TurnStatus,
+};
 
 use super::queue::{DispatchStep, dispatch_next_turn};
 use super::{
@@ -21,6 +24,13 @@ pub struct RecoveryReport {
     pub cancelled_stale: usize,
     pub failed_orphaned: usize,
     pub dispatched: usize,
+}
+
+/// Summary returned by [`reconcile_running_tasks`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TaskRecoveryReport {
+    pub settled: usize,
+    pub orphaned: usize,
 }
 
 /// Summary returned by [`expire_idle_scopes_once`].
@@ -256,6 +266,151 @@ async fn sweep_pending_turns(
     Ok(report)
 }
 
+/// Reconciles `running` background `ScopeTaskKind::Item` tasks across all workspaces using
+/// `(created_at, id)` keyset pagination, settling items that already reached a terminal phase
+/// without a delivered `WorkEvent::Item` and marking tasks whose underlying item row vanished as
+/// [`ScopeTaskStatus::Orphaned`].
+pub async fn reconcile_running_tasks(
+    rt: &ScopeRuntime,
+    ch: &Channels,
+    core: Arc<dyn Core>,
+    now_ms: i64,
+) -> ChannelResult<TaskRecoveryReport> {
+    let mut report = TaskRecoveryReport::default();
+    let workspaces = ch.store().workspaces().ids()?;
+    for ws in workspaces {
+        let mut after: Option<(i64, String)> = None;
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        loop {
+            let cursor = after.as_ref().map(|(ts, id)| (*ts, id.as_str()));
+            let batch = ch.store().read(|r| {
+                conversation_scopes::list_running_tasks_in_workspace_after(
+                    r,
+                    &ws,
+                    cursor,
+                    SCOPE_LIST_PAGE_SIZE,
+                )
+            })?;
+            let page_len = batch.len();
+            if page_len == 0 {
+                break;
+            }
+            after = batch.last().map(|t| (t.created_at, t.id.clone()));
+            for task in batch {
+                if !seen_ids.insert(task.id.clone())
+                    || task.task_kind != ScopeTaskKind::Item
+                    || task.result_delivered_at.is_some()
+                {
+                    continue;
+                }
+                let Some(item_id) = task.item_id.as_deref() else {
+                    let key = super::tasks::task_settling_key(&task.id);
+                    let Some(_guard) = rt.try_begin_settling(&key) else {
+                        continue;
+                    };
+                    match ch.store().write(|w| {
+                        conversation_scopes::transition_task_status(
+                            w,
+                            &ws,
+                            &task.id,
+                            ScopeTaskStatus::Running,
+                            ScopeTaskStatus::Orphaned,
+                            None,
+                            now_ms,
+                        )
+                    }) {
+                        Ok(true) => report.orphaned += 1,
+                        Ok(false) => {}
+                        Err(err) => tracing::warn!(
+                            ws = %ws,
+                            task_id = %task.id,
+                            "failed to orphan item-less background task: {err}"
+                        ),
+                    }
+                    continue;
+                };
+                let is_terminal = match core.item_info(&ws, item_id).await {
+                    Ok(Some(info)) => Some(info.phase.eq_ignore_ascii_case("closed")),
+                    Ok(None) => None,
+                    Err(err) => {
+                        tracing::warn!(
+                            ws = %ws,
+                            task_id = %task.id,
+                            item_id,
+                            "failed to query background task item info during recovery: {err}"
+                        );
+                        continue;
+                    }
+                };
+                match is_terminal {
+                    Some(true) => {
+                        if let Err(err) = super::tasks::handle_item_event(
+                            rt,
+                            ch,
+                            core.clone(),
+                            &ws,
+                            item_id,
+                            now_ms,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                ws = %ws,
+                                task_id = %task.id,
+                                item_id,
+                                "failed to reconcile terminal background task: {err}"
+                            );
+                            continue;
+                        }
+                        if ch
+                            .store()
+                            .read(|r| conversation_scopes::get_task(r, &ws, &task.id))
+                            .ok()
+                            .flatten()
+                            .is_some_and(|t| t.status != ScopeTaskStatus::Running)
+                        {
+                            report.settled += 1;
+                        }
+                    }
+                    Some(false) => {}
+                    None => {
+                        let key = super::tasks::task_settling_key(&task.id);
+                        let Some(_guard) = rt.try_begin_settling(&key) else {
+                            continue;
+                        };
+                        match ch.store().write(|w| {
+                            let changed = conversation_scopes::transition_task_status(
+                                w,
+                                &ws,
+                                &task.id,
+                                ScopeTaskStatus::Running,
+                                ScopeTaskStatus::Orphaned,
+                                None,
+                                now_ms,
+                            )?;
+                            let _ = channel_task_bindings::deactivate(w, &ws, item_id, now_ms)?;
+                            Ok::<_, StoreError>(changed)
+                        }) {
+                            Ok(true) => report.orphaned += 1,
+                            Ok(false) => {}
+                            Err(err) => tracing::warn!(
+                                ws = %ws,
+                                task_id = %task.id,
+                                item_id,
+                                "failed to mark missing background task orphaned: {err}"
+                            ),
+                        }
+                    }
+                }
+            }
+            if page_len < SCOPE_LIST_PAGE_SIZE as usize {
+                break;
+            }
+        }
+    }
+    Ok(report)
+}
+
 /// Scans pending (`queued` / `running`) conversation scope turns workspace-by-workspace on startup
 /// using `(created_at, id)` keyset pagination:
 /// - Cancels turns whose generation lags `scope.generation` or whose scope is no longer `open`.
@@ -264,24 +419,35 @@ async fn sweep_pending_turns(
 /// - Triggers completion checks for `running` turns whose session already returned to `idle`.
 /// - Resumes current-generation `queued` scopes in deterministic `(generation, turn_seq, id)` order,
 ///   logging and continuing if any individual scope dispatch fails.
+/// - Reconciles `running` background `Item` tasks via [`reconcile_running_tasks`].
 pub async fn recover_on_startup(
     rt: &ScopeRuntime,
     ch: &Channels,
     core: Arc<dyn Core>,
     now_ms: i64,
 ) -> ChannelResult<RecoveryReport> {
-    sweep_pending_turns(rt, ch, core, now_ms, SweepMode::Startup).await
+    let report = sweep_pending_turns(rt, ch, core.clone(), now_ms, SweepMode::Startup).await?;
+    if let Err(err) = reconcile_running_tasks(rt, ch, core, now_ms).await {
+        tracing::warn!("scope startup background-task reconciliation failed: {err}");
+    }
+    Ok(report)
 }
 
 /// Periodic reconciliation sweep recovering any `running` scope turns whose session transitioned to
-/// `idle` or a terminal failure state without a delivered `WorkEvent::Session` notification.
+/// `idle` or a terminal failure state without a delivered `WorkEvent::Session` notification, along
+/// with any `running` background `Item` tasks whose terminal event was missed.
 pub(crate) async fn reconcile_running_turns(
     rt: &Arc<ScopeRuntime>,
     ch: &Channels,
     core: Arc<dyn Core>,
     now_ms: i64,
 ) -> ChannelResult<RecoveryReport> {
-    sweep_pending_turns(rt, ch, core, now_ms, SweepMode::Reconcile(rt)).await
+    let report =
+        sweep_pending_turns(rt, ch, core.clone(), now_ms, SweepMode::Reconcile(rt)).await?;
+    if let Err(err) = reconcile_running_tasks(rt, ch, core, now_ms).await {
+        tracing::warn!("scope periodic background-task reconciliation failed: {err}");
+    }
+    Ok(report)
 }
 
 /// Expires open scopes inactive before `now_ms - SCOPE_IDLE_TIMEOUT_MS` across all workspaces via
@@ -324,6 +490,7 @@ pub async fn expire_idle_scopes_once(
                 expired_in_batch += 1;
                 report.expired += 1;
                 let _ = rt.cancel_active_turn_up_to(&ws, &scope.scope_hash, scope.generation);
+                rt.clear_pending_task_summaries(&ws, &scope.scope_hash);
                 record_lifecycle(scope.scope_kind, "expire");
                 if let Some(sid) = previous_session {
                     rt.clear_session_cursor(&sid);

@@ -123,6 +123,20 @@ impl Core for NoopCore {
     ) -> Result<(), steve_flow::ScopeSessionError> {
         Err(steve_flow::ScopeSessionError::Unwired)
     }
+    async fn spawn_scope_item_task(
+        &self,
+        _req: steve_flow::SpawnScopeItemTask,
+    ) -> Result<steve_flow::ScopeTaskCreated, steve_types::ScopeTaskError> {
+        Err(steve_types::ScopeTaskError::Unwired)
+    }
+    async fn drop_item(
+        &self,
+        _ws: &str,
+        _item_id: &str,
+        _actor: &str,
+    ) -> Result<(), steve_types::ScopeTaskError> {
+        Err(steve_types::ScopeTaskError::Unwired)
+    }
 }
 
 async fn setup_with(composed: &str) -> H {

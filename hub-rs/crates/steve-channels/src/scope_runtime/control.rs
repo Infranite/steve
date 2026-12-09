@@ -213,6 +213,7 @@ pub async fn execute_reset_with_tool_scope(
         }
     }
 
+    rt.clear_pending_task_summaries(ws, &scope.scope_hash);
     if let Some(prev_sid) = previous_session_id.as_deref() {
         rt.clear_session_cursor(prev_sid);
         if let Err(err) = core.end_scope_session(ws, prev_sid).await {
@@ -269,6 +270,11 @@ pub(crate) async fn handle_inbound_control(
     if opened.scope.owner_user_id != cmd.owner_user_id {
         return Ok(Response::skipped(super::LABEL_SCOPE_SKIPPED_OWNER_MISMATCH));
     }
+    if let ScopeControlCommand::Task(sub) = cmd.command.clone() {
+        return super::tasks::handle_task_command(rt, ch, core, opened.scope, &cmd, sub, now_ms)
+            .await;
+    }
+    let cmd_str = cmd.command.as_str();
     let mkey = scope_mutation_key(&cmd.space_id, &cmd.external_id);
     let outcome = match execute_reset(
         rt,
@@ -287,7 +293,7 @@ pub(crate) async fn handle_inbound_control(
             tracing::warn!(
                 ws = %cmd.ws,
                 scope_hash = %opened.scope.scope_hash,
-                command = cmd.command.as_str(),
+                command = cmd_str,
                 "scope control reset failed: {err}"
             );
             return Ok(Response::skipped(LABEL_SCOPE_RESET_FAILED));
@@ -320,13 +326,14 @@ pub(crate) async fn handle_inbound_control(
                 &cmd.message_id,
                 &cmd.external_id,
                 cmd.thread_key.as_deref(),
+                "scope_reset",
                 &confirmation_text,
                 now_ms,
             )
             .await;
             Ok(Response {
                 by: By::Trigger {
-                    instruction: cmd.command.as_str().to_string(),
+                    instruction: cmd_str.to_string(),
                 },
                 act: Act::Reply,
                 rule: None,

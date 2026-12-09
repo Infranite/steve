@@ -435,13 +435,18 @@ async fn scope_session_routed_runtime_binding_approval_tool_scope_and_knowledge_
     let desired_before = approval.desired(&store, &sess_int.id).unwrap().unwrap();
     assert_eq!(desired_before.mode, PermissionMode::Plan);
 
-    // P0-2: SpaceOnly exposes ONLY the 3 `steve_im_*` tools scoped to the space.
+    // SpaceOnly exposes the 3 `steve_im_*` tools plus `steve_scope_send` (never `steve_scope_spawn_task`).
     let ext_reg = wired.tool_service.registry(&sess_ext, Reach::All).await;
     let mut ext_names: Vec<String> = ext_reg.entries.iter().map(|e| e.name.clone()).collect();
     ext_names.sort();
     assert_eq!(
         ext_names,
-        vec!["steve_im_history", "steve_im_media", "steve_im_thread"]
+        vec![
+            "steve_im_history",
+            "steve_im_media",
+            "steve_im_thread",
+            "steve_scope_send",
+        ]
     );
     assert!(
         wired
@@ -481,12 +486,13 @@ async fn scope_session_routed_runtime_binding_approval_tool_scope_and_knowledge_
             .iter()
             .any(|e| steve_calendar::tools::handles(&e.name))
     );
-    assert!(
-        !int_reg
-            .entries
-            .iter()
-            .any(|e| !e.read_only && e.name != "steve_tool_call")
-    );
+    assert!(!int_reg.entries.iter().any(|e| {
+        !e.read_only
+            && !matches!(
+                e.name.as_str(),
+                "steve_tool_call" | "steve_scope_send" | "steve_scope_spawn_task"
+            )
+    }));
     assert!(
         wired
             .tool_service
@@ -520,12 +526,13 @@ async fn scope_session_routed_runtime_binding_approval_tool_scope_and_knowledge_
             .iter()
             .any(|e| steve_calendar::tools::handles(&e.name))
     );
-    assert!(
-        !priv_reg
-            .entries
-            .iter()
-            .any(|e| !e.read_only && e.name != "steve_tool_call")
-    );
+    assert!(!priv_reg.entries.iter().any(|e| {
+        !e.read_only
+            && !matches!(
+                e.name.as_str(),
+                "steve_tool_call" | "steve_scope_send" | "steve_scope_spawn_task"
+            )
+    }));
 
     // P0-3: Successful read tool call persists N3 `KnowledgeUse` onto `(ws, scope_hash, gen)`.
     let search_out = wired
@@ -667,6 +674,20 @@ impl Core for NoopCore {
         _session_id: &str,
     ) -> Result<(), ScopeSessionError> {
         Err(ScopeSessionError::Unwired)
+    }
+    async fn spawn_scope_item_task(
+        &self,
+        _req: steve_flow::SpawnScopeItemTask,
+    ) -> Result<steve_flow::ScopeTaskCreated, steve_types::ScopeTaskError> {
+        Err(steve_types::ScopeTaskError::Unwired)
+    }
+    async fn drop_item(
+        &self,
+        _ws: &str,
+        _item_id: &str,
+        _actor: &str,
+    ) -> Result<(), steve_types::ScopeTaskError> {
+        Err(steve_types::ScopeTaskError::Unwired)
     }
 }
 
@@ -1391,4 +1412,286 @@ async fn r3_node_tools_cached_replay_status_cancel_and_fenced_refuse_stale_scope
     wrong_node_tools.install(service).unwrap();
     let wrong_node_err = wrong_node_tools.call(call_1).await.unwrap_err();
     assert_eq!(wrong_node_err.code, Code::Forbidden);
+}
+
+#[tokio::test]
+async fn scope_pr4a_direct_tools_g4_g8_and_non_scope_isolation() {
+    let (_dir, wired) = assemble_test_hub(18995);
+    let store = wired.tool_service.extra.store.clone();
+    let now = 5_100_000_i64;
+    store.ensure_workspace().unwrap();
+    let owner_id = store
+        .users()
+        .create("u_owner_pr4a", "Owner PR4a", None, "owner")
+        .unwrap();
+    store
+        .write(|w| {
+            steve_store::Systems(w).upsert_declared("ext_ws", "Ext", "ext_ws", now)?;
+            let owner_party = steve_store::Contacts::new(w).insert(
+                steve_store::WS,
+                &steve_store::NewParty::new("contact", "Owner PR4a", &owner_id),
+            )?;
+            let owner_acc = steve_store::Accounts(w).insert(
+                steve_store::WS,
+                &NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: owner_party.id,
+                    kind: "personal".into(),
+                    handle: "fake-realm-1:id:owner_pr4a".into(),
+                    handle_display: "Owner PR4a".into(),
+                    display_name: "Owner PR4a".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            steve_store::Connections(w).insert(&ConnRow {
+                id: "conn_1".into(),
+                workspace_id: steve_store::WS.into(),
+                account_id: owner_acc.id,
+                adapter: "ext_ws".into(),
+                auth: "none".into(),
+                granted_scopes: Vec::new(),
+                caps: vec![
+                    "msg.receive".into(),
+                    "msg.send".into(),
+                    "msg.send_as_user".into(),
+                ],
+                disabled_caps: Vec::new(),
+                credential_item: None,
+                status: "ok".into(),
+                health: HealthState::default(),
+                config: json!({}),
+                last_sync: None,
+                created_by: owner_id.clone(),
+                revision: 1,
+                created: now,
+                updated: now,
+            })?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let bot = store
+        .bots()
+        .create(
+            steve_store::WS,
+            &NewBot {
+                name: "ScopePR4aBot".into(),
+                harness: "codex".into(),
+                ..Default::default()
+            },
+            &owner_id,
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .write(|w| {
+            steve_store::bot_dispatch::join_bot_to_workspace(w, steve_store::WS, &bot.id, &[])
+        })
+        .unwrap();
+
+    let ts_space_only = CommandToolScope {
+        tier: CommandToolTier::SpaceOnly,
+        boundary: CommandBoundary::External,
+        space_disclosure: Level::Conclusion,
+        ws: steve_store::WS.into(),
+        space_id: "spc_pr4a_so".into(),
+        connection_id: "conn_1".into(),
+        user_id: owner_id.clone(),
+        owner_only: false,
+        has_cal_read: false,
+        external_or_unknown: true,
+    };
+    let ts_ext_full = CommandToolScope {
+        tier: CommandToolTier::FullReadOnly,
+        boundary: CommandBoundary::External,
+        space_disclosure: Level::Conclusion,
+        ws: steve_store::WS.into(),
+        space_id: "spc_pr4a_ext_full".into(),
+        connection_id: "conn_1".into(),
+        user_id: owner_id.clone(),
+        owner_only: false,
+        has_cal_read: false,
+        external_or_unknown: true,
+    };
+
+    let (_sh_so, sess_so) =
+        seed_scope_and_session(&store, &bot.id, "spc_pr4a_so", "th_so", &ts_space_only, now);
+    let (sh_ext_full, sess_ext_full) = seed_scope_and_session(
+        &store,
+        &bot.id,
+        "spc_pr4a_ext_full",
+        "th_ext_full",
+        &ts_ext_full,
+        now,
+    );
+    store
+        .write(|w| {
+            let t = conversation_scopes::enqueue_turn(
+                w,
+                steve_store::WS,
+                &conversation_scopes::NewScopeTurn {
+                    scope_hash: &sh_ext_full,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: "cm_pr4a_hub_1",
+                    trigger_external_id: Some("om_pr4a_hub_1"),
+                    route_kind: conversation_scopes::TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 2,
+                },
+            )?;
+            conversation_scopes::transition_turn_status(
+                w,
+                steve_store::WS,
+                &t.id,
+                conversation_scopes::TurnStatus::Queued,
+                0,
+                conversation_scopes::TurnStatus::Running,
+                None,
+                None,
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    // SpaceOnly lists `steve_scope_send`, hides `steve_scope_spawn_task`, and refuses direct call.
+    let so_reg = wired.tool_service.registry(&sess_so, Reach::All).await;
+    assert!(so_reg.listed.iter().any(|n| n == "steve_scope_send"));
+    assert!(
+        !so_reg
+            .entries
+            .iter()
+            .any(|e| e.name == "steve_scope_spawn_task")
+    );
+    let refused = wired
+        .tool_service
+        .call(
+            sess_so.clone(),
+            "steve_scope_spawn_task",
+            json!({"prompt": "escalate"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused, super::research_mcp::REFUSED);
+
+    // FullReadOnly + external_or_unknown with cross-source enabled lists spawn and forces propose=true.
+    wired
+        .tool_service
+        .extra
+        .tools
+        .channels
+        .set_allow_external_command_cross_source_tools(true);
+    let ext_full_reg = wired
+        .tool_service
+        .registry(&sess_ext_full, Reach::All)
+        .await;
+    assert!(ext_full_reg.listed.iter().any(|n| n == "steve_scope_send"));
+    assert!(
+        ext_full_reg
+            .listed
+            .iter()
+            .any(|n| n == "steve_scope_spawn_task")
+    );
+    let spawn_raw = wired
+        .tool_service
+        .call(
+            sess_ext_full.clone(),
+            "steve_scope_spawn_task",
+            json!({"prompt": "Draft release notes", "title": "Release notes"}),
+        )
+        .await
+        .expect("external FullReadOnly should return proposed task");
+    let spawn_json: serde_json::Value = serde_json::from_str(&spawn_raw).unwrap();
+    assert_eq!(spawn_json["status"], "proposed");
+    assert!(
+        store
+            .read(|r| conversation_scopes::list_running_tasks_in_workspace(r, steve_store::WS, 10))
+            .unwrap()
+            .is_empty(),
+        "external FullReadOnly proposal must not insert a running scope task"
+    );
+
+    // Indirect invocation through `steve_tool_call` is forbidden for both direct scope tools.
+    for tool_name in ["steve_scope_send", "steve_scope_spawn_task"] {
+        let nested_err = wired
+            .tool_service
+            .call(
+                sess_ext_full.clone(),
+                "steve_tool_call",
+                json!({"name": tool_name, "arguments": {}}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            nested_err.contains("directly"),
+            "expected direct-call rejection for {tool_name}, got: {nested_err}"
+        );
+    }
+
+    // G8: disabling live cross-source toggle narrows the same active session to SpaceOnly immediately.
+    wired
+        .tool_service
+        .extra
+        .tools
+        .channels
+        .set_allow_external_command_cross_source_tools(false);
+    let narrowed_reg = wired
+        .tool_service
+        .registry(&sess_ext_full, Reach::All)
+        .await;
+    assert!(narrowed_reg.listed.iter().any(|n| n == "steve_scope_send"));
+    assert!(
+        !narrowed_reg
+            .entries
+            .iter()
+            .any(|e| e.name == "steve_scope_spawn_task")
+    );
+    let narrowed_err = wired
+        .tool_service
+        .call(
+            sess_ext_full.clone(),
+            "steve_scope_spawn_task",
+            json!({"prompt": "should be refused after G8 toggle"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(narrowed_err, super::research_mcp::REFUSED);
+
+    // Ordinary non-scope session cannot see or invoke either scope tool.
+    let plain = store
+        .sessions()
+        .create(&NewSession {
+            workspace_id: steve_store::WS.into(),
+            item_id: None,
+            cycle: 1,
+            bot_id: Some(bot.id),
+            harness: "codex".into(),
+            title: "Plain".into(),
+            token: "tok_plain_pr4a".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let plain_reg = wired.tool_service.registry(&plain, Reach::All).await;
+    assert!(!plain_reg.entries.iter().any(|e| matches!(
+        e.name.as_str(),
+        "steve_scope_send" | "steve_scope_spawn_task"
+    )));
+    assert!(
+        wired
+            .tool_service
+            .call(plain.clone(), "steve_scope_send", json!({"text": "hi"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        wired
+            .tool_service
+            .call(plain, "steve_scope_spawn_task", json!({"prompt": "hi"}))
+            .await
+            .is_err()
+    );
 }

@@ -891,6 +891,22 @@ fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
         super::Param::try_from(value)?;
     }
 
+    let (recent_tasks_sql, recent_tasks_values) = Dialect::Postgres.render(
+        &crate::conversation_scopes::list_recent_tasks_by_scope_query("a".repeat(64).as_str(), 20),
+    )?;
+    assert!(
+        recent_tasks_sql.contains("THEN 0 ELSE 1 END"),
+        "expected literal 0 and 1 in list_recent_tasks_by_scope CASE on PG: {recent_tasks_sql}"
+    );
+    assert!(
+        !recent_tasks_sql.contains("THEN $") && !recent_tasks_sql.contains("ELSE $"),
+        "list_recent_tasks_by_scope must not bind untyped CASE literals on PG: {recent_tasks_sql}"
+    );
+    assert_eq!(recent_tasks_values.0.len(), 3);
+    for value in &recent_tasks_values.0 {
+        super::Param::try_from(value)?;
+    }
+
     let dir = tempfile::tempdir().map_err(|e| StoreError::Storage(e.to_string()))?;
     let store = Store::open(dir.path().join("store.sqlite3"), FnPublisher(|_| {}))?;
     store.write(|w| Workspaces(w).insert("w", "Workspace", 1))?;
@@ -2216,6 +2232,362 @@ fn postgres_contract_conversation_scopes(f: &mut Fixture) -> Result<()> {
             None,
             None,
         )?);
+
+        // PR 4a helpers: try_record_turn_send, create_task_bounded (cap, Closed/Expired, same-ws
+        // vs cross-ws WorkspaceBusy inside nested savepoint), list_recent_tasks_by_scope,
+        // list_running_tasks_in_workspace_after, and transition_task_status CAS.
+        w.db().batch(
+            "INSERT INTO workspaces (id, name, created) VALUES ('w_other', 'Other', 1) ON CONFLICT DO NOTHING;
+             INSERT INTO items (id, workspace_id) VALUES ('it_pg_bg_1', 'w') ON CONFLICT DO NOTHING;
+             INSERT INTO items (id, workspace_id) VALUES ('it_pg_bg_2', 'w') ON CONFLICT DO NOTHING;
+             INSERT INTO items (id, workspace_id) VALUES ('it_pg_bg_3', 'w') ON CONFLICT DO NOTHING;
+             INSERT INTO items (id, workspace_id) VALUES ('it_pg_bg_other', 'w_other') ON CONFLICT DO NOTHING;",
+        )?;
+        let turn_send = conversation_scopes::enqueue_turn(
+            w,
+            WS,
+            &NewScopeTurn {
+                scope_hash: &sh_b,
+                generation: 0,
+                turn_seq: None,
+                trigger_message_id: "pg_msg_send",
+                trigger_external_id: None,
+                route_kind: TurnRouteKind::Answer,
+                target_item_id: None,
+                reaction_emoji: None,
+                now_ms: at + 18,
+            },
+        )?;
+        assert!(conversation_scopes::transition_turn_status(
+            w,
+            WS,
+            &turn_send.id,
+            TurnStatus::Queued,
+            0,
+            TurnStatus::Running,
+            None,
+            None,
+        )?);
+        assert_eq!(
+            conversation_scopes::try_record_turn_send(
+                w,
+                WS,
+                &turn_send.id,
+                0,
+                true,
+                false,
+                2,
+                1,
+                Some(at + 18),
+            )?,
+            conversation_scopes::RecordTurnSendOutcome::Recorded
+        );
+        assert_eq!(
+            conversation_scopes::try_record_turn_send(
+                w,
+                WS,
+                &turn_send.id,
+                0,
+                true,
+                false,
+                2,
+                1,
+                Some(at + 18),
+            )?,
+            conversation_scopes::RecordTurnSendOutcome::MilestoneLimitReached
+        );
+        assert_eq!(
+            conversation_scopes::try_record_turn_send(
+                w,
+                WS,
+                &turn_send.id,
+                0,
+                false,
+                true,
+                2,
+                1,
+                Some(at + 18),
+            )?,
+            conversation_scopes::RecordTurnSendOutcome::Recorded
+        );
+        assert_eq!(
+            conversation_scopes::try_record_turn_send(
+                w,
+                WS,
+                &turn_send.id,
+                0,
+                false,
+                false,
+                6,
+                5,
+                Some(at + 18),
+            )?,
+            conversation_scopes::RecordTurnSendOutcome::AlreadyFinal
+        );
+        assert!(conversation_scopes::transition_turn_status(
+            w,
+            WS,
+            &turn_send.id,
+            TurnStatus::Running,
+            0,
+            TurnStatus::Delivered,
+            None,
+            Some(at + 18),
+        )?);
+
+        let wk = steve_types::format_workspace_key("node_pg", "/repo/shared").unwrap();
+        let bg1 = match conversation_scopes::create_task_bounded(
+            w,
+            WS,
+            &NewScopeTask {
+                scope_hash: &sh_b,
+                generation: 0,
+                task_kind: ScopeTaskKind::Item,
+                item_id: Some("it_pg_bg_1"),
+                session_id: None,
+                ref_code: "pgbgref00001",
+                origin: ScopeTaskOrigin::Explicit,
+                title: "PG bg 1",
+                workspace_key: Some(&wk),
+                trigger_message_id: "pg_msg_send",
+                trigger_external_id: None,
+                now_ms: at + 18,
+            },
+            2,
+        )? {
+            conversation_scopes::CreateTaskOutcome::Created(t) => t,
+            other => panic!("expected Created bg1, got {other:?}"),
+        };
+        assert_eq!(
+            conversation_scopes::create_task_bounded(
+                w,
+                WS,
+                &NewScopeTask {
+                    scope_hash: &sh_b,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Item,
+                    item_id: Some("it_pg_bg_2"),
+                    session_id: None,
+                    ref_code: "pgbgref00002",
+                    origin: ScopeTaskOrigin::Explicit,
+                    title: "PG bg busy same ws",
+                    workspace_key: Some(&wk),
+                    trigger_message_id: "pg_msg_send",
+                    trigger_external_id: None,
+                    now_ms: at + 18,
+                },
+                2,
+            )?,
+            conversation_scopes::CreateTaskOutcome::WorkspaceBusy {
+                conflicting_ref: Some("pgbgref00001".to_string()),
+            }
+        );
+        let ref_other = ConversationScopeRef::web_topic("w_other", "pg_scope_other");
+        let other_scope = conversation_scopes::open_or_get(
+            w,
+            &OpenScope {
+                scope_ref: &ref_other,
+                title: Some("PG Other"),
+                connection_id: None,
+                owner_user_id: "usr_other",
+                parent_scope_hash: None,
+                tool_scope: None,
+                now_ms: at + 18,
+            },
+        )?;
+        assert_eq!(
+            conversation_scopes::create_task_bounded(
+                w,
+                "w_other",
+                &NewScopeTask {
+                    scope_hash: &other_scope.scope.scope_hash,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Item,
+                    item_id: Some("it_pg_bg_other"),
+                    session_id: None,
+                    ref_code: "pgbgref00099",
+                    origin: ScopeTaskOrigin::Explicit,
+                    title: "PG bg busy cross ws",
+                    workspace_key: Some(&wk),
+                    trigger_message_id: "pg_msg_other",
+                    trigger_external_id: None,
+                    now_ms: at + 18,
+                },
+                2,
+            )?,
+            conversation_scopes::CreateTaskOutcome::WorkspaceBusy {
+                conflicting_ref: None,
+            }
+        );
+        let bg2 = match conversation_scopes::create_task_bounded(
+            w,
+            WS,
+            &NewScopeTask {
+                scope_hash: &sh_b,
+                generation: 0,
+                task_kind: ScopeTaskKind::Item,
+                item_id: Some("it_pg_bg_2"),
+                session_id: None,
+                ref_code: "pgbgref00002",
+                origin: ScopeTaskOrigin::Explicit,
+                title: "PG bg 2",
+                workspace_key: None,
+                trigger_message_id: "pg_msg_send",
+                trigger_external_id: None,
+                now_ms: at + 19,
+            },
+            2,
+        )? {
+            conversation_scopes::CreateTaskOutcome::Created(t) => t,
+            other => panic!("expected Created bg2, got {other:?}"),
+        };
+        assert_eq!(
+            conversation_scopes::create_task_bounded(
+                w,
+                WS,
+                &NewScopeTask {
+                    scope_hash: &sh_b,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Item,
+                    item_id: Some("it_pg_bg_3"),
+                    session_id: None,
+                    ref_code: "pgbgref00003",
+                    origin: ScopeTaskOrigin::Explicit,
+                    title: "PG bg cap",
+                    workspace_key: None,
+                    trigger_message_id: "pg_msg_send",
+                    trigger_external_id: None,
+                    now_ms: at + 19,
+                },
+                2,
+            )?,
+            conversation_scopes::CreateTaskOutcome::CapExceeded
+        );
+        let page1 = conversation_scopes::list_running_tasks_in_workspace_after(w, WS, None, 1)?;
+        assert_eq!(page1.len(), 1);
+        let page2 = conversation_scopes::list_running_tasks_in_workspace_after(
+            w,
+            WS,
+            Some((page1[0].created_at, page1[0].id.as_str())),
+            10,
+        )?;
+        assert_eq!(page2.len(), 1);
+        assert_ne!(page1[0].id, page2[0].id);
+        assert!(conversation_scopes::transition_task_status(
+            w,
+            WS,
+            &bg1.id,
+            ScopeTaskStatus::Running,
+            ScopeTaskStatus::Completed,
+            Some(at + 20),
+            at + 20,
+        )?);
+        assert!(!conversation_scopes::transition_task_status(
+            w,
+            WS,
+            &bg1.id,
+            ScopeTaskStatus::Running,
+            ScopeTaskStatus::Failed,
+            Some(at + 21),
+            at + 21,
+        )?);
+        let recent = conversation_scopes::list_recent_tasks_by_scope(w, WS, &sh_b, 10)?;
+        assert_eq!(recent[0].id, bg2.id);
+        assert_eq!(recent[1].id, bg1.id);
+        assert!(conversation_scopes::transition_task_status(
+            w,
+            WS,
+            &bg2.id,
+            ScopeTaskStatus::Running,
+            ScopeTaskStatus::Cancelled,
+            Some(at + 20),
+            at + 20,
+        )?);
+
+        let ref_closed = ConversationScopeRef::web_topic(WS, "pg_scope_closed");
+        let closed_scope = conversation_scopes::open_or_get(
+            w,
+            &OpenScope {
+                scope_ref: &ref_closed,
+                title: Some("PG Closed"),
+                connection_id: None,
+                owner_user_id: "usr_owner",
+                parent_scope_hash: None,
+                tool_scope: None,
+                now_ms: at,
+            },
+        )?;
+        assert!(conversation_scopes::set_state(
+            w,
+            WS,
+            &closed_scope.scope.scope_hash,
+            conversation_scopes::ScopeState::Closed,
+            at + 1,
+        )?);
+        assert_eq!(
+            conversation_scopes::create_task_bounded(
+                w,
+                WS,
+                &NewScopeTask {
+                    scope_hash: &closed_scope.scope.scope_hash,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Item,
+                    item_id: Some("it_pg_bg_3"),
+                    session_id: None,
+                    ref_code: "pgbgref00004",
+                    origin: ScopeTaskOrigin::Explicit,
+                    title: "PG closed reject",
+                    workspace_key: None,
+                    trigger_message_id: "pg_msg_send",
+                    trigger_external_id: None,
+                    now_ms: at + 2,
+                },
+                2,
+            )?,
+            conversation_scopes::CreateTaskOutcome::ScopeNotOpen
+        );
+        let ref_expired = ConversationScopeRef::web_topic(WS, "pg_scope_expired");
+        let expired_scope = conversation_scopes::open_or_get(
+            w,
+            &OpenScope {
+                scope_ref: &ref_expired,
+                title: Some("PG Expired"),
+                connection_id: None,
+                owner_user_id: "usr_owner",
+                parent_scope_hash: None,
+                tool_scope: None,
+                now_ms: at,
+            },
+        )?;
+        assert!(conversation_scopes::set_state(
+            w,
+            WS,
+            &expired_scope.scope.scope_hash,
+            conversation_scopes::ScopeState::Expired,
+            at + 1,
+        )?);
+        assert_eq!(
+            conversation_scopes::create_task_bounded(
+                w,
+                WS,
+                &NewScopeTask {
+                    scope_hash: &expired_scope.scope.scope_hash,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Item,
+                    item_id: Some("it_pg_bg_3"),
+                    session_id: None,
+                    ref_code: "pgbgref00005",
+                    origin: ScopeTaskOrigin::Explicit,
+                    title: "PG expired reject",
+                    workspace_key: None,
+                    trigger_message_id: "pg_msg_send",
+                    trigger_external_id: None,
+                    now_ms: at + 2,
+                },
+                2,
+            )?,
+            conversation_scopes::CreateTaskOutcome::ScopeNotOpen
+        );
 
         assert!(conversation_scopes::merge_into(w, WS, &sh_a, &sh_b, at + 19)?);
         assert_eq!(

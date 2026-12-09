@@ -11,6 +11,8 @@ pub mod disclosure;
 pub mod queue;
 pub mod recovery;
 pub mod resolve;
+pub mod send;
+pub mod tasks;
 
 #[cfg(test)]
 mod tests;
@@ -24,7 +26,9 @@ use steve_flow::Core;
 use steve_store::channel_message_repo::ingress;
 use steve_store::channel_spaces::rows as space_rows;
 use steve_store::conversation_scopes::ConversationScope;
-use steve_types::{DomainEvent, Notification, ScopeKind, ScopeSurface, SessionId, WorkEvent};
+use steve_types::{
+    DomainEvent, ItemId, Notification, ScopeKind, ScopeSurface, SessionId, WorkEvent,
+};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -42,6 +46,10 @@ pub const SCOPE_RESET_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub const SCOPE_DISCLOSURE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum number of per-session transcript cursors retained in memory before oldest-touched eviction.
 pub const MAX_SESSION_CURSORS: usize = 4_096;
+/// Maximum deferred background task terminal summaries retained per conversation scope generation.
+pub const MAX_PENDING_TASK_SUMMARIES_PER_SCOPE: usize = 16;
+/// Maximum number of scopes tracked in [`PendingTaskSummaryCache`] before oldest-touched eviction.
+pub const MAX_PENDING_TASK_SUMMARY_SCOPES: usize = 4_096;
 /// Maximum concurrent background `WorkEvent::Session` workers spawned by [`run_scope_runtime_job`].
 pub const MAX_CONCURRENT_SCOPE_WORKERS: usize = 32;
 /// Page size for workspace-scoped sweeps (strictly `<= steve_store::conversation_scopes::MAX_SCOPE_LIST_LIMIT`).
@@ -66,6 +74,8 @@ pub(crate) const LABEL_SCOPE_SKIPPED_WITHDRAWN_ROOT: &str = "引用根消息已�
 pub(crate) const LABEL_SCOPE_SKIPPED_MERGE_ERROR: &str = "会话合并链异常，已忽略";
 pub(crate) const LABEL_SCOPE_SKIPPED_OWNER_MISMATCH: &str = "会话归属不匹配，已忽略";
 pub(crate) const LABEL_SCOPE_RESET_FAILED: &str = "会话重置失败，请稍后重试";
+pub(crate) const LABEL_SCOPE_TASK: &str = "已处理后台任务指令";
+pub(crate) const LABEL_SCOPE_TASK_FAILED: &str = "后台任务指令未执行";
 
 type ScopeKey = (String, String);
 
@@ -157,6 +167,111 @@ impl SessionCursorCache {
     }
 }
 
+#[derive(Default)]
+struct PendingTaskSummaryCache {
+    values: HashMap<ScopeKey, (i64, VecDeque<String>, u64)>,
+    order: VecDeque<(ScopeKey, u64)>,
+    next_stamp: u64,
+}
+
+impl PendingTaskSummaryCache {
+    fn bump_stamp_and_evict(&mut self, key: &ScopeKey) -> u64 {
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        let stamp = self.next_stamp;
+        self.order.push_back((key.clone(), stamp));
+        if let Some((_, _, cur_stamp)) = self.values.get_mut(key) {
+            *cur_stamp = stamp;
+        }
+        while self.values.len() > MAX_PENDING_TASK_SUMMARY_SCOPES {
+            let Some((oldest_key, oldest_stamp)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .values
+                .get(&oldest_key)
+                .is_some_and(|(_, _, cur_stamp)| *cur_stamp == oldest_stamp)
+            {
+                self.values.remove(&oldest_key);
+            }
+        }
+        if self.order.len() > MAX_PENDING_TASK_SUMMARY_SCOPES.saturating_mul(2) {
+            let values = &self.values;
+            self.order
+                .retain(|(k, st)| values.get(k).is_some_and(|(_, _, cur)| cur == st));
+        }
+        stamp
+    }
+
+    fn push(&mut self, key: ScopeKey, generation: i64, entry: String) {
+        match self.values.get_mut(&key) {
+            Some((stored_gen, _, _)) if generation < *stored_gen => return,
+            Some((stored_gen, queue, _)) => {
+                if generation > *stored_gen {
+                    queue.clear();
+                    *stored_gen = generation;
+                }
+                queue.push_back(entry);
+                while queue.len() > MAX_PENDING_TASK_SUMMARIES_PER_SCOPE {
+                    queue.pop_front();
+                }
+            }
+            None => {
+                let mut queue = VecDeque::with_capacity(1);
+                queue.push_back(entry);
+                self.values.insert(key.clone(), (generation, queue, 0));
+            }
+        }
+        self.bump_stamp_and_evict(&key);
+    }
+
+    fn take(&mut self, key: &ScopeKey, generation: i64) -> Vec<String> {
+        if self
+            .values
+            .get(key)
+            .is_some_and(|(stored_gen, _, _)| *stored_gen > generation)
+        {
+            return Vec::new();
+        }
+        match self.values.remove(key) {
+            Some((stored_gen, queue, _)) if stored_gen == generation => queue.into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn restore_front(&mut self, key: ScopeKey, generation: i64, entries: Vec<String>) {
+        if entries.is_empty() {
+            return;
+        }
+        match self.values.get_mut(&key) {
+            Some((stored_gen, _, _)) if generation < *stored_gen => return,
+            Some((stored_gen, queue, _)) => {
+                if generation > *stored_gen {
+                    queue.clear();
+                    *stored_gen = generation;
+                }
+                for entry in entries.into_iter().rev() {
+                    queue.push_front(entry);
+                }
+                while queue.len() > MAX_PENDING_TASK_SUMMARIES_PER_SCOPE {
+                    queue.pop_front();
+                }
+            }
+            None => {
+                let mut queue: VecDeque<String> = entries.into_iter().collect();
+                while queue.len() > MAX_PENDING_TASK_SUMMARIES_PER_SCOPE {
+                    queue.pop_front();
+                }
+                self.values.insert(key.clone(), (generation, queue, 0));
+            }
+        }
+        self.bump_stamp_and_evict(&key);
+    }
+
+    fn clear(&mut self, key: &ScopeKey) {
+        self.values.remove(key);
+    }
+}
+
 /// RAII claim guaranteeing at most one concurrent settlement attempt per `turn_id`.
 pub(crate) struct SettlingGuard {
     turn_id: String,
@@ -179,22 +294,32 @@ impl Drop for SettlingGuard {
 /// Neither the per-scope mutexes nor the inner registries are ever held across async I/O.
 pub struct ScopeRuntime {
     locks: Mutex<HashMap<ScopeKey, Weak<tokio::sync::Mutex<()>>>>,
+    send_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    in_flight_disclosures: Mutex<HashMap<String, Weak<AtomicBool>>>,
+    pub(crate) send_limiters: Mutex<send::TurnSendLimiterCache>,
+    pending_task_summaries: Mutex<PendingTaskSummaryCache>,
     active_turns: Mutex<HashMap<ScopeKey, ActiveTurnSlot>>,
     settling_turns: Arc<Mutex<HashSet<String>>>,
     session_cursors: Mutex<SessionCursorCache>,
     session_dispatch_sem: Arc<Semaphore>,
     session_dispatch_state: Arc<Mutex<SessionDispatchState>>,
+    item_dispatch_state: Arc<Mutex<SessionDispatchState>>,
 }
 
 impl Default for ScopeRuntime {
     fn default() -> Self {
         Self {
             locks: Mutex::default(),
+            send_locks: Mutex::default(),
+            in_flight_disclosures: Mutex::default(),
+            send_limiters: Mutex::default(),
+            pending_task_summaries: Mutex::default(),
             active_turns: Mutex::default(),
             settling_turns: Arc::default(),
             session_cursors: Mutex::default(),
             session_dispatch_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SCOPE_WORKERS)),
             session_dispatch_state: Arc::default(),
+            item_dispatch_state: Arc::default(),
         }
     }
 }
@@ -401,6 +526,111 @@ impl ScopeRuntime {
             .remove(session_id);
     }
 
+    pub(crate) fn send_lock(&self, turn_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.send_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(turn_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        map.retain(|_, v| v.strong_count() > 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(turn_id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
+    pub(crate) fn turn_disclosure_flag(&self, turn_id: &str) -> Arc<AtomicBool> {
+        let mut map = self
+            .in_flight_disclosures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(turn_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        map.retain(|_, v| v.strong_count() > 0);
+        let flag = Arc::new(AtomicBool::new(false));
+        map.insert(turn_id.to_string(), Arc::downgrade(&flag));
+        flag
+    }
+
+    pub(crate) fn is_turn_disclosure_in_flight(&self, turn_id: &str) -> bool {
+        self.in_flight_disclosures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(turn_id)
+            .and_then(Weak::upgrade)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn add_turn_disclosure_elapsed_ms(&self, turn_id: &str, delta_ms: i64) {
+        self.send_limiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_disclosure_elapsed_ms(turn_id, delta_ms);
+    }
+
+    pub(crate) fn clear_turn_send_state(&self, turn_id: &str) {
+        self.send_limiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(turn_id);
+        self.send_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| v.strong_count() > 0);
+        self.in_flight_disclosures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| v.strong_count() > 0);
+    }
+
+    pub(crate) fn push_pending_task_summary(
+        &self,
+        ws: &str,
+        scope_hash: &str,
+        generation: i64,
+        entry: String,
+    ) {
+        let key = (ws.to_string(), scope_hash.to_string());
+        self.pending_task_summaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key, generation, entry);
+    }
+
+    pub(crate) fn take_pending_task_summaries(
+        &self,
+        ws: &str,
+        scope_hash: &str,
+        generation: i64,
+    ) -> Vec<String> {
+        let key = (ws.to_string(), scope_hash.to_string());
+        self.pending_task_summaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(&key, generation)
+    }
+
+    pub(crate) fn restore_pending_task_summaries_front(
+        &self,
+        ws: &str,
+        scope_hash: &str,
+        generation: i64,
+        entries: Vec<String>,
+    ) {
+        let key = (ws.to_string(), scope_hash.to_string());
+        self.pending_task_summaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restore_front(key, generation, entries);
+    }
+
+    pub(crate) fn clear_pending_task_summaries(&self, ws: &str, scope_hash: &str) {
+        let key = (ws.to_string(), scope_hash.to_string());
+        self.pending_task_summaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear(&key);
+    }
+
     /// Offers a freshly stored (or dual-account duplicate) live `channel.v2` inbound message to
     /// the persistent IM scope runtime.
     ///
@@ -501,6 +731,19 @@ impl ScopeRuntime {
             return Ok(());
         }
         queue::on_session_event(self, ch, core, ws, session_id.as_str(), now_ms).await
+    }
+
+    /// Handles a single [`WorkEvent::Item`] notification for background `Item` tasks owned by a
+    /// persistent conversation scope.
+    pub async fn handle_item_event(
+        &self,
+        ch: &Channels,
+        core: Arc<dyn Core>,
+        ws: &str,
+        item_id: &ItemId,
+        now_ms: i64,
+    ) -> ChannelResult<()> {
+        tasks::handle_item_event(self, ch, core, ws, item_id.as_str(), now_ms).await
     }
 
     /// Runs the one-time startup recovery sweep for pending `queued` / `running` scope turns across
@@ -676,6 +919,57 @@ impl ScopeRuntime {
             }
         });
     }
+
+    /// Schedules asynchronous handling for a [`WorkEvent::Item`] notification with per-item
+    /// coalescing on the shared bounded scope worker semaphore.
+    pub(crate) fn dispatch_item_event_async(
+        self: &Arc<Self>,
+        ch: Channels,
+        core: Arc<dyn Core>,
+        ws: String,
+        item_id: ItemId,
+    ) {
+        let key = (ws.clone(), item_id.as_str().to_string());
+        let state = self.item_dispatch_state.clone();
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.in_flight.contains(&key) {
+                guard.dirty.insert(key);
+                return;
+            }
+            guard.in_flight.insert(key.clone());
+        }
+        let rt = self.clone();
+        let sem = self.session_dispatch_sem.clone();
+        tokio::spawn(async move {
+            let mut in_flight_guard = InFlightSessionGuard {
+                key: key.clone(),
+                state: state.clone(),
+                active: true,
+            };
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            loop {
+                if let Err(err) = rt
+                    .handle_item_event(&ch, core.clone(), &ws, &item_id, ch.now())
+                    .await
+                {
+                    tracing::warn!(
+                        ws = %ws,
+                        item_id = %item_id,
+                        "scope runtime item event handling failed: {err}"
+                    );
+                }
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.dirty.remove(&key) {
+                    guard.in_flight.remove(&key);
+                    in_flight_guard.active = false;
+                    break;
+                }
+            }
+        });
+    }
 }
 
 /// Long-running Hub background job (`scope_idle_expiry`): runs startup pending-turn recovery once,
@@ -714,15 +1008,26 @@ pub async fn run_scope_runtime_job(ch: Channels, mut events: mpsc::Receiver<Noti
                 let Some(note) = maybe_note else {
                     break;
                 };
-                if let Some(DomainEvent::Work(WorkEvent::Session { id, item_id, ws })) = note.event.as_domain()
-                    && !matches!(item_id, Some(Some(_)))
-                {
-                    rt.dispatch_session_event_async(
-                        ch.clone(),
-                        core.clone(),
-                        ws.as_str().to_string(),
-                        id.clone(),
-                    );
+                match note.event.as_domain() {
+                    Some(DomainEvent::Work(WorkEvent::Session { id, item_id, ws }))
+                        if !matches!(item_id, Some(Some(_))) =>
+                    {
+                        rt.dispatch_session_event_async(
+                            ch.clone(),
+                            core.clone(),
+                            ws.as_str().to_string(),
+                            id.clone(),
+                        );
+                    }
+                    Some(DomainEvent::Work(WorkEvent::Item { id, ws })) => {
+                        rt.dispatch_item_event_async(
+                            ch.clone(),
+                            core.clone(),
+                            ws.as_str().to_string(),
+                            id.clone(),
+                        );
+                    }
+                    _ => {}
                 }
             }
             _ = interval.tick() => {

@@ -147,6 +147,45 @@ pub struct DigestBatchCreated {
     pub batch_no: i64,
 }
 
+/// Request to atomically spawn a background work item anchored to a persistent conversation scope (#1275).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeItemTaskSpawn {
+    pub ws: String,
+    pub scope_hash: String,
+    pub generation: i64,
+    pub ref_code: String,
+    pub origin: steve_store::conversation_scopes::ScopeTaskOrigin,
+    pub title: String,
+    pub prompt: String,
+    pub bot: Option<String>,
+    pub project: Option<String>,
+    pub trigger_message_id: String,
+    pub trigger_external_id: Option<String>,
+    pub source_label: String,
+    pub actor: String,
+    pub requester: Option<String>,
+    pub requested_by: steve_types::RequestedBy,
+    pub propose: bool,
+    pub max_running: usize,
+    pub refs: Vec<steve_types::ThreadRef>,
+    pub now_ms: i64,
+}
+
+/// Result returned by [`Core::spawn_scope_item_task`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum ScopeItemTaskOutcome {
+    Started {
+        task: steve_store::conversation_scopes::ScopeTask,
+        item_id: String,
+        title: String,
+    },
+    Proposed {
+        item_id: String,
+        title: String,
+    },
+}
+
 /// What to create (orchestrator `NewItem`).
 #[derive(Debug, Clone)]
 pub struct CreateItem {
@@ -271,6 +310,60 @@ pub(crate) struct MaterializedItem {
     pub blocked: Option<steve_types::PlacementBlocked>,
     pub dispatching: bool,
     pub deferred_by_setting: bool,
+}
+
+pub(crate) fn compute_scope_item_workspace_key(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    mat: &MaterializedItem,
+) -> std::result::Result<Option<String>, steve_types::ScopeTaskError> {
+    let Some(project) = mat.project.as_ref() else {
+        return Ok(None);
+    };
+    if project.kind == "git" && project.worktree {
+        return Ok(None);
+    }
+    let raw_path = project.path.trim();
+    if raw_path.is_empty() {
+        return Ok(None);
+    }
+    let resolved_node: String = match mat
+        .placement
+        .as_ref()
+        .map(|p| p.node.as_str().trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let device = project.device_id.trim();
+            (!device.is_empty()).then_some(device)
+        }) {
+        Some(node) => node.to_string(),
+        None => {
+            let bound = steve_store::projects::active_binding_nodes(r, ws, &project.id)
+                .map_err(|e| steve_types::ScopeTaskError::Internal(e.to_string()))?;
+            let mut unique: Vec<String> = Vec::new();
+            for raw in bound {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && !unique.iter().any(|existing| existing == trimmed) {
+                    unique.push(trimmed.to_string());
+                }
+            }
+            if unique.len() != 1 {
+                // Fail closed instead of silently skipping workspace mutual exclusion when the
+                // target node of a non-worktree project cannot be uniquely identified.
+                return Err(steve_types::ScopeTaskError::InvalidWorkspaceKey);
+            }
+            unique.remove(0)
+        }
+    };
+    let trimmed_path = raw_path.trim_end_matches('/');
+    let cwd = if trimmed_path.is_empty() {
+        "/"
+    } else {
+        trimmed_path
+    };
+    steve_types::format_workspace_key(&resolved_node, cwd)
+        .map(Some)
+        .map_err(|_| steve_types::ScopeTaskError::InvalidWorkspaceKey)
 }
 
 /// What [`Core::queued_send_now`] did with a queued message.
@@ -870,6 +963,302 @@ impl Core {
     /// in `ws` and idempotently ends it while clearing its cached MCP token.
     pub fn end_scope_session(&self, ws: &str, session_id: &str) -> Result<()> {
         self.tx().end_scope_session(ws, session_id)
+    }
+
+    /// Atomically creates a background work item (and, when `req.propose == false`, its bounded
+    /// `conversation_scope_tasks` row under the Level-2 scope row lock) strictly before dispatching
+    /// the runtime prompt so `CapExceeded` and `WorkspaceBusy` leave zero orphan items (#1275).
+    ///
+    /// Computes `workspace_key` purely from persisted project and placement metadata (zero host
+    /// filesystem probing). `bots.worktree` was removed in schema migration 137; shared-workspace
+    /// locking therefore checks `projects.kind == "git" && projects.worktree`.
+    pub fn spawn_scope_item_task(
+        &self,
+        req: ScopeItemTaskSpawn,
+    ) -> std::result::Result<ScopeItemTaskOutcome, steve_types::ScopeTaskError> {
+        use steve_store::conversation_scopes::{
+            self, CreateTaskOutcome, NewScopeTask, ScopeState, ScopeTaskKind, ScopeTaskStatus,
+        };
+        use steve_types::{MAX_TASK_PROMPT_CHARS, ScopeTaskError, ThreadRef};
+
+        enum SpawnTxErr {
+            Task(ScopeTaskError),
+            Core(CoreError),
+        }
+        impl From<steve_store::StoreError> for SpawnTxErr {
+            fn from(err: steve_store::StoreError) -> Self {
+                Self::Core(err.into())
+            }
+        }
+        impl From<CoreError> for SpawnTxErr {
+            fn from(err: CoreError) -> Self {
+                Self::Core(err)
+            }
+        }
+
+        let prompt_trimmed = req.prompt.trim();
+        if prompt_trimmed.is_empty() {
+            return Err(ScopeTaskError::Internal(
+                "task prompt must not be empty".into(),
+            ));
+        }
+        if req.prompt.chars().count() > MAX_TASK_PROMPT_CHARS {
+            return Err(ScopeTaskError::PromptTooLong);
+        }
+        let goal = if req.refs.is_empty() {
+            prompt_trimmed.to_string()
+        } else {
+            let mut out = String::from("[Referenced items]\n");
+            for tr in &req.refs {
+                let ThreadRef::Item { id, title, why, .. } = tr;
+                out.push_str("- ");
+                out.push_str(id.as_str());
+                if let Some(t) = title {
+                    out.push_str(": ");
+                    out.push_str(t);
+                }
+                if let Some(w) = why {
+                    out.push_str(" (");
+                    out.push_str(w);
+                    out.push(')');
+                }
+                out.push('\n');
+            }
+            out.push('\n');
+            out.push_str(prompt_trimmed);
+            out
+        };
+        let title = {
+            let explicit = req.title.trim();
+            if !explicit.is_empty() {
+                explicit.to_string()
+            } else {
+                prompt_trimmed
+                    .lines()
+                    .next()
+                    .unwrap_or(prompt_trimmed)
+                    .trim()
+                    .chars()
+                    .take(80)
+                    .collect()
+            }
+        };
+
+        let mut tx = self.tx();
+        if let Some(bot_id) = req.bot.as_deref() {
+            let bot = tx
+                .db()
+                .bot(bot_id)
+                .map_err(|e| ScopeTaskError::Internal(e.to_string()))?
+                .ok_or_else(|| ScopeTaskError::Internal("bot not found".into()))?;
+            let in_ws = tx
+                .db()
+                .bot_in_workspace(&bot.id, &req.ws)
+                .map_err(|e| ScopeTaskError::Internal(e.to_string()))?;
+            if !bot.enabled || !in_ws {
+                return Err(ScopeTaskError::Internal(
+                    "bot is disabled or outside workspace".into(),
+                ));
+            }
+        }
+        let store = tx.db().store().clone();
+        let origin = CoreItemOrigin::Requested(req.requested_by.clone()).into_store_origin();
+        let spec = MaterializeItemSpec {
+            ws: req.ws.clone(),
+            title: title.clone(),
+            goal,
+            bot: req.bot.clone(),
+            team: None,
+            node: None,
+            node_tags: Vec::new(),
+            required_specialties: Vec::new(),
+            excluded_bots: Vec::new(),
+            project: req.project.clone().map(Some),
+            branch: None,
+            source: Some((req.source_label.clone(), steve_types::ItemSourceKind::Chan)),
+            parent: None,
+            tag_ids: Vec::new(),
+            deps: Vec::new(),
+            propose: req.propose,
+            accept_auto: false,
+            opening: None,
+            files: Vec::new(),
+            actor: Some(req.actor.clone()),
+            requester: req.requester.clone(),
+            placement_reason: None,
+            placement_why: None,
+            title_fallback: false,
+            container_only: false,
+            origin: origin.clone(),
+        };
+
+        let map_core_err = |err: CoreError| match err {
+            CoreError::Store(steve_store::StoreError::NotFound(_)) | CoreError::Status(404, _) => {
+                ScopeTaskError::NotFound
+            }
+            other => ScopeTaskError::Internal(other.to_string()),
+        };
+
+        let (mat, created_task) = store
+            .write::<_, SpawnTxErr>(|w| {
+                let Some(scope) = conversation_scopes::get(w, &req.ws, &req.scope_hash)? else {
+                    return Err(SpawnTxErr::Task(ScopeTaskError::NotFound));
+                };
+                if scope.effective_state() != ScopeState::Open {
+                    return Err(SpawnTxErr::Task(ScopeTaskError::ScopeNotOpen));
+                }
+                if scope.generation != req.generation {
+                    return Err(SpawnTxErr::Task(ScopeTaskError::StaleGeneration));
+                }
+                let mat = tx.materialize_item_in_tx(w, &spec)?;
+                if req.propose {
+                    let proposal_draft = strip_untrusted_fences(&spec.goal);
+                    steve_store::DecisionRows(w).open(&NewDecision {
+                        workspace_id: spec.ws.clone(),
+                        kind: "propose".into(),
+                        subject_type: "item".into(),
+                        subject_id: mat.item.id.clone(),
+                        item_id: Some(mat.item.id.clone()),
+                        question: "先给你方案：按这个方向做？".into(),
+                        question_template: None,
+                        draft: Some(proposal_draft),
+                        options: Some(vec!["yes".into(), "no".into()]),
+                        requested_by: req.actor.clone(),
+                        source: Some(steve_store::DecisionSource::Revision {
+                            revision: format!("create:{}", mat.item.cycle),
+                        }),
+                        wait: None,
+                        ..Default::default()
+                    })?;
+                    return Ok((mat, None));
+                }
+                let workspace_key =
+                    compute_scope_item_workspace_key(w, &req.ws, &mat).map_err(SpawnTxErr::Task)?;
+                let outcome = conversation_scopes::create_task_bounded(
+                    w,
+                    &req.ws,
+                    &NewScopeTask {
+                        scope_hash: &req.scope_hash,
+                        generation: req.generation,
+                        task_kind: ScopeTaskKind::Item,
+                        item_id: Some(&mat.item.id),
+                        session_id: None,
+                        ref_code: &req.ref_code,
+                        origin: req.origin,
+                        title: &mat.item.title,
+                        workspace_key: workspace_key.as_deref(),
+                        trigger_message_id: &req.trigger_message_id,
+                        trigger_external_id: req.trigger_external_id.as_deref(),
+                        now_ms: req.now_ms,
+                    },
+                    req.max_running,
+                )?;
+                match outcome {
+                    CreateTaskOutcome::Created(task) => Ok((mat, Some(task))),
+                    CreateTaskOutcome::CapExceeded => {
+                        Err(SpawnTxErr::Task(ScopeTaskError::CapExceeded))
+                    }
+                    CreateTaskOutcome::WorkspaceBusy { conflicting_ref } => {
+                        Err(SpawnTxErr::Task(ScopeTaskError::WorkspaceBusy {
+                            conflicting_ref,
+                        }))
+                    }
+                    CreateTaskOutcome::ScopeNotOpen => {
+                        Err(SpawnTxErr::Task(ScopeTaskError::ScopeNotOpen))
+                    }
+                    CreateTaskOutcome::StaleGeneration => {
+                        Err(SpawnTxErr::Task(ScopeTaskError::StaleGeneration))
+                    }
+                }
+            })
+            .map_err(|err| match err {
+                SpawnTxErr::Task(e) => e,
+                SpawnTxErr::Core(e) => map_core_err(e),
+            })?;
+
+        let item_id = mat.item.id.clone();
+        let item_title = mat.item.title.clone();
+        if let Err(err) = tx.post_commit_created_item(mat, &spec, &origin) {
+            tracing::warn!(
+                ws = %req.ws,
+                scope_hash = %req.scope_hash,
+                item_id = %item_id,
+                "scope background item dispatch failed after commit: {err}"
+            );
+            if let Some(ref task) = created_task
+                && let Err(cas_err) = store.write(|w| {
+                    conversation_scopes::transition_task_status(
+                        w,
+                        &req.ws,
+                        &task.id,
+                        ScopeTaskStatus::Running,
+                        ScopeTaskStatus::Failed,
+                        None,
+                        req.now_ms,
+                    )
+                })
+            {
+                tracing::warn!(
+                    ws = %req.ws,
+                    task_id = %task.id,
+                    "failed to transition failed scope task after start error: {cas_err}"
+                );
+            }
+            if let Err(drop_err) = tx.item_action(&item_id, ItemAction::Drop, &req.actor) {
+                tracing::warn!(
+                    ws = %req.ws,
+                    item_id = %item_id,
+                    "failed to drop scope item after start error: {drop_err}"
+                );
+            }
+            return Err(ScopeTaskError::Internal(err.to_string()));
+        }
+        match created_task {
+            Some(task) => Ok(ScopeItemTaskOutcome::Started {
+                task,
+                item_id,
+                title: item_title,
+            }),
+            None => Ok(ScopeItemTaskOutcome::Proposed {
+                item_id,
+                title: item_title,
+            }),
+        }
+    }
+
+    /// Verifies `item_id` belongs to `ws` and drops it via [`ItemAction::Drop`] (#1275).
+    pub fn drop_scope_item(
+        &self,
+        ws: &str,
+        item_id: &str,
+        actor: &str,
+    ) -> std::result::Result<(), steve_types::ScopeTaskError> {
+        use steve_types::ScopeTaskError;
+
+        let mut tx = self.tx();
+        let Some(item) = tx
+            .db()
+            .store()
+            .items()
+            .get(item_id)
+            .map_err(|e| ScopeTaskError::Internal(e.to_string()))?
+        else {
+            return Err(ScopeTaskError::NotFound);
+        };
+        if item.workspace_id != ws {
+            return Err(ScopeTaskError::NotFound);
+        }
+        if item.is_closed() {
+            return Err(ScopeTaskError::NotRunning);
+        }
+        match tx.item_action(item_id, ItemAction::Drop, actor) {
+            Ok(_) => Ok(()),
+            Err(CoreError::Store(steve_store::StoreError::NotFound(_)))
+            | Err(CoreError::Status(404, _)) => Err(ScopeTaskError::NotFound),
+            Err(CoreError::Store(steve_store::StoreError::Conflict(_)))
+            | Err(CoreError::Status(409, _)) => Err(ScopeTaskError::NotRunning),
+            Err(err) => Err(ScopeTaskError::Internal(err.to_string())),
+        }
     }
     /// The Steve MCP endpoint for an adapter that is starting; mints and stores a new token after a restart.
     pub fn mcp_endpoint(&self, session_id: &str) -> Result<McpEndpoint> {

@@ -624,6 +624,9 @@ pub async fn handle_bot_item_event(
     }
     let Some((binding, diag_failure)) = store.read(
         |r| -> steve_store::Result<Option<(TaskChannelBinding, Option<(i64, String)>)>> {
+            if steve_store::conversation_scopes::get_task_by_item(r, ws, item_id)?.is_some() {
+                return Ok(None);
+            }
             let Some(binding) = bindings_repo::get(r, ws, item_id)? else {
                 return Ok(None);
             };

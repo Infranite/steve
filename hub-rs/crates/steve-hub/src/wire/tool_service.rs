@@ -20,6 +20,83 @@ pub struct ToolService {
     pub extra: Extra,
 }
 
+pub(super) const SCOPE_SEND: &str = "steve_scope_send";
+pub(super) const SCOPE_SPAWN_TASK: &str = "steve_scope_spawn_task";
+
+fn scope_send_tool() -> ToolDescriptor {
+    ToolDescriptor {
+        name: SCOPE_SEND.into(),
+        description: "Send a mid-turn progress update, notice, or explicit final reply to the current conversation scope thread. For short single-part replies, finish the turn normally instead of calling this tool; call steve_scope_send only for multi-step progress or explicit mid-turn messages.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Non-empty message body to send to the scope thread."
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["reply", "milestone", "notice"],
+                    "description": "Message category (default: reply)."
+                },
+                "is_final": {
+                    "type": "boolean",
+                    "description": "Set true when delivering the turn's final message so turn end does not resend."
+                },
+                "mention_requester": {
+                    "type": "boolean",
+                    "description": "Mention the triggering human requester on chunk 1 when permitted."
+                }
+            },
+            "required": ["text"],
+            "additionalProperties": false
+        }),
+        read_only: false,
+        annotations: Value::Null,
+    }
+}
+
+fn scope_spawn_task_tool() -> ToolDescriptor {
+    ToolDescriptor {
+        name: SCOPE_SPAWN_TASK.into(),
+        description: "Start a background task item attached to the current conversation scope. In external or unknown-audience scopes this creates an owner-approval proposal instead of launching workspace execution directly.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "maxLength": steve_types::MAX_TASK_PROMPT_CHARS,
+                    "description": "Task instructions for the background item (at most 2000 characters)."
+                },
+                "bot": {
+                    "type": "string",
+                    "description": "Optional target bot identifier in the same workspace."
+                },
+                "project": {
+                    "type": "string",
+                    "description": "Optional target project identifier."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional short title for the background item."
+                }
+            },
+            "required": ["prompt"],
+            "additionalProperties": false
+        }),
+        read_only: false,
+        annotations: Value::Null,
+    }
+}
+
+fn scope_direct_descriptors(tier: steve_types::CommandToolTier) -> Vec<ToolDescriptor> {
+    let mut out = vec![scope_send_tool()];
+    if tier == steve_types::CommandToolTier::FullReadOnly {
+        out.push(scope_spawn_task_tool());
+    }
+    out
+}
+
 /// Tools the agent only reads with (they change nothing).
 pub(super) const READ_ONLY: &[&str] = &[
     super::diagnostics::TOOL,
@@ -375,16 +452,33 @@ impl ToolService {
         s: &steve_store::Session,
     ) -> Result<steve_store::conversation_scopes::LiveScopeSessionState, &'static str> {
         let (store, ws, sid) = (self.mcp.store.clone(), s.workspace_id.clone(), s.id.clone());
-        tokio::task::spawn_blocking(move || {
+        let allow_cross_source = self
+            .extra
+            .tools
+            .channels
+            .allow_external_command_cross_source_tools();
+        let mut state = tokio::task::spawn_blocking(move || {
             steve_store::conversation_scopes::validate_live_scope_session(&store, &ws, &sid)
         })
         .await
         .map_err(|_| "scope_validation_join_failed")?
-        .map_err(|_| "scope_validation_store_error")
+        .map_err(|_| "scope_validation_store_error")?;
+        if let steve_store::conversation_scopes::LiveScopeSessionState::Active {
+            effective_tool_scope,
+            ..
+        } = &mut state
+            && !allow_cross_source
+            && effective_tool_scope.external_or_unknown
+        {
+            effective_tool_scope.tier = steve_types::CommandToolTier::SpaceOnly;
+        }
+        Ok(state)
     }
 
     async fn scope_registry(&self, scope: &steve_types::CommandToolScope) -> Registry {
-        let im_entries = tool_registry::steve_entries(super::research_mcp::im_descriptors());
+        let mut direct_descriptors = super::research_mcp::im_descriptors();
+        direct_descriptors.extend(scope_direct_descriptors(scope.tier));
+        let im_entries = tool_registry::steve_entries(direct_descriptors.clone());
         if scope.tier == steve_types::CommandToolTier::SpaceOnly {
             let listed = im_entries.iter().map(|e| e.name.clone()).collect();
             return Registry {
@@ -404,10 +498,7 @@ impl ToolService {
                 entries.push(entry);
             }
         }
-        let mut listed: Vec<String> = super::research_mcp::im_descriptors()
-            .into_iter()
-            .map(|d| d.name)
-            .collect();
+        let mut listed: Vec<String> = direct_descriptors.into_iter().map(|d| d.name).collect();
         listed.push(SEARCH.to_string());
         listed.push(CALL.to_string());
         if scope.has_cal_read {
@@ -431,6 +522,81 @@ impl ToolService {
         args: Value,
     ) -> Result<String, String> {
         match name {
+            SCOPE_SEND => {
+                check_args(SCOPE_SEND, &scope_send_tool().input_schema, &args)?;
+                let req: steve_channels::scope_runtime::send::ScopeSendRequest =
+                    serde_json::from_value(args).map_err(|e| format!("{SCOPE_SEND}: {e}"))?;
+                let channels = &self.extra.tools.channels;
+                let Some(scope_rt) = channels.scope_runtime() else {
+                    return Err("Conversation scope runtime is not wired.".into());
+                };
+                let observation =
+                    super::diagnostics::ToolObservation::new(&self.mcp.store, &s, name);
+                observation
+                    .run(async {
+                        let out = scope_rt
+                            .scope_send(
+                                channels,
+                                &s.workspace_id,
+                                &binding.scope_hash,
+                                binding.generation,
+                                req,
+                                channels.now(),
+                            )
+                            .await?;
+                        serde_json::to_string(&out).map_err(|e| format!("{SCOPE_SEND}: {e}"))
+                    })
+                    .await
+            }
+            SCOPE_SPAWN_TASK => {
+                if scope.tier == steve_types::CommandToolTier::SpaceOnly {
+                    metrics::counter!(
+                        "steve_security_refusals_total",
+                        "boundary" => "scope_tool",
+                        "reason" => "space_only_spawn_denied"
+                    )
+                    .increment(1);
+                    return Err(super::research_mcp::REFUSED.into());
+                }
+                check_args(
+                    SCOPE_SPAWN_TASK,
+                    &scope_spawn_task_tool().input_schema,
+                    &args,
+                )?;
+                let req: steve_channels::scope_runtime::tasks::ScopeSpawnTaskRequest =
+                    serde_json::from_value(args).map_err(|e| format!("{SCOPE_SPAWN_TASK}: {e}"))?;
+                let channels = &self.extra.tools.channels;
+                let Some(scope_rt) = channels.scope_runtime() else {
+                    return Err("Conversation scope runtime is not wired.".into());
+                };
+                let Some(core) = channels.flow_core() else {
+                    return Err("Conversation scope core is not wired.".into());
+                };
+                // Force approval proposals in external/unknown scopes; only owner-only or
+                // verified internal full-read-only scopes launch execution directly.
+                let propose = scope.external_or_unknown
+                    || !(scope.owner_only
+                        || scope.boundary == steve_types::CommandBoundary::Internal);
+                let observation =
+                    super::diagnostics::ToolObservation::new(&self.mcp.store, &s, name);
+                observation
+                    .run(async {
+                        let out = scope_rt
+                            .scope_spawn_task(
+                                channels,
+                                core,
+                                &s.workspace_id,
+                                &binding.scope_hash,
+                                binding.generation,
+                                propose,
+                                req,
+                                channels.now(),
+                            )
+                            .await?;
+                        serde_json::to_string(&out).map_err(|e| format!("{SCOPE_SPAWN_TASK}: {e}"))
+                    })
+                    .await
+            }
             SEARCH => {
                 if scope.tier == steve_types::CommandToolTier::SpaceOnly {
                     return Err(super::research_mcp::REFUSED.into());
@@ -451,7 +617,11 @@ impl ToolService {
                         "{CALL} needs `name`: the tool to run (find it with {SEARCH})."
                     ));
                 }
-                if inner == CALL || inner == SEARCH {
+                if inner == CALL
+                    || inner == SEARCH
+                    || inner == SCOPE_SEND
+                    || inner == SCOPE_SPAWN_TASK
+                {
                     return Err(format!("Call {inner} directly, not through {CALL}."));
                 }
                 let inner_args = match &args["arguments"] {

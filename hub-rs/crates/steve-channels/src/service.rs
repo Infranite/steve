@@ -612,6 +612,11 @@ impl Channels {
         self.0.flow.as_ref()
     }
 
+    /// Returns the wired [`steve_flow::Core`] handle when attached to this channel service.
+    pub fn flow_core(&self) -> Option<Arc<dyn steve_flow::Core>> {
+        self.0.flow.as_ref().map(|f| f.core.clone())
+    }
+
     /// Sets the knowledge store replies search (the same one as the knowledge module's).
     pub fn set_knowledge_store(&self, store: Arc<dyn steve_knowledge::port::KnowledgeStore>) {
         if self.0.knowledge.set(store).is_err() {

@@ -1035,6 +1035,9 @@ impl ThreadAppendCoordinator {
             diag_failure,
             requester_is_bot,
         }) = store.read(|r| -> ChannelResult<Option<ItemEventBinding>> {
+            if steve_store::conversation_scopes::get_task_by_item(r, ws, item_id)?.is_some() {
+                return Ok(None);
+            }
             let Some(b) = bindings_repo::get(r, ws, item_id)? else {
                 return Ok(None);
             };
@@ -1860,7 +1863,7 @@ pub(crate) fn resolve_terminal_body(
     }
 }
 
-fn item_stage(item: &Item) -> TaskStage {
+pub(crate) fn item_stage(item: &Item) -> TaskStage {
     if item.is_completed() {
         return TaskStage::Completed;
     }
@@ -1877,7 +1880,7 @@ fn item_stage(item: &Item) -> TaskStage {
     TaskStage::Progress
 }
 
-fn latest_failure_summary(
+pub(crate) fn latest_failure_summary(
     r: &mut impl Read,
     item_id: &str,
     after_seq: i64,

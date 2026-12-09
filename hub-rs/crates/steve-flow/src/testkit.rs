@@ -567,6 +567,22 @@ impl Core for FakeCore {
         Err(crate::ScopeSessionError::Unwired)
     }
 
+    async fn spawn_scope_item_task(
+        &self,
+        _req: crate::SpawnScopeItemTask,
+    ) -> Result<crate::ScopeTaskCreated, steve_types::ScopeTaskError> {
+        Err(steve_types::ScopeTaskError::Unwired)
+    }
+
+    async fn drop_item(
+        &self,
+        _ws: &str,
+        _item_id: &str,
+        _actor: &str,
+    ) -> Result<(), steve_types::ScopeTaskError> {
+        Err(steve_types::ScopeTaskError::Unwired)
+    }
+
     async fn supplement(
         &self,
         ws: &str,

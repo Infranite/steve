@@ -32,6 +32,62 @@ pub const MAX_SCOPE_MERGE_HOPS: usize = 8;
 pub const SCOPE_REF_CODE_LEN: usize = 12;
 /// Length in characters of lowercase hexadecimal SHA-256 digests (`scope_hash`, `mutation_hash`, `entry_hash`).
 pub const SHA256_HEX_LEN: usize = 64;
+/// Default concurrent running background tasks allowed per persistent conversation scope.
+pub const DEFAULT_MAX_BACKGROUND_TASKS_PER_SCOPE: usize = 2;
+/// Hard ceiling on concurrent running background tasks allowed per persistent conversation scope.
+pub const MAX_BACKGROUND_TASKS_CEILING: usize = 8;
+/// Maximum prompt length (Unicode scalar values) accepted when spawning a scope background task.
+pub const MAX_TASK_PROMPT_CHARS: usize = 2_000;
+/// Maximum outbound messages (replies, milestones, notices, final) permitted per foreground scope turn.
+pub const MAX_MESSAGES_PER_TURN: i64 = 6;
+/// Default maximum mid-turn milestone messages permitted per foreground scope turn.
+pub const DEFAULT_MAX_MILESTONES_PER_TURN: i64 = 5;
+/// Default maximum appended updates permitted per background scope task.
+pub const DEFAULT_MAX_APPENDS_PER_TASK: i64 = 8;
+/// Cumulative mid-turn disclosure check budget in milliseconds before non-final beats are deferred.
+pub const TURN_DISCLOSURE_TOTAL_BUDGET_MS: u64 = 45_000;
+
+/// Typed errors raised when spawning, inspecting, or stopping persistent scope background tasks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ScopeTaskError {
+    CapExceeded,
+    WorkspaceBusy { conflicting_ref: Option<String> },
+    PromptTooLong,
+    NotFound,
+    NotRunning,
+    InvalidWorkspaceKey,
+    ScopeNotOpen,
+    StaleGeneration,
+    Unwired,
+    Internal(String),
+}
+
+impl fmt::Display for ScopeTaskError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CapExceeded => write!(f, "background task concurrency cap reached for scope"),
+            Self::WorkspaceBusy {
+                conflicting_ref: Some(ref_code),
+            } => write!(f, "workspace is busy with running task {ref_code}"),
+            Self::WorkspaceBusy {
+                conflicting_ref: None,
+            } => write!(f, "workspace is busy with another running task"),
+            Self::PromptTooLong => {
+                write!(f, "task prompt exceeds {MAX_TASK_PROMPT_CHARS} characters")
+            }
+            Self::NotFound => write!(f, "scope task not found"),
+            Self::NotRunning => write!(f, "scope task is not running"),
+            Self::InvalidWorkspaceKey => write!(f, "invalid canonical workspace key"),
+            Self::ScopeNotOpen => write!(f, "conversation scope is not open"),
+            Self::StaleGeneration => write!(f, "conversation scope generation is stale"),
+            Self::Unwired => write!(f, "scope task port is not wired"),
+            Self::Internal(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ScopeTaskError {}
 
 /// Typed validation errors for scope identifiers, hashes, and workspace lock keys.
 #[derive(Debug, Clone, PartialEq, Eq)]

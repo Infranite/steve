@@ -175,6 +175,7 @@ install! { notifications(reg, cx) [channels, mut jobs, outbox] => [channels, job
                         event.as_domain(),
                         Some(steve_types::DomainEvent::Work(
                             steve_types::WorkEvent::Session { .. }
+                                | steve_types::WorkEvent::Item { .. }
                         ))
                     )
                 })
