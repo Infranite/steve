@@ -938,7 +938,7 @@ fn clip_markdown_lines(lines: &[String], max_chars: usize) -> String {
     }
     if truncated && !kept.is_empty() {
         let mut out = kept.join("\n");
-        if display_chars(&out) + 1 <= max_chars {
+        if display_chars(&out) < max_chars {
             out.push_str(ELLIPSIS_LINE);
         }
         if display_chars(&out) <= max_chars {

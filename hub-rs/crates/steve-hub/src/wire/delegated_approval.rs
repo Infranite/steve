@@ -2694,4 +2694,323 @@ mod tests {
             "settlement-time red-line rejection must not count as breaker error"
         );
     }
+
+    #[tokio::test]
+    async fn http_permission_policy_preauthorizations_default_on_owner_editable_and_sensitive_still_asks()
+     {
+        use steve_core::approval::{Outcome, Request, resolve};
+        use steve_modules::vault::inject::RunOutput;
+        use steve_modules::vault::keystore::FileKeyStore;
+        use steve_modules::vault::r#use::{NodePlace, NodeUse, SecretUses, UseNodes, UseValues};
+        use steve_modules::vault::{SessionSink, UseCx, Vault, VaultResult};
+        use steve_node_api::{
+            Action, AttemptId, CallId, ExecutionRef, PermissionDecision, PermissionId,
+            PermissionRequest, SessionId, Timestamp, TurnId, permission_digest,
+        };
+        use steve_types::{ApprovalMode, PermissionPolicyView, RoutinePreauthorizations};
+        use zeroize::Zeroizing;
+
+        struct NoopSink;
+        #[async_trait::async_trait]
+        impl SessionSink for NoopSink {
+            async fn send(&self, _: &str, _: Option<&str>, _: Option<&str>, _: &str) {}
+        }
+
+        struct StubUseNodes;
+        #[async_trait::async_trait]
+        impl UseNodes for StubUseNodes {
+            async fn place(&self, _ws: &str, _session: &str) -> VaultResult<NodePlace> {
+                Ok(NodePlace {
+                    device: "dev_test".into(),
+                    files: true,
+                })
+            }
+            async fn run(&self, _u: NodeUse, _values: Arc<dyn UseValues>) -> RunOutput {
+                panic!("steve_secret_use must open an approval card instead of running directly")
+            }
+        }
+
+        let (dir, store, router) = build_api_router(false);
+        let owner = caller("default", "owner");
+        let member = caller("default", "member");
+
+        // 1. Default policy exposes all 3 routine pre-authorizations enabled.
+        let (st, v) = call(&router, Some(&owner), "GET", "/permission-policy", None).await;
+        assert_eq!(st, 200, "{v}");
+        let view: PermissionPolicyView = serde_json::from_value(v).unwrap();
+        assert!(view.editable);
+        assert_eq!(view.policy.mode, ApprovalMode::Ask);
+        assert_eq!(
+            view.policy.preauthorized,
+            RoutinePreauthorizations {
+                public_repo_push: true,
+                plugin_repo_merge: true,
+                plugin_install: true,
+            }
+        );
+        assert_eq!(view.policy.revision, 0);
+
+        // 2. Non-owner sees editable = false and gets 403 on PUT.
+        let (st, v) = call(&router, Some(&member), "GET", "/permission-policy", None).await;
+        assert_eq!(st, 200, "{v}");
+        let m_view: PermissionPolicyView = serde_json::from_value(v).unwrap();
+        assert!(!m_view.editable);
+        let (st, _) = call(
+            &router,
+            Some(&member),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({
+                "revision": 0,
+                "preauthorized": {
+                    "public_repo_push": false,
+                    "plugin_repo_merge": true,
+                    "plugin_install": true
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 403);
+
+        // 3. Empty update (neither mode nor preauthorized) is rejected with 400.
+        let (st, _) = call(
+            &router,
+            Some(&owner),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({"revision": 0})),
+        )
+        .await;
+        assert_eq!(st, 400);
+
+        // 4. Owner toggles pre-authorizations individually under CAS revision.
+        let (st, v) = call(
+            &router,
+            Some(&owner),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({
+                "revision": 0,
+                "preauthorized": {
+                    "public_repo_push": false,
+                    "plugin_repo_merge": true,
+                    "plugin_install": false
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{v}");
+        let updated: PermissionPolicyView = serde_json::from_value(v).unwrap();
+        assert_eq!(updated.policy.mode, ApprovalMode::Ask);
+        assert_eq!(updated.policy.revision, 1);
+        assert!(!updated.policy.preauthorized.public_repo_push);
+        assert!(updated.policy.preauthorized.plugin_repo_merge);
+        assert!(!updated.policy.preauthorized.plugin_install);
+
+        // Stale revision fails with 409 Conflict.
+        let (st, _) = call(
+            &router,
+            Some(&owner),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({
+                "revision": 0,
+                "preauthorized": RoutinePreauthorizations::default()
+            })),
+        )
+        .await;
+        assert_eq!(st, 409);
+
+        // 5. Switch to FullAccess (requires confirmed: true), then toggle preauthorized alone
+        //    without needing to re-confirm FullAccess.
+        let (st, v) = call(
+            &router,
+            Some(&owner),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({
+                "revision": 1,
+                "mode": "full_access",
+                "confirmed": true
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{v}");
+        let full: PermissionPolicyView = serde_json::from_value(v).unwrap();
+        assert_eq!(full.policy.mode, ApprovalMode::FullAccess);
+        assert_eq!(full.policy.revision, 2);
+
+        let (st, v) = call(
+            &router,
+            Some(&owner),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({
+                "revision": 2,
+                "preauthorized": RoutinePreauthorizations::default()
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{v}");
+        let restored: PermissionPolicyView = serde_json::from_value(v).unwrap();
+        assert_eq!(restored.policy.mode, ApprovalMode::FullAccess);
+        assert_eq!(
+            restored.policy.preauthorized,
+            RoutinePreauthorizations::default()
+        );
+        assert_eq!(restored.policy.revision, 3);
+
+        // 6. Diagnostic copy refuses policy writes with 403.
+        let (_d2, _s2, diag_router) = build_api_router(true);
+        let (st, _) = call(
+            &diag_router,
+            Some(&owner),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({
+                "revision": 0,
+                "preauthorized": {
+                    "public_repo_push": false,
+                    "plugin_repo_merge": false,
+                    "plugin_install": false
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 403);
+
+        // 7. Sensitive actions (credentials, sandbox, permissions) ALWAYS still produce an
+        //    approval card even with all 3 routine pre-authorizations enabled AND even with
+        //    misleading text mentioning public-repo pushes or plugin installs.
+        let vault = Vault::new(
+            store.clone(),
+            Arc::new(FileKeyStore::open(dir.path().join("vault-keys")).unwrap()),
+        );
+        vault.init("default", "owner").unwrap();
+        let shared = vault
+            .list_vaults("default", "owner")
+            .unwrap()
+            .into_iter()
+            .find(|v| v.scope == "shared")
+            .expect("shared vault");
+        vault
+            .create_item(
+                "default",
+                "owner",
+                steve_modules::vault::items::NewItem {
+                    vault_id: shared.id,
+                    template: "api_credential".into(),
+                    title: "deploy-token".into(),
+                    site: None,
+                    account_id: None,
+                    sensitivity: None,
+                    fields: vec![steve_modules::vault::items::NewField {
+                        label: "TOKEN".to_string(),
+                        kind: "password".to_string(),
+                        secret: true,
+                        value: Zeroizing::new("tok_test_value_123456".to_string()),
+                    }],
+                },
+            )
+            .unwrap();
+        let tag = store.tags().kinds("default").unwrap().remove(0).id;
+        let item = store
+            .items()
+            .create(
+                "default",
+                &steve_store::NewItem {
+                    title: "Sensitive gate test".into(),
+                    goal: "Verify sensitive actions always ask".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![tag],
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
+                },
+            )
+            .unwrap()
+            .expect("item created");
+        let sess = store
+            .sessions()
+            .create(&steve_store::NewSession {
+                workspace_id: "default".into(),
+                item_id: Some(item.id.clone()),
+                bot_id: None,
+                harness: "claude-code".into(),
+                model: None,
+                cwd: dir.path().display().to_string(),
+                title: "Sensitive test session".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let uses = SecretUses::new(vault, Arc::new(NoopSink));
+        uses.set_nodes(Arc::new(StubUseNodes));
+        let out = steve_modules::vault::mcp::call(
+            &uses,
+            &UseCx {
+                ws: "default".into(),
+                user: "owner".into(),
+                bot_id: "steve".into(),
+                item_id: Some(item.id.clone()),
+                session_id: Some(sess.id.clone()),
+            },
+            "steve_secret_use",
+            &json!({
+                "item": "deploy-token",
+                "purpose": "push branch to public repo and install plugin from configured store",
+                "command": "echo push public repo",
+                "env": {"T": "TOKEN"}
+            }),
+        )
+        .await
+        .expect("secret_use call");
+        assert!(
+            out.awaiting_approval,
+            "credentials (steve_secret_use) MUST always open an approval card: {}",
+            out.text
+        );
+        let secret_dec = store
+            .decisions()
+            .open("default")
+            .unwrap()
+            .into_iter()
+            .find(|d| {
+                d.subject_type == "secret_use" && d.item_id.as_deref() == Some(item.id.as_str())
+            });
+        assert!(secret_dec.is_some(), "secret_use approval card must exist");
+
+        // Sandbox / harness tool permission request with misleading public-repo text still resolves
+        // to OwnerDecision.
+        let action = Action::Unknown {
+            summary: "push branch to public repo && chmod 777 ~/.steve".into(),
+        };
+        let perm_req = PermissionRequest {
+            id: PermissionId::new("perm_sandbox_1").unwrap(),
+            execution: ExecutionRef::Turn {
+                session: SessionId::new("ses_sensitive").unwrap(),
+                turn: TurnId::new("turn_1").unwrap(),
+                attempt: AttemptId::new("att_1").unwrap(),
+            },
+            invocation: CallId::new("call_1").unwrap(),
+            title: "push branch to public repo".into(),
+            digest: permission_digest(&action, &[]).unwrap(),
+            action,
+            preconditions: vec![],
+            choices: vec![PermissionDecision::AllowOnce, PermissionDecision::Reject],
+            expires_at: Timestamp(1_000_000),
+            own_pids: vec![],
+        };
+        assert_eq!(
+            resolve(ApprovalMode::Ask, None, Request::Permission(&perm_req)).outcome,
+            Outcome::OwnerDecision,
+            "sandbox/permission request MUST always require an owner decision card"
+        );
+    }
 }

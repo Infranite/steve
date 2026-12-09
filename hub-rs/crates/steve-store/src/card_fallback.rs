@@ -36,6 +36,21 @@ fn prompt_title_and_impact(prompt: &DecisionPrompt) -> (String, String, String) 
             "同意后将把这次拉取请求正式合入目标分支".into(),
             format!("- **目标仓库**：`{repo}`\n- **拉取请求**：`#{number}`\n- 合并后变更会立即进入主线分支"),
         ),
+        DecisionPrompt::InstallPlugin {
+            store,
+            plugin,
+            version,
+        } => {
+            let ver_line = version
+                .as_deref()
+                .map(|v| format!("\n- **版本**：`{v}`"))
+                .unwrap_or_default();
+            (
+                format!("安装插件 {plugin}？"),
+                format!("同意后将从 {store} 安装并启用插件 {plugin}"),
+                format!("- **商店来源**：`{store}`\n- **插件名称**：`{plugin}`{ver_line}"),
+            )
+        }
         DecisionPrompt::CiFailureProposal {
             repo,
             target,
@@ -220,6 +235,7 @@ fn default_impact(kind: &str, subject_type: &str) -> &'static str {
         ("approve", "gh_issue_open") => "同意后，将在 GitHub 上正式创建这个 Issue",
         ("approve", "gh_comment") => "同意后，将在 GitHub 议题或 PR 下公开这条评论",
         ("approve", "secret_use") => "同意后，对应 Bot 将在限定范围内读取一次或限时使用该凭证",
+        ("approve", "plugin_install") => "同意后，系统将从插件库安装并启用该插件",
         ("approve", "flow_step") => "同意后，自动化流程将继续执行这一步对外操作",
         ("approve", _) => "同意后，系统将立即执行这项外部操作并记录结果",
         ("accept", _) => "确认通过将结束本轮事项并触发后续收尾，退回则会重新开工",
@@ -377,6 +393,10 @@ fn describe_option(
             ("批准创建 Issue", "允许在 GitHub 上发布这个 Issue", true)
         }
         ("approve", "gh_issue_open", "no") => ("暂不创建", "取消发布这个 Issue", false),
+        ("approve", "plugin_install", "yes") => {
+            ("批准安装", "立即从指定插件库安装并启用该插件", true)
+        }
+        ("approve", "plugin_install", "no") => ("暂不安装", "取消本次插件安装，保持现状", false),
         (_, "project_node_binding_proposal", "confirm") => {
             ("验证并绑定", "验证节点可访问该目录并启用项目绑定", true)
         }
@@ -565,10 +585,12 @@ fn draft_is_opaque_metadata(
             | "project_node_binding_proposal"
             | "health_alert"
             | "party_merge"
+            | "plugin_install"
     ) || matches!(
         question_template,
         Some(
             DecisionPrompt::CiFailureProposal { .. }
+                | DecisionPrompt::InstallPlugin { .. }
                 | DecisionPrompt::ItemProposal(_)
                 | DecisionPrompt::ProjectNodeAccessAlert { .. }
                 | DecisionPrompt::ProjectNodeBindingProposal { .. }

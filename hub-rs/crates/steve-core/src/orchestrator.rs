@@ -1065,6 +1065,8 @@ impl Core {
             d.subject_type.as_str(),
             "question"
                 | "tool_call"
+                | "plugin_install"
+                | "gh_pr_merge"
                 | steve_types::orchestration::TURN_STALL
                 | steve_types::NO_EXECUTOR
                 | steve_types::HEALTH_ALERT
@@ -1162,6 +1164,11 @@ impl Core {
                     metrics::counter!("steve_channel_fail_dismiss_total", "path" => "discard")
                         .increment(1);
                     return Ok(resolved);
+                }
+                DecisionCommand::Dismiss
+                    if d.subject_type == "plugin_install" || d.subject_type == "gh_pr_merge" =>
+                {
+                    return Ok(decisions::resolve(m, caller, id, revision, "no", "")?);
                 }
                 DecisionCommand::Dismiss
                     if d.subject_type == steve_types::GOAL_PROPOSAL_SUBJECT_TYPE =>

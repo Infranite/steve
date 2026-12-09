@@ -1,96 +1,94 @@
-use rusqlite::{Connection, params};
-use steve_store::{DecisionRows, NewDecision, NoPublisher, Store, Views, db};
-use steve_types::{
-    CardOption, CardSource, CardSourceKind, DecisionCard, ValidationProfile, validate_card,
-};
+//! 193: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
 
-const WS: &str = steve_store::WS;
+use rusqlite::{Connection, params};
+use steve_store::{NoPublisher, Store, approval, db};
 
 #[test]
-fn migration_193_adds_decisions_card_column_and_round_trips_structured_card() {
-    let idx = db::MIGRATIONS
+fn migration_193_adds_preauth_defaults_and_plugin_install_effects_table() {
+    let migration_sql = include_str!("../migrations/193.sql");
+    let before = db::MIGRATIONS
         .iter()
-        .position(|sql| sql.contains("ALTER TABLE decisions ADD COLUMN card TEXT"))
-        .expect("193.sql migration registered");
+        .position(|sql| *sql == migration_sql)
+        .expect("193.sql registered in db::MIGRATIONS");
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("hub.db");
+    let path = dir.path().join("steve_193.sqlite3");
+    db::testkit::migrate_to(&path, before).unwrap();
 
     {
-        db::testkit::migrate_to(&path, idx).unwrap();
         let c = Connection::open(&path).unwrap();
-        c.execute(
-            "INSERT INTO workspaces(id, name, created) VALUES (?1, 'W', 1)",
-            [WS],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO decisions(id, workspace_id, kind, subject_type, subject_id, question, draft, options, status, requested_by, created)
-             VALUES ('dec_pre', ?1, 'approve', 'action', 'act_1', 'Ship build?', 'details', '[\"yes\",\"no\"]', 'open', 'steve', 100)",
-            params![WS],
+        c.execute_batch(
+            "INSERT INTO workspaces(id,name,created)
+               VALUES('default','Fixture',1),('ws_auto','Auto WS',1);
+             INSERT INTO approval_policies(workspace_id,mode,revision,actor)
+               VALUES('default','ask',3,'usr_owner'),
+                     ('ws_auto','auto',1,'usr_owner');",
         )
         .unwrap();
     }
 
     let store = Store::open(&path, NoPublisher).unwrap();
+    assert_eq!(store.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
 
-    // Existing upgraded row with card IS NULL projects a valid synthesized DecisionCard.
-    let pre_view = store
-        .read(|r| r.decision_views().of(WS, &["dec_pre".to_string()]))
-        .unwrap();
-    assert_eq!(pre_view.len(), 1);
-    assert_eq!(
-        validate_card(&pre_view[0].card, ValidationProfile::SystemBuilt),
-        Ok(())
-    );
-
-    // Newly opened decision persists and reads back its validated DecisionCard verbatim.
-    let explicit = DecisionCard {
-        title: "将修复步骤存成通用技能？".into(),
-        impact: "同意后，后续同类任务会直接按这 2 步排查".into(),
-        body: "1. 先复现偶发超时\n2. 改用条件唤醒替代固定等待".into(),
-        sources: vec![CardSource {
-            kind: CardSourceKind::Item,
-            label: "事项 ST-1".into(),
-            href: Some("#/items/ST-1".into()),
-        }],
-        options: vec![
-            CardOption {
-                id: "yes".into(),
-                label: "存成技能".into(),
-                effect: "写入通用手册，后续项目助手直接复用".into(),
-                recommended: true,
-            },
-            CardOption {
-                id: "no".into(),
-                label: "暂不保存".into(),
-                effect: "忽略这条建议，不改动通用手册".into(),
-                recommended: false,
-            },
-        ],
-        terms: vec![],
-        allow_free_text: false,
-        fallback_used: false,
-    };
-    let created = store
-        .write(|tx| {
-            DecisionRows(tx).open(&NewDecision {
-                workspace_id: WS.into(),
-                kind: "confirm".into(),
-                subject_type: "agents_proposal".into(),
-                subject_id: "prop_1".into(),
-                question: explicit.title.clone(),
-                options: Some(vec!["yes".into(), "no".into()]),
-                requested_by: "steve".into(),
-                card: Some(explicit.clone()),
-                ..Default::default()
-            })
+    // Existing rows receive default `1` (enabled) on all three routine pre-authorization switches.
+    let (default_policy, auto_policy) = store
+        .read(|r| {
+            Ok::<_, steve_store::StoreError>((
+                approval::policy(r, "default")?,
+                approval::policy(r, "ws_auto")?,
+            ))
         })
         .unwrap();
-    assert_eq!(created.card.as_ref(), Some(&explicit));
+    assert_eq!(default_policy.revision, 3);
+    assert!(default_policy.preauthorized.public_repo_push);
+    assert!(default_policy.preauthorized.plugin_repo_merge);
+    assert!(default_policy.preauthorized.plugin_install);
+    assert_eq!(auto_policy.revision, 1);
+    assert!(auto_policy.preauthorized.public_repo_push);
+    assert!(auto_policy.preauthorized.plugin_repo_merge);
+    assert!(auto_policy.preauthorized.plugin_install);
+    drop(store);
 
-    let fetched = store
-        .read(|r| r.decision_views().of(WS, std::slice::from_ref(&created.id)))
+    // Verify table, CHECK constraints, and covering index exist.
+    {
+        let c = Connection::open(&path).unwrap();
+        let idx_count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_plugin_install_effects_state'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 1);
+
+        c.execute_batch(
+            "INSERT INTO items(id,workspace_id,no,title,bot_id,phase,created,updated)
+               VALUES('ST-1','default',1,'Item',NULL,'active',1,1);
+             INSERT INTO decisions(id,workspace_id,kind,subject_type,subject_id,item_id,question,status,requested_by,created,resolved)
+               VALUES('dec_1','default','approve','plugin_install','plug_1','ST-1','Install plugin?','resolved','steve',1,2);",
+        )
         .unwrap();
-    assert_eq!(fetched.len(), 1);
-    assert_eq!(fetched[0].card, explicit);
+        c.execute(
+            "INSERT INTO plugin_install_effects(decision_id,workspace_id,choice,state,attempts,error,created,updated)
+             VALUES(?1,?2,?3,'pending',0,NULL,10,10)",
+            params!["dec_1", "default", "yes"],
+        )
+        .unwrap();
+        let err = c
+            .execute(
+                "INSERT INTO plugin_install_effects(decision_id,workspace_id,choice,state,attempts,error,created,updated)
+                 VALUES('dec_1','default','yes','bogus',0,NULL,10,10)",
+                [],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("CHECK constraint"),
+            "unexpected error for invalid state: {err}"
+        );
+    }
+
+    // Reopening Store is idempotent and preserves existing data.
+    let reopened = Store::open(&path, NoPublisher).unwrap();
+    assert_eq!(reopened.schema_compat().unwrap().schema, db::SCHEMA_VERSION);
+    let reopened_policy = reopened.read(|r| approval::policy(r, "default")).unwrap();
+    assert_eq!(reopened_policy, default_policy);
 }

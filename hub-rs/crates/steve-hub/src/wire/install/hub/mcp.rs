@@ -10,6 +10,7 @@ install! { install(reg, cx) [built, core, db, fleet, harnesses, mut jobs, node_h
         modules: built.modules.clone(),
         ports: steve_modules::accounts::ports(),
         kb: built.kb.clone(),
+        plugins: built.plugins.clone(),
         tools: built.tools.clone(),
         library: built.library.clone(),
         dispatch_facts: Some(research_mcp::DispatchFacts {

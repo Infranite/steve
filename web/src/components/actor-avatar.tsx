@@ -54,6 +54,7 @@ export function ActorAvatar({
       fallbackName: name,
       systemName: t("common:actor.kind.system"),
       delegatedApprovalName: t("common:actor.delegatedApproval"),
+      preauthorizedApprovalName: t("common:actor.preauthorizedApproval"),
     })
   const kindLabel = t(`common:actor.kind.${resolved.kind}`)
   const displayName = formatActorName(resolved.name || kindLabel, disambiguator, (n, extra) =>
