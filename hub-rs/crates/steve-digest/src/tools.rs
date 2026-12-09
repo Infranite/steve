@@ -562,7 +562,9 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
         ws: cx.ws.clone(),
         me: user.into(),
     })?;
-    m.store.write(|w| {
+    let mut pending_subject_metrics: Vec<(&'static str, &'static str)> = Vec::new();
+    let out = m.store.write(|w| {
+        pending_subject_metrics.clear();
         let p = owned(
             w,
             cx,
@@ -1224,16 +1226,17 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                         now,
                     ) {
                         Ok(outcome) => {
-                            metrics::counter!(
-                                "steve_digest_memory_subject_total",
-                                "subject_type" => metric_subject_type,
-                                "via" => metric_via
-                            )
-                            .increment(1);
+                            pending_subject_metrics.push((metric_subject_type, metric_via));
                             outcome
                         }
                         Err(err) => {
-                            if explicit_ref.is_some() {
+                            if explicit_ref.is_some()
+                                && matches!(
+                                    err,
+                                    ApiError::Invalid(ref fields)
+                                        if !fields.iter().any(|f| f.contains("rel_path"))
+                                )
+                            {
                                 metrics::counter!(
                                     "steve_digest_memory_subject_rejected_total",
                                     "reason" => "invalid_target"
@@ -1342,7 +1345,16 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
         }
         out["done"] = json!(true);
         Ok(out)
-    })
+    })?;
+    for (subject_type, via) in pending_subject_metrics {
+        metrics::counter!(
+            "steve_digest_memory_subject_total",
+            "subject_type" => subject_type,
+            "via" => via
+        )
+        .increment(1);
+    }
+    Ok(out)
 }
 
 fn finish(m: &Modules, cx: &McpCx, args: &Value, now: i64) -> ApiResult<Value> {

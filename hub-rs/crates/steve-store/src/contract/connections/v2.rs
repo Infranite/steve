@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use sea_query::{Expr, ExprTrait, JoinType, Order, Query};
+use sea_query::{Expr, ExprTrait, Func, JoinType, Order, Query};
 use steve_channel_api::{AccountMode, ChannelCapabilities, TenantInfo, TenantKind};
 
 use crate::contract::Q;
@@ -108,7 +108,7 @@ pub fn active_space_enterprise_org_parties(
             .and_where(Expr::col(("c", "status")).is_in(ACTIVE_ENTERPRISE_CONNECTION_STATUSES))
             .and_where(Expr::col(("c", "tenant_kind")).eq(tenant_kind_str(TenantKind::Enterprise)))
             .and_where(Expr::col(("c", "org_party_id")).is_not_null())
-            .and_where(Expr::col(("c", "org_party_id")).ne(""))
+            .and_where(Expr::from(Func::cust("trim").arg(Expr::col(("c", "org_party_id")))).ne(""))
             .order_by(("c", "org_party_id"), Order::Asc),
         |row| row.get(0),
     )

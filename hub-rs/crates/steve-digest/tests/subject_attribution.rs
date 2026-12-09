@@ -167,10 +167,13 @@ fn facts_subjects_collects_closed_sorted_deduplicated_candidates() {
             let org_paused = mk(WS, "org", "Paused Org")?;
             let org_revoked = mk(WS, "org", "Revoked Org")?;
             let org_foreign = mk(WS2, "org", "Foreign Org")?;
+            let dirty_conn_contact = mk(WS, "contact", "Dirty Conn Contact")?;
+            let dirty_team_contact = mk(WS, "contact", "Dirty Team Contact")?;
             mark_party_merged(w, &team_alias.id, &team.id)?;
             mark_party_merged(w, &org_alias.id, &org_ok.id)?;
 
             fixture::seed_team_space(w, WS, &team_alias.id, "s1")?;
+            fixture::seed_team_space(w, WS, &dirty_team_contact.id, "s1")?;
             fixture::seed_space_connection(
                 w,
                 WS,
@@ -246,6 +249,19 @@ fn facts_subjects_collects_closed_sorted_deduplicated_candidates() {
                 "ok",
                 "enterprise",
                 5,
+                None,
+                ME,
+            )?;
+            fixture::seed_space_connection(
+                w,
+                WS,
+                WS,
+                "s1",
+                "cn_dirty_contact",
+                &dirty_conn_contact.id,
+                "ok",
+                "enterprise",
+                6,
                 None,
                 ME,
             )?;
@@ -556,6 +572,46 @@ fn digest_chunk_validates_about_candidates_canonicalizes_and_records_metrics() {
             );
         }
 
+        // Rolled-back transaction: accepted subject metric must not flush when a sibling fails.
+        let rollback_err = call_tool(
+            &e,
+            tools::CHUNK,
+            json!({
+                "packet": pkt["packet"],
+                "batch": pkt["batch"],
+                "chunk": 1,
+                "segments": [{"first": 1, "last": 2, "summary": "scrubs", "tags": ["fact"]}],
+                "memories": [
+                    {
+                        "text": "Rolled back external team note",
+                        "kind": "fact",
+                        "first": 2,
+                        "last": 2,
+                        "about": {"type": "party", "id": team.id}
+                    },
+                    {
+                        "text": "Triggers rollback via unlisted project",
+                        "kind": "fact",
+                        "first": 2,
+                        "last": 2,
+                        "about": {"type": "project", "id": "prj_unlisted"}
+                    }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            rollback_err.contains("not in packet candidates"),
+            "unexpected rollback error: {rollback_err}"
+        );
+        assert_eq!(
+            recorder.get(
+                "steve_digest_memory_subject_total",
+                &[("subject_type", "party"), ("via", "space_team")]
+            ),
+            0
+        );
+
         // Accepted: team, merged org alias (canonicalized to org_ok), window item project,
         // dynamic matter direct project, dynamic matter two-hop project, omitted about (inferred),
         // plus Tier 3 external fact buffered & external rule blocked.
@@ -766,7 +822,7 @@ fn digest_chunk_validates_about_candidates_canonicalizes_and_records_metrics() {
             "steve_digest_memory_subject_rejected_total",
             &[("reason", "not_in_candidates")]
         ),
-        3
+        4
     );
     assert_eq!(
         recorder.get(

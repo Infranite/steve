@@ -24,7 +24,7 @@ use steve_store::knowledge::{
     RejectedPatterns, RejectionReason, RevisionOp, RevisionStatus, SourceRole, SourceRow,
     SourceTrustTier, WriteMode,
 };
-use steve_store::{R, Read, Result, StoreError, W, sha, uid};
+use steve_store::{R, Read, References, Result, StoreError, W, sha, uid};
 
 use crate::chunk::Chunk;
 use crate::extract_text::{self, Extracted, FrontMatter};
@@ -505,6 +505,29 @@ pub fn infer_subject(rel_path: &str, front: &FrontMatter) -> (String, String) {
     ("topic".to_string(), stem_of(&norm))
 }
 
+/// Determines `(subject_type, subject_id)` from YAML front matter or directory layout, promoting
+/// front-matter-less `orgs/<party_id>.md` files whose stem matches an `"org"` or `"team"` `party`
+/// in `ws` to `("party", stem)` while preserving `"org"` for standalone files outside `parties`.
+pub fn infer_subject_in_workspace(
+    r: &mut impl Read,
+    ws: &str,
+    rel_path: &str,
+    front: &FrontMatter,
+) -> Result<(String, String)> {
+    let (subject_type, subject_id) = infer_subject(rel_path, front);
+    let has_explicit_type = front.subject_type.as_deref().is_some_and(|s| !s.is_empty());
+    if !has_explicit_type
+        && subject_type == "org"
+        && matches!(
+            References(r).party_kind(ws, &subject_id)?.as_deref(),
+            Some("org" | "team")
+        )
+    {
+        return Ok(("party".to_string(), subject_id));
+    }
+    Ok((subject_type, subject_id))
+}
+
 fn stem_of(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.rsplit_once('.')
@@ -826,6 +849,8 @@ fn reconcile_parsed(
     doc_sha: &str,
     now: i64,
 ) -> Result<ReconcileReport> {
+    let (resolved_subject_type, resolved_subject_id) =
+        infer_subject_in_workspace(tx, &src.workspace_id, &doc.r#ref, &parsed.front)?;
     let existing: Vec<MemoryEntryRow> = MemoryEntries(tx)
         .by_source_path(&src.id, &doc.r#ref)?
         .into_iter()
@@ -1118,8 +1143,8 @@ fn reconcile_parsed(
                     simhash: blk.simhash,
                     bigram_fingerprint: &blk.bigram_fingerprint,
                     kind: blk.kind,
-                    subject_type: &parsed.subject_type,
-                    subject_id: &parsed.subject_id,
+                    subject_type: &resolved_subject_type,
+                    subject_id: &resolved_subject_id,
                     confidence_tier,
                     origin_class,
                     correction_count,
@@ -1152,8 +1177,8 @@ fn reconcile_parsed(
                 simhash: blk.simhash,
                 bigram_fingerprint: &blk.bigram_fingerprint,
                 kind: blk.kind,
-                subject_type: &parsed.subject_type,
-                subject_id: &parsed.subject_id,
+                subject_type: &resolved_subject_type,
+                subject_id: &resolved_subject_id,
                 scope_hint: "",
                 confidence_tier: ConfidenceTier::Verified,
                 origin_class: OriginClass::OwnerFile,
@@ -2189,11 +2214,13 @@ pub fn apply_overview_refresh(
     if before_overview.trim() == clean_overview {
         return Ok(None);
     }
+    let (before_subject_type, before_subject_id) =
+        infer_subject_in_workspace(tx, &source.workspace_id, rel_path, &parsed_before.front)?;
     if matches_tombstone(
         tx,
         &source.workspace_id,
-        &parsed_before.subject_type,
-        &parsed_before.subject_id,
+        &before_subject_type,
+        &before_subject_id,
         clean_overview,
     )? {
         metrics::counter!(
@@ -2474,7 +2501,8 @@ pub fn apply_proposed_revision(
     let root =
         folder_root(&src).ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
     let existing_raw = read_memory_file_from_disk(&src, &rev.rel_path)?;
-    let (subject_type, subject_id) = infer_subject(&rev.rel_path, &FrontMatter::default());
+    let (subject_type, subject_id) =
+        infer_subject_in_workspace(tx, ws, &rev.rel_path, &FrontMatter::default())?;
     let updated_md = if rev.reason == REASON_MIGRATE_SPLIT_RULES_PREFS {
         match existing_raw.as_deref() {
             Some(cur) if cur == rev.before_block => rev.after_block.clone(),
@@ -2644,7 +2672,8 @@ pub fn write_owner_overview(
     }
     let root = folder_root(source)
         .ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
-    let (subject_type, subject_id) = infer_subject(rel_path, &FrontMatter::default());
+    let (subject_type, subject_id) =
+        infer_subject_in_workspace(tx, &source.workspace_id, rel_path, &FrontMatter::default())?;
     let updated_md = match read_memory_file_from_disk(source, rel_path)? {
         Some(raw) if !raw.trim().is_empty() => render_replace_overview(&raw, clean),
         _ => render_new_memory_doc(

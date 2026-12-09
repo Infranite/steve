@@ -79,10 +79,13 @@ fn insert_candidate(
     }
 }
 
+const ORG_PARTY_KINDS: &[&str] = &["org", "team"];
+
 fn add_party_candidate(
     c: &mut impl Read,
     ws: &str,
     raw_id: &str,
+    allowed_kinds: Option<&[&str]>,
     rank: u8,
     via: &'static str,
     out: &mut BTreeMap<(String, String), (u8, CandidateSubject)>,
@@ -92,6 +95,11 @@ fn add_party_candidate(
         return Ok(());
     };
     if party.workspace_id != ws || party.status != "active" {
+        return Ok(());
+    }
+    if let Some(allowed) = allowed_kinds
+        && !allowed.contains(&party.kind.as_str())
+    {
         return Ok(());
     }
     let name = if party.name.trim().is_empty() {
@@ -201,6 +209,7 @@ fn build_subject_candidates(
             c,
             ws,
             &p.id,
+            None,
             RANK_PARTICIPANT,
             SUBJECT_VIA_PARTICIPANT,
             &mut out,
@@ -212,6 +221,7 @@ fn build_subject_candidates(
                 c,
                 ws,
                 &pid,
+                Some(ORG_PARTY_KINDS),
                 RANK_SPACE_TEAM,
                 SUBJECT_VIA_SPACE_TEAM,
                 &mut out,
@@ -222,6 +232,7 @@ fn build_subject_candidates(
                 c,
                 ws,
                 &oid,
+                Some(ORG_PARTY_KINDS),
                 RANK_CONNECTION_ORG,
                 SUBJECT_VIA_CONNECTION_ORG,
                 &mut out,

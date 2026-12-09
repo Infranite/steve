@@ -1201,3 +1201,209 @@ async fn digest_explicit_org_and_project_subjects_contracts() {
             .unwrap();
     }
 }
+
+#[test]
+fn propose_overview_and_reconcile_promote_org_party_subject_type() {
+    use serde_json::json;
+    use steve_knowledge::memory_file::{MemoryWriteRequest, WriteOutcome};
+    use steve_store::knowledge::{ConfidenceTier, Documents, NewDoc, SourceRole, WriteMode};
+
+    let e = setup();
+    let (_viewer, _me_party) = contacts::start(&e.env.modules, &caller(WS, ME)).unwrap();
+    let now = e.env.modules.clock.now();
+    let prop_dir = e.env.dir.path().join("propose_memory");
+    let direct_dir = e.env.dir.path().join("direct_memory");
+    std::fs::create_dir_all(&prop_dir).unwrap();
+    std::fs::create_dir_all(&direct_dir).unwrap();
+
+    let (team, org, plain_contact) = e
+        .env
+        .store()
+        .write(|tx| {
+            let team = Contacts::new(tx).insert(
+                WS,
+                &NewParty {
+                    visibility: Visibility::Workspace,
+                    ..NewParty::new("team", "Release Engineering", ME)
+                },
+            )?;
+            let org = Contacts::new(tx).insert(
+                WS,
+                &NewParty {
+                    visibility: Visibility::Workspace,
+                    ..NewParty::new("org", "Contoso Corp", ME)
+                },
+            )?;
+            let plain_contact = Contacts::new(tx).insert(
+                WS,
+                &NewParty {
+                    visibility: Visibility::Workspace,
+                    ..NewParty::new("contact", "Jordan", ME)
+                },
+            )?;
+            Documents(tx).insert_source(
+                "ks_prop_org",
+                WS,
+                "folder",
+                "Propose Org Memory",
+                &json!({ "path": prop_dir.to_string_lossy() }),
+                &Visibility::Private,
+                Level::Reasoning,
+                SourceRole::Memory,
+                WriteMode::Propose,
+                ME,
+                now,
+            )?;
+            Documents(tx).insert_source(
+                "ks_direct_org",
+                WS,
+                "folder",
+                "Direct Org Memory",
+                &json!({ "path": direct_dir.to_string_lossy() }),
+                &Visibility::Private,
+                Level::Reasoning,
+                SourceRole::Memory,
+                WriteMode::DirectWrite,
+                ME,
+                now,
+            )?;
+            Ok::<_, steve_store::StoreError>((team, org, plain_contact))
+        })
+        .unwrap();
+
+    let team_rel = memory_file::target_rel_path_for_subject("party", &team.id, Some("team"));
+    let org_rel = memory_file::target_rel_path_for_subject("party", &org.id, Some("org"));
+    assert_eq!(team_rel, format!("orgs/{}.md", team.id));
+    assert_eq!(org_rel, format!("orgs/{}.md", org.id));
+
+    // 1. First-time WriteMode::Propose approval creating `orgs/<team_id>.md` writes `subject_type: party`.
+    let rev_id = e
+        .env
+        .store()
+        .write(|tx| {
+            let src = Documents(tx).source("ks_prop_org")?.unwrap();
+            let req = MemoryWriteRequest {
+                workspace_id: WS,
+                rel_path: &team_rel,
+                doc_title: "Release Engineering",
+                kind: MemoryKind::Fact,
+                subject_type: "party",
+                subject_id: &team.id,
+                scope_hint: "",
+                text: "Release cuts run every Thursday morning",
+                reason: "test propose org file",
+                origin_class: OriginClass::OwnerExplicit,
+                source_tier: SourceTrustTier::Tier1Owner,
+                confidence_tier: ConfidenceTier::Verified,
+                episode_count: 1,
+                level: Level::Reasoning,
+                visibility: &Visibility::Private,
+                actor: ME,
+                created_by: ME,
+                evidence: Vec::new(),
+                now,
+            };
+            match memory_file::apply_memory_add(tx, &src, &req)? {
+                WriteOutcome::Proposed { revision } => {
+                    Ok::<_, steve_modules::ApiError>(revision.id)
+                }
+                other => panic!("expected Proposed, got {other:?}"),
+            }
+        })
+        .unwrap();
+    assert!(!prop_dir.join(&team_rel).exists());
+
+    e.env
+        .store()
+        .write(|tx| memory_file::apply_proposed_revision(tx, WS, &rev_id, ME, now + 1))
+        .unwrap();
+    let prop_md = std::fs::read_to_string(prop_dir.join(&team_rel)).unwrap();
+    assert!(prop_md.contains("subject_type: party\n"), "got:\n{prop_md}");
+    assert!(
+        prop_md.contains(&format!("subject_id: {}\n", team.id)),
+        "got:\n{prop_md}"
+    );
+    assert!(!prop_md.contains("subject_type: org\n"), "got:\n{prop_md}");
+
+    e.env
+        .store()
+        .read(|r| {
+            let entries = MemoryEntries(r).active_by_source_path("ks_prop_org", &team_rel)?;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].subject_type, "party");
+            assert_eq!(entries[0].subject_id, team.id);
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    // 2. First-time `write_owner_overview` creating `orgs/<org_id>.md` writes `subject_type: party`.
+    let overview_entry = e
+        .env
+        .store()
+        .write(|tx| {
+            let src = Documents(tx).source("ks_direct_org")?.unwrap();
+            memory_file::write_owner_overview(
+                tx,
+                &src,
+                &org_rel,
+                "Primary infrastructure vendor",
+                ME,
+                now + 2,
+            )
+        })
+        .unwrap();
+    assert_eq!(overview_entry.subject_type, "party");
+    assert_eq!(overview_entry.subject_id, org.id);
+    let org_md = std::fs::read_to_string(direct_dir.join(&org_rel)).unwrap();
+    assert!(org_md.contains("subject_type: party\n"), "got:\n{org_md}");
+    assert!(!org_md.contains("subject_type: org\n"), "got:\n{org_md}");
+
+    // 3. Front-matter-less reconcile promotes workspace `team` party to `"party"`, while standalone
+    //    `orgs/standalone_acme.md` and `contact` party stems remain `"org"`.
+    e.env
+        .store()
+        .write(|tx| {
+            let src = Documents(tx).source("ks_direct_org")?.unwrap();
+            let contact_rel = format!("orgs/{}.md", plain_contact.id);
+            let cases = [
+                ("kd_fm_team", team_rel.as_str(), "party", team.id.as_str()),
+                (
+                    "kd_fm_standalone",
+                    "orgs/standalone_acme.md",
+                    "org",
+                    "standalone_acme",
+                ),
+                (
+                    "kd_fm_contact",
+                    contact_rel.as_str(),
+                    "org",
+                    plain_contact.id.as_str(),
+                ),
+            ];
+            for (doc_id, rel, expected_type, expected_id) in cases {
+                let raw = "## Facts\n\n- Unmanaged note without front matter\n";
+                Documents(tx).insert_doc(
+                    WS,
+                    &NewDoc {
+                        id: doc_id.to_string(),
+                        source_id: src.id.clone(),
+                        r#ref: rel.to_string(),
+                        title: rel.to_string(),
+                        mime: "text/markdown".to_string(),
+                        size: raw.len() as i64,
+                        created_by: ME.to_string(),
+                        ..Default::default()
+                    },
+                    now + 3,
+                )?;
+                let doc = Documents(tx).doc(doc_id)?.unwrap();
+                memory_file::reconcile_memory_file(tx, &doc, &src, raw, now + 3)?;
+                let entries = MemoryEntries(tx).active_by_source_path(&src.id, rel)?;
+                assert_eq!(entries.len(), 1, "rel={rel}");
+                assert_eq!(entries[0].subject_type, expected_type, "rel={rel}");
+                assert_eq!(entries[0].subject_id, expected_id, "rel={rel}");
+            }
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+}

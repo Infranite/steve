@@ -632,7 +632,8 @@ mod tests {
                               ('org_paused', 'default', 'org', 'Paused Corp', 'active', 'u1', 1, 1),
                               ('org_reauth', 'default', 'org', 'Reauth Corp', 'active', 'u1', 1, 1),
                               ('org_revoked', 'default', 'org', 'Revoked Corp', 'active', 'u1', 1, 1),
-                              ('org_other_ws', 'ws_other', 'org', 'Other WS Corp', 'active', 'u2', 1, 1);
+                              ('org_other_ws', 'ws_other', 'org', 'Other WS Corp', 'active', 'u2', 1, 1),
+                              ('   ', 'default', 'org', 'Blank ID Corp', 'active', 'u1', 1, 1);
                      INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, source, created, updated)
                        VALUES ('acc_ok', 'default', 'lark', 'im', 'org_ok', 'bot', 'h1', 'h1', 'connect', 1, 1),
                               ('acc_err', 'default', 'lark', 'im', 'org_err', 'bot', 'h2', 'h2', 'connect', 1, 1),
@@ -641,7 +642,8 @@ mod tests {
                               ('acc_paused', 'default', 'lark', 'im', 'org_paused', 'bot', 'h5', 'h5', 'connect', 1, 1),
                               ('acc_reauth', 'default', 'lark', 'im', 'org_reauth', 'bot', 'h6', 'h6', 'connect', 1, 1),
                               ('acc_revoked', 'default', 'lark', 'im', 'org_revoked', 'bot', 'h7', 'h7', 'connect', 1, 1),
-                              ('acc_other_ws', 'ws_other', 'lark', 'im', 'org_other_ws', 'bot', 'h8', 'h8', 'connect', 1, 1);
+                              ('acc_other_ws', 'ws_other', 'lark', 'im', 'org_other_ws', 'bot', 'h8', 'h8', 'connect', 1, 1),
+                              ('acc_blank', 'default', 'lark', 'im', 'org_ok', 'bot', 'h9', 'h9', 'connect', 1, 1);
                      INSERT INTO connections(id, workspace_id, account_id, adapter, auth, status, tenant_kind, org_party_id, created_by, created, updated)
                        VALUES ('cn_ok', 'default', 'acc_ok', 'feishu', 'oauth', 'ok', 'enterprise', 'org_ok', 'u1', 1, 1),
                               ('cn_err', 'default', 'acc_err', 'feishu', 'oauth', 'error', 'enterprise', 'org_err', 'u1', 1, 1),
@@ -650,7 +652,8 @@ mod tests {
                               ('cn_paused', 'default', 'acc_paused', 'feishu', 'oauth', 'paused', 'enterprise', 'org_paused', 'u1', 1, 1),
                               ('cn_reauth', 'default', 'acc_reauth', 'feishu', 'oauth', 'reauth', 'enterprise', 'org_reauth', 'u1', 1, 1),
                               ('cn_revoked', 'default', 'acc_revoked', 'feishu', 'oauth', 'revoked', 'enterprise', 'org_revoked', 'u1', 1, 1),
-                              ('cn_other_ws', 'ws_other', 'acc_other_ws', 'feishu', 'oauth', 'ok', 'enterprise', 'org_other_ws', 'u2', 1, 1);
+                              ('cn_other_ws', 'ws_other', 'acc_other_ws', 'feishu', 'oauth', 'ok', 'enterprise', 'org_other_ws', 'u2', 1, 1),
+                              ('cn_blank', 'default', 'acc_blank', 'feishu', 'oauth', 'ok', 'enterprise', '   ', 'u1', 1, 1);
                      INSERT INTO space_identities(space_id, connection_id, workspace_id, joined, ordinal, left_at)
                        VALUES ('sp_1', 'cn_ok', 'default', 1, 0, NULL),
                               ('sp_1', 'cn_err', 'default', 1, 1, NULL),
@@ -659,7 +662,8 @@ mod tests {
                               ('sp_1', 'cn_paused', 'default', 1, 4, NULL),
                               ('sp_1', 'cn_reauth', 'default', 1, 5, NULL),
                               ('sp_1', 'cn_revoked', 'default', 1, 6, NULL),
-                              ('sp_1', 'cn_other_ws', 'default', 1, 7, NULL);",
+                              ('sp_1', 'cn_other_ws', 'default', 1, 7, NULL),
+                              ('sp_1', 'cn_blank', 'default', 1, 8, NULL);",
                 )?;
                 Ok(())
             })
