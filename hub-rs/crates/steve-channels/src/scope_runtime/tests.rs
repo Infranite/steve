@@ -70,6 +70,7 @@ struct RecordingCore {
     sent: Mutex<Vec<(String, String, String)>>,
     ended: Mutex<Vec<String>>,
     next_pause: Mutex<Option<Arc<StartPause>>>,
+    next_send_pause: Mutex<Option<Arc<StartPause>>>,
     fail_next_start: Mutex<Option<String>>,
     next_id: Mutex<u64>,
     spawned_tasks: Mutex<Vec<SpawnScopeItemTask>>,
@@ -86,6 +87,12 @@ impl RecordingCore {
     fn pause_next_start(&self) -> Arc<StartPause> {
         let p = Arc::new(StartPause::default());
         *self.next_pause.lock().unwrap() = Some(p.clone());
+        p
+    }
+
+    fn pause_next_send(&self) -> Arc<StartPause> {
+        let p = Arc::new(StartPause::default());
+        *self.next_send_pause.lock().unwrap() = Some(p.clone());
         p
     }
 }
@@ -186,6 +193,11 @@ impl Core for RecordingCore {
         text: &str,
         _actor: &str,
     ) -> Result<(), ScopeSessionError> {
+        let pause = self.next_send_pause.lock().unwrap().take();
+        if let Some(p) = pause {
+            p.entered.cancel();
+            p.release.cancelled().await;
+        }
         let store = self.store.lock().unwrap().clone().unwrap();
         let Some(s) = store
             .sessions()
@@ -546,6 +558,7 @@ async fn build_fixture() -> Fixture {
         ConnectionsConfig::new(Vec::new(), true, |_| None),
     )
     .provider(fake.clone())
+    .provider(Arc::new(ext_ws::ExtWs::new()))
     .build();
     let flow = flow_setup
         .connections(conns.clone())
@@ -6699,5 +6712,509 @@ async fn pr4a_r2_deferred_quoted_summaries_cap_lock_order_conn_binding_and_p2s()
             .unwrap()
             .is_none(),
         "must skip finish reaction when space.connection_id differs from scope.connection_id"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn glue_scope_turn_and_control_instant_reactions_without_dedup_or_terminal_check() {
+    use steve_store::channel_message_repo::reactions as rx_repo;
+
+    let fx = build_fixture().await;
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let rt = fx.ch.scope_runtime().expect("scope runtime wired").clone();
+    let scope_ref = ConversationScopeRef::im_topic(WS, &space_id, "th_glue_rx");
+    let sh = scope_hash(&scope_ref).unwrap();
+
+    // 1. Newly enqueued owner scope turn triggers instant Action reaction and saves `reaction_emoji`.
+    let m1 = send_v2_owner_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        "om_glue_1",
+        Some("th_glue_rx"),
+        "/a 修一下配置",
+        now + 1,
+    )
+    .await;
+    fx.ch.react_settled(&m1).await;
+    let t1 = fx
+        .env
+        .store()
+        .read(|r| {
+            conversation_scopes::list_turns_by_scope_status(
+                r,
+                WS,
+                &sh,
+                TurnStatus::Running,
+                Some(0),
+                1,
+            )
+        })
+        .unwrap()
+        .pop()
+        .expect("running turn 1");
+    let rx1 = fx.env.store().read(|r| rx_repo::get(r, &m1)).unwrap();
+    assert_eq!(
+        t1.reaction_emoji.as_deref(),
+        Some(steve_types::ReactionIntent::Action.emoji()),
+        "chan_reactions row: {rx1:?}"
+    );
+    let rx1 = rx1.expect("chan_reactions row");
+    assert_eq!(rx1.state, "ack");
+    assert_eq!(
+        rx1.emoji.as_deref(),
+        Some(steve_types::ReactionIntent::Action.emoji())
+    );
+
+    // 2. Duplicate delivery returns `LABEL_SCOPE_TURN_DEDUP` without re-triggering a reaction.
+    let dup_resp = queue::handle_inbound_turn(
+        &rt,
+        &fx.ch,
+        fx.core.clone(),
+        ScopeTurnInput {
+            ws: WS.into(),
+            connection_id: fx.own_conn.clone(),
+            space_id: space_id.clone(),
+            space_name: "Grp".into(),
+            message_id: m1.clone(),
+            external_id: "om_glue_1".into(),
+            thread_key: Some("th_glue_rx".into()),
+            scope_ref: scope_ref.clone(),
+            owner_user_id: OWNER_USER.into(),
+            tool_scope: None,
+            instruction: "修一下配置".into(),
+            primary_item_id: None,
+        },
+        now + 2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dup_resp.label, super::LABEL_SCOPE_TURN_DEDUP);
+    fx.ch.react_settled(&m1).await;
+    let rx1_after_dup = fx
+        .env
+        .store()
+        .read(|r| rx_repo::get(r, &m1))
+        .unwrap()
+        .expect("chan_reactions row after dup");
+    assert_eq!(rx1_after_dup.reaction_id, rx1.reaction_id);
+    assert_eq!(rx1_after_dup.state, "ack");
+
+    // 3. Completing an ordinary inline foreground reply preserves the initial ack without `✅`.
+    let (_, sid) = fx.core.started.lock().unwrap().last().cloned().unwrap();
+    let ev = fx.env.store().events();
+    ev.add(&sid, "user", json!({"text": "修一下配置", "via": "steve"}))
+        .unwrap();
+    ev.add(
+        &sid,
+        "text",
+        json!({"role": "assistant", "message": "m_g1", "text": "已处理"}),
+    )
+    .unwrap();
+    set_session_status(fx.env.store(), &sid, "idle");
+    rt.handle_session_event(
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sid.clone().into(),
+        None,
+        now + 3,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t1.id))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Delivered
+    );
+    let rx1_final = fx
+        .env
+        .store()
+        .read(|r| rx_repo::get(r, &m1))
+        .unwrap()
+        .expect("chan_reactions row after delivery");
+    assert_eq!(rx1_final.state, "ack");
+    assert_eq!(rx1_final.reaction_id, rx1.reaction_id);
+
+    // 4. Disabling `msg.send_as_user` causes gate `Skipped` (NULL `reaction_emoji`) without
+    // blocking normal turn enqueue and dispatch.
+    fx.env
+        .store()
+        .write(|w| {
+            let mut row = steve_store::Connections(w).get(&fx.own_conn)?.unwrap();
+            row.disabled_caps
+                .push(crate::spaces::SEND_AS_USER_CAP.into());
+            steve_store::Connections(w).update(&row, now + 4)
+        })
+        .unwrap();
+    let m2 = send_v2_owner_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        "om_glue_2",
+        Some("th_glue_rx"),
+        "查一下当前状态",
+        now + 5,
+    )
+    .await;
+    fx.ch.react_settled(&m2).await;
+    let t2 = fx
+        .env
+        .store()
+        .read(|r| {
+            conversation_scopes::list_turns_by_scope_status(
+                r,
+                WS,
+                &sh,
+                TurnStatus::Running,
+                Some(0),
+                1,
+            )
+        })
+        .unwrap()
+        .pop()
+        .expect("running turn 2");
+    assert_eq!(t2.reaction_emoji, None);
+
+    // Re-enable `msg.send_as_user` for control reaction checks.
+    fx.env
+        .store()
+        .write(|w| {
+            let mut row = steve_store::Connections(w).get(&fx.own_conn)?.unwrap();
+            row.disabled_caps.clear();
+            steve_store::Connections(w).update(&row, now + 6)
+        })
+        .unwrap();
+
+    // 5. New `/new` control command triggers `ReactionIntent::Action`; duplicate replay does not.
+    let m_ctrl = send_v2_owner_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        "om_glue_new",
+        Some("th_glue_rx"),
+        "/a /new",
+        now + 7,
+    )
+    .await;
+    fx.ch.react_settled(&m_ctrl).await;
+    let rx_ctrl = fx
+        .env
+        .store()
+        .read(|r| rx_repo::get(r, &m_ctrl))
+        .unwrap()
+        .expect("control reaction row");
+    assert_eq!(rx_ctrl.state, "ack");
+    assert_eq!(
+        rx_ctrl.emoji.as_deref(),
+        Some(steve_types::ReactionIntent::Action.emoji())
+    );
+    let dup_ctrl = control::handle_inbound_control(
+        &rt,
+        &fx.ch,
+        fx.core.clone(),
+        resolve::ScopeControlInput {
+            ws: WS.into(),
+            connection_id: fx.own_conn.clone(),
+            space_id,
+            space_name: "Grp".into(),
+            message_id: m_ctrl.clone(),
+            external_id: "om_glue_new".into(),
+            thread_key: Some("th_glue_rx".into()),
+            scope_ref,
+            owner_user_id: OWNER_USER.into(),
+            tool_scope: None,
+            command: resolve::ScopeControlCommand::New,
+        },
+        now + 8,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dup_ctrl.label, super::LABEL_SCOPE_RESET_DEDUP);
+    fx.ch.react_settled(&m_ctrl).await;
+    let rx_ctrl_after = fx
+        .env
+        .store()
+        .read(|r| rx_repo::get(r, &m_ctrl))
+        .unwrap()
+        .expect("control reaction row after dup");
+    assert_eq!(rx_ctrl_after.reaction_id, rx_ctrl.reaction_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn glue_dispatching_guard_redispatches_deferred_idle_and_reconcile_rereads_scope() {
+    let fx = build_fixture().await;
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let rt = fx.ch.scope_runtime().expect("scope runtime wired").clone();
+    let scope_ref = ConversationScopeRef::im_topic(WS, &space_id, "th_glue_dekker");
+    let sh = scope_hash(&scope_ref).unwrap();
+
+    // Establish Turn 1 and deliver it so `sid` is bound and `idle`.
+    let m1 = send_v2_owner_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        "om_dk_1",
+        Some("th_glue_dekker"),
+        "/a initial question",
+        now + 1,
+    )
+    .await;
+    fx.ch.react_settled(&m1).await;
+    let (_, sid) = fx.core.started.lock().unwrap().last().cloned().unwrap();
+    let ev = fx.env.store().events();
+    ev.add(
+        &sid,
+        "user",
+        json!({"text": "initial question", "via": "steve"}),
+    )
+    .unwrap();
+    ev.add(
+        &sid,
+        "text",
+        json!({"role": "assistant", "message": "m_dk1", "text": "first reply"}),
+    )
+    .unwrap();
+    set_session_status(fx.env.store(), &sid, "idle");
+    rt.handle_session_event(
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sid.clone().into(),
+        None,
+        now + 2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fx.driver.sent_messages().len(), 1);
+
+    // Pause Turn 2 inside `send_scope_session_message` while `DispatchingGuard` is held.
+    fx.driver.seed_history_message(make_owner_created_event(
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        "om_dk_2",
+        Some("th_glue_dekker"),
+        "follow up",
+        now + 10,
+    ));
+    let m2 = seed_msg(
+        fx.env.store(),
+        &space_id,
+        "om_dk_2",
+        &fx.owner_acc,
+        Some("th_glue_dekker"),
+        None,
+        None,
+        "follow up",
+        json!([]),
+        now + 10,
+    );
+    let t2_id = match queue::enqueue_turn_for_input(
+        &rt,
+        &fx.ch,
+        fx.core.clone(),
+        &ScopeTurnInput {
+            ws: WS.into(),
+            connection_id: fx.own_conn.clone(),
+            space_id: space_id.clone(),
+            space_name: "Grp".into(),
+            message_id: m2,
+            external_id: "om_dk_2".into(),
+            thread_key: Some("th_glue_dekker".into()),
+            scope_ref: scope_ref.clone(),
+            owner_user_id: OWNER_USER.into(),
+            tool_scope: None,
+            instruction: "follow up".into(),
+            primary_item_id: None,
+        },
+        now + 10,
+    )
+    .await
+    .unwrap()
+    {
+        EnqueueOutcome::Queued { turn, .. } => turn.id,
+        other => panic!("expected queued, got {other:?}"),
+    };
+    let send_pause = fx.core.pause_next_send();
+    let rt_d = rt.clone();
+    let ch_d = fx.ch.clone();
+    let core_d = fx.core.clone();
+    let sh_d = sh.clone();
+    let dispatch_task = tokio::spawn(async move {
+        queue::dispatch_next_turn(&rt_d, &ch_d, core_d, WS, &sh_d, now + 11)
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(10), send_pause.entered.cancelled())
+        .await
+        .expect("timed out waiting for paused send_scope_session_message");
+
+    // Emit Turn 2's reply and fire `"idle"` while `DispatchingGuard` is still active.
+    ev.add(&sid, "user", json!({"text": "follow up", "via": "steve"}))
+        .unwrap();
+    ev.add(
+        &sid,
+        "text",
+        json!({"role": "assistant", "message": "m_dk2", "text": "redispatched reply"}),
+    )
+    .unwrap();
+    rt.handle_session_event(
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sid.clone().into(),
+        None,
+        now + 12,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t2_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Running,
+        "idle event arriving while dispatching must defer rather than settle mid-dispatch"
+    );
+
+    // Releasing `send_scope_session_message` triggers `finish_and_take_saw_event()` -> immediate
+    // async redispatch without any second `handle_session_event` or `reconcile_running_turns` call.
+    send_pause.release.cancel();
+    dispatch_task.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = fx
+                .env
+                .store()
+                .read(|r| conversation_scopes::get_turn(r, WS, &t2_id))
+                .unwrap()
+                .unwrap()
+                .status;
+            if status == TurnStatus::Delivered {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for deferred idle turn to settle via redispatch");
+    assert_eq!(fx.driver.sent_messages().len(), 2);
+
+    // Verify `DispatchingGuard` direct handshake reports `true` once `defer_if_dispatching` runs,
+    // and `reconcile_running_turns` observes the refreshed live `active_session_id` cleanly.
+    let rec_ref = ConversationScopeRef::im_topic(WS, &space_id, "th_glue_refresh");
+    let rec_scope = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &rec_ref,
+                    title: Some("Refresh"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now + 20,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+    let m_rec = seed_msg(
+        fx.env.store(),
+        &space_id,
+        "om_dk_rec",
+        &fx.owner_acc,
+        Some("th_glue_refresh"),
+        None,
+        None,
+        "refresh check",
+        json!([]),
+        now + 20,
+    );
+    let t_rec = fx
+        .env
+        .store()
+        .write(|w| -> steve_store::Result<_> {
+            let t = conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &rec_scope.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: &m_rec,
+                    trigger_external_id: Some("om_dk_rec"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 20,
+                },
+            )?;
+            conversation_scopes::transition_turn_status(
+                w,
+                WS,
+                &t.id,
+                TurnStatus::Queued,
+                0,
+                TurnStatus::Running,
+                None,
+                None,
+            )?;
+            Ok(t)
+        })
+        .unwrap();
+    let (_, guard) =
+        rt.register_active_turn(WS, &rec_scope.scope_hash, t_rec.id.clone(), 0, now + 20);
+    assert!(rt.defer_if_dispatching(WS, &rec_scope.scope_hash, &t_rec.id));
+    let live_sid = fx
+        .core
+        .start_scope_session(ScopeSessionRequest {
+            ws: WS.into(),
+            scope_hash: rec_scope.scope_hash.clone(),
+            generation: 0,
+            title: "Refresh".into(),
+            opening: None,
+            cwd: String::new(),
+            bot: None,
+            system_context: None,
+            tool_scope: None,
+            actor: OWNER_USER.into(),
+        })
+        .await
+        .unwrap();
+    set_session_status(fx.env.store(), &live_sid, "running");
+    fx.env
+        .store()
+        .write(|w| {
+            conversation_scopes::set_active_session_if_generation(
+                w,
+                WS,
+                &rec_scope.scope_hash,
+                0,
+                Some(&live_sid),
+                now + 21,
+            )
+        })
+        .unwrap();
+    assert!(guard.finish_and_take_saw_event());
+    assert!(!rt.defer_if_dispatching(WS, &rec_scope.scope_hash, &t_rec.id));
+    let report = recovery::reconcile_running_turns(&rt, &fx.ch, fx.core.clone(), now + 22)
+        .await
+        .unwrap();
+    assert_eq!(report.failed_orphaned, 0);
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t_rec.id))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Running
     );
 }

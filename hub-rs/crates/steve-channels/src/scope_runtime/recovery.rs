@@ -142,18 +142,34 @@ async fn sweep_pending_turns(
                 let scope = scope.expect("checked above");
                 match turn.status {
                     TurnStatus::Running => {
-                        if is_reconcile {
-                            let scope_lock = rt.scope_mutex(&ws, &scope.scope_hash);
-                            let Ok(_guard) = scope_lock.try_lock() else {
-                                // Skip turns mid-claim while `dispatch_next_turn` registers the active slot.
+                        let scope = if is_reconcile {
+                            {
+                                let scope_lock = rt.scope_mutex(&ws, &scope.scope_hash);
+                                let Ok(_guard) = scope_lock.try_lock() else {
+                                    // Skip turns mid-claim while `dispatch_next_turn` registers the active slot.
+                                    continue;
+                                };
+                                if rt.is_turn_dispatching(&ws, &scope.scope_hash, &turn.id)
+                                    || rt.is_turn_settling(&turn.id)
+                                {
+                                    continue;
+                                }
+                            }
+                            let Some(fresh) = ch
+                                .store()
+                                .read(|r| conversation_scopes::get(r, &ws, &turn.scope_hash))?
+                            else {
                                 continue;
                             };
-                            if rt.is_turn_dispatching(&ws, &scope.scope_hash, &turn.id)
-                                || rt.is_turn_settling(&turn.id)
+                            if fresh.effective_state() != ScopeState::Open
+                                || fresh.generation != turn.generation
                             {
                                 continue;
                             }
-                        }
+                            fresh
+                        } else {
+                            scope
+                        };
                         match probe_session(ch, &ws, scope.active_session_id.as_deref())? {
                             SessionProbe::Dead => {
                                 let changed = ch.store().write(|w| {
