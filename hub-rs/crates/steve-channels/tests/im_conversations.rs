@@ -676,7 +676,9 @@ async fn your_command_is_answered_as_you_once_where_the_bot_speaks() {
     )
     .await;
     assert_eq!(sent(&h).len(), 1);
-    assert_eq!(log(&h), ["+ack o8", "-r o8", "+done o8"]);
+    // Accepted owner inline command replies keep their initial acknowledgment reaction permanently
+    // without removing it or appending a terminal `done` mark (#1266).
+    assert_eq!(log(&h), ["+ack o8"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

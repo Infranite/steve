@@ -184,6 +184,9 @@ impl Channels {
             if guard != Guard::Safe {
                 return Ok(Some(self.decline(&plan, &guard).await?));
             }
+        } else if self.owner_stop(&plan)?.is_none() {
+            let intent = crate::fast_reaction::pick(plan.trigger.as_deref().unwrap_or(&plan.text));
+            self.react_instant_intent(&plan.message_id, intent).await;
         }
         Ok(Some(self.execute(&plan).await?))
     }

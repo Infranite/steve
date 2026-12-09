@@ -125,6 +125,7 @@ pub mod ext;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod fallback;
+pub mod fast_reaction;
 pub mod flow_actions;
 pub mod history;
 pub mod history_paging;

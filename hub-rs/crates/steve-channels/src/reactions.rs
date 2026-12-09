@@ -27,8 +27,241 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::channel::{MessageRef, ReactionKind};
+use crate::drivers::BoundDriver;
+use crate::outbound_v2::{
+    AppendReactionOutcome, EmojiReactionOutcome, append_semantic_reaction, react_emoji_or_ack,
+};
 use crate::{ChannelResult, Channels};
+use steve_channel_api::{
+    AccountMode, MessageLocator, PrincipalKind, RemoteSpaceId, SemanticReaction,
+};
+use steve_store::Store;
 use steve_store::channel_message_repo::{self, reactions as repo};
+use steve_types::{ReactionIntent, ScopeSurface};
+
+/// Bounded surface label for channel entries on `steve_scope_reaction_total`.
+pub const REACTION_SURFACE_CHANNEL: &str = ScopeSurface::Channel.as_str();
+
+/// Bounded low-cardinality outcome labels for `steve_scope_reaction_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeReactionOutcome {
+    Sent,
+    AppendedDone,
+    AppendedFailed,
+    FallbackAck,
+    Skipped,
+    SilentGuard,
+}
+
+impl ScopeReactionOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::AppendedDone => "appended_done",
+            Self::AppendedFailed => "appended_failed",
+            Self::FallbackAck => "fallback_ack",
+            Self::Skipped => "skipped",
+            Self::SilentGuard => "silent_guard",
+        }
+    }
+}
+
+/// Pure inputs evaluated by [`check_silence_guard`] to suppress instant reactions silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReactionSilenceInput {
+    pub is_bot_notice: bool,
+    pub acknowledge: bool,
+    pub requester_kind: PrincipalKind,
+    pub is_proposed: bool,
+}
+
+/// Records one sample on `steve_scope_reaction_total{surface, intent, outcome}`.
+pub fn record_scope_reaction(
+    surface: &'static str,
+    intent: &'static str,
+    outcome: ScopeReactionOutcome,
+) {
+    metrics::counter!(
+        "steve_scope_reaction_total",
+        "surface" => surface,
+        "intent" => intent,
+        "outcome" => outcome.as_str(),
+    )
+    .increment(1);
+}
+
+/// Evaluates the channel silence guard (bot notices, `acknowledge = false`, requesters outside
+/// `Human | ExternalGuest`, and proposed items). When suppressed, records `outcome = "silent_guard"`
+/// and returns `false` so callers emit zero provider reactions.
+pub fn check_silence_guard(input: ReactionSilenceInput, intent: ReactionIntent) -> bool {
+    let allowed = !input.is_bot_notice
+        && input.acknowledge
+        && matches!(
+            input.requester_kind,
+            PrincipalKind::Human | PrincipalKind::ExternalGuest
+        )
+        && !input.is_proposed;
+    if !allowed {
+        record_scope_reaction(
+            REACTION_SURFACE_CHANNEL,
+            intent.as_str(),
+            ScopeReactionOutcome::SilentGuard,
+        );
+    }
+    allowed
+}
+
+pub(crate) async fn run_timed_emoji_or_ack(
+    bound: &BoundDriver,
+    target: &MessageLocator,
+    intent: ReactionIntent,
+    idempotency_key: String,
+) -> EmojiReactionOutcome {
+    match tokio::time::timeout(
+        REACTION_TIMEOUT,
+        react_emoji_or_ack(bound, target, intent.emoji(), idempotency_key),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => EmojiReactionOutcome::Skipped {
+            reason: "表情回复超时".into(),
+        },
+    }
+}
+
+pub(crate) async fn run_timed_append_semantic(
+    bound: &BoundDriver,
+    target: &MessageLocator,
+    semantic: SemanticReaction,
+    idempotency_key: String,
+) -> AppendReactionOutcome {
+    match tokio::time::timeout(
+        REACTION_TIMEOUT,
+        append_semantic_reaction(bound, target, semantic, idempotency_key),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => AppendReactionOutcome::Skipped {
+            reason: "表情回复超时".into(),
+        },
+    }
+}
+
+pub(crate) fn record_emoji_outcome(intent: ReactionIntent, outcome: &EmojiReactionOutcome) {
+    let label = match outcome {
+        EmojiReactionOutcome::EmojiSent { .. } => ScopeReactionOutcome::Sent,
+        EmojiReactionOutcome::FallbackAck { .. } => ScopeReactionOutcome::FallbackAck,
+        EmojiReactionOutcome::Skipped { .. } => ScopeReactionOutcome::Skipped,
+    };
+    record_scope_reaction(REACTION_SURFACE_CHANNEL, intent.as_str(), label);
+}
+
+pub(crate) fn record_append_outcome(how: Finish, outcome: &AppendReactionOutcome) {
+    let label = match (how, outcome) {
+        (Finish::Done, AppendReactionOutcome::Appended { .. }) => {
+            ScopeReactionOutcome::AppendedDone
+        }
+        (Finish::Failed, AppendReactionOutcome::Appended { .. }) => {
+            ScopeReactionOutcome::AppendedFailed
+        }
+        _ => ScopeReactionOutcome::Skipped,
+    };
+    record_scope_reaction(REACTION_SURFACE_CHANNEL, how.state(), label);
+}
+
+fn emoji_outcome_change(
+    as_user: bool,
+    outcome: &EmojiReactionOutcome,
+) -> (Option<&str>, Option<&str>, bool, Option<&str>) {
+    match outcome {
+        EmojiReactionOutcome::EmojiSent { emoji, reaction_id }
+        | EmojiReactionOutcome::FallbackAck { emoji, reaction_id } => {
+            (reaction_id.as_deref(), Some(emoji.as_str()), as_user, None)
+        }
+        EmojiReactionOutcome::Skipped { reason } => (None, None, false, Some(reason.as_str())),
+    }
+}
+
+pub(crate) fn persist_v2_instant_outcome(
+    store: &Store,
+    ws: &str,
+    space_id: &str,
+    message_id: &str,
+    as_user: bool,
+    outcome: &EmojiReactionOutcome,
+    now_ms: i64,
+) -> ChannelResult<()> {
+    let (id, emoji, as_user, error) = emoji_outcome_change(as_user, outcome);
+    store.write(|w| {
+        repo::acknowledge(w, ws, message_id, now_ms)?;
+        repo::save_result(
+            w,
+            message_id,
+            repo::Change {
+                id,
+                emoji,
+                as_user,
+                error,
+            },
+            None,
+            now_ms,
+        )?;
+        channel_message_repo::emit(w, ws, space_id, message_id);
+        Ok(())
+    })
+}
+
+pub(crate) struct ReactionMessageRef<'a> {
+    pub ws: &'a str,
+    pub space_id: &'a str,
+    pub message_id: &'a str,
+}
+
+pub(crate) fn persist_v2_append_outcome(
+    store: &Store,
+    target_ids: ReactionMessageRef<'_>,
+    how: Finish,
+    as_user: bool,
+    outcome: &AppendReactionOutcome,
+    now_ms: i64,
+) -> ChannelResult<()> {
+    let existing = store.read(|r| repo::get(r, target_ids.message_id))?;
+    let Some(row) = existing else {
+        return Ok(());
+    };
+    if !finish::allowed(&row.state, how) {
+        return Ok(());
+    }
+    let (id, emoji, saved_as_user, error) = match outcome {
+        AppendReactionOutcome::Appended { emoji, reaction_id } => {
+            (reaction_id.as_deref(), Some(emoji.as_str()), as_user, None)
+        }
+        AppendReactionOutcome::Skipped { reason } => (
+            row.reaction_id.as_deref(),
+            row.emoji.as_deref(),
+            row.as_user,
+            Some(reason.as_str()),
+        ),
+    };
+    store.write(|w| {
+        repo::save_result(
+            w,
+            target_ids.message_id,
+            repo::Change {
+                id,
+                emoji,
+                as_user: saved_as_user,
+                error,
+            },
+            Some(how.state()),
+            now_ms,
+        )?;
+        channel_message_repo::emit(w, target_ids.ws, target_ids.space_id, target_ids.message_id);
+        Ok(())
+    })
+}
 
 /// How long one provider call may take before it is given up on.
 pub const REACTION_TIMEOUT: Duration = Duration::from_secs(4);
@@ -168,6 +401,8 @@ struct Target {
     /// of the space is connected any more (its connections removed: `spaces.connection_id` is
     /// NULL, migration 012). The state then changes here only, without a provider call.
     via: Option<(String, MessageRef)>,
+    /// `channel.v2` locator matching `via`'s connection when available.
+    locator: Option<MessageLocator>,
 }
 
 /// The message reacts as the space's voice (the identity that answers there,
@@ -177,14 +412,24 @@ fn target(r: &mut impl steve_store::Read, message_id: &str) -> ChannelResult<Opt
         return Ok(None);
     };
     let space = steve_store::channel_spaces::rows::get(r, &target.space)?;
-    let via = match space.map(|s| s.connection_id).filter(|id| !id.is_empty()) {
-        Some(conn) => {
+    let (via, locator) = match space.filter(|s| !s.connection_id.is_empty()) {
+        Some(space) => {
+            let conn = space.connection_id;
             let Some(message) = crate::messages::message_ref(r, message_id, &conn)? else {
                 return Ok(None);
             };
-            Some((conn, message))
+            let remote_space = RemoteSpaceId::new(space.external_id);
+            let locator = crate::conversations::resolve_message_locator(
+                r,
+                &target.workspace,
+                &conn,
+                &target.space,
+                &remote_space,
+                message_id,
+            )?;
+            (Some((conn, message)), locator)
         }
-        None => None,
+        None => (None, None),
     };
     Ok(Some(Target {
         ws: target.workspace,
@@ -192,6 +437,7 @@ fn target(r: &mut impl steve_store::Read, message_id: &str) -> ChannelResult<Opt
         account: target.account,
         party: target.party,
         via,
+        locator,
     }))
 }
 
@@ -214,7 +460,7 @@ fn unasked_as_you(r: &mut impl steve_store::Read, target: &Target) -> ChannelRes
 pub(crate) struct Locks(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
 
 impl Locks {
-    fn of(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn of(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if m.len() > 1000 {
             m.retain(|_, l| Arc::strong_count(l) > 1);
@@ -254,6 +500,346 @@ impl Channels {
                 tracing::warn!(message = id, "ack reaction: {e}");
             }
         });
+    }
+
+    /// Acquires `message_id`'s per-message reaction lock synchronously, marks `ack` in
+    /// `chan_reactions`, and spawns background provider dispatch of `intent.emoji()` (falling back
+    /// to [`SemanticReaction::Ack`] when the driver rejects `ReactionValue::Emoji` or only a
+    /// semantic adapter reactor is bound). Never blocks the caller on provider I/O while strictly
+    /// ordering any subsequent [`Self::react_append_finish`] behind the spawned dispatch.
+    pub async fn react_instant_intent(&self, message_id: &str, intent: ReactionIntent) {
+        let guard = self.reaction_locks().of(message_id).lock_owned().await;
+        let t = match self.instant_ack_record(message_id, intent) {
+            Ok(Some(t)) => t,
+            Ok(None) => return,
+            Err(e) => {
+                record_scope_reaction(
+                    REACTION_SURFACE_CHANNEL,
+                    intent.as_str(),
+                    ScopeReactionOutcome::Skipped,
+                );
+                tracing::warn!(
+                    message = message_id,
+                    intent = intent.as_str(),
+                    "instant reaction: {e}"
+                );
+                return;
+            }
+        };
+        let (ch, id) = (self.clone(), message_id.to_string());
+        tokio::spawn(async move {
+            let _g = guard;
+            if let Err(e) = ch.instant_ack_provider(&id, &t, intent).await {
+                tracing::warn!(
+                    message = id,
+                    intent = intent.as_str(),
+                    "instant reaction: {e}"
+                );
+            }
+        });
+    }
+
+    fn instant_ack_record(
+        &self,
+        message_id: &str,
+        intent: ReactionIntent,
+    ) -> ChannelResult<Option<Target>> {
+        let (t, row, sender_kind, unasked) = self.store().read(|r| {
+            let t = target(r, message_id)?;
+            let row = repo::get(r, message_id)?;
+            let (sender_kind, unasked) = match &t {
+                Some(t) => (
+                    crate::membership::classify_sender_kind(
+                        r,
+                        t.account.as_deref(),
+                        t.party.as_deref(),
+                    )?,
+                    unasked_as_you(r, t)?,
+                ),
+                None => (PrincipalKind::Human, false),
+            };
+            Ok::<_, crate::ChannelError>((t, row, sender_kind, unasked))
+        })?;
+        let Some(t) = t.filter(|t| t.via.is_some()) else {
+            record_scope_reaction(
+                REACTION_SURFACE_CHANNEL,
+                intent.as_str(),
+                ScopeReactionOutcome::Skipped,
+            );
+            return Ok(None);
+        };
+        if !check_silence_guard(
+            ReactionSilenceInput {
+                is_bot_notice: false,
+                acknowledge: true,
+                requester_kind: sender_kind,
+                is_proposed: false,
+            },
+            intent,
+        ) {
+            return Ok(None);
+        }
+        if unasked {
+            record_scope_reaction(
+                REACTION_SURFACE_CHANNEL,
+                intent.as_str(),
+                ScopeReactionOutcome::SilentGuard,
+            );
+            return Ok(None);
+        }
+        if row.is_some_and(|r| r.state != "cleared") {
+            record_scope_reaction(
+                REACTION_SURFACE_CHANNEL,
+                intent.as_str(),
+                ScopeReactionOutcome::Skipped,
+            );
+            return Ok(None);
+        }
+        let now = self.now();
+        self.store().write(|w| -> ChannelResult<()> {
+            repo::acknowledge(w, &t.ws, message_id, now)?;
+            channel_message_repo::emit(w, &t.ws, &t.space, message_id);
+            Ok(())
+        })?;
+        Ok(Some(t))
+    }
+
+    async fn instant_ack_provider(
+        &self,
+        message_id: &str,
+        t: &Target,
+        intent: ReactionIntent,
+    ) -> ChannelResult<()> {
+        let Some((conn, msg)) = &t.via else {
+            return Ok(());
+        };
+        let (outcome, as_user) = match (self.drivers().get(conn), t.locator.as_ref()) {
+            (Some(bound), Some(locator)) => {
+                let as_user = bound.effective_hello().account_mode == AccountMode::DelegatedUser;
+                let outcome = run_timed_emoji_or_ack(
+                    &bound,
+                    locator,
+                    intent,
+                    format!("scope-rx:{message_id}"),
+                )
+                .await;
+                (outcome, as_user)
+            }
+            _ => match timed(
+                self.reactor()
+                    .add(self, &t.ws, conn, msg, ReactionKind::Ack),
+            )
+            .await
+            {
+                Ok(added) => (
+                    EmojiReactionOutcome::FallbackAck {
+                        emoji: added.emoji,
+                        reaction_id: Some(added.reaction_id),
+                    },
+                    added.as_user,
+                ),
+                Err(reason) => (EmojiReactionOutcome::Skipped { reason }, false),
+            },
+        };
+        if let EmojiReactionOutcome::Skipped { reason } = &outcome {
+            tracing::info!(
+                message = message_id,
+                intent = intent.as_str(),
+                "instant reaction not added: {reason}"
+            );
+        }
+        record_emoji_outcome(intent, &outcome);
+        let (id, emoji, saved_as_user, error) = emoji_outcome_change(as_user, &outcome);
+        let now = self.now();
+        self.store().write(|w| {
+            repo::save_result(
+                w,
+                message_id,
+                repo::Change {
+                    id,
+                    emoji,
+                    as_user: saved_as_user,
+                    error,
+                },
+                None,
+                now,
+            )?;
+            channel_message_repo::emit(w, &t.ws, &t.space, message_id);
+            Ok(())
+        })
+    }
+
+    /// Appends a terminal reaction ([`Finish::Done`] `✅` or [`Finish::Failed`] `❌`) onto
+    /// `message_id` without removing the initial acknowledgment reaction. Waits on `message_id`'s
+    /// reaction lock so any in-flight [`Self::react_instant_intent`] settles strictly first.
+    /// [`Finish::Clear`] is a no-op because append-only terminal updates never issue removal calls.
+    pub async fn react_append_finish(&self, message_id: &str, how: Finish) {
+        if let Err(e) = self.react_append_finish_inner(message_id, how).await {
+            tracing::warn!(message = message_id, "append reaction {}: {e}", how.state());
+        }
+    }
+
+    async fn react_append_finish_inner(&self, message_id: &str, how: Finish) -> ChannelResult<()> {
+        let (semantic, kind) = match how {
+            Finish::Done => (SemanticReaction::Done, ReactionKind::Done),
+            Finish::Failed => (SemanticReaction::Failed, ReactionKind::Failed),
+            Finish::Clear => {
+                record_scope_reaction(
+                    REACTION_SURFACE_CHANNEL,
+                    how.state(),
+                    ScopeReactionOutcome::Skipped,
+                );
+                return Ok(());
+            }
+        };
+        let lock = self.reaction_locks().of(message_id);
+        let _g = lock.lock().await;
+        let (t, row) = self.store().read(|r| {
+            Ok::<_, crate::ChannelError>((target(r, message_id)?, repo::get(r, message_id)?))
+        })?;
+        let (Some(t), Some(row)) = (t, row) else {
+            record_scope_reaction(
+                REACTION_SURFACE_CHANNEL,
+                how.state(),
+                ScopeReactionOutcome::Skipped,
+            );
+            return Ok(());
+        };
+        if !finish::allowed(&row.state, how) {
+            record_scope_reaction(
+                REACTION_SURFACE_CHANNEL,
+                how.state(),
+                ScopeReactionOutcome::Skipped,
+            );
+            return Ok(());
+        }
+        let now = self.now();
+        let Some((conn, msg)) = &t.via else {
+            record_scope_reaction(
+                REACTION_SURFACE_CHANNEL,
+                how.state(),
+                ScopeReactionOutcome::Skipped,
+            );
+            return self.store().write(|w| {
+                repo::save_result(
+                    w,
+                    message_id,
+                    repo::Change {
+                        id: row.reaction_id.as_deref(),
+                        emoji: row.emoji.as_deref(),
+                        as_user: row.as_user,
+                        error: row.error.as_deref(),
+                    },
+                    Some(how.state()),
+                    now,
+                )?;
+                channel_message_repo::emit(w, &t.ws, &t.space, message_id);
+                Ok(())
+            });
+        };
+        let (outcome, as_user) = match (self.drivers().get(conn), t.locator.as_ref()) {
+            (Some(bound), Some(locator)) => {
+                let as_user = bound.effective_hello().account_mode == AccountMode::DelegatedUser;
+                let outcome = run_timed_append_semantic(
+                    &bound,
+                    locator,
+                    semantic,
+                    format!("scope-done:{message_id}:{}", how.state()),
+                )
+                .await;
+                (outcome, as_user)
+            }
+            _ => match timed(self.reactor().add(self, &t.ws, conn, msg, kind)).await {
+                Ok(added) => (
+                    AppendReactionOutcome::Appended {
+                        emoji: added.emoji,
+                        reaction_id: Some(added.reaction_id),
+                    },
+                    added.as_user,
+                ),
+                Err(reason) => (AppendReactionOutcome::Skipped { reason }, row.as_user),
+            },
+        };
+        if let AppendReactionOutcome::Skipped { reason } = &outcome {
+            tracing::info!(
+                message = message_id,
+                "append reaction {} not added: {reason}",
+                how.state()
+            );
+        }
+        record_append_outcome(how, &outcome);
+        persist_v2_append_outcome(
+            self.store(),
+            ReactionMessageRef {
+                ws: &t.ws,
+                space_id: &t.space,
+                message_id,
+            },
+            how,
+            as_user,
+            &outcome,
+            now,
+        )
+    }
+
+    /// Marks an inline owner command reply settled locally once outbound row `out_id` has been
+    /// sent, keeping the initial instant reaction intact with zero provider calls (no removal and
+    /// no terminal `✅`).
+    pub async fn react_inline_answered(&self, out_id: &str) {
+        let src = match self.store().read(|r| repo::answered_by(r, out_id)) {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(out = out_id, "inline reaction lookup: {e}");
+                return;
+            }
+        };
+        let lock = self.reaction_locks().of(&src);
+        let _g = lock.lock().await;
+        let pair = self
+            .store()
+            .read(|r| Ok::<_, crate::ChannelError>((target(r, &src)?, repo::get(r, &src)?)));
+        let (Some(t), Some(row)) = (match pair {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!(message = src, "inline reaction read: {e}");
+                return;
+            }
+        }) else {
+            return;
+        };
+        if !finish::allowed(&row.state, Finish::Done) {
+            return;
+        }
+        let now = self.now();
+        if let Err(e) = self.store().write(|w| {
+            repo::save_result(
+                w,
+                &src,
+                repo::Change {
+                    id: row.reaction_id.as_deref(),
+                    emoji: row.emoji.as_deref(),
+                    as_user: row.as_user,
+                    error: row.error.as_deref(),
+                },
+                Some(Finish::Done.state()),
+                now,
+            )?;
+            channel_message_repo::emit(w, &t.ws, &t.space, &src);
+            Ok::<(), crate::ChannelError>(())
+        }) {
+            tracing::warn!(message = src, "inline reaction settle: {e}");
+        }
+    }
+
+    /// Appends `❌` (`Finish::Failed`) without removing the initial instant reaction when an
+    /// inline owner command reply permanently fails delivery.
+    pub async fn react_inline_failed(&self, out_id: &str) {
+        match self.store().read(|r| repo::answered_by(r, out_id)) {
+            Ok(Some(m)) => self.react_append_finish(&m, Finish::Failed).await,
+            Ok(None) => {}
+            Err(e) => tracing::warn!(out = out_id, "inline failed reaction lookup: {e}"),
+        }
     }
 
     /// Waits for any in-flight reaction call on `message_id` (such as [`Self::react_ack`]'s
@@ -409,5 +995,663 @@ impl Channels {
             )
             .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use steve_channel_api::{
+        ChannelDriver, ChannelErrorCode, EmojiRef, PrincipalKind, ReactionOp, ReactionValue,
+        SemanticReaction,
+    };
+    use steve_flow::testkit::FakeCore;
+    use steve_flow::{FlowSetup, LinearExecutor};
+    use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
+    use steve_modules::testkit::{ME, TestEnv, WS, caller};
+    use steve_modules::vault::Vault;
+    use steve_modules::vault::keystore::FileKeyStore;
+    use steve_store::channel_message_repo::reactions as repo;
+    use steve_types::{ParticipationMode, ReactionIntent};
+    use tempfile::TempDir;
+
+    use crate::drivers::BoundDriver;
+    use crate::fake::channel::FakeChannel;
+    use crate::fake::v2::CapabilityProfile;
+    use crate::outbound_v2::sender::tests::RecordingReactionDriver;
+    use crate::{Channels, SpaceKind, spaces};
+
+    use super::{Finish, ReactionSilenceInput, check_silence_guard};
+
+    #[derive(Default)]
+    struct CaptureCounters(Mutex<BTreeMap<String, u64>>);
+
+    impl CaptureCounters {
+        fn get(&self, key: &str) -> u64 {
+            *self.0.lock().unwrap().get(key).unwrap_or(&0)
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.0.lock().unwrap().keys().cloned().collect()
+        }
+    }
+
+    struct CounterHandle(Arc<CaptureCounters>, String);
+
+    impl metrics::CounterFn for CounterHandle {
+        fn increment(&self, value: u64) {
+            *self.0.0.lock().unwrap().entry(self.1.clone()).or_default() += value;
+        }
+        fn absolute(&self, value: u64) {
+            self.0.0.lock().unwrap().insert(self.1.clone(), value);
+        }
+    }
+
+    struct LocalRecorder(Arc<CaptureCounters>);
+
+    impl metrics::Recorder for LocalRecorder {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            let mut labels: Vec<String> = key
+                .labels()
+                .map(|l| format!("{}={}", l.key(), l.value()))
+                .collect();
+            labels.sort();
+            let id = format!("{}[{}]", key.name(), labels.join(","));
+            metrics::Counter::from_arc(Arc::new(CounterHandle(self.0.clone(), id)))
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    struct ReactionHarness {
+        env: TestEnv,
+        _keys: TempDir,
+        ch: Channels,
+        bot_conn: String,
+        self_conn: String,
+        bot_driver: Arc<RecordingReactionDriver>,
+        self_driver: Arc<RecordingReactionDriver>,
+    }
+
+    async fn setup_harness() -> ReactionHarness {
+        let core = Arc::new(FakeCore::default());
+        let flow_setup = FlowSetup::new(core);
+        let env = TestEnv::new(|r| {
+            flow_setup.register(r);
+            connections::register(r);
+        });
+        let keys = tempfile::tempdir().expect("tempdir");
+        let vault = Vault::new(
+            env.store().clone(),
+            Arc::new(FileKeyStore::open(keys.path()).expect("keystore")),
+        );
+        let fake = Arc::new(FakeChannel::new());
+        let conns = Connections::builder(
+            env.modules.clone(),
+            vault,
+            ConnectionsConfig::new(Vec::new(), true, |_| None),
+        )
+        .provider(fake.clone())
+        .build();
+        let flow = flow_setup
+            .connections(conns.clone())
+            .build(env.modules.clone(), Arc::new(LinearExecutor));
+        let ch = Channels::builder(env.modules.clone(), conns, Arc::new(flow.clone()))
+            .adapter(fake.clone())
+            .flow(flow)
+            .build();
+        let (self_conn, _) =
+            FakeChannel::seed_connection(env.store(), &caller(WS, ME), Some("upx")).expect("self");
+        let (bot_conn, _) =
+            FakeChannel::seed_bot_connection(env.store(), &caller(WS, ME), "uoncall", "值班小运")
+                .expect("bot");
+        let _ =
+            FakeChannel::seed_bot_connection(env.store(), &caller(WS, ME), "uotherbot", "其他助手")
+                .expect("other bot");
+        fake.space(
+            "C_OPS",
+            "运维群",
+            SpaceKind::Group,
+            false,
+            &[("ulilei", "李雷"), ("uotherbot", "其他助手")],
+        );
+        fake.space(
+            "C_SELF",
+            "个人群",
+            SpaceKind::Group,
+            false,
+            &[("ulilei", "李雷")],
+        );
+        let now = ch.now();
+        env.store()
+            .write(|tx| {
+                spaces::locate_or_create(
+                    tx,
+                    &spaces::NewSpace {
+                        ws: WS,
+                        system_id: FakeChannel::SYSTEM,
+                        connection_id: &bot_conn,
+                        kind: SpaceKind::Group,
+                        external_id: "C_OPS",
+                        name: "运维群",
+                        member_count: 0,
+                        bot_count: None,
+                        membership_verified_conn: None,
+                        has_external: false,
+                        participation_mode: ParticipationMode::Active,
+                        now,
+                        platform: Some(FakeChannel::SYSTEM),
+                    },
+                )?;
+                spaces::locate_or_create(
+                    tx,
+                    &spaces::NewSpace {
+                        ws: WS,
+                        system_id: FakeChannel::SYSTEM,
+                        connection_id: &self_conn,
+                        kind: SpaceKind::Group,
+                        external_id: "C_SELF",
+                        name: "个人群",
+                        member_count: 0,
+                        bot_count: None,
+                        membership_verified_conn: None,
+                        has_external: false,
+                        participation_mode: ParticipationMode::Active,
+                        now,
+                        platform: Some(FakeChannel::SYSTEM),
+                    },
+                )
+            })
+            .expect("seed spaces");
+
+        let bot_driver = Arc::new(RecordingReactionDriver::new(CapabilityProfile::FullBot));
+        let bot_hello = bot_driver.hello().await.expect("bot hello");
+        ch.drivers().register_bound(Arc::new(BoundDriver::new(
+            &bot_conn,
+            bot_driver.clone(),
+            bot_hello,
+        )));
+
+        let self_driver = Arc::new(RecordingReactionDriver::new(
+            CapabilityProfile::DelegatedUser,
+        ));
+        let self_hello = self_driver.hello().await.expect("self hello");
+        ch.drivers().register_bound(Arc::new(BoundDriver::new(
+            &self_conn,
+            self_driver.clone(),
+            self_hello,
+        )));
+
+        ReactionHarness {
+            env,
+            _keys: keys,
+            ch,
+            bot_conn,
+            self_conn,
+            bot_driver,
+            self_driver,
+        }
+    }
+
+    fn run_with_metrics<F, Fut>(f: F) -> Arc<CaptureCounters>
+    where
+        F: FnOnce(Arc<CaptureCounters>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let counters = Arc::new(CaptureCounters::default());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        metrics::with_local_recorder(&LocalRecorder(counters.clone()), || {
+            rt.block_on(f(counters.clone()));
+        });
+        counters
+    }
+
+    #[test]
+    fn instant_intent_acquires_lock_dispatches_async_and_orders_append_finish() {
+        let counters = run_with_metrics(|_| async {
+            let h = setup_harness().await;
+            let inbound =
+                h.ch.on_message(
+                    WS,
+                    &h.bot_conn,
+                    FakeChannel::message("C_OPS", "m_order", "ulilei", "帮我改一下配置"),
+                )
+                .await
+                .expect("ingest");
+            let (started_rx, release_tx) = h.bot_driver.gate_next_reaction();
+
+            // Must return immediately after grabbing the lock while provider RPC is paused.
+            h.ch.react_instant_intent(&inbound.message_id, ReactionIntent::Action)
+                .await;
+            tokio::time::timeout(Duration::from_secs(2), started_rx)
+                .await
+                .expect("instant reaction dispatched in background")
+                .expect("gate sender alive");
+
+            let ack_row = h
+                .env
+                .store()
+                .read(|r| repo::get(r, &inbound.message_id))
+                .expect("read ack")
+                .expect("ack row persisted before provider reply");
+            assert_eq!(ack_row.state, "ack");
+
+            let finish_task = {
+                let ch = h.ch.clone();
+                let mid = inbound.message_id.clone();
+                tokio::spawn(async move {
+                    ch.react_append_finish(&mid, Finish::Done).await;
+                })
+            };
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                h.bot_driver.recorded().len(),
+                1,
+                "terminal append must wait for in-flight instant reaction lock"
+            );
+
+            let _ = release_tx.send(());
+            tokio::time::timeout(Duration::from_secs(2), finish_task)
+                .await
+                .expect("finish task completes")
+                .expect("finish task join");
+
+            let calls = h.bot_driver.recorded();
+            assert_eq!(calls.len(), 2);
+            assert!(calls.iter().all(|c| c.op == ReactionOp::Add));
+            assert_eq!(
+                calls[0].reaction,
+                ReactionValue::Emoji {
+                    emoji: EmojiRef::unicode("👌"),
+                }
+            );
+            assert_eq!(
+                calls[1].reaction,
+                ReactionValue::Semantic {
+                    semantic: SemanticReaction::Done,
+                }
+            );
+            let final_row = h
+                .env
+                .store()
+                .read(|r| repo::get(r, &inbound.message_id))
+                .expect("read done")
+                .expect("done row");
+            assert_eq!(final_row.state, "done");
+        });
+        assert_eq!(
+            counters.get("steve_scope_reaction_total[intent=action,outcome=sent,surface=channel]"),
+            1
+        );
+        assert_eq!(
+            counters.get(
+                "steve_scope_reaction_total[intent=done,outcome=appended_done,surface=channel]"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn instant_intent_records_fallback_ack_metric_when_emoji_rejected() {
+        let counters = run_with_metrics(|_| async {
+            let h = setup_harness().await;
+            h.bot_driver
+                .set_reject_emoji(Some(ChannelErrorCode::UnsupportedContent));
+            let inbound =
+                h.ch.on_message(
+                    WS,
+                    &h.bot_conn,
+                    FakeChannel::message("C_OPS", "m_fb", "ulilei", "这是真的吗？不太确定"),
+                )
+                .await
+                .expect("ingest");
+            h.ch.react_instant_intent(&inbound.message_id, ReactionIntent::Questioning)
+                .await;
+            h.ch.react_settled(&inbound.message_id).await;
+
+            let calls = h.bot_driver.recorded();
+            assert_eq!(calls.len(), 2);
+            assert!(calls.iter().all(|c| c.op == ReactionOp::Add));
+            assert_ne!(calls[0].idempotency_key, calls[1].idempotency_key);
+            assert_eq!(
+                calls[0].reaction,
+                ReactionValue::Emoji {
+                    emoji: EmojiRef::unicode("🤔"),
+                }
+            );
+            assert_eq!(
+                calls[1].reaction,
+                ReactionValue::Semantic {
+                    semantic: SemanticReaction::Ack,
+                }
+            );
+        });
+        assert_eq!(
+            counters.get(
+                "steve_scope_reaction_total[intent=questioning,outcome=fallback_ack,surface=channel]"
+            ),
+            1
+        );
+        assert!(counters.keys().iter().all(|k| !k.contains("downgrad")));
+    }
+
+    #[test]
+    fn inline_answered_keeps_initial_emoji_and_failed_appends_without_remove() {
+        let counters = run_with_metrics(|_| async {
+            let h = setup_harness().await;
+            let m1 =
+                h.ch.on_message(
+                    WS,
+                    &h.bot_conn,
+                    FakeChannel::message("C_OPS", "m_inline_ok", "ulilei", "看下状态"),
+                )
+                .await
+                .expect("m1");
+            let out1 =
+                h.ch.on_message(
+                    WS,
+                    &h.bot_conn,
+                    FakeChannel::message("C_OPS", "m_out_1", "ulilei", "reply placeholder 1"),
+                )
+                .await
+                .expect("out1");
+            h.ch.react_instant_intent(&m1.message_id, ReactionIntent::Inspect)
+                .await;
+            h.ch.react_settled(&m1.message_id).await;
+            let before = h
+                .env
+                .store()
+                .read(|r| repo::get(r, &m1.message_id))
+                .expect("read before")
+                .expect("before row");
+            h.env
+                .store()
+                .write(|w| repo::expect_answer(w, &m1.message_id, &out1.message_id))
+                .expect("bind out1");
+
+            h.ch.react_inline_answered(&out1.message_id).await;
+            assert_eq!(
+                h.bot_driver.recorded().len(),
+                1,
+                "inline reply completion must not remove the initial emoji or append done"
+            );
+            let after = h
+                .env
+                .store()
+                .read(|r| repo::get(r, &m1.message_id))
+                .expect("read after")
+                .expect("after row");
+            assert_eq!(after.state, "done");
+            assert_eq!(after.reaction_id, before.reaction_id);
+            assert_eq!(after.emoji, before.emoji);
+
+            let m2 =
+                h.ch.on_message(
+                    WS,
+                    &h.bot_conn,
+                    FakeChannel::message("C_OPS", "m_inline_fail", "ulilei", "帮我发一下"),
+                )
+                .await
+                .expect("m2");
+            let out2 =
+                h.ch.on_message(
+                    WS,
+                    &h.bot_conn,
+                    FakeChannel::message("C_OPS", "m_out_2", "ulilei", "reply placeholder 2"),
+                )
+                .await
+                .expect("out2");
+            h.ch.react_instant_intent(&m2.message_id, ReactionIntent::Action)
+                .await;
+            h.ch.react_settled(&m2.message_id).await;
+            h.env
+                .store()
+                .write(|w| repo::expect_answer(w, &m2.message_id, &out2.message_id))
+                .expect("bind out2");
+
+            h.ch.react_inline_failed(&out2.message_id).await;
+            let m3 =
+                h.ch.on_message(
+                    WS,
+                    &h.bot_conn,
+                    FakeChannel::message("C_OPS", "m_clear_noop", "ulilei", "谢谢"),
+                )
+                .await
+                .expect("m3");
+            h.ch.react_instant_intent(&m3.message_id, ReactionIntent::Thanks)
+                .await;
+            h.ch.react_settled(&m3.message_id).await;
+            h.ch.react_append_finish(&m3.message_id, Finish::Clear)
+                .await;
+
+            let calls = h.bot_driver.recorded();
+            assert_eq!(calls.len(), 4);
+            assert!(calls.iter().all(|c| c.op == ReactionOp::Add));
+            assert_eq!(
+                calls[2].reaction,
+                ReactionValue::Semantic {
+                    semantic: SemanticReaction::Failed,
+                }
+            );
+            let m2_row = h
+                .env
+                .store()
+                .read(|r| repo::get(r, &m2.message_id))
+                .expect("read m2")
+                .expect("m2 row");
+            assert_eq!(m2_row.state, "failed");
+            let m3_row = h
+                .env
+                .store()
+                .read(|r| repo::get(r, &m3.message_id))
+                .expect("read m3")
+                .expect("m3 row");
+            assert_eq!(m3_row.state, "ack");
+        });
+        assert_eq!(
+            counters.get(
+                "steve_scope_reaction_total[intent=failed,outcome=appended_failed,surface=channel]"
+            ),
+            1
+        );
+        assert_eq!(
+            counters
+                .get("steve_scope_reaction_total[intent=cleared,outcome=skipped,surface=channel]"),
+            1
+        );
+        assert_eq!(
+            counters.get(
+                "steve_scope_reaction_total[intent=done,outcome=appended_done,surface=channel]"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn silence_guards_emit_zero_reactions_and_record_silent_guard() {
+        let counters = run_with_metrics(|_| async {
+            assert!(!check_silence_guard(
+                ReactionSilenceInput {
+                    is_bot_notice: true,
+                    acknowledge: true,
+                    requester_kind: PrincipalKind::Human,
+                    is_proposed: false,
+                },
+                ReactionIntent::Greeting,
+            ));
+            assert!(!check_silence_guard(
+                ReactionSilenceInput {
+                    is_bot_notice: false,
+                    acknowledge: false,
+                    requester_kind: PrincipalKind::Human,
+                    is_proposed: false,
+                },
+                ReactionIntent::Inspect,
+            ));
+            assert!(!check_silence_guard(
+                ReactionSilenceInput {
+                    is_bot_notice: false,
+                    acknowledge: true,
+                    requester_kind: PrincipalKind::Bot,
+                    is_proposed: false,
+                },
+                ReactionIntent::Action,
+            ));
+            assert!(!check_silence_guard(
+                ReactionSilenceInput {
+                    is_bot_notice: false,
+                    acknowledge: true,
+                    requester_kind: PrincipalKind::System,
+                    is_proposed: false,
+                },
+                ReactionIntent::Action,
+            ));
+            assert!(!check_silence_guard(
+                ReactionSilenceInput {
+                    is_bot_notice: false,
+                    acknowledge: true,
+                    requester_kind: PrincipalKind::Human,
+                    is_proposed: true,
+                },
+                ReactionIntent::Questioning,
+            ));
+            assert!(check_silence_guard(
+                ReactionSilenceInput {
+                    is_bot_notice: false,
+                    acknowledge: true,
+                    requester_kind: PrincipalKind::Human,
+                    is_proposed: false,
+                },
+                ReactionIntent::Approve,
+            ));
+            assert!(check_silence_guard(
+                ReactionSilenceInput {
+                    is_bot_notice: false,
+                    acknowledge: true,
+                    requester_kind: PrincipalKind::ExternalGuest,
+                    is_proposed: false,
+                },
+                ReactionIntent::Thanks,
+            ));
+
+            let h = setup_harness().await;
+            let bot_msg =
+                h.ch.on_message(
+                    WS,
+                    &h.bot_conn,
+                    FakeChannel::message("C_OPS", "m_from_bot", "uotherbot", "ok"),
+                )
+                .await
+                .expect("bot msg");
+            h.ch.react_instant_intent(&bot_msg.message_id, ReactionIntent::Approve)
+                .await;
+            h.ch.react_settled(&bot_msg.message_id).await;
+
+            let unasked_msg =
+                h.ch.on_message(
+                    WS,
+                    &h.self_conn,
+                    FakeChannel::message("C_SELF", "m_other_human", "ulilei", "谢谢"),
+                )
+                .await
+                .expect("unasked msg");
+            h.ch.react_instant_intent(&unasked_msg.message_id, ReactionIntent::Thanks)
+                .await;
+            h.ch.react_settled(&unasked_msg.message_id).await;
+
+            assert!(h.bot_driver.recorded().is_empty());
+            assert!(h.self_driver.recorded().is_empty());
+            assert!(
+                h.env
+                    .store()
+                    .read(|r| repo::get(r, &bot_msg.message_id))
+                    .expect("read bot")
+                    .is_none()
+            );
+            assert!(
+                h.env
+                    .store()
+                    .read(|r| repo::get(r, &unasked_msg.message_id))
+                    .expect("read unasked")
+                    .is_none()
+            );
+        });
+        assert_eq!(
+            counters.get(
+                "steve_scope_reaction_total[intent=greeting,outcome=silent_guard,surface=channel]"
+            ),
+            1
+        );
+        assert_eq!(
+            counters.get(
+                "steve_scope_reaction_total[intent=inspect,outcome=silent_guard,surface=channel]"
+            ),
+            1
+        );
+        assert_eq!(
+            counters.get(
+                "steve_scope_reaction_total[intent=action,outcome=silent_guard,surface=channel]"
+            ),
+            2
+        );
+        assert_eq!(
+            counters.get(
+                "steve_scope_reaction_total[intent=questioning,outcome=silent_guard,surface=channel]"
+            ),
+            1
+        );
+        assert_eq!(
+            counters.get(
+                "steve_scope_reaction_total[intent=approve,outcome=silent_guard,surface=channel]"
+            ),
+            1
+        );
+        assert_eq!(
+            counters.get(
+                "steve_scope_reaction_total[intent=thanks,outcome=silent_guard,surface=channel]"
+            ),
+            1
+        );
     }
 }

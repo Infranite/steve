@@ -2594,7 +2594,11 @@ impl SendAttempt<'_> {
             }
             DeferDecision::Expired => {
                 let r = self.outbox.failed(ch, row, self.auth, error, None, claim);
-                ch.react_answered(&row.id, false).await;
+                if self.is_owner_inline_trigger() {
+                    ch.react_inline_failed(&row.id).await;
+                } else {
+                    ch.react_answered(&row.id, false).await;
+                }
                 r
             }
         }
@@ -2797,6 +2801,16 @@ impl SendAttempt<'_> {
         }
     }
 
+    fn is_owner_inline_trigger(&self) -> bool {
+        let Auth::Trigger { source } = self.auth else {
+            return false;
+        };
+        self.ch
+            .store()
+            .read(|r| is_owner_trigger_source(r, &self.row.ws, &self.prepared.space, source))
+            .unwrap_or(false)
+    }
+
     async fn sent(&self, out: Sent, text: &str) -> ChannelResult<SendOutcome> {
         let ch = self.ch;
         let row = self.row;
@@ -2839,7 +2853,11 @@ impl SendAttempt<'_> {
             return Ok(SendOutcome::Skipped);
         }
         self.outbox.clear_row_backoff(&row.id);
-        ch.react_answered(&row.id, true).await;
+        if self.is_owner_inline_trigger() {
+            ch.react_inline_answered(&row.id).await;
+        } else {
+            ch.react_answered(&row.id, true).await;
+        }
         Ok(SendOutcome::Sent { external_id: ext })
     }
 
@@ -2887,7 +2905,11 @@ impl SendAttempt<'_> {
                 let r = self
                     .outbox
                     .failed(ch, &row, auth, &e.to_string(), block, claim);
-                ch.react_answered(&row.id, false).await;
+                if self.is_owner_inline_trigger() {
+                    ch.react_inline_failed(&row.id).await;
+                } else {
+                    ch.react_answered(&row.id, false).await;
+                }
                 r
             }
         }

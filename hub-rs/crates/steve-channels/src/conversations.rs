@@ -751,7 +751,7 @@ pub(crate) fn v2_space_kind(kind: &str) -> steve_channel_api::SpaceKind {
     }
 }
 
-fn resolve_message_locator(
+pub(crate) fn resolve_message_locator(
     r: &mut impl steve_store::Read,
     ws: &str,
     conn_id: &str,
@@ -1165,6 +1165,12 @@ impl Channels {
             return None;
         }
         if is_proposed {
+            let intent = crate::fast_reaction::pick(&plan.text);
+            crate::reactions::record_scope_reaction(
+                crate::reactions::REACTION_SURFACE_CHANNEL,
+                intent.as_str(),
+                crate::reactions::ScopeReactionOutcome::SilentGuard,
+            );
             tracing::debug!(
                 item_id,
                 space = %plan.space_id,

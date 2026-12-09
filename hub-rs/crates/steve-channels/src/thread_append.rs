@@ -52,9 +52,12 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::ChannelResult;
 use crate::drivers::{BoundDriver, DriverRegistry};
-use crate::outbound_v2::{
-    WriteGateCx, WriteGatePath, WriteGateRequirement, enforce_write_gate, react_semantic,
-    replace_semantic_reaction,
+use crate::outbound_v2::{WriteGateCx, WriteGatePath, WriteGateRequirement, enforce_write_gate};
+use crate::reactions::{
+    Finish, Locks as ReactionLocks, REACTION_SURFACE_CHANNEL, ReactionMessageRef,
+    ScopeReactionOutcome, persist_v2_append_outcome, persist_v2_instant_outcome,
+    record_append_outcome, record_emoji_outcome, record_scope_reaction, run_timed_append_semantic,
+    run_timed_emoji_or_ack,
 };
 
 /// Visual AI attribution prefix placed at the start of every delegated-user append when
@@ -300,6 +303,7 @@ struct TaskDedupState {
 #[derive(Default)]
 pub struct ThreadAppendCoordinator {
     task_locks: Mutex<HashMap<(String, String), Arc<AsyncMutex<()>>>>,
+    reaction_locks: Arc<ReactionLocks>,
     languages: Mutex<HashMap<(String, String), ConversationLanguage>>,
     dedup: Mutex<HashMap<(String, String), TaskDedupState>>,
 }
@@ -307,6 +311,13 @@ pub struct ThreadAppendCoordinator {
 impl ThreadAppendCoordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_reaction_locks(reaction_locks: Arc<ReactionLocks>) -> Self {
+        Self {
+            reaction_locks,
+            ..Self::default()
+        }
     }
 
     fn lock_for(&self, ws: &str, task_id: &str) -> Arc<AsyncMutex<()>> {
@@ -397,6 +408,12 @@ impl ThreadAppendCoordinator {
             params.requester.kind,
             PrincipalKind::Human | PrincipalKind::ExternalGuest
         ) {
+            let intent = crate::fast_reaction::pick(&params.trigger_text);
+            record_scope_reaction(
+                REACTION_SURFACE_CHANNEL,
+                intent.as_str(),
+                ScopeReactionOutcome::SilentGuard,
+            );
             record_append_metrics(TaskStage::Started, "non_human_requester", 0);
             self.cleanup_task(&params.workspace_id, &params.task_id);
             return Ok(ThreadAppendOutcome::SkippedInactive);
@@ -539,15 +556,50 @@ impl ThreadAppendCoordinator {
                     )
                 })?;
 
-                // Best-effort Ack reaction on trigger message (non-blocking on reaction failure).
+                // Best-effort instant intent reaction on the trigger message when not already
+                // acknowledged via `Channels::react_instant_intent` (serialized on the shared
+                // per-message lock to avoid duplicates or racing with terminal appends).
                 if let Some(trigger_loc) = &params.trigger_locator {
-                    let _ = react_semantic(
-                        bound,
-                        trigger_loc,
-                        SemanticReaction::Ack,
-                        format!("ta-ack:{}", params.task_id),
-                    )
-                    .await;
+                    let intent = crate::fast_reaction::pick(&params.trigger_text);
+                    let msg_guard = match params.trigger_message_id.as_deref() {
+                        Some(mid) => Some(self.reaction_locks.of(mid).lock_owned().await),
+                        None => None,
+                    };
+                    let already_acked = match params.trigger_message_id.as_deref() {
+                        Some(mid) => store
+                            .read(|r| steve_store::channel_message_repo::reactions::get(r, mid))
+                            .ok()
+                            .flatten()
+                            .is_some_and(|row| row.state != "cleared"),
+                        None => false,
+                    };
+                    if !already_acked {
+                        let outcome = run_timed_emoji_or_ack(
+                            bound,
+                            trigger_loc,
+                            intent,
+                            format!("ta-ack:{}", params.task_id),
+                        )
+                        .await;
+                        if let Some(mid) = params.trigger_message_id.as_deref()
+                            && let Err(err) = persist_v2_instant_outcome(
+                                store,
+                                &params.workspace_id,
+                                &params.hub_space_id,
+                                mid,
+                                hello.account_mode == steve_channel_api::AccountMode::DelegatedUser,
+                                &outcome,
+                                now_ms,
+                            )
+                        {
+                            tracing::debug!(
+                                message = mid,
+                                "thread_append instant reaction state not persisted: {err}"
+                            );
+                        }
+                        record_emoji_outcome(intent, &outcome);
+                    }
+                    drop(msg_guard);
                 }
 
                 record_append_metrics(TaskStage::Started, "sent", sent_count);
@@ -866,19 +918,49 @@ impl ThreadAppendCoordinator {
                 self.record_sent_stage_hash(ws, task_id, stage, &sum_hash, now_ms);
 
                 if is_terminal {
-                    if !requester_is_bot && let Some(root_loc) = &root_locator {
-                        let reaction = match stage {
-                            TaskStage::Completed => SemanticReaction::Done,
-                            _ => SemanticReaction::Failed,
+                    let (reaction, how, intent_label) = match stage {
+                        TaskStage::Completed => (SemanticReaction::Done, Finish::Done, "done"),
+                        _ => (SemanticReaction::Failed, Finish::Failed, "failed"),
+                    };
+                    if requester_is_bot {
+                        record_scope_reaction(
+                            REACTION_SURFACE_CHANNEL,
+                            intent_label,
+                            ScopeReactionOutcome::SilentGuard,
+                        );
+                    } else if let Some(root_loc) = &root_locator {
+                        let msg_guard = match binding.root_message_id.as_deref() {
+                            Some(mid) => Some(self.reaction_locks.of(mid).lock_owned().await),
+                            None => None,
                         };
-                        let _ = replace_semantic_reaction(
+                        let outcome = run_timed_append_semantic(
                             bound,
                             root_loc,
-                            Some(SemanticReaction::Ack),
                             reaction,
                             format!("ta-done:{}:{}", task_id, stage.as_str()),
                         )
                         .await;
+                        if let Some(mid) = binding.root_message_id.as_deref()
+                            && let Err(err) = persist_v2_append_outcome(
+                                store,
+                                ReactionMessageRef {
+                                    ws,
+                                    space_id: &binding.space_id,
+                                    message_id: mid,
+                                },
+                                how,
+                                hello.account_mode == steve_channel_api::AccountMode::DelegatedUser,
+                                &outcome,
+                                now_ms,
+                            )
+                        {
+                            tracing::debug!(
+                                message = mid,
+                                "thread_append terminal reaction state not persisted: {err}"
+                            );
+                        }
+                        record_append_outcome(how, &outcome);
+                        drop(msg_guard);
                     }
                     self.cleanup_task(ws, task_id);
                 }
@@ -974,6 +1056,18 @@ impl ThreadAppendCoordinator {
             None
         };
         if let Some(reason) = silent_reason {
+            if requester_is_bot {
+                let intent_label = match stage {
+                    TaskStage::Completed => "done",
+                    TaskStage::Failed | TaskStage::Blocked => "failed",
+                    _ => "inspect",
+                };
+                record_scope_reaction(
+                    REACTION_SURFACE_CHANNEL,
+                    intent_label,
+                    ScopeReactionOutcome::SilentGuard,
+                );
+            }
             let task_mu = self.lock_for(ws, item_id);
             let _serial = task_mu.lock().await;
             let _ = store.write(|w| bindings_repo::deactivate(w, ws, item_id, now_ms));

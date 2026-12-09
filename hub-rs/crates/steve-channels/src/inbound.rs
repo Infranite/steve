@@ -2692,9 +2692,12 @@ impl Channels {
         };
         let now = self.now();
         enum BotNoticePlan {
-            Seen,
+            Seen {
+                intent: steve_types::ReactionIntent,
+            },
             Submit {
                 req: Box<steve_flow::ports::ItemCandidateRequest>,
+                intent: steve_types::ReactionIntent,
             },
         }
         let (ws_owned, conn_owned, space_id, message_id) = (
@@ -2725,7 +2728,14 @@ impl Channels {
                         }
                         match crate::decide::bot_notice(r, &space, &message_id, now)? {
                             crate::decide::BotNotice::Record => Ok(None),
-                            crate::decide::BotNotice::Seen => Ok(Some(BotNoticePlan::Seen)),
+                            crate::decide::BotNotice::Seen => {
+                                let text = crate::inbound::stored(r, &message_id)
+                                    .map(|m| m.text)
+                                    .unwrap_or_default();
+                                Ok(Some(BotNoticePlan::Seen {
+                                    intent: crate::fast_reaction::pick(&text),
+                                }))
+                            }
                             crate::decide::BotNotice::Item {
                                 kind, url, summary, ..
                             } => {
@@ -2838,7 +2848,11 @@ impl Channels {
                                     links,
                                     tier_decide: Some(false),
                                 };
-                                Ok(Some(BotNoticePlan::Submit { req: Box::new(req) }))
+                                let intent = crate::fast_reaction::pick(&plan.text);
+                                Ok(Some(BotNoticePlan::Submit {
+                                    req: Box::new(req),
+                                    intent,
+                                }))
                             }
                         }
                     })
@@ -2848,10 +2862,22 @@ impl Channels {
             return Ok(None);
         };
         let req = match plan {
-            BotNoticePlan::Seen => {
+            BotNoticePlan::Seen { intent } => {
+                crate::reactions::record_scope_reaction(
+                    crate::reactions::REACTION_SURFACE_CHANNEL,
+                    intent.as_str(),
+                    crate::reactions::ScopeReactionOutcome::SilentGuard,
+                );
                 return Ok(Some(Response::skipped(crate::decide::LABEL_BOT_SEEN)));
             }
-            BotNoticePlan::Submit { req } => *req,
+            BotNoticePlan::Submit { req, intent } => {
+                crate::reactions::record_scope_reaction(
+                    crate::reactions::REACTION_SURFACE_CHANNEL,
+                    intent.as_str(),
+                    crate::reactions::ScopeReactionOutcome::SilentGuard,
+                );
+                *req
+            }
         };
         let outcome = match flow.core.submit_item_candidate(req).await {
             Ok(outcome) => outcome,
