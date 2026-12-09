@@ -2626,6 +2626,178 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         assert_eq!(row_kept.state, "kept");
     }
 
+    // 22. node_action (module)
+    {
+        covered_modules.insert(crate::nodes::ops::NODE_ACTION_SUBJECT.into());
+        let ops = h.w.node_ops.as_ref().expect("node_ops wired");
+
+        // 20a. Approve ("yes") path + invalid choice + non-owner 403 + cross-workspace + stale revision + replay + conflict.
+        let id_yes = ops
+            .open_test_exec_decision(ws, "owner", "local", "echo accept-yes")
+            .await
+            .expect("open node_action approve card");
+        let d_yes = store.decisions().get(&id_yes).unwrap().unwrap();
+        assert_eq!(d_yes.options, vec!["yes", "no"]);
+        assert!(ops.has_pending(&d_yes.subject_id));
+        // Card must surface in DecisionTier::Decide (not folded).
+        let views = store
+            .read(|r| {
+                steve_store::views::Views::decision_views(r).of(ws, std::slice::from_ref(&d_yes.id))
+            })
+            .unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].tier, steve_types::DecisionTier::Decide);
+
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &owner,
+            &d_yes.id,
+            d_yes.revision,
+            "bogus",
+            "",
+            "node_action invalid choice",
+        );
+        assert!(ops.has_pending(&d_yes.subject_id));
+
+        let member_err =
+            h.w.core
+                .decision_command(
+                    &member,
+                    &d_yes.id,
+                    Some(d_yes.revision),
+                    DecisionCommand::Resolve {
+                        choice: "yes".into(),
+                        text: String::new(),
+                    },
+                )
+                .unwrap_err();
+        assert!(
+            matches!(member_err, steve_core::CoreError::Status(403, _)),
+            "expected 403 for non-owner node_action resolve, got {member_err:?}"
+        );
+        assert!(
+            ops.has_pending(&d_yes.subject_id),
+            "rejected non-owner resolve must keep pending entry intact"
+        );
+
+        let settled_yes = assert_success_replay_and_conflict(
+            &h.w,
+            store,
+            &owner,
+            &d_yes.id,
+            "yes",
+            "no",
+            "node_action approve",
+        );
+        assert_eq!(settled_yes.result["choice"], "yes");
+        assert_eq!(settled_yes.result["approved"], true);
+        assert_eq!(settled_yes.result["node"], "local");
+
+        // 20b. Deny ("no") path clears pending immediately + replay + conflict.
+        let id_no = ops
+            .open_test_exec_decision(ws, "owner", "local", "echo accept-no")
+            .await
+            .expect("open node_action deny card");
+        let d_no = store.decisions().get(&id_no).unwrap().unwrap();
+        let settled_no = assert_success_replay_and_conflict(
+            &h.w,
+            store,
+            &owner,
+            &d_no.id,
+            "no",
+            "yes",
+            "node_action deny",
+        );
+        assert_eq!(settled_no.result["choice"], "no");
+        assert_eq!(settled_no.result["approved"], false);
+        assert!(
+            !ops.has_pending(&d_no.subject_id),
+            "denying node_action must clear pending entry"
+        );
+
+        // 20c. Dismiss refuses non-owner (403, keeps pending) and clears pending for owner.
+        let id_dismiss = ops
+            .open_test_exec_decision(ws, "owner", "local", "echo accept-dismiss")
+            .await
+            .expect("open node_action dismiss card");
+        let d_dismiss = store.decisions().get(&id_dismiss).unwrap().unwrap();
+        let dismiss_member_err =
+            h.w.core
+                .decision_command(
+                    &member,
+                    &d_dismiss.id,
+                    Some(d_dismiss.revision),
+                    DecisionCommand::Dismiss,
+                )
+                .unwrap_err();
+        assert!(
+            matches!(dismiss_member_err, steve_core::CoreError::Status(403, _)),
+            "expected 403 for non-owner node_action dismiss, got {dismiss_member_err:?}"
+        );
+        assert!(ops.has_pending(&d_dismiss.subject_id));
+        let dismissed =
+            h.w.core
+                .decision_command(
+                    &owner,
+                    &d_dismiss.id,
+                    Some(d_dismiss.revision),
+                    DecisionCommand::Dismiss,
+                )
+                .expect("owner dismiss node_action");
+        assert_eq!(dismissed.status, DecisionStatus::Resolved);
+        assert_eq!(dismissed.result["approved"], false);
+        assert!(
+            !ops.has_pending(&d_dismiss.subject_id),
+            "dismissing node_action must clear pending entry"
+        );
+
+        // 20d. Missing in-memory `pending` (simulated Hub restart) settles cleanly to Expired
+        // for `yes`, `no`, and `Dismiss`.
+        for (tag, cmd) in [
+            (
+                "yes",
+                DecisionCommand::Resolve {
+                    choice: "yes".into(),
+                    text: String::new(),
+                },
+            ),
+            (
+                "no",
+                DecisionCommand::Resolve {
+                    choice: "no".into(),
+                    text: String::new(),
+                },
+            ),
+            ("dismiss", DecisionCommand::Dismiss),
+        ] {
+            let orphan = open_with_dedupe(
+                store,
+                NewDecision {
+                    workspace_id: ws.into(),
+                    kind: "approve".into(),
+                    subject_type: crate::nodes::ops::NODE_ACTION_SUBJECT.into(),
+                    subject_id: format!("na_orphan_{tag}"),
+                    question: format!("Orphaned node action ({tag})?"),
+                    options: Some(vec!["yes".into(), "no".into()]),
+                    requested_by: "steve".into(),
+                    source: Some(DecisionSource::Record),
+                    ..Default::default()
+                },
+            );
+            let expired =
+                h.w.core
+                    .decision_command(&owner, &orphan.id, Some(orphan.revision), cmd)
+                    .expect("orphaned node_action settles to Expired");
+            assert_eq!(
+                expired.status,
+                DecisionStatus::Expired,
+                "expected Expired for orphaned node_action {tag}"
+            );
+            assert_eq!(expired.result["expired"], true);
+        }
+    }
+
     assert_eq!(
         covered_modules, registered,
         "every registered module decision subject must have a contract test"

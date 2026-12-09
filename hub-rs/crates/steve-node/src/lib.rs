@@ -2428,6 +2428,65 @@ impl LocalNode {
             .map_err(|e| Error::new(Code::Unsupported, e))
     }
 
+    fn check_exec_policy(&self, p: &ExecutionPolicy) -> ApiResult<bool> {
+        self.0.ceiling().check(p)?;
+        if p.network != NetworkScope::Unrestricted {
+            return Err(Error::new(
+                Code::Unsupported,
+                "this node cannot restrict a command's network",
+            ));
+        }
+        if !p.readable.is_empty() {
+            return Err(Error::new(
+                Code::Unsupported,
+                "this node cannot confine extra readable paths for commands",
+            ));
+        }
+        let all_readonly = |g: &[String]| g.iter().all(|item| item == SANDBOX_FS_READONLY);
+        match &p.sandbox {
+            SandboxRequirement::None => Ok(false),
+            SandboxRequirement::Required { guarantees } => {
+                if guarantees.is_empty() {
+                    Ok(false)
+                } else if all_readonly(guarantees) {
+                    if self.0.confine.has_readonly_backend() {
+                        Ok(true)
+                    } else {
+                        Err(Error::new(
+                            Code::Unsupported,
+                            "read-only exec sandbox unavailable on this host",
+                        ))
+                    }
+                } else {
+                    Err(Error::new(
+                        Code::Unsupported,
+                        "this node supports only fs-readonly sandbox for commands",
+                    ))
+                }
+            }
+            SandboxRequirement::AllowFallback {
+                preferred,
+                acceptable,
+            } => {
+                if !preferred.is_empty()
+                    && all_readonly(preferred)
+                    && self.0.confine.has_readonly_backend()
+                {
+                    Ok(true)
+                } else if acceptable.is_empty() {
+                    Ok(false)
+                } else if all_readonly(acceptable) && self.0.confine.has_readonly_backend() {
+                    Ok(true)
+                } else {
+                    Err(Error::new(
+                        Code::Unsupported,
+                        "this node cannot satisfy the requested exec sandbox guarantees",
+                    ))
+                }
+            }
+        }
+    }
+
     fn check_limits(l: &Limits) -> ApiResult<()> {
         if l.max_tokens.is_some() || l.max_cost.is_some() {
             return Err(Error::new(
@@ -4330,7 +4389,6 @@ impl WorkspaceExecutor for LocalNode {
         }
         secrets::check(&c.body.secrets, &c.body.env)
             .map_err(|e| e.with_param("operation", c.id.to_string()))?;
-        self.check_policy(&c.body.policy)?;
         if c.body.unsandboxed
             && (c.body.policy.sandbox != SandboxRequirement::None
                 || c.body.policy.permissions != PermissionMode::FullAccess
@@ -4342,6 +4400,7 @@ impl WorkspaceExecutor for LocalNode {
             )
             .with_param("operation", c.id.to_string()));
         }
+        let readonly = self.check_exec_policy(&c.body.policy)?;
         Self::check_limits(&c.body.limits)?;
         if c.body.command.trim().is_empty() || c.body.command.contains('\0') {
             return Err(
@@ -4399,6 +4458,7 @@ impl WorkspaceExecutor for LocalNode {
             secret_env: vec![],
             stdin: None,
             confined: !c.body.unsandboxed,
+            readonly,
             env_mode: c.body.env_mode,
             readable: vec![],
         };
@@ -5608,6 +5668,9 @@ impl Discovery for LocalNode {
                     FEATURE_EXEC_POLICY_CONTRACT.into(),
                     FEATURE_REPO_ACCESS_CHECK.into(),
                 ];
+                if self.0.confine.has_readonly_backend() {
+                    f.push(FEATURE_EXEC_READONLY_SANDBOX.into());
+                }
                 if self.0.policy.is_configurable() {
                     f.push(FEATURE_POLICY_CONTROL.into());
                 }

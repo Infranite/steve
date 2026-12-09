@@ -4,6 +4,9 @@
 use crate::*;
 use serde::Serialize;
 
+/// `decisions.subject_type` for owner-approved direct Node operations (`exec`, harness install/upgrade).
+pub const NODE_ACTION_SUBJECT: &str = "node_action";
+
 reasons! {
     pub enum NodeReason = "node" {
         Downgrade = downgrade [Invalid] (),

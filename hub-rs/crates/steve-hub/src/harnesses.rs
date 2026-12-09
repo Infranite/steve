@@ -178,7 +178,8 @@ impl HubHarnesses {
     }
     pub fn for_node(&self, node: &str) -> Vec<Harness> {
         let report = self.report(node);
-        self.list()
+        let mut out: Vec<Harness> = self
+            .list()
             .into_iter()
             .map(|h| {
                 let cap = report
@@ -190,7 +191,20 @@ impl HubHarnesses {
                 }
                 h
             })
-            .collect()
+            .collect();
+        if let Some(report) = &report {
+            for cap in &report.caps {
+                if out.iter().any(|h| h.id == cap.name) {
+                    continue;
+                }
+                let mut h = merge(&cap.name, self.declared.get(&cap.name), Some(cap));
+                if cap.adapter.is_none() {
+                    h.ready = None;
+                }
+                out.push(h);
+            }
+        }
+        out
     }
     pub(crate) fn target_report(
         &self,

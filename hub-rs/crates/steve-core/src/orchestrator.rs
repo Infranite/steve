@@ -1074,6 +1074,7 @@ impl Core {
                 | steve_types::DISK_LOW
                 | crate::workflow_run::WF_RUN_SUBJECT
                 | steve_types::UNPUSHED_COMMITS
+                | steve_types::NODE_ACTION_SUBJECT
                 | steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
                 | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT
         ) && !self
@@ -1186,6 +1187,9 @@ impl Core {
                     if d.subject_type == steve_store::views::ABOUT_CHAT_MESSAGE
                         && d.kind == "approve" =>
                 {
+                    return Ok(decisions::resolve(m, caller, id, revision, "no", "")?);
+                }
+                DecisionCommand::Dismiss if d.subject_type == steve_types::NODE_ACTION_SUBJECT => {
                     return Ok(decisions::resolve(m, caller, id, revision, "no", "")?);
                 }
                 DecisionCommand::Dismiss
@@ -1611,6 +1615,18 @@ impl Core {
             .store()
             .decision(id)?
             .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))?;
+        if d.subject_type == steve_types::NODE_ACTION_SUBJECT
+            && let Some(m) = self.modules()
+            && m.registry.handles_decision(&d.subject_type)
+        {
+            let caller = steve_modules::Caller {
+                ws: d.workspace_id.clone(),
+                me: actor.to_string(),
+            };
+            return Ok(steve_modules::decisions::resolve(
+                m, &caller, id, d.revision, "no", "",
+            )?);
+        }
         self.tx().dismiss_decision_at(id, d.revision, actor)
     }
     /// Expire an open non-module decision whose `WaitContract` has reached its deadline.
@@ -3567,6 +3583,7 @@ impl Tx<'_> {
 
     fn build_no_executor_prompt(
         r: &mut impl steve_store::Read,
+        rt: &dyn crate::AgentRuntime,
         ws: &str,
         waits: &[steve_store::bot_dispatch::PlacementWait],
     ) -> Result<(steve_types::DecisionPrompt, Vec<String>)> {
@@ -3614,7 +3631,94 @@ impl Tx<'_> {
                 break;
             }
         }
+        let mut distinct_req_nodes: Vec<&str> = Vec::new();
+        for req_node in waits
+            .iter()
+            .filter_map(|w| w.constraints.required_node.as_deref())
+        {
+            if !distinct_req_nodes.contains(&req_node) {
+                distinct_req_nodes.push(req_node);
+            }
+        }
+        let target_node: Option<steve_types::NodeId> = if distinct_req_nodes.len() == 1 {
+            Some(distinct_req_nodes[0].to_owned().into())
+        } else if let Some(ref draft) = proposal
+            && draft.node.as_str() != "local"
+        {
+            Some(draft.node.clone())
+        } else {
+            None
+        };
+        let target_node_name = if let Some(ref node_id) = target_node
+            && node_id.as_str() != "local"
+        {
+            steve_store::node_directory::name(r, node_id.as_str())?
+        } else {
+            None
+        };
+        let mut joinable_bots: Vec<steve_types::JoinableBotCandidate> = Vec::new();
+        if let Some(owner_id) = steve_store::Members::new(r).owner(ws)? {
+            let rows = steve_store::bot_dispatch::joinable_bots_for_workspace(r, ws, &owner_id)?;
+            let mut eligible_rows = Vec::new();
+            for row in rows {
+                let choice = steve_node_api::HarnessChoice {
+                    harness: row.bot.harness.clone(),
+                    model: row.bot.model.clone(),
+                    effort: steve_types::ReasoningEffort::non_default(row.bot.reasoning_effort),
+                };
+                let check_nodes: Vec<&str> = if let Some(ref tn) = target_node {
+                    vec![tn.as_str()]
+                } else if !row.bound_nodes.is_empty() {
+                    row.bound_nodes.iter().map(String::as_str).collect()
+                } else {
+                    vec!["local"]
+                };
+                let mut compatible = false;
+                for check_node in check_nodes {
+                    if rt
+                        .assess_placement_node(ws, None, check_node, &choice, &row.bot.perm_mode)?
+                        .is_none()
+                    {
+                        compatible = true;
+                        break;
+                    }
+                }
+                if compatible {
+                    eligible_rows.push(row);
+                }
+            }
+            if let Some(ref tn) = target_node {
+                eligible_rows.sort_by(|a, b| {
+                    let a_bound = a.bound_nodes.iter().any(|n| n == tn.as_str());
+                    let b_bound = b.bound_nodes.iter().any(|n| n == tn.as_str());
+                    b_bound
+                        .cmp(&a_bound)
+                        .then_with(|| a.bot.name.cmp(&b.bot.name))
+                        .then_with(|| a.bot.id.cmp(&b.bot.id))
+                });
+            }
+            joinable_bots = eligible_rows
+                .into_iter()
+                .map(|row| steve_types::JoinableBotCandidate {
+                    id: row.bot.id.into(),
+                    name: row.bot.name,
+                    role: row.bot.role,
+                    harness: row.bot.harness,
+                    model: row.bot.model,
+                    perm_mode: row.bot.perm_mode,
+                    workspaces: row
+                        .workspaces
+                        .into_iter()
+                        .map(|(id, name)| if name.is_empty() { id } else { name })
+                        .collect(),
+                    bound_nodes: row.bound_nodes.into_iter().map(Into::into).collect(),
+                })
+                .collect();
+        }
         let mut options = vec!["assign_bot".to_string()];
+        if !joinable_bots.is_empty() {
+            options.push("join_bot".to_string());
+        }
         if proposal.is_some() {
             options.push("confirm_proposal".to_string());
         }
@@ -3629,6 +3733,9 @@ impl Tx<'_> {
                 reason,
                 team,
                 proposal,
+                target_node,
+                target_node_name,
+                joinable_bots,
             },
             options,
         ))
@@ -3636,6 +3743,7 @@ impl Tx<'_> {
 
     pub(crate) fn open_or_update_no_executor_card(&mut self, ws: &str) -> Result<Option<Decision>> {
         let db = self.db().clone();
+        let rt = self.rt();
         let (decision, inserted, superseded) = db.store().write::<_, CoreError>(|w| {
             let waits = steve_store::bot_dispatch::waiting_items(w, ws)?;
             if waits.is_empty() {
@@ -3652,7 +3760,7 @@ impl Tx<'_> {
                 }
                 return Ok((None, false, false));
             }
-            let (prompt, options) = Self::build_no_executor_prompt(w, ws, &waits)?;
+            let (prompt, options) = Self::build_no_executor_prompt(w, rt, ws, &waits)?;
             let epoch = steve_store::decision_repo::settled_count(
                 w,
                 ws,
@@ -3714,6 +3822,7 @@ impl Tx<'_> {
 
     pub(crate) fn reconcile_no_executor_card(&mut self, ws: &str) -> Result<()> {
         let db = self.db().clone();
+        let rt = self.rt();
         let superseded = db.store().write::<_, CoreError>(|w| {
             let Some(open) =
                 steve_store::DecisionRows(w).open_for(ws, steve_types::NO_EXECUTOR, ws)?
@@ -3729,7 +3838,7 @@ impl Tx<'_> {
                     None,
                 )?);
             }
-            let (prompt, options) = Self::build_no_executor_prompt(w, ws, &waits)?;
+            let (prompt, options) = Self::build_no_executor_prompt(w, rt, ws, &waits)?;
             steve_store::DecisionRows(w).update_template(&open.id, &prompt, &options)?;
             Ok(false)
         })?;
@@ -3863,6 +3972,90 @@ impl Tx<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_no_executor_bot_in(
+        &self,
+        w: &mut steve_store::W<'_>,
+        d: &Decision,
+        cx: &steve_modules::decisions::DecisionCx<'_>,
+        bot: &Bot,
+        allow_main: bool,
+        snapshot_team_id: Option<&str>,
+        choice_name: &str,
+        extra_proposal_id: Option<&str>,
+        timeline_note: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let db = self.db();
+        let ws = cx.ws;
+        let default_model = |rt_id: &str| self.c.models().agent_model(ws, rt_id);
+        let waits = steve_store::bot_dispatch::waiting_items(w, ws)?;
+        let mut planned = Vec::with_capacity(waits.len());
+        for wait in &waits {
+            if let Some(team_id) = snapshot_team_id {
+                steve_store::bot_dispatch::add_member_to_snapshot(
+                    w,
+                    &wait.item_id,
+                    team_id,
+                    &bot.id,
+                )?;
+            }
+            let item = self.item(&wait.item_id)?;
+            let (team, _goal, _tags, required_nodes) = Self::item_placement_inputs(w, db, &item)?;
+            let (wf_node, _, wf_excluded_bots) =
+                Self::wf_child_dispatch_constraints_in(w, &item.id)?;
+            let req_node = wait.constraints.required_node.clone().or(wf_node);
+            let project_opt = Some(item.project_id.clone());
+            let (placement, _) = crate::placement::validate(
+                db,
+                self.rt(),
+                &crate::placement::DispatchRequest {
+                    workspace: ws,
+                    bot: Some(&bot.id),
+                    harness: None,
+                    model: None,
+                    effort: None,
+                    team: team.as_ref(),
+                    project: &project_opt,
+                    required_specialties: &[],
+                    node: req_node.as_deref(),
+                    required_nodes: required_nodes.as_deref(),
+                    excluded_bots: &wf_excluded_bots,
+                    allow_main,
+                },
+                default_model,
+                steve_types::PlacementReason::Explicit,
+                None,
+            )?;
+            self.rt().can_run(&item.id, &bot.id, &bot.harness)?;
+            planned.push((item.id, placement));
+        }
+        let item_ids: Vec<&str> = planned.iter().map(|(id, _)| id.as_str()).collect();
+        let mut answer = json!({"choice": choice_name, "bot": bot.id, "items": item_ids});
+        if let Some(pid) = extra_proposal_id
+            && let Some(obj) = answer.as_object_mut()
+        {
+            obj.insert("proposal".into(), json!(pid));
+        }
+        settle_answer(w, d, cx, answer, DecisionChange::Resolve, None)?;
+        let mut wakeups = Vec::new();
+        for (item_id, placement) in &planned {
+            if steve_store::bot_dispatch::initial(w, item_id)?.is_none() {
+                steve_store::bot_dispatch::record(w, ws, item_id, None, Ok(placement))?;
+            }
+            db.item_patch(item_id, patch![bot_id: bot.id.as_str()])?;
+            steve_store::bot_dispatch::clear_wait(w, item_id)?;
+            let _ = steve_store::bot_dispatch::cancel_dispatch(w, ws, item_id)?;
+            if let Some(run_id) = Self::promote_wf_blocked_child_in(w, item_id, placement)? {
+                wakeups.push(run_id);
+            }
+            db.timeline_add(item_id, cx.actor, "sys", timeline_note, None)?;
+        }
+        Ok((
+            planned.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            wakeups,
+        ))
+    }
+
     fn resolve_no_executor(
         &mut self,
         d: &Decision,
@@ -3889,81 +4082,133 @@ impl Tx<'_> {
                                 b.enabled && db.bot_in_workspace(&b.id, ws).unwrap_or(false)
                             })
                             .ok_or_else(|| msg(steve_i18n::t!("core.bot.not_in_workspace")))?;
-                        let waits = steve_store::bot_dispatch::waiting_items(w, ws)?;
-                        let mut planned = Vec::with_capacity(waits.len());
-                        for wait in &waits {
-                            let item = self.item(&wait.item_id)?;
-                            let (team, _goal, _tags, required_nodes) =
-                                Self::item_placement_inputs(w, &db, &item)?;
-                            let (wf_node, _, wf_excluded_bots) =
-                                Self::wf_child_dispatch_constraints_in(w, &item.id)?;
-                            let req_node = wait.constraints.required_node.clone().or(wf_node);
-                            let project_opt = Some(item.project_id.clone());
-                            let (placement, _) = crate::placement::validate(
-                                &db,
-                                self.rt(),
-                                &crate::placement::DispatchRequest {
-                                    workspace: ws,
-                                    bot: Some(&bot.id),
-                                    harness: None,
-                                    model: None,
-                                    effort: None,
-                                    team: team.as_ref(),
-                                    project: &project_opt,
-                                    required_specialties: &[],
-                                    node: req_node.as_deref(),
-                                    required_nodes: required_nodes.as_deref(),
-                                    excluded_bots: &wf_excluded_bots,
-                                    allow_main: true,
-                                },
-                                default_model,
-                                steve_types::PlacementReason::Explicit,
-                                None,
-                            )?;
-                            self.rt().can_run(&item.id, &bot.id, &bot.harness)?;
-                            planned.push((item.id, placement));
-                        }
-                        let item_ids: Vec<&str> =
-                            planned.iter().map(|(id, _)| id.as_str()).collect();
-                        settle_answer(
+                        self.apply_no_executor_bot_in(
                             w,
                             d,
                             cx,
-                            json!({"choice": "assign_bot", "bot": bot.id, "items": item_ids}),
-                            DecisionChange::Resolve,
+                            &bot,
+                            true,
                             None,
+                            "assign_bot",
+                            None,
+                            &format!("指定由 {} 执行", bot.display()),
+                        )
+                    })?;
+                    let cancelled = started.clone();
+                    (started, cancelled, wakeups, false, false, false)
+                }
+                "join_bot" => {
+                    let bot_id = cx.text.trim();
+                    if bot_id.is_empty() {
+                        return Err(steve_modules::ApiError::invalid("text").into());
+                    }
+                    let (started, wakeups) = store.write::<_, CoreError>(|w| {
+                        let is_ws_owner = steve_store::Members::new(w).is_owner(ws, cx.actor)?;
+                        if !is_ws_owner
+                            || !steve_store::bot_dispatch::bot_owned_by(w, bot_id, cx.actor)?
+                        {
+                            return Err(CoreError::Status(
+                                403,
+                                steve_i18n::t!("core.bot.not_owned_for_join"),
+                            ));
+                        }
+                        if db.bot_in_workspace(bot_id, ws)? {
+                            return Err(CoreError::Status(
+                                409,
+                                steve_i18n::t!("core.bot.already_in_workspace"),
+                            ));
+                        }
+                        let bot = db
+                            .bot(bot_id)?
+                            .filter(|b| b.enabled && !b.main)
+                            .ok_or_else(|| msg(steve_i18n::t!("core.bot.not_found")))?;
+                        let waits = steve_store::bot_dispatch::waiting_items(w, ws)?;
+                        let mut join_nodes: Vec<String> = Vec::new();
+                        for wait in &waits {
+                            let wf_node =
+                                Self::wf_child_dispatch_constraints_in(w, &wait.item_id)?.0;
+                            if let Some(req_node) =
+                                wait.constraints.required_node.clone().or(wf_node)
+                                && !join_nodes.contains(&req_node)
+                            {
+                                join_nodes.push(req_node);
+                            }
+                        }
+                        if join_nodes.is_empty()
+                            && let Some(steve_types::DecisionPrompt::NoExecutor {
+                                target_node: Some(tn),
+                                ..
+                            }) = &d.question_template
+                        {
+                            join_nodes.push(tn.as_str().to_owned());
+                        }
+                        if join_nodes.is_empty()
+                            && let Some(existing) =
+                                steve_store::bot_dispatch::joinable_bots_for_workspace(
+                                    w, ws, cx.actor,
+                                )?
+                                .into_iter()
+                                .find(|row| row.bot.id == bot.id)
+                        {
+                            join_nodes = existing.bound_nodes;
+                        }
+                        if join_nodes.is_empty() {
+                            join_nodes.push("local".to_string());
+                        }
+                        steve_store::bot_dispatch::join_bot_to_workspace(
+                            w,
+                            ws,
+                            &bot.id,
+                            &join_nodes,
                         )?;
-                        let mut wakeups = Vec::new();
-                        for (item_id, placement) in &planned {
-                            if steve_store::bot_dispatch::initial(w, item_id)?.is_none() {
-                                steve_store::bot_dispatch::record(
+                        w.emit(steve_types::ConfigEvent::Bot {
+                            id: bot.id.clone().into(),
+                            ws: ws.into(),
+                        });
+                        let card_team_id = match &d.question_template {
+                            Some(steve_types::DecisionPrompt::NoExecutor {
+                                team: Some(t), ..
+                            }) => Some(t.id.as_str()),
+                            _ => None,
+                        };
+                        let active_team = if let Some(tid) = card_team_id {
+                            steve_store::bot_dispatch::selected(w, ws, Some(tid))?
+                        } else {
+                            steve_store::bot_dispatch::selected(w, ws, None)?
+                        };
+                        let snapshot_team_id = if let Some(mut team) = active_team {
+                            if !team.members.iter().any(|m| m.bot == bot.id) {
+                                team.members.push(steve_store::bot_dispatch::Member {
+                                    bot: bot.id.clone(),
+                                    nodes: None,
+                                });
+                                steve_store::bot_admin::save(
                                     w,
                                     ws,
-                                    item_id,
-                                    None,
-                                    Ok(placement),
+                                    Some(&team.id),
+                                    &team.name,
+                                    &team.members,
                                 )?;
+                                w.emit(steve_types::ConfigEvent::Settings {
+                                    id: ws.into(),
+                                    ws: ws.into(),
+                                });
                             }
-                            db.item_patch(item_id, patch![bot_id: bot.id.as_str()])?;
-                            steve_store::bot_dispatch::clear_wait(w, item_id)?;
-                            let _ = steve_store::bot_dispatch::cancel_dispatch(w, ws, item_id)?;
-                            if let Some(run_id) =
-                                Self::promote_wf_blocked_child_in(w, item_id, placement)?
-                            {
-                                wakeups.push(run_id);
-                            }
-                            db.timeline_add(
-                                item_id,
-                                cx.actor,
-                                "sys",
-                                &format!("指定由 {} 执行", bot.display()),
-                                None,
-                            )?;
-                        }
-                        Ok((
-                            planned.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
-                            wakeups,
-                        ))
+                            Some(team.id)
+                        } else {
+                            None
+                        };
+                        self.apply_no_executor_bot_in(
+                            w,
+                            d,
+                            cx,
+                            &bot,
+                            false,
+                            snapshot_team_id.as_deref(),
+                            "join_bot",
+                            None,
+                            &format!("将已有 Bot {} 加入当前工作空间并执行", bot.display()),
+                        )
                     })?;
                     let cancelled = started.clone();
                     (started, cancelled, wakeups, false, false, false)
@@ -3984,6 +4229,7 @@ impl Tx<'_> {
                             specialties: draft.specialties.clone(),
                             harness: draft.harness.clone(),
                             model: draft.model.clone(),
+                            perm_mode: draft.perm_mode.clone(),
                         }
                     } else {
                         serde_json::from_str(cx.text)
@@ -3996,82 +4242,17 @@ impl Tx<'_> {
                         let bot = db
                             .bot(&bot_id)?
                             .ok_or(steve_store::StoreError::NotFound("Bot"))?;
-                        let waits = steve_store::bot_dispatch::waiting_items(w, ws)?;
-                        let mut planned = Vec::with_capacity(waits.len());
-                        for wait in &waits {
-                            if let Some(team) = &draft.team {
-                                steve_store::bot_dispatch::add_member_to_snapshot(
-                                    w,
-                                    &wait.item_id,
-                                    &team.id,
-                                    &bot.id,
-                                )?;
-                            }
-                            let item = self.item(&wait.item_id)?;
-                            let (team, _goal, _tags, required_nodes) =
-                                Self::item_placement_inputs(w, &db, &item)?;
-                            let (wf_node, _, wf_excluded_bots) =
-                                Self::wf_child_dispatch_constraints_in(w, &item.id)?;
-                            let req_node = wait.constraints.required_node.clone().or(wf_node);
-                            let project_opt = Some(item.project_id.clone());
-                            let (placement, _) = crate::placement::validate(
-                                &db,
-                                self.rt(),
-                                &crate::placement::DispatchRequest {
-                                    workspace: ws,
-                                    bot: Some(&bot.id),
-                                    harness: None,
-                                    model: None,
-                                    effort: None,
-                                    team: team.as_ref(),
-                                    project: &project_opt,
-                                    required_specialties: &[],
-                                    node: req_node.as_deref(),
-                                    required_nodes: required_nodes.as_deref(),
-                                    excluded_bots: &wf_excluded_bots,
-                                    allow_main: false,
-                                },
-                                default_model,
-                                steve_types::PlacementReason::Explicit,
-                                None,
-                            )?;
-                            self.rt().can_run(&item.id, &bot.id, &bot.harness)?;
-                            planned.push((item.id, placement));
-                        }
-                        let item_ids: Vec<&str> = planned.iter().map(|(id, _)| id.as_str()).collect();
-                        settle_answer(
+                        self.apply_no_executor_bot_in(
                             w,
                             d,
                             cx,
-                            json!({"choice": "confirm_proposal", "bot": bot.id, "proposal": draft.id, "items": item_ids}),
-                            DecisionChange::Resolve,
-                            None,
-                        )?;
-                        let mut wakeups = Vec::new();
-                        for (item_id, placement) in &planned {
-                            if steve_store::bot_dispatch::initial(w, item_id)?.is_none() {
-                                steve_store::bot_dispatch::record(w, ws, item_id, None, Ok(placement))?;
-                            }
-                            db.item_patch(item_id, patch![bot_id: bot.id.as_str()])?;
-                            steve_store::bot_dispatch::clear_wait(w, item_id)?;
-                            let _ = steve_store::bot_dispatch::cancel_dispatch(w, ws, item_id)?;
-                            if let Some(run_id) =
-                                Self::promote_wf_blocked_child_in(w, item_id, placement)?
-                            {
-                                wakeups.push(run_id);
-                            }
-                            db.timeline_add(
-                                item_id,
-                                cx.actor,
-                                "sys",
-                                &format!("新建并由 {} 执行", bot.display()),
-                                None,
-                            )?;
-                        }
-                        Ok((
-                            planned.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
-                            wakeups,
-                        ))
+                            &bot,
+                            false,
+                            draft.team.as_ref().map(|t| t.id.as_str()),
+                            "confirm_proposal",
+                            Some(&draft.id),
+                            &format!("新建并由 {} 执行", bot.display()),
+                        )
                     })?;
                     let cancelled = started.clone();
                     (started, cancelled, wakeups, false, false, false)

@@ -190,6 +190,7 @@ export type { ItemWorkflowReviewGate } from "./ItemWorkflowReviewGate";
 export type { ItemWorkflowReviewGateFailure } from "./ItemWorkflowReviewGateFailure";
 export type { ItemWorkflowRun } from "./ItemWorkflowRun";
 export type { ItemWorkflowRunStatus } from "./ItemWorkflowRunStatus";
+export type { JoinableBotCandidate } from "./JoinableBotCandidate";
 export type { KbDocId } from "./KbDocId";
 export type { KbSourceId } from "./KbSourceId";
 export type { KnowledgeEvent } from "./KnowledgeEvent";

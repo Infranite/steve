@@ -179,8 +179,8 @@ pub use channels::{ChannelsEvent, SpaceEventKind};
 pub use config::{ConfigEvent, ConfigReason};
 pub use devices::{
     AdminNodeAction, AdminNodeLifecycle, AdminNodeOwnerKind, AdminNodePauseReason, AdminNodeView,
-    AdminNodesResponse, DevicesEvent, NodeReason, RootCategory, SessionOpenReason, VolumeLocation,
-    VolumeVitals,
+    AdminNodesResponse, DevicesEvent, NODE_ACTION_SUBJECT, NodeReason, RootCategory,
+    SessionOpenReason, VolumeLocation, VolumeVitals,
 };
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
 pub use goals::{

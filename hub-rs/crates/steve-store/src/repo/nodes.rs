@@ -1434,51 +1434,75 @@ pub fn list_maintenance_log(
     node_id: Option<&str>,
     limit: usize,
 ) -> Result<Vec<MaintenanceLogRow>> {
-    let cap = i64::try_from(limit.clamp(1, MAX_MAINTENANCE_LOG_LIMIT))
-        .unwrap_or(DEFAULT_MAINTENANCE_LOG_LIMIT as i64);
-    let mut stmt = r.connection().prepare(
-        "SELECT id, at, node_id, node_name, actor, category, action, target, outcome, summary, detail
-         FROM (
-           SELECT m.id AS id,
-                  m.at AS at,
-                  m.node_id AS node_id,
-                  COALESCE(n.name, m.node_id) AS node_name,
-                  m.actor AS actor,
-                  m.category AS category,
-                  m.action AS action,
-                  m.target AS target,
-                  m.outcome AS outcome,
-                  m.summary AS summary,
-                  m.detail AS detail
-           FROM node_maintenance_log m
-           LEFT JOIN nodes n ON n.node_id = m.node_id
-           WHERE (?1 IS NULL OR m.node_id = ?1)
-           UNION ALL
-           SELECT -a.rowid AS id,
-                  a.at AS at,
-                  COALESCE(a.node_id, '') AS node_id,
-                  COALESCE(n.name, a.node_id, '') AS node_name,
-                  COALESCE(a.actor, 'system') AS actor,
-                  'node' AS category,
-                  a.what AS action,
-                  a.node_id AS target,
-                  'recorded' AS outcome,
-                  COALESCE(a.safe_detail, a.what) AS summary,
-                  a.safe_detail AS detail
-           FROM node_audit a
-           LEFT JOIN nodes n ON n.node_id = a.node_id
-           WHERE (?1 IS NULL OR a.node_id = ?1)
-             AND a.node_id IS NOT NULL
-         )
-         ORDER BY at DESC, id DESC
-         LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(params![node_id, cap], |row| {
+    let filter = node_id.map(|id| vec![id.to_owned()]);
+    query_maintenance_log(r, filter.as_deref(), limit)
+}
+
+/// Lists newest-first maintenance log entries restricted to `node_ids` in SQL before applying
+/// `limit`, so rows on disallowed Nodes never crowd out permitted entries. Returns empty when
+/// `node_ids` is empty.
+pub fn list_maintenance_log_for_nodes(
+    r: &mut impl crate::Read,
+    node_ids: &[String],
+    limit: usize,
+) -> Result<Vec<MaintenanceLogRow>> {
+    if node_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut deduped: Vec<String> = node_ids.to_vec();
+    deduped.sort();
+    deduped.dedup();
+    query_maintenance_log(r, Some(&deduped), limit)
+}
+
+fn query_maintenance_log(
+    r: &mut impl crate::Read,
+    allowed_nodes: Option<&[String]>,
+    limit: usize,
+) -> Result<Vec<MaintenanceLogRow>> {
+    use sea_query::{Expr, ExprTrait, JoinType, Order, Query};
+
+    let cap = limit.clamp(1, MAX_MAINTENANCE_LOG_LIMIT);
+    let cap_u64 = cap as u64;
+
+    let mut maint_q = Query::select();
+    maint_q
+        .columns([
+            ("m", "id"),
+            ("m", "at"),
+            ("m", "node_id"),
+            ("n", "name"),
+            ("m", "actor"),
+            ("m", "category"),
+            ("m", "action"),
+            ("m", "target"),
+            ("m", "outcome"),
+            ("m", "summary"),
+            ("m", "detail"),
+        ])
+        .from_as("node_maintenance_log", "m")
+        .join_as(
+            JoinType::LeftJoin,
+            "nodes",
+            "n",
+            Expr::col(("n", "node_id")).equals(("m", "node_id")),
+        );
+    if let Some(ids) = allowed_nodes {
+        maint_q.and_where(Expr::col(("m", "node_id")).is_in(ids.iter().map(String::as_str)));
+    }
+    maint_q
+        .order_by(("m", "at"), Order::Desc)
+        .order_by(("m", "id"), Order::Desc)
+        .limit(cap_u64);
+
+    let mut rows = r.all(&maint_q, |row| {
+        let node_id: String = row.get(2)?;
+        let node_name: Option<String> = row.get(3)?;
         Ok(MaintenanceLogRow {
             id: row.get(0)?,
             at: row.get(1)?,
-            node_id: row.get(2)?,
-            node_name: row.get(3)?,
+            node_name: node_name.unwrap_or_else(|| node_id.clone()),
+            node_id,
             actor: row.get(4)?,
             category: row.get(5)?,
             action: row.get(6)?,
@@ -1488,7 +1512,61 @@ pub fn list_maintenance_log(
             detail: row.get(10)?,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+
+    let mut audit_q = Query::select();
+    audit_q
+        .columns([
+            ("a", "rowid"),
+            ("a", "at"),
+            ("a", "node_id"),
+            ("n", "name"),
+            ("a", "actor"),
+            ("a", "what"),
+            ("a", "safe_detail"),
+        ])
+        .from_as("node_audit", "a")
+        .join_as(
+            JoinType::LeftJoin,
+            "nodes",
+            "n",
+            Expr::col(("n", "node_id")).equals(("a", "node_id")),
+        )
+        .and_where(Expr::col(("a", "node_id")).is_not_null());
+    if let Some(ids) = allowed_nodes {
+        audit_q.and_where(Expr::col(("a", "node_id")).is_in(ids.iter().map(String::as_str)));
+    }
+    // `id` is `-rowid`, so ordering by `at DESC, id DESC` maps to `at DESC, rowid ASC`.
+    audit_q
+        .order_by(("a", "at"), Order::Desc)
+        .order_by(("a", "rowid"), Order::Asc)
+        .limit(cap_u64);
+
+    let audit_rows = r.all(&audit_q, |row| {
+        let rowid: i64 = row.get(0)?;
+        let node_id: String = row.get::<Option<String>>(2)?.unwrap_or_default();
+        let node_name: Option<String> = row.get(3)?;
+        let actor: Option<String> = row.get(4)?;
+        let action: String = row.get(5)?;
+        let detail: Option<String> = row.get(6)?;
+        Ok(MaintenanceLogRow {
+            id: -rowid,
+            at: row.get(1)?,
+            node_name: node_name.unwrap_or_else(|| node_id.clone()),
+            target: Some(node_id.clone()),
+            node_id,
+            actor: actor.unwrap_or_else(|| "system".to_owned()),
+            category: "node".to_owned(),
+            outcome: "recorded".to_owned(),
+            summary: detail.clone().unwrap_or_else(|| action.clone()),
+            action,
+            detail,
+        })
+    })?;
+
+    rows.extend(audit_rows);
+    rows.sort_by_key(|row| (std::cmp::Reverse(row.at), std::cmp::Reverse(row.id)));
+    rows.truncate(cap);
+    Ok(rows)
 }
 
 /// Distinct 30-day session counts per Node and per `(Node, Harness)` via one batched query.

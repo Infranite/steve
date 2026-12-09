@@ -822,6 +822,15 @@ pub enum DecisionPrompt {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         proposal: Option<BotProposal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        target_node: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        target_node_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(test, ts(as = "Option<Vec<JoinableBotCandidate>>", optional))]
+        joinable_bots: Vec<JoinableBotCandidate>,
     },
     WaitTimeout {
         wait_kind: WaitKind,

@@ -28,10 +28,10 @@ use steve_channel_api::{
     ActorOrigin, AuthState, ChannelErrorCode, CommandEvent, ContentBlock, ExternalBoundary,
     IdempotencyKey, IdentityKeyKind, InboundEnvelope, InboundEvent, InlineNode, InteractionAck,
     InteractionEvent, MemberRole, MembershipChangeKind, MembershipEvent, MentionTarget,
-    MessageCreatedEvent, MessageDeletedEvent, MessageEditedEvent, MessageLocator,
-    MessageReactionSummary, NoticeCode, PrincipalKind, PrincipalRef, ReactionChangedEvent,
-    ReactionOp, RemoteSpaceId, SpaceChangeKind, SpaceKind as V2SpaceKind, SpaceMetadata,
-    SpaceUpdatedEvent, StreamGapEvent, SystemNoticeEvent, TurnTerminalStatus,
+    MessageContentUpdatedEvent, MessageCreatedEvent, MessageDeletedEvent, MessageEditedEvent,
+    MessageLocator, MessageReactionSummary, NoticeCode, PrincipalKind, PrincipalRef,
+    ReactionChangedEvent, ReactionOp, RemoteSpaceId, SpaceChangeKind, SpaceKind as V2SpaceKind,
+    SpaceMetadata, SpaceUpdatedEvent, StreamGapEvent, SystemNoticeEvent, TurnTerminalStatus,
 };
 use steve_modules::ApiError;
 use steve_store::channel_message_repo::{
@@ -255,6 +255,14 @@ pub enum InboundV2Outcome {
         space_id: String,
         message_id: String,
     },
+    ContentUpdated {
+        space_id: String,
+        message_id: String,
+    },
+    ContentUnchanged {
+        space_id: String,
+        message_id: String,
+    },
     Deleted {
         space_id: String,
         message_id: String,
@@ -291,6 +299,8 @@ impl InboundV2Outcome {
                 duplicate: true, ..
             } => "duplicate",
             Self::Edited { .. } => "edited",
+            Self::ContentUpdated { .. } => "content_updated",
+            Self::ContentUnchanged { .. } => "unchanged",
             Self::Deleted { .. } => "deleted",
             Self::SystemNotice { .. } => "system_notice",
             Self::ReactionRecorded { .. } => "reaction",
@@ -309,6 +319,8 @@ impl InboundV2Outcome {
         let id = match self {
             Self::StoredMessage { space_id, .. }
             | Self::Edited { space_id, .. }
+            | Self::ContentUpdated { space_id, .. }
+            | Self::ContentUnchanged { space_id, .. }
             | Self::Deleted { space_id, .. }
             | Self::SystemNotice { space_id, .. }
             | Self::SpaceSynced { space_id }
@@ -329,6 +341,7 @@ const fn event_kind_label(ev: &InboundEvent) -> &'static str {
     match ev {
         InboundEvent::MessageCreated(_) => "message_created",
         InboundEvent::MessageEdited(_) => "message_edited",
+        InboundEvent::MessageContentUpdated(_) => "message_content_updated",
         InboundEvent::MessageDeleted(_) => "message_deleted",
         InboundEvent::ReactionChanged(_) => "reaction_changed",
         InboundEvent::ReadUpdated(_) => "read_updated",
@@ -510,6 +523,7 @@ async fn dispatch_envelope(
             .await
         }
         InboundEvent::MessageEdited(ev) => handle_message_edited(ch, ws, conn, ev),
+        InboundEvent::MessageContentUpdated(ev) => handle_message_content_updated(ch, ws, conn, ev),
         InboundEvent::MessageDeleted(ev) => handle_message_deleted(ch, ws, conn, ev),
         InboundEvent::ReactionChanged(ev) => {
             handle_reaction_changed(ch, ws, conn, bound, ev, occurred_at, now)
@@ -3631,6 +3645,81 @@ fn handle_message_edited(
             message_id: out.id,
         },
         None => InboundV2Outcome::Ignored("edit_target_not_found"),
+    })
+}
+
+fn handle_message_content_updated(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    ev: MessageContentUpdatedEvent,
+) -> ChannelResult<InboundV2Outcome> {
+    let prepared = msg_v2::PreparedV2Content::new(&ev.new_content)?;
+    let facts = ch.facts(ws, conn)?;
+    let precheck = ch.store().read(
+        |r| -> ChannelResult<Option<(String, msg_v2::ContentUpdateCheck)>> {
+            let Some(space) = spaces::find_as(
+                r,
+                ws,
+                conn,
+                ev.target.space_id.as_str(),
+                facts.platform.as_deref(),
+            )?
+            else {
+                return Ok(None);
+            };
+            let check = msg_v2::check_content_update_prepared(
+                r, ws, conn, &space.id, &ev.target, &prepared,
+            )?;
+            Ok(Some((space.id, check)))
+        },
+    )?;
+    match precheck {
+        None | Some((_, msg_v2::ContentUpdateCheck::NotFound)) => {
+            return Ok(InboundV2Outcome::Ignored("content_update_target_not_found"));
+        }
+        Some((space_id, msg_v2::ContentUpdateCheck::Unchanged { id })) => {
+            return Ok(InboundV2Outcome::ContentUnchanged {
+                space_id,
+                message_id: id,
+            });
+        }
+        Some((_, msg_v2::ContentUpdateCheck::Changed { .. })) => {}
+    }
+
+    let outcome = ch
+        .store()
+        .write(|w| -> ChannelResult<msg_v2::V2ContentUpdateOutcome> {
+            let Some(space) = spaces::find_as(
+                w,
+                ws,
+                conn,
+                ev.target.space_id.as_str(),
+                facts.platform.as_deref(),
+            )?
+            else {
+                return Ok(msg_v2::V2ContentUpdateOutcome::NotFound);
+            };
+            Ok(msg_v2::apply_content_update_prepared(
+                w, ws, conn, &space.id, &ev.target, &prepared,
+            )?)
+        })?;
+    Ok(match outcome {
+        msg_v2::V2ContentUpdateOutcome::Updated { id, space_id } => {
+            InboundV2Outcome::ContentUpdated {
+                space_id,
+                message_id: id,
+            }
+        }
+        msg_v2::V2ContentUpdateOutcome::Unchanged { id, space_id } => {
+            InboundV2Outcome::ContentUnchanged {
+                space_id,
+                message_id: id,
+            }
+        }
+        msg_v2::V2ContentUpdateOutcome::NotFound => {
+            InboundV2Outcome::Ignored("content_update_target_not_found")
+        }
     })
 }
 

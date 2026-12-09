@@ -501,14 +501,18 @@
 //! Every item in a batch is an `InboundEnvelope`:
 //! `{"event_id": "...", "cursor": "..."?, "occurred_at": <i64>, "time_precision_ms": <u32>, "received_at": <i64>, "payload": {"type": "...", "data": { ... }}}`.
 //!
-//! All 16 typed `InboundEvent` variants:
+//! All 17 typed `InboundEvent` variants:
 //!
 //! 1. **Message lifecycle**:
 //!    - `message_created`: new message with `locator` (carrying `space_id`), `thread_id?`,
 //!      `root_locator?`, `reply_to?`, `sender`, `actor_origin`, `content: MessageContent`,
 //!      `created_at`, `edited_at?`, `mentions_self`, `is_backfill`, `reactions?`, `deleted?`.
-//!    - `message_edited`: `target: MessageLocator`, `edited_at`, `revision?`, `editor?`,
-//!      `actor_origin`, `new_content: MessageContent`.
+//!    - `message_edited`: genuine author/publisher edit (`target: MessageLocator`, `edited_at`,
+//!      `revision?`, `editor?`, `actor_origin`, `new_content: MessageContent`).
+//!    - `message_content_updated`: non-edit content refresh such as interactive card updates or
+//!      streaming snapshots (`target: MessageLocator`, `updated_at`, `revision?`, `actor?`,
+//!      `actor_origin`, `new_content: MessageContent`); MUST NOT overwrite `edited_at`. Plugins
+//!      emitting this event enforce Hub compatibility via `plugin.json` `min_hub`.
 //!    - `message_deleted`: `target: MessageLocator`, `deleted_at`, `actor?`, `actor_origin`,
 //!      `reason` (`recalled_by_sender` | `removed_by_moderator` | `expired` | `unknown`).
 //!    - `reaction_changed`: `target: MessageLocator`, `actor`, `actor_origin`, `emoji: EmojiRef`,
