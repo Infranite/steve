@@ -134,6 +134,7 @@ CREATE TABLE proposal_settings (
     repetition_wake_threshold INTEGER NOT NULL DEFAULT 3
         CHECK (repetition_wake_threshold BETWEEN 2 AND 20),
     last_digest_sent_at INTEGER,
+    next_no INTEGER NOT NULL DEFAULT 1,
     revision INTEGER NOT NULL DEFAULT 1,
     updated_by TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL
@@ -147,6 +148,7 @@ CREATE TABLE proposal_audit_logs (
     action TEXT NOT NULL
         CHECK (action IN (
             'auto_ingested',
+            'recorded',
             'skipped_maintenance',
             'overflow_observing',
             'promoted_from_observing',

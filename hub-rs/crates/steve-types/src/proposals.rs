@@ -47,6 +47,35 @@ pub const OFFER_AUTO_PARK_STALE_MS: i64 = 24 * 60 * 60 * 1000;
 /// Completed subtasks threshold above which the parent item UI folds done rows quietly.
 pub const PARENT_SYNTHESIS_SUBTASK_DONE_FOLD_THRESHOLD: usize = 3;
 
+/// Maximum number of proposals allowed in a single batch or synthesis request.
+pub const MAX_PROPOSAL_BATCH_SIZE: usize = 100;
+/// Maximum character length of a proposal title.
+pub const MAX_PROPOSAL_TITLE_CHARS: usize = 300;
+/// Maximum character length of short labels/names/refs on a proposal.
+pub const MAX_PROPOSAL_SHORT_TEXT_CHARS: usize = 200;
+/// Maximum character length of long free-text proposal fields (quotes, context, conclusion).
+pub const MAX_PROPOSAL_LONG_TEXT_CHARS: usize = 8000;
+/// Maximum character length of dismiss/return/merge/filter reasons.
+pub const MAX_PROPOSAL_REASON_CHARS: usize = 1000;
+/// Maximum character length of `source_link` / external URLs.
+pub const MAX_PROPOSAL_LINK_CHARS: usize = 2048;
+/// Maximum number of tags attached to a single proposal.
+pub const MAX_PROPOSAL_TAGS: usize = 20;
+/// Maximum character length of a single tag string on a proposal.
+pub const MAX_PROPOSAL_TAG_CHARS: usize = 48;
+/// Maximum number of candidate options on a single proposal.
+pub const MAX_PROPOSAL_OPTIONS: usize = 10;
+/// Maximum number of pro/con bullets per candidate option.
+pub const MAX_PROPOSAL_OPTION_NOTES: usize = 10;
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 /// Lifecycle state of a proposal in the pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -317,6 +346,7 @@ impl ProposalWeeklyCapMode {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub enum ProposalAuditAction {
     AutoIngested,
+    Recorded,
     SkippedMaintenance,
     OverflowObserving,
     PromotedFromObserving,
@@ -337,6 +367,7 @@ impl ProposalAuditAction {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::AutoIngested => "auto_ingested",
+            Self::Recorded => "recorded",
             Self::SkippedMaintenance => "skipped_maintenance",
             Self::OverflowObserving => "overflow_observing",
             Self::PromotedFromObserving => "promoted_from_observing",
@@ -826,7 +857,7 @@ pub struct IngestProposalResponse {
 pub struct UpdateProposalRequest {
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub project_id: Option<Option<ProjectId>>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
@@ -836,15 +867,15 @@ pub struct UpdateProposalRequest {
     pub accept_suggested_tag: bool,
     #[serde(default)]
     pub wake_kind: Option<ProposalWakeKind>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub wake_at: Option<Option<i64>>,
     #[serde(default)]
     pub wake_lead_ms: Option<i64>,
-    #[serde(default)]
-    pub wake_condition_label: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub wake_condition_label: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub wake_target_ref: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub owner_party_id: Option<Option<PartyId>>,
     #[serde(default)]
     pub owner_name: Option<String>,
@@ -998,4 +1029,39 @@ pub struct ProposalWeeklyDigestView {
     pub newly_added: Vec<ProposalView>,
     pub trending_repeated: Vec<ProposalView>,
     pub stale_for_cleanup: Vec<ProposalView>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_proposal_request_distinguishes_omitted_null_and_present() {
+        let omitted: UpdateProposalRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.project_id, None);
+        assert_eq!(omitted.wake_at, None);
+        assert_eq!(omitted.wake_condition_label, None);
+        assert_eq!(omitted.wake_target_ref, None);
+        assert_eq!(omitted.owner_party_id, None);
+
+        let cleared: UpdateProposalRequest = serde_json::from_str(
+            r#"{"project_id":null,"wake_at":null,"wake_condition_label":null,"wake_target_ref":null,"owner_party_id":null}"#,
+        )
+        .unwrap();
+        assert_eq!(cleared.project_id, Some(None));
+        assert_eq!(cleared.wake_at, Some(None));
+        assert_eq!(cleared.wake_condition_label, Some(None));
+        assert_eq!(cleared.wake_target_ref, Some(None));
+        assert_eq!(cleared.owner_party_id, Some(None));
+
+        let set: UpdateProposalRequest = serde_json::from_str(
+            r#"{"project_id":"prj_1","wake_at":12345,"wake_condition_label":"soon","wake_target_ref":"ref_1","owner_party_id":"pty_1"}"#,
+        )
+        .unwrap();
+        assert_eq!(set.project_id, Some(Some(ProjectId::from("prj_1"))));
+        assert_eq!(set.wake_at, Some(Some(12345)));
+        assert_eq!(set.wake_condition_label, Some(Some("soon".to_owned())));
+        assert_eq!(set.wake_target_ref, Some(Some("ref_1".to_owned())));
+        assert_eq!(set.owner_party_id, Some(Some(PartyId::from("pty_1"))));
+    }
 }

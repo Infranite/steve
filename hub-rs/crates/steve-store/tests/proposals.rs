@@ -79,20 +79,30 @@ fn open_fixture() -> (tempfile::TempDir, Store) {
     store
         .fixture_write(|c| {
             c.execute(
-                "INSERT INTO workspaces (id, name, created) VALUES ('default', 'Default', 0)",
+                "INSERT INTO workspaces (id, name, created) VALUES
+                 ('default', 'Default', 0),
+                 ('other', 'Other', 0)",
                 [],
             )?;
             c.execute(
                 "INSERT INTO projects (id, workspace_id, name, kind, path, archived, device_id, created, updated) VALUES
                  ('proj-a', 'default', 'Alpha', 'git', '/tmp/a', 0, 'hub', 1, 1),
-                 ('proj-b', 'default', 'Beta', 'general', '/tmp/b', 0, 'hub', 1, 1)",
+                 ('proj-b', 'default', 'Beta', 'general', '/tmp/b', 0, 'hub', 1, 1),
+                 ('proj-other', 'other', 'Foreign', 'general', '/tmp/o', 0, 'hub', 1, 1)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO parties (id, workspace_id, type, name, created_by, created, updated) VALUES
+                 ('party-wang', 'default', 'person', 'Wang', 'system', 1, 1),
+                 ('party-other', 'other', 'person', 'Foreign', 'system', 1, 1)",
                 [],
             )?;
             c.execute(
                 "INSERT INTO items (id, workspace_id, no, title, phase, created, updated) VALUES
                  ('ST-10', 'default', 10, 'Existing item', 'active', 1, 1),
                  ('ST-11', 'default', 11, 'Parent synthesis', 'active', 1, 1),
-                 ('ST-12', 'default', 12, 'Single item', 'active', 1, 1)",
+                 ('ST-12', 'default', 12, 'Single item', 'active', 1, 1),
+                 ('OT-1', 'other', 1, 'Foreign item', 'active', 1, 1)",
                 [],
             )?;
             Ok(())
@@ -590,4 +600,269 @@ fn parent_synthesis_return_finish_drop_calendar_archive_and_external_links() {
         id: pb1.id,
         ws: "default".into(),
     }));
+}
+
+#[test]
+fn state_machine_null_clear_manual_cap_audit_over_50_and_cross_ws_guards() {
+    let (_dir, store) = open_fixture();
+    let now = 50_000_000_i64;
+
+    // Cross-workspace foreign keys are rejected with NotFound.
+    let mut bad_proj = base_req("Foreign project", ProposalSourceKind::Manual);
+    bad_proj.project_id = Some(ProjectId::from("proj-other"));
+    assert!(matches!(
+        store.write(|w| proposals::ingest_proposal(w, "default", "owner", &bad_proj, now)),
+        Err(StoreError::NotFound(_))
+    ));
+    let mut bad_party = base_req("Foreign party", ProposalSourceKind::Manual);
+    bad_party.proposer_party_id = Some(PartyId::from("party-other"));
+    assert!(matches!(
+        store.write(|w| proposals::ingest_proposal(w, "default", "owner", &bad_party, now)),
+        Err(StoreError::NotFound(_))
+    ));
+    let mut bad_item = base_req("Foreign item", ProposalSourceKind::Manual);
+    bad_item.related_item_id = Some(steve_types::ItemId::from("OT-1"));
+    assert!(matches!(
+        store.write(|w| proposals::ingest_proposal(w, "default", "owner", &bad_item, now)),
+        Err(StoreError::NotFound(_))
+    ));
+
+    // Set weekly auto cap to MIN (5); manual creates must NOT consume auto cap.
+    let (settings, settings_audit) = store
+        .write(|w| {
+            proposals::update_settings(
+                w,
+                "default",
+                "owner",
+                &UpdateProposalSettingsRequest {
+                    weekly_cap_mode: ProposalWeeklyCapMode::Limit,
+                    weekly_cap_limit: MIN_WEEKLY_AUTO_CAP,
+                    weekly_digest_enabled: true,
+                    auto_archive_days: None,
+                    repetition_wake_threshold: None,
+                    expected_revision: Some(0),
+                },
+                now,
+            )
+        })
+        .unwrap();
+    let settings_audit_id = settings_audit.unwrap().id;
+    for i in 0..8 {
+        let manual = base_req(&format!("Manual note {i}"), ProposalSourceKind::Manual);
+        let res = store
+            .write(|w| proposals::ingest_proposal(w, "default", "owner", &manual, now + i))
+            .unwrap();
+        assert_eq!(res.outcome, ProposalIngestOutcome::CreatedResting);
+        assert_eq!(res.audit.action, ProposalAuditAction::Recorded);
+    }
+    let after_manual = store
+        .read(|r| proposals::list_proposals(r, "default", now + 10))
+        .unwrap();
+    assert_eq!(after_manual.weekly_auto_used, 0);
+
+    // Insert 5 auto proposals -> all resting; 6th overflows to observing.
+    let mut auto_ids = Vec::new();
+    for i in 0..MIN_WEEKLY_AUTO_CAP {
+        let mut auto = base_req(&format!("Auto idea {i}"), ProposalSourceKind::SteveFound);
+        auto.is_auto = true;
+        auto.project_id = Some(ProjectId::from("proj-a"));
+        let res = store
+            .write(|w| proposals::ingest_proposal(w, "default", "steve", &auto, now + 20 + i))
+            .unwrap();
+        assert_eq!(res.outcome, ProposalIngestOutcome::CreatedResting);
+        assert_eq!(res.audit.action, ProposalAuditAction::AutoIngested);
+        auto_ids.push(res.proposal.unwrap().id);
+    }
+    let mut overflow = base_req("Auto overflow", ProposalSourceKind::SteveFound);
+    overflow.is_auto = true;
+    let ov_res = store
+        .write(|w| proposals::ingest_proposal(w, "default", "steve", &overflow, now + 30))
+        .unwrap();
+    assert_eq!(ov_res.outcome, ProposalIngestOutcome::CreatedObserving);
+
+    // P1-2: Clearing project_id / wake_at / wake_condition_label via Some(None), and wake_kind=None ignores stale wake_at.
+    let p_target = auto_ids[0].clone();
+    let with_stale_wake = store
+        .write(|w| {
+            proposals::update_proposal(
+                w,
+                "default",
+                p_target.as_str(),
+                &UpdateProposalRequest {
+                    wake_kind: Some(ProposalWakeKind::None),
+                    wake_at: Some(Some(now - 1000)),
+                    wake_condition_label: Some(Some("stale".into())),
+                    ..Default::default()
+                },
+                now + 31,
+            )
+        })
+        .unwrap();
+    assert!(
+        !with_stale_wake.attention_due,
+        "wake_kind=None must not wake from stale wake_at"
+    );
+    let cleared = store
+        .write(|w| {
+            proposals::update_proposal(
+                w,
+                "default",
+                p_target.as_str(),
+                &UpdateProposalRequest {
+                    project_id: Some(None),
+                    wake_at: Some(None),
+                    wake_condition_label: Some(None),
+                    ..Default::default()
+                },
+                now + 32,
+            )
+        })
+        .unwrap();
+    assert!(cleared.project_id.is_none());
+    assert!(cleared.wake_at.is_none());
+    assert_eq!(cleared.wake_condition_label, "");
+
+    // P1-1: duplicate IDs in validate_same_project_proposals rejected.
+    assert!(matches!(
+        store.read(|r| proposals::validate_same_project_proposals(
+            r,
+            "default",
+            &[auto_ids[1].clone(), auto_ids[1].clone()],
+            now + 33
+        )),
+        Err(StoreError::Rejected(_))
+    ));
+
+    // P1-3: State machine transition guards.
+    let p_start = auto_ids[1].clone();
+    let p_merge_src = auto_ids[2].clone();
+    let p_merge_dst = auto_ids[3].clone();
+    store
+        .write(|w| {
+            proposals::mark_started_single(
+                w,
+                "default",
+                "owner",
+                p_start.as_str(),
+                "ST-12",
+                ProposalStartedMode::Single,
+                now + 34,
+            )
+        })
+        .unwrap();
+    assert!(matches!(
+        store.write(|w| proposals::restore_proposal(
+            w,
+            "default",
+            "owner",
+            p_start.as_str(),
+            now + 35
+        )),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.write(|w| proposals::dismiss_proposal(
+            w,
+            "default",
+            "owner",
+            p_start.as_str(),
+            "nope",
+            now + 35
+        )),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.write(|w| proposals::snooze_proposal(w, "default", p_start.as_str(), None, now + 35)),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.write(|w| proposals::return_from_parent(
+            w,
+            "default",
+            "owner",
+            p_start.as_str(),
+            Some("ST-10"),
+            "wrong parent",
+            now + 35
+        )),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.write(|w| proposals::return_from_parent(
+            w,
+            "default",
+            "owner",
+            p_merge_dst.as_str(),
+            Some("ST-12"),
+            "not started",
+            now + 35
+        )),
+        Err(StoreError::Conflict(_))
+    ));
+    store
+        .write(|w| {
+            proposals::merge_into(
+                w,
+                "default",
+                "owner",
+                p_merge_src.as_str(),
+                p_merge_dst.as_str(),
+                "dup",
+                now + 36,
+            )
+        })
+        .unwrap();
+    // Re-merging already-merged row or merging dst back into merged src rejected.
+    assert!(matches!(
+        store.write(|w| proposals::merge_into(
+            w,
+            "default",
+            "owner",
+            p_merge_src.as_str(),
+            p_merge_dst.as_str(),
+            "again",
+            now + 37
+        )),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.write(|w| proposals::merge_into(
+            w,
+            "default",
+            "owner",
+            p_merge_dst.as_str(),
+            p_merge_src.as_str(),
+            "cycle",
+            now + 37
+        )),
+        Err(StoreError::Conflict(_))
+    ));
+
+    // P1-9 & P2-8: mark_digest_sent keeps revision/updated_by stable; RestoreSettings keeps last_digest_sent_at.
+    store
+        .write(|w| proposals::mark_digest_sent(w, "default", now + 40))
+        .unwrap();
+    let after_digest = store
+        .read(|r| proposals::get_settings(r, "default"))
+        .unwrap();
+    assert_eq!(after_digest.revision, settings.revision);
+    assert_eq!(after_digest.updated_by, "owner");
+    assert_eq!(after_digest.last_digest_sent_at, Some(now + 40));
+
+    // P1-4: Undo an audit entry older than the latest 50 audit entries.
+    for i in 0..55 {
+        let extra = base_req(&format!("Filler entry {i}"), ProposalSourceKind::Manual);
+        store
+            .write(|w| proposals::ingest_proposal(w, "default", "owner", &extra, now + 100 + i))
+            .unwrap();
+    }
+    let undone = store
+        .write(|w| proposals::undo_audit(w, "default", "owner", &settings_audit_id, now + 200))
+        .unwrap();
+    assert_eq!(undone.id, settings_audit_id);
+    assert!(undone.undone_at.is_some());
+    let after_undo = store
+        .read(|r| proposals::get_settings(r, "default"))
+        .unwrap();
+    assert_eq!(after_undo.last_digest_sent_at, Some(now + 40));
 }

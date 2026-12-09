@@ -4,4 +4,4 @@
 /**
  * Action recorded in `proposal_audit_logs` for automatic decisions and undoable changes.
  */
-export type ProposalAuditAction = "auto_ingested" | "skipped_maintenance" | "overflow_observing" | "promoted_from_observing" | "auto_archived" | "merged_occurrence" | "woken" | "started" | "parent_synthesized" | "returned_from_parent" | "dismissed" | "restored" | "batch_cleanup" | "settings_updated" | "external_synced";
+export type ProposalAuditAction = "auto_ingested" | "recorded" | "skipped_maintenance" | "overflow_observing" | "promoted_from_observing" | "auto_archived" | "merged_occurrence" | "woken" | "started" | "parent_synthesized" | "returned_from_parent" | "dismissed" | "restored" | "batch_cleanup" | "settings_updated" | "external_synced";

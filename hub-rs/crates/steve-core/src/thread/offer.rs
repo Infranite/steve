@@ -1660,7 +1660,7 @@ impl Core {
                             title,
                             source_kind: ProposalSourceKind::ChatOffer,
                             source_quote: quote.clone(),
-                            source_link: format!("#/thread/{origin}"),
+                            source_link: "#/".to_owned(),
                             source_thread_key: (!space.is_empty())
                                 .then(|| format!("chat:{ws}:{space}")),
                             source_external_ref: Some(format!("offer:{msg_id}:{offer_id}")),

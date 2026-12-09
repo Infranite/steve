@@ -35,7 +35,25 @@ struct Env {
 impl Env {
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
         let (status, _, text) =
-            send_req_with_body(&self.app, Some(&self.cookie), method, path, body).await;
+            send_req_with_body(&self.app, Some(&self.cookie), None, method, path, body).await;
+        let parsed = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        (status, parsed)
+    }
+
+    async fn call_as(
+        &self,
+        cookie: &str,
+        ws: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut cookie_hdr = cookie.to_owned();
+        if let Some(ws) = ws {
+            cookie_hdr.push_str(&format!("; steve_ws={ws}"));
+        }
+        let (status, _, text) =
+            send_req_with_body(&self.app, Some(&cookie_hdr), ws, method, path, body).await;
         let parsed = serde_json::from_str(&text).unwrap_or(Value::String(text));
         (status, parsed)
     }
@@ -44,6 +62,7 @@ impl Env {
 async fn send_req_with_body(
     app: &axum::Router,
     cookie: Option<&str>,
+    ws_hdr: Option<&str>,
     method: &str,
     path: &str,
     body: Option<Value>,
@@ -54,6 +73,9 @@ async fn send_req_with_body(
         .header(header::HOST, "127.0.0.1:18802");
     if let Some(c) = cookie {
         b = b.header(header::COOKIE, c);
+    }
+    if let Some(ws) = ws_hdr {
+        b = b.header("x-steve-ws", ws);
     }
     let req_body = match body {
         Some(v) => {
@@ -129,7 +151,8 @@ async fn start_hub() -> Env {
         }
     }
     let app = steve_hub::app::app(st, w.auth, w.mcp, w.module_routes, w.root_routes);
-    let (status, headers, body) = send_req_with_body(&app, None, "GET", "/auth/dev", None).await;
+    let (status, headers, body) =
+        send_req_with_body(&app, None, None, "GET", "/auth/dev", None).await;
     assert!(
         status == 200 || status == 302 || status == 303,
         "dev login failed: {status} {body}"
@@ -820,5 +843,318 @@ async fn proposal_parent_synthesis_return_finish_and_drop_lifecycle() {
 
     // Sanity check StoreError conversion remains unused-free across test assertions.
     let _ = std::marker::PhantomData::<StoreError>;
+    e.jobs.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proposal_pool_security_boundaries_null_clear_and_validation() {
+    let e = start_hub().await;
+
+    // Seed a second workspace isolated from `default`.
+    let (s, ws_other) = e
+        .call(
+            "POST",
+            "/api/workspaces",
+            Some(json!({ "name": "Other WS" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{ws_other}");
+    let ws_other_id = ws_other["id"].as_str().unwrap().to_owned();
+
+    // Seed project & party in `default`.
+    let proj_default = e
+        .store
+        .projects()
+        .create(
+            "default",
+            &NewProject {
+                name: "Default Project".into(),
+                kind: "general".into(),
+                path: "/tmp/prop-sec-default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let party_default = e
+        .store
+        .write(|w| {
+            Contacts(w).create(
+                "default",
+                &NewParty {
+                    kind: "person".into(),
+                    name: "Dana".into(),
+                    ..Default::default()
+                },
+                "owner",
+            )
+        })
+        .unwrap();
+
+    // Seed a non-owner member in `default`.
+    let member_token = "tok_member_proposals_r2";
+    let _member_id = steve_store::testkit::hub::api::seed_member_session(
+        &e.store,
+        "sub_member_prop",
+        "Member Bob",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    // Owner updates settings & adds filter rule so there is an undoable settings audit and rule.
+    let (s, _) = e
+        .call(
+            "PUT",
+            "/api/proposals/settings",
+            Some(json!({
+                "weekly_cap_mode": "limit",
+                "weekly_cap_limit": 10,
+                "weekly_digest_enabled": true
+            })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (s, audits) = e.call("GET", "/api/proposals/audit?limit=10", None).await;
+    assert_eq!(s, 200);
+    let settings_audit_id = audits["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["undo_kind"] == "restore_settings")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (s, rule) = e
+        .call(
+            "POST",
+            "/api/proposals/filter-rules",
+            Some(json!({
+                "rule_kind": "exclude_maintenance_review",
+                "target_value": "",
+                "reason": "skip chores"
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{rule}");
+    let rule_id = rule["id"].as_str().unwrap().to_owned();
+
+    // Non-owner gets 403 on settings update, filter-rule create/delete, and RestoreSettings undo.
+    let (s, _) = e
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "PUT",
+            "/api/proposals/settings",
+            Some(json!({
+                "weekly_cap_mode": "unlimited",
+                "weekly_cap_limit": 35,
+                "weekly_digest_enabled": false
+            })),
+        )
+        .await;
+    assert_eq!(s, 403);
+    let (s, _) = e
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "POST",
+            "/api/proposals/filter-rules",
+            Some(json!({
+                "rule_kind": "exclude_source_kind",
+                "target_value": "mail",
+                "reason": "nope"
+            })),
+        )
+        .await;
+    assert_eq!(s, 403);
+    let (s, _) = e
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "DELETE",
+            &format!("/api/proposals/filter-rules/{rule_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 403);
+    let (s, _) = e
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "POST",
+            &format!("/api/proposals/audit/{settings_audit_id}/undo"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 403);
+
+    // Unsafe source_link & oversized title return 400.
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/proposals",
+            Some(json!({
+                "title": "Bad link",
+                "source_kind": "manual",
+                "source_link": "javascript:alert(1)"
+            })),
+        )
+        .await;
+    assert_eq!(s, 400);
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/proposals",
+            Some(json!({
+                "title": "x".repeat(400),
+                "source_kind": "manual"
+            })),
+        )
+        .await;
+    assert_eq!(s, 400);
+
+    // Contradictory {take: true, park: true} on offer returns 400.
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread/msg_dummy/offer",
+            Some(json!({ "take": true, "park": true })),
+        )
+        .await;
+    assert_eq!(s, 400);
+
+    // Create proposal in `default` with project & wake fields, then PATCH with explicit JSON null.
+    let (s, created) = e
+        .call(
+            "POST",
+            "/api/proposals",
+            Some(json!({
+                "title": "Nullable fields proposal",
+                "source_kind": "manual",
+                "project_id": proj_default.id,
+                "proposer_party_id": party_default.id,
+                "wake_kind": "date",
+                "wake_at": 1_900_000_000_000_i64,
+                "wake_condition_label": "next quarter"
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{created}");
+    assert_eq!(created["audit"]["action"], "recorded");
+    let pid = created["proposal"]["id"].as_str().unwrap().to_owned();
+
+    let (s, patched) = e
+        .call(
+            "PATCH",
+            &format!("/api/proposals/{pid}"),
+            Some(json!({
+                "project_id": null,
+                "wake_kind": "none",
+                "wake_at": null,
+                "wake_condition_label": null
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{patched}");
+    assert!(patched["project_id"].is_null());
+    assert!(patched["wake_at"].is_null());
+    assert_eq!(patched["wake_condition_label"], "");
+
+    // Duplicate proposal_ids in synthesize rejected with 400.
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/proposals/synthesize",
+            Some(json!({ "proposal_ids": [pid, pid], "title": "Dup" })),
+        )
+        .await;
+    assert_eq!(s, 400);
+
+    // Cross-workspace requests return 404 (never leak or mutate `default` data).
+    let (s, _) = e
+        .call_as(
+            &e.cookie,
+            Some(&ws_other_id),
+            "GET",
+            &format!("/api/proposals/{pid}"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 404);
+    let (s, _) = e
+        .call_as(
+            &e.cookie,
+            Some(&ws_other_id),
+            "PATCH",
+            &format!("/api/proposals/{pid}"),
+            Some(json!({ "title": "Hijack" })),
+        )
+        .await;
+    assert_eq!(s, 404);
+    let (s, _) = e
+        .call_as(
+            &e.cookie,
+            Some(&ws_other_id),
+            "POST",
+            &format!("/api/proposals/{pid}/start"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(s, 404);
+    let (s, _) = e
+        .call_as(
+            &e.cookie,
+            Some(&ws_other_id),
+            "GET",
+            &format!("/api/parties/{}/proposals", party_default.id),
+            None,
+        )
+        .await;
+    assert_eq!(s, 404);
+    let (s, _) = e
+        .call_as(
+            &e.cookie,
+            Some(&ws_other_id),
+            "POST",
+            "/api/proposals",
+            Some(json!({
+                "title": "Cross-ws project ref",
+                "source_kind": "manual",
+                "project_id": proj_default.id
+            })),
+        )
+        .await;
+    assert_eq!(s, 404);
+
+    // Start twice -> second returns 409 without spawning a second item.
+    let (s, first_start) = e
+        .call(
+            "POST",
+            &format!("/api/proposals/{pid}/start"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(s, 200, "{first_start}");
+    let (s, second_start) = e
+        .call(
+            "POST",
+            &format!("/api/proposals/{pid}/start"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(s, 409, "{second_start}");
+
+    // Dismissing an already-started proposal returns 409.
+    let (s, _) = e
+        .call(
+            "POST",
+            &format!("/api/proposals/{pid}/dismiss"),
+            Some(json!({ "reason": "cannot dismiss started" })),
+        )
+        .await;
+    assert_eq!(s, 409);
+
     e.jobs.stop().await;
 }

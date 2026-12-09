@@ -164,9 +164,11 @@ export function ProposalsSettingsPane() {
     void persistSettings()
   }
 
+  const ruleTargetRequired = ruleKind !== "exclude_maintenance_review"
+
   const handleAddRule = async () => {
     const target = ruleTarget.trim()
-    if (!target) return
+    if (ruleTargetRequired && !target) return
     setRuleBusy(true)
     try {
       await proposalsApi.addFilterRule({
@@ -394,7 +396,7 @@ export function ProposalsSettingsPane() {
             <Button
               size="sm"
               variant="outline"
-              disabled={ruleBusy || !ruleTarget.trim()}
+              disabled={ruleBusy || (ruleTargetRequired && !ruleTarget.trim())}
               onClick={() => void handleAddRule()}
             >
               {t("proposals:settings.ruleAdd")}

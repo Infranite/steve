@@ -67,6 +67,7 @@ export default {
     acceptTag: "采用",
     ignoreTag: "不用",
     startedLink: "已转为 {{target}}",
+    startedTodo: "已转为我的待办",
   },
   capability: {
     can_do: "Steve 可直接做",
@@ -140,6 +141,7 @@ export default {
     optionCons: "代价：{{list}}",
     openSource: "查看原出处",
     openItem: "打开关联事项",
+    openTodo: "查看我的待办",
     startAction: "开工",
     startTodoAction: "转入我的待办",
     mergeAction: "合并到…",
@@ -178,6 +180,7 @@ export default {
     actorSteve: "Steve",
     action: {
       auto_ingested: "自动收入提议池",
+      recorded: "收入提议池",
       skipped_maintenance: "维护类已跳过（不进池）",
       overflow_observing: "超出本周上限，转入观察中",
       promoted_from_observing: "从观察中手动拉入提议池",

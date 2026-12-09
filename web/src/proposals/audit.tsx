@@ -7,10 +7,19 @@ import { useT } from "@/i18n"
 import { ago } from "@/i18n/format"
 import { st, toast, useShellSelector } from "@/store"
 import { Empty, go, Loading, Page, Panel, Row } from "@/ui"
-import { auditActionLabel, safeHref, sourceLabel, type Translate } from "./shared"
+import { auditActionLabel, externalLinkProps, ruleKindLabel, safeHref, sourceLabel, type Translate } from "./shared"
 
 const PROPOSAL_EVENTS = ["proposal"] as const
 const CAP_DIFF_RE = /^(unlimited(?::\d+)?|limit:(\d+))\s*(?:→|->)\s*(unlimited(?::\d+)?|limit:(\d+))$/
+const INACTIVE_DAYS_RE = /^inactive_days_\d+$/
+const OCCURRENCES_RE = /^occurrences=\d+$/
+const FILTER_RULE_KINDS = new Set([
+  "exclude_source_kind",
+  "exclude_project",
+  "exclude_proposer",
+  "exclude_maintenance_review",
+  "auto_archive_tag",
+])
 const INTERNAL_AUDIT_REASON_CODES = new Set([
   "recorded_in_pool",
   "auto_ingested",
@@ -22,7 +31,40 @@ const INTERNAL_AUDIT_REASON_CODES = new Set([
   "structured_parent_synthesis",
   "parent_or_linked_item_dropped",
   "undo_settings_update",
+  "maintenance_change",
+  "repetition_threshold_reached",
+  "batch_cleanup",
+  "owner_parked",
+  "flow_propose",
+  "single",
+  "parent_synthesis",
+  "owner_todo",
+  "person_reply",
+  "doc_change",
+  "item_done",
+  "date",
+  "calendar_day",
+  "mention_again",
 ])
+
+function formatAuditToken(raw: string, t: Translate): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ""
+  if (
+    INTERNAL_AUDIT_REASON_CODES.has(trimmed)
+    || INACTIVE_DAYS_RE.test(trimmed)
+    || OCCURRENCES_RE.test(trimmed)
+  ) {
+    return ""
+  }
+  if (FILTER_RULE_KINDS.has(trimmed)) {
+    return ruleKindLabel(trimmed, t)
+  }
+  if (trimmed.startsWith("td_")) {
+    return t("proposals:row.startedTodo")
+  }
+  return trimmed
+}
 
 function formatCapToken(token: string, digits: string | undefined, t: Translate): string {
   if (token === "unlimited" || token.startsWith("unlimited:")) {
@@ -103,9 +145,9 @@ export function ProposalAuditViewPage() {
             const title = log.action === "settings_updated" && log.title === "settings"
               ? t("proposals:audit.settingsTitle")
               : (log.title || auditActionLabel(log.action, t))
-            const summaryText = (log.summary || "").trim()
-            const reasonText = (log.reason || "").trim()
-            const rawDetail = summaryText || (INTERNAL_AUDIT_REASON_CODES.has(reasonText) ? "" : reasonText)
+            const summaryText = formatAuditToken(log.summary || "", t)
+            const reasonText = formatAuditToken(log.reason || "", t)
+            const rawDetail = summaryText || reasonText
             const detailLine = !rawDetail
               ? ""
               : log.action === "settings_updated"
@@ -131,7 +173,12 @@ export function ProposalAuditViewPage() {
                     )}
                     {href && (
                       <span>
-                        <a href={href} className="text-blue hover:underline">
+                        <a
+                          href={href}
+                          {...externalLinkProps(href)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="relative z-10 text-blue hover:underline"
+                        >
                           {t("proposals:drawer.openSource")}
                         </a>
                       </span>

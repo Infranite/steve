@@ -664,6 +664,17 @@ CREATE TABLE goal_pending_ticks (
 );
 CREATE INDEX goal_pending_ticks_due ON goal_pending_ticks(fire_at);
 
+CREATE TABLE chan_messages (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    space_id TEXT NOT NULL,
+    direction TEXT NOT NULL DEFAULT 'in',
+    sender_account_id TEXT,
+    sender_party_id TEXT,
+    status TEXT NOT NULL DEFAULT 'received',
+    created BIGINT NOT NULL
+);
+
 CREATE TABLE proposals (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -798,6 +809,7 @@ CREATE TABLE proposal_settings (
     repetition_wake_threshold BIGINT NOT NULL DEFAULT 3
         CHECK (repetition_wake_threshold BETWEEN 2 AND 20),
     last_digest_sent_at BIGINT,
+    next_no BIGINT NOT NULL DEFAULT 1,
     revision BIGINT NOT NULL DEFAULT 1,
     updated_by TEXT NOT NULL DEFAULT '',
     updated_at BIGINT NOT NULL
@@ -811,6 +823,7 @@ CREATE TABLE proposal_audit_logs (
     action TEXT NOT NULL
         CHECK (action IN (
             'auto_ingested',
+            'recorded',
             'skipped_maintenance',
             'overflow_observing',
             'promoted_from_observing',

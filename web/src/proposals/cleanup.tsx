@@ -28,7 +28,7 @@ export function ProposalCleanupViewPage() {
   const candidates: ProposalView[] = useMemo(() => {
     const resting = q.data?.resting ?? []
     const threshold = q.data?.stale_cleanup_hint?.threshold_days ?? STALE_CLEANUP_PROMPT_DAYS
-    const stale = resting.filter((p) => proposalAgeDays(p.created_at) >= threshold)
+    const stale = resting.filter((p) => proposalAgeDays(p.last_mentioned_at) >= threshold)
     return stale.length > 0 ? stale : resting
   }, [q.data])
 

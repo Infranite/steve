@@ -7,4 +7,4 @@ import type { ProposalWakeKind } from "./ProposalWakeKind";
 /**
  * Mutable fields patchable from the Proposal Detail Drawer (`PATCH /api/proposals/{id}`).
  */
-export type UpdateProposalRequest = { title: string | null, project_id: ProjectId | null | null, tags: Array<string> | null, clear_suggested_tag: boolean, accept_suggested_tag: boolean, wake_kind: ProposalWakeKind | null, wake_at: number | null | null, wake_lead_ms: number | null, wake_condition_label: string | null, wake_target_ref: string | null | null, owner_party_id: PartyId | null | null, owner_name: string | null, why_parked: string | null, };
+export type UpdateProposalRequest = { title: string | null, project_id: ProjectId | null | null, tags: Array<string> | null, clear_suggested_tag: boolean, accept_suggested_tag: boolean, wake_kind: ProposalWakeKind | null, wake_at: number | null | null, wake_lead_ms: number | null, wake_condition_label: string | null | null, wake_target_ref: string | null | null, owner_party_id: PartyId | null | null, owner_name: string | null, why_parked: string | null, };

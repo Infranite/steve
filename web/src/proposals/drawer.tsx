@@ -13,7 +13,7 @@ import { useT } from "@/i18n"
 import { ago, date } from "@/i18n/format"
 import { toast } from "@/store"
 import { Empty, go, Loading, Tags } from "@/ui"
-import { capabilityLabel, formatProposalAge, safeHref, sourceLabel, statusLabel, wakeLabel } from "./shared"
+import { capabilityLabel, externalLinkProps, formatProposalAge, isOwnerTodoTarget, safeHref, sourceLabel, statusLabel, wakeLabel } from "./shared"
 
 const WAKE_KINDS: ProposalWakeKind[] = [
   "none",
@@ -214,7 +214,7 @@ export function ProposalDetailDrawer({
                       <div>
                         <a
                           href={sourceUrl}
-                          {...(sourceUrl.startsWith("http") ? { target: "_blank", rel: "noopener noreferrer" } : {})}
+                          {...externalLinkProps(sourceUrl)}
                           className="inline-flex items-center gap-1 type-footnote text-blue hover:underline"
                         >
                           <span>{t("proposals:drawer.openSource")}</span>
@@ -361,11 +361,16 @@ export function ProposalDetailDrawer({
                         variant="outline"
                         onClick={() => {
                           onClose()
-                          go(`#/items/${p.started_item_id}`)
+                          if (isOwnerTodoTarget(p)) go("#/todos")
+                          else go(`#/items/${p.started_item_id}`)
                         }}
                       >
                         <ArrowUpRightIcon className="size-3.5" />
-                        <span>{t("proposals:drawer.openItem")} · {p.started_item_id}</span>
+                        <span>
+                          {isOwnerTodoTarget(p)
+                            ? t("proposals:drawer.openTodo")
+                            : `${t("proposals:drawer.openItem")} · ${p.started_item_id}`}
+                        </span>
                       </Button>
                     </div>
                   )}
@@ -426,7 +431,11 @@ export function ProposalDetailDrawer({
                             {mention.source_quote && <p className="mt-1 text-foreground">{mention.source_quote}</p>}
                             {mention.note && <p className="mt-0.5 text-muted-foreground">{mention.note}</p>}
                             {mentionHref && (
-                              <a href={mentionHref} className="mt-1 inline-flex items-center gap-1 text-blue hover:underline">
+                              <a
+                                href={mentionHref}
+                                {...externalLinkProps(mentionHref)}
+                                className="mt-1 inline-flex items-center gap-1 text-blue hover:underline"
+                              >
                                 <span>{t("proposals:drawer.openSource")}</span>
                               </a>
                             )}

@@ -1,7 +1,8 @@
 //! HTTP endpoints for the Proposal Pool (`/api/proposals*`, `/api/items/{id}/proposals`,
 //! `/api/items/{id}/annotations/park`, `/api/parties/{id}/proposals`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use axum::extract::{Path, Query, State};
@@ -14,10 +15,14 @@ use steve_store::proposals as proposal_repo;
 use steve_types::{
     BatchAssignProjectRequest, BatchCleanupAction, BatchCleanupProposalsRequest,
     ChooseProposalOptionRequest, CreateProposalFilterRuleRequest, CreateProposalRequest,
-    DismissProposalRequest, ItemId, MergeProposalRequest, ProjectId, ProposalCleanupActionKind,
-    ProposalProjectAssignMode, ProposalSourceKind, ProposalStartedMode, ProposalView,
-    ReturnProposalRequest, SnoozeProposalRequest, StartProposalRequest, StartProposalsResponse,
-    SynthesizeProposalsRequest, UpdateProposalRequest, UpdateProposalSettingsRequest,
+    DismissProposalRequest, ItemId, MAX_PROPOSAL_BATCH_SIZE, MAX_PROPOSAL_LINK_CHARS,
+    MAX_PROPOSAL_LONG_TEXT_CHARS, MAX_PROPOSAL_OPTION_NOTES, MAX_PROPOSAL_OPTIONS,
+    MAX_PROPOSAL_REASON_CHARS, MAX_PROPOSAL_SHORT_TEXT_CHARS, MAX_PROPOSAL_TAG_CHARS,
+    MAX_PROPOSAL_TAGS, MAX_PROPOSAL_TITLE_CHARS, MergeProposalRequest, ProjectId,
+    ProposalCleanupActionKind, ProposalProjectAssignMode, ProposalSourceKind, ProposalStartedMode,
+    ProposalStatus, ProposalView, ReturnProposalRequest, SnoozeProposalRequest,
+    StartProposalRequest, StartProposalsResponse, SynthesizeProposalsRequest,
+    UpdateProposalRequest, UpdateProposalSettingsRequest,
 };
 
 use super::misc::now_ms;
@@ -118,6 +123,256 @@ fn record_api(endpoint: &'static str, ok_flag: bool, started: Instant) {
         "outcome" => outcome
     )
     .record(started.elapsed().as_secs_f64());
+}
+
+struct ApiTimer {
+    endpoint: &'static str,
+    started: Instant,
+    ok: bool,
+}
+
+impl ApiTimer {
+    fn new(endpoint: &'static str) -> Self {
+        Self {
+            endpoint,
+            started: Instant::now(),
+            ok: false,
+        }
+    }
+
+    fn succeed(&mut self) {
+        self.ok = true;
+    }
+}
+
+impl Drop for ApiTimer {
+    fn drop(&mut self) {
+        record_api(self.endpoint, self.ok, self.started);
+    }
+}
+
+static IN_FLIGHT_STARTS: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+
+struct ProposalStartGuard {
+    keys: Vec<(String, String)>,
+}
+
+impl ProposalStartGuard {
+    fn acquire(ws: &str, ids: &[&str]) -> Result<Self, ApiError> {
+        let mut sorted: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+        sorted.sort();
+        sorted.dedup();
+        let set = IN_FLIGHT_STARTS.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &sorted {
+            let key = (ws.to_owned(), id.clone());
+            if guard.contains(&key) {
+                return Err(ApiError::Json(409, "proposal_start_in_progress".to_owned()));
+            }
+        }
+        let mut acquired = Vec::with_capacity(sorted.len());
+        for id in sorted {
+            let key = (ws.to_owned(), id);
+            guard.insert(key.clone());
+            acquired.push(key);
+        }
+        Ok(Self { keys: acquired })
+    }
+}
+
+impl Drop for ProposalStartGuard {
+    fn drop(&mut self) {
+        if let Some(set) = IN_FLIGHT_STARTS.get() {
+            let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+            for key in &self.keys {
+                guard.remove(key);
+            }
+        }
+    }
+}
+
+fn within_chars(s: &str, max_chars: usize) -> bool {
+    s.chars().count() <= max_chars
+}
+
+pub(crate) fn validate_reason_bound(reason: &str) -> Result<(), &'static str> {
+    if !within_chars(reason.trim(), MAX_PROPOSAL_REASON_CHARS) {
+        return Err("reason exceeds maximum length");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_create_proposal(req: &CreateProposalRequest) -> Result<(), Vec<String>> {
+    let mut bad = Vec::new();
+    let title = req.title.trim();
+    if title.is_empty() || !within_chars(title, MAX_PROPOSAL_TITLE_CHARS) {
+        bad.push("title".into());
+    }
+    if !is_safe_proposal_link(&req.source_link) {
+        bad.push("source_link".into());
+    }
+    if !within_chars(&req.source_quote, MAX_PROPOSAL_LONG_TEXT_CHARS) {
+        bad.push("source_quote".into());
+    }
+    if req
+        .source_thread_key
+        .as_deref()
+        .is_some_and(|s| !within_chars(s, MAX_PROPOSAL_SHORT_TEXT_CHARS))
+    {
+        bad.push("source_thread_key".into());
+    }
+    if req
+        .source_external_ref
+        .as_deref()
+        .is_some_and(|s| !within_chars(s, MAX_PROPOSAL_SHORT_TEXT_CHARS))
+    {
+        bad.push("source_external_ref".into());
+    }
+    if req.tags.len() > MAX_PROPOSAL_TAGS
+        || req
+            .tags
+            .iter()
+            .any(|t| !within_chars(t.trim(), MAX_PROPOSAL_TAG_CHARS))
+    {
+        bad.push("tags".into());
+    }
+    if req
+        .suggested_tag
+        .as_deref()
+        .is_some_and(|s| !within_chars(s.trim(), MAX_PROPOSAL_TAG_CHARS))
+    {
+        bad.push("suggested_tag".into());
+    }
+    if !within_chars(&req.proposer_name, MAX_PROPOSAL_SHORT_TEXT_CHARS) {
+        bad.push("proposer_name".into());
+    }
+    if !within_chars(&req.beneficiary_name, MAX_PROPOSAL_SHORT_TEXT_CHARS) {
+        bad.push("beneficiary_name".into());
+    }
+    if !within_chars(&req.owner_name, MAX_PROPOSAL_SHORT_TEXT_CHARS) {
+        bad.push("owner_name".into());
+    }
+    if !within_chars(&req.conclusion, MAX_PROPOSAL_LONG_TEXT_CHARS) {
+        bad.push("conclusion".into());
+    }
+    if !within_chars(&req.known_context, MAX_PROPOSAL_LONG_TEXT_CHARS) {
+        bad.push("known_context".into());
+    }
+    if !within_chars(&req.recommendation, MAX_PROPOSAL_LONG_TEXT_CHARS) {
+        bad.push("recommendation".into());
+    }
+    if !within_chars(&req.why_parked, MAX_PROPOSAL_REASON_CHARS) {
+        bad.push("why_parked".into());
+    }
+    if !within_chars(&req.capability_hint, MAX_PROPOSAL_SHORT_TEXT_CHARS) {
+        bad.push("capability_hint".into());
+    }
+    if req
+        .capability_connect_target
+        .as_deref()
+        .is_some_and(|s| !within_chars(s, MAX_PROPOSAL_SHORT_TEXT_CHARS))
+    {
+        bad.push("capability_connect_target".into());
+    }
+    if !within_chars(&req.wake_condition_label, MAX_PROPOSAL_SHORT_TEXT_CHARS) {
+        bad.push("wake_condition_label".into());
+    }
+    if req
+        .wake_target_ref
+        .as_deref()
+        .is_some_and(|s| !within_chars(s, MAX_PROPOSAL_SHORT_TEXT_CHARS))
+    {
+        bad.push("wake_target_ref".into());
+    }
+    if !within_chars(&req.link_reason, MAX_PROPOSAL_REASON_CHARS) {
+        bad.push("link_reason".into());
+    }
+    if !within_chars(&req.maintenance_reason, MAX_PROPOSAL_REASON_CHARS) {
+        bad.push("maintenance_reason".into());
+    }
+    if req.options.len() > MAX_PROPOSAL_OPTIONS
+        || req.options.iter().any(|o| {
+            !within_chars(&o.id, MAX_PROPOSAL_SHORT_TEXT_CHARS)
+                || !within_chars(&o.title, MAX_PROPOSAL_TITLE_CHARS)
+                || !within_chars(&o.summary, MAX_PROPOSAL_LONG_TEXT_CHARS)
+                || o.pros.len() > MAX_PROPOSAL_OPTION_NOTES
+                || o.cons.len() > MAX_PROPOSAL_OPTION_NOTES
+                || o.pros
+                    .iter()
+                    .any(|p| !within_chars(p, MAX_PROPOSAL_SHORT_TEXT_CHARS))
+                || o.cons
+                    .iter()
+                    .any(|c| !within_chars(c, MAX_PROPOSAL_SHORT_TEXT_CHARS))
+        })
+    {
+        bad.push("options".into());
+    }
+    if bad.is_empty() { Ok(()) } else { Err(bad) }
+}
+
+fn validate_update_proposal(req: &UpdateProposalRequest) -> Result<(), Vec<String>> {
+    let mut bad = Vec::new();
+    if let Some(ref title) = req.title {
+        let t = title.trim();
+        if t.is_empty() || !within_chars(t, MAX_PROPOSAL_TITLE_CHARS) {
+            bad.push("title".into());
+        }
+    }
+    if let Some(ref tags) = req.tags
+        && (tags.len() > MAX_PROPOSAL_TAGS
+            || tags
+                .iter()
+                .any(|t| !within_chars(t.trim(), MAX_PROPOSAL_TAG_CHARS)))
+    {
+        bad.push("tags".into());
+    }
+    if let Some(Some(ref label)) = req.wake_condition_label
+        && !within_chars(label, MAX_PROPOSAL_SHORT_TEXT_CHARS)
+    {
+        bad.push("wake_condition_label".into());
+    }
+    if let Some(Some(ref target)) = req.wake_target_ref
+        && !within_chars(target, MAX_PROPOSAL_SHORT_TEXT_CHARS)
+    {
+        bad.push("wake_target_ref".into());
+    }
+    if let Some(ref owner) = req.owner_name
+        && !within_chars(owner, MAX_PROPOSAL_SHORT_TEXT_CHARS)
+    {
+        bad.push("owner_name".into());
+    }
+    if let Some(ref why) = req.why_parked
+        && !within_chars(why, MAX_PROPOSAL_REASON_CHARS)
+    {
+        bad.push("why_parked".into());
+    }
+    if bad.is_empty() { Ok(()) } else { Err(bad) }
+}
+
+fn ensure_owner_in_tx(
+    w: &mut steve_store::W<'_>,
+    ws: &str,
+    actor: &str,
+    owner_only_msg: &str,
+) -> steve_store::Result<Result<(), ApiError>> {
+    if !steve_core::models::is_workspace_owner(w, ws, actor)? {
+        metrics::counter!(
+            "steve_security_refusals_total",
+            "boundary" => "workspace_settings",
+            "reason" => "workspace_owner_required"
+        )
+        .increment(1);
+        return Ok(Err(ApiError::Json(403, owner_only_msg.to_owned())));
+    }
+    Ok(Ok(()))
+}
+
+fn caller_display_name(c: &Ctx) -> String {
+    [str_of(&c.user, "name"), str_of(&c.user, "login")]
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .find(|s| !s.is_empty() && !s.starts_with("usr_"))
+        .unwrap_or_default()
 }
 
 fn serialize_ok<T: serde::Serialize>(val: &T) -> ApiResult {
@@ -238,18 +493,16 @@ async fn list(
     Extension(c): Extension<Ctx>,
     Query(params): Query<ListParams>,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("list");
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let mut payload = tokio::task::spawn_blocking(move || {
         raw_store.read(|r| proposal_repo::list_proposals(r, &ws, now))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("list", res.is_ok(), started);
-    let mut payload = res?;
+    .map_err(map_store_err)?;
     if let Some(q) = params.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let q_lower = q.to_lowercase();
         payload.attention.retain(|p| matches_query(p, &q_lower));
@@ -259,25 +512,46 @@ async fn list(
             .started_or_closed
             .retain(|p| matches_query(p, &q_lower));
     }
-    serialize_ok(&payload)
+    let out = serialize_ok(&payload)?;
+    timer.succeed();
+    Ok(out)
 }
 
 /// Allows empty strings, in-app hash/root-relative paths (rejecting protocol-relative `//`),
-/// and `http:` / `https:` URLs without ASCII control characters, spaces, or backslashes.
+/// and `http:` / `https:` URLs with a non-empty host, capped at `MAX_PROPOSAL_LINK_CHARS`,
+/// rejecting whitespace, Unicode/ASCII control characters, and backslashes.
 pub(crate) fn is_safe_proposal_link(raw: &str) -> bool {
     let s = raw.trim();
     if s.is_empty() {
         return true;
     }
-    if s.bytes().any(|b| b <= b' ' || b == b'\\' || b == 0x7f) {
+    if s.chars().count() > MAX_PROPOSAL_LINK_CHARS {
         return false;
     }
-    s.starts_with("#/")
-        || (s.starts_with('/') && !s.starts_with("//"))
-        || s.get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-        || s.get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    if s.chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\')
+    {
+        return false;
+    }
+    if s.starts_with("#/") || (s.starts_with('/') && !s.starts_with("//")) {
+        return true;
+    }
+    let rest = if s
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        &s[7..]
+    } else if s
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        &s[8..]
+    } else {
+        return false;
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..host_end];
+    !authority.is_empty() && !authority.starts_with(':')
 }
 
 async fn ingest(
@@ -285,11 +559,10 @@ async fn ingest(
     Extension(c): Extension<Ctx>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("ingest");
     let req: CreateProposalRequest = json_body(&b)?;
-    if !is_safe_proposal_link(&req.source_link) {
-        record_api("ingest", false, started);
-        return Err(ApiError::Invalid(vec!["source_link".into()]));
+    if let Err(fields) = validate_create_proposal(&req) {
+        return Err(ApiError::Invalid(fields));
     }
     let source_label = req.source_kind.as_str();
     let now = now_ms();
@@ -297,25 +570,25 @@ async fn ingest(
     let ws = c.ws.clone();
     let actor = c.me.clone();
     let req_clone = req.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let out = tokio::task::spawn_blocking(move || {
         raw_store.write(|w| proposal_repo::ingest_proposal(w, &ws, &actor, &req_clone, now))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("ingest", res.is_ok(), started);
-    let out = res?;
+    .map_err(map_store_err)?;
     let outcome_label = serde_json::to_value(out.outcome)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| "unknown".to_owned());
+    let resp = serialize_ok(&out)?;
+    timer.succeed();
     metrics::counter!(
         "steve_proposals_ingest_total",
         "source_kind" => source_label,
         "outcome" => outcome_label
     )
     .increment(1);
-    serialize_ok(&out)
+    Ok(resp)
 }
 
 async fn search(
@@ -323,27 +596,31 @@ async fn search(
     Extension(c): Extension<Ctx>,
     Query(params): Query<SearchParams>,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("search");
     let limit = params
         .limit
         .unwrap_or(SEARCH_DEFAULT_LIMIT)
         .clamp(1, SEARCH_MAX_LIMIT);
-    let q = params.q;
+    let q: String = params
+        .q
+        .chars()
+        .take(MAX_PROPOSAL_SHORT_TEXT_CHARS)
+        .collect();
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let proposals = tokio::task::spawn_blocking(move || {
         raw_store.read(|r| proposal_repo::search_records(r, &ws, &q, limit, now))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("search", res.is_ok(), started);
-    let proposals = res?;
-    ok(json!({
+    .map_err(map_store_err)?;
+    let resp = ok(json!({
         "kind": "records",
         "proposals": proposals,
-    }))
+    }))?;
+    timer.succeed();
+    Ok(resp)
 }
 
 async fn detail(
@@ -351,7 +628,7 @@ async fn detail(
     Extension(c): Extension<Ctx>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("detail");
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
@@ -360,9 +637,10 @@ async fn detail(
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("detail", res.is_ok(), started);
-    serialize_ok(&res?)
+    .map_err(map_store_err)?;
+    let resp = serialize_ok(&res)?;
+    timer.succeed();
+    Ok(resp)
 }
 
 async fn patch_one(
@@ -371,20 +649,24 @@ async fn patch_one(
     Path(id): Path<String>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("patch");
     let req: UpdateProposalRequest = json_body(&b)?;
+    if let Err(fields) = validate_update_proposal(&req) {
+        return Err(ApiError::Invalid(fields));
+    }
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let updated = tokio::task::spawn_blocking(move || {
         raw_store.write(|w| proposal_repo::update_proposal(w, &ws, &id, &req, now))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("patch", res.is_ok(), started);
+    .map_err(map_store_err)?;
+    let resp = serialize_ok(&updated)?;
+    timer.succeed();
     metrics::counter!("steve_proposals_action_total", "action" => "update").increment(1);
-    serialize_ok(&res?)
+    Ok(resp)
 }
 
 async fn choose_option(
@@ -393,20 +675,24 @@ async fn choose_option(
     Path(id): Path<String>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("choose_option");
     let req: ChooseProposalOptionRequest = json_body(&b)?;
+    if !within_chars(&req.option_id, MAX_PROPOSAL_SHORT_TEXT_CHARS) {
+        return Err(ApiError::Invalid(vec!["option_id".into()]));
+    }
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let updated = tokio::task::spawn_blocking(move || {
         raw_store.write(|w| proposal_repo::choose_option(w, &ws, &id, &req.option_id, now))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("choose_option", res.is_ok(), started);
+    .map_err(map_store_err)?;
+    let resp = serialize_ok(&updated)?;
+    timer.succeed();
     metrics::counter!("steve_proposals_action_total", "action" => "choose_option").increment(1);
-    serialize_ok(&res?)
+    Ok(resp)
 }
 
 async fn start_one(
@@ -415,22 +701,50 @@ async fn start_one(
     Path(id): Path<String>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("start");
     let req: StartProposalRequest = if b.is_empty() {
         StartProposalRequest::default()
     } else {
         json_body(&b)?
     };
+    if req
+        .title_override
+        .as_deref()
+        .is_some_and(|t| !within_chars(t.trim(), MAX_PROPOSAL_TITLE_CHARS))
+    {
+        return Err(ApiError::Invalid(vec!["title_override".into()]));
+    }
+    let _claim = ProposalStartGuard::acquire(&c.ws, &[id.as_str()])?;
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws_r = c.ws.clone();
     let id_r = id.clone();
+    let proj_check = req.project_id.clone();
     let detail = tokio::task::spawn_blocking(move || {
-        raw_store.read(|r| proposal_repo::get_detail(r, &ws_r, &id_r, now))
+        raw_store.read(|r| {
+            if let Some(ref pid) = proj_check {
+                proposal_repo::verify_project_in_workspace(r, &ws_r, pid.as_str())?;
+            }
+            proposal_repo::get_detail(r, &ws_r, &id_r, now)
+        })
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
     .map_err(map_store_err)?;
+
+    if !matches!(
+        detail.proposal.status,
+        ProposalStatus::Resting | ProposalStatus::Observing
+    ) {
+        return Err(ApiError::Json(
+            409,
+            format!(
+                "proposal {} is not startable from status {}",
+                id,
+                detail.proposal.status.as_str()
+            ),
+        ));
+    }
 
     let title = req
         .title_override
@@ -451,7 +765,7 @@ async fn start_one(
             .iter()
             .map(|p| p.as_str().to_owned())
             .collect();
-        let res = tokio::task::spawn_blocking(move || {
+        let started_res = tokio::task::spawn_blocking(move || {
             raw_store_w.write(|w| {
                 let todo_id = create_todo(
                     w,
@@ -485,11 +799,12 @@ async fn start_one(
         })
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
-        .map_err(map_store_err);
-        record_api("start", res.is_ok(), started);
+        .map_err(map_store_err)?;
+        let resp = serialize_ok(&started_res)?;
+        timer.succeed();
         metrics::counter!("steve_proposals_action_total", "action" => "start_owner_todo")
             .increment(1);
-        return serialize_ok(&res?);
+        return Ok(resp);
     }
 
     let goal = proposal_repo::compose_single_item_goal(&detail.proposal);
@@ -526,7 +841,7 @@ async fn start_one(
     let ws_w = c.ws.clone();
     let me_w = c.me.clone();
     let item_id_w = created_item_id.clone();
-    let updated = tokio::task::spawn_blocking(move || {
+    let mark_res = tokio::task::spawn_blocking(move || {
         raw_store_w.write(|w| {
             proposal_repo::mark_started_single(
                 w,
@@ -541,7 +856,19 @@ async fn start_one(
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err)?;
+    .map_err(map_store_err);
+    let updated = match mark_res {
+        Ok(v) => v,
+        Err(err) => {
+            if let Err(drop_err) = st.domain.item_action(&created_item_id, "drop", &c.me).await {
+                tracing::warn!(
+                    item = %created_item_id,
+                    "failed to roll back orphan item after start conflict: {drop_err}"
+                );
+            }
+            return Err(err);
+        }
+    };
 
     sync_started_plugins(
         &st,
@@ -550,12 +877,13 @@ async fn start_one(
         Some(&created_item_id),
     )
     .await;
-    record_api("start", true, started);
-    metrics::counter!("steve_proposals_action_total", "action" => "start").increment(1);
-    serialize_ok(&StartProposalsResponse {
+    let resp = serialize_ok(&StartProposalsResponse {
         item_id: ItemId::from(created_item_id),
         proposals: vec![updated],
-    })
+    })?;
+    timer.succeed();
+    metrics::counter!("steve_proposals_action_total", "action" => "start").increment(1);
+    Ok(resp)
 }
 
 async fn synthesize(
@@ -563,19 +891,29 @@ async fn synthesize(
     Extension(c): Extension<Ctx>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("synthesize");
     let req: SynthesizeProposalsRequest = json_body(&b)?;
     let title = req.title.trim().to_owned();
-    if title.is_empty() {
-        record_api("synthesize", false, started);
+    if title.is_empty() || !within_chars(&title, MAX_PROPOSAL_TITLE_CHARS) {
         return Err(ApiError::Invalid(vec!["title".to_owned()]));
     }
+    if req.proposal_ids.is_empty() || req.proposal_ids.len() > MAX_PROPOSAL_BATCH_SIZE {
+        return Err(ApiError::Invalid(vec!["proposal_ids".to_owned()]));
+    }
+    let claim_refs: Vec<&str> = req.proposal_ids.iter().map(|id| id.as_str()).collect();
+    let _claim = ProposalStartGuard::acquire(&c.ws, &claim_refs)?;
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws_r = c.ws.clone();
     let ids_r = req.proposal_ids.clone();
+    let proj_check = req.project_id.clone();
     let views = tokio::task::spawn_blocking(move || {
-        raw_store.read(|r| proposal_repo::validate_same_project_proposals(r, &ws_r, &ids_r, now))
+        raw_store.read(|r| {
+            if let Some(ref pid) = proj_check {
+                proposal_repo::verify_project_in_workspace(r, &ws_r, pid.as_str())?;
+            }
+            proposal_repo::validate_same_project_proposals(r, &ws_r, &ids_r, now)
+        })
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
@@ -615,22 +953,35 @@ async fn synthesize(
     let me_w = c.me.clone();
     let ids_w = req.proposal_ids;
     let item_id_w = parent_item_id.clone();
-    let updated = tokio::task::spawn_blocking(move || {
+    let mark_res = tokio::task::spawn_blocking(move || {
         raw_store_w.write(|w| {
             proposal_repo::mark_started_parent_synthesis(w, &ws_w, &me_w, &ids_w, &item_id_w, now)
         })
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err)?;
+    .map_err(map_store_err);
+    let updated = match mark_res {
+        Ok(v) => v,
+        Err(err) => {
+            if let Err(drop_err) = st.domain.item_action(&parent_item_id, "drop", &c.me).await {
+                tracing::warn!(
+                    item = %parent_item_id,
+                    "failed to roll back orphan synthesized item after conflict: {drop_err}"
+                );
+            }
+            return Err(err);
+        }
+    };
 
     sync_started_plugins(&st, &c.ws, &updated, Some(&parent_item_id)).await;
-    record_api("synthesize", true, started);
-    metrics::counter!("steve_proposals_action_total", "action" => "synthesize").increment(1);
-    serialize_ok(&StartProposalsResponse {
+    let resp = serialize_ok(&StartProposalsResponse {
         item_id: ItemId::from(parent_item_id),
         proposals: updated,
-    })
+    })?;
+    timer.succeed();
+    metrics::counter!("steve_proposals_action_total", "action" => "synthesize").increment(1);
+    Ok(resp)
 }
 
 async fn return_one(
@@ -639,14 +990,17 @@ async fn return_one(
     Path(id): Path<String>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("return");
     let req: ReturnProposalRequest = json_body(&b)?;
+    if validate_reason_bound(&req.reason).is_err() {
+        return Err(ApiError::Invalid(vec!["reason".into()]));
+    }
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
     let actor = c.me.clone();
     let parent_id = req.parent_item_id.map(|p| p.as_str().to_owned());
-    let res = tokio::task::spawn_blocking(move || {
+    let updated = tokio::task::spawn_blocking(move || {
         raw_store.write(|w| {
             proposal_repo::return_from_parent(
                 w,
@@ -661,10 +1015,11 @@ async fn return_one(
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("return", res.is_ok(), started);
+    .map_err(map_store_err)?;
+    let resp = serialize_ok(&updated)?;
+    timer.succeed();
     metrics::counter!("steve_proposals_action_total", "action" => "return").increment(1);
-    serialize_ok(&res?)
+    Ok(resp)
 }
 
 async fn dismiss_one(
@@ -673,23 +1028,26 @@ async fn dismiss_one(
     Path(id): Path<String>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("dismiss");
     let req: DismissProposalRequest = json_body(&b)?;
+    if validate_reason_bound(&req.reason).is_err() {
+        return Err(ApiError::Invalid(vec!["reason".into()]));
+    }
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
     let actor = c.me.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let updated = tokio::task::spawn_blocking(move || {
         raw_store.write(|w| proposal_repo::dismiss_proposal(w, &ws, &actor, &id, &req.reason, now))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("dismiss", res.is_ok(), started);
-    let updated = res?;
-    metrics::counter!("steve_proposals_action_total", "action" => "dismiss").increment(1);
+    .map_err(map_store_err)?;
     sync_closed_plugins(&st, &c.ws, &updated, false).await;
-    serialize_ok(&updated)
+    let resp = serialize_ok(&updated)?;
+    timer.succeed();
+    metrics::counter!("steve_proposals_action_total", "action" => "dismiss").increment(1);
+    Ok(resp)
 }
 
 async fn restore_one(
@@ -697,20 +1055,21 @@ async fn restore_one(
     Extension(c): Extension<Ctx>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("restore");
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
     let actor = c.me.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let updated = tokio::task::spawn_blocking(move || {
         raw_store.write(|w| proposal_repo::restore_proposal(w, &ws, &actor, &id, now))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("restore", res.is_ok(), started);
+    .map_err(map_store_err)?;
+    let resp = serialize_ok(&updated)?;
+    timer.succeed();
     metrics::counter!("steve_proposals_action_total", "action" => "restore").increment(1);
-    serialize_ok(&res?)
+    Ok(resp)
 }
 
 async fn pull_observing(
@@ -718,20 +1077,21 @@ async fn pull_observing(
     Extension(c): Extension<Ctx>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("pull");
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
     let actor = c.me.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let updated = tokio::task::spawn_blocking(move || {
         raw_store.write(|w| proposal_repo::pull_from_observing(w, &ws, &actor, &id, now))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("pull", res.is_ok(), started);
+    .map_err(map_store_err)?;
+    let resp = serialize_ok(&updated)?;
+    timer.succeed();
     metrics::counter!("steve_proposals_action_total", "action" => "pull_observing").increment(1);
-    serialize_ok(&res?)
+    Ok(resp)
 }
 
 async fn snooze_one(
@@ -740,7 +1100,7 @@ async fn snooze_one(
     Path(id): Path<String>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("snooze");
     let req: SnoozeProposalRequest = if b.is_empty() {
         SnoozeProposalRequest { until_ms: None }
     } else {
@@ -749,15 +1109,16 @@ async fn snooze_one(
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let updated = tokio::task::spawn_blocking(move || {
         raw_store.write(|w| proposal_repo::snooze_proposal(w, &ws, &id, req.until_ms, now))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("snooze", res.is_ok(), started);
+    .map_err(map_store_err)?;
+    let resp = serialize_ok(&updated)?;
+    timer.succeed();
     metrics::counter!("steve_proposals_action_total", "action" => "snooze").increment(1);
-    serialize_ok(&res?)
+    Ok(resp)
 }
 
 async fn merge_one(
@@ -766,13 +1127,16 @@ async fn merge_one(
     Path(id): Path<String>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("merge");
     let req: MergeProposalRequest = json_body(&b)?;
+    if validate_reason_bound(&req.reason).is_err() {
+        return Err(ApiError::Invalid(vec!["reason".into()]));
+    }
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
     let actor = c.me.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let updated = tokio::task::spawn_blocking(move || {
         raw_store.write(|w| {
             proposal_repo::merge_into(
                 w,
@@ -787,10 +1151,11 @@ async fn merge_one(
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("merge", res.is_ok(), started);
+    .map_err(map_store_err)?;
+    let resp = serialize_ok(&updated)?;
+    timer.succeed();
     metrics::counter!("steve_proposals_action_total", "action" => "merge").increment(1);
-    serialize_ok(&res?)
+    Ok(resp)
 }
 
 async fn batch_assign_project(
@@ -798,16 +1163,15 @@ async fn batch_assign_project(
     Extension(c): Extension<Ctx>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("batch_assign_project");
     let req: BatchAssignProjectRequest = json_body(&b)?;
-    if req.proposal_ids.is_empty() {
-        record_api("batch_assign_project", false, started);
+    if req.proposal_ids.is_empty() || req.proposal_ids.len() > MAX_PROPOSAL_BATCH_SIZE {
         return Err(ApiError::Invalid(vec!["proposal_ids".to_owned()]));
     }
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let updated = tokio::task::spawn_blocking(move || {
         raw_store.write(|w| {
             proposal_repo::batch_assign_project(
                 w,
@@ -820,12 +1184,12 @@ async fn batch_assign_project(
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("batch_assign_project", res.is_ok(), started);
-    let updated = res?;
+    .map_err(map_store_err)?;
+    let resp = ok(json!({ "updated": updated }))?;
+    timer.succeed();
     metrics::counter!("steve_proposals_action_total", "action" => "batch_assign_project")
         .increment(1);
-    ok(json!({ "updated": updated }))
+    Ok(resp)
 }
 
 async fn batch_cleanup(
@@ -833,11 +1197,19 @@ async fn batch_cleanup(
     Extension(c): Extension<Ctx>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("batch_cleanup");
     let req: BatchCleanupProposalsRequest = json_body(&b)?;
-    if req.actions.is_empty() {
-        record_api("batch_cleanup", false, started);
+    if req.actions.is_empty() || req.actions.len() > MAX_PROPOSAL_BATCH_SIZE {
         return Err(ApiError::Invalid(vec!["actions".to_owned()]));
+    }
+    let mut seen_ids = HashSet::with_capacity(req.actions.len());
+    for entry in &req.actions {
+        if !seen_ids.insert(entry.proposal_id.as_str()) {
+            return Err(ApiError::Invalid(vec!["actions".to_owned()]));
+        }
+        if validate_reason_bound(&entry.reason).is_err() {
+            return Err(ApiError::Invalid(vec!["reason".to_owned()]));
+        }
     }
     let now = now_ms();
     let mut processed = 0usize;
@@ -895,6 +1267,7 @@ async fn batch_cleanup(
                 processed += 1;
             }
             ProposalCleanupActionKind::Start => {
+                let _claim = ProposalStartGuard::acquire(&c.ws, &[proposal_id.as_str()])?;
                 let raw_store_r = store(&st).clone();
                 let ws_r = c.ws.clone();
                 let pid_r = proposal_id.as_str().to_owned();
@@ -904,6 +1277,19 @@ async fn batch_cleanup(
                 .await
                 .map_err(|e| ApiError::internal(e.to_string()))?
                 .map_err(map_store_err)?;
+                if !matches!(
+                    detail.proposal.status,
+                    ProposalStatus::Resting | ProposalStatus::Observing
+                ) {
+                    return Err(ApiError::Json(
+                        409,
+                        format!(
+                            "proposal {} is not startable from status {}",
+                            proposal_id.as_str(),
+                            detail.proposal.status.as_str()
+                        ),
+                    ));
+                }
                 let goal = proposal_repo::compose_single_item_goal(&detail.proposal);
                 let tag_ids = resolve_tag_ids(&st, &c.ws, &detail.proposal.tags).await?;
                 let item = st
@@ -940,7 +1326,7 @@ async fn batch_cleanup(
                 let me_w = c.me.clone();
                 let pid_w = proposal_id.as_str().to_owned();
                 let item_id_w = created_item_id.clone();
-                let updated = tokio::task::spawn_blocking(move || {
+                let mark_res = tokio::task::spawn_blocking(move || {
                     raw_store_w.write(|w| {
                         proposal_repo::mark_started_single(
                             w,
@@ -955,7 +1341,21 @@ async fn batch_cleanup(
                 })
                 .await
                 .map_err(|e| ApiError::internal(e.to_string()))?
-                .map_err(map_store_err)?;
+                .map_err(map_store_err);
+                let updated = match mark_res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if let Err(drop_err) =
+                            st.domain.item_action(&created_item_id, "drop", &c.me).await
+                        {
+                            tracing::warn!(
+                                item = %created_item_id,
+                                "failed to roll back orphan cleanup item after conflict: {drop_err}"
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
                 sync_started_plugins(
                     &st,
                     &c.ws,
@@ -968,47 +1368,25 @@ async fn batch_cleanup(
             }
         }
     }
-    record_api("batch_cleanup", true, started);
+    let resp = ok(json!({ "processed": processed, "started_items": started_items }))?;
+    timer.succeed();
     metrics::counter!("steve_proposals_action_total", "action" => "batch_cleanup").increment(1);
-    ok(json!({ "processed": processed, "started_items": started_items }))
+    Ok(resp)
 }
 
 async fn settings_get(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("settings_get");
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let settings = tokio::task::spawn_blocking(move || {
         raw_store.read(|r| proposal_repo::get_settings(r, &ws))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("settings_get", res.is_ok(), started);
-    serialize_ok(&res?)
-}
-
-async fn require_proposal_settings_owner(st: &AppState, c: &Ctx) -> Result<(), ApiError> {
-    let raw_store = store(st).clone();
-    let (ws, me) = (c.ws.clone(), c.me.clone());
-    let owner = tokio::task::spawn_blocking(move || {
-        raw_store.read(|r| steve_core::models::is_workspace_owner(r, &ws, &me))
-    })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(|e| ApiError::internal(e.to_string()))?;
-    if !owner {
-        metrics::counter!(
-            "steve_security_refusals_total",
-            "boundary" => "workspace_settings",
-            "reason" => "workspace_owner_required"
-        )
-        .increment(1);
-        return Err(ApiError::Json(
-            403,
-            steve_i18n::t!("hub.settings.owner_only"),
-        ));
-    }
-    Ok(())
+    .map_err(map_store_err)?;
+    let resp = serialize_ok(&settings)?;
+    timer.succeed();
+    Ok(resp)
 }
 
 async fn settings_update(
@@ -1016,23 +1394,29 @@ async fn settings_update(
     Extension(c): Extension<Ctx>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
-    require_proposal_settings_owner(&st, &c).await?;
+    let mut timer = ApiTimer::new("settings_update");
     let req: UpdateProposalSettingsRequest = json_body(&b)?;
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
     let actor = c.me.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        raw_store.write(|w| proposal_repo::update_settings(w, &ws, &actor, &req, now))
+    let owner_only_msg = steve_i18n::t!("hub.settings.owner_only");
+    let (settings, _audit) = tokio::task::spawn_blocking(move || {
+        raw_store
+            .write(|w| {
+                if let Err(err) = ensure_owner_in_tx(w, &ws, &actor, &owner_only_msg)? {
+                    return Ok(Err(err));
+                }
+                proposal_repo::update_settings(w, &ws, &actor, &req, now).map(Ok)
+            })
+            .map_err(map_store_err)?
     })
     .await
-    .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    let (settings, _audit) = res?;
-    record_api("settings_update", true, started);
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+    let resp = serialize_ok(&settings)?;
+    timer.succeed();
     metrics::counter!("steve_proposals_action_total", "action" => "settings_update").increment(1);
-    serialize_ok(&settings)
+    Ok(resp)
 }
 
 async fn audit_list(
@@ -1040,21 +1424,22 @@ async fn audit_list(
     Extension(c): Extension<Ctx>,
     Query(params): Query<AuditParams>,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("audit_list");
     let limit = params
         .limit
         .unwrap_or(AUDIT_DEFAULT_LIMIT)
         .clamp(1, AUDIT_MAX_LIMIT);
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let logs = tokio::task::spawn_blocking(move || {
         raw_store.read(|r| proposal_repo::list_audit_logs(r, &ws, limit as u64))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("audit_list", res.is_ok(), started);
-    ok(json!({ "logs": res? }))
+    .map_err(map_store_err)?;
+    let resp = ok(json!({ "logs": logs }))?;
+    timer.succeed();
+    Ok(resp)
 }
 
 async fn audit_undo(
@@ -1062,50 +1447,46 @@ async fn audit_undo(
     Extension(c): Extension<Ctx>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("audit_undo");
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
     let actor = c.me.clone();
     let owner_only_msg = steve_i18n::t!("hub.settings.owner_only");
-    let res: Result<_, ApiError> = tokio::task::spawn_blocking(move || {
+    let undone = tokio::task::spawn_blocking(move || {
         raw_store
             .write(|w| {
                 if proposal_repo::audit_entry_undo_kind(w, &ws, &id)?
                     == Some(steve_types::ProposalUndoKind::RestoreSettings)
-                    && !steve_core::models::is_workspace_owner(w, &ws, &actor)?
+                    && let Err(err) = ensure_owner_in_tx(w, &ws, &actor, &owner_only_msg)?
                 {
-                    metrics::counter!(
-                        "steve_security_refusals_total",
-                        "boundary" => "workspace_settings",
-                        "reason" => "workspace_owner_required"
-                    )
-                    .increment(1);
-                    return Ok(Err(ApiError::Json(403, owner_only_msg.clone())));
+                    return Ok(Err(err));
                 }
                 proposal_repo::undo_audit(w, &ws, &actor, &id, now).map(Ok)
             })
             .map_err(map_store_err)?
     })
     .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
-    record_api("audit_undo", res.is_ok(), started);
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+    let resp = serialize_ok(&undone)?;
+    timer.succeed();
     metrics::counter!("steve_proposals_action_total", "action" => "audit_undo").increment(1);
-    serialize_ok(&res?)
+    Ok(resp)
 }
 
 async fn filter_rules_list(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("filter_rules_list");
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let rules = tokio::task::spawn_blocking(move || {
         raw_store.read(|r| proposal_repo::list_filter_rules(r, &ws))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("filter_rules_list", res.is_ok(), started);
-    ok(json!({ "rules": res? }))
+    .map_err(map_store_err)?;
+    let resp = ok(json!({ "rules": rules }))?;
+    timer.succeed();
+    Ok(resp)
 }
 
 async fn filter_rule_create(
@@ -1113,20 +1494,36 @@ async fn filter_rule_create(
     Extension(c): Extension<Ctx>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
-    require_proposal_settings_owner(&st, &c).await?;
+    let mut timer = ApiTimer::new("filter_rule_create");
     let req: CreateProposalFilterRuleRequest = json_body(&b)?;
+    if !within_chars(req.target_value.trim(), MAX_PROPOSAL_SHORT_TEXT_CHARS) {
+        return Err(ApiError::Invalid(vec!["target_value".into()]));
+    }
+    if validate_reason_bound(&req.reason).is_err() {
+        return Err(ApiError::Invalid(vec!["reason".into()]));
+    }
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        raw_store.write(|w| proposal_repo::upsert_filter_rule(w, &ws, &req, now))
+    let actor = c.me.clone();
+    let owner_only_msg = steve_i18n::t!("hub.settings.owner_only");
+    let rule = tokio::task::spawn_blocking(move || {
+        raw_store
+            .write(|w| {
+                if let Err(err) = ensure_owner_in_tx(w, &ws, &actor, &owner_only_msg)? {
+                    return Ok(Err(err));
+                }
+                proposal_repo::upsert_filter_rule(w, &ws, &req, now).map(Ok)
+            })
+            .map_err(map_store_err)?
     })
     .await
-    .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("filter_rule_create", res.is_ok(), started);
-    serialize_ok(&res?)
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+    let resp = serialize_ok(&rule)?;
+    timer.succeed();
+    metrics::counter!("steve_proposals_action_total", "action" => "filter_rule_create")
+        .increment(1);
+    Ok(resp)
 }
 
 async fn filter_rule_delete(
@@ -1134,36 +1531,47 @@ async fn filter_rule_delete(
     Extension(c): Extension<Ctx>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let started = Instant::now();
-    require_proposal_settings_owner(&st, &c).await?;
+    let mut timer = ApiTimer::new("filter_rule_delete");
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        raw_store.write(|w| proposal_repo::delete_filter_rule(w, &ws, &id))
+    let actor = c.me.clone();
+    let owner_only_msg = steve_i18n::t!("hub.settings.owner_only");
+    let deleted = tokio::task::spawn_blocking(move || {
+        raw_store
+            .write(|w| {
+                if let Err(err) = ensure_owner_in_tx(w, &ws, &actor, &owner_only_msg)? {
+                    return Ok(Err(err));
+                }
+                proposal_repo::delete_filter_rule(w, &ws, &id).map(Ok)
+            })
+            .map_err(map_store_err)?
     })
     .await
-    .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("filter_rule_delete", res.is_ok(), started);
-    if !res? {
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+    if !deleted {
         return Err(ApiError::not_found("filter_rule_not_found".to_owned()));
     }
-    ok_true()
+    let resp = ok_true()?;
+    timer.succeed();
+    metrics::counter!("steve_proposals_action_total", "action" => "filter_rule_delete")
+        .increment(1);
+    Ok(resp)
 }
 
 async fn digest_get(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("digest");
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let digest = tokio::task::spawn_blocking(move || {
         raw_store.read(|r| proposal_repo::weekly_digest(r, &ws, now))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("digest", res.is_ok(), started);
-    serialize_ok(&res?)
+    .map_err(map_store_err)?;
+    let resp = serialize_ok(&digest)?;
+    timer.succeed();
+    Ok(resp)
 }
 
 async fn for_item(
@@ -1171,7 +1579,7 @@ async fn for_item(
     Extension(c): Extension<Ctx>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("for_item");
     let (item_id, ws_check) = (id.clone(), c.ws.clone());
     st.read(move |r| Ok(own(r.item_get(&item_id)?, &ws_check, Noun::Item)?))
         .await?;
@@ -1182,9 +1590,10 @@ async fn for_item(
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("for_item", res.is_ok(), started);
-    serialize_ok(&res?)
+    .map_err(map_store_err)?;
+    let resp = serialize_ok(&res)?;
+    timer.succeed();
+    Ok(resp)
 }
 
 async fn for_party(
@@ -1192,18 +1601,22 @@ async fn for_party(
     Extension(c): Extension<Ctx>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("for_party");
     let now = now_ms();
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        raw_store.read(|r| proposal_repo::proposals_for_party(r, &ws, &id, now))
+    let rows = tokio::task::spawn_blocking(move || {
+        raw_store.read(|r| {
+            proposal_repo::verify_party_in_workspace(r, &ws, &id)?;
+            proposal_repo::proposals_for_party(r, &ws, &id, now)
+        })
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(map_store_err);
-    record_api("for_party", res.is_ok(), started);
-    ok(json!({ "proposals": res? }))
+    .map_err(map_store_err)?;
+    let resp = ok(json!({ "proposals": rows }))?;
+    timer.succeed();
+    Ok(resp)
 }
 
 async fn park_annotations(
@@ -1212,7 +1625,7 @@ async fn park_annotations(
     Path(id): Path<String>,
     b: axum::body::Bytes,
 ) -> ApiResult {
-    let started = Instant::now();
+    let mut timer = ApiTimer::new("park_annotations");
     let req: ParkAnnotationsBody = if b.is_empty() {
         ParkAnnotationsBody {
             ids: Vec::new(),
@@ -1222,6 +1635,23 @@ async fn park_annotations(
     } else {
         json_body(&b)?
     };
+    if req.ids.len() > MAX_PROPOSAL_BATCH_SIZE {
+        return Err(ApiError::Invalid(vec!["ids".into()]));
+    }
+    if req
+        .title
+        .as_deref()
+        .is_some_and(|t| !within_chars(t.trim(), MAX_PROPOSAL_TITLE_CHARS))
+    {
+        return Err(ApiError::Invalid(vec!["title".into()]));
+    }
+    if req
+        .why_parked
+        .as_deref()
+        .is_some_and(|w| validate_reason_bound(w).is_err())
+    {
+        return Err(ApiError::Invalid(vec!["why_parked".into()]));
+    }
     let (item_id, ws_check) = (id.clone(), c.ws.clone());
     let (item_obj, notes) = st
         .read(move |r| {
@@ -1237,7 +1667,6 @@ async fn park_annotations(
         .filter(|n| req.ids.is_empty() || req.ids.iter().any(|x| x == &str_of(n, "id")))
         .collect();
     if selected.is_empty() {
-        record_api("park_annotations", false, started);
         return Err(ApiError::bad_request(
             "no draft annotations selected to park".to_owned(),
         ));
@@ -1281,10 +1710,17 @@ async fn park_annotations(
     let project_assign_mode = project_id
         .as_ref()
         .map(|_| ProposalProjectAssignMode::Deterministic);
+    let display_name = caller_display_name(&c);
+    let source_quote: String = quote_lines
+        .join("\n")
+        .chars()
+        .take(MAX_PROPOSAL_LONG_TEXT_CHARS)
+        .collect();
+    let item_title = str_of(&item_obj, "title");
     let create_req = CreateProposalRequest {
         title,
         source_kind: ProposalSourceKind::Feedback,
-        source_quote: quote_lines.join("\n"),
+        source_quote,
         source_link: format!("#/items/{id}"),
         source_thread_key: Some(format!("item-feedback:{id}")),
         source_external_ref: None,
@@ -1293,16 +1729,13 @@ async fn park_annotations(
         tags: Vec::new(),
         suggested_tag: None,
         proposer_party_id: None,
-        proposer_name: c.me.clone(),
+        proposer_name: display_name.clone(),
         beneficiary_party_id: None,
         beneficiary_name: String::new(),
         owner_party_id: None,
-        owner_name: c.me.clone(),
+        owner_name: display_name,
         conclusion: String::new(),
-        known_context: format!(
-            "Parked from output feedback on {}",
-            str_of(&item_obj, "title")
-        ),
+        known_context: item_title,
         options: Vec::new(),
         recommendation: String::new(),
         why_parked: req.why_parked.unwrap_or_default(),
@@ -1314,7 +1747,7 @@ async fn park_annotations(
         wake_lead_ms: None,
         wake_condition_label: String::new(),
         wake_target_ref: None,
-        link_reason: "Parked output feedback".to_owned(),
+        link_reason: String::new(),
         related_item_id: Some(ItemId::from(id.clone())),
         related_proposal_id: None,
         origin_offer_message_id: None,
@@ -1328,43 +1761,48 @@ async fn park_annotations(
     let raw_store = store(&st).clone();
     let ws = c.ws.clone();
     let actor = c.me.clone();
+    let item_id_w = id;
     let out = tokio::task::spawn_blocking(move || {
-        raw_store.write(|w| proposal_repo::ingest_proposal(w, &ws, &actor, &create_req, now))
+        raw_store.write(|w| {
+            let ingested = proposal_repo::ingest_proposal(w, &ws, &actor, &create_req, now)?;
+            let _ = proposal_repo::remove_draft_annotations(w, &ws, &item_id_w, &note_ids)?;
+            Ok(ingested)
+        })
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
     .map_err(map_store_err)?;
 
-    let item_id_del = id;
-    st.write(move |w| {
-        for ann_id in note_ids {
-            let _ = w.annotation_remove(&item_id_del, &ann_id)?;
-        }
-        Ok(())
-    })
-    .await?;
-
-    record_api("park_annotations", true, started);
+    let resp = serialize_ok(&out)?;
+    timer.succeed();
     metrics::counter!("steve_proposals_action_total", "action" => "park_annotations").increment(1);
-    serialize_ok(&out)
+    Ok(resp)
 }
 
 #[cfg(test)]
 mod tests {
     use super::is_safe_proposal_link;
+    use steve_types::MAX_PROPOSAL_LINK_CHARS;
 
     #[test]
     fn proposal_link_validation_allows_safe_and_rejects_unsafe_schemes() {
         for ok in [
             "",
+            "#/",
             "#/items/ST-1",
             "/api/proposals",
             "http://example.com/path?a=1#b",
             "https://example.com/issue/42",
             "HTTPS://EXAMPLE.COM/issue/42",
+            "http://例え.jp",
+            "https://例え.jp/路径?k=1",
         ] {
             assert!(is_safe_proposal_link(ok), "expected safe link: {ok:?}");
         }
+        let too_long = format!(
+            "https://example.com/{}",
+            "a".repeat(MAX_PROPOSAL_LINK_CHARS)
+        );
         for bad in [
             "javascript:alert(1)",
             "JAVASCRIPT:alert(1)",
@@ -1374,7 +1812,17 @@ mod tests {
             "https://example.com/a b",
             "https://example.com/a\nb",
             "https://example.com/a\\b",
+            "https://example.com/a\u{00a0}b",
+            "https://example.com/a\u{0085}b",
+            "https://example.com/a\tb",
+            "http://",
+            "https://",
+            "http:///path",
+            "https://?q=1",
+            "http://:8080/path",
             "ftp://example.com/file",
+            "中文链接",
+            too_long.as_str(),
         ] {
             assert!(!is_safe_proposal_link(bad), "expected unsafe link: {bad:?}");
         }

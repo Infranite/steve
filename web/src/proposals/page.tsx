@@ -21,7 +21,7 @@ import { Disclosure, Empty, go, Loading, Page, Panel, SearchField, Section, Sect
 import { ProposalAuditViewPage } from "./audit"
 import { ProposalCleanupViewPage } from "./cleanup"
 import { ProposalDetailDrawer } from "./drawer"
-import { attentionReasonLabel, capabilityLabel, formatProposalAge, sourceLabel, statusLabel } from "./shared"
+import { attentionReasonLabel, capabilityLabel, formatProposalAge, isOwnerTodoTarget, sourceLabel, statusLabel } from "./shared"
 
 const PROPOSAL_EVENTS = ["proposal", "item", "project"] as const
 
@@ -106,7 +106,9 @@ function ProposalRowItem({
         </div>
         {p.started_item_id && (
           <div className="mt-1 type-footnote text-blue">
-            {t("proposals:row.startedLink", { target: p.started_item_id })}
+            {isOwnerTodoTarget(p)
+              ? t("proposals:row.startedTodo")
+              : t("proposals:row.startedLink", { target: p.started_item_id })}
           </div>
         )}
       </button>

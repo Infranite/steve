@@ -1,16 +1,14 @@
 //! Optional Feishu Task / channel sync adapter for the Proposal Pool (ST-270).
 //!
-//! No-ops cleanly when no Feishu proposal tracker integration is configured, keeping Steve core
-//! independent of channel plugins.
+//! No-ops cleanly while outbound Feishu proposal-tracker API sync is not configured/implemented,
+//! never fabricating `Closed` / `Synced` remote state without a real remote API call.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use steve_modules::proposals::ProposalExternalSync;
 use steve_store::{Store, proposals as proposal_repo};
-use steve_types::{
-    ProposalExternalProvider, ProposalExternalRemoteState, ProposalExternalSyncStatus, ProposalView,
-};
+use steve_types::{ProposalExternalProvider, ProposalView};
 
 pub struct FeishuProposalSync;
 
@@ -31,13 +29,17 @@ impl ProposalExternalSync for FeishuProposalSync {
         proposal: &ProposalView,
         _item_id: Option<&str>,
     ) -> Result<Option<(String, String)>, String> {
+        let store_r = store.clone();
         let ws_owned = ws.to_owned();
         let pid = proposal.id.as_str().to_owned();
-        let existing = store
-            .read(move |r| proposal_repo::list_external_links(r, &ws_owned, &pid))
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|l| l.provider == ProposalExternalProvider::FeishuTask);
+        let existing = tokio::task::spawn_blocking(move || {
+            store_r.read(|r| proposal_repo::list_external_links(r, &ws_owned, &pid))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|l| l.provider == ProposalExternalProvider::FeishuTask);
         Ok(existing.map(|l| (l.external_id, l.external_url)))
     }
 
@@ -48,38 +50,24 @@ impl ProposalExternalSync for FeishuProposalSync {
         proposal: &ProposalView,
         _done: bool,
     ) -> Result<(), String> {
+        let store_r = store.clone();
         let ws_owned = ws.to_owned();
         let pid = proposal.id.as_str().to_owned();
-        let existing = store
-            .read(move |r| proposal_repo::list_external_links(r, &ws_owned, &pid))
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|l| l.provider == ProposalExternalProvider::FeishuTask);
-        let Some(link) = existing else {
-            return Ok(());
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let ws_w = ws.to_owned();
-        let pid_w = proposal.id.as_str().to_owned();
-        store
-            .write(move |w| {
-                proposal_repo::upsert_external_link(
-                    w,
-                    &ws_w,
-                    &pid_w,
-                    ProposalExternalProvider::FeishuTask,
-                    &link.external_id,
-                    &link.external_url,
-                    ProposalExternalRemoteState::Closed,
-                    ProposalExternalSyncStatus::Synced,
-                    "",
-                    now,
-                )
-            })
-            .map_err(|e| e.to_string())?;
+        let existing = tokio::task::spawn_blocking(move || {
+            store_r.read(|r| proposal_repo::list_external_links(r, &ws_owned, &pid))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|l| l.provider == ProposalExternalProvider::FeishuTask);
+        if let Some(link) = existing {
+            tracing::debug!(
+                proposal = %proposal.id,
+                external_id = %link.external_id,
+                "skipping Feishu external close sync: remote close API not implemented; preserving existing sync state"
+            );
+        }
         Ok(())
     }
 }

@@ -9,6 +9,17 @@ export function safeHref(raw: string | null | undefined): string | null {
   return feedHref(raw.trim())
 }
 
+export function externalLinkProps(href: string): { target?: "_blank"; rel?: "noopener noreferrer" } {
+  return /^https?:\/\//i.test(href) ? { target: "_blank", rel: "noopener noreferrer" } : {}
+}
+
+export function isOwnerTodoTarget(p: {
+  started_mode?: string | null
+  started_item_id?: string | null
+}): boolean {
+  return p.started_mode === "owner_todo" || !!p.started_item_id?.startsWith("td_")
+}
+
 export function proposalAgeDays(createdAtMs: number, now = Date.now()): number {
   return Math.max(0, Math.floor((now - createdAtMs) / DAY_MS))
 }

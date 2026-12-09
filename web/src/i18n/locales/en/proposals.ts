@@ -67,6 +67,7 @@ export default {
     acceptTag: "Apply",
     ignoreTag: "Ignore",
     startedLink: "Started as {{target}}",
+    startedTodo: "Started in Todos",
   },
   capability: {
     can_do: "Steve can handle",
@@ -140,6 +141,7 @@ export default {
     optionCons: "Tradeoffs: {{list}}",
     openSource: "Open source",
     openItem: "Open linked item",
+    openTodo: "Open in Todos",
     startAction: "Start item",
     startTodoAction: "Send to My todos",
     mergeAction: "Merge into…",
@@ -178,6 +180,7 @@ export default {
     actorSteve: "Steve",
     action: {
       auto_ingested: "Auto-ingested",
+      recorded: "Added to pool",
       skipped_maintenance: "Skipped maintenance work",
       overflow_observing: "Moved to Observing over weekly cap",
       promoted_from_observing: "Pulled from Observing into pool",

@@ -171,18 +171,6 @@ pub fn issue_item_count(path: &Path) -> Option<i64> {
         .ok()
 }
 
-/// Counts Proposal Pool entries created for the wired GitHub incoming-issue fixture.
-pub fn issue_proposal_count(path: &Path) -> Option<i64> {
-    super::inspect_database(path)
-        .ok()?
-        .query_row(
-            "SELECT COUNT(*) FROM proposals WHERE title LIKE '%乱码-I7%'",
-            [],
-            |r| r.get(0),
-        )
-        .ok()
-}
-
 pub fn default_workspace_member(path: &Path) -> Result<String> {
     Ok(super::inspect_database(path)?.query_row(
         "SELECT user_id FROM workspace_members WHERE workspace_id='default'",

@@ -17,7 +17,7 @@ import type { ItemProposalRef, ItemProposalsResponse, ItemWorkflowRun } from "@/
 import { useT } from "@/i18n"
 import { clockDur, msDur } from "@/i18n/format"
 import { PARENT_SYNTHESIS_SUBTASK_DONE_FOLD_THRESHOLD } from "@/proposals/constants"
-import { isWorkspaceOwnerRef, quietStatusLabel, safeHref, sourceLabel, statusLabel } from "@/proposals/shared"
+import { externalLinkProps, isWorkspaceOwnerRef, quietStatusLabel, safeHref, sourceLabel, statusLabel } from "@/proposals/shared"
 import { botName, getItem, st, toast, type Item } from "@/store"
 import { go, ItemNo } from "@/ui"
 import { planLabels } from "./diagram-labels"
@@ -326,7 +326,11 @@ export function ParentSynthesisPanel({
                               </p>
                             )}
                             {href && (
-                              <a href={href} className="text-blue hover:underline">
+                              <a
+                                href={href}
+                                {...externalLinkProps(href)}
+                                className="text-blue hover:underline"
+                              >
                                 {t("proposals:drawer.openSource")}
                               </a>
                             )}

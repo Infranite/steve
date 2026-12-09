@@ -10,10 +10,10 @@ use steve_types::{
     CreateProposalFilterRuleRequest, CreateProposalRequest, DEFAULT_ATTENTION_DISPLAY_CAP,
     DEFAULT_AUTO_ARCHIVE_DAYS, DEFAULT_REPETITION_WAKE_THRESHOLD, DEFAULT_WEEKLY_AUTO_CAP,
     DomainEvent, IngestProposalResponse, ItemId, ItemProposalRef, ItemProposalsResponse,
-    MAX_AUTO_ARCHIVE_DAYS, MAX_REPETITION_WAKE_THRESHOLD, MAX_WEEKLY_AUTO_CAP,
-    MIN_AUTO_ARCHIVE_DAYS, MIN_REPETITION_WAKE_THRESHOLD, MIN_WEEKLY_AUTO_CAP, ProjectId,
-    ProposalAttentionReason, ProposalAuditAction, ProposalAuditView, ProposalCapabilityKind,
-    ProposalCleanupHint, ProposalDetailResponse, ProposalExternalLinkView,
+    MAX_AUTO_ARCHIVE_DAYS, MAX_PROPOSAL_BATCH_SIZE, MAX_REPETITION_WAKE_THRESHOLD,
+    MAX_WEEKLY_AUTO_CAP, MIN_AUTO_ARCHIVE_DAYS, MIN_REPETITION_WAKE_THRESHOLD, MIN_WEEKLY_AUTO_CAP,
+    ProjectId, ProposalAttentionReason, ProposalAuditAction, ProposalAuditView,
+    ProposalCapabilityKind, ProposalCleanupHint, ProposalDetailResponse, ProposalExternalLinkView,
     ProposalExternalProvider, ProposalExternalRemoteState, ProposalExternalSyncStatus,
     ProposalFilterRuleKind, ProposalFilterRuleView, ProposalId, ProposalIngestOutcome,
     ProposalLinkRole, ProposalLinkTargetKind, ProposalLinkView, ProposalListResponse,
@@ -31,6 +31,9 @@ use crate::{Read, Result, StoreError, W};
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const DEFAULT_SNOOZE_MS: i64 = 3 * DAY_MS;
 const RECENT_DIGEST_LIMIT: u64 = 12;
+const AUTO_ARCHIVE_BATCH_LIMIT: u64 = 200;
+const SEARCH_SCAN_LIMIT: u64 = 500;
+const SQL_IN_CHUNK_SIZE: usize = 200;
 
 fn new_prefixed_id(prefix: &str) -> String {
     let hex = uuid::Uuid::new_v4().simple().to_string();
@@ -186,6 +189,7 @@ fn parse_weekly_cap_mode(raw: &str) -> Result<ProposalWeeklyCapMode> {
 fn parse_audit_action(raw: &str) -> Result<ProposalAuditAction> {
     match raw {
         "auto_ingested" => Ok(ProposalAuditAction::AutoIngested),
+        "recorded" => Ok(ProposalAuditAction::Recorded),
         "skipped_maintenance" => Ok(ProposalAuditAction::SkippedMaintenance),
         "overflow_observing" => Ok(ProposalAuditAction::OverflowObserving),
         "promoted_from_observing" => Ok(ProposalAuditAction::PromotedFromObserving),
@@ -473,7 +477,9 @@ fn compute_attention(
     if raw.snooze_until.is_some_and(|until| until <= now) {
         return (true, Some(ProposalAttentionReason::SnoozeExpired));
     }
-    if let Some(wake_at) = raw.wake_at {
+    if raw.wake_kind != ProposalWakeKind::None
+        && let Some(wake_at) = raw.wake_at
+    {
         if wake_at <= now {
             return (true, Some(ProposalAttentionReason::WakeDue));
         }
@@ -586,15 +592,133 @@ fn load_project_names(r: &mut impl Read, ws: &str) -> Result<Vec<ProposalProject
     Ok(rows)
 }
 
-fn load_item_titles(r: &mut impl Read, ws: &str) -> Result<HashMap<String, String>> {
-    let rows = r.all(
+fn load_item_titles_for_ids(
+    r: &mut impl Read,
+    ws: &str,
+    ids: &[&str],
+) -> Result<HashMap<String, String>> {
+    let mut unique: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for &id in ids {
+        if !id.is_empty() && seen.insert(id) {
+            unique.push(id);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut out = HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(SQL_IN_CHUNK_SIZE) {
+        let rows = r.all(
+            Query::select()
+                .columns(["id", "title"])
+                .from("items")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("id").is_in(chunk.iter().copied())),
+            |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+        )?;
+        out.extend(rows);
+    }
+    Ok(out)
+}
+
+fn load_item_titles_for_raws(
+    r: &mut impl Read,
+    ws: &str,
+    raws: &[RawProposal],
+) -> Result<HashMap<String, String>> {
+    let ids: Vec<&str> = raws
+        .iter()
+        .filter_map(|raw| raw.started_item_id.as_deref())
+        .collect();
+    load_item_titles_for_ids(r, ws, &ids)
+}
+
+fn load_project_names_for_ids(
+    r: &mut impl Read,
+    ws: &str,
+    ids: &[&str],
+) -> Result<HashMap<String, String>> {
+    let mut unique: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for &id in ids {
+        if !id.is_empty() && seen.insert(id) {
+            unique.push(id);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut out = HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(SQL_IN_CHUNK_SIZE) {
+        let rows = r.all(
+            Query::select()
+                .columns(["id", "name"])
+                .from("projects")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("id").is_in(chunk.iter().copied())),
+            |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+        )?;
+        out.extend(rows);
+    }
+    Ok(out)
+}
+
+pub fn verify_project_in_workspace(r: &mut impl Read, ws: &str, project_id: &str) -> Result<()> {
+    verify_ws_row_exists(r, "projects", ws, project_id, "project_not_found")
+}
+
+pub fn verify_party_in_workspace(r: &mut impl Read, ws: &str, party_id: &str) -> Result<()> {
+    verify_ws_row_exists(r, "parties", ws, party_id, "party_not_found")
+}
+
+fn verify_ws_row_exists(
+    r: &mut impl Read,
+    table: &'static str,
+    ws: &str,
+    id: &str,
+    not_found_msg: &'static str,
+) -> Result<()> {
+    let found: Option<String> = r.one(
         Query::select()
-            .columns(["id", "title"])
-            .from("items")
-            .and_where(Expr::col("workspace_id").eq(ws)),
-        |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+            .column("id")
+            .from(table)
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("id").eq(id))
+            .limit(1),
+        |row| row.get(0),
     )?;
-    Ok(rows.into_iter().collect())
+    if found.is_none() {
+        return Err(StoreError::NotFound(not_found_msg));
+    }
+    Ok(())
+}
+
+/// Remove draft annotations for an item inside the caller's write transaction and emit `WorkEvent::Item`.
+pub fn remove_draft_annotations(
+    w: &mut W<'_>,
+    ws: &str,
+    item_id: &str,
+    ids: &[String],
+) -> Result<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let n = w.exec(
+        Query::delete()
+            .from_table("annotations")
+            .and_where(Expr::col("item_id").eq(item_id))
+            .and_where(Expr::col("status").eq("draft"))
+            .and_where(Expr::col("id").is_in(id_refs)),
+    )?;
+    if n > 0 {
+        w.emit(DomainEvent::from(WorkEvent::Item {
+            ws: WorkspaceId::from(ws),
+            id: ItemId::from(item_id),
+        }));
+    }
+    Ok(n)
 }
 
 fn emit_proposal(w: &mut W<'_>, ws: &str, id: &str) {
@@ -604,6 +728,28 @@ fn emit_proposal(w: &mut W<'_>, ws: &str, id: &str) {
     }));
 }
 
+fn hydrate_many(
+    r: &mut impl Read,
+    ws: &str,
+    raws: Vec<RawProposal>,
+    repetition_threshold: i64,
+    now: i64,
+) -> Result<Vec<ProposalView>> {
+    if raws.is_empty() {
+        return Ok(Vec::new());
+    }
+    let project_ids: Vec<&str> = raws
+        .iter()
+        .filter_map(|raw| raw.project_id.as_deref())
+        .collect();
+    let projects = load_project_names_for_ids(r, ws, &project_ids)?;
+    let item_titles = load_item_titles_for_raws(r, ws, &raws)?;
+    Ok(raws
+        .into_iter()
+        .map(|raw| into_view(raw, &projects, &item_titles, repetition_threshold, now))
+        .collect())
+}
+
 fn hydrate_one(
     r: &mut impl Read,
     ws: &str,
@@ -611,11 +757,14 @@ fn hydrate_one(
     repetition_threshold: i64,
     now: i64,
 ) -> Result<ProposalView> {
-    let projects: HashMap<String, String> = load_project_names(r, ws)?
-        .into_iter()
-        .map(|p| (p.id.as_str().to_owned(), p.name))
-        .collect();
-    let item_titles = load_item_titles(r, ws)?;
+    let projects = match raw.project_id.as_deref() {
+        Some(pid) => load_project_names_for_ids(r, ws, &[pid])?,
+        None => HashMap::new(),
+    };
+    let item_titles = match raw.started_item_id.as_deref() {
+        Some(iid) => load_item_titles_for_ids(r, ws, &[iid])?,
+        None => HashMap::new(),
+    };
     Ok(into_view(
         raw,
         &projects,
@@ -1296,15 +1445,60 @@ fn count_weekly_auto_used(r: &mut impl Read, ws: &str, now: i64) -> Result<i64> 
     .map(|v| v.unwrap_or(0))
 }
 
-fn next_proposal_no(r: &mut impl Read, ws: &str) -> Result<i64> {
-    let max_no: Option<Option<i64>> = r.one(
-        Query::select()
-            .expr(Expr::col("no").max())
-            .from("proposals")
-            .and_where(Expr::col("workspace_id").eq(ws)),
-        |row| row.get(0),
+fn ensure_settings_row(w: &mut W<'_>, ws: &str, now: i64) -> Result<()> {
+    w.exec(
+        Query::insert()
+            .into_table("proposal_settings")
+            .columns([
+                "workspace_id",
+                "weekly_cap_mode",
+                "weekly_cap_limit",
+                "weekly_digest_enabled",
+                "auto_archive_days",
+                "repetition_wake_threshold",
+                "last_digest_sent_at",
+                "next_no",
+                "revision",
+                "updated_by",
+                "updated_at",
+            ])
+            .values_panic([
+                ws.into(),
+                ProposalWeeklyCapMode::Limit.as_str().into(),
+                DEFAULT_WEEKLY_AUTO_CAP.into(),
+                1_i64.into(),
+                DEFAULT_AUTO_ARCHIVE_DAYS.into(),
+                DEFAULT_REPETITION_WAKE_THRESHOLD.into(),
+                Option::<i64>::None.into(),
+                1_i64.into(),
+                0_i64.into(),
+                "".into(),
+                now.into(),
+            ])
+            .on_conflict(
+                sea_query::OnConflict::column("workspace_id")
+                    .do_nothing()
+                    .to_owned(),
+            ),
     )?;
-    Ok(max_no.flatten().unwrap_or(0) + 1)
+    Ok(())
+}
+
+fn next_proposal_no(w: &mut W<'_>, ws: &str, now: i64) -> Result<i64> {
+    ensure_settings_row(w, ws, now)?;
+    let allocated_after: i64 = w
+        .one(
+            Query::update()
+                .table("proposal_settings")
+                .value("next_no", Expr::col("next_no").add(1_i64))
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .returning_col("next_no"),
+            |row| row.get(0),
+        )?
+        .ok_or_else(|| {
+            StoreError::Storage("proposal_settings missing during next_no allocation".into())
+        })?;
+    Ok(allocated_after - 1)
 }
 
 /// Ingest a proposal from any supported exit (offer park, item delivery, channel message, mail,
@@ -1321,6 +1515,24 @@ pub fn ingest_proposal(
         return Err(StoreError::Rejected(
             "proposal title must not be empty".into(),
         ));
+    }
+    if let Some(ref pid) = req.project_id {
+        verify_project_in_workspace(w, ws, pid.as_str())?;
+    }
+    if let Some(ref pid) = req.proposer_party_id {
+        verify_party_in_workspace(w, ws, pid.as_str())?;
+    }
+    if let Some(ref pid) = req.beneficiary_party_id {
+        verify_party_in_workspace(w, ws, pid.as_str())?;
+    }
+    if let Some(ref pid) = req.owner_party_id {
+        verify_party_in_workspace(w, ws, pid.as_str())?;
+    }
+    if let Some(ref iid) = req.related_item_id {
+        verify_ws_row_exists(w, "items", ws, iid.as_str(), "item_not_found")?;
+    }
+    if let Some(ref pid) = req.related_proposal_id {
+        verify_ws_row_exists(w, "proposals", ws, pid.as_str(), "proposal_not_found")?;
     }
     let settings = get_settings(w, ws)?;
 
@@ -1463,6 +1675,7 @@ pub fn ingest_proposal(
                     ("snooze_until", snooze_until.into()),
                     ("updated_at", now.into()),
                 ])
+                .and_where(Expr::col("workspace_id").eq(ws))
                 .and_where(Expr::col("id").eq(&existing.id)),
         )?;
 
@@ -1545,7 +1758,7 @@ pub fn ingest_proposal(
     } else {
         ProposalStatus::Resting
     };
-    let no = next_proposal_no(w, ws)?;
+    let no = next_proposal_no(w, ws, now)?;
     let id = new_prefixed_id("prop");
     let project_assign_mode = req.project_assign_mode.unwrap_or_else(|| {
         if req.project_id.is_some() {
@@ -1706,16 +1919,19 @@ pub fn ingest_proposal(
             Some(ProposalUndoKind::PullObserving),
             "weekly_cap_exceeded",
         )
-    } else {
+    } else if req.is_auto {
         (
             ProposalIngestOutcome::CreatedResting,
             ProposalAuditAction::AutoIngested,
             None,
-            if req.is_auto {
-                "auto_ingested"
-            } else {
-                "recorded_in_pool"
-            },
+            "auto_ingested",
+        )
+    } else {
+        (
+            ProposalIngestOutcome::CreatedResting,
+            ProposalAuditAction::Recorded,
+            None,
+            "recorded_in_pool",
         )
     };
 
@@ -1753,7 +1969,6 @@ pub fn list_proposals(r: &mut impl Read, ws: &str, now: i64) -> Result<ProposalL
         .iter()
         .map(|p| (p.id.as_str().to_owned(), p.name.clone()))
         .collect();
-    let item_titles = load_item_titles(r, ws)?;
     let weekly_auto_used = count_weekly_auto_used(r, ws, now)?;
 
     let raws = r.all(
@@ -1764,6 +1979,7 @@ pub fn list_proposals(r: &mut impl Read, ws: &str, now: i64) -> Result<ProposalL
             .order_by("updated_at", Order::Desc),
         read_raw_proposal,
     )?;
+    let item_titles = load_item_titles_for_raws(r, ws, &raws)?;
 
     let mut attention = Vec::new();
     let mut resting = Vec::new();
@@ -1845,19 +2061,8 @@ pub fn get_detail(
     now: i64,
 ) -> Result<ProposalDetailResponse> {
     let settings = get_settings(r, ws)?;
-    let projects: HashMap<String, String> = load_project_names(r, ws)?
-        .into_iter()
-        .map(|p| (p.id.as_str().to_owned(), p.name))
-        .collect();
-    let item_titles = load_item_titles(r, ws)?;
     let raw = get_raw_proposal(r, ws, id)?;
-    let proposal = into_view(
-        raw,
-        &projects,
-        &item_titles,
-        settings.repetition_wake_threshold,
-        now,
-    );
+    let proposal = hydrate_one(r, ws, raw, settings.repetition_wake_threshold, now)?;
 
     let links = r.all(
         Query::select()
@@ -1937,18 +2142,14 @@ pub fn get_detail(
     if let Some(ref pid) = proposal.merged_into_id {
         related_ids.insert(pid.as_str().to_owned());
     }
-    let mut related_proposals = Vec::new();
+    let mut related_raws = Vec::new();
     for rid in related_ids {
         if let Ok(r_raw) = get_raw_proposal(r, ws, &rid) {
-            related_proposals.push(into_view(
-                r_raw,
-                &projects,
-                &item_titles,
-                settings.repetition_wake_threshold,
-                now,
-            ));
+            related_raws.push(r_raw);
         }
     }
+    let related_proposals =
+        hydrate_many(r, ws, related_raws, settings.repetition_wake_threshold, now)?;
 
     Ok(ProposalDetailResponse {
         proposal,
@@ -2123,6 +2324,9 @@ pub fn update_proposal(
         raw.title = trimmed.to_owned();
     }
     if let Some(ref proj) = req.project_id {
+        if let Some(pid) = proj {
+            verify_project_in_workspace(w, ws, pid.as_str())?;
+        }
         raw.project_id = proj.as_ref().map(|p| p.as_str().to_owned());
         raw.project_assign_mode = if raw.project_id.is_some() {
             ProposalProjectAssignMode::Manual
@@ -2158,12 +2362,19 @@ pub fn update_proposal(
         raw.wake_lead_ms = std::cmp::max(lead, 0);
     }
     if let Some(ref label) = req.wake_condition_label {
-        raw.wake_condition_label = label.trim().to_owned();
+        raw.wake_condition_label = label.as_deref().map(str::trim).unwrap_or("").to_owned();
     }
     if let Some(ref target_ref) = req.wake_target_ref {
-        raw.wake_target_ref = target_ref.clone();
+        raw.wake_target_ref = target_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
     }
     if let Some(ref owner_id) = req.owner_party_id {
+        if let Some(pid) = owner_id {
+            verify_party_in_workspace(w, ws, pid.as_str())?;
+        }
         raw.owner_party_id = owner_id.as_ref().map(|p| p.as_str().to_owned());
     }
     if let Some(ref owner_name) = req.owner_name {
@@ -2248,9 +2459,18 @@ pub fn snooze_proposal(
     now: i64,
 ) -> Result<ProposalView> {
     let settings = get_settings(w, ws)?;
-    let _ = get_raw_proposal(w, ws, id)?;
+    let raw = get_raw_proposal(w, ws, id)?;
+    if !matches!(
+        raw.status,
+        ProposalStatus::Resting | ProposalStatus::Observing
+    ) {
+        return Err(StoreError::Conflict(format!(
+            "proposal {id} cannot be snoozed from status {}",
+            raw.status.as_str()
+        )));
+    }
     let next_until = until_ms.unwrap_or(now + DEFAULT_SNOOZE_MS);
-    w.exec(
+    let updated_rows = w.exec(
         Query::update()
             .table("proposals")
             .values([
@@ -2259,8 +2479,17 @@ pub fn snooze_proposal(
                 ("updated_at", now.into()),
             ])
             .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("id").eq(id)),
+            .and_where(Expr::col("id").eq(id))
+            .and_where(Expr::col("status").is_in([
+                ProposalStatus::Resting.as_str(),
+                ProposalStatus::Observing.as_str(),
+            ])),
     )?;
+    if updated_rows == 0 {
+        return Err(StoreError::Conflict(format!(
+            "proposal {id} cannot be snoozed concurrently"
+        )));
+    }
     emit_proposal(w, ws, id);
     let updated = get_raw_proposal(w, ws, id)?;
     hydrate_one(w, ws, updated, settings.repetition_wake_threshold, now)
@@ -2280,7 +2509,16 @@ pub fn dismiss_proposal(
     }
     let settings = get_settings(w, ws)?;
     let raw = get_raw_proposal(w, ws, id)?;
-    w.exec(
+    if !matches!(
+        raw.status,
+        ProposalStatus::Resting | ProposalStatus::Observing | ProposalStatus::Archived
+    ) {
+        return Err(StoreError::Conflict(format!(
+            "proposal {id} cannot be dismissed from status {}",
+            raw.status.as_str()
+        )));
+    }
+    let updated_rows = w.exec(
         Query::update()
             .table("proposals")
             .values([
@@ -2290,8 +2528,18 @@ pub fn dismiss_proposal(
                 ("updated_at", now.into()),
             ])
             .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("id").eq(id)),
+            .and_where(Expr::col("id").eq(id))
+            .and_where(Expr::col("status").is_in([
+                ProposalStatus::Resting.as_str(),
+                ProposalStatus::Observing.as_str(),
+                ProposalStatus::Archived.as_str(),
+            ])),
     )?;
+    if updated_rows == 0 {
+        return Err(StoreError::Conflict(format!(
+            "proposal {id} cannot be dismissed concurrently"
+        )));
+    }
     record_audit(
         w,
         ws,
@@ -2322,7 +2570,16 @@ pub fn restore_proposal(
 ) -> Result<ProposalView> {
     let settings = get_settings(w, ws)?;
     let raw = get_raw_proposal(w, ws, id)?;
-    w.exec(
+    if !matches!(
+        raw.status,
+        ProposalStatus::Dismissed | ProposalStatus::Archived
+    ) {
+        return Err(StoreError::Conflict(format!(
+            "proposal {id} cannot be restored from status {}",
+            raw.status.as_str()
+        )));
+    }
+    let updated_rows = w.exec(
         Query::update()
             .table("proposals")
             .values([
@@ -2336,8 +2593,17 @@ pub fn restore_proposal(
                 ("updated_at", now.into()),
             ])
             .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("id").eq(id)),
+            .and_where(Expr::col("id").eq(id))
+            .and_where(Expr::col("status").is_in([
+                ProposalStatus::Dismissed.as_str(),
+                ProposalStatus::Archived.as_str(),
+            ])),
     )?;
+    if updated_rows == 0 {
+        return Err(StoreError::Conflict(format!(
+            "proposal {id} cannot be restored concurrently"
+        )));
+    }
     record_audit(
         w,
         ws,
@@ -2420,6 +2686,24 @@ pub fn merge_into(
     let settings = get_settings(w, ws)?;
     let src = get_raw_proposal(w, ws, source_id)?;
     let dst = get_raw_proposal(w, ws, target_id)?;
+    if !matches!(
+        src.status,
+        ProposalStatus::Resting | ProposalStatus::Observing
+    ) {
+        return Err(StoreError::Conflict(format!(
+            "source proposal {source_id} cannot be merged from status {}",
+            src.status.as_str()
+        )));
+    }
+    if !matches!(
+        dst.status,
+        ProposalStatus::Resting | ProposalStatus::Observing
+    ) {
+        return Err(StoreError::Conflict(format!(
+            "target proposal {target_id} cannot accept merge in status {}",
+            dst.status.as_str()
+        )));
+    }
     let total_occ = dst.occurrences + src.occurrences;
     let next_dst_status = if dst.status == ProposalStatus::Observing {
         ProposalStatus::Resting
@@ -2524,7 +2808,34 @@ pub fn batch_assign_project(
     if ids.is_empty() {
         return Ok(0);
     }
-    let id_strs: Vec<&str> = ids.iter().map(|i| i.as_str()).collect();
+    if ids.len() > MAX_PROPOSAL_BATCH_SIZE {
+        return Err(StoreError::Rejected(format!(
+            "batch size exceeds limit of {MAX_PROPOSAL_BATCH_SIZE}"
+        )));
+    }
+    verify_project_in_workspace(w, ws, project_id)?;
+    let mut unique: Vec<&str> = Vec::with_capacity(ids.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
+    for id in ids {
+        let s = id.as_str().trim();
+        if !s.is_empty() && seen.insert(s) {
+            unique.push(s);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(0);
+    }
+    let matching_ids: Vec<String> = w.all(
+        Query::select()
+            .column("id")
+            .from("proposals")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("id").is_in(unique.iter().copied())),
+        |row| row.get(0),
+    )?;
+    if matching_ids.is_empty() {
+        return Ok(0);
+    }
     let updated = w.exec(
         Query::update()
             .table("proposals")
@@ -2537,10 +2848,10 @@ pub fn batch_assign_project(
                 ("updated_at", now.into()),
             ])
             .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("id").is_in(id_strs)),
+            .and_where(Expr::col("id").is_in(matching_ids.iter().map(String::as_str))),
     )?;
-    for id in ids {
-        emit_proposal(w, ws, id.as_str());
+    for id in &matching_ids {
+        emit_proposal(w, ws, id);
     }
     Ok(updated)
 }
@@ -2563,13 +2874,15 @@ pub fn auto_archive_stale(w: &mut W<'_>, ws: &str, now: i64) -> Result<Vec<Propo
                     .add(Expr::col("snooze_until").is_null())
                     .add(Expr::col("snooze_until").lt(now))
                     .into(),
-            ),
+            )
+            .order_by("last_mentioned_at", Order::Asc)
+            .limit(AUTO_ARCHIVE_BATCH_LIMIT),
         read_raw_proposal,
     )?;
 
-    let mut archived = Vec::with_capacity(candidates.len());
-    for raw in candidates {
-        w.exec(
+    let mut archived_raws = Vec::with_capacity(candidates.len());
+    for mut raw in candidates {
+        let changed = w.exec(
             Query::update()
                 .table("proposals")
                 .values([
@@ -2578,8 +2891,12 @@ pub fn auto_archive_stale(w: &mut W<'_>, ws: &str, now: i64) -> Result<Vec<Propo
                     ("updated_at", now.into()),
                 ])
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("id").eq(&raw.id)),
+                .and_where(Expr::col("id").eq(&raw.id))
+                .and_where(Expr::col("status").eq(ProposalStatus::Resting.as_str())),
         )?;
+        if changed == 0 {
+            continue;
+        }
         record_audit(
             w,
             ws,
@@ -2597,16 +2914,18 @@ pub fn auto_archive_stale(w: &mut W<'_>, ws: &str, now: i64) -> Result<Vec<Propo
             now,
         )?;
         emit_proposal(w, ws, &raw.id);
-        let refreshed = get_raw_proposal(w, ws, &raw.id)?;
-        archived.push(hydrate_one(
-            w,
-            ws,
-            refreshed,
-            settings.repetition_wake_threshold,
-            now,
-        )?);
+        raw.status = ProposalStatus::Archived;
+        raw.archived_at = Some(now);
+        raw.updated_at = now;
+        archived_raws.push(raw);
     }
-    Ok(archived)
+    hydrate_many(
+        w,
+        ws,
+        archived_raws,
+        settings.repetition_wake_threshold,
+        now,
+    )
 }
 
 /// Deterministic structured assembly for starting one proposal into an Item.
@@ -2675,12 +2994,14 @@ pub fn compose_parent_item_goal(
             }
         }
         lines.push(format!("{}. [{}] {}", idx + 1, p.code, p.title));
-        if !p.source_quote.trim().is_empty() || !p.source_link.trim().is_empty() {
-            lines.push(format!(
-                "   - Source: \"{}\" {}",
-                p.source_quote.trim(),
-                p.source_link.trim()
-            ));
+        let quote = p.source_quote.trim();
+        let link = p.source_link.trim();
+        if !quote.is_empty() && !link.is_empty() {
+            lines.push(format!("   > {quote} ({link})"));
+        } else if !quote.is_empty() {
+            lines.push(format!("   > {quote}"));
+        } else if !link.is_empty() {
+            lines.push(format!("   - {link}"));
         }
         if let Some(chosen) = p.options.iter().find(|o| o.chosen) {
             lines.push(format!("   - Option (chosen): {}", chosen.title));
@@ -2719,7 +3040,7 @@ pub fn mark_started_single(
             raw.status.as_str()
         )));
     }
-    w.exec(
+    let updated_rows = w.exec(
         Query::update()
             .table("proposals")
             .values([
@@ -2731,8 +3052,17 @@ pub fn mark_started_single(
                 ("updated_at", now.into()),
             ])
             .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("id").eq(proposal_id)),
+            .and_where(Expr::col("id").eq(proposal_id))
+            .and_where(Expr::col("status").is_in([
+                ProposalStatus::Resting.as_str(),
+                ProposalStatus::Observing.as_str(),
+            ])),
     )?;
+    if updated_rows == 0 {
+        return Err(StoreError::Conflict(format!(
+            "proposal {proposal_id} is no longer startable"
+        )));
+    }
     upsert_link(
         w,
         ws,
@@ -2776,13 +3106,23 @@ pub fn validate_same_project_proposals(
     if ids.is_empty() {
         return Err(StoreError::Rejected("proposal_ids_required".into()));
     }
+    if ids.len() > MAX_PROPOSAL_BATCH_SIZE {
+        return Err(StoreError::Rejected(format!(
+            "batch size exceeds limit of {MAX_PROPOSAL_BATCH_SIZE}"
+        )));
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
+    for id in ids {
+        let s = id.as_str().trim();
+        if s.is_empty() {
+            return Err(StoreError::Rejected("proposal_id_required".into()));
+        }
+        if !seen.insert(s) {
+            return Err(StoreError::Rejected("duplicate_proposal_id".into()));
+        }
+    }
     let settings = get_settings(r, ws)?;
-    let projects: HashMap<String, String> = load_project_names(r, ws)?
-        .into_iter()
-        .map(|p| (p.id.as_str().to_owned(), p.name))
-        .collect();
-    let item_titles = load_item_titles(r, ws)?;
-    let mut views = Vec::with_capacity(ids.len());
+    let mut raws = Vec::with_capacity(ids.len());
     for id in ids {
         let raw = get_raw_proposal(r, ws, id.as_str())?;
         if !matches!(
@@ -2795,21 +3135,15 @@ pub fn validate_same_project_proposals(
                 raw.status.as_str()
             )));
         }
-        views.push(into_view(
-            raw,
-            &projects,
-            &item_titles,
-            settings.repetition_wake_threshold,
-            now,
-        ));
+        raws.push(raw);
     }
-    let first_project = views[0].project_id.clone();
-    if views.iter().any(|v| v.project_id != first_project) {
+    let first_project = raws[0].project_id.clone();
+    if raws.iter().any(|v| v.project_id != first_project) {
         return Err(StoreError::Rejected(
             "cross_project_synthesis_not_allowed".into(),
         ));
     }
-    Ok(views)
+    hydrate_many(r, ws, raws, settings.repetition_wake_threshold, now)
 }
 
 pub fn mark_started_parent_synthesis(
@@ -2823,7 +3157,7 @@ pub fn mark_started_parent_synthesis(
     let validated = validate_same_project_proposals(w, ws, ids, now)?;
     let codes: Vec<String> = validated.iter().map(|p| p.code.clone()).collect();
     for id in ids {
-        w.exec(
+        let updated_rows = w.exec(
             Query::update()
                 .table("proposals")
                 .values([
@@ -2839,8 +3173,18 @@ pub fn mark_started_parent_synthesis(
                     ("updated_at", now.into()),
                 ])
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("id").eq(id.as_str())),
+                .and_where(Expr::col("id").eq(id.as_str()))
+                .and_where(Expr::col("status").is_in([
+                    ProposalStatus::Resting.as_str(),
+                    ProposalStatus::Observing.as_str(),
+                ])),
         )?;
+        if updated_rows == 0 {
+            return Err(StoreError::Conflict(format!(
+                "proposal {} is no longer startable",
+                id.as_str()
+            )));
+        }
         upsert_link(
             w,
             ws,
@@ -2873,18 +3217,11 @@ pub fn mark_started_parent_synthesis(
     )?;
 
     let settings = get_settings(w, ws)?;
-    let mut out = Vec::with_capacity(ids.len());
+    let mut refreshed = Vec::with_capacity(ids.len());
     for id in ids {
-        let raw = get_raw_proposal(w, ws, id.as_str())?;
-        out.push(hydrate_one(
-            w,
-            ws,
-            raw,
-            settings.repetition_wake_threshold,
-            now,
-        )?);
+        refreshed.push(get_raw_proposal(w, ws, id.as_str())?);
     }
-    Ok(out)
+    hydrate_many(w, ws, refreshed, settings.repetition_wake_threshold, now)
 }
 
 /// Return one proposal from parent synthesis (or active item) back to the pool with reason.
@@ -2903,11 +3240,28 @@ pub fn return_from_parent(
     }
     let settings = get_settings(w, ws)?;
     let raw = get_raw_proposal(w, ws, proposal_id)?;
-    let prev_item = parent_item_id
-        .map(ToOwned::to_owned)
-        .or(raw.started_item_id.clone());
+    if raw.status != ProposalStatus::Started {
+        return Err(StoreError::Conflict(format!(
+            "proposal {proposal_id} cannot be returned from status {}",
+            raw.status.as_str()
+        )));
+    }
+    let started_iid = raw.started_item_id.clone().ok_or_else(|| {
+        StoreError::Conflict(format!(
+            "proposal {proposal_id} has no active started_item_id"
+        ))
+    })?;
+    if let Some(expected_parent) = parent_item_id {
+        let expected = expected_parent.trim();
+        if !expected.is_empty() && started_iid != expected {
+            return Err(StoreError::Conflict(
+                "proposal_not_linked_to_parent_item".into(),
+            ));
+        }
+    }
+    let prev_item = Some(started_iid.clone());
 
-    w.exec(
+    let updated_rows = w.exec(
         Query::update()
             .table("proposals")
             .values([
@@ -2919,8 +3273,15 @@ pub fn return_from_parent(
                 ("updated_at", now.into()),
             ])
             .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("id").eq(proposal_id)),
+            .and_where(Expr::col("id").eq(proposal_id))
+            .and_where(Expr::col("status").eq(ProposalStatus::Started.as_str()))
+            .and_where(Expr::col("started_item_id").eq(started_iid.as_str())),
     )?;
+    if updated_rows == 0 {
+        return Err(StoreError::Conflict(format!(
+            "proposal {proposal_id} changed concurrently during return"
+        )));
+    }
 
     if let Some(ref iid) = prev_item {
         upsert_link(
@@ -2975,9 +3336,9 @@ pub fn on_item_finished(
             .and_where(Expr::col("status").eq(ProposalStatus::Started.as_str())),
         read_raw_proposal,
     )?;
-    let mut done = Vec::with_capacity(raws.len());
-    for raw in raws {
-        w.exec(
+    let mut done_raws = Vec::with_capacity(raws.len());
+    for mut raw in raws {
+        let changed = w.exec(
             Query::update()
                 .table("proposals")
                 .values([
@@ -2986,19 +3347,19 @@ pub fn on_item_finished(
                     ("updated_at", now.into()),
                 ])
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("id").eq(&raw.id)),
+                .and_where(Expr::col("id").eq(&raw.id))
+                .and_where(Expr::col("status").eq(ProposalStatus::Started.as_str())),
         )?;
+        if changed == 0 {
+            continue;
+        }
         emit_proposal(w, ws, &raw.id);
-        let refreshed = get_raw_proposal(w, ws, &raw.id)?;
-        done.push(hydrate_one(
-            w,
-            ws,
-            refreshed,
-            settings.repetition_wake_threshold,
-            now,
-        )?);
+        raw.status = ProposalStatus::Done;
+        raw.done_at = Some(now);
+        raw.updated_at = now;
+        done_raws.push(raw);
     }
-    Ok(done)
+    hydrate_many(w, ws, done_raws, settings.repetition_wake_threshold, now)
 }
 
 /// Lifecycle hook when an item is dropped/cancelled: return linked started proposals to `Resting`.
@@ -3018,9 +3379,9 @@ pub fn on_item_dropped(
             .and_where(Expr::col("status").eq(ProposalStatus::Started.as_str())),
         read_raw_proposal,
     )?;
-    let mut returned = Vec::with_capacity(raws.len());
-    for raw in raws {
-        w.exec(
+    let mut returned_raws = Vec::with_capacity(raws.len());
+    for mut raw in raws {
+        let changed = w.exec(
             Query::update()
                 .table("proposals")
                 .values([
@@ -3031,8 +3392,12 @@ pub fn on_item_dropped(
                     ("updated_at", now.into()),
                 ])
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("id").eq(&raw.id)),
+                .and_where(Expr::col("id").eq(&raw.id))
+                .and_where(Expr::col("status").eq(ProposalStatus::Started.as_str())),
         )?;
+        if changed == 0 {
+            continue;
+        }
         record_audit(
             w,
             ws,
@@ -3050,16 +3415,20 @@ pub fn on_item_dropped(
             now,
         )?;
         emit_proposal(w, ws, &raw.id);
-        let refreshed = get_raw_proposal(w, ws, &raw.id)?;
-        returned.push(hydrate_one(
-            w,
-            ws,
-            refreshed,
-            settings.repetition_wake_threshold,
-            now,
-        )?);
+        raw.status = ProposalStatus::Resting;
+        raw.started_item_id = None;
+        raw.started_mode = None;
+        raw.started_at = None;
+        raw.updated_at = now;
+        returned_raws.push(raw);
     }
-    Ok(returned)
+    hydrate_many(
+        w,
+        ws,
+        returned_raws,
+        settings.repetition_wake_threshold,
+        now,
+    )
 }
 
 /// Trigger event-based wakeups on matching resting proposals (`PersonReply`, `DocChange`, `ItemDone`).
@@ -3087,9 +3456,9 @@ pub fn trigger_event_wakeups(
         read_raw_proposal,
     )?;
 
-    let mut woken = Vec::with_capacity(candidates.len());
-    for raw in candidates {
-        w.exec(
+    let mut woken_raws = Vec::with_capacity(candidates.len());
+    for mut raw in candidates {
+        let changed = w.exec(
             Query::update()
                 .table("proposals")
                 .values([
@@ -3099,8 +3468,12 @@ pub fn trigger_event_wakeups(
                     ("updated_at", now.into()),
                 ])
                 .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("id").eq(&raw.id)),
+                .and_where(Expr::col("id").eq(&raw.id))
+                .and_where(Expr::col("wake_triggered_at").is_null()),
         )?;
+        if changed == 0 {
+            continue;
+        }
         record_audit(
             w,
             ws,
@@ -3118,16 +3491,13 @@ pub fn trigger_event_wakeups(
             now,
         )?;
         emit_proposal(w, ws, &raw.id);
-        let refreshed = get_raw_proposal(w, ws, &raw.id)?;
-        woken.push(hydrate_one(
-            w,
-            ws,
-            refreshed,
-            settings.repetition_wake_threshold,
-            now,
-        )?);
+        raw.wake_triggered_at = Some(now);
+        raw.wake_trigger_note = note.trim().to_owned();
+        raw.snooze_until = None;
+        raw.updated_at = now;
+        woken_raws.push(raw);
     }
-    Ok(woken)
+    hydrate_many(w, ws, woken_raws, settings.repetition_wake_threshold, now)
 }
 
 /// Bind a workflow child item / call to a specific source proposal for parent item Scene 5 clarity.
@@ -3355,11 +3725,6 @@ pub fn proposals_for_party(
     now: i64,
 ) -> Result<Vec<ProposalView>> {
     let settings = get_settings(r, ws)?;
-    let projects: HashMap<String, String> = load_project_names(r, ws)?
-        .into_iter()
-        .map(|p| (p.id.as_str().to_owned(), p.name))
-        .collect();
-    let item_titles = load_item_titles(r, ws)?;
     let raws = r.all(
         Query::select()
             .columns(all_proposal_columns())
@@ -3376,18 +3741,7 @@ pub fn proposals_for_party(
             .order_by("updated_at", Order::Desc),
         read_raw_proposal,
     )?;
-    Ok(raws
-        .into_iter()
-        .map(|raw| {
-            into_view(
-                raw,
-                &projects,
-                &item_titles,
-                settings.repetition_wake_threshold,
-                now,
-            )
-        })
-        .collect())
+    hydrate_many(r, ws, raws, settings.repetition_wake_threshold, now)
 }
 
 /// Search proposals strictly as operational "records" (never inserted into or conflated with KB).
@@ -3398,36 +3752,44 @@ pub fn search_records(
     limit: usize,
     now: i64,
 ) -> Result<Vec<ProposalView>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let q = query.trim().to_lowercase();
     let settings = get_settings(r, ws)?;
-    let projects: HashMap<String, String> = load_project_names(r, ws)?
-        .into_iter()
-        .map(|p| (p.id.as_str().to_owned(), p.name))
-        .collect();
-    let item_titles = load_item_titles(r, ws)?;
     let raws = r.all(
         Query::select()
             .columns(all_proposal_columns())
             .from("proposals")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("status").ne(ProposalStatus::Merged.as_str()))
-            .order_by("last_mentioned_at", Order::Desc),
+            .order_by("last_mentioned_at", Order::Desc)
+            .limit(SEARCH_SCAN_LIMIT),
         read_raw_proposal,
     )?;
-
-    let mentions = r.all(
-        Query::select()
-            .columns(["proposal_id", "source_quote"])
-            .from("proposal_mentions")
-            .and_where(Expr::col("workspace_id").eq(ws)),
-        |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
-    )?;
-    let mut mention_text: HashMap<String, Vec<String>> = HashMap::new();
-    for (pid, quote) in mentions {
-        mention_text.entry(pid).or_default().push(quote);
+    if raws.is_empty() {
+        return Ok(Vec::new());
     }
 
-    let mut matched = Vec::new();
+    let mut mention_text: HashMap<String, Vec<String>> = HashMap::new();
+    if !q.is_empty() {
+        let pids: Vec<&str> = raws.iter().map(|raw| raw.id.as_str()).collect();
+        for chunk in pids.chunks(SQL_IN_CHUNK_SIZE) {
+            let mentions = r.all(
+                Query::select()
+                    .columns(["proposal_id", "source_quote"])
+                    .from("proposal_mentions")
+                    .and_where(Expr::col("workspace_id").eq(ws))
+                    .and_where(Expr::col("proposal_id").is_in(chunk.iter().copied())),
+                |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+            )?;
+            for (pid, quote) in mentions {
+                mention_text.entry(pid).or_default().push(quote);
+            }
+        }
+    }
+
+    let mut matched = Vec::with_capacity(limit.min(raws.len()));
     for raw in raws {
         if q.is_empty()
             || raw.title.to_lowercase().contains(&q)
@@ -3441,66 +3803,80 @@ pub fn search_records(
                 .get(&raw.id)
                 .is_some_and(|list| list.iter().any(|m| m.to_lowercase().contains(&q)))
         {
-            matched.push(into_view(
-                raw,
-                &projects,
-                &item_titles,
-                settings.repetition_wake_threshold,
-                now,
-            ));
+            matched.push(raw);
             if matched.len() >= limit {
                 break;
             }
         }
     }
-    Ok(matched)
+    hydrate_many(r, ws, matched, settings.repetition_wake_threshold, now)
+}
+
+const AUDIT_LOG_COLUMNS: [&str; 14] = [
+    "id",
+    "workspace_id",
+    "proposal_id",
+    "item_id",
+    "action",
+    "title",
+    "summary",
+    "reason",
+    "source_kind",
+    "source_link",
+    "actor",
+    "undo_kind",
+    "undone_at",
+    "created_at",
+];
+
+fn read_audit_log_row(row: &Row<'_>) -> Result<ProposalAuditView> {
+    let undo_raw: Option<String> = row.get(11)?;
+    let undo_kind = undo_raw.as_deref().map(parse_undo_kind).transpose()?;
+    let undone_at: Option<i64> = row.get(12)?;
+    Ok(ProposalAuditView {
+        id: row.get(0)?,
+        workspace_id: WorkspaceId::from(row.get::<String>(1)?),
+        proposal_id: row.get::<Option<String>>(2)?.map(ProposalId::from),
+        item_id: row.get::<Option<String>>(3)?.map(ItemId::from),
+        action: parse_audit_action(&row.get::<String>(4)?)?,
+        title: row.get(5)?,
+        summary: row.get(6)?,
+        reason: row.get(7)?,
+        source_kind: row.get(8)?,
+        source_link: row.get(9)?,
+        actor: row.get(10)?,
+        undo_kind,
+        undoable: undo_kind.is_some() && undone_at.is_none(),
+        undone_at,
+        created_at: row.get(13)?,
+    })
 }
 
 pub fn list_audit_logs(r: &mut impl Read, ws: &str, limit: u64) -> Result<Vec<ProposalAuditView>> {
     r.all(
         Query::select()
-            .columns([
-                "id",
-                "workspace_id",
-                "proposal_id",
-                "item_id",
-                "action",
-                "title",
-                "summary",
-                "reason",
-                "source_kind",
-                "source_link",
-                "actor",
-                "undo_kind",
-                "undone_at",
-                "created_at",
-            ])
+            .columns(AUDIT_LOG_COLUMNS)
             .from("proposal_audit_logs")
             .and_where(Expr::col("workspace_id").eq(ws))
             .order_by("created_at", Order::Desc)
             .limit(limit),
-        |row| {
-            let undo_raw: Option<String> = row.get(11)?;
-            let undo_kind = undo_raw.as_deref().map(parse_undo_kind).transpose()?;
-            let undone_at: Option<i64> = row.get(12)?;
-            Ok(ProposalAuditView {
-                id: row.get(0)?,
-                workspace_id: WorkspaceId::from(row.get::<String>(1)?),
-                proposal_id: row.get::<Option<String>>(2)?.map(ProposalId::from),
-                item_id: row.get::<Option<String>>(3)?.map(ItemId::from),
-                action: parse_audit_action(&row.get::<String>(4)?)?,
-                title: row.get(5)?,
-                summary: row.get(6)?,
-                reason: row.get(7)?,
-                source_kind: row.get(8)?,
-                source_link: row.get(9)?,
-                actor: row.get(10)?,
-                undo_kind,
-                undoable: undo_kind.is_some() && undone_at.is_none(),
-                undone_at,
-                created_at: row.get(13)?,
-            })
-        },
+        read_audit_log_row,
+    )
+}
+
+fn get_audit_log_by_id(
+    r: &mut impl Read,
+    ws: &str,
+    audit_id: &str,
+) -> Result<Option<ProposalAuditView>> {
+    r.one(
+        Query::select()
+            .columns(AUDIT_LOG_COLUMNS)
+            .from("proposal_audit_logs")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("id").eq(audit_id))
+            .limit(1),
+        read_audit_log_row,
     )
 }
 
@@ -3572,16 +3948,43 @@ pub fn undo_audit(
         .ok_or_else(|| StoreError::Rejected("audit_entry_not_undoable".into()))?;
 
     match undo_kind {
-        ProposalUndoKind::RestoreArchived | ProposalUndoKind::RestoreDismissed => {
+        ProposalUndoKind::RestoreArchived => {
             let pid = proposal_id
                 .as_deref()
                 .ok_or_else(|| StoreError::Rejected("missing proposal_id on audit".into()))?;
+            let cur = get_raw_proposal(w, ws, pid)?;
+            if cur.status != ProposalStatus::Archived {
+                return Err(StoreError::Conflict(format!(
+                    "proposal {pid} is no longer archived (status {})",
+                    cur.status.as_str()
+                )));
+            }
+            let _ = restore_proposal(w, ws, actor, pid, now)?;
+        }
+        ProposalUndoKind::RestoreDismissed => {
+            let pid = proposal_id
+                .as_deref()
+                .ok_or_else(|| StoreError::Rejected("missing proposal_id on audit".into()))?;
+            let cur = get_raw_proposal(w, ws, pid)?;
+            if cur.status != ProposalStatus::Dismissed {
+                return Err(StoreError::Conflict(format!(
+                    "proposal {pid} is no longer dismissed (status {})",
+                    cur.status.as_str()
+                )));
+            }
             let _ = restore_proposal(w, ws, actor, pid, now)?;
         }
         ProposalUndoKind::PullObserving => {
             let pid = proposal_id
                 .as_deref()
                 .ok_or_else(|| StoreError::Rejected("missing proposal_id on audit".into()))?;
+            let cur = get_raw_proposal(w, ws, pid)?;
+            if cur.status != ProposalStatus::Observing {
+                return Err(StoreError::Conflict(format!(
+                    "proposal {pid} is no longer observing (status {})",
+                    cur.status.as_str()
+                )));
+            }
             let _ = pull_from_observing(w, ws, actor, pid, now)?;
         }
         ProposalUndoKind::RestoreSettings => {
@@ -3592,6 +3995,7 @@ pub fn undo_audit(
                 .map_err(|e| StoreError::Conflict(format!("invalid settings undo payload: {e}")))?;
             let cur = get_settings(w, ws)?;
             let restored = ProposalSettingsView {
+                last_digest_sent_at: cur.last_digest_sent_at,
                 revision: cur.revision + 1,
                 updated_by: actor.to_owned(),
                 updated_at: now,
@@ -3631,9 +4035,7 @@ pub fn undo_audit(
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("id").eq(audit_id)),
     )?;
-    list_audit_logs(w, ws, 50)?
-        .into_iter()
-        .find(|a| a.id == audit_id)
+    get_audit_log_by_id(w, ws, audit_id)?
         .ok_or_else(|| StoreError::NotFound("audit missing after undo"))
 }
 
@@ -3641,83 +4043,52 @@ pub fn weekly_digest(r: &mut impl Read, ws: &str, now: i64) -> Result<ProposalWe
     let settings = get_settings(r, ws)?;
     let window_start = now - WEEKLY_CAP_WINDOW_MS;
     let stale_cutoff = now - STALE_CLEANUP_PROMPT_DAYS * DAY_MS;
-    let projects: HashMap<String, String> = load_project_names(r, ws)?
-        .into_iter()
-        .map(|p| (p.id.as_str().to_owned(), p.name))
-        .collect();
-    let item_titles = load_item_titles(r, ws)?;
 
-    let newly_added = r
-        .all(
-            Query::select()
-                .columns(all_proposal_columns())
-                .from("proposals")
-                .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("created_at").gte(window_start))
-                .and_where(Expr::col("status").ne(ProposalStatus::Merged.as_str()))
-                .order_by("created_at", Order::Desc)
-                .limit(RECENT_DIGEST_LIMIT),
-            read_raw_proposal,
-        )?
-        .into_iter()
-        .map(|raw| {
-            into_view(
-                raw,
-                &projects,
-                &item_titles,
-                settings.repetition_wake_threshold,
-                now,
-            )
-        })
-        .collect();
+    let newly_added_raw = r.all(
+        Query::select()
+            .columns(all_proposal_columns())
+            .from("proposals")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("created_at").gte(window_start))
+            .and_where(Expr::col("status").ne(ProposalStatus::Merged.as_str()))
+            .order_by("created_at", Order::Desc)
+            .limit(RECENT_DIGEST_LIMIT),
+        read_raw_proposal,
+    )?;
+    let trending_raw = r.all(
+        Query::select()
+            .columns(all_proposal_columns())
+            .from("proposals")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("status").eq(ProposalStatus::Resting.as_str()))
+            .and_where(Expr::col("occurrences").gte(2_i64))
+            .order_by("occurrences", Order::Desc)
+            .limit(RECENT_DIGEST_LIMIT),
+        read_raw_proposal,
+    )?;
+    let stale_raw = r.all(
+        Query::select()
+            .columns(all_proposal_columns())
+            .from("proposals")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("status").eq(ProposalStatus::Resting.as_str()))
+            .and_where(Expr::col("last_mentioned_at").lte(stale_cutoff))
+            .order_by("last_mentioned_at", Order::Asc)
+            .limit(RECENT_DIGEST_LIMIT),
+        read_raw_proposal,
+    )?;
 
-    let trending_repeated = r
-        .all(
-            Query::select()
-                .columns(all_proposal_columns())
-                .from("proposals")
-                .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("status").eq(ProposalStatus::Resting.as_str()))
-                .and_where(Expr::col("occurrences").gte(2_i64))
-                .order_by("occurrences", Order::Desc)
-                .limit(RECENT_DIGEST_LIMIT),
-            read_raw_proposal,
-        )?
-        .into_iter()
-        .map(|raw| {
-            into_view(
-                raw,
-                &projects,
-                &item_titles,
-                settings.repetition_wake_threshold,
-                now,
-            )
-        })
-        .collect();
-
-    let stale_for_cleanup = r
-        .all(
-            Query::select()
-                .columns(all_proposal_columns())
-                .from("proposals")
-                .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("status").eq(ProposalStatus::Resting.as_str()))
-                .and_where(Expr::col("last_mentioned_at").lte(stale_cutoff))
-                .order_by("last_mentioned_at", Order::Asc)
-                .limit(RECENT_DIGEST_LIMIT),
-            read_raw_proposal,
-        )?
-        .into_iter()
-        .map(|raw| {
-            into_view(
-                raw,
-                &projects,
-                &item_titles,
-                settings.repetition_wake_threshold,
-                now,
-            )
-        })
-        .collect();
+    let newly_added = hydrate_many(
+        r,
+        ws,
+        newly_added_raw,
+        settings.repetition_wake_threshold,
+        now,
+    )?;
+    let trending_repeated =
+        hydrate_many(r, ws, trending_raw, settings.repetition_wake_threshold, now)?;
+    let stale_for_cleanup =
+        hydrate_many(r, ws, stale_raw, settings.repetition_wake_threshold, now)?;
 
     Ok(ProposalWeeklyDigestView {
         workspace_id: WorkspaceId::from(ws),
@@ -3730,12 +4101,14 @@ pub fn weekly_digest(r: &mut impl Read, ws: &str, now: i64) -> Result<ProposalWe
 }
 
 pub fn mark_digest_sent(w: &mut W<'_>, ws: &str, now: i64) -> Result<()> {
-    let mut settings = get_settings(w, ws)?;
-    settings.last_digest_sent_at = Some(now);
-    settings.revision += 1;
-    settings.updated_by = "steve".to_owned();
-    settings.updated_at = now;
-    save_settings_row(w, ws, &settings)
+    ensure_settings_row(w, ws, now)?;
+    w.exec(
+        Query::update()
+            .table("proposal_settings")
+            .value("last_digest_sent_at", Some(now))
+            .and_where(Expr::col("workspace_id").eq(ws)),
+    )?;
+    Ok(())
 }
 
 /// Helper for brief rendering: returns top `limit` attention-due proposals without overflowing.

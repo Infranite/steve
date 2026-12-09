@@ -1080,6 +1080,9 @@ pub async fn thread_offer(
     if req.items.len() > steve_core::gateway::MAX_OFFERS_PER_REPLY {
         return Err(ApiError::Invalid(vec!["items".into()]));
     }
+    if req.take && req.park {
+        return Err(ApiError::Invalid(vec!["take".into(), "park".into()]));
+    }
     let action = if req.park {
         let offer_ids = collect_offer_ids(offer_id, &req.items)?;
         steve_core::thread::OfferAction::Park {
