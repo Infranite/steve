@@ -17,6 +17,7 @@ pub struct NewInbound<'a> {
     pub external_id: &'a str,
     pub thread_key: Option<&'a str>,
     pub reply_to: Option<&'a str>,
+    pub root_id: Option<&'a str>,
     pub sender_account_id: Option<&'a str>,
     pub sender_party_id: Option<&'a str>,
     pub text: &'a str,
@@ -44,6 +45,7 @@ pub fn insert(w: &mut W<'_>, n: &NewInbound<'_>) -> Result<Option<String>> {
                 "external_id",
                 "thread_key",
                 "reply_to",
+                "root_id",
                 "direction",
                 "sender_account_id",
                 "sender_party_id",
@@ -64,6 +66,7 @@ pub fn insert(w: &mut W<'_>, n: &NewInbound<'_>) -> Result<Option<String>> {
                 n.external_id.into(),
                 n.thread_key.into(),
                 n.reply_to.into(),
+                n.root_id.into(),
                 "in".into(),
                 n.sender_account_id.into(),
                 n.sender_party_id.into(),
@@ -879,5 +882,39 @@ pub fn latest_source(
                 row.get::<Option<String>>(1)?.unwrap_or_default(),
             ))
         },
+    )
+}
+
+/// Look up the persisted reply-tree root ID for a stored channel message in `space_id`.
+pub fn root_id_of(r: &mut impl Read, space_id: &str, id: &str) -> Result<Option<String>> {
+    Ok(r.one(
+        Query::select()
+            .column("root_id")
+            .from("chan_messages")
+            .and_where(Expr::col("space_id").eq(space_id))
+            .and_where(Expr::col("id").eq(id)),
+        |row| row.get::<Option<String>>(0),
+    )?
+    .flatten())
+}
+
+/// List stored child/reply channel message IDs (`root_id IS NOT NULL`) belonging to `root_id`
+/// in `space_id`, oldest first. Does not include the top-level root message itself (`root_id IS NULL`).
+pub fn list_ids_by_root(
+    r: &mut impl Read,
+    space_id: &str,
+    root_id: &str,
+    limit: u64,
+) -> Result<Vec<String>> {
+    r.all(
+        Query::select()
+            .column("id")
+            .from("chan_messages")
+            .and_where(Expr::col("space_id").eq(space_id))
+            .and_where(Expr::col("root_id").is_not_null())
+            .and_where(Expr::col("root_id").eq(root_id))
+            .order_by("created", Order::Asc)
+            .limit(limit),
+        |row| row.get(0),
     )
 }

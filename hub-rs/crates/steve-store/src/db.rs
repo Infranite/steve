@@ -406,6 +406,8 @@ pub const MIGRATIONS: &[&str] = &[
     // 195: Attention P3 (#1207): typed TodoOrigin, upstream sync metadata, StepWait::Source,
     // per-type settings, Not-mine tombstones, candidate ledger, and act-rate reviews.
     include_str!("../migrations/195.sql"),
+    // 196: platform-neutral conversation scopes, turns, tasks, mutations, knowledge, and chan_messages.root_id (#1262).
+    include_str!("../migrations/196.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

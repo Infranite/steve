@@ -5270,6 +5270,7 @@ async fn conversation_list_last_sender_uses_only_explicit_display_names_and_enfo
                             external_id: ext_id,
                             thread_key: None,
                             reply_to: None,
+                            root_id: None,
                             sender_account_id: acc_id,
                             sender_party_id: party_id,
                             text,

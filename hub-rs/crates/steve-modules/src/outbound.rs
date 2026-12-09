@@ -306,6 +306,48 @@ pub struct KnowledgeUse {
     pub seq: Option<i64>,
 }
 
+impl From<&KnowledgeUse> for steve_types::ScopeKnowledgeRecord {
+    fn from(k: &KnowledgeUse) -> Self {
+        Self {
+            source_type: k.source_type.clone(),
+            source_id: k.source_id.clone(),
+            source_label: k.source_label.clone(),
+            level: k.level,
+            visibility: k.visibility.clone(),
+            text: k.text.clone(),
+            seq: k.seq,
+        }
+    }
+}
+
+impl From<KnowledgeUse> for steve_types::ScopeKnowledgeRecord {
+    fn from(k: KnowledgeUse) -> Self {
+        Self {
+            source_type: k.source_type,
+            source_id: k.source_id,
+            source_label: k.source_label,
+            level: k.level,
+            visibility: k.visibility,
+            text: k.text,
+            seq: k.seq,
+        }
+    }
+}
+
+impl From<steve_types::ScopeKnowledgeRecord> for KnowledgeUse {
+    fn from(r: steve_types::ScopeKnowledgeRecord) -> Self {
+        Self {
+            source_type: r.source_type,
+            source_id: r.source_id,
+            source_label: r.source_label,
+            level: r.level,
+            visibility: r.visibility,
+            text: r.text,
+            seq: r.seq,
+        }
+    }
+}
+
 /// Reason of the span a later check adds when knowledge the basis names cannot be read again: the text
 /// is not checked against all of what it was written with, so it does not pass.
 pub const R_BASIS_GONE: &str = "原来用到的知识有的已经读不到，没能全部重新检查";
@@ -588,6 +630,24 @@ mod tests {
             }
             other => panic!("unexpected prompt: {other:?}"),
         }
+    }
+
+    #[test]
+    fn scope_knowledge_record_roundtrips_with_knowledge_use() {
+        let ku = KnowledgeUse {
+            source_type: "command_tool_result".into(),
+            source_id: "cm_1".into(),
+            source_label: "日程".into(),
+            level: Level::Conclusion,
+            visibility: "space:spc_1".into(),
+            text: "Afternoon review".into(),
+            seq: Some(4),
+        };
+        let dto = steve_types::ScopeKnowledgeRecord::from(&ku);
+        let back = KnowledgeUse::from(dto.clone());
+        assert_eq!(back, ku);
+        let moved = steve_types::ScopeKnowledgeRecord::from(ku.clone());
+        assert_eq!(moved, dto);
     }
 
     #[test]

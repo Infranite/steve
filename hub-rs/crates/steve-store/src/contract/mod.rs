@@ -41,6 +41,7 @@ pub mod channel_write_policy;
 mod connection_rows;
 pub mod connections;
 mod contacts;
+pub mod conversation_scopes;
 #[cfg(feature = "testkit")]
 pub mod core_fixture;
 pub mod core_usage;
@@ -339,7 +340,7 @@ impl Drop for EndRead<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 impl<'a> R<'a> {
     pub(crate) fn test_with_backend(conn: &'a Connection, db: &'a mut dyn Backend) -> Self {
         Self {
@@ -349,6 +350,7 @@ impl<'a> R<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn split_for_test(&mut self) -> (&Connection, &mut dyn Backend) {
         (self.conn, self.db)
     }
@@ -360,7 +362,7 @@ impl<'a> W<'a> {
         self.conn
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn test_with_backend(
         store: &'a Store,
         conn: &'a Connection,

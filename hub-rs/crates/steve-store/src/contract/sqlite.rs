@@ -170,3 +170,19 @@ pub(super) fn test_message_role_steps(
         .flatten();
     Ok((text, st.get_status(StatementStatus::VmStep)))
 }
+
+#[cfg(feature = "testkit")]
+pub(crate) fn explain_plan(c: &Connection, sql: &str, values: &Values) -> Result<Vec<String>> {
+    let eqp = format!("EXPLAIN QUERY PLAN {sql}");
+    let mut st = c.prepare(&eqp).map_err(err)?;
+    let rows = st
+        .query_map(rusqlite::params_from_iter(bind(values)), |r| {
+            r.get::<_, String>(3)
+        })
+        .map_err(err)?;
+    let mut details = Vec::new();
+    for row in rows {
+        details.push(row.map_err(err)?);
+    }
+    Ok(details)
+}
