@@ -1029,6 +1029,7 @@ fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
             Dialect::Postgres.render(&crate::conversation_scopes::record_turn_send_query(
                 "w",
                 "cst_pg",
+                1,
                 is_milestone,
                 is_final,
                 ts,
@@ -2001,21 +2002,14 @@ fn postgres_contract_conversation_scopes(f: &mut Fixture) -> Result<()> {
                 now_ms: at + 9,
             },
         )?;
-        assert!(conversation_scopes::record_turn_send(
+        assert!(!conversation_scopes::record_turn_send(
             w,
             WS,
             &turn1.id,
+            1,
             true,
             true,
             Some(at + 10)
-        )?);
-        assert!(conversation_scopes::record_turn_send(
-            w,
-            WS,
-            &turn1.id,
-            false,
-            false,
-            None
         )?);
 
         let rec_fg = ScopeKnowledgeRecord {
@@ -2117,6 +2111,33 @@ fn postgres_contract_conversation_scopes(f: &mut Fixture) -> Result<()> {
             None,
             None,
         )?);
+        assert!(conversation_scopes::record_turn_send(
+            w,
+            WS,
+            &turn1.id,
+            1,
+            true,
+            false,
+            None
+        )?);
+        assert!(conversation_scopes::record_turn_send(
+            w,
+            WS,
+            &turn1.id,
+            1,
+            false,
+            true,
+            Some(at + 10)
+        )?);
+        assert!(!conversation_scopes::record_turn_send(
+            w,
+            WS,
+            &turn1.id,
+            1,
+            false,
+            false,
+            None
+        )?);
         assert!(!conversation_scopes::transition_turn_status(
             w,
             WS,
@@ -2128,10 +2149,13 @@ fn postgres_contract_conversation_scopes(f: &mut Fixture) -> Result<()> {
             None,
         )?);
         assert_eq!(
-            conversation_scopes::list_pending_turns_in_workspace(w, WS, 10)?.len(),
+            conversation_scopes::list_pending_turns_in_workspace(w, WS, None, 10)?.len(),
             1
         );
-        assert!(conversation_scopes::list_pending_turns_in_workspace(w, "other_ws", 10)?.is_empty());
+        assert!(
+            conversation_scopes::list_pending_turns_in_workspace(w, "other_ws", None, 10)?
+                .is_empty()
+        );
         assert!(conversation_scopes::list_running_tasks_in_workspace(w, WS, 10)?.is_empty());
         assert!(conversation_scopes::transition_turn_status(
             w,

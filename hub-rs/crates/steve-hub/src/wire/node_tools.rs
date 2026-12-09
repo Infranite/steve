@@ -472,6 +472,25 @@ impl NodeTools {
         self.authorize_cached_row(&current, &row.name, args).await?;
         Ok(Some(row.result))
     }
+
+    async fn ensure_live_scope_session(&self, s: &Session) -> ApiResult<()> {
+        let (store, ws, sid) = (self.store.clone(), s.workspace_id.clone(), s.id.clone());
+        let state = blocking(move || {
+            steve_store::conversation_scopes::validate_live_scope_session(&store, &ws, &sid)
+                .map_err(|_| Error::new(Code::Forbidden, "scope session validation unavailable"))
+        })
+        .await?;
+        if matches!(
+            state,
+            steve_store::conversation_scopes::LiveScopeSessionState::Denied { .. }
+        ) {
+            return Err(Error::new(
+                Code::Forbidden,
+                "scope session is no longer active",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// [`authorize`] for a turn, [`authorize_job`] for a research or dispatch job.
@@ -508,6 +527,11 @@ impl HubTools for NodeTools {
             .saved(&key, Some(digest.clone()), Some(&q.args))
             .await?
         {
+            if let Ok(Caller::Session(s) | Caller::DependencyManagement(s)) =
+                self.authorized(&q.execution, false).await
+            {
+                self.ensure_live_scope_session(&s).await?;
+            }
             return Ok(r);
         }
         let permit = self.permits.clone().try_acquire_owned().map_err(|_| {
@@ -517,6 +541,9 @@ impl HubTools for NodeTools {
             )
         })?;
         let session = self.authorized(&q.execution, true).await?;
+        if let Caller::Session(s) | Caller::DependencyManagement(s) = &session {
+            self.ensure_live_scope_session(s).await?;
+        }
         if !session.permits(&q.name) {
             return Err(denied());
         }

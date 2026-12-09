@@ -862,6 +862,20 @@ fn result(
     }
 }
 
+/// Model-free private-audience check so foreground persistent scopes still block `Level::Never`
+/// entries inside verified owner-only private spaces without invoking a disclosure model.
+pub(crate) fn check_private_never(
+    audience: &Audience,
+    text: &str,
+    knowledge: &[KnowledgeUse],
+) -> Verdict {
+    let empty_names = Names {
+        parties: Vec::new(),
+        spaces: Vec::new(),
+    };
+    check_private(audience, text, knowledge, &empty_names).verdict
+}
+
 fn check_private(
     audience: &Audience,
     text: &str,

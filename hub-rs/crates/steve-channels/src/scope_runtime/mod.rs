@@ -15,7 +15,7 @@ pub mod resolve;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use steve_store::channel_message_repo::ingress;
 use steve_store::channel_spaces::rows as space_rows;
 use steve_store::conversation_scopes::ConversationScope;
 use steve_types::{DomainEvent, Notification, ScopeKind, ScopeSurface, SessionId, WorkEvent};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::inbound::Inbound;
@@ -39,6 +39,10 @@ pub const SCOPE_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub const SCOPE_RESET_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Upper bound for async cumulative `steve_modules::outbound::check` calls (fail-closed to draft).
 pub const SCOPE_DISCLOSURE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum number of per-session transcript cursors retained in memory before oldest-touched eviction.
+pub const MAX_SESSION_CURSORS: usize = 4_096;
+/// Maximum concurrent background `WorkEvent::Session` workers spawned by [`run_scope_runtime_job`].
+pub const MAX_CONCURRENT_SCOPE_WORKERS: usize = 32;
 /// Page size for workspace-scoped sweeps (strictly `<= steve_store::conversation_scopes::MAX_SCOPE_LIST_LIMIT`).
 pub const SCOPE_LIST_PAGE_SIZE: u64 = 200;
 /// Maximum redirect hops followed when a concurrent merge rejects a reset or enqueue attempt.
@@ -54,6 +58,8 @@ pub(crate) const SURFACE_CHANNEL: &str = "channel";
 pub(crate) const LABEL_SCOPE_QUEUED: &str = "已入队持久化会话";
 pub(crate) const LABEL_SCOPE_RESET: &str = "已重置持久化会话";
 pub(crate) const LABEL_SCOPE_RESET_DEDUP: &str = "重复控制指令，已忽略";
+pub(crate) const LABEL_SCOPE_TURN_DEDUP: &str = "重复消息，已忽略";
+pub(crate) const LABEL_SCOPE_TURN_FAILED: &str = "执行失败，请稍后重试";
 pub(crate) const LABEL_SCOPE_SKIPPED_SIDE_MENTION: &str = "侧边提及他人，已忽略";
 pub(crate) const LABEL_SCOPE_SKIPPED_WITHDRAWN_ROOT: &str = "引用根消息已不可用，已忽略";
 pub(crate) const LABEL_SCOPE_SKIPPED_MERGE_ERROR: &str = "会话合并链异常，已忽略";
@@ -68,7 +74,73 @@ pub(crate) struct ActiveTurnSlot {
     pub(crate) generation: i64,
     pub(crate) started_at_ms: i64,
     pub(crate) cancel: CancellationToken,
-    pub(crate) done: Arc<Notify>,
+    pub(crate) done: CancellationToken,
+}
+
+#[derive(Default)]
+struct SessionCursorCache {
+    values: HashMap<String, (i64, u64)>,
+    order: VecDeque<(String, u64)>,
+    next_stamp: u64,
+}
+
+impl SessionCursorCache {
+    fn get(&self, session_id: &str) -> i64 {
+        self.values
+            .get(session_id)
+            .map(|(seq, _)| *seq)
+            .unwrap_or(0)
+    }
+
+    fn advance(&mut self, session_id: &str, seq: i64) {
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        let stamp = self.next_stamp;
+        let next_seq = self
+            .values
+            .get(session_id)
+            .map(|(cur, _)| (*cur).max(seq))
+            .unwrap_or(seq.max(0));
+        self.values
+            .insert(session_id.to_string(), (next_seq, stamp));
+        self.order.push_back((session_id.to_string(), stamp));
+        while self.values.len() > MAX_SESSION_CURSORS {
+            let Some((oldest_id, oldest_stamp)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .values
+                .get(&oldest_id)
+                .is_some_and(|(_, cur_stamp)| *cur_stamp == oldest_stamp)
+            {
+                self.values.remove(&oldest_id);
+            }
+        }
+        // Compact superseded stamp entries so repeated updates on one hot session stay bounded.
+        if self.order.len() > MAX_SESSION_CURSORS.saturating_mul(2) {
+            let values = &self.values;
+            self.order
+                .retain(|(id, st)| values.get(id).is_some_and(|(_, cur)| cur == st));
+        }
+    }
+
+    fn remove(&mut self, session_id: &str) {
+        self.values.remove(session_id);
+    }
+}
+
+/// RAII claim guaranteeing at most one concurrent settlement attempt per `turn_id`.
+pub(crate) struct SettlingGuard {
+    turn_id: String,
+    set: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for SettlingGuard {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.turn_id);
+    }
 }
 
 /// Process-local coordination handles for persistent IM conversation scopes.
@@ -80,7 +152,8 @@ pub(crate) struct ActiveTurnSlot {
 pub struct ScopeRuntime {
     locks: Mutex<HashMap<ScopeKey, Weak<tokio::sync::Mutex<()>>>>,
     active_turns: Mutex<HashMap<ScopeKey, ActiveTurnSlot>>,
-    session_cursors: Mutex<HashMap<String, i64>>,
+    settling_turns: Arc<Mutex<HashSet<String>>>,
+    session_cursors: Mutex<SessionCursorCache>,
 }
 
 impl ScopeRuntime {
@@ -114,7 +187,7 @@ impl ScopeRuntime {
             generation,
             started_at_ms,
             cancel: CancellationToken::new(),
-            done: Arc::new(Notify::new()),
+            done: CancellationToken::new(),
         };
         let key = (ws.to_string(), scope_hash.to_string());
         let prev = self
@@ -124,7 +197,7 @@ impl ScopeRuntime {
             .insert(key, slot.clone());
         if let Some(old) = prev {
             old.cancel.cancel();
-            old.done.notify_waiters();
+            old.done.cancel();
         }
         slot
     }
@@ -140,7 +213,7 @@ impl ScopeRuntime {
         if map.get(&key).is_some_and(|slot| slot.turn_id == turn_id)
             && let Some(removed) = map.remove(&key)
         {
-            removed.done.notify_waiters();
+            removed.done.cancel();
             return Some(removed.started_at_ms);
         }
         None
@@ -166,24 +239,57 @@ impl ScopeRuntime {
         slot
     }
 
+    /// Signals cancellation for any in-flight active turn on `(ws, scope_hash)` whose generation
+    /// is at or below `max_generation` (for example after a stale-generation `Conflict` while
+    /// persisting foreground `KnowledgeUse` during tool dispatch).
+    pub fn abort_stale_generation(&self, ws: &str, scope_hash: &str, max_generation: i64) {
+        let _ = self.cancel_active_turn_up_to(ws, scope_hash, max_generation);
+    }
+
+    pub(crate) fn is_turn_cancelled(
+        &self,
+        ws: &str,
+        scope_hash: &str,
+        turn_id: &str,
+        expected_generation: i64,
+    ) -> bool {
+        let key = (ws.to_string(), scope_hash.to_string());
+        let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&key) {
+            Some(slot) if slot.turn_id == turn_id => {
+                slot.cancel.is_cancelled() || slot.generation != expected_generation
+            }
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub(crate) fn try_begin_settling(&self, turn_id: &str) -> Option<SettlingGuard> {
+        let mut set = self
+            .settling_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !set.insert(turn_id.to_string()) {
+            return None;
+        }
+        Some(SettlingGuard {
+            turn_id: turn_id.to_string(),
+            set: self.settling_turns.clone(),
+        })
+    }
+
     pub(crate) fn session_cursor(&self, session_id: &str) -> i64 {
         self.session_cursors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(session_id)
-            .copied()
-            .unwrap_or(0)
     }
 
     pub(crate) fn advance_session_cursor(&self, session_id: &str, seq: i64) {
-        let mut map = self
-            .session_cursors
+        self.session_cursors
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(session_id.to_string()).or_insert(0);
-        if seq > *entry {
-            *entry = seq;
-        }
+            .unwrap_or_else(|e| e.into_inner())
+            .advance(session_id, seq);
     }
 
     pub(crate) fn clear_session_cursor(&self, session_id: &str) {
@@ -233,6 +339,9 @@ impl ScopeRuntime {
         let decision = match inspected {
             resolve::InboundScopeDecision::PassThrough => return Ok(None),
             resolve::InboundScopeDecision::NonOwnerContext { scope_kind } => {
+                // Non-owner, non-command remarks inside an open owner scope are intentionally left
+                // off the owner's foreground turn queue and passed through (`Ok(None)`) so history
+                // recording and any owner-configured passive space rules continue unaffected.
                 record_lifecycle(scope_kind, "non_owner_context");
                 return Ok(None);
             }
@@ -343,10 +452,11 @@ pub fn new_uuid_v4_lower() -> String {
     )
 }
 
-/// Builds the identity-neutral IM mutation replay key (`"{space_id}:{external_id}"`), intentionally
-/// excluding `connection_id` so dual-account copies map to the same SHA-256 `mutation_hash`.
+/// Builds the identity-neutral IM control mutation replay key (`"control:{space_id}:{external_id}"`),
+/// namespaced away from other mutation classes and intentionally excluding `connection_id` so
+/// dual-account copies map to the same SHA-256 `mutation_hash`.
 pub fn scope_mutation_key(space_id: &str, external_id: &str) -> String {
-    format!("{space_id}:{external_id}")
+    format!("control:{space_id}:{external_id}")
 }
 
 pub(crate) fn record_lifecycle(scope_kind: ScopeKind, action: &'static str) {
@@ -388,14 +498,81 @@ pub(crate) fn record_disclosure_verdict(stage: &'static str, verdict: &'static s
     .increment(1);
 }
 
+#[derive(Default)]
+struct SessionDispatchState {
+    in_flight: HashSet<ScopeKey>,
+    dirty: HashSet<ScopeKey>,
+}
+
+struct InFlightSessionGuard {
+    key: ScopeKey,
+    state: Arc<Mutex<SessionDispatchState>>,
+}
+
+impl Drop for InFlightSessionGuard {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.in_flight.remove(&self.key);
+        guard.dirty.remove(&self.key);
+    }
+}
+
+fn dispatch_session_event_async(
+    rt: Arc<ScopeRuntime>,
+    ch: Channels,
+    core: Arc<dyn Core>,
+    sem: Arc<Semaphore>,
+    state: Arc<Mutex<SessionDispatchState>>,
+    ws: String,
+    session_id: SessionId,
+) {
+    let key = (ws.clone(), session_id.as_str().to_string());
+    {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.in_flight.contains(&key) {
+            guard.dirty.insert(key);
+            return;
+        }
+        guard.in_flight.insert(key.clone());
+    }
+    tokio::spawn(async move {
+        let _in_flight_guard = InFlightSessionGuard {
+            key: key.clone(),
+            state: state.clone(),
+        };
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
+        loop {
+            if let Err(err) = rt
+                .handle_session_event(&ch, core.clone(), &ws, &session_id, None, ch.now())
+                .await
+            {
+                tracing::warn!(
+                    ws = %ws,
+                    session_id = %session_id,
+                    "scope runtime session event handling failed: {err}"
+                );
+            }
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.dirty.remove(&key) {
+                break;
+            }
+        }
+    });
+}
+
 /// Long-running Hub background job (`scope_idle_expiry`): runs startup pending-turn recovery once,
-/// routes [`WorkEvent::Session`] notifications to [`ScopeRuntime::handle_session_event`], and
-/// periodically sweeps scopes idle past [`SCOPE_IDLE_TIMEOUT_MS`].
+/// fans out item-less [`WorkEvent::Session`] notifications with per-session coalescing and bounded
+/// concurrency (never blocking the select loop on disclosure or outbound RPCs), reconciles running
+/// turns on each periodic tick, and sweeps scopes idle past [`SCOPE_IDLE_TIMEOUT_MS`].
 pub async fn run_scope_runtime_job(ch: Channels, mut events: mpsc::Receiver<Notification>) {
     let Some(core) = ch.flow().map(|f| f.core.clone()) else {
         return;
     };
-    let rt = ch.scope_runtime().clone();
+    let Some(rt) = ch.scope_runtime().cloned() else {
+        return;
+    };
     match rt.recover_on_startup(&ch, core.clone(), ch.now()).await {
         Ok(report) => {
             if report.cancelled_stale > 0 || report.failed_orphaned > 0 || report.dispatched > 0 {
@@ -410,6 +587,8 @@ pub async fn run_scope_runtime_job(ch: Channels, mut events: mpsc::Receiver<Noti
         Err(err) => tracing::warn!("scope runtime startup recovery failed: {err}"),
     }
 
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SCOPE_WORKERS));
+    let dispatch_state = Arc::new(Mutex::new(SessionDispatchState::default()));
     let mut interval = tokio::time::interval(SCOPE_IDLE_SWEEP_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Avoid overlapping an unnecessary immediate idle sweep before the first scheduled tick window.
@@ -422,18 +601,23 @@ pub async fn run_scope_runtime_job(ch: Channels, mut events: mpsc::Receiver<Noti
                     break;
                 };
                 if let Some(DomainEvent::Work(WorkEvent::Session { id, item_id, ws })) = note.event.as_domain()
-                    && let Err(err) = rt
-                        .handle_session_event(&ch, core.clone(), ws.as_str(), id, item_id.as_ref(), ch.now())
-                        .await
+                    && !matches!(item_id, Some(Some(_)))
                 {
-                    tracing::warn!(
-                        ws = %ws,
-                        session_id = %id,
-                        "scope runtime session event handling failed: {err}"
+                    dispatch_session_event_async(
+                        rt.clone(),
+                        ch.clone(),
+                        core.clone(),
+                        sem.clone(),
+                        dispatch_state.clone(),
+                        ws.as_str().to_string(),
+                        id.clone(),
                     );
                 }
             }
             _ = interval.tick() => {
+                if let Err(err) = recovery::reconcile_running_turns(&rt, &ch, core.clone(), ch.now()).await {
+                    tracing::warn!("scope running-turn reconciliation failed: {err}");
+                }
                 match rt.expire_idle_scopes_once(&ch, core.clone(), ch.now()).await {
                     Ok(report) if report.expired > 0 => {
                         tracing::info!(expired = report.expired, "expired idle conversation scopes");

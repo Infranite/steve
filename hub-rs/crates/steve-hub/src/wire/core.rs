@@ -800,6 +800,14 @@ impl steve_core::AgentRuntime for RoutedRuntime {
     ) -> steve_core::Result<()> {
         self.check_dispatch_choice(item_id, bot_id, Some(choice))
     }
+    fn can_run_scope_choice(
+        &self,
+        ws: &str,
+        bot_id: &str,
+        choice: &steve_node_api::HarnessChoice,
+    ) -> steve_core::Result<()> {
+        self.check_scope_dispatch_choice(ws, bot_id, Some(choice))
+    }
     fn propose_bot(
         &self,
         req: &steve_core::CreateItem,

@@ -3,15 +3,20 @@
 //! reconstruction (zero extra schema columns).
 
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use regex::Regex;
-use steve_store::channel_message_repo::ingress::{self, StoredMention};
+use steve_channel_api::PrincipalKind;
+use steve_store::channel_message_repo::ingress::{self, Stored, StoredMention};
 use steve_store::channel_spaces::rows as space_rows;
 use steve_store::conversation_scopes::{self, ConversationScope};
 use steve_types::{
     CommandBoundary, CommandToolScope, CommandToolTier, ConversationScopeRef, ItemId,
     MAX_THREAD_REFS, ScopeKind, ThreadRef,
 };
+
+static TASK_REF_CODE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b([0-9a-f]{12})\b").expect("valid task ref_code regex"));
 
 use super::{
     LABEL_SCOPE_SKIPPED_MERGE_ERROR, LABEL_SCOPE_SKIPPED_OWNER_MISMATCH,
@@ -70,6 +75,7 @@ pub(crate) struct ScopeTurnInput {
     pub(crate) space_name: String,
     pub(crate) message_id: String,
     pub(crate) external_id: String,
+    pub(crate) thread_key: Option<String>,
     pub(crate) scope_ref: ConversationScopeRef,
     pub(crate) owner_user_id: String,
     pub(crate) tool_scope: Option<CommandToolScope>,
@@ -190,8 +196,8 @@ fn boundary_breadth_rank(boundary: CommandBoundary) -> u8 {
     match boundary {
         CommandBoundary::Private => 0,
         CommandBoundary::Internal => 1,
-        CommandBoundary::Unknown => 2,
-        CommandBoundary::External => 3,
+        CommandBoundary::External => 2,
+        CommandBoundary::Unknown => 3,
     }
 }
 
@@ -254,9 +260,8 @@ pub fn extract_thread_refs(
 
     if let Some(sh) = scope_hash
         && refs.len() < MAX_THREAD_REFS
-        && let Ok(re) = Regex::new(r"\b([0-9a-f]{12})\b")
     {
-        for cap in re.captures_iter(text) {
+        for cap in TASK_REF_CODE_RE.captures_iter(text) {
             if refs.len() >= MAX_THREAD_REFS {
                 break;
             }
@@ -318,6 +323,92 @@ pub fn format_prompt_with_thread_refs(instruction: &str, refs: &[ThreadRef]) -> 
     out
 }
 
+/// Extracts the clean instruction text for dispatching a stored scope trigger message by stripping
+/// explicit command prefixes (when recognized by [`arbiter::classify_command`]) or leading `@`
+/// mentions, then appending any unread-attachment note.
+pub(crate) fn extract_dispatch_instruction(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    space_id: &str,
+    conn_id: Option<&str>,
+    message_id: &str,
+    stored: &Stored,
+) -> ChannelResult<String> {
+    let admitted = match conn_id {
+        Some(conn) => match space_rows::get_in_workspace(r, ws, space_id)? {
+            Some(space) => match arbiter::classify_command(r, ws, &space, conn, message_id)? {
+                Some(CommandMatch::Admitted(cmd)) => Some(cmd.instruction),
+                _ => None,
+            },
+            None => None,
+        },
+        None => None,
+    };
+    let body = admitted.unwrap_or_else(|| {
+        crate::rules::strip_leading_mentions(&stored.text, &stored.mention_names)
+            .trim()
+            .to_string()
+    });
+    Ok(crate::media::with_unread_note(&body, &stored.attachments))
+}
+
+fn is_connection_owner_sender(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    conn: &str,
+    owner_user_id: &str,
+    sender_account: Option<&str>,
+    sender_party: Option<&str>,
+) -> ChannelResult<bool> {
+    let conn_account = crate::bindings::connection_account(r, ws, conn)
+        .ok()
+        .map(|(account_id, _)| account_id);
+    if sender_account
+        .zip(conn_account.as_deref())
+        .is_some_and(|(sa, ca)| sa == ca)
+    {
+        return Ok(true);
+    }
+    let (effective_party, synthetic_sender) = match sender_account
+        .map(|aid| steve_store::Accounts(r).get(aid))
+        .transpose()?
+        .flatten()
+    {
+        Some(acc) => {
+            let party = sender_party
+                .map(str::to_owned)
+                .or_else(|| (!acc.party_id.trim().is_empty()).then_some(acc.party_id));
+            (
+                party,
+                crate::channel::Sender {
+                    handle: crate::channel::HandleRef::new(acc.system_id, acc.handle),
+                    display_name: None,
+                    is_bot: false,
+                    external: false,
+                    aliases: Vec::new(),
+                },
+            )
+        }
+        None => (
+            sender_party.map(str::to_owned),
+            crate::channel::Sender {
+                handle: crate::channel::HandleRef::new("", ""),
+                display_name: None,
+                is_bot: false,
+                external: false,
+                aliases: Vec::new(),
+            },
+        ),
+    };
+    arbiter::from_owner(
+        r,
+        ws,
+        &[owner_user_id.to_string()],
+        effective_party.as_deref(),
+        &synthetic_sender,
+    )
+}
+
 pub(crate) fn inspect_inbound_for_scope(
     ch: &Channels,
     ws: &str,
@@ -351,6 +442,27 @@ pub(crate) fn inspect_inbound_for_scope(
         {
             return Ok(InboundScopeDecision::PassThrough);
         }
+        let Ok(owner_user_id) = crate::compose::owner_user(r, ws, conn) else {
+            return Ok(InboundScopeDecision::PassThrough);
+        };
+        let src = ingress::source(r, ws, &inbound.message_id)?;
+        let sender_account = src
+            .as_ref()
+            .and_then(|s| s.account.as_deref())
+            .or(inbound.sender_account_id.as_deref());
+        let sender_party = src
+            .as_ref()
+            .and_then(|s| s.party.as_deref())
+            .or(inbound.sender_party_id.as_deref());
+        // Always exclude bot/system principals, even when `set.collab == true` lets bot messages
+        // clear generic inbound filtering.
+        let sender_kind = crate::membership::classify_sender_kind(r, sender_account, sender_party)?;
+        if !matches!(
+            sender_kind,
+            PrincipalKind::Human | PrincipalKind::ExternalGuest
+        ) {
+            return Ok(InboundScopeDecision::PassThrough);
+        }
         let trigger_cfg = crate::spaces::channel_settings(r, ws, conn)?
             .map(|s| crate::rules::Trigger::from_value(&s.trigger))
             .unwrap_or_else(|| crate::rules::Trigger::from_value(&serde_json::Value::Null));
@@ -358,32 +470,30 @@ pub(crate) fn inspect_inbound_for_scope(
             return Ok(InboundScopeDecision::PassThrough);
         }
 
+        // Bind owner identity strictly to this connection's `owner_user_id` (and connection account)
+        // using persisted message sender metadata so duplicate deliveries (`inbound.from_owner == false`)
+        // preserve handed-off thread semantics and multi-owner workspaces stay isolated.
+        let is_owner_sender =
+            is_connection_owner_sender(r, ws, conn, &owner_user_id, sender_account, sender_party)?;
+
         let cmd_match = crate::command_skill::pending_command_match_for_scope(
             r,
             ws,
             &space,
             conn,
             &inbound.message_id,
-            inbound.from_owner,
+            is_owner_sender,
         )?;
         let (explicit_command, admitted_instruction, cmd_from_self) = match cmd_match {
             Some(CommandMatch::BareTrigger) => return Ok(InboundScopeDecision::PassThrough),
             Some(CommandMatch::Admitted(cmd)) => (true, Some(cmd.instruction), cmd.from_self),
             None => (false, None, false),
         };
-        // Non-owner explicit trigger commands must stay exclusively on `command_skill::guard()`.
-        if explicit_command && !cmd_from_self {
+        // Non-owner explicit trigger commands (including another owner's command on this connection)
+        // must stay exclusively on `command_skill::guard()`.
+        if explicit_command && (!cmd_from_self || !is_owner_sender) {
             return Ok(InboundScopeDecision::PassThrough);
         }
-
-        let is_owner_sender = inbound.from_owner
-            || cmd_from_self
-            || arbiter::from_you(
-                r,
-                ws,
-                inbound.sender_account_id.as_deref(),
-                inbound.sender_party_id.as_deref(),
-            )?;
 
         let owner_only =
             crate::outbound_v2::gate::is_space_private_audience(r, ws, conn, &space, now_ms)?;
@@ -428,12 +538,9 @@ pub(crate) fn inspect_inbound_for_scope(
         }
 
         // In a non-owner-only space without a thread/root (already filtered out above) or when
-        // continuing an existing DM/topic without an explicit trigger, ignore side-remarks
-        // addressing colleagues (or broad mentions where `is_connection == false`).
-        if !explicit_command
-            && control_cmd.is_none()
-            && is_colleague_side_mention(r, ws, &space.id, &stored.mentions)?
-        {
+        // continuing an existing DM/topic without an explicit trigger (including `@colleague /new`),
+        // ignore side-remarks addressing colleagues (or broad mentions where `is_connection == false`).
+        if !explicit_command && is_colleague_side_mention(r, ws, &space.id, &stored.mentions)? {
             return Ok(InboundScopeDecision::Skip {
                 scope_kind: Some(scope_ref.kind),
                 action: "colleague_mention_skip",
@@ -443,7 +550,7 @@ pub(crate) fn inspect_inbound_for_scope(
 
         if must_verify_root
             && let Some(root_ext) = non_empty_trimmed(root_id.as_deref())
-            && !ingress::is_live_by_external(r, &space.id, root_ext)?
+            && !ingress::is_live_by_external(r, ws, &space.id, root_ext)?
         {
             return Ok(InboundScopeDecision::Skip {
                 scope_kind: Some(scope_ref.kind),
@@ -452,9 +559,6 @@ pub(crate) fn inspect_inbound_for_scope(
             });
         }
 
-        let Ok(owner_user_id) = crate::compose::owner_user(r, ws, conn) else {
-            return Ok(InboundScopeDecision::PassThrough);
-        };
         let mut effective_ref = scope_ref.clone();
         let mut resolved_existing_hash = None;
         if let Some(found) = existing {
@@ -547,6 +651,7 @@ pub(crate) fn inspect_inbound_for_scope(
             space_name,
             message_id: inbound.message_id.clone(),
             external_id: stored.external_id,
+            thread_key: stored.thread_key,
             scope_ref: effective_ref,
             owner_user_id,
             tool_scope,

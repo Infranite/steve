@@ -502,6 +502,7 @@ async fn deliver_one_record(
         reply_to_message_id: record.reply_to_message_id.clone(),
         sender_account_id,
         on_behalf: "none".to_owned(),
+        requirement: None,
     };
     let intent = OutboundIntent {
         idempotency_key: record.idempotency_key.clone(),

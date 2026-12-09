@@ -36,7 +36,7 @@ use steve_types::{
     mutation_hash, scope_hash,
 };
 use tempfile::TempDir;
-use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use super::control::{self, ResetOutcome};
 use super::disclosure::{self, ForegroundKnowledgeDecision};
@@ -58,8 +58,8 @@ const UUID_1: &str = "550e8400-e29b-41d4-a716-446655440901";
 
 #[derive(Default)]
 struct StartPause {
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
+    entered: CancellationToken,
+    release: CancellationToken,
 }
 
 #[derive(Default)]
@@ -69,6 +69,7 @@ struct RecordingCore {
     sent: Mutex<Vec<(String, String, String)>>,
     ended: Mutex<Vec<String>>,
     next_pause: Mutex<Option<Arc<StartPause>>>,
+    fail_next_start: Mutex<Option<String>>,
     next_id: Mutex<u64>,
 }
 
@@ -112,8 +113,11 @@ impl Core for RecordingCore {
     ) -> Result<String, ScopeSessionError> {
         let pause = self.next_pause.lock().unwrap().take();
         if let Some(p) = pause {
-            p.entered.notify_waiters();
-            p.release.notified().await;
+            p.entered.cancel();
+            p.release.cancelled().await;
+        }
+        if let Some(err) = self.fail_next_start.lock().unwrap().take() {
+            return Err(ScopeSessionError::Other(err));
         }
         let store = self.store.lock().unwrap().clone().unwrap();
         let mut seq = self.next_id.lock().unwrap();
@@ -189,8 +193,8 @@ impl Core for RecordingCore {
 enum CheckAction {
     Immediate(Verdict),
     Paused {
-        entered: Arc<Notify>,
-        release: Arc<Notify>,
+        entered: CancellationToken,
+        release: CancellationToken,
         verdict: Verdict,
     },
     Hang,
@@ -231,8 +235,8 @@ impl OutboundCheck for ScriptedCheck {
                 release,
                 verdict,
             } => {
-                entered.notify_waiters();
-                release.notified().await;
+                entered.cancel();
+                release.cancelled().await;
                 verdict
             }
             CheckAction::Hang => {
@@ -385,6 +389,7 @@ async fn build_fixture() -> Fixture {
     let ch = Channels::builder(env.modules.clone(), conns, Arc::new(flow.clone()))
         .adapter(fake)
         .flow(flow)
+        .scope_runtime(Arc::new(ScopeRuntime::new()))
         .build();
     let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
     let bound =
@@ -1048,6 +1053,7 @@ async fn topic_and_reply_tree_continue_same_session_and_isolate_non_owner_mentio
         assert!(
             fx.ch
                 .scope_runtime()
+                .expect("scope runtime wired")
                 .try_handle_v2_inbound(&fx.ch, WS, &fx.own_conn, &inb, now + 14)
                 .await
                 .unwrap()
@@ -1064,7 +1070,7 @@ async fn topic_and_reply_tree_continue_same_session_and_isolate_non_owner_mentio
     let tree_pending = fx
         .env
         .store()
-        .read(|r| conversation_scopes::list_pending_turns_in_workspace(r, WS, 50))
+        .read(|r| conversation_scopes::list_pending_turns_in_workspace(r, WS, None, 50))
         .unwrap()
         .into_iter()
         .filter(|t| t.scope_hash == tree_scope.scope_hash)
@@ -1076,7 +1082,7 @@ async fn topic_and_reply_tree_continue_same_session_and_isolate_non_owner_mentio
     let turns_before = fx
         .env
         .store()
-        .read(|r| conversation_scopes::list_pending_turns_in_workspace(r, WS, 200))
+        .read(|r| conversation_scopes::list_pending_turns_in_workspace(r, WS, None, 200))
         .unwrap()
         .len();
     let muts_before = fx
@@ -1197,7 +1203,7 @@ async fn topic_and_reply_tree_continue_same_session_and_isolate_non_owner_mentio
     let turns_after = fx
         .env
         .store()
-        .read(|r| conversation_scopes::list_pending_turns_in_workspace(r, WS, 200))
+        .read(|r| conversation_scopes::list_pending_turns_in_workspace(r, WS, None, 200))
         .unwrap()
         .len();
     let muts_after = fx
@@ -1342,7 +1348,7 @@ async fn atomic_reset_dedup_background_task_listing_and_distinct_resets() {
 
     let mkey1 = super::scope_mutation_key(&space_id, "om_new_1");
     let res1 = control::execute_reset(
-        fx.ch.scope_runtime(),
+        fx.ch.scope_runtime().expect("scope runtime wired"),
         &fx.ch,
         fx.core.clone(),
         WS,
@@ -1396,7 +1402,7 @@ async fn atomic_reset_dedup_background_task_listing_and_distinct_resets() {
 
     // Dual-account duplicate delivery with the same external_id is idempotently dropped.
     let dup = control::execute_reset(
-        fx.ch.scope_runtime(),
+        fx.ch.scope_runtime().expect("scope runtime wired"),
         &fx.ch,
         fx.core.clone(),
         WS,
@@ -1412,7 +1418,7 @@ async fn atomic_reset_dedup_background_task_listing_and_distinct_resets() {
     // A second distinct external_id (`/clear`) increments generation to 2.
     let mkey2 = super::scope_mutation_key(&space_id, "om_clear_2");
     let res2 = control::execute_reset(
-        fx.ch.scope_runtime(),
+        fx.ch.scope_runtime().expect("scope runtime wired"),
         &fx.ch,
         fx.core.clone(),
         WS,
@@ -1451,6 +1457,7 @@ async fn late_start_session_is_ended_when_reset_races_and_stale_knowledge_aborts
         space_name: "Race".into(),
         message_id: mid,
         external_id: "om_race_1".into(),
+        thread_key: None,
         scope_ref: scope_ref.clone(),
         owner_user_id: OWNER_USER.into(),
         tool_scope: None,
@@ -1458,7 +1465,7 @@ async fn late_start_session_is_ended_when_reset_races_and_stale_knowledge_aborts
         primary_item_id: None,
     };
     let EnqueueOutcome::Queued { scope, .. } = queue::enqueue_turn_for_input(
-        fx.ch.scope_runtime(),
+        fx.ch.scope_runtime().expect("scope runtime wired"),
         &fx.ch,
         fx.core.clone(),
         &input,
@@ -1473,9 +1480,19 @@ async fn late_start_session_is_ended_when_reset_races_and_stale_knowledge_aborts
     let core_bg = fx.core.clone();
     let sh = scope.scope_hash.clone();
     let handle = tokio::spawn(async move {
-        queue::dispatch_next_turn(ch_bg.scope_runtime(), &ch_bg, core_bg, WS, &sh, now + 3).await
+        queue::dispatch_next_turn(
+            ch_bg.scope_runtime().expect("scope runtime wired"),
+            &ch_bg,
+            core_bg,
+            WS,
+            &sh,
+            now + 3,
+        )
+        .await
     });
-    pause.entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(10), pause.entered.cancelled())
+        .await
+        .expect("timed out waiting for paused start_scope_session");
 
     // `/new` commits generation 1 while generation 0's `start_scope_session` is suspended.
     let mh = mutation_hash(&scope.scope_hash, "race_new").unwrap();
@@ -1495,8 +1512,12 @@ async fn late_start_session_is_ended_when_reset_races_and_stale_knowledge_aborts
         })
         .unwrap();
 
-    pause.release.notify_waiters();
-    let step = handle.await.unwrap().unwrap();
+    pause.release.cancel();
+    let step = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("timed out waiting for dispatch_next_turn after reset")
+        .unwrap()
+        .unwrap();
     assert!(matches!(step, DispatchStep::StaleGenerationAborted { .. }));
     let (_, late_sid) = &fx.core.started.lock().unwrap()[0];
     assert!(fx.core.ended.lock().unwrap().contains(late_sid));
@@ -1641,7 +1662,7 @@ async fn merge_redirects_closed_orphan_reopen_and_membership_tightening() {
 
     // `execute_reset` on merged source redirects to terminal target.
     let out = control::execute_reset(
-        fx.ch.scope_runtime(),
+        fx.ch.scope_runtime().expect("scope runtime wired"),
         &fx.ch,
         fx.core.clone(),
         WS,
@@ -1658,7 +1679,7 @@ async fn merge_redirects_closed_orphan_reopen_and_membership_tightening() {
 
     // Orphaned merged row (`merged_into_scope_hash IS NULL`) reopens cleanly to `Open`.
     let reopen = control::execute_reset(
-        fx.ch.scope_runtime(),
+        fx.ch.scope_runtime().expect("scope runtime wired"),
         &fx.ch,
         fx.core.clone(),
         WS,
@@ -1702,7 +1723,7 @@ async fn merge_redirects_closed_orphan_reopen_and_membership_tightening() {
         })
         .unwrap();
     let tightened = control::handle_membership_changed(
-        fx.ch.scope_runtime(),
+        fx.ch.scope_runtime().expect("scope runtime wired"),
         &fx.ch,
         fx.core.clone(),
         WS,
@@ -1737,7 +1758,7 @@ async fn merge_redirects_closed_orphan_reopen_and_membership_tightening() {
         now + 9,
     );
     let enq = queue::enqueue_turn_for_input(
-        fx.ch.scope_runtime(),
+        fx.ch.scope_runtime().expect("scope runtime wired"),
         &fx.ch,
         fx.core.clone(),
         &ScopeTurnInput {
@@ -1747,6 +1768,7 @@ async fn merge_redirects_closed_orphan_reopen_and_membership_tightening() {
             space_name: "Merge".into(),
             message_id: mid,
             external_id: "om_merge_enq".into(),
+            thread_key: None,
             scope_ref: ref_src,
             owner_user_id: OWNER_USER.into(),
             tool_scope: None,
@@ -1847,8 +1869,8 @@ async fn cumulative_disclosure_is_lock_free_and_fails_closed_on_toctou_and_trunc
         })
         .unwrap();
 
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
     fx.check.push(CheckAction::Paused {
         entered: entered.clone(),
         release: release.clone(),
@@ -1860,7 +1882,7 @@ async fn cumulative_disclosure_is_lock_free_and_fails_closed_on_toctou_and_trunc
     let t2_id = t2.id.clone();
     let fin = tokio::spawn(async move {
         queue::complete_running_turn_with_reply(
-            ch_bg.scope_runtime(),
+            ch_bg.scope_runtime().expect("scope runtime wired"),
             &ch_bg,
             core_bg,
             WS,
@@ -1872,7 +1894,9 @@ async fn cumulative_disclosure_is_lock_free_and_fails_closed_on_toctou_and_trunc
         )
         .await
     });
-    entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(10), entered.cancelled())
+        .await
+        .expect("timed out waiting for paused disclosure check");
 
     // Concurrent `store.write` succeeds immediately while `outbound::check` awaits.
     let k2 = sample_knowledge("k2", "concurrently appended knowledge");
@@ -1888,7 +1912,7 @@ async fn cumulative_disclosure_is_lock_free_and_fails_closed_on_toctou_and_trunc
         .unwrap(),
         ForegroundKnowledgeDecision::Continue
     );
-    release.notify_waiters();
+    release.cancel();
     let out = fin.await.unwrap().unwrap();
     assert!(matches!(
         out,
@@ -1975,7 +1999,7 @@ async fn cumulative_disclosure_is_lock_free_and_fails_closed_on_toctou_and_trunc
         })
         .unwrap();
     let trunc_out = queue::complete_running_turn_with_reply(
-        fx.ch.scope_runtime(),
+        fx.ch.scope_runtime().expect("scope runtime wired"),
         &fx.ch,
         fx.core.clone(),
         WS,
@@ -2086,7 +2110,7 @@ async fn disclosure_timeout_and_unchecked_fail_closed_to_draft() {
             .unwrap();
         fx.check.push(action);
         let out = queue::complete_running_turn_with_reply(
-            fx.ch.scope_runtime(),
+            fx.ch.scope_runtime().expect("scope runtime wired"),
             &fx.ch,
             fx.core.clone(),
             WS,
@@ -2129,7 +2153,6 @@ async fn startup_recovery_and_idle_expiry_sweep() {
         })
         .await
         .unwrap();
-    fx.core.end_scope_session(WS, &dead_sid).await.unwrap();
 
     let idle_sid = fx
         .core
@@ -2320,11 +2343,16 @@ async fn startup_recovery_and_idle_expiry_sweep() {
             ))
         })
         .unwrap();
+    fx.core.end_scope_session(WS, &dead_sid).await.unwrap();
 
-    let rec_report =
-        recovery::recover_on_startup(fx.ch.scope_runtime(), &fx.ch, fx.core.clone(), now + 10)
-            .await
-            .unwrap();
+    let rec_report = recovery::recover_on_startup(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        now + 10,
+    )
+    .await
+    .unwrap();
     assert_eq!(rec_report.cancelled_stale, 1);
     assert_eq!(rec_report.failed_orphaned, 1);
     assert_eq!(rec_report.dispatched, 1);
@@ -2369,10 +2397,14 @@ async fn startup_recovery_and_idle_expiry_sweep() {
 
     // 24 h idle expiry transitions `thr_idle` to `expired` and ends its session.
     let exp_at = now + SCOPE_IDLE_TIMEOUT_MS + 1;
-    let exp_report =
-        recovery::expire_idle_scopes_once(fx.ch.scope_runtime(), &fx.ch, fx.core.clone(), exp_at)
-            .await
-            .unwrap();
+    let exp_report = recovery::expire_idle_scopes_once(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        exp_at,
+    )
+    .await
+    .unwrap();
     assert!(exp_report.expired >= 1);
     assert!(exp_report.ended_sessions >= 1);
     assert!(fx.core.ended.lock().unwrap().contains(&idle_sid));
@@ -2399,7 +2431,7 @@ async fn startup_recovery_and_idle_expiry_sweep() {
         exp_at + 1,
     );
     let reopened = queue::enqueue_turn_for_input(
-        fx.ch.scope_runtime(),
+        fx.ch.scope_runtime().expect("scope runtime wired"),
         &fx.ch,
         fx.core.clone(),
         &ScopeTurnInput {
@@ -2409,6 +2441,7 @@ async fn startup_recovery_and_idle_expiry_sweep() {
             space_name: "Rec".into(),
             message_id: m_reopen,
             external_id: "om_reopen_1".into(),
+            thread_key: None,
             scope_ref: ref_idle,
             owner_user_id: OWNER_USER.into(),
             tool_scope: None,
@@ -2426,4 +2459,1183 @@ async fn startup_recovery_and_idle_expiry_sweep() {
     // Suppress unused helper guard if runtime scope check passes.
     let _ = ScopeRuntime::new();
     let _ = (ScopeKind::Topic, ScopeSurface::Channel);
+}
+
+fn test_inbound(
+    space_id: &str,
+    message_id: String,
+    sender_account_id: &str,
+    from_owner: bool,
+) -> crate::inbound::Inbound {
+    crate::inbound::Inbound {
+        message_id,
+        space_id: space_id.to_string(),
+        duplicate: false,
+        blocked: false,
+        space_created: false,
+        decision_id: None,
+        sender_account_id: Some(sender_account_id.to_string()),
+        sender_party_id: None,
+        sender_is_ours: false,
+        type_key: "im.message".into(),
+        event: None,
+        facts: None,
+        from_owner,
+        history: None,
+        next: crate::Next::Own,
+        response: None,
+    }
+}
+
+fn make_owner_created_event(
+    remote: &str,
+    ext_id: &str,
+    thread_id: Option<&str>,
+    text: &str,
+    now: i64,
+) -> MessageCreatedEvent {
+    let remote_id = RemoteSpaceId::new(remote);
+    MessageCreatedEvent {
+        locator: MessageLocator::from_platform(remote_id, PlatformMessageId::new(ext_id)),
+        thread_id: thread_id.map(ThreadId::new),
+        root_locator: None,
+        reply_to: None,
+        sender: PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+        actor_origin: ActorOrigin::SelfManual,
+        content: MessageContent::plain(text),
+        created_at: TimestampMs::new(now),
+        edited_at: None,
+        mentions_self: false,
+        is_backfill: false,
+        reactions: vec![],
+        deleted: None,
+    }
+}
+
+async fn send_v2_owner_msg(
+    fx: &Fixture,
+    remote: &str,
+    ext_id: &str,
+    thread_id: Option<&str>,
+    text: &str,
+    now: i64,
+) -> String {
+    let created = make_owner_created_event(remote, ext_id, thread_id, text, now);
+    fx.driver.seed_history_message(created.clone());
+    match inbound_v2::handle_envelope(
+        &fx.ch,
+        WS,
+        &fx.bound,
+        env_of(
+            &format!("ev_{ext_id}_{now}"),
+            now,
+            InboundEvent::MessageCreated(created),
+        ),
+    )
+    .await
+    .expect("handle owner inbound envelope")
+    {
+        InboundV2Outcome::StoredMessage { message_id, .. } => message_id,
+        other => panic!("unexpected inbound outcome: {other:?}"),
+    }
+}
+
+fn set_session_status(store: &Store, sid: &str, status: &str) {
+    store
+        .sessions()
+        .patch(
+            sid,
+            &steve_store::SessionPatch {
+                status: Some(status.into()),
+                ..Default::default()
+            },
+        )
+        .expect("patch session status");
+}
+
+#[tokio::test]
+async fn r2_transcript_extraction_pages_concats_excludes_thought_user_handles_tool_empty_and_restart()
+ {
+    let fx = build_fixture().await;
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let bot_driver = fx.driver.clone();
+    let scope_ref = ConversationScopeRef::im_topic(WS, &space_id, "th_tr");
+
+    // Turn 1 dispatched through real `inbound_v2::handle_envelope` (also asserts `/a ` prefix stripped).
+    let _m1 = send_v2_owner_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        "om_tr_1",
+        Some("th_tr"),
+        "/a summarize status",
+        now + 1,
+    )
+    .await;
+    let (req1, sid) = fx.core.started.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(req1.opening.as_deref(), Some("summarize status"));
+
+    // Emit >220 transcript entries (exceeding old 200-row ceiling): user, thought, preamble before
+    // tool call, tool start, multi-chunk assistant reply, late update for the earlier tool call,
+    // and non-steve.v1 kinds that must be ignored.
+    let ev = fx.env.store().events();
+    ev.add(
+        &sid,
+        "user",
+        json!({"text": "summarize status", "via": "steve"}),
+    )
+    .unwrap();
+    for i in 0..220 {
+        ev.add(
+            &sid,
+            "text",
+            json!({"role": "thought", "message": "m_th", "text": format!("SECRET_THOUGHT_{i}")}),
+        )
+        .unwrap();
+    }
+    ev.add(
+        &sid,
+        "text",
+        json!({"role": "assistant", "message": "m_pre", "text": "PREAMBLE_BEFORE_TOOL"}),
+    )
+    .unwrap();
+    ev.add(
+        &sid,
+        "tool",
+        json!({"tool": {"id": "call_1", "status": "running"}}),
+    )
+    .unwrap();
+    ev.add(
+        &sid,
+        "text",
+        json!({"role": "assistant", "message": "m_fin", "text": "Final "}),
+    )
+    .unwrap();
+    ev.add(
+        &sid,
+        "text",
+        json!({"role": "thought", "message": "m_th2", "text": "HIDDEN_CHAIN_OF_THOUGHT"}),
+    )
+    .unwrap();
+    ev.add(
+        &sid,
+        "text",
+        json!({"role": "assistant", "message": "m_fin", "text": "answer #42"}),
+    )
+    .unwrap();
+    ev.add(
+        &sid,
+        "tool",
+        json!({"tool": {"id": "call_1", "status": "done"}}),
+    )
+    .unwrap();
+    ev.add(&sid, "output", json!({"text": "NON_V1_OUTPUT_IGNORED"}))
+        .unwrap();
+    ev.add(
+        &sid,
+        "text",
+        json!({"role": "assistant", "message": "m_fin", "text": "!"}),
+    )
+    .unwrap();
+    set_session_status(fx.env.store(), &sid, "idle");
+
+    fx.ch
+        .scope_runtime()
+        .expect("scope runtime wired")
+        .handle_session_event(
+            &fx.ch,
+            fx.core.clone(),
+            WS,
+            &sid.clone().into(),
+            None,
+            now + 5,
+        )
+        .await
+        .unwrap();
+    let sent = bot_driver.sent_messages();
+    assert_eq!(sent.len(), 1);
+    let body = format!("{:?}", sent[0].0.content);
+    assert!(body.contains("Final answer #42!"), "got {body}");
+    assert!(!body.contains("SECRET_THOUGHT"), "leaked thought: {body}");
+    assert!(
+        !body.contains("HIDDEN_CHAIN_OF_THOUGHT"),
+        "leaked thought: {body}"
+    );
+    assert!(
+        !body.contains("PREAMBLE_BEFORE_TOOL"),
+        "leaked preamble: {body}"
+    );
+    assert!(
+        !body.contains("NON_V1_OUTPUT_IGNORED"),
+        "read non-v1 event: {body}"
+    );
+
+    // Turn 2: session goes idle with only a thought entry (empty assistant reply) -> turn Failed,
+    // slot released (never pinned Running) and Turn 1 text NOT replayed.
+    let m2 = seed_msg(
+        fx.env.store(),
+        &space_id,
+        "om_tr_2",
+        &fx.owner_acc,
+        Some("th_tr"),
+        None,
+        None,
+        "second question",
+        json!([]),
+        now + 10,
+    );
+    set_session_status(fx.env.store(), &sid, "running");
+    let enq2 = queue::enqueue_turn_for_input(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        &ScopeTurnInput {
+            ws: WS.into(),
+            connection_id: fx.own_conn.clone(),
+            space_id: space_id.clone(),
+            space_name: "Grp".into(),
+            message_id: m2,
+            external_id: "om_tr_2".into(),
+            thread_key: Some("th_tr".into()),
+            scope_ref: scope_ref.clone(),
+            owner_user_id: OWNER_USER.into(),
+            tool_scope: None,
+            instruction: "second question".into(),
+            primary_item_id: None,
+        },
+        now + 10,
+    )
+    .await
+    .unwrap();
+    let (sh, t2_id) = match enq2 {
+        EnqueueOutcome::Queued { scope, turn, .. } => (scope.scope_hash, turn.id),
+        other => panic!("expected queued, got {other:?}"),
+    };
+    let step2 = queue::dispatch_next_turn(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sh,
+        now + 11,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(step2, DispatchStep::Dispatched { ref session_id, .. } if session_id == &sid));
+    ev.add(
+        &sid,
+        "text",
+        json!({"role": "thought", "message": "m_t2", "text": "only thinking"}),
+    )
+    .unwrap();
+    set_session_status(fx.env.store(), &sid, "idle");
+    fx.ch
+        .scope_runtime()
+        .expect("scope runtime wired")
+        .handle_session_event(
+            &fx.ch,
+            fx.core.clone(),
+            WS,
+            &sid.clone().into(),
+            None,
+            now + 12,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t2_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Failed
+    );
+    assert_eq!(bot_driver.sent_messages().len(), 1);
+
+    // Turn 3 with fresh ScopeRuntime (simulating cold restart where session cursor is empty):
+    // without a new `user` boundary event, Turn 1's transcript must NOT be replayed.
+    let cold_rt = ScopeRuntime::new();
+    let m3 = seed_msg(
+        fx.env.store(),
+        &space_id,
+        "om_tr_3",
+        &fx.owner_acc,
+        Some("th_tr"),
+        None,
+        None,
+        "third question after restart",
+        json!([]),
+        now + 20,
+    );
+    let t3 = fx
+        .env
+        .store()
+        .write(|w| {
+            let turn = conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &sh,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: &m3,
+                    trigger_external_id: Some("om_tr_3"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 20,
+                },
+            )?;
+            conversation_scopes::transition_turn_status(
+                w,
+                WS,
+                &turn.id,
+                TurnStatus::Queued,
+                0,
+                TurnStatus::Running,
+                None,
+                None,
+            )?;
+            Ok::<_, steve_store::StoreError>(turn)
+        })
+        .unwrap();
+    // `recover_on_startup` triggers completion check on the idle session; cold restart sees Turn 1's
+    // user event ("summarize status") != Turn 3 ("third question after restart"), so it fails instead
+    // of replaying Turn 1.
+    cold_rt
+        .recover_on_startup(&fx.ch, fx.core.clone(), now + 21)
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t3.id))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Failed
+    );
+    assert_eq!(bot_driver.sent_messages().len(), 1);
+}
+
+#[tokio::test]
+async fn r2_reset_drain_timeout_blocks_stale_send_dedups_double_settle_and_fails_on_draft_error() {
+    let fx = build_fixture().await;
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let bot_driver = fx.driver.clone();
+    let scope_ref = ConversationScopeRef::im_topic(WS, &space_id, "th_race");
+    let m1 = seed_msg(
+        fx.env.store(),
+        &space_id,
+        "om_race_1",
+        &fx.owner_acc,
+        Some("th_race"),
+        None,
+        None,
+        "/a slow question",
+        json!([]),
+        now,
+    );
+    let (sh, t1_id) = match queue::enqueue_turn_for_input(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        &ScopeTurnInput {
+            ws: WS.into(),
+            connection_id: fx.own_conn.clone(),
+            space_id: space_id.clone(),
+            space_name: "Race".into(),
+            message_id: m1,
+            external_id: "om_race_1".into(),
+            thread_key: Some("th_race".into()),
+            scope_ref: scope_ref.clone(),
+            owner_user_id: OWNER_USER.into(),
+            tool_scope: None,
+            instruction: "slow question".into(),
+            primary_item_id: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    {
+        EnqueueOutcome::Queued { scope, turn, .. } => (scope.scope_hash, turn.id),
+        other => panic!("expected queued, got {other:?}"),
+    };
+    let _ = queue::dispatch_next_turn(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sh,
+        now + 1,
+    )
+    .await
+    .unwrap();
+
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    fx.check.push(CheckAction::Paused {
+        entered: entered.clone(),
+        release: release.clone(),
+        verdict: Verdict::Pass,
+    });
+    let ch_c = fx.ch.clone();
+    let core_c = fx.core.clone();
+    let sh_c = sh.clone();
+    let t1_c = t1_id.clone();
+    let settle_task = tokio::spawn(async move {
+        queue::complete_running_turn_with_reply(
+            ch_c.scope_runtime().expect("scope runtime wired"),
+            &ch_c,
+            core_c,
+            WS,
+            &sh_c,
+            &t1_c,
+            0,
+            "stale gen 0 answer",
+            now + 2,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), entered.cancelled())
+        .await
+        .expect("timed out waiting for paused disclosure check");
+
+    // Concurrent `/new` hits the 2 s drain timeout while disclosure check is still suspended.
+    let reset = control::execute_reset(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sh,
+        "control:race:reset1",
+        ScopeControlCommand::New,
+        now + 3,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reset, ResetOutcome::Reset { scope, .. } if scope.generation == 1));
+    release.cancel();
+    let outcome = settle_task.await.unwrap().unwrap();
+    assert_eq!(outcome, TurnCompletionOutcome::AbortedStaleGeneration);
+    assert!(bot_driver.sent_messages().is_empty());
+    let t1_row = fx
+        .env
+        .store()
+        .read(|r| conversation_scopes::get_turn(r, WS, &t1_id))
+        .unwrap()
+        .unwrap();
+    assert!(!t1_row.final_sent);
+    assert_eq!(t1_row.status, TurnStatus::Cancelled);
+
+    // Concurrent double-entry settlement on a fresh gen-1 turn emits at most 1 outbound message.
+    fx.driver.seed_history_message(make_owner_created_event(
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        "om_race_2",
+        Some("th_race"),
+        "gen 1 question",
+        now + 10,
+    ));
+    let m2 = seed_msg(
+        fx.env.store(),
+        &space_id,
+        "om_race_2",
+        &fx.owner_acc,
+        Some("th_race"),
+        None,
+        None,
+        "gen 1 question",
+        json!([]),
+        now + 10,
+    );
+    let t2_id = match queue::enqueue_turn_for_input(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        &ScopeTurnInput {
+            ws: WS.into(),
+            connection_id: fx.own_conn.clone(),
+            space_id: space_id.clone(),
+            space_name: "Race".into(),
+            message_id: m2,
+            external_id: "om_race_2".into(),
+            thread_key: Some("th_race".into()),
+            scope_ref: scope_ref.clone(),
+            owner_user_id: OWNER_USER.into(),
+            tool_scope: None,
+            instruction: "gen 1 question".into(),
+            primary_item_id: None,
+        },
+        now + 10,
+    )
+    .await
+    .unwrap()
+    {
+        EnqueueOutcome::Queued { turn, .. } => turn.id,
+        other => panic!("expected queued, got {other:?}"),
+    };
+    let _ = queue::dispatch_next_turn(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sh,
+        now + 11,
+    )
+    .await
+    .unwrap();
+    let entered2 = CancellationToken::new();
+    let release2 = CancellationToken::new();
+    fx.check.push(CheckAction::Paused {
+        entered: entered2.clone(),
+        release: release2.clone(),
+        verdict: Verdict::Pass,
+    });
+    let ch1 = fx.ch.clone();
+    let core1 = fx.core.clone();
+    let sh1 = sh.clone();
+    let t2_a = t2_id.clone();
+    let first = tokio::spawn(async move {
+        queue::complete_running_turn_with_reply(
+            ch1.scope_runtime().expect("scope runtime wired"),
+            &ch1,
+            core1,
+            WS,
+            &sh1,
+            &t2_a,
+            1,
+            "single delivery",
+            now + 12,
+        )
+        .await
+        .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(10), entered2.cancelled())
+        .await
+        .expect("timed out waiting for second paused disclosure check");
+    let second = queue::complete_running_turn_with_reply(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sh,
+        &t2_id,
+        1,
+        "single delivery",
+        now + 12,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second, TurnCompletionOutcome::NotRunning);
+    release2.cancel();
+    let sent_mid = match first.await.unwrap() {
+        TurnCompletionOutcome::Delivered { message_id } => {
+            message_id.expect("persisted outbound message id")
+        }
+        other => panic!("expected delivered, got {other:?}"),
+    };
+    assert_eq!(bot_driver.sent_messages().len(), 1);
+
+    // P1-1: persisted outbound row keeps canonical `on_behalf = "none"` (never `"owner_command"`).
+    let persisted = fx
+        .env
+        .store()
+        .read(|r| steve_store::channel_message_repo::outbound::send_row(r, &sent_mid))
+        .unwrap()
+        .expect("stored outbound message");
+    assert_eq!(persisted.on_behalf, "none");
+
+    // Draft persistence failure marks turn `Failed` and releases active slot instead of leaving Running.
+    let m3 = seed_msg(
+        fx.env.store(),
+        &space_id,
+        "om_race_3",
+        &fx.owner_acc,
+        Some("th_race"),
+        None,
+        None,
+        "draft err turn",
+        json!([]),
+        now + 20,
+    );
+    let t3_id = match queue::enqueue_turn_for_input(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        &ScopeTurnInput {
+            ws: WS.into(),
+            connection_id: fx.own_conn.clone(),
+            space_id: space_id.clone(),
+            space_name: "Race".into(),
+            message_id: m3,
+            external_id: "om_race_3".into(),
+            thread_key: Some("th_race".into()),
+            scope_ref,
+            owner_user_id: OWNER_USER.into(),
+            tool_scope: None,
+            instruction: "draft err turn".into(),
+            primary_item_id: None,
+        },
+        now + 20,
+    )
+    .await
+    .unwrap()
+    {
+        EnqueueOutcome::Queued { turn, .. } => turn.id,
+        other => panic!("expected queued, got {other:?}"),
+    };
+    let _ = queue::dispatch_next_turn(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sh,
+        now + 21,
+    )
+    .await
+    .unwrap();
+    fx.check.push(CheckAction::Immediate(Verdict::Leak));
+    // Pre-insert a row colliding with the deterministic draft message id (with `decision = NULL`)
+    // so `persist_fail_closed_draft` hits a primary-key error via `open_draft_as`.
+    let colliding_id =
+        crate::deliver::operation_message_id(WS, &format!("scope_turn:{t3_id}:draft"));
+    fx.env
+        .store()
+        .write(|w| {
+            steve_store::channel_message_repo::outbound::insert(
+                w,
+                &steve_store::channel_message_repo::outbound::NewMessage {
+                    id: &colliding_id,
+                    ws: WS,
+                    space: &space_id,
+                    thread: Some("th_race"),
+                    reply_to: None,
+                    account: None,
+                    persona: None,
+                    on_behalf: "none",
+                    text: Some("pre-existing collision"),
+                    status: "failed",
+                    created: now + 21,
+                },
+            )
+        })
+        .unwrap();
+    let draft_err_outcome = queue::complete_running_turn_with_reply(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sh,
+        &t3_id,
+        1,
+        "leaked secret text",
+        now + 22,
+    )
+    .await
+    .unwrap();
+    assert_eq!(draft_err_outcome, TurnCompletionOutcome::Failed);
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t3_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Failed
+    );
+    assert!(
+        fx.ch
+            .scope_runtime()
+            .expect("scope runtime wired")
+            .release_active_turn(WS, &sh, &t3_id)
+            .is_none(),
+        "active slot must already be released"
+    );
+}
+
+#[tokio::test]
+async fn r2_multi_owner_isolation_bot_collab_off_mode_send_dispatch_fail_and_private_never() {
+    let fx = build_fixture().await;
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let bot_driver = fx.driver.clone();
+
+    // Seed second owner `owner_b_id`, a bot contact, and a system account; turn `collab = true` on space.
+    let owner_b_id = fx
+        .env
+        .store()
+        .users()
+        .create("u_owner_b", "Owner B", None, "owner")
+        .unwrap();
+    let (owner_b_acc, bot_acc, sys_acc) = fx
+        .env
+        .store()
+        .write(|w| -> steve_store::Result<_> {
+            if w.members().role(WS, &owner_b_id)?.is_none() {
+                w.members().add(WS, &owner_b_id, "owner", now)?;
+            }
+            let party_b =
+                steve_modules::contacts::service::ensure_base(w, &caller(WS, &owner_b_id))
+                    .expect("owner b base party");
+            let owner_b_acc = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: ext_ws::SYSTEM.into(),
+                    family: ext_ws::SYSTEM.into(),
+                    party_id: party_b.id,
+                    kind: "personal".into(),
+                    handle: "fake-realm-1:id:owner_b".into(),
+                    handle_display: "owner_b".into(),
+                    display_name: "Owner B".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let mut bot_party_new = steve_store::NewParty::new("contact", "Helper Bot", ME);
+            bot_party_new.contact_kind = Some("bot".into());
+            let bot_party = steve_store::Contacts::new(w).insert(WS, &bot_party_new)?;
+            let bot_acc = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: ext_ws::SYSTEM.into(),
+                    family: ext_ws::SYSTEM.into(),
+                    party_id: bot_party.id,
+                    kind: "personal".into(),
+                    handle: "fake-realm-1:id:helper_bot".into(),
+                    handle_display: "helper_bot".into(),
+                    display_name: "Helper Bot".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let sys_party = steve_store::Contacts::new(w)
+                .insert(WS, &steve_store::NewParty::new("system", "System", ME))?;
+            let sys_acc = steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: ext_ws::SYSTEM.into(),
+                    family: ext_ws::SYSTEM.into(),
+                    party_id: sys_party.id,
+                    kind: "system".into(),
+                    handle: "fake-realm-1:id:sys".into(),
+                    handle_display: "sys".into(),
+                    display_name: "System".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            Ok((owner_b_acc.id, bot_acc.id, sys_acc.id))
+        })
+        .unwrap();
+    let sp_settings = fx
+        .env
+        .store()
+        .read(|r| crate::spaces::settings(r, &space_id))
+        .unwrap();
+    fx.env
+        .store()
+        .write(|w| {
+            steve_store::channel_spaces::preferences::configure(
+                w,
+                &space_id,
+                &steve_store::channel_spaces::preferences::Settings {
+                    duty: &sp_settings.duty,
+                    rules: sp_settings.rules.as_ref(),
+                    participation_mode: sp_settings.participation_mode,
+                    item_intake: None,
+                    item_intake_set_by: sp_settings.item_intake_set_by.as_deref(),
+                    collab: true,
+                    memory_scope: &sp_settings.memory_scope,
+                    disclosure: &sp_settings.disclosure,
+                    item_defaults: &sp_settings.item_defaults,
+                    revision: sp_settings.revision + 1,
+                },
+                now,
+            )
+        })
+        .unwrap();
+
+    // Multi-owner isolation + bot (even with collab = true) + system senders must all be rejected.
+    for (idx, sender_acc) in [owner_b_acc.as_str(), bot_acc.as_str(), sys_acc.as_str()]
+        .into_iter()
+        .enumerate()
+    {
+        let mid = seed_msg(
+            fx.env.store(),
+            &space_id,
+            &format!("om_deny_{idx}"),
+            sender_acc,
+            Some("th_iso"),
+            None,
+            None,
+            "/a run privileged command",
+            json!([]),
+            now + idx as i64,
+        );
+        let res = fx
+            .ch
+            .scope_runtime()
+            .expect("scope runtime wired")
+            .try_handle_v2_inbound_with_core(
+                &fx.ch,
+                fx.core.clone(),
+                WS,
+                &fx.own_conn,
+                // Intentionally pass stale/broad `from_owner = true` to prove connection-owner binding ignores it.
+                &test_inbound(&space_id, mid, sender_acc, true),
+                now + 10 + idx as i64,
+            )
+            .await
+            .unwrap();
+        assert!(
+            res.is_none(),
+            "sender idx {idx} must not enter owner A scope"
+        );
+    }
+
+    // Open topic as true connection owner through real v2 ingress, then verify:
+    // (a) duplicate replay with `from_owner = false` still resolves connection owner and returns `LABEL_SCOPE_TURN_DEDUP`,
+    // (b) `owner_b`, `bot` (`collab = true`), and `system` cannot hijack the already-open owner topic either,
+    // (c) un-triggered `@colleague /new` is skipped as a side mention.
+    let m_open = send_v2_owner_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        "om_open_auth",
+        Some("th_iso"),
+        "/a start topic",
+        now + 20,
+    )
+    .await;
+    let mut dup_inb = test_inbound(&space_id, m_open, &fx.owner_acc, false);
+    dup_inb.duplicate = true;
+    let dup_resp = fx
+        .ch
+        .scope_runtime()
+        .expect("scope runtime wired")
+        .try_handle_v2_inbound_with_core(
+            &fx.ch,
+            fx.core.clone(),
+            WS,
+            &fx.own_conn,
+            &dup_inb,
+            now + 21,
+        )
+        .await
+        .unwrap()
+        .expect("owner duplicate resolves via persisted sender even when from_owner=false");
+    assert_eq!(dup_resp.label, super::LABEL_SCOPE_TURN_DEDUP);
+
+    for (idx, sender_acc) in [owner_b_acc.as_str(), bot_acc.as_str(), sys_acc.as_str()]
+        .into_iter()
+        .enumerate()
+    {
+        let mid = seed_msg(
+            fx.env.store(),
+            &space_id,
+            &format!("om_hijack_{idx}"),
+            sender_acc,
+            Some("th_iso"),
+            None,
+            None,
+            "hijack follow-up",
+            json!([]),
+            now + 21,
+        );
+        let res = fx
+            .ch
+            .scope_runtime()
+            .expect("scope runtime wired")
+            .try_handle_v2_inbound_with_core(
+                &fx.ch,
+                fx.core.clone(),
+                WS,
+                &fx.own_conn,
+                &test_inbound(&space_id, mid, sender_acc, true),
+                now + 21,
+            )
+            .await
+            .unwrap();
+        assert!(
+            res.is_none(),
+            "sender idx {idx} must not hijack open owner A scope"
+        );
+    }
+
+    let m_side_new = seed_msg(
+        fx.env.store(),
+        &space_id,
+        "om_side_new",
+        &fx.owner_acc,
+        Some("th_iso"),
+        None,
+        None,
+        "@Peer /new",
+        json!([{"name": "Peer", "account_id": fx.peer_acc}]),
+        now + 22,
+    );
+    let side = fx
+        .ch
+        .scope_runtime()
+        .expect("scope runtime wired")
+        .try_handle_v2_inbound_with_core(
+            &fx.ch,
+            fx.core.clone(),
+            WS,
+            &fx.own_conn,
+            &test_inbound(&space_id, m_side_new, &fx.owner_acc, true),
+            now + 23,
+        )
+        .await
+        .unwrap()
+        .expect("side mention /new handled as skip");
+    assert_eq!(side.label, super::LABEL_SCOPE_SKIPPED_SIDE_MENTION);
+
+    // P0-1: failing `start_scope_session` fails the turn explicitly and sends the write-gated notice.
+    *fx.core.fail_next_start.lock().unwrap() = Some("boom".into());
+    let _m_fail = send_v2_owner_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        "om_disp_fail",
+        Some("th_fail"),
+        "/a trigger failure",
+        now + 30,
+    )
+    .await;
+    assert_eq!(bot_driver.sent_messages().len(), 1);
+    let fail_scope = fx
+        .env
+        .store()
+        .read(|r| {
+            conversation_scopes::get_by_ref(
+                r,
+                &ConversationScopeRef::im_topic(WS, &space_id, "th_fail"),
+            )
+        })
+        .unwrap()
+        .expect("fail scope created");
+    let failed_turns = fx
+        .env
+        .store()
+        .read(|r| {
+            conversation_scopes::list_turns_by_scope_status(
+                r,
+                WS,
+                &fail_scope.scope_hash,
+                TurnStatus::Failed,
+                Some(0),
+                10,
+            )
+        })
+        .unwrap();
+    assert_eq!(failed_turns.len(), 1);
+
+    // P1-1: ParticipationMode::Off still delivers explicit OwnerCommand reply with `on_behalf = "none"`.
+    fx.env
+        .store()
+        .write(|w| {
+            steve_store::channel_spaces::preferences::set_participation_mode(
+                w,
+                &space_id,
+                steve_types::ParticipationMode::Off,
+                true,
+                sp_settings.revision + 2,
+                now + 35,
+            )
+        })
+        .unwrap();
+    let scope_iso = fx
+        .env
+        .store()
+        .read(|r| {
+            conversation_scopes::get_by_ref(
+                r,
+                &ConversationScopeRef::im_topic(WS, &space_id, "th_iso"),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let running = fx
+        .env
+        .store()
+        .read(|r| {
+            conversation_scopes::list_turns_by_scope_status(
+                r,
+                WS,
+                &scope_iso.scope_hash,
+                TurnStatus::Running,
+                Some(0),
+                1,
+            )
+        })
+        .unwrap();
+    let off_out = queue::complete_running_turn_with_reply(
+        fx.ch.scope_runtime().expect("scope runtime wired"),
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &scope_iso.scope_hash,
+        &running[0].id,
+        0,
+        "reply under participation off",
+        now + 40,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(off_out, TurnCompletionOutcome::Delivered { .. }),
+        "got {off_out:?}"
+    );
+
+    // P0-3 / P2-4: private owner-only DM invokes model-free `check_private` to catch `Level::Never`.
+    let dm_remote = RemoteSpaceId::new("dm_owner_private");
+    let dm_id = match inbound_v2::handle_envelope(
+        &fx.ch,
+        WS,
+        &fx.bound,
+        env_of(
+            "sync_dm_owner_private",
+            now + 45,
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: dm_remote.clone(),
+                change: SpaceChangeKind::MetadataChanged,
+                metadata: Some(SpaceMetadata {
+                    space_id: dm_remote,
+                    kind: V2SpaceKind::Direct,
+                    name: "Self DM".into(),
+                    topic: None,
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    member_count: Some(1),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(0),
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    shared_space_key: None,
+                    archived: false,
+                    native_url: None,
+                }),
+            }),
+        ),
+    )
+    .await
+    .expect("sync private dm")
+    {
+        InboundV2Outcome::SpaceSynced { space_id } => space_id,
+        other => panic!("unexpected dm sync outcome: {other:?}"),
+    };
+    fx.env
+        .store()
+        .write(|w| {
+            steve_store::channel_spaces::members::add(
+                w,
+                WS,
+                &dm_id,
+                &fx.owner_acc,
+                "owner",
+                now + 46,
+            )?;
+            steve_store::channel_spaces::v2::update_meta(
+                w,
+                WS,
+                &dm_id,
+                &steve_store::channel_spaces::v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    members_complete: true,
+                    member_count: Some(1),
+                    human_member_count: Some(1),
+                    bot_member_count: Some(0),
+                    verified_conn: Some(&fx.own_conn),
+                },
+                steve_types::SpaceEventKind::Data,
+                now + 46,
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let dm_ref = ConversationScopeRef::im_dm(WS, &dm_id);
+    let dm_scope = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &dm_ref,
+                    title: Some("DM"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now + 50,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+    let is_priv = fx
+        .env
+        .store()
+        .read(|r| {
+            let sp = steve_store::channel_spaces::rows::get_in_workspace(r, WS, &dm_id)?.unwrap();
+            crate::outbound_v2::gate::is_space_private_audience(r, WS, &fx.own_conn, &sp, now + 50)
+        })
+        .unwrap();
+    assert!(is_priv, "test DM must resolve as verified private audience");
+    let never_ku = KnowledgeUse {
+        source_type: "tool_result".into(),
+        source_id: "sec_1".into(),
+        source_label: "Secret vault".into(),
+        level: steve_types::Level::Never,
+        visibility: "private".into(),
+        text: "ALPHA_TOP_SECRET_TOKEN_98765".into(),
+        seq: None,
+    };
+    disclosure::record_foreground_knowledge_entry(
+        fx.env.store(),
+        WS,
+        &dm_scope.scope_hash,
+        0,
+        &never_ku,
+        now + 51,
+    )
+    .unwrap();
+    let leaked = disclosure::check_cumulative_disclosure(
+        &fx.ch,
+        WS,
+        &fx.own_conn,
+        &dm_id,
+        &dm_scope.scope_hash,
+        0,
+        "Here is ALPHA_TOP_SECRET_TOKEN_98765 as requested.",
+        None,
+        now + 52,
+    )
+    .await;
+    assert_eq!(
+        leaked,
+        disclosure::DisclosureDecision::Draft { reason: "leak" }
+    );
+    let clean = disclosure::check_cumulative_disclosure(
+        &fx.ch,
+        WS,
+        &fx.own_conn,
+        &dm_id,
+        &dm_scope.scope_hash,
+        0,
+        "Nothing sensitive mentioned here.",
+        None,
+        now + 53,
+    )
+    .await;
+    assert_eq!(clean, disclosure::DisclosureDecision::Allow);
 }

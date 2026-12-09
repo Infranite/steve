@@ -683,6 +683,148 @@ impl RoutedRuntime {
         )
     }
 
+    fn scope_routes(&self, ws: &str, bot_id: &str) -> Result<Routes> {
+        let active = self
+            .store
+            .read(|r| BotRows(r).local(ws, bot_id))?
+            .is_some_and(|(_, enabled)| enabled);
+        let bot = self
+            .store
+            .bots()
+            .get(bot_id)?
+            .filter(|_| active)
+            .ok_or_else(|| blocked(bot_id, &[Reason::Bot]))?;
+        let nodes = self
+            .store
+            .read(|r| bot_dispatch::bindings(r, ws, &bot.id))?
+            .into_iter()
+            .enumerate()
+            .collect();
+        Ok(Routes {
+            bot,
+            initial: None,
+            project: None,
+            nodes,
+        })
+    }
+
+    /// Admission for an item-less read-only conversation scope session against `bot`'s workspace
+    /// Nodes under forced `PermissionMode::Plan` (never querying an empty item id).
+    pub(super) fn check_scope_dispatch_choice(
+        &self,
+        ws: &str,
+        bot: &str,
+        choice_override: Option<&HarnessChoice>,
+    ) -> Result<()> {
+        let routes = self.scope_routes(ws, bot)?;
+        if !routes.bot.perm_mode.is_empty()
+            && steve_node_api::PermissionMode::parse(&routes.bot.perm_mode).is_none()
+        {
+            return Err(blocked(bot, &[Reason::Permission]));
+        }
+        let default_choice;
+        let choice = match choice_override {
+            Some(c) => c,
+            None => {
+                default_choice = self.bot_choice(ws, &routes.bot);
+                &default_choice
+            }
+        };
+        let plan_mode = steve_node_api::PermissionMode::Plan.as_str();
+        let mut rejected = Vec::new();
+        for (_, node) in &routes.nodes {
+            match self.assess_node(ws, None, node, choice, plan_mode)? {
+                Some(why) => rejected.push(why),
+                None => return Ok(()),
+            }
+        }
+        Err(blocked(bot, &rejected))
+    }
+
+    fn bind_scope_session(
+        &self,
+        s: &steve_store::Session,
+        after: Option<&str>,
+        system_context: Option<&str>,
+    ) -> Result<()> {
+        use steve_store::conversation_scopes::{
+            LiveScopeSessionState, validate_live_scope_session,
+        };
+
+        let session = s.id.as_str();
+        let bot = s.bot_id.as_deref().unwrap_or("steve");
+        if !matches!(
+            validate_live_scope_session(&self.store, &s.workspace_id, session)?,
+            LiveScopeSessionState::Active { .. }
+        ) {
+            return Err(blocked(bot, &[Reason::Local]));
+        }
+        let routes = self.scope_routes(&s.workspace_id, bot)?;
+        let choice = HarnessChoice {
+            harness: s.harness.clone(),
+            model: s.model.clone(),
+            effort: s.reasoning_effort.non_default(),
+        };
+        let plan_mode = steve_node_api::PermissionMode::Plan.as_str();
+        let mut ranked = Vec::with_capacity(routes.nodes.len());
+        for (priority, node) in &routes.nodes {
+            let tie_rank = (*priority as u32).saturating_add(1);
+            let load_key =
+                steve_core::runtime::node_load_key(self.node_load_snapshot(node)?, tie_rank);
+            ranked.push((*priority, node, load_key));
+        }
+        ranked.sort_by_key(|(_, _, key)| *key);
+        let mut rejected = Vec::new();
+        for (_, node, _) in ranked {
+            if let Some(why) = self.assess_node(&s.workspace_id, None, node, &choice, plan_mode)? {
+                rejected.push(why);
+                continue;
+            }
+            let planned = if node.as_str() == "local" {
+                self.node.as_ref().ok_or(Reason::Offline).and_then(|local| {
+                    self.local_plan(session)
+                        .map(|plan| (local.clone(), plan))
+                        .map_err(|_| Reason::Local)
+                })
+            } else {
+                let caps = self.node_capabilities(node);
+                node_binding::remote_plan(
+                    &self.store,
+                    node,
+                    session,
+                    Some(plan_mode),
+                    caps.as_ref(),
+                )
+                .map_err(|_| Reason::Local)
+                .and_then(|plan| {
+                    NodeId::new(node.clone())
+                        .ok()
+                        .and_then(|id| self.fleet.as_ref()?.start(&id))
+                        .map(|rt| (rt, plan))
+                        .ok_or(Reason::Offline)
+                })
+            };
+            let (rt, plan) = match planned {
+                Ok(p) => p,
+                Err(why) => {
+                    rejected.push(why);
+                    continue;
+                }
+            };
+            if plan.choice != choice
+                || plan.policy.permissions != steve_node_api::PermissionMode::Plan
+            {
+                rejected.push(Reason::BindFailed);
+                continue;
+            }
+            match rt.bind_after_with_context(&plan, after, system_context) {
+                Ok(()) => return Ok(()),
+                Err(_) => rejected.push(Reason::BindFailed),
+            }
+        }
+        Err(blocked(bot, &rejected))
+    }
+
     /// Admission before preparing a worktree or interrupting another session for a handoff.
     pub(super) fn check_dispatch(&self, item_id: &str, bot: &str) -> Result<()> {
         self.check_dispatch_choice(item_id, bot, None)
@@ -740,7 +882,24 @@ impl RoutedRuntime {
             return Ok(true);
         };
         let Some(item_id) = s.item_id.as_deref() else {
-            return Ok(false);
+            let lookup = steve_store::conversation_scopes::read_scope_session_binding(
+                &self.store,
+                &s.workspace_id,
+                &s.id,
+            )?;
+            if matches!(
+                lookup,
+                steve_store::conversation_scopes::ScopeSessionLookup::NotScope
+            ) {
+                return Ok(false);
+            }
+            if let Err(err) = self.bind_scope_session(&s, after, system_context) {
+                tracing::warn!(session = %s.id, "scope session dispatch binding refused: {err}");
+                if let Some(n) = self.node.as_ref().filter(|n| !n.is_stopped()) {
+                    n.fell_back();
+                }
+            }
+            return Ok(true);
         };
         let item = self
             .store

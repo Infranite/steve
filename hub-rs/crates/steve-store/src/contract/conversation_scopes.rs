@@ -6,10 +6,10 @@ use std::collections::{HashSet, VecDeque};
 
 use sea_query::{Alias, Expr, ExprTrait, OnConflict, Order, Query, UpdateStatement};
 use steve_types::{
-    CommandToolScope, ConversationScopeRef, MAX_KNOWLEDGE_RECORDS_PER_GENERATION,
-    MAX_SCOPE_MERGE_HOPS, MAX_SCOPE_MUTATION_HASHES, SCOPE_REF_CODE_LEN, ScopeKind,
-    ScopeKnowledgeRecord, ScopeSurface, ScopeValidationError, WorkspaceId, validate_sha256_hex,
-    validate_workspace_key, validated_scope_part,
+    CommandBoundary, CommandToolScope, CommandToolTier, ConversationScopeRef, Level,
+    MAX_KNOWLEDGE_RECORDS_PER_GENERATION, MAX_SCOPE_MERGE_HOPS, MAX_SCOPE_MUTATION_HASHES,
+    SCOPE_REF_CODE_LEN, ScopeKind, ScopeKnowledgeRecord, ScopeSurface, ScopeValidationError,
+    WorkspaceId, validate_sha256_hex, validate_workspace_key, validated_scope_part,
 };
 
 use crate::contract::Q;
@@ -43,8 +43,9 @@ fn clamp_list_limit(limit: u64) -> Option<u64> {
 // this module are ALWAYS acquired in strictly ascending level order:
 //   Level 1: `workspaces(id)`                — `merge_into` (serializes all workspace merges)
 //   Level 2: `conversation_scopes(scope_hash)` — `record_mutation`, `reset_generation`,
-//                                                `enqueue_turn`, `create_task`,
-//                                                `record_foreground_knowledge`,
+//                                                `tighten_and_reset_generation`, `enqueue_turn`,
+//                                                `claim_next_queued_turn`, `record_turn_send`,
+//                                                `create_task`, `record_foreground_knowledge`,
 //                                                `set_active_session_if_generation`,
 //                                                `expire_scope_if_idle`
 //   Level 3: `conversation_scope_tasks(id)`  — `record_task_knowledge` (after locking its
@@ -956,32 +957,360 @@ pub fn get_by_active_item(
     )
 }
 
+/// Outcome of atomically claiming the next queued turn for a scope's live generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimNextTurnOutcome {
+    /// Transitioned the earliest queued turn of `scope.generation` to `running`.
+    Claimed {
+        scope: ConversationScope,
+        turn: ScopeTurn,
+    },
+    /// Another turn for `scope.generation` is already `running`.
+    AlreadyRunning {
+        scope: ConversationScope,
+        turn: ScopeTurn,
+    },
+    /// No queued turn exists for `scope.generation`.
+    Empty { scope: ConversationScope },
+    /// The scope is no longer effectively `open`.
+    NotOpen { scope: ConversationScope },
+}
+
+/// Immutable binding recorded in the initial `system` event of an item-less foreground scope session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeSessionBinding {
+    pub scope_hash: String,
+    pub generation: i64,
+    pub read_only: bool,
+    pub tool_scope: Option<CommandToolScope>,
+}
+
+/// Classification of a session based on its earliest `system` transcript event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeSessionLookup {
+    /// Ordinary (non-scope) session: its earliest `system` event carries no `scope_session` marker.
+    NotScope,
+    /// Permanently marked as a read-only foreground scope session with well-formed metadata.
+    Valid(ScopeSessionBinding),
+    /// Permanently marked as a scope session, but its binding metadata is malformed or mismatched.
+    Invalid { reason: &'static str },
+}
+
+/// Live authorization decision for a session across Hub approval, node binding, and tool dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveScopeSessionState {
+    /// Ordinary (non-scope) session.
+    NotScope,
+    /// Active read-only scope session whose binding matches the open live scope generation.
+    Active {
+        binding: ScopeSessionBinding,
+        effective_tool_scope: CommandToolScope,
+    },
+    /// Scope session whose binding is invalid, missing `tool_scope`, non-open, or stale-generation.
+    /// Callers MUST fail closed (never fall through to unrestricted Bot permissions or tools).
+    Denied { reason: &'static str },
+}
+
+fn boundary_breadth_rank(boundary: CommandBoundary) -> u8 {
+    match boundary {
+        CommandBoundary::Private => 0,
+        CommandBoundary::Internal => 1,
+        CommandBoundary::External => 2,
+        CommandBoundary::Unknown => 3,
+    }
+}
+
+fn disclosure_strictness_rank(level: Level) -> u8 {
+    match level {
+        Level::Public => 0,
+        Level::Conclusion => 1,
+        Level::Reasoning => 2,
+        Level::Never => 3,
+    }
+}
+
+/// Intersects the session-creation `CommandToolScope` snapshot with the live scope snapshot,
+/// returning `None` if workspace or channel identity fields diverge and taking the stricter setting
+/// on every capability and audience field.
+pub fn intersect_command_tool_scope(
+    binding: &CommandToolScope,
+    live: &CommandToolScope,
+    ws: &str,
+) -> Option<CommandToolScope> {
+    if binding.ws != ws
+        || live.ws != ws
+        || binding.space_id != live.space_id
+        || binding.connection_id != live.connection_id
+        || binding.user_id != live.user_id
+    {
+        return None;
+    }
+    let tier = if matches!(binding.tier, CommandToolTier::SpaceOnly)
+        || matches!(live.tier, CommandToolTier::SpaceOnly)
+    {
+        CommandToolTier::SpaceOnly
+    } else {
+        CommandToolTier::FullReadOnly
+    };
+    let boundary =
+        if boundary_breadth_rank(binding.boundary) >= boundary_breadth_rank(live.boundary) {
+            binding.boundary
+        } else {
+            live.boundary
+        };
+    let space_disclosure = if disclosure_strictness_rank(binding.space_disclosure)
+        >= disclosure_strictness_rank(live.space_disclosure)
+    {
+        binding.space_disclosure
+    } else {
+        live.space_disclosure
+    };
+    Some(CommandToolScope {
+        tier,
+        boundary,
+        space_disclosure,
+        ws: ws.to_string(),
+        space_id: binding.space_id.clone(),
+        connection_id: binding.connection_id.clone(),
+        user_id: binding.user_id.clone(),
+        owner_only: binding.owner_only && live.owner_only,
+        has_cal_read: binding.has_cal_read && live.has_cal_read,
+        external_or_unknown: binding.external_or_unknown
+            || live.external_or_unknown
+            || boundary.is_external_or_unknown(),
+    })
+}
+
+/// Inspects a session's earliest `system` event (emitted solely by `Tx::start_scope_session` before
+/// node placement or prompting) to decide whether the session is permanently a read-only scope
+/// session. Does NOT rely on `conversation_scopes.active_session_id`, so both the opening turn
+/// (before pointer CAS) and retired old-generation sessions (after `/new` clears the pointer)
+/// remain permanently classified as scope sessions.
+pub fn read_scope_session_binding_in(
+    r: &mut impl Read,
+    ws: &str,
+    session_id: &str,
+) -> Result<ScopeSessionLookup> {
+    let raw_event: Option<String> = r.one(
+        Query::select()
+            .column("data")
+            .from("events")
+            .and_where(Expr::col("session_id").eq(session_id))
+            .and_where(Expr::col("kind").eq("system"))
+            .order_by("seq", Order::Asc)
+            .limit(1),
+        |row| row.get(0),
+    )?;
+    let Some(raw) = raw_event else {
+        return Ok(ScopeSessionLookup::NotScope);
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(value) => value,
+        Err(_) => {
+            return Ok(if raw.contains("scope_session") {
+                ScopeSessionLookup::Invalid {
+                    reason: "malformed_scope_session_event",
+                }
+            } else {
+                ScopeSessionLookup::NotScope
+            });
+        }
+    };
+    let Some(flag) = parsed.get("scope_session") else {
+        return Ok(ScopeSessionLookup::NotScope);
+    };
+    let session_meta: Option<(String, Option<String>)> = r.one(
+        Query::select()
+            .columns(["workspace_id", "item_id"])
+            .from("sessions")
+            .and_where(Expr::col("id").eq(session_id)),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let Some((session_ws, item_id)) = session_meta else {
+        return Ok(ScopeSessionLookup::Invalid {
+            reason: "scope_session_not_found",
+        });
+    };
+    if session_ws != ws {
+        return Ok(ScopeSessionLookup::Invalid {
+            reason: "scope_session_workspace_mismatch",
+        });
+    }
+    if item_id.is_some() {
+        return Ok(ScopeSessionLookup::Invalid {
+            reason: "scope_session_bound_to_item",
+        });
+    }
+    if flag != &serde_json::Value::Bool(true) {
+        return Ok(ScopeSessionLookup::Invalid {
+            reason: "invalid_scope_session_flag",
+        });
+    }
+    if parsed.get("read_only") != Some(&serde_json::Value::Bool(true)) {
+        return Ok(ScopeSessionLookup::Invalid {
+            reason: "scope_session_not_read_only",
+        });
+    }
+    let Some(scope_hash) = parsed
+        .get("scope_hash")
+        .and_then(serde_json::Value::as_str)
+        .filter(|h| validate_sha256_hex("scope_hash", h).is_ok())
+        .map(str::to_string)
+    else {
+        return Ok(ScopeSessionLookup::Invalid {
+            reason: "invalid_scope_hash",
+        });
+    };
+    let Some(generation) = parsed
+        .get("generation")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|g| *g >= 0)
+    else {
+        return Ok(ScopeSessionLookup::Invalid {
+            reason: "invalid_scope_generation",
+        });
+    };
+    let tool_scope = match parsed.get("tool_scope") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(raw_ts) => match serde_json::from_value::<CommandToolScope>(raw_ts.clone()) {
+            Ok(ts) if ts.ws == ws => Some(ts),
+            Ok(_) => {
+                return Ok(ScopeSessionLookup::Invalid {
+                    reason: "tool_scope_workspace_mismatch",
+                });
+            }
+            Err(_) => {
+                return Ok(ScopeSessionLookup::Invalid {
+                    reason: "malformed_tool_scope",
+                });
+            }
+        },
+    };
+    Ok(ScopeSessionLookup::Valid(ScopeSessionBinding {
+        scope_hash,
+        generation,
+        read_only: true,
+        tool_scope,
+    }))
+}
+
+/// Convenience wrapper around [`read_scope_session_binding_in`] executing inside a short read handle.
+pub fn read_scope_session_binding(
+    store: &crate::Store,
+    ws: &str,
+    session_id: &str,
+) -> Result<ScopeSessionLookup> {
+    store.read(|r| read_scope_session_binding_in(r, ws, session_id))
+}
+
+/// Validates a session's immutable scope binding against the current `conversation_scopes` row.
+/// Also fails closed if a session is linked via `active_session_id` without its initial binding.
+pub fn validate_live_scope_session_in(
+    r: &mut impl Read,
+    ws: &str,
+    session_id: &str,
+) -> Result<LiveScopeSessionState> {
+    let binding = match read_scope_session_binding_in(r, ws, session_id)? {
+        ScopeSessionLookup::NotScope => {
+            if get_by_active_session(r, ws, session_id)?.is_some() {
+                return Ok(LiveScopeSessionState::Denied {
+                    reason: "active_scope_session_missing_binding",
+                });
+            }
+            return Ok(LiveScopeSessionState::NotScope);
+        }
+        ScopeSessionLookup::Invalid { reason } => {
+            return Ok(LiveScopeSessionState::Denied { reason });
+        }
+        ScopeSessionLookup::Valid(binding) => binding,
+    };
+    let Some(binding_ts) = binding.tool_scope.as_ref() else {
+        return Ok(LiveScopeSessionState::Denied {
+            reason: "missing_binding_tool_scope",
+        });
+    };
+    let Some(scope) = get(r, ws, &binding.scope_hash)? else {
+        return Ok(LiveScopeSessionState::Denied {
+            reason: "scope_not_found",
+        });
+    };
+    if scope.effective_state() != ScopeState::Open {
+        return Ok(LiveScopeSessionState::Denied {
+            reason: "scope_not_open",
+        });
+    }
+    if scope.generation != binding.generation {
+        return Ok(LiveScopeSessionState::Denied {
+            reason: "scope_generation_stale",
+        });
+    }
+    let Some(live_ts) = scope.tool_scope.as_ref() else {
+        return Ok(LiveScopeSessionState::Denied {
+            reason: "missing_live_tool_scope",
+        });
+    };
+    let Some(effective_tool_scope) = intersect_command_tool_scope(binding_ts, live_ts, ws) else {
+        return Ok(LiveScopeSessionState::Denied {
+            reason: "tool_scope_identity_mismatch",
+        });
+    };
+    if scope.container_id != effective_tool_scope.space_id
+        || scope.connection_id.as_deref() != Some(effective_tool_scope.connection_id.as_str())
+        || scope.owner_user_id != effective_tool_scope.user_id
+    {
+        return Ok(LiveScopeSessionState::Denied {
+            reason: "tool_scope_row_mismatch",
+        });
+    }
+    Ok(LiveScopeSessionState::Active {
+        binding,
+        effective_tool_scope,
+    })
+}
+
+/// Convenience wrapper around [`validate_live_scope_session_in`] executing inside a short read handle.
+pub fn validate_live_scope_session(
+    store: &crate::Store,
+    ws: &str,
+    session_id: &str,
+) -> Result<LiveScopeSessionState> {
+    store.read(|r| validate_live_scope_session_in(r, ws, session_id))
+}
+
 /// Lists open scopes bound to `(ws, surface, container_id)` ordered by `last_activity_at DESC,
 /// scope_hash ASC` using `conversation_scopes_idle` (`limit == 0` returns empty; capped at
-/// [`MAX_SCOPE_LIST_LIMIT`]).
+/// [`MAX_SCOPE_LIST_LIMIT`]). Pass `after = Some((last_activity_at, scope_hash))` for keyset paging.
 pub fn list_open_scopes_for_container(
     r: &mut impl Read,
     ws: &str,
     surface: ScopeSurface,
     container_id: &str,
+    after: Option<(i64, &str)>,
     limit: u64,
 ) -> Result<Vec<ConversationScope>> {
     let Some(limit) = clamp_list_limit(limit) else {
         return Ok(Vec::new());
     };
-    r.all(
-        Query::select()
-            .columns(SCOPE_COLUMNS)
-            .from("conversation_scopes")
-            .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("state").eq(ScopeState::Open.as_str()))
-            .and_where(Expr::col("surface").eq(surface.as_str()))
-            .and_where(Expr::col("container_id").eq(container_id))
-            .order_by("last_activity_at", Order::Desc)
-            .order_by("scope_hash", Order::Asc)
-            .limit(limit),
-        scope_from_row,
-    )
+    let mut q = Query::select();
+    q.columns(SCOPE_COLUMNS)
+        .from("conversation_scopes")
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("state").eq(ScopeState::Open.as_str()))
+        .and_where(Expr::col("surface").eq(surface.as_str()))
+        .and_where(Expr::col("container_id").eq(container_id));
+    if let Some((last_activity_at, last_scope_hash)) = after {
+        q.and_where(
+            Expr::col("last_activity_at")
+                .lt(last_activity_at)
+                .or(Expr::col("last_activity_at")
+                    .eq(last_activity_at)
+                    .and(Expr::col("scope_hash").gt(last_scope_hash))),
+        );
+    }
+    q.order_by("last_activity_at", Order::Desc)
+        .order_by("scope_hash", Order::Asc)
+        .limit(limit);
+    r.all(&q, scope_from_row)
 }
 
 /// Lists open scopes in `ws` inactive before `inactive_before_ms`, oldest first
@@ -1127,10 +1456,29 @@ pub fn set_active_session_if_generation(
         return Ok(false);
     }
     if let Some(sid) = session_id {
-        if scope.effective_state() == ScopeState::Merged {
+        if scope.effective_state() != ScopeState::Open {
             return Ok(false);
         }
-        ensure_entity_in_workspace(w, "sessions", sid, ws, "session not found")?;
+        let session_row: Option<(String, Option<String>, i64, String)> = w.one(
+            Query::select()
+                .columns(["workspace_id", "item_id", "readonly", "status"])
+                .from("sessions")
+                .and_where(Expr::col("id").eq(sid)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        let Some((_, item_id, readonly, status)) = session_row.filter(|(s_ws, ..)| s_ws == ws)
+        else {
+            return Err(StoreError::NotFound("session not found"));
+        };
+        if item_id.is_some() {
+            return Err(rejected("scope active session must not belong to an item"));
+        }
+        if readonly != 0 {
+            return Err(rejected("scope active session must not be readonly"));
+        }
+        if status == "ended" {
+            return Err(rejected("scope active session is already ended"));
+        }
     }
     let mut q = Query::update();
     q.table("conversation_scopes")
@@ -1140,11 +1488,8 @@ pub fn set_active_session_if_generation(
         .and_where(Expr::col("workspace_id").eq(ws))
         .and_where(Expr::col("generation").eq(expected_generation));
     if session_id.is_some() {
-        q.and_where(
-            Expr::col("state")
-                .ne(ScopeState::Merged.as_str())
-                .or(Expr::col("merged_into_scope_hash").is_null()),
-        );
+        q.and_where(Expr::col("state").eq(ScopeState::Open.as_str()))
+            .and_where(Expr::col("merged_into_scope_hash").is_null());
     }
     let changed = w.exec(&q)?;
     Ok(changed > 0)
@@ -1236,9 +1581,35 @@ pub fn expire_scope_if_idle(
     lock_scope_row(w, ws, scope_hash)?;
     let scope = get(w, ws, scope_hash)?
         .ok_or_else(|| StoreError::NotFound("conversation scope not found"))?;
-    if scope.state != ScopeState::Open || scope.last_activity_at >= inactive_before_ms {
+    if scope.effective_state() != ScopeState::Open || scope.last_activity_at >= inactive_before_ms {
         return Ok(None);
     }
+    let has_pending: Option<String> = w.one(
+        Query::select()
+            .column("id")
+            .from("conversation_scope_turns")
+            .and_where(Expr::col("scope_hash").eq(scope_hash))
+            .and_where(Expr::cust(SQL_TURN_PENDING_PREDICATE))
+            .limit(1),
+        |row| row.get(0),
+    )?;
+    if has_pending.is_some() {
+        return Ok(None);
+    }
+    let pending_exists = Expr::exists(
+        Query::select()
+            .column((Alias::new("conversation_scope_turns"), Alias::new("id")))
+            .from("conversation_scope_turns")
+            .and_where(
+                Expr::col((
+                    Alias::new("conversation_scope_turns"),
+                    Alias::new("scope_hash"),
+                ))
+                .equals((Alias::new("conversation_scopes"), Alias::new("scope_hash"))),
+            )
+            .and_where(Expr::cust(SQL_TURN_PENDING_PREDICATE))
+            .take(),
+    );
     let changed = w.exec(
         Query::update()
             .table("conversation_scopes")
@@ -1248,7 +1619,9 @@ pub fn expire_scope_if_idle(
             .and_where(Expr::col("scope_hash").eq(scope_hash))
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("state").eq(ScopeState::Open.as_str()))
-            .and_where(Expr::col("last_activity_at").lt(inactive_before_ms)),
+            .and_where(Expr::col("merged_into_scope_hash").is_null())
+            .and_where(Expr::col("last_activity_at").lt(inactive_before_ms))
+            .and_where(Expr::not(pending_exists)),
     )?;
     Ok((changed > 0).then_some(scope.active_session_id))
 }
@@ -1607,8 +1980,40 @@ pub fn reset_generation(
     ws: &str,
     req: &ResetGeneration<'_>,
 ) -> Result<ResetGenerationOutcome> {
+    reset_generation_inner(w, ws, req, None)
+}
+
+/// Atomically replaces `tool_scope_json` and resets the scope's generation under the same Level-2
+/// scope row lock so a failed reset can never leave a tightened `tool_scope` persisted on the
+/// previous generation without cutting over.
+pub fn tighten_and_reset_generation(
+    w: &mut W<'_>,
+    ws: &str,
+    req: &ResetGeneration<'_>,
+    tool_scope: Option<&CommandToolScope>,
+) -> Result<ResetGenerationOutcome> {
+    reset_generation_inner(w, ws, req, Some(tool_scope))
+}
+
+fn reset_generation_inner(
+    w: &mut W<'_>,
+    ws: &str,
+    req: &ResetGeneration<'_>,
+    tool_scope_update: Option<Option<&CommandToolScope>>,
+) -> Result<ResetGenerationOutcome> {
     validate_sha256_hex("scope_hash", req.scope_hash).map_err(map_val_err)?;
     validate_sha256_hex("mutation_hash", req.mutation_hash).map_err(map_val_err)?;
+    let tool_scope_json = match tool_scope_update {
+        None => None,
+        Some(ts_opt) => {
+            if let Some(ts) = ts_opt
+                && ts.ws != ws
+            {
+                return Err(StoreError::NotFound("tool_scope workspace not found"));
+            }
+            Some(ts_opt.map(serde_json::to_string).transpose()?)
+        }
+    };
 
     lock_scope_row(w, ws, req.scope_hash)?;
     let scope = get(w, ws, req.scope_hash)?
@@ -1632,28 +2037,32 @@ pub fn reset_generation(
         return Ok(ResetGenerationOutcome::Duplicate { scope: latest });
     }
 
-    let changed = w.exec(
-        Query::update()
-            .table("conversation_scopes")
-            .value("generation", new_generation)
-            .value("suffix", new_suffix.as_str())
-            .value("active_session_id", Option::<String>::None)
-            .value("knowledge_truncated", 0_i64)
-            .value("mutation_seq", next_seq)
-            .value("state", ScopeState::Open.as_str())
-            .value("merged_into_scope_hash", Option::<String>::None)
-            .value("last_activity_at", req.now_ms)
-            .value("updated_at", req.now_ms)
-            .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("scope_hash").eq(req.scope_hash))
-            .and_where(Expr::col("generation").eq(scope.generation))
-            .and_where(Expr::col("mutation_seq").eq(scope.mutation_seq))
-            .and_where(
-                Expr::col("state")
-                    .ne(ScopeState::Merged.as_str())
-                    .or(Expr::col("merged_into_scope_hash").is_null()),
-            ),
-    )?;
+    let mut update = Query::update();
+    update
+        .table("conversation_scopes")
+        .value("generation", new_generation)
+        .value("suffix", new_suffix.as_str())
+        .value("active_session_id", Option::<String>::None)
+        .value("knowledge_truncated", 0_i64)
+        .value("mutation_seq", next_seq)
+        .value("state", ScopeState::Open.as_str())
+        .value("merged_into_scope_hash", Option::<String>::None)
+        .value("last_activity_at", req.now_ms)
+        .value("updated_at", req.now_ms);
+    if let Some(json) = tool_scope_json {
+        update.value("tool_scope_json", json);
+    }
+    update
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("scope_hash").eq(req.scope_hash))
+        .and_where(Expr::col("generation").eq(scope.generation))
+        .and_where(Expr::col("mutation_seq").eq(scope.mutation_seq))
+        .and_where(
+            Expr::col("state")
+                .ne(ScopeState::Merged.as_str())
+                .or(Expr::col("merged_into_scope_hash").is_null()),
+        );
+    let changed = w.exec(&update)?;
     if changed == 0 {
         delete_mutation_row(w, req.scope_hash, req.mutation_hash)?;
         return Err(StoreError::Conflict(
@@ -1846,27 +2255,101 @@ pub fn list_turns_by_scope_status(
     r.all(&q, turn_from_row)
 }
 
+/// Under the Level-2 scope row lock, checks that `scope_hash` is effectively `open` and has no
+/// `running` turn in its current generation, then atomically transitions the earliest `queued`
+/// turn of `scope.generation` (`turn_seq ASC, created_at ASC, id ASC`) to `running`.
+pub fn claim_next_queued_turn(
+    w: &mut W<'_>,
+    ws: &str,
+    scope_hash: &str,
+) -> Result<ClaimNextTurnOutcome> {
+    validate_sha256_hex("scope_hash", scope_hash).map_err(map_val_err)?;
+    lock_scope_row(w, ws, scope_hash)?;
+    let scope = get(w, ws, scope_hash)?
+        .ok_or_else(|| StoreError::NotFound("conversation scope not found"))?;
+    if scope.effective_state() != ScopeState::Open {
+        return Ok(ClaimNextTurnOutcome::NotOpen { scope });
+    }
+    let running: Option<ScopeTurn> = w.one(
+        Query::select()
+            .columns(TURN_COLUMNS)
+            .from("conversation_scope_turns")
+            .and_where(Expr::col("scope_hash").eq(scope_hash))
+            .and_where(Expr::col("generation").eq(scope.generation))
+            .and_where(Expr::col("status").eq(TurnStatus::Running.as_str()))
+            .order_by("turn_seq", Order::Asc)
+            .order_by("id", Order::Asc)
+            .limit(1),
+        turn_from_row,
+    )?;
+    if let Some(turn) = running {
+        return Ok(ClaimNextTurnOutcome::AlreadyRunning { scope, turn });
+    }
+    let queued: Option<ScopeTurn> = w.one(
+        Query::select()
+            .columns(TURN_COLUMNS)
+            .from("conversation_scope_turns")
+            .and_where(Expr::col("scope_hash").eq(scope_hash))
+            .and_where(Expr::col("generation").eq(scope.generation))
+            .and_where(Expr::col("status").eq(TurnStatus::Queued.as_str()))
+            .order_by("turn_seq", Order::Asc)
+            .order_by("created_at", Order::Asc)
+            .order_by("id", Order::Asc)
+            .limit(1),
+        turn_from_row,
+    )?;
+    let Some(mut turn) = queued else {
+        return Ok(ClaimNextTurnOutcome::Empty { scope });
+    };
+    let claimed = transition_turn_status(
+        w,
+        ws,
+        &turn.id,
+        TurnStatus::Queued,
+        scope.generation,
+        TurnStatus::Running,
+        None,
+        None,
+    )?;
+    if !claimed {
+        return Err(StoreError::Conflict(
+            "queued turn changed concurrently while claiming".into(),
+        ));
+    }
+    turn.status = TurnStatus::Running;
+    Ok(ClaimNextTurnOutcome::Claimed { scope, turn })
+}
+
 /// Lists `queued` and `running` turns belonging to workspace `ws` for the Hub startup recovery
-/// sweep (`limit == 0` returns empty; capped at [`MAX_SCOPE_LIST_LIMIT`]).
+/// sweep ordered by `created_at ASC, id ASC` (`limit == 0` returns empty; capped at
+/// [`MAX_SCOPE_LIST_LIMIT`]). Pass `after = Some((created_at, id))` for keyset pagination.
 pub fn list_pending_turns_in_workspace(
     r: &mut impl Read,
     ws: &str,
+    after: Option<(i64, &str)>,
     limit: u64,
 ) -> Result<Vec<ScopeTurn>> {
     let Some(limit) = clamp_list_limit(limit) else {
         return Ok(Vec::new());
     };
-    r.all(
-        Query::select()
-            .columns(TURN_COLUMNS)
-            .from("conversation_scope_turns")
-            .and_where(Expr::cust(SQL_TURN_PENDING_PREDICATE))
-            .and_where(scope_in_ws_exists("conversation_scope_turns", ws))
-            .order_by("created_at", Order::Asc)
-            .order_by("id", Order::Asc)
-            .limit(limit),
-        turn_from_row,
-    )
+    let mut q = Query::select();
+    q.columns(TURN_COLUMNS)
+        .from("conversation_scope_turns")
+        .and_where(Expr::cust(SQL_TURN_PENDING_PREDICATE))
+        .and_where(scope_in_ws_exists("conversation_scope_turns", ws));
+    if let Some((last_created_at, last_id)) = after {
+        q.and_where(
+            Expr::col("created_at")
+                .gt(last_created_at)
+                .or(Expr::col("created_at")
+                    .eq(last_created_at)
+                    .and(Expr::col("id").gt(last_id))),
+        );
+    }
+    q.order_by("created_at", Order::Asc)
+        .order_by("id", Order::Asc)
+        .limit(limit);
+    r.all(&q, turn_from_row)
 }
 
 /// Lists turns in `ws` triggered by `trigger_message_id` via `conversation_scope_turns_trigger_msg`
@@ -1960,6 +2443,7 @@ pub fn update_turn_status(
 pub(crate) fn record_turn_send_query(
     ws: &str,
     id: &str,
+    expected_generation: i64,
     is_milestone: bool,
     is_final: bool,
     delivered_at: Option<i64>,
@@ -1971,11 +2455,14 @@ pub(crate) fn record_turn_send_query(
             Expr::col("sent_message_count").add(1_i64),
         )
         .and_where(Expr::col("id").eq(id))
+        .and_where(Expr::col("status").eq(TurnStatus::Running.as_str()))
+        .and_where(Expr::col("generation").eq(expected_generation))
+        .and_where(Expr::col("final_sent").eq(0_i64))
         .and_where(scope_in_ws_exists("conversation_scope_turns", ws));
     if is_milestone {
         q.value("milestone_count", Expr::col("milestone_count").add(1_i64));
     }
-    // Keep `final_sent` monotonically non-decreasing (only flip to 1, never back to 0).
+    // Keep `final_sent` monotonically non-decreasing (only flip to 1 while previously 0).
     if is_final {
         q.value("final_sent", 1_i64);
     }
@@ -1986,17 +2473,47 @@ pub(crate) fn record_turn_send_query(
 }
 
 /// Atomically increments a turn's `sent_message_count` and optional `milestone_count` / `final_sent`
-/// counters in a single SQL `UPDATE` scoped to `ws`. Once `final_sent` is `true`, subsequent calls
-/// with `is_final = false` leave it `true`.
+/// counters under the Level-2 scope row lock in `ws`, only when the parent scope is effectively
+/// `open` at `expected_generation` and the turn satisfies
+/// `status = 'running' AND generation = expected_generation AND final_sent = 0`.
 pub fn record_turn_send(
     w: &mut W<'_>,
     ws: &str,
     id: &str,
+    expected_generation: i64,
     is_milestone: bool,
     is_final: bool,
     delivered_at: Option<i64>,
 ) -> Result<bool> {
-    let q = record_turn_send_query(ws, id, is_milestone, is_final, delivered_at);
+    if expected_generation < 0 {
+        return Err(rejected("expected turn generation must be >= 0"));
+    }
+    let scope_hash: Option<String> = w.one(
+        Query::select()
+            .column("scope_hash")
+            .from("conversation_scope_turns")
+            .and_where(Expr::col("id").eq(id))
+            .and_where(scope_in_ws_exists("conversation_scope_turns", ws)),
+        |row| row.get(0),
+    )?;
+    let Some(scope_hash) = scope_hash else {
+        return Ok(false);
+    };
+    lock_scope_row(w, ws, &scope_hash)?;
+    let Some(scope) = get(w, ws, &scope_hash)? else {
+        return Ok(false);
+    };
+    if scope.effective_state() != ScopeState::Open || scope.generation != expected_generation {
+        return Ok(false);
+    }
+    let q = record_turn_send_query(
+        ws,
+        id,
+        expected_generation,
+        is_milestone,
+        is_final,
+        delivered_at,
+    );
     let changed = w.exec(&q)?;
     Ok(changed > 0)
 }

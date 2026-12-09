@@ -127,32 +127,53 @@ impl ApprovalModes {
         let policy = db
             .read(|r| steve_store::approval::policy(r, &s.workspace_id))?
             .mode;
-        // Plan is a read-only capability and never widened. Native-only adapters keep their
-        // separately explicit Bot admission requirement; workspace policy cannot admit them
-        // unless their Bot is already configured for full_access.
-        let (mode, native_id, policy_supported) = if configured == PermissionMode::Plan.as_str() {
-            (PermissionMode::Plan, None, true)
-        } else if native_only && configured == PermissionMode::FullAccess.as_str() {
-            (
-                PermissionMode::FullAccess,
-                full_access_id,
-                policy != ApprovalMode::Auto,
+        let is_scope_session = db.read(|r| {
+            let lookup = steve_store::conversation_scopes::read_scope_session_binding_in(
+                r,
+                &s.workspace_id,
+                &s.id,
+            )?;
+            let is_marked = !matches!(
+                lookup,
+                steve_store::conversation_scopes::ScopeSessionLookup::NotScope
+            );
+            Ok::<_, steve_store::StoreError>(
+                is_marked
+                    || steve_store::conversation_scopes::get_by_active_session(
+                        r,
+                        &s.workspace_id,
+                        &s.id,
+                    )?
+                    .is_some(),
             )
-        } else {
-            match policy {
-                ApprovalMode::Ask => (PermissionMode::Ask, None, true),
-                ApprovalMode::Auto => match auto_id {
-                    Some(id) => (PermissionMode::Auto, Some(id), true),
-                    None => (PermissionMode::Ask, None, false),
-                },
-                ApprovalMode::FullAccess => {
-                    match (!native_only).then_some(full_access_id).flatten() {
-                        Some(id) => (PermissionMode::FullAccess, Some(id), true),
+        })?;
+        // Foreground persistent conversation scope sessions are permanently restricted to
+        // read-only `Plan` mode regardless of Bot perm_mode, workspace policy, or whether `/new`
+        // has already cleared `active_session_id`.
+        let (mode, native_id, policy_supported) =
+            if is_scope_session || configured == PermissionMode::Plan.as_str() {
+                (PermissionMode::Plan, None, true)
+            } else if native_only && configured == PermissionMode::FullAccess.as_str() {
+                (
+                    PermissionMode::FullAccess,
+                    full_access_id,
+                    policy != ApprovalMode::Auto,
+                )
+            } else {
+                match policy {
+                    ApprovalMode::Ask => (PermissionMode::Ask, None, true),
+                    ApprovalMode::Auto => match auto_id {
+                        Some(id) => (PermissionMode::Auto, Some(id), true),
                         None => (PermissionMode::Ask, None, false),
+                    },
+                    ApprovalMode::FullAccess => {
+                        match (!native_only).then_some(full_access_id).flatten() {
+                            Some(id) => (PermissionMode::FullAccess, Some(id), true),
+                            None => (PermissionMode::Ask, None, false),
+                        }
                     }
                 }
-            }
-        };
+            };
         Ok(Some(Desired {
             mode,
             native,

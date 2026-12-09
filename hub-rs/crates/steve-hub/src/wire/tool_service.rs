@@ -370,10 +370,468 @@ impl ToolService {
         .map_err(|e| e.to_string())?
     }
 
+    async fn scope_session_state(
+        &self,
+        s: &steve_store::Session,
+    ) -> Result<steve_store::conversation_scopes::LiveScopeSessionState, &'static str> {
+        let (store, ws, sid) = (self.mcp.store.clone(), s.workspace_id.clone(), s.id.clone());
+        tokio::task::spawn_blocking(move || {
+            steve_store::conversation_scopes::validate_live_scope_session(&store, &ws, &sid)
+        })
+        .await
+        .map_err(|_| "scope_validation_join_failed")?
+        .map_err(|_| "scope_validation_store_error")
+    }
+
+    async fn scope_registry(&self, scope: &steve_types::CommandToolScope) -> Registry {
+        let im_entries = tool_registry::steve_entries(super::research_mcp::im_descriptors());
+        if scope.tier == steve_types::CommandToolTier::SpaceOnly {
+            let listed = im_entries.iter().map(|e| e.name.clone()).collect();
+            return Registry {
+                entries: im_entries,
+                listed,
+                unreachable: vec![],
+            };
+        }
+        let mut r = research_registry(&self.extra, scope).await;
+        let mut entries = im_entries;
+        entries.extend(tool_registry::steve_entries(vec![
+            tool_registry::search_tool(),
+            tool_registry::call_tool(),
+        ]));
+        for entry in r.entries {
+            if !entries.iter().any(|existing| existing.name == entry.name) {
+                entries.push(entry);
+            }
+        }
+        let mut listed: Vec<String> = super::research_mcp::im_descriptors()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        listed.push(SEARCH.to_string());
+        listed.push(CALL.to_string());
+        if scope.has_cal_read {
+            for entry in &entries {
+                if steve_calendar::tools::handles(&entry.name) && !listed.contains(&entry.name) {
+                    listed.push(entry.name.clone());
+                }
+            }
+        }
+        r.entries = entries;
+        r.listed = listed;
+        r
+    }
+
+    async fn call_scope_tool(
+        &self,
+        s: steve_store::Session,
+        binding: steve_store::conversation_scopes::ScopeSessionBinding,
+        scope: steve_types::CommandToolScope,
+        name: &str,
+        args: Value,
+    ) -> Result<String, String> {
+        match name {
+            SEARCH => {
+                if scope.tier == steve_types::CommandToolTier::SpaceOnly {
+                    return Err(super::research_mcp::REFUSED.into());
+                }
+                check_args(SEARCH, &tool_registry::search_tool().input_schema, &args)?;
+                let observation =
+                    super::diagnostics::ToolObservation::new(&self.mcp.store, &s, name);
+                observation.run(self.search(s.clone(), args)).await
+            }
+            CALL => {
+                if scope.tier == steve_types::CommandToolTier::SpaceOnly {
+                    return Err(super::research_mcp::REFUSED.into());
+                }
+                check_args(CALL, &tool_registry::call_tool().input_schema, &args)?;
+                let inner = args["name"].as_str().unwrap_or_default().trim().to_string();
+                if inner.is_empty() {
+                    return Err(format!(
+                        "{CALL} needs `name`: the tool to run (find it with {SEARCH})."
+                    ));
+                }
+                if inner == CALL || inner == SEARCH {
+                    return Err(format!("Call {inner} directly, not through {CALL}."));
+                }
+                let inner_args = match &args["arguments"] {
+                    Value::Null => json!({}),
+                    v => v.clone(),
+                };
+                let observation =
+                    super::diagnostics::ToolObservation::new(&self.mcp.store, &s, &inner);
+                observation
+                    .run(self.call_scope_read_tool(&s, &binding, &scope, &inner, inner_args, true))
+                    .await
+            }
+            _ => {
+                let observation =
+                    super::diagnostics::ToolObservation::new(&self.mcp.store, &s, name);
+                observation
+                    .run(self.call_scope_read_tool(&s, &binding, &scope, name, args, false))
+                    .await
+            }
+        }
+    }
+
+    async fn call_scope_read_tool(
+        &self,
+        s: &steve_store::Session,
+        binding: &steve_store::conversation_scopes::ScopeSessionBinding,
+        scope: &steve_types::CommandToolScope,
+        name: &str,
+        args: Value,
+        checked: bool,
+    ) -> Result<String, String> {
+        let (tool_label, source_tag, output) = if steve_channels::im_conv_mcp::handles(name) {
+            if checked
+                && let Some(desc) = super::research_mcp::im_descriptors()
+                    .into_iter()
+                    .find(|d| d.name == name)
+            {
+                check_args(name, &desc.input_schema, &args)?;
+            }
+            let im_scope = steve_channels::im_conv_mcp::Scope {
+                ws: scope.ws.clone(),
+                space_id: scope.space_id.clone(),
+                owner_only: scope.owner_only,
+                viewer_user: Some(scope.user_id.clone()),
+            };
+            let text = steve_channels::im_conv_mcp::call(
+                &self.extra.tools.channels,
+                &im_scope,
+                name,
+                &args,
+            )
+            .await
+            .map(|answer| answer.text_only())?;
+            (name.to_string(), "im_conv", text)
+        } else {
+            if scope.tier == steve_types::CommandToolTier::SpaceOnly {
+                return Err(super::research_mcp::REFUSED.into());
+            }
+            if super::tool_families::canonical(name) != name
+                || SESSION_ONLY_READ_TOOLS.contains(&name)
+            {
+                return Err(super::research_mcp::REFUSED.into());
+            }
+            let raw = raw_builtin_catalog();
+            let resolved = super::tool_families::resolve(name, &args, &raw)?;
+            let (target, forwarded) = resolved
+                .as_ref()
+                .map(|(n, a)| (*n, a.clone()))
+                .unwrap_or((name, args.clone()));
+            if let Some(desc) = raw.iter().find(|t| t.name == target) {
+                if !READ_ONLY.contains(&target)
+                    || SESSION_ONLY_READ_TOOLS.contains(&target)
+                    || target == super::diagnostics::TOOL
+                {
+                    return Err(super::research_mcp::REFUSED.into());
+                }
+                if target == "steve_secret_list" && !scope.owner_only {
+                    return Err(super::research_mcp::REFUSED.into());
+                }
+                if steve_calendar::tools::handles(target) && !scope.has_cal_read {
+                    return Err(super::research_mcp::REFUSED.into());
+                }
+                check_args(target, &desc.input_schema, &forwarded)?;
+                let cx = steve_modules::contacts::mcp::McpCx {
+                    ws: scope.ws.clone(),
+                    user: scope.user_id.clone(),
+                    bot_id: s.bot_id.clone().unwrap_or_else(|| "steve".into()),
+                    item_id: None,
+                    session_id: None,
+                    ..Default::default()
+                };
+                let (source_tag, text) = match target {
+                    t if steve_calendar::tools::handles(t) => {
+                        let mut allowed_connections = std::collections::HashSet::new();
+                        allowed_connections.insert(scope.connection_id.clone());
+                        let cal_scope = steve_calendar::tools::CalendarReadScope {
+                            allowed_connections: Some(allowed_connections),
+                            allow_other_people: false,
+                        };
+                        let out = steve_calendar::tools::call_scoped(
+                            &self.extra.tools.calendar,
+                            &cx,
+                            &cal_scope,
+                            t,
+                            &forwarded,
+                        )
+                        .await?;
+                        ("calendar", out)
+                    }
+                    steve_channels::im_mcp::READ => {
+                        let out = steve_channels::im_mcp::call(
+                            &self.extra.tools.channels,
+                            &cx,
+                            target,
+                            &forwarded,
+                        )
+                        .await
+                        .map(|text| bound_result(target, text))?;
+                        ("steve", out)
+                    }
+                    steve_knowledge::tools::SEARCH
+                    | steve_knowledge::tools::READ
+                    | steve_knowledge::steward::LIST => {
+                        let mem_cx = steve_modules::contacts::mcp::McpCx {
+                            user: if scope.owner_only {
+                                scope.user_id.clone()
+                            } else {
+                                String::new()
+                            },
+                            ..cx
+                        };
+                        let out = steve_knowledge::tools::call(
+                            &self.extra.modules,
+                            &self.extra.kb,
+                            &mem_cx,
+                            target,
+                            &forwarded,
+                        )
+                        .await?;
+                        ("steve", out)
+                    }
+                    super::research_mcp::ITEMS_SEARCH => {
+                        let store = self.extra.store.clone();
+                        let ws = scope.ws.clone();
+                        let query = forwarded["query"].as_str().unwrap_or("").to_string();
+                        let out = tokio::task::spawn_blocking(move || {
+                            super::research_mcp::items_search(
+                                &store,
+                                &ws,
+                                &super::research_mcp::ItemScope::All,
+                                &query,
+                            )
+                        })
+                        .await
+                        .map_err(|e| e.to_string())??;
+                        ("steve", out)
+                    }
+                    super::research_mcp::ITEM_READ => {
+                        let store = self.extra.store.clone();
+                        let ws = scope.ws.clone();
+                        let id = forwarded["id"].as_str().unwrap_or("").to_string();
+                        let out = tokio::task::spawn_blocking(move || {
+                            super::research_mcp::item_read(
+                                &store,
+                                &ws,
+                                &super::research_mcp::ItemScope::All,
+                                &id,
+                            )
+                        })
+                        .await
+                        .map_err(|e| e.to_string())??;
+                        ("steve", out)
+                    }
+                    super::research_mcp::SESSIONS_LIST => {
+                        let store = self.extra.store.clone();
+                        let ws = scope.ws.clone();
+                        let all = forwarded["all"].as_bool().unwrap_or(false);
+                        let out = tokio::task::spawn_blocking(move || {
+                            super::research_mcp::sessions_list(&store, &ws, all)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())??;
+                        ("steve", out)
+                    }
+                    super::research_mcp::BOTS_LIST => {
+                        let store = self.extra.store.clone();
+                        let ws = scope.ws.clone();
+                        let uid = scope.user_id.clone();
+                        let out = tokio::task::spawn_blocking(move || {
+                            let joinable_owner = store
+                                .read(|r| {
+                                    Ok::<_, steve_store::StoreError>(
+                                        steve_store::Members::new(r)
+                                            .is_owner(&ws, &uid)?
+                                            .then_some(uid),
+                                    )
+                                })
+                                .map_err(|e| e.to_string())?;
+                            let resp = super::research_mcp::bots_list(
+                                &store,
+                                &ws,
+                                joinable_owner.as_deref(),
+                            )?;
+                            serde_json::to_string(&resp).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())??;
+                        ("steve", out)
+                    }
+                    super::research_mcp::NODES_LIST => {
+                        let store = self.extra.store.clone();
+                        let facts = self.extra.dispatch_facts.clone();
+                        let ws = scope.ws.clone();
+                        let out = tokio::task::spawn_blocking(move || {
+                            let resp =
+                                super::research_mcp::nodes_list(&store, facts.as_ref(), &ws)?;
+                            serde_json::to_string(&resp).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())??;
+                        ("steve", out)
+                    }
+                    steve_digest::todo_tools::LIST => {
+                        let out = steve_digest::todo_tools::call(
+                            &self.extra.modules,
+                            &cx,
+                            target,
+                            &forwarded,
+                        )
+                        .await?;
+                        ("steve", out)
+                    }
+                    "steve_contacts_find" | "steve_whois" | "steve_person_holdings" => {
+                        let out = steve_modules::contacts::mcp::call(
+                            &self.extra.modules,
+                            &self.extra.ports,
+                            &cx,
+                            target,
+                            &forwarded,
+                        )
+                        .await?;
+                        ("steve", out)
+                    }
+                    "steve_secret_list" => {
+                        let ucx = steve_modules::vault::UseCx::from(&cx);
+                        let out = steve_modules::vault::mcp::call(
+                            &self.extra.tools.uses,
+                            &ucx,
+                            target,
+                            &forwarded,
+                        )
+                        .await
+                        .map(|o| o.text)?;
+                        ("steve", out)
+                    }
+                    _ => return Err(super::research_mcp::REFUSED.into()),
+                };
+                (target.to_string(), source_tag, text)
+            } else {
+                let reg = research_registry(&self.extra, scope).await;
+                let Some(entry) = reg.get(name).cloned() else {
+                    return Err(super::research_mcp::REFUSED.into());
+                };
+                if !matches!(entry.source, Source::Connector { .. })
+                    || !entry.read_only
+                    || entry.as_you
+                {
+                    return Err(super::research_mcp::REFUSED.into());
+                }
+                check_args(name, &entry.input_schema, &args)?;
+                let caller = steve_modules::Caller {
+                    ws: scope.ws.clone(),
+                    me: scope.user_id.clone(),
+                };
+                let key = uuid::Uuid::new_v4().to_string();
+                let text = self
+                    .extra
+                    .tools
+                    .channels
+                    .connector_call(&caller, name, args, &key)
+                    .await
+                    .map(|v| v.to_string())?;
+                (name.to_string(), "connector", text)
+            }
+        };
+
+        // Persist N3 cumulative foreground KnowledgeUse before handing the read output back to the
+        // model. A stale-generation conflict or store failure strictly withholds the output.
+        let ntk =
+            super::research_mcp::build_tool_knowledge(scope, &tool_label, source_tag, &output);
+        let knowledge = steve_modules::outbound::KnowledgeUse {
+            source_type: steve_channels::conversations::TOOL_RESULT_SOURCE_TYPE.to_string(),
+            source_id: format!("{}:{}", binding.scope_hash, ntk.tool),
+            source_label: ntk.source_label,
+            level: if tool_label == "steve_secret_list" {
+                steve_types::Level::Never
+            } else {
+                ntk.level
+            },
+            visibility: ntk.visibility.code(),
+            text: ntk.text,
+            seq: None,
+        };
+        let store = self.extra.store.clone();
+        let ws = scope.ws.clone();
+        let scope_hash = binding.scope_hash.clone();
+        let generation = binding.generation;
+        let now_ms = steve_store::now();
+        let recorded = tokio::task::spawn_blocking(move || {
+            steve_channels::scope_runtime::disclosure::record_foreground_knowledge_entry(
+                &store,
+                &ws,
+                &scope_hash,
+                generation,
+                &knowledge,
+                now_ms,
+            )
+        })
+        .await;
+        match recorded {
+            Ok(Ok(
+                steve_channels::scope_runtime::disclosure::ForegroundKnowledgeDecision::Continue
+                | steve_channels::scope_runtime::disclosure::ForegroundKnowledgeDecision::Truncated,
+            )) => {
+                self.count(s, vec![tool_label], 0, 1);
+                Ok(output)
+            }
+            Ok(Ok(
+                steve_channels::scope_runtime::disclosure::ForegroundKnowledgeDecision::AbortStaleGeneration,
+            )) => {
+                if let Some(scope_rt) = self.extra.tools.channels.scope_runtime() {
+                    scope_rt.abort_stale_generation(
+                        &scope.ws,
+                        &binding.scope_hash,
+                        binding.generation,
+                    );
+                }
+                Err("Conversation scope generation changed; tool result withheld.".into())
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    session = %s.id,
+                    scope_hash = %binding.scope_hash,
+                    tool = %tool_label,
+                    "failed to record foreground scope knowledge: {err}"
+                );
+                Err("Failed to record foreground disclosure knowledge; tool result withheld.".into())
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session = %s.id,
+                    scope_hash = %binding.scope_hash,
+                    tool = %tool_label,
+                    "foreground scope knowledge task failed: {err}"
+                );
+                Err("Failed to record foreground disclosure knowledge; tool result withheld.".into())
+            }
+        }
+    }
+
     /// Everything session `s` can call ([`tool_registry`]): the built-in tools with
     /// `steve_tools_search` and `steve_tool_call`, the remote agents and library MCP servers its Bot
     /// has switched on (`reach`: whose tools to list now), and what it lists.
     pub async fn registry(&self, s: &steve_store::Session, reach: Reach<'_>) -> Registry {
+        match self.scope_session_state(s).await {
+            Ok(steve_store::conversation_scopes::LiveScopeSessionState::NotScope) => {}
+            Ok(steve_store::conversation_scopes::LiveScopeSessionState::Active {
+                effective_tool_scope,
+                ..
+            }) => return self.scope_registry(&effective_tool_scope).await,
+            Ok(steve_store::conversation_scopes::LiveScopeSessionState::Denied { reason })
+            | Err(reason) => {
+                tracing::warn!(session = %s.id, reason, "denying scope session tool registry");
+                return Registry {
+                    entries: vec![],
+                    listed: vec![],
+                    unreachable: vec![],
+                };
+            }
+        }
         let mut entries = tool_registry::steve_entries(self.catalog());
         entries.extend(tool_registry::steve_entries(vec![
             tool_registry::search_tool(),
@@ -496,6 +954,28 @@ impl ToolService {
         args: Value,
     ) -> Result<String, String> {
         let run = async {
+            match self.scope_session_state(&s).await {
+                Ok(steve_store::conversation_scopes::LiveScopeSessionState::NotScope) => {}
+                Ok(steve_store::conversation_scopes::LiveScopeSessionState::Active {
+                    binding,
+                    effective_tool_scope,
+                }) => {
+                    return self
+                        .call_scope_tool(s.clone(), binding, effective_tool_scope, name, args)
+                        .await;
+                }
+                Ok(steve_store::conversation_scopes::LiveScopeSessionState::Denied { reason })
+                | Err(reason) => {
+                    metrics::counter!(
+                        "steve_security_refusals_total",
+                        "boundary" => "scope_tool",
+                        "reason" => reason
+                    )
+                    .increment(1);
+                    tracing::warn!(session = %s.id, tool = name, reason, "refused scope session tool call");
+                    return Err(super::research_mcp::REFUSED.into());
+                }
+            }
             match name {
                 SEARCH => {
                     check_args(SEARCH, &tool_registry::search_tool().input_schema, &args)?;
@@ -538,6 +1018,20 @@ impl ToolService {
     }
 
     async fn search(&self, s: steve_store::Session, args: Value) -> Result<String, String> {
+        match self.scope_session_state(&s).await {
+            Ok(steve_store::conversation_scopes::LiveScopeSessionState::NotScope) => {}
+            Ok(steve_store::conversation_scopes::LiveScopeSessionState::Active {
+                effective_tool_scope,
+                ..
+            }) => {
+                if effective_tool_scope.tier == steve_types::CommandToolTier::SpaceOnly {
+                    return Err(super::research_mcp::REFUSED.into());
+                }
+            }
+            Ok(steve_store::conversation_scopes::LiveScopeSessionState::Denied { .. }) | Err(_) => {
+                return Err(super::research_mcp::REFUSED.into());
+            }
+        }
         let q = tool_registry::Query::from_args(&args);
         if let Some(k) = q.kind.as_deref()
             && k != "read"

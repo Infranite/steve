@@ -1,7 +1,7 @@
 //! Hub startup recovery for pending conversation scope turns and periodic 24-hour idle scope
 //! expiration across workspaces (#1267).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use steve_flow::Core;
@@ -30,40 +30,61 @@ pub struct IdleExpiryReport {
     pub ended_sessions: usize,
 }
 
-fn session_is_alive(ch: &Channels, ws: &str, session_id: Option<&str>) -> ChannelResult<bool> {
-    let Some(sid) = session_id else {
-        return Ok(false);
-    };
-    Ok(ch.store().sessions().get(sid)?.is_some_and(|s| {
-        s.workspace_id == ws
-            && s.item_id.is_none()
-            && !matches!(s.status.as_str(), "ended" | "failed" | "error")
-    }))
+enum SessionProbe {
+    AliveRunning,
+    Idle,
+    Dead,
 }
 
-/// Scans pending (`queued` / `running`) conversation scope turns workspace-by-workspace on startup:
-/// - Cancels turns whose generation lags `scope.generation` or whose scope is no longer `open`.
-/// - Marks `running` turns without a live foreground session as `failed` (never replaying an
-///   interrupted turn that may already have produced external side effects).
-/// - Resumes current-generation `queued` scopes in deterministic `(generation, turn_seq, id)` order.
-pub async fn recover_on_startup(
+fn probe_session(ch: &Channels, ws: &str, session_id: Option<&str>) -> ChannelResult<SessionProbe> {
+    let Some(sid) = session_id else {
+        return Ok(SessionProbe::Dead);
+    };
+    let Some(s) = ch.store().sessions().get(sid)? else {
+        return Ok(SessionProbe::Dead);
+    };
+    if s.workspace_id != ws
+        || s.item_id.is_some()
+        || matches!(s.status.as_str(), "ended" | "failed" | "error")
+    {
+        return Ok(SessionProbe::Dead);
+    }
+    if s.status == "idle" {
+        return Ok(SessionProbe::Idle);
+    }
+    Ok(SessionProbe::AliveRunning)
+}
+
+async fn sweep_pending_turns(
     rt: &ScopeRuntime,
     ch: &Channels,
     core: Arc<dyn Core>,
     now_ms: i64,
+    dispatch_queued: bool,
 ) -> ChannelResult<RecoveryReport> {
     let mut report = RecoveryReport::default();
     let mut runnable_scopes: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut idle_sessions: BTreeSet<(String, String)> = BTreeSet::new();
     let workspaces = ch.store().workspaces().ids()?;
 
     for ws in workspaces {
+        let mut after: Option<(i64, String)> = None;
+        let mut seen_ids: HashSet<String> = HashSet::new();
         loop {
+            let cursor = after.as_ref().map(|(ts, id)| (*ts, id.as_str()));
             let mut batch = ch.store().read(|r| {
-                conversation_scopes::list_pending_turns_in_workspace(r, &ws, SCOPE_LIST_PAGE_SIZE)
+                conversation_scopes::list_pending_turns_in_workspace(
+                    r,
+                    &ws,
+                    cursor,
+                    SCOPE_LIST_PAGE_SIZE,
+                )
             })?;
-            if batch.is_empty() {
+            let page_len = batch.len();
+            if page_len == 0 {
                 break;
             }
+            after = batch.last().map(|t| (t.created_at, t.id.clone()));
             batch.sort_by(|a, b| {
                 (a.generation, a.turn_seq, a.id.as_str()).cmp(&(
                     b.generation,
@@ -71,8 +92,10 @@ pub async fn recover_on_startup(
                     b.id.as_str(),
                 ))
             });
-            let mut transitioned_any = false;
             for turn in batch {
+                if !seen_ids.insert(turn.id.clone()) {
+                    continue;
+                }
                 let scope = ch
                     .store()
                     .read(|r| conversation_scopes::get(r, &ws, &turn.scope_hash))?;
@@ -93,7 +116,7 @@ pub async fn recover_on_startup(
                         )
                     })?;
                     if changed {
-                        transitioned_any = true;
+                        let _ = rt.release_active_turn(&ws, &turn.scope_hash, &turn.id);
                         report.cancelled_stale += 1;
                         record_turn_terminal("cancelled", turn.created_at, now_ms);
                     }
@@ -102,60 +125,119 @@ pub async fn recover_on_startup(
                 let scope = scope.expect("checked above");
                 match turn.status {
                     TurnStatus::Running => {
-                        if !session_is_alive(ch, &ws, scope.active_session_id.as_deref())? {
-                            let changed = ch.store().write(|w| {
-                                conversation_scopes::transition_turn_status(
-                                    w,
-                                    &ws,
-                                    &turn.id,
-                                    TurnStatus::Running,
-                                    turn.generation,
-                                    TurnStatus::Failed,
-                                    None,
-                                    Some(now_ms),
-                                )
-                            })?;
-                            if changed {
-                                transitioned_any = true;
-                                report.failed_orphaned += 1;
-                                record_turn_terminal("failed", turn.created_at, now_ms);
-                            }
-                            if let Some(dead_sid) = scope.active_session_id.as_deref() {
-                                rt.clear_session_cursor(dead_sid);
-                                let _ = ch.store().write(|w| {
-                                    conversation_scopes::set_active_session_if_generation(
+                        match probe_session(ch, &ws, scope.active_session_id.as_deref())? {
+                            SessionProbe::Dead => {
+                                let changed = ch.store().write(|w| {
+                                    conversation_scopes::transition_turn_status(
                                         w,
                                         &ws,
-                                        &scope.scope_hash,
-                                        scope.generation,
+                                        &turn.id,
+                                        TurnStatus::Running,
+                                        turn.generation,
+                                        TurnStatus::Failed,
                                         None,
-                                        now_ms,
+                                        Some(now_ms),
                                     )
-                                });
+                                })?;
+                                if changed {
+                                    let _ =
+                                        rt.release_active_turn(&ws, &scope.scope_hash, &turn.id);
+                                    report.failed_orphaned += 1;
+                                    record_turn_terminal("failed", turn.created_at, now_ms);
+                                }
+                                if let Some(dead_sid) = scope.active_session_id.as_deref() {
+                                    rt.clear_session_cursor(dead_sid);
+                                    let _ = ch.store().write(|w| {
+                                        conversation_scopes::set_active_session_if_generation(
+                                            w,
+                                            &ws,
+                                            &scope.scope_hash,
+                                            scope.generation,
+                                            None,
+                                            now_ms,
+                                        )
+                                    });
+                                }
+                                runnable_scopes.insert((ws.clone(), scope.scope_hash));
                             }
+                            SessionProbe::Idle => {
+                                if let Some(sid) = scope.active_session_id {
+                                    idle_sessions.insert((ws.clone(), sid));
+                                }
+                            }
+                            SessionProbe::AliveRunning => {}
                         }
                     }
-                    TurnStatus::Queued if turn.generation == scope.generation => {
+                    TurnStatus::Queued
+                        if dispatch_queued && turn.generation == scope.generation =>
+                    {
                         runnable_scopes.insert((ws.clone(), scope.scope_hash));
                     }
                     _ => {}
                 }
             }
-            if !transitioned_any {
+            if page_len < SCOPE_LIST_PAGE_SIZE as usize {
                 break;
             }
         }
     }
 
+    for (ws, sid) in idle_sessions {
+        if let Err(err) =
+            super::queue::on_session_event(rt, ch, core.clone(), &ws, &sid, now_ms).await
+        {
+            tracing::warn!(
+                ws = %ws,
+                session_id = %sid,
+                "scope recovery idle session completion check failed: {err}"
+            );
+        }
+    }
+
     for (ws, scope_hash) in runnable_scopes {
-        if matches!(
-            dispatch_next_turn(rt, ch, core.clone(), &ws, &scope_hash, now_ms).await?,
-            DispatchStep::Dispatched { .. }
-        ) {
-            report.dispatched += 1;
+        match dispatch_next_turn(rt, ch, core.clone(), &ws, &scope_hash, now_ms).await {
+            Ok(DispatchStep::Dispatched { .. }) => {
+                report.dispatched += 1;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    ws = %ws,
+                    scope_hash = %scope_hash,
+                    "scope recovery failed to dispatch next queued turn: {err}"
+                );
+            }
         }
     }
     Ok(report)
+}
+
+/// Scans pending (`queued` / `running`) conversation scope turns workspace-by-workspace on startup
+/// using `(created_at, id)` keyset pagination:
+/// - Cancels turns whose generation lags `scope.generation` or whose scope is no longer `open`.
+/// - Marks `running` turns without a live foreground session as `failed` (never replaying an
+///   interrupted turn that may already have produced external side effects).
+/// - Triggers completion checks for `running` turns whose session already returned to `idle`.
+/// - Resumes current-generation `queued` scopes in deterministic `(generation, turn_seq, id)` order,
+///   logging and continuing if any individual scope dispatch fails.
+pub async fn recover_on_startup(
+    rt: &ScopeRuntime,
+    ch: &Channels,
+    core: Arc<dyn Core>,
+    now_ms: i64,
+) -> ChannelResult<RecoveryReport> {
+    sweep_pending_turns(rt, ch, core, now_ms, true).await
+}
+
+/// Periodic reconciliation sweep recovering any `running` scope turns whose session transitioned to
+/// `idle` or a terminal failure state without a delivered `WorkEvent::Session` notification.
+pub(crate) async fn reconcile_running_turns(
+    rt: &ScopeRuntime,
+    ch: &Channels,
+    core: Arc<dyn Core>,
+    now_ms: i64,
+) -> ChannelResult<RecoveryReport> {
+    sweep_pending_turns(rt, ch, core, now_ms, false).await
 }
 
 /// Expires open scopes inactive before `now_ms - SCOPE_IDLE_TIMEOUT_MS` across all workspaces via

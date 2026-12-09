@@ -66,6 +66,7 @@ install! { install(reg, cx) [conns, declared, directory, flow, kstore, late, mod
         ))
         .party_hooks(ports.hooks.clone())
         .flow(flow.clone())
+        .scope_runtime(Arc::new(steve_channels::scope_runtime::ScopeRuntime::new()))
         .responder(replies)
         .other_events(Arc::new(crate::wire::signals::DirectoryEvents(directory.clone())))
         // “收到 → 完成” reactions, as the bot or (your `/bot`) as you

@@ -775,3 +775,5 @@ mod tests {
 mod chan_tests;
 #[cfg(test)]
 mod decisions_acceptance;
+#[cfg(test)]
+mod scope_session_tests;

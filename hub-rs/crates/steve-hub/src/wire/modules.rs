@@ -403,34 +403,7 @@ impl steve_flow::Core for FlowCore {
             actor.to_string(),
         );
         tokio::task::spawn_blocking(move || {
-            let Some(session) = c
-                .store()
-                .store()
-                .sessions()
-                .get(&sid)
-                .map_err(|e| steve_flow::ScopeSessionError::Other(e.to_string()))?
-            else {
-                return Err(steve_flow::ScopeSessionError::NotFound(
-                    "scope session not found".into(),
-                ));
-            };
-            if session.workspace_id != ws || session.item_id.is_some() {
-                return Err(steve_flow::ScopeSessionError::NotFound(
-                    "scope session not found".into(),
-                ));
-            }
-            // Never allow `Tx::session_message` to auto-reopen a retired scope session.
-            if session.status == "ended" {
-                return Err(steve_flow::ScopeSessionError::Conflict(
-                    "scope session has already ended".into(),
-                ));
-            }
-            let actor = if actor.trim().is_empty() {
-                "steve"
-            } else {
-                actor.as_str()
-            };
-            c.session_message(&sid, &text, false, &[], actor)
+            c.send_scope_session_message(&ws, &sid, &text, &actor)
                 .map(|_| ())
                 .map_err(map_scope_session_error)
         })
@@ -444,26 +417,8 @@ impl steve_flow::Core for FlowCore {
     ) -> Result<(), steve_flow::ScopeSessionError> {
         let (c, ws, sid) = (self.core.clone(), ws.to_string(), session_id.to_string());
         tokio::task::spawn_blocking(move || {
-            let Some(session) = c
-                .store()
-                .store()
-                .sessions()
-                .get(&sid)
-                .map_err(|e| steve_flow::ScopeSessionError::Other(e.to_string()))?
-            else {
-                return Err(steve_flow::ScopeSessionError::NotFound(
-                    "scope session not found".into(),
-                ));
-            };
-            if session.workspace_id != ws || session.item_id.is_some() {
-                return Err(steve_flow::ScopeSessionError::NotFound(
-                    "scope session not found".into(),
-                ));
-            }
-            if session.status == "ended" {
-                return Ok(());
-            }
-            c.end_session(&sid).map_err(map_scope_session_error)
+            c.end_scope_session(&ws, &sid)
+                .map_err(map_scope_session_error)
         })
         .await
         .map_err(|e| steve_flow::ScopeSessionError::Other(e.to_string()))?

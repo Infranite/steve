@@ -854,6 +854,23 @@ impl Core {
     pub fn start_scope_session(&self, req: ScopeSessionStart) -> Result<Session> {
         self.tx().start_scope_session(req)
     }
+    /// Atomically verifies under the `Core` lock that `session_id` is a live (non-ended) item-less
+    /// scope session in `ws` and delivers a follow-up prompt without reviving retired sessions.
+    pub fn send_scope_session_message(
+        &self,
+        ws: &str,
+        session_id: &str,
+        text: &str,
+        actor: &str,
+    ) -> Result<Prompted> {
+        self.tx()
+            .send_scope_session_message(ws, session_id, text, actor)
+    }
+    /// Atomically verifies under the `Core` lock that `session_id` is an item-less scope session
+    /// in `ws` and idempotently ends it while clearing its cached MCP token.
+    pub fn end_scope_session(&self, ws: &str, session_id: &str) -> Result<()> {
+        self.tx().end_scope_session(ws, session_id)
+    }
     /// The Steve MCP endpoint for an adapter that is starting; mints and stores a new token after a restart.
     pub fn mcp_endpoint(&self, session_id: &str) -> Result<McpEndpoint> {
         self.tx().mcp_endpoint(session_id)
@@ -4854,6 +4871,12 @@ impl Tx<'_> {
             })?,
             None => self.db().main_bot()?,
         };
+        if !bot.enabled || !self.db().bot_in_workspace(&bot.id, &req.ws)? {
+            return Err(CoreError::Placement(steve_types::PlacementBlocked {
+                reason: steve_types::PlacementRejection::Bot,
+                rejected: vec![],
+            }));
+        }
         let model = bot
             .model
             .clone()
@@ -4863,7 +4886,7 @@ impl Tx<'_> {
             model,
             effort: bot.reasoning_effort.non_default(),
         };
-        self.rt().can_run_choice("", &bot.id, &choice)?;
+        self.rt().can_run_scope_choice(&req.ws, &bot.id, &choice)?;
         let tok = token();
         let cycle = req.generation.saturating_add(1);
         let reasoning_effort = choice.effective_effort();
@@ -4901,7 +4924,8 @@ impl Tx<'_> {
         self.rt()
             .created_with_placement(&s.id, None, None, open_system_context);
         if let Some(why) = self.rt().refusal(&s.id) {
-            self.db().session_patch(&s.id, patch![status: "ended"])?;
+            self.st.tokens.remove(&s.id);
+            self.end_and_release(&s.id)?;
             self.db()
                 .event_add(&s.id, "system", json!({"text": why, "refused": true}))?;
             return Err(msg(why));
@@ -4921,12 +4945,11 @@ impl Tx<'_> {
                 Some(ctx) => format!("{ctx}\n\n{opening}"),
                 None => opening.to_string(),
             };
-            let actor = if req.actor.trim().is_empty() {
-                "steve"
-            } else {
-                req.actor.as_str()
-            };
-            self.rt().prompt(&s.id, &text, actor, &[])?;
+            if let Err(err) = self.rt().prompt(&s.id, &text, "steve", &[]) {
+                self.st.tokens.remove(&s.id);
+                let _ = self.end_and_release(&s.id);
+                return Err(err);
+            }
         }
         tracing::info!(
             ws = %req.ws,
@@ -4936,6 +4959,59 @@ impl Tx<'_> {
             "started item-less conversation scope session"
         );
         Ok(s)
+    }
+
+    fn require_scope_session(&self, ws: &str, sid: &str) -> Result<Session> {
+        let Some(s) = self.db().session(sid)? else {
+            return Err(CoreError::Status(404, "scope session not found".into()));
+        };
+        if s.workspace_id != ws || s.item_id.is_some() {
+            return Err(CoreError::Status(404, "scope session not found".into()));
+        }
+        let binding = steve_store::conversation_scopes::read_scope_session_binding(
+            self.db().store(),
+            ws,
+            sid,
+        )?;
+        if matches!(
+            binding,
+            steve_store::conversation_scopes::ScopeSessionLookup::NotScope
+        ) {
+            return Err(CoreError::Status(404, "scope session not found".into()));
+        }
+        Ok(s)
+    }
+
+    pub(crate) fn send_scope_session_message(
+        &mut self,
+        ws: &str,
+        sid: &str,
+        text: &str,
+        actor: &str,
+    ) -> Result<Prompted> {
+        let s = self.require_scope_session(ws, sid)?;
+        // Never allow `Tx::session_message` to auto-reopen a retired scope session.
+        if s.status == "ended" {
+            return Err(CoreError::Status(
+                409,
+                "scope session has already ended".into(),
+            ));
+        }
+        let actor = if actor.trim().is_empty() {
+            "steve"
+        } else {
+            actor
+        };
+        self.session_message(sid, text, false, &[], actor)
+    }
+
+    pub(crate) fn end_scope_session(&mut self, ws: &str, sid: &str) -> Result<()> {
+        let s = self.require_scope_session(ws, sid)?;
+        self.st.tokens.remove(sid);
+        if s.status == "ended" {
+            return Ok(());
+        }
+        self.end_session(sid)
     }
 
     /// Session tokens live only in memory: after a restart each session gets a fresh one on its next start.

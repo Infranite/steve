@@ -1,8 +1,10 @@
 //! Single-scope serial turn queue, item-less core session dispatch with generation CAS, outbound
 //! delivery with fail-closed cumulative disclosure, and `WorkEvent::Session` completion intake.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use serde_json::Value;
 use steve_channel_api::{
     MessageLocator, PlatformMessageId, RemoteSpaceId, SpaceKind as V2SpaceKind, ThreadId,
     ThreadTarget,
@@ -12,23 +14,33 @@ use steve_store::StoreError;
 use steve_store::channel_message_repo::ingress;
 use steve_store::channel_spaces::rows as space_rows;
 use steve_store::conversation_scopes::{
-    self, ConversationScope, NewScopeTurn, OpenScope, ScopeState, ScopeTurn, TurnRouteKind,
-    TurnStatus,
+    self, ClaimNextTurnOutcome, ConversationScope, NewScopeTurn, OpenScope, ScopeState, ScopeTurn,
+    TurnRouteKind, TurnStatus,
 };
 use steve_types::ScopeKind;
 
 use super::control::{self, ResetOutcome};
 use super::disclosure::{self, DisclosureDecision};
 use super::resolve::{
-    ScopeControlCommand, ScopeTurnInput, extract_thread_refs, format_prompt_with_thread_refs,
-    resolve_live_target_scope, tool_scope_requires_reset,
+    ScopeControlCommand, ScopeTurnInput, extract_dispatch_instruction, extract_thread_refs,
+    format_prompt_with_thread_refs, resolve_live_target_scope, tool_scope_requires_reset,
 };
 use super::{
     LABEL_SCOPE_QUEUED, LABEL_SCOPE_SKIPPED_MERGE_ERROR, LABEL_SCOPE_SKIPPED_OWNER_MISMATCH,
-    MAX_SCOPE_GENERATION_RETRIES, MAX_SCOPE_MERGE_REDIRECT_RETRIES, SCOPE_SESSION_EVENT_PAGE,
-    ScopeRuntime, load_scope_surface_target, record_lifecycle, record_turn_outcome,
-    record_turn_terminal, scope_mutation_key,
+    LABEL_SCOPE_TURN_DEDUP, LABEL_SCOPE_TURN_FAILED, MAX_SCOPE_GENERATION_RETRIES,
+    MAX_SCOPE_MERGE_REDIRECT_RETRIES, ScopeRuntime, load_scope_surface_target, record_lifecycle,
+    record_turn_outcome, record_turn_terminal, scope_mutation_key,
 };
+
+/// Page size matching `steve_core::repo::Db::final_reply_of` when scanning backwards across `steve.v1` transcript entries.
+const TRANSCRIPT_EVENT_PAGE: i64 = 500;
+/// Maximum recent transcript entries examined per turn (matching `Db::final_reply_of::SCAN`).
+const MAX_TRANSCRIPT_SCAN_EVENTS: usize = 5_000;
+/// Wire `events.kind` values defined by `steve-transcript` (`steve.v1`).
+const TRANSCRIPT_KIND_TEXT: &str = "text";
+const TRANSCRIPT_KIND_TOOL: &str = "tool";
+const TRANSCRIPT_KIND_USER: &str = "user";
+const DISPATCH_FAILED_NOTICE_TEXT: &str = "抱歉，本次指令未能启动执行，请稍后重试。";
 use crate::deliver::{OutTarget, operation_message_id};
 use crate::outbound_v2::degrade::{OutboundAttribution, OutboundBody, OutboundIntent};
 use crate::outbound_v2::gate::{WriteGateCx, WriteGatePath, WriteGateRequirement};
@@ -176,21 +188,12 @@ pub(crate) async fn enqueue_turn_for_input(
                     && let Some(next_ts) = input.tool_scope.as_ref()
                     && tool_scope_requires_reset(scope.tool_scope.as_ref(), next_ts)
                 {
-                    ch.store().write(|w| {
-                        conversation_scopes::set_tool_scope(
-                            w,
-                            &input.ws,
-                            &scope.scope_hash,
-                            Some(next_ts),
-                            now_ms,
-                        )
-                    })?;
                     let mkey = format!(
                         "tighten:{}:{}",
                         scope_mutation_key(&input.space_id, &input.external_id),
                         scope.generation
                     );
-                    match control::execute_reset(
+                    match control::execute_reset_with_tool_scope(
                         rt,
                         ch,
                         core.clone(),
@@ -198,6 +201,7 @@ pub(crate) async fn enqueue_turn_for_input(
                         &scope.scope_hash,
                         &mkey,
                         ScopeControlCommand::New,
+                        Some(Some(next_ts)),
                         now_ms,
                     )
                     .await?
@@ -349,9 +353,52 @@ struct ClaimedTurn {
     reusable_session_id: Option<String>,
 }
 
-/// Claims at most one `queued` turn for `(ws, scope_hash)` matching its current open generation via
-/// CAS [`conversation_scopes::transition_turn_status`], then starts or reuses the item-less core
-/// session strictly outside DB transactions and outside the per-scope mutex.
+fn scope_is_open_at_generation(
+    ch: &Channels,
+    ws: &str,
+    scope_hash: &str,
+    expected_generation: i64,
+) -> ChannelResult<bool> {
+    Ok(ch.store().read(|r| {
+        Ok::<_, StoreError>(
+            conversation_scopes::get(r, ws, scope_hash)?.is_some_and(|s| {
+                s.effective_state() == ScopeState::Open && s.generation == expected_generation
+            }),
+        )
+    })?)
+}
+
+fn verify_turn_still_dispatchable(
+    rt: &ScopeRuntime,
+    ch: &Channels,
+    ws: &str,
+    scope_hash: &str,
+    turn_id: &str,
+    expected_generation: i64,
+) -> ChannelResult<bool> {
+    if rt.is_turn_cancelled(ws, scope_hash, turn_id, expected_generation) {
+        return Ok(false);
+    }
+    Ok(ch.store().read(|r| {
+        let Some(scope) = conversation_scopes::get(r, ws, scope_hash)? else {
+            return Ok::<_, StoreError>(false);
+        };
+        if scope.effective_state() != ScopeState::Open || scope.generation != expected_generation {
+            return Ok(false);
+        }
+        let Some(turn) = conversation_scopes::get_turn(r, ws, turn_id)? else {
+            return Ok(false);
+        };
+        Ok(turn.scope_hash == scope_hash
+            && turn.generation == expected_generation
+            && turn.status == TurnStatus::Running
+            && !turn.final_sent)
+    })?)
+}
+
+/// Claims at most one `queued` turn for `(ws, scope_hash)` matching its current open generation
+/// under the DB Level-2 scope row lock via [`conversation_scopes::claim_next_queued_turn`], then
+/// starts or reuses the item-less core session strictly outside DB transactions and the scope mutex.
 pub async fn dispatch_next_turn(
     rt: &ScopeRuntime,
     ch: &Channels,
@@ -366,52 +413,36 @@ pub async fn dispatch_next_turn(
         let maybe_claim =
             ch.store()
                 .write(|w| -> ChannelResult<Result<ClaimedTurn, DispatchStep>> {
-                    let Some(scope) = conversation_scopes::get(w, ws, scope_hash)? else {
-                        return Ok(Err(DispatchStep::Idle));
-                    };
-                    if scope.effective_state() != ScopeState::Open {
-                        return Ok(Err(DispatchStep::Idle));
-                    }
-                    let running = conversation_scopes::list_turns_by_scope_status(
-                        w,
-                        ws,
-                        scope_hash,
-                        TurnStatus::Running,
-                        Some(scope.generation),
-                        1,
-                    )?;
-                    if !running.is_empty() {
-                        return Ok(Err(DispatchStep::AlreadyRunning));
-                    }
-                    let queued = conversation_scopes::list_turns_by_scope_status(
-                        w,
-                        ws,
-                        scope_hash,
-                        TurnStatus::Queued,
-                        Some(scope.generation),
-                        1,
-                    )?;
-                    let Some(turn) = queued.into_iter().next() else {
-                        return Ok(Err(DispatchStep::Idle));
-                    };
-                    let transitioned = conversation_scopes::transition_turn_status(
-                        w,
-                        ws,
-                        &turn.id,
-                        TurnStatus::Queued,
-                        scope.generation,
-                        TurnStatus::Running,
-                        None,
-                        None,
-                    )?;
-                    if !transitioned {
-                        return Ok(Err(DispatchStep::Contended));
-                    }
+                    let (scope, turn) =
+                        match conversation_scopes::claim_next_queued_turn(w, ws, scope_hash) {
+                            Ok(ClaimNextTurnOutcome::Claimed { scope, turn }) => (scope, turn),
+                            Ok(ClaimNextTurnOutcome::AlreadyRunning { .. }) => {
+                                return Ok(Err(DispatchStep::AlreadyRunning));
+                            }
+                            Ok(
+                                ClaimNextTurnOutcome::Empty { .. }
+                                | ClaimNextTurnOutcome::NotOpen { .. },
+                            )
+                            | Err(StoreError::NotFound(_)) => {
+                                return Ok(Err(DispatchStep::Idle));
+                            }
+                            Err(StoreError::Conflict(_)) => {
+                                return Ok(Err(DispatchStep::Contended));
+                            }
+                            Err(err) => return Err(err.into()),
+                        };
                     let stored = ingress::stored(w, &turn.trigger_message_id)?;
-                    let raw_text = stored
-                        .as_ref()
-                        .map(|m| crate::media::with_unread_note(&m.text, &m.attachments))
-                        .unwrap_or_default();
+                    let raw_text = match stored.as_ref() {
+                        Some(m) => extract_dispatch_instruction(
+                            w,
+                            ws,
+                            &scope.container_id,
+                            scope.connection_id.as_deref(),
+                            &turn.trigger_message_id,
+                            m,
+                        )?,
+                        None => String::new(),
+                    };
                     let reply_mid = stored
                         .as_ref()
                         .and_then(|m| m.reply_to_message_id.as_deref());
@@ -463,6 +494,22 @@ pub async fn dispatch_next_turn(
         };
 
     if session_live && let Some(sid) = reusable_session_id {
+        if rt.is_turn_cancelled(ws, scope_hash, &turn.id, turn.generation)
+            || !scope_is_open_at_generation(ch, ws, scope_hash, turn.generation)?
+        {
+            cancel_claimed_turn(rt, ch, ws, scope_hash, &turn, now_ms)?;
+            return Ok(DispatchStep::StaleGenerationAborted { turn_id: turn.id });
+        }
+        // Snapshot the session's current tail sequence strictly before sending the follow-up prompt
+        // so transcript extraction cannot bleed assistant text from an earlier turn.
+        let tail_seq = ch
+            .store()
+            .events()
+            .before(&sid, 0, 1)?
+            .first()
+            .map(|e| e.seq)
+            .unwrap_or(0);
+        rt.advance_session_cursor(&sid, tail_seq);
         match core
             .send_scope_session_message(ws, &sid, &prompt_text, &scope.owner_user_id)
             .await
@@ -474,19 +521,7 @@ pub async fn dispatch_next_turn(
                 });
             }
             Err(ScopeSessionError::Conflict(_)) => {
-                // Session ended concurrently: only start a replacement if generation is unchanged.
-                let still_current = ch.store().read(|r| {
-                    Ok::<_, StoreError>(conversation_scopes::get(r, ws, scope_hash)?.is_some_and(
-                        |s| {
-                            s.effective_state() == ScopeState::Open
-                                && s.generation == turn.generation
-                        },
-                    ))
-                })?;
-                if !still_current {
-                    cancel_claimed_turn(rt, ch, ws, scope_hash, &turn, now_ms)?;
-                    return Ok(DispatchStep::StaleGenerationAborted { turn_id: turn.id });
-                }
+                // Session ended concurrently: the pre-start check below verifies generation.
             }
             Err(err) => {
                 tracing::warn!(
@@ -500,6 +535,13 @@ pub async fn dispatch_next_turn(
                 return Ok(DispatchStep::Failed { turn_id: turn.id });
             }
         }
+    }
+
+    if rt.is_turn_cancelled(ws, scope_hash, &turn.id, turn.generation)
+        || !scope_is_open_at_generation(ch, ws, scope_hash, turn.generation)?
+    {
+        cancel_claimed_turn(rt, ch, ws, scope_hash, &turn, now_ms)?;
+        return Ok(DispatchStep::StaleGenerationAborted { turn_id: turn.id });
     }
 
     let req = ScopeSessionRequest {
@@ -636,10 +678,10 @@ pub(crate) async fn handle_inbound_turn(
     now_ms: i64,
 ) -> ChannelResult<Response> {
     let enqueued = enqueue_turn_for_input(rt, ch, core.clone(), &input, now_ms).await?;
-    let scope_hash = match enqueued {
-        EnqueueOutcome::Queued { scope, .. } => scope.scope_hash,
+    let scope = match enqueued {
+        EnqueueOutcome::Queued { scope, .. } => scope,
         EnqueueOutcome::Duplicate { .. } => {
-            return Ok(Response::skipped(super::LABEL_SCOPE_RESET_DEDUP));
+            return Ok(Response::skipped(LABEL_SCOPE_TURN_DEDUP));
         }
         EnqueueOutcome::OwnerMismatch { scope_kind } => {
             record_lifecycle(scope_kind, "owner_mismatch");
@@ -650,7 +692,37 @@ pub(crate) async fn handle_inbound_turn(
             return Ok(Response::skipped(LABEL_SCOPE_SKIPPED_MERGE_ERROR));
         }
     };
-    let _ = dispatch_next_turn(rt, ch, core, &input.ws, &scope_hash, now_ms).await?;
+    let step = dispatch_next_turn(rt, ch, core, &input.ws, &scope.scope_hash, now_ms).await?;
+    if let DispatchStep::Failed { turn_id } = step {
+        record_lifecycle(scope.scope_kind, "dispatch_failed");
+        let idempotency_key = format!("scope_turn:{turn_id}:dispatch_failed");
+        let out_message_id = deliver_scope_notice(
+            ch,
+            &input.ws,
+            &input.connection_id,
+            &input.space_id,
+            &scope,
+            &input.message_id,
+            &input.external_id,
+            input.thread_key.as_deref(),
+            &idempotency_key,
+            DISPATCH_FAILED_NOTICE_TEXT,
+            now_ms,
+        )
+        .await;
+        return Ok(Response {
+            by: By::Trigger {
+                instruction: input.instruction,
+            },
+            act: Act::Reply,
+            rule: None,
+            label: LABEL_SCOPE_TURN_FAILED.to_string(),
+            decision_id: None,
+            out_message_id,
+            item_id: input.primary_item_id,
+            composer_skip: None,
+        });
+    }
     Ok(Response {
         by: By::Trigger {
             instruction: input.instruction,
@@ -738,10 +810,79 @@ fn persist_fail_closed_draft(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_as_draft(
+    rt: &ScopeRuntime,
+    ch: &Channels,
+    ws: &str,
+    connection_id: &str,
+    space: &crate::spaces::SpaceRow,
+    scope: &ConversationScope,
+    turn: &ScopeTurn,
+    trigger_external_id: Option<String>,
+    candidate_text: &str,
+    reason: &'static str,
+    metric_outcome: &'static str,
+    now_ms: i64,
+) -> ChannelResult<TurnCompletionOutcome> {
+    if !verify_turn_still_dispatchable(rt, ch, ws, &scope.scope_hash, &turn.id, turn.generation)? {
+        cancel_claimed_turn(rt, ch, ws, &scope.scope_hash, turn, now_ms)?;
+        return Ok(TurnCompletionOutcome::AbortedStaleGeneration);
+    }
+    let (message_id, decision_id) = match persist_fail_closed_draft(
+        ch,
+        ws,
+        connection_id,
+        space,
+        scope,
+        turn,
+        trigger_external_id,
+        candidate_text,
+        now_ms,
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::warn!(
+                ws,
+                scope_hash = %scope.scope_hash,
+                turn_id = %turn.id,
+                reason,
+                "failed to persist fail-closed scope draft: {err}"
+            );
+            fail_claimed_turn(rt, ch, ws, &scope.scope_hash, turn, now_ms)?;
+            return Ok(TurnCompletionOutcome::Failed);
+        }
+    };
+    let changed = ch.store().write(|w| {
+        conversation_scopes::transition_turn_status(
+            w,
+            ws,
+            &turn.id,
+            TurnStatus::Running,
+            turn.generation,
+            TurnStatus::Drafted,
+            None,
+            Some(now_ms),
+        )
+    })?;
+    let started = rt
+        .release_active_turn(ws, &scope.scope_hash, &turn.id)
+        .unwrap_or(turn.created_at);
+    if !changed {
+        return Ok(TurnCompletionOutcome::AbortedStaleGeneration);
+    }
+    record_turn_terminal(metric_outcome, started, now_ms);
+    Ok(TurnCompletionOutcome::Drafted {
+        message_id,
+        decision_id,
+        reason,
+    })
+}
+
 /// Applies the fail-closed cumulative disclosure gate and post-check TOCTOU validation to
-/// `candidate_text`, enforces the `channel.v2` write gate before sending, transitions the running
-/// turn atomically (`delivered` / `drafted` / `cancelled` / `failed`), and wakes the next queued
-/// turn for the same scope.
+/// `candidate_text`, enforces the `channel.v2` write gate before sending, re-verifies cancellation,
+/// scope state, generation, and turn state before drafting or emitting outbound traffic, updates
+/// `record_turn_send` and turn lifecycle state atomically, and wakes the next queued turn.
 #[allow(clippy::too_many_arguments)]
 pub async fn complete_running_turn_with_reply(
     rt: &ScopeRuntime,
@@ -754,6 +895,9 @@ pub async fn complete_running_turn_with_reply(
     candidate_text: &str,
     now_ms: i64,
 ) -> ChannelResult<TurnCompletionOutcome> {
+    let Some(_settling_guard) = rt.try_begin_settling(turn_id) else {
+        return Ok(TurnCompletionOutcome::NotRunning);
+    };
     let loaded = ch.store().read(|r| {
         let Some(scope) = conversation_scopes::get(r, ws, scope_hash)? else {
             return Ok(None);
@@ -766,10 +910,14 @@ pub async fn complete_running_turn_with_reply(
     let Some((scope, turn)) = loaded else {
         return Ok(TurnCompletionOutcome::NotRunning);
     };
-    if turn.scope_hash != scope_hash || turn.status != TurnStatus::Running {
+    if turn.scope_hash != scope_hash || turn.status != TurnStatus::Running || turn.final_sent {
         return Ok(TurnCompletionOutcome::NotRunning);
     }
-    if turn.generation != expected_generation || scope.generation != expected_generation {
+    if rt.is_turn_cancelled(ws, scope_hash, turn_id, expected_generation)
+        || scope.effective_state() != ScopeState::Open
+        || turn.generation != expected_generation
+        || scope.generation != expected_generation
+    {
         cancel_claimed_turn(rt, ch, ws, scope_hash, &turn, now_ms)?;
         return Ok(TurnCompletionOutcome::AbortedStaleGeneration);
     }
@@ -802,45 +950,24 @@ pub async fn complete_running_turn_with_reply(
             cancel_claimed_turn(rt, ch, ws, scope_hash, &turn, now_ms)?;
             return Ok(TurnCompletionOutcome::AbortedStaleGeneration);
         }
-        DisclosureDecision::Draft { reason } => {
-            let (message_id, decision_id) = persist_fail_closed_draft(
-                ch,
-                ws,
-                connection_id,
-                &space,
-                &scope,
-                &turn,
-                trigger_ext.or_else(|| turn.trigger_external_id.clone()),
-                candidate_text,
-                now_ms,
-            )?;
-            let changed = ch.store().write(|w| {
-                conversation_scopes::transition_turn_status(
-                    w,
-                    ws,
-                    turn_id,
-                    TurnStatus::Running,
-                    expected_generation,
-                    TurnStatus::Drafted,
-                    None,
-                    Some(now_ms),
-                )
-            })?;
-            let started = rt
-                .release_active_turn(ws, scope_hash, turn_id)
-                .unwrap_or(turn.created_at);
-            if changed {
-                record_turn_terminal("drafted_disclosure", started, now_ms);
-            }
-            TurnCompletionOutcome::Drafted {
-                message_id,
-                decision_id,
-                reason,
-            }
-        }
+        DisclosureDecision::Draft { reason } => finalize_as_draft(
+            rt,
+            ch,
+            ws,
+            connection_id,
+            &space,
+            &scope,
+            &turn,
+            trigger_ext.or_else(|| turn.trigger_external_id.clone()),
+            candidate_text,
+            reason,
+            "drafted_disclosure",
+            now_ms,
+        )?,
         DisclosureDecision::Allow => {
             let Some(bound) = ch.drivers().get(connection_id) else {
-                let (message_id, decision_id) = persist_fail_closed_draft(
+                let res = finalize_as_draft(
+                    rt,
                     ch,
                     ws,
                     connection_id,
@@ -849,32 +976,12 @@ pub async fn complete_running_turn_with_reply(
                     &turn,
                     trigger_ext.or_else(|| turn.trigger_external_id.clone()),
                     candidate_text,
+                    "driver_unavailable",
+                    "driver_unavailable",
                     now_ms,
                 )?;
-                let changed = ch.store().write(|w| {
-                    conversation_scopes::transition_turn_status(
-                        w,
-                        ws,
-                        turn_id,
-                        TurnStatus::Running,
-                        expected_generation,
-                        TurnStatus::Drafted,
-                        None,
-                        Some(now_ms),
-                    )
-                })?;
-                let started = rt
-                    .release_active_turn(ws, scope_hash, turn_id)
-                    .unwrap_or(turn.created_at);
-                if changed {
-                    record_turn_terminal("drafted_disclosure", started, now_ms);
-                }
                 let _ = dispatch_next_turn(rt, ch, core, ws, scope_hash, now_ms).await;
-                return Ok(TurnCompletionOutcome::Drafted {
-                    message_id,
-                    decision_id,
-                    reason: "driver_unavailable",
-                });
+                return Ok(res);
             };
             let gate_cx = WriteGateCx {
                 ws,
@@ -896,7 +1003,8 @@ pub async fn complete_running_turn_with_reply(
                     turn_id,
                     "scope reply blocked by write gate: {err}"
                 );
-                let (message_id, decision_id) = persist_fail_closed_draft(
+                let res = finalize_as_draft(
+                    rt,
                     ch,
                     ws,
                     connection_id,
@@ -905,32 +1013,24 @@ pub async fn complete_running_turn_with_reply(
                     &turn,
                     trigger_ext.or_else(|| turn.trigger_external_id.clone()),
                     candidate_text,
+                    "write_gate_blocked",
+                    "write_gate_blocked",
                     now_ms,
                 )?;
-                let changed = ch.store().write(|w| {
-                    conversation_scopes::transition_turn_status(
-                        w,
-                        ws,
-                        turn_id,
-                        TurnStatus::Running,
-                        expected_generation,
-                        TurnStatus::Drafted,
-                        None,
-                        Some(now_ms),
-                    )
-                })?;
-                let started = rt
-                    .release_active_turn(ws, scope_hash, turn_id)
-                    .unwrap_or(turn.created_at);
-                if changed {
-                    record_turn_terminal("drafted_disclosure", started, now_ms);
-                }
                 let _ = dispatch_next_turn(rt, ch, core, ws, scope_hash, now_ms).await;
-                return Ok(TurnCompletionOutcome::Drafted {
-                    message_id,
-                    decision_id,
-                    reason: "write_gate_blocked",
-                });
+                return Ok(res);
+            }
+
+            if !verify_turn_still_dispatchable(
+                rt,
+                ch,
+                ws,
+                scope_hash,
+                turn_id,
+                expected_generation,
+            )? {
+                cancel_claimed_turn(rt, ch, ws, scope_hash, &turn, now_ms)?;
+                return Ok(TurnCompletionOutcome::AbortedStaleGeneration);
             }
 
             let effective_ext = trigger_ext
@@ -938,11 +1038,18 @@ pub async fn complete_running_turn_with_reply(
                 .or(turn.trigger_external_id.as_deref());
             let (remote_space, thread, reply_to) =
                 build_scope_target(&space, &scope, effective_ext, None);
-            let sender_account_id = ch
+            let (sender_account_id, show_ai_mark) = ch
                 .store()
-                .read(|r| bindings::connection_account(r, ws, connection_id))
-                .ok()
-                .map(|(acc, _)| acc);
+                .read(|r| {
+                    let sender = bindings::connection_account(r, ws, connection_id)
+                        .ok()
+                        .map(|(acc, _)| acc);
+                    let ai_mark =
+                        crate::thread_append::resolve_show_ai_mark(r, ws, connection_id, &space.id)
+                            .unwrap_or(true);
+                    Ok::<_, StoreError>((sender, ai_mark))
+                })
+                .unwrap_or((None, true));
             let intent = OutboundIntent {
                 space_id: remote_space,
                 space_kind: map_v2_space_kind(&space.kind),
@@ -954,7 +1061,7 @@ pub async fn complete_running_turn_with_reply(
                 attribution: OutboundAttribution {
                     signature: None,
                     recipient: None,
-                    show_ai_mark: true,
+                    show_ai_mark,
                 },
                 idempotency_key: format!("scope_turn:{turn_id}:final"),
                 silent: false,
@@ -966,20 +1073,25 @@ pub async fn complete_running_turn_with_reply(
                 space_id: space.id.clone(),
                 reply_to_message_id: Some(turn.trigger_message_id.clone()),
                 sender_account_id,
-                on_behalf: "owner_command".to_string(),
+                on_behalf: "none".to_string(),
+                requirement: Some(WriteGateRequirement::OwnerCommand),
             };
             match send_intent(&bound, Some(ch.store()), Some(&persist), &intent).await {
                 Ok(delivery) => {
                     let sent_msg_id = delivery.chunks.first().and_then(|c| c.message_id.clone());
                     let changed = ch.store().write(|w| {
-                        let _ = conversation_scopes::record_turn_send(
+                        let recorded = conversation_scopes::record_turn_send(
                             w,
                             ws,
                             turn_id,
+                            expected_generation,
                             false,
                             true,
                             Some(now_ms),
                         )?;
+                        if !recorded {
+                            return Ok::<_, StoreError>(false);
+                        }
                         let ok = conversation_scopes::transition_turn_status(
                             w,
                             ws,
@@ -990,17 +1102,28 @@ pub async fn complete_running_turn_with_reply(
                             None,
                             Some(now_ms),
                         )?;
-                        let _ = conversation_scopes::touch_activity(w, ws, scope_hash, now_ms)?;
+                        if ok {
+                            let _ = conversation_scopes::touch_activity(w, ws, scope_hash, now_ms)?;
+                        }
                         Ok::<_, StoreError>(ok)
                     })?;
                     let started = rt
                         .release_active_turn(ws, scope_hash, turn_id)
                         .unwrap_or(turn.created_at);
-                    if changed {
+                    if !changed {
+                        tracing::warn!(
+                            ws,
+                            scope_hash,
+                            turn_id,
+                            expected_generation,
+                            "scope reply finished sending after turn left running/current generation"
+                        );
+                        TurnCompletionOutcome::AbortedStaleGeneration
+                    } else {
                         record_turn_terminal("delivered", started, now_ms);
-                    }
-                    TurnCompletionOutcome::Delivered {
-                        message_id: sent_msg_id,
+                        TurnCompletionOutcome::Delivered {
+                            message_id: sent_msg_id,
+                        }
                     }
                 }
                 Err(err) => {
@@ -1032,6 +1155,37 @@ pub(crate) async fn deliver_control_confirmation(
     message_id: &str,
     external_id: &str,
     thread_key: Option<&str>,
+    text: &str,
+    now_ms: i64,
+) -> Option<String> {
+    let idempotency_key = format!("scope_reset:{}:{external_id}", scope.scope_hash);
+    deliver_scope_notice(
+        ch,
+        ws,
+        connection_id,
+        space_id,
+        scope,
+        message_id,
+        external_id,
+        thread_key,
+        &idempotency_key,
+        text,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_scope_notice(
+    ch: &Channels,
+    ws: &str,
+    connection_id: &str,
+    space_id: &str,
+    scope: &ConversationScope,
+    message_id: &str,
+    external_id: &str,
+    thread_key: Option<&str>,
+    idempotency_key: &str,
     text: &str,
     now_ms: i64,
 ) -> Option<String> {
@@ -1075,7 +1229,7 @@ pub(crate) async fn deliver_control_confirmation(
         body: OutboundBody::Plain(text.to_string()),
         requester: None,
         attribution: OutboundAttribution::default(),
-        idempotency_key: format!("scope_reset:{}:{external_id}", scope.scope_hash),
+        idempotency_key: idempotency_key.to_string(),
         silent: false,
         suppress_link_previews: true,
     };
@@ -1085,7 +1239,8 @@ pub(crate) async fn deliver_control_confirmation(
         space_id: space_id.to_string(),
         reply_to_message_id: Some(message_id.to_string()),
         sender_account_id,
-        on_behalf: "owner_command".to_string(),
+        on_behalf: "none".to_string(),
+        requirement: Some(WriteGateRequirement::OwnerCommand),
     };
     send_intent(&bound, Some(ch.store()), Some(&persist), &intent)
         .await
@@ -1093,37 +1248,210 @@ pub(crate) async fn deliver_control_confirmation(
         .and_then(|d| d.chunks.first().and_then(|c| c.message_id.clone()))
 }
 
+fn assistant_transcript_text<'a>(kind: &str, data: &'a Value) -> Option<&'a str> {
+    (kind == TRANSCRIPT_KIND_TEXT && data.get("role").and_then(Value::as_str) == Some("assistant"))
+        .then(|| data.get("text").and_then(Value::as_str))
+        .flatten()
+}
+
+fn is_user_transcript_event(kind: &str, data: &Value) -> bool {
+    kind == TRANSCRIPT_KIND_USER
+        || (kind == TRANSCRIPT_KIND_TEXT
+            && data.get("role").and_then(Value::as_str) == Some("user"))
+}
+
+fn cold_restart_boundary_is_prior_turn(
+    ch: &Channels,
+    ws: &str,
+    scope: &ConversationScope,
+    turn: &ScopeTurn,
+    saw_user_boundary: bool,
+    boundary_user_text: Option<&str>,
+) -> ChannelResult<bool> {
+    ch.store().read(|r| {
+        let mut prior = conversation_scopes::list_turns_by_scope_status(
+            r,
+            ws,
+            &scope.scope_hash,
+            TurnStatus::Delivered,
+            Some(turn.generation),
+            super::SCOPE_LIST_PAGE_SIZE,
+        )?;
+        prior.extend(conversation_scopes::list_turns_by_scope_status(
+            r,
+            ws,
+            &scope.scope_hash,
+            TurnStatus::Drafted,
+            Some(turn.generation),
+            super::SCOPE_LIST_PAGE_SIZE,
+        )?);
+        prior.retain(|t| t.id != turn.id);
+        if prior.is_empty() {
+            return Ok(false);
+        }
+        if !saw_user_boundary {
+            return Ok(true);
+        }
+        let Some(user_text) = boundary_user_text.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(false);
+        };
+        let current_prompt = ingress::stored(r, &turn.trigger_message_id)?
+            .map(|m| {
+                extract_dispatch_instruction(
+                    r,
+                    ws,
+                    &scope.container_id,
+                    scope.connection_id.as_deref(),
+                    &turn.trigger_message_id,
+                    &m,
+                )
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let current_trimmed = current_prompt.trim();
+        if !current_trimmed.is_empty()
+            && (user_text == current_trimmed || user_text.ends_with(current_trimmed))
+        {
+            return Ok(false);
+        }
+        for prev in prior {
+            if let Some(m) = ingress::stored(r, &prev.trigger_message_id)? {
+                let prev_prompt = extract_dispatch_instruction(
+                    r,
+                    ws,
+                    &scope.container_id,
+                    scope.connection_id.as_deref(),
+                    &prev.trigger_message_id,
+                    &m,
+                )?;
+                let prev_trimmed = prev_prompt.trim();
+                let raw_trimmed = m.text.trim();
+                if (!prev_trimmed.is_empty()
+                    && (user_text == prev_trimmed || user_text.ends_with(prev_trimmed)))
+                    || (!raw_trimmed.is_empty() && user_text == raw_trimmed)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    })
+}
+
+/// Extracts the active turn's final `role == "assistant"` transcript text following `steve.v1`
+/// rules (identical to `steve_core::repo::Db::final_reply_of`): backwards-paginated up to
+/// [`MAX_TRANSCRIPT_SCAN_EVENTS`] in pages of [`TRANSCRIPT_EVENT_PAGE`], stopping at the pre-turn
+/// cursor or the turn's `user` boundary, discarding `role == "thought"` / `role == "user"` entries
+/// and any assistant text emitted before the last non-late-update `tool` call.
 fn extract_latest_assistant_text(
     rt: &ScopeRuntime,
     ch: &Channels,
+    ws: &str,
+    scope: &ConversationScope,
+    turn: &ScopeTurn,
     session_id: &str,
 ) -> ChannelResult<Option<String>> {
+    enum Seen {
+        Text(String),
+        Tool(Option<String>),
+    }
+
     let after = rt.session_cursor(session_id);
-    let events = ch
-        .store()
-        .events()
-        .after(session_id, after, SCOPE_SESSION_EVENT_PAGE)?;
     let mut max_seq = after;
-    let mut latest = None;
-    for ev in events {
-        if ev.seq > max_seq {
-            max_seq = ev.seq;
-        }
-        if matches!(ev.kind.as_str(), "assistant" | "text" | "output")
-            && let Some(txt) = ev
-                .data
-                .get("text")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+    let mut before = 0_i64;
+    let mut read = 0usize;
+    let mut saw_user_boundary = false;
+    let mut boundary_user_text: Option<String> = None;
+    let mut entries_newest_first: Vec<Seen> = Vec::new();
+
+    'back: loop {
+        let page = ch
+            .store()
+            .events()
+            .before(session_id, before, TRANSCRIPT_EVENT_PAGE)?;
+        let Some(oldest) = page.last() else {
+            break;
+        };
+        if let Some(newest) = page.first()
+            && newest.seq > max_seq
         {
-            latest = Some(txt.to_string());
+            max_seq = newest.seq;
+        }
+        before = oldest.seq;
+        for e in &page {
+            if e.seq <= after {
+                break 'back;
+            }
+            read += 1;
+            if let Some(t) = assistant_transcript_text(&e.kind, &e.data) {
+                entries_newest_first.push(Seen::Text(t.to_string()));
+                continue;
+            }
+            if is_user_transcript_event(&e.kind, &e.data) {
+                saw_user_boundary = true;
+                boundary_user_text = e
+                    .data
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                break 'back;
+            }
+            if read >= MAX_TRANSCRIPT_SCAN_EVENTS {
+                break 'back;
+            }
+            if e.kind == TRANSCRIPT_KIND_TOOL {
+                let call_id = e
+                    .data
+                    .pointer("/tool/id")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                entries_newest_first.push(Seen::Tool(call_id));
+            }
         }
     }
+
     if max_seq > after {
         rt.advance_session_cursor(session_id, max_seq);
     }
-    Ok(latest)
+
+    if after == 0
+        && cold_restart_boundary_is_prior_turn(
+            ch,
+            ws,
+            scope,
+            turn,
+            saw_user_boundary,
+            boundary_user_text.as_deref(),
+        )?
+    {
+        return Ok(None);
+    }
+
+    let mut older: HashMap<&str, usize> = HashMap::new();
+    for item in &entries_newest_first {
+        if let Seen::Tool(Some(call_id)) = item {
+            *older.entry(call_id.as_str()).or_default() += 1;
+        }
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for item in &entries_newest_first {
+        match item {
+            Seen::Text(t) => parts.push(t.as_str()),
+            Seen::Tool(call_id) => {
+                let late_update = call_id.as_deref().is_some_and(|cid| {
+                    let count = older.get_mut(cid).expect("counted");
+                    *count -= 1;
+                    *count > 0
+                });
+                if !late_update {
+                    break;
+                }
+            }
+        }
+    }
+    parts.reverse();
+    let reply = parts.concat().trim().to_string();
+    Ok((!reply.is_empty()).then_some(reply))
 }
 
 pub(crate) async fn on_session_event(
@@ -1159,13 +1487,15 @@ pub(crate) async fn on_session_event(
     let Some(turn) = running.into_iter().next() else {
         return Ok(());
     };
-    if turn.generation != scope.generation {
+    if scope.effective_state() != ScopeState::Open || turn.generation != scope.generation {
         cancel_claimed_turn(rt, ch, ws, &scope.scope_hash, &turn, now_ms)?;
         return Ok(());
     }
     match session.status.as_str() {
         "idle" => {
-            if let Some(reply) = extract_latest_assistant_text(rt, ch, session_id)? {
+            if let Some(reply) =
+                extract_latest_assistant_text(rt, ch, ws, &scope, &turn, session_id)?
+            {
                 let _ = complete_running_turn_with_reply(
                     rt,
                     ch,
@@ -1178,6 +1508,10 @@ pub(crate) async fn on_session_event(
                     now_ms,
                 )
                 .await?;
+            } else {
+                // Terminal idle without any assistant output for this turn must not pin `Running`.
+                fail_claimed_turn(rt, ch, ws, &scope.scope_hash, &turn, now_ms)?;
+                let _ = dispatch_next_turn(rt, ch, core, ws, &scope.scope_hash, now_ms).await?;
             }
         }
         "ended" | "failed" | "error" => {

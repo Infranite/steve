@@ -5,6 +5,7 @@
 //! invoking [`Core::end_scope_session`] always happen strictly outside DB transactions and outside
 //! every per-scope mutex.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use steve_flow::Core;
@@ -14,7 +15,7 @@ use steve_store::conversation_scopes::{
     self, ConversationScope, OpenScope, ResetGeneration, ResetGenerationOutcome, ScopeState,
     ScopeTask, ScopeTaskStatus, TurnStatus,
 };
-use steve_types::{ScopeSurface, mutation_hash};
+use steve_types::{CommandToolScope, ScopeSurface, mutation_hash};
 
 use super::resolve::{
     ScopeControlCommand, ScopeControlInput, resolve_live_target_scope, tool_scope_requires_reset,
@@ -83,6 +84,34 @@ pub async fn execute_reset(
     command: ScopeControlCommand,
     now_ms: i64,
 ) -> ChannelResult<ResetOutcome> {
+    execute_reset_with_tool_scope(
+        rt,
+        ch,
+        core,
+        ws,
+        initial_scope_hash,
+        mutation_key,
+        command,
+        None,
+        now_ms,
+    )
+    .await
+}
+
+/// Variant of [`execute_reset`] that atomically persists `tool_scope_update` inside the same
+/// Level-2 locked generation-reset transaction when `Some(...)` is supplied.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_reset_with_tool_scope(
+    rt: &ScopeRuntime,
+    ch: &Channels,
+    core: Arc<dyn Core>,
+    ws: &str,
+    initial_scope_hash: &str,
+    mutation_key: &str,
+    command: ScopeControlCommand,
+    tool_scope_update: Option<Option<&CommandToolScope>>,
+    now_ms: i64,
+) -> ChannelResult<ResetOutcome> {
     let mut target_hash = initial_scope_hash.to_string();
     let mut merge_redirects = 0usize;
     let mut conflict_retries = 0usize;
@@ -92,16 +121,18 @@ pub async fn execute_reset(
             .map_err(|e| steve_modules::ApiError::invalid(e.to_string()))?;
         let suffix_tail = new_uuid_v4_lower();
         let res = ch.store().write(|w| {
-            conversation_scopes::reset_generation(
-                w,
-                ws,
-                &ResetGeneration {
-                    scope_hash: &target_hash,
-                    mutation_hash: &mh,
-                    suffix_tail: &suffix_tail,
-                    now_ms,
-                },
-            )
+            let req = ResetGeneration {
+                scope_hash: &target_hash,
+                mutation_hash: &mh,
+                suffix_tail: &suffix_tail,
+                now_ms,
+            };
+            match tool_scope_update {
+                Some(ts_opt) => {
+                    conversation_scopes::tighten_and_reset_generation(w, ws, &req, ts_opt)
+                }
+                None => conversation_scopes::reset_generation(w, ws, &req),
+            }
         });
         match res {
             Ok(outcome) => break outcome,
@@ -153,10 +184,15 @@ pub async fn execute_reset(
         } => (scope, previous_generation, previous_session_id),
     };
 
-    // Wait for any active turn from `<= previous_generation` strictly outside DB tx and scope mutex.
-    if let Some(slot) = rt.cancel_active_turn_up_to(ws, &scope.scope_hash, previous_generation) {
-        let notified = slot.done.notified();
-        let _ = tokio::time::timeout(SCOPE_RESET_DRAIN_TIMEOUT, notified).await;
+    // Coordinate the synchronous slot cancellation with `dispatch_next_turn`'s claim + register
+    // critical section, dropping the scope mutex strictly before awaiting drain or ending the session.
+    let slot = {
+        let mutex = rt.scope_mutex(ws, &scope.scope_hash);
+        let _guard = mutex.lock().await;
+        rt.cancel_active_turn_up_to(ws, &scope.scope_hash, previous_generation)
+    };
+    if let Some(slot) = slot {
+        let _ = tokio::time::timeout(SCOPE_RESET_DRAIN_TIMEOUT, slot.done.cancelled()).await;
         let cancelled = ch.store().write(|w| {
             conversation_scopes::transition_turn_status(
                 w,
@@ -310,62 +346,92 @@ pub async fn handle_membership_changed(
     now_ms: i64,
 ) -> ChannelResult<usize> {
     let allow_tier_c = ch.allow_external_command_cross_source_tools();
-    let scopes = ch.store().read(|r| {
-        conversation_scopes::list_open_scopes_for_container(
-            r,
-            ws,
-            ScopeSurface::Channel,
-            space_id,
-            SCOPE_LIST_PAGE_SIZE,
-        )
-    })?;
-    if scopes.is_empty() {
-        return Ok(0);
-    }
     let mut reset_count = 0usize;
-    for scope in scopes {
-        let effective_conn = scope.connection_id.as_deref().unwrap_or(conn_id);
-        let next_scope = ch.store().read(|r| -> ChannelResult<_> {
-            let Some(space) = space_rows::get_in_workspace(r, ws, space_id)? else {
-                return Ok(None);
-            };
-            Channels::compute_scope_tool_scope(
+    let mut after: Option<(i64, String)> = None;
+    let mut seen: HashSet<String> = HashSet::new();
+    loop {
+        let cursor = after.as_ref().map(|(ts, hash)| (*ts, hash.as_str()));
+        let scopes = ch.store().read(|r| {
+            conversation_scopes::list_open_scopes_for_container(
                 r,
-                ch.connections(),
                 ws,
-                &space,
-                effective_conn,
-                &scope.owner_user_id,
-                now_ms,
-                allow_tier_c,
+                ScopeSurface::Channel,
+                space_id,
+                cursor,
+                SCOPE_LIST_PAGE_SIZE,
             )
         })?;
-        let Some(next_scope) = next_scope else {
-            continue;
-        };
-        if !tool_scope_requires_reset(scope.tool_scope.as_ref(), &next_scope) {
-            continue;
+        let page_len = scopes.len();
+        if page_len == 0 {
+            break;
         }
-        ch.store().write(|w| {
-            conversation_scopes::set_tool_scope(w, ws, &scope.scope_hash, Some(&next_scope), now_ms)
-        })?;
-        let mkey = format!(
-            "membership:{space_id}:{now_ms}:{:?}:{:?}:{}",
-            next_scope.boundary, next_scope.tier, scope.generation
-        );
-        if let ResetOutcome::Reset { .. } = execute_reset(
-            rt,
-            ch,
-            core.clone(),
-            ws,
-            &scope.scope_hash,
-            &mkey,
-            ScopeControlCommand::New,
-            now_ms,
-        )
-        .await?
-        {
-            reset_count += 1;
+        after = scopes
+            .last()
+            .map(|s| (s.last_activity_at, s.scope_hash.clone()));
+        for scope in scopes {
+            if !seen.insert(scope.scope_hash.clone()) {
+                continue;
+            }
+            let effective_conn = scope.connection_id.as_deref().unwrap_or(conn_id);
+            let next_scope = ch.store().read(|r| -> ChannelResult<_> {
+                let Some(space) = space_rows::get_in_workspace(r, ws, space_id)? else {
+                    return Ok(None);
+                };
+                Channels::compute_scope_tool_scope(
+                    r,
+                    ch.connections(),
+                    ws,
+                    &space,
+                    effective_conn,
+                    &scope.owner_user_id,
+                    now_ms,
+                    allow_tier_c,
+                )
+            })?;
+            let (mkey, tool_scope_update) = match next_scope.as_ref() {
+                None => {
+                    if scope.active_session_id.is_none() && scope.tool_scope.is_none() {
+                        continue;
+                    }
+                    (
+                        format!(
+                            "membership:{space_id}:{now_ms}:unavailable:{}",
+                            scope.generation
+                        ),
+                        Some(None),
+                    )
+                }
+                Some(ts) => {
+                    if !tool_scope_requires_reset(scope.tool_scope.as_ref(), ts) {
+                        continue;
+                    }
+                    (
+                        format!(
+                            "membership:{space_id}:{now_ms}:{:?}:{:?}:{}",
+                            ts.boundary, ts.tier, scope.generation
+                        ),
+                        Some(Some(ts)),
+                    )
+                }
+            };
+            if let ResetOutcome::Reset { .. } = execute_reset_with_tool_scope(
+                rt,
+                ch,
+                core.clone(),
+                ws,
+                &scope.scope_hash,
+                &mkey,
+                ScopeControlCommand::New,
+                tool_scope_update,
+                now_ms,
+            )
+            .await?
+            {
+                reset_count += 1;
+            }
+        }
+        if page_len < SCOPE_LIST_PAGE_SIZE as usize {
+            break;
         }
     }
     Ok(reset_count)

@@ -3551,23 +3551,6 @@ async fn handle_message_created(
                 && !inbound.message_id.is_empty()
                 && inbound.next != crate::Next::Record(crate::inbound::LABEL_ECHO)
             {
-                if !is_backfill
-                    && ch.flow().is_some()
-                    && let Some(r) = ch
-                        .scope_runtime()
-                        .try_handle_v2_inbound(ch, ws, conn, &inbound, now)
-                        .await?
-                {
-                    ch.store().write(|tx| {
-                        crate::respond::mark_message_event(tx, &inbound.message_id, &r)
-                    })?;
-                    inbound.response = Some(r);
-                    return Ok(InboundV2Outcome::StoredMessage {
-                        space_id: inbound.space_id,
-                        message_id: inbound.message_id,
-                        duplicate: inbound.duplicate,
-                    });
-                }
                 if !is_backfill && ch.has_pending_dm_command(ws, conn, &inbound).await? {
                     maybe_sync_space_members_v2(
                         ch,
@@ -3584,6 +3567,23 @@ async fn handle_message_created(
                         timings,
                     )
                     .await;
+                }
+                if !is_backfill
+                    && ch.flow().is_some()
+                    && let Some(scope_rt) = ch.scope_runtime()
+                    && let Some(r) = scope_rt
+                        .try_handle_v2_inbound(ch, ws, conn, &inbound, now)
+                        .await?
+                {
+                    ch.store().write(|tx| {
+                        crate::respond::mark_message_event(tx, &inbound.message_id, &r)
+                    })?;
+                    inbound.response = Some(r);
+                    return Ok(InboundV2Outcome::StoredMessage {
+                        space_id: inbound.space_id,
+                        message_id: inbound.message_id,
+                        duplicate: inbound.duplicate,
+                    });
                 }
                 let t_respond = Instant::now();
                 inbound.response = ch.on_command(ws, conn, &inbound).await?;
@@ -3616,8 +3616,8 @@ async fn handle_message_created(
             let t_respond = Instant::now();
             let r = if !is_backfill
                 && ch.flow().is_some()
-                && let Some(scope_resp) = ch
-                    .scope_runtime()
+                && let Some(scope_rt) = ch.scope_runtime()
+                && let Some(scope_resp) = scope_rt
                     .try_handle_v2_inbound(ch, ws, conn, &inbound, now)
                     .await?
             {
@@ -4499,8 +4499,8 @@ async fn handle_membership_changed(
 
     ch.space_prefetch().clear_cooldown(conn, space_ext);
     if ch.flow().is_some()
-        && let Err(err) = ch
-            .scope_runtime()
+        && let Some(scope_rt) = ch.scope_runtime()
+        && let Err(err) = scope_rt
             .on_membership_changed(ch, ws, conn, &space_id, now)
             .await
     {

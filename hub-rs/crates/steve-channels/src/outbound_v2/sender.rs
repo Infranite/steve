@@ -44,6 +44,8 @@ pub struct PersistOutboundCx {
     pub reply_to_message_id: Option<String>,
     pub sender_account_id: Option<String>,
     pub on_behalf: String,
+    /// Optional explicit write-gate policy overriding the default derived from `on_behalf`.
+    pub requirement: Option<WriteGateRequirement>,
 }
 
 /// One delivered chunk with its Hub `chan_messages.id` (when persisted) and plugin receipt.
@@ -94,11 +96,13 @@ pub async fn send_intent_detailed(
         .collect::<Vec<_>>()
         .join("\n");
     if let (Some(st), Some(pcx)) = (store, persist) {
-        let req_mode = if pcx.on_behalf == "proxy" {
-            WriteGateRequirement::DelegatedUserProxy
-        } else {
-            WriteGateRequirement::MatchingHubMode
-        };
+        let req_mode = pcx.requirement.unwrap_or_else(|| {
+            if pcx.on_behalf == "proxy" {
+                WriteGateRequirement::DelegatedUserProxy
+            } else {
+                WriteGateRequirement::MatchingHubMode
+            }
+        });
         enforce_write_gate_detailed(
             WriteGatePath::SendIntent,
             st,
@@ -278,11 +282,13 @@ pub async fn edit_intent(
         .collect::<Vec<_>>()
         .join("\n");
     if let (Some(st), Some(pcx)) = (store, persist) {
-        let req_mode = if pcx.on_behalf == "proxy" {
-            WriteGateRequirement::DelegatedUserProxy
-        } else {
-            WriteGateRequirement::MatchingHubMode
-        };
+        let req_mode = pcx.requirement.unwrap_or_else(|| {
+            if pcx.on_behalf == "proxy" {
+                WriteGateRequirement::DelegatedUserProxy
+            } else {
+                WriteGateRequirement::MatchingHubMode
+            }
+        });
         enforce_write_gate(
             WriteGatePath::EditIntent,
             st,

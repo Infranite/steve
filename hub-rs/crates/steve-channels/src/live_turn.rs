@@ -1590,6 +1590,7 @@ impl LiveTurnBridge {
             reply_to_message_id: turn.trigger_message_id.clone(),
             sender_account_id: turn.sender_account_id.clone(),
             on_behalf: "none".to_owned(),
+            requirement: None,
         };
         let intent = OutboundIntent {
             idempotency_key: format!("turn-fallback:{}", params.idempotency_key),

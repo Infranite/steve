@@ -8,7 +8,7 @@ use steve_modules::outbound::{Audience, CheckCx, KnowledgeUse, Verdict};
 use steve_store::Store;
 use steve_store::StoreError;
 use steve_store::channel_spaces::rows as space_rows;
-use steve_store::conversation_scopes::{self, RecordKnowledgeOutcome};
+use steve_store::conversation_scopes::{self, RecordKnowledgeOutcome, ScopeState};
 use steve_types::ScopeKnowledgeRecord;
 
 use super::{SCOPE_DISCLOSURE_CHECK_TIMEOUT, record_disclosure_verdict};
@@ -72,11 +72,11 @@ pub fn record_foreground_knowledge_entry(
 }
 
 struct PreparedCheckSnapshot {
+    is_private: bool,
     owner: String,
     audience: Audience,
     knowledge: Vec<KnowledgeUse>,
-    count: usize,
-    last_entry_hash: Option<String>,
+    entry_hashes: Vec<String>,
 }
 
 enum SnapshotPrep {
@@ -111,22 +111,25 @@ pub async fn check_cumulative_disclosure(
         let Some(scope) = conversation_scopes::get(r, ws, scope_hash)? else {
             return Ok(SnapshotPrep::Stale);
         };
-        if scope.generation != expected_generation {
+        if scope.effective_state() != ScopeState::Open || scope.generation != expected_generation {
             return Ok(SnapshotPrep::Stale);
         }
         let Some(space) = space_rows::get_in_workspace(r, ws, space_id)? else {
             return Ok(SnapshotPrep::Draft("space_missing"));
         };
-        if crate::outbound_v2::gate::is_space_private_audience(
+        let is_private = crate::outbound_v2::gate::is_space_private_audience(
             r,
             ws,
             connection_id,
             &space,
             now_ms,
-        )? {
+        )?;
+        let rows =
+            conversation_scopes::list_foreground_knowledge(r, ws, scope_hash, expected_generation)?;
+        if is_private && rows.is_empty() {
             return Ok(SnapshotPrep::PrivateSkip);
         }
-        if scope.knowledge_truncated {
+        if !is_private && scope.knowledge_truncated {
             return Ok(SnapshotPrep::Draft("knowledge_truncated"));
         }
         let Ok((account, _)) = bindings::connection_account(r, ws, connection_id) else {
@@ -140,20 +143,17 @@ pub async fn check_cumulative_disclosure(
             Ok(a) => a,
             Err(_) => return Ok(SnapshotPrep::Draft("audience_unavailable")),
         };
-        let rows =
-            conversation_scopes::list_foreground_knowledge(r, ws, scope_hash, expected_generation)?;
-        let count = rows.len();
-        let last_entry_hash = rows.last().map(|entry| entry.entry_hash.clone());
+        let entry_hashes = rows.iter().map(|entry| entry.entry_hash.clone()).collect();
         let knowledge = rows
             .iter()
             .map(|entry| KnowledgeUse::from(&entry.record))
             .collect();
         Ok(SnapshotPrep::Check(PreparedCheckSnapshot {
+            is_private,
             owner,
             audience,
             knowledge,
-            count,
-            last_entry_hash,
+            entry_hashes,
         }))
     });
 
@@ -180,48 +180,52 @@ pub async fn check_cumulative_disclosure(
         }
     };
 
-    let cx = CheckCx {
-        ws: ws.to_string(),
-        actor: snap.owner,
-        draft_model: None,
-        audience_said,
-        skip_model: false,
-        internal_skip: false,
-        audience_seen: None,
-        style_samples: Vec::new(),
-        patient: false,
+    let verdict = if snap.is_private {
+        crate::disclosure::check_private_never(&snap.audience, candidate_text, &snap.knowledge)
+    } else {
+        let cx = CheckCx {
+            ws: ws.to_string(),
+            actor: snap.owner,
+            draft_model: None,
+            audience_said,
+            skip_model: false,
+            internal_skip: false,
+            audience_seen: None,
+            style_samples: Vec::new(),
+            patient: false,
+        };
+        match tokio::time::timeout(
+            SCOPE_DISCLOSURE_CHECK_TIMEOUT,
+            steve_modules::outbound::check(
+                ch.modules(),
+                &cx,
+                &snap.audience,
+                candidate_text,
+                &snap.knowledge,
+            ),
+        )
+        .await
+        {
+            Err(_) => {
+                record_disclosure_verdict("scope_final", "timeout");
+                return DisclosureDecision::Draft { reason: "timeout" };
+            }
+            Ok(result) => result.verdict,
+        }
     };
 
-    let check_res = tokio::time::timeout(
-        SCOPE_DISCLOSURE_CHECK_TIMEOUT,
-        steve_modules::outbound::check(
-            ch.modules(),
-            &cx,
-            &snap.audience,
-            candidate_text,
-            &snap.knowledge,
-        ),
-    )
-    .await;
-
-    match check_res {
-        Err(_) => {
-            record_disclosure_verdict("scope_final", "timeout");
-            return DisclosureDecision::Draft { reason: "timeout" };
+    match verdict {
+        Verdict::Pass => {}
+        Verdict::Leak => {
+            record_disclosure_verdict("scope_final", "leak");
+            return DisclosureDecision::Draft { reason: "leak" };
         }
-        Ok(result) => match result.verdict {
-            Verdict::Pass => {}
-            Verdict::Leak => {
-                record_disclosure_verdict("scope_final", "leak");
-                return DisclosureDecision::Draft { reason: "leak" };
-            }
-            Verdict::Unchecked => {
-                record_disclosure_verdict("scope_final", "unchecked");
-                return DisclosureDecision::Draft {
-                    reason: "unchecked",
-                };
-            }
-        },
+        Verdict::Unchecked => {
+            record_disclosure_verdict("scope_final", "unchecked");
+            return DisclosureDecision::Draft {
+                reason: "unchecked",
+            };
+        }
     }
 
     // Post-check TOCTOU re-verification in a single read snapshot.
@@ -231,12 +235,55 @@ pub async fn check_cumulative_disclosure(
             let Some(scope) = conversation_scopes::get(r, ws, scope_hash)? else {
                 return Ok(DisclosureDecision::AbortStaleGeneration);
             };
-            if scope.generation != expected_generation {
+            if scope.effective_state() != ScopeState::Open
+                || scope.generation != expected_generation
+            {
                 return Ok(DisclosureDecision::AbortStaleGeneration);
             }
-            if scope.knowledge_truncated {
+            if !snap.is_private && scope.knowledge_truncated {
                 return Ok(DisclosureDecision::Draft {
                     reason: "toctou_truncated",
+                });
+            }
+            let Some(space) = space_rows::get_in_workspace(r, ws, space_id)? else {
+                return Ok(DisclosureDecision::Draft {
+                    reason: "space_missing",
+                });
+            };
+            let latest_is_private = crate::outbound_v2::gate::is_space_private_audience(
+                r,
+                ws,
+                connection_id,
+                &space,
+                now_ms,
+            )?;
+            if snap.is_private && !latest_is_private {
+                return Ok(DisclosureDecision::Draft {
+                    reason: "toctou_audience_drift",
+                });
+            }
+            let Ok((account, _)) = bindings::connection_account(r, ws, connection_id) else {
+                return Ok(DisclosureDecision::Draft {
+                    reason: "audience_unavailable",
+                });
+            };
+            let Ok(owner) = crate::compose::owner_user(r, ws, connection_id) else {
+                return Ok(DisclosureDecision::Draft {
+                    reason: "audience_unavailable",
+                });
+            };
+            let latest_audience =
+                match crate::disclosure::space_audience(r, &space, &account, &owner, now_ms) {
+                    Ok(a) => a,
+                    Err(_) => {
+                        return Ok(DisclosureDecision::Draft {
+                            reason: "audience_unavailable",
+                        });
+                    }
+                };
+            if latest_audience != snap.audience {
+                return Ok(DisclosureDecision::Draft {
+                    reason: "toctou_audience_drift",
                 });
             }
             let rows = conversation_scopes::list_foreground_knowledge(
@@ -245,8 +292,12 @@ pub async fn check_cumulative_disclosure(
                 scope_hash,
                 expected_generation,
             )?;
-            let last_entry_hash = rows.last().map(|entry| entry.entry_hash.as_str());
-            if rows.len() != snap.count || last_entry_hash != snap.last_entry_hash.as_deref() {
+            let hashes_match = rows.len() == snap.entry_hashes.len()
+                && rows
+                    .iter()
+                    .zip(snap.entry_hashes.iter())
+                    .all(|(entry, expected)| entry.entry_hash == *expected);
+            if !hashes_match {
                 return Ok(DisclosureDecision::Draft {
                     reason: "toctou_drift",
                 });
