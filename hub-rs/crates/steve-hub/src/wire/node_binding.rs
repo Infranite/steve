@@ -344,24 +344,22 @@ fn plan_scope_session(
             LiveScopeSessionState::Denied { .. } => return Err(NotHere),
             LiveScopeSessionState::Active { binding, .. } => binding,
         };
-    let bot = match s.bot_id.as_deref() {
-        Some(id) => Some(store.bots().get(id).map_err(|_| Unreadable)?.ok_or(Bot)?),
-        None => None,
-    };
-    if let Some(b) = &bot
-        && (!b.enabled
-            || !store
-                .bots()
-                .in_workspace(&b.id, &s.workspace_id)
-                .map_err(|_| Unreadable)?)
+    let bot_id = s.bot_id.as_deref().ok_or(Bot)?;
+    let bot = store
+        .bots()
+        .get(bot_id)
+        .map_err(|_| Unreadable)?
+        .ok_or(Bot)?;
+    if !bot.enabled
+        || !store
+            .bots()
+            .in_workspace(&bot.id, &s.workspace_id)
+            .map_err(|_| Unreadable)?
     {
         return Err(Bot);
     }
-    if let Some(b) = &bot
-        && !b.perm_mode.is_empty()
-        && PermissionMode::parse(&b.perm_mode).is_none()
-    {
-        return Err(Mode(b.perm_mode.clone()));
+    if !bot.perm_mode.is_empty() && PermissionMode::parse(&bot.perm_mode).is_none() {
+        return Err(Mode(bot.perm_mode.clone()));
     }
     let prepare = PrepareKind::Scratch;
     let base_resource = format!("scope:{}:{}", binding.scope_hash, binding.generation);
@@ -378,8 +376,7 @@ fn plan_scope_session(
             effort: s.reasoning_effort.non_default(),
         },
         policy: ExecutionPolicy {
-            revision: Revision::new(format!("host-{}", bot.as_ref().map_or(0, |b| b.revision)))
-                .map_err(|_| Unreadable)?,
+            revision: Revision::new(format!("host-{}", bot.revision)).map_err(|_| Unreadable)?,
             permissions: PermissionMode::Plan,
             sandbox: SandboxRequirement::None,
             readable: vec![],

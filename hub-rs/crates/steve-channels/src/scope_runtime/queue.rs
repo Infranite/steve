@@ -28,8 +28,8 @@ use super::resolve::{
 use super::{
     LABEL_SCOPE_QUEUED, LABEL_SCOPE_SKIPPED_MERGE_ERROR, LABEL_SCOPE_SKIPPED_OWNER_MISMATCH,
     LABEL_SCOPE_TURN_DEDUP, LABEL_SCOPE_TURN_FAILED, MAX_SCOPE_GENERATION_RETRIES,
-    MAX_SCOPE_MERGE_REDIRECT_RETRIES, ScopeRuntime, load_scope_surface_target, record_lifecycle,
-    record_turn_outcome, record_turn_terminal, scope_mutation_key,
+    MAX_SCOPE_MERGE_REDIRECT_RETRIES, ScopeRuntime, SettlingGuard, load_scope_surface_target,
+    record_lifecycle, record_turn_outcome, record_turn_terminal, scope_mutation_key,
 };
 
 /// Page size matching `steve_core::repo::Db::final_reply_of` when scanning backwards across `steve.v1` transcript entries.
@@ -407,7 +407,7 @@ pub async fn dispatch_next_turn(
     scope_hash: &str,
     now_ms: i64,
 ) -> ChannelResult<DispatchStep> {
-    let claimed = {
+    let (claimed, _dispatching_guard) = {
         let mutex = rt.scope_mutex(ws, scope_hash);
         let _guard = mutex.lock().await;
         let maybe_claim =
@@ -465,14 +465,14 @@ pub async fn dispatch_next_turn(
                 })?;
         match maybe_claim {
             Ok(claim) => {
-                rt.register_active_turn(
+                let (_, dispatching_guard) = rt.register_active_turn(
                     ws,
                     scope_hash,
                     claim.turn.id.clone(),
                     claim.turn.generation,
                     now_ms,
                 );
-                claim
+                (claim, dispatching_guard)
             }
             Err(step) => return Ok(step),
         }
@@ -895,9 +895,37 @@ pub async fn complete_running_turn_with_reply(
     candidate_text: &str,
     now_ms: i64,
 ) -> ChannelResult<TurnCompletionOutcome> {
-    let Some(_settling_guard) = rt.try_begin_settling(turn_id) else {
+    let Some(settling_guard) = rt.try_begin_settling(turn_id) else {
         return Ok(TurnCompletionOutcome::NotRunning);
     };
+    complete_running_turn_with_reply_guarded(
+        rt,
+        ch,
+        core,
+        ws,
+        scope_hash,
+        turn_id,
+        expected_generation,
+        candidate_text,
+        now_ms,
+        settling_guard,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_running_turn_with_reply_guarded(
+    rt: &ScopeRuntime,
+    ch: &Channels,
+    core: Arc<dyn Core>,
+    ws: &str,
+    scope_hash: &str,
+    turn_id: &str,
+    expected_generation: i64,
+    candidate_text: &str,
+    now_ms: i64,
+    _settling_guard: SettlingGuard,
+) -> ChannelResult<TurnCompletionOutcome> {
     let loaded = ch.store().read(|r| {
         let Some(scope) = conversation_scopes::get(r, ws, scope_hash)? else {
             return Ok(None);
@@ -1343,6 +1371,17 @@ fn cold_restart_boundary_is_prior_turn(
 /// [`MAX_TRANSCRIPT_SCAN_EVENTS`] in pages of [`TRANSCRIPT_EVENT_PAGE`], stopping at the pre-turn
 /// cursor or the turn's `user` boundary, discarding `role == "thought"` / `role == "user"` entries
 /// and any assistant text emitted before the last non-late-update `tool` call.
+enum TranscriptExtraction {
+    /// Complete assistant reply text for the current turn.
+    Reply(String),
+    /// Turn observed new session events (or ran from `after == 0` after restart) without producing a
+    /// safe assistant reply (empty, thought-only, prior-turn restart boundary, or scan cap hit).
+    Empty,
+    /// Reused session (`after > 0`) has no event newer than the pre-send cursor yet, so an early
+    /// `"idle"` notification precedes this turn's prompt persistence and must not fail the turn.
+    AwaitingTurnEvents,
+}
+
 fn extract_latest_assistant_text(
     rt: &ScopeRuntime,
     ch: &Channels,
@@ -1350,7 +1389,7 @@ fn extract_latest_assistant_text(
     scope: &ConversationScope,
     turn: &ScopeTurn,
     session_id: &str,
-) -> ChannelResult<Option<String>> {
+) -> ChannelResult<TranscriptExtraction> {
     enum Seen {
         Text(String),
         Tool(Option<String>),
@@ -1360,7 +1399,9 @@ fn extract_latest_assistant_text(
     let mut max_seq = after;
     let mut before = 0_i64;
     let mut read = 0usize;
+    let mut hit_after_boundary = false;
     let mut saw_user_boundary = false;
+    let mut hit_scan_limit = false;
     let mut boundary_user_text: Option<String> = None;
     let mut entries_newest_first: Vec<Seen> = Vec::new();
 
@@ -1380,14 +1421,13 @@ fn extract_latest_assistant_text(
         before = oldest.seq;
         for e in &page {
             if e.seq <= after {
+                hit_after_boundary = true;
                 break 'back;
             }
             read += 1;
             if let Some(t) = assistant_transcript_text(&e.kind, &e.data) {
                 entries_newest_first.push(Seen::Text(t.to_string()));
-                continue;
-            }
-            if is_user_transcript_event(&e.kind, &e.data) {
+            } else if is_user_transcript_event(&e.kind, &e.data) {
                 saw_user_boundary = true;
                 boundary_user_text = e
                     .data
@@ -1395,11 +1435,7 @@ fn extract_latest_assistant_text(
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 break 'back;
-            }
-            if read >= MAX_TRANSCRIPT_SCAN_EVENTS {
-                break 'back;
-            }
-            if e.kind == TRANSCRIPT_KIND_TOOL {
+            } else if e.kind == TRANSCRIPT_KIND_TOOL {
                 let call_id = e
                     .data
                     .pointer("/tool/id")
@@ -1407,9 +1443,16 @@ fn extract_latest_assistant_text(
                     .map(String::from);
                 entries_newest_first.push(Seen::Tool(call_id));
             }
+            if read >= MAX_TRANSCRIPT_SCAN_EVENTS {
+                hit_scan_limit = true;
+                break 'back;
+            }
         }
     }
 
+    if after > 0 && max_seq == after {
+        return Ok(TranscriptExtraction::AwaitingTurnEvents);
+    }
     if max_seq > after {
         rt.advance_session_cursor(session_id, max_seq);
     }
@@ -1424,7 +1467,7 @@ fn extract_latest_assistant_text(
             boundary_user_text.as_deref(),
         )?
     {
-        return Ok(None);
+        return Ok(TranscriptExtraction::Empty);
     }
 
     let mut older: HashMap<&str, usize> = HashMap::new();
@@ -1434,6 +1477,7 @@ fn extract_latest_assistant_text(
         }
     }
     let mut parts: Vec<&str> = Vec::new();
+    let mut hit_tool_boundary = false;
     for item in &entries_newest_first {
         match item {
             Seen::Text(t) => parts.push(t.as_str()),
@@ -1444,14 +1488,31 @@ fn extract_latest_assistant_text(
                     *count > 0
                 });
                 if !late_update {
+                    hit_tool_boundary = true;
                     break;
                 }
             }
         }
     }
+    if hit_scan_limit && !hit_after_boundary && !saw_user_boundary && !hit_tool_boundary {
+        tracing::warn!(
+            ws,
+            scope_hash = %scope.scope_hash,
+            turn_id = %turn.id,
+            session_id,
+            scanned = read,
+            limit = MAX_TRANSCRIPT_SCAN_EVENTS,
+            "scope transcript scan reached event limit before hitting a turn boundary; failing closed"
+        );
+        return Ok(TranscriptExtraction::Empty);
+    }
     parts.reverse();
     let reply = parts.concat().trim().to_string();
-    Ok((!reply.is_empty()).then_some(reply))
+    Ok(if reply.is_empty() {
+        TranscriptExtraction::Empty
+    } else {
+        TranscriptExtraction::Reply(reply)
+    })
 }
 
 pub(crate) async fn on_session_event(
@@ -1493,25 +1554,37 @@ pub(crate) async fn on_session_event(
     }
     match session.status.as_str() {
         "idle" => {
-            if let Some(reply) =
-                extract_latest_assistant_text(rt, ch, ws, &scope, &turn, session_id)?
-            {
-                let _ = complete_running_turn_with_reply(
-                    rt,
-                    ch,
-                    core,
-                    ws,
-                    &scope.scope_hash,
-                    &turn.id,
-                    turn.generation,
-                    &reply,
-                    now_ms,
-                )
-                .await?;
-            } else {
-                // Terminal idle without any assistant output for this turn must not pin `Running`.
-                fail_claimed_turn(rt, ch, ws, &scope.scope_hash, &turn, now_ms)?;
-                let _ = dispatch_next_turn(rt, ch, core, ws, &scope.scope_hash, now_ms).await?;
+            let Some(settling_guard) = rt.try_begin_settling(&turn.id) else {
+                return Ok(());
+            };
+            if rt.is_turn_dispatching(ws, &scope.scope_hash, &turn.id) {
+                return Ok(());
+            }
+            match extract_latest_assistant_text(rt, ch, ws, &scope, &turn, session_id)? {
+                TranscriptExtraction::Reply(reply) => {
+                    let _ = complete_running_turn_with_reply_guarded(
+                        rt,
+                        ch,
+                        core,
+                        ws,
+                        &scope.scope_hash,
+                        &turn.id,
+                        turn.generation,
+                        &reply,
+                        now_ms,
+                        settling_guard,
+                    )
+                    .await?;
+                }
+                TranscriptExtraction::AwaitingTurnEvents => {
+                    return Ok(());
+                }
+                TranscriptExtraction::Empty => {
+                    // Terminal idle without any assistant output for this turn must not pin `Running`.
+                    fail_claimed_turn(rt, ch, ws, &scope.scope_hash, &turn, now_ms)?;
+                    drop(settling_guard);
+                    let _ = dispatch_next_turn(rt, ch, core, ws, &scope.scope_hash, now_ms).await?;
+                }
             }
         }
         "ended" | "failed" | "error" => {

@@ -1858,7 +1858,11 @@ fn postgres_contract_conversation_scopes(f: &mut Fixture) -> Result<()> {
     let (sh_a, sh_b, turn_id, task_id) = f.write(|w| {
         w.db().batch(
             "INSERT INTO items (id, workspace_id) VALUES ('it_pg_scope', 'w') ON CONFLICT DO NOTHING;
-             INSERT INTO sessions (id, workspace_id) VALUES ('sess_pg_scope', 'w') ON CONFLICT DO NOTHING;",
+             INSERT INTO sessions (id, workspace_id) VALUES ('sess_pg_scope', 'w') ON CONFLICT DO NOTHING;
+             INSERT INTO sessions (id, workspace_id, item_id) VALUES ('sess_pg_item', 'w', 'it_pg_scope') ON CONFLICT DO NOTHING;
+             INSERT INTO sessions (id, workspace_id, readonly) VALUES ('sess_pg_ro', 'w', 1) ON CONFLICT DO NOTHING;
+             INSERT INTO sessions (id, workspace_id, status) VALUES ('sess_pg_ended', 'w', 'ended') ON CONFLICT DO NOTHING;
+             INSERT INTO sessions (id, workspace_id) VALUES ('sess_pg_bound', 'w') ON CONFLICT DO NOTHING;",
         )?;
         let a = conversation_scopes::open_or_get(
             w,
@@ -2091,6 +2095,51 @@ fn postgres_contract_conversation_scopes(f: &mut Fixture) -> Result<()> {
             Some("sess_pg_scope"),
             at + 18,
         )?);
+        for bad_sid in ["sess_pg_item", "sess_pg_ro", "sess_pg_ended"] {
+            assert!(
+                matches!(
+                    conversation_scopes::set_active_session_if_generation(
+                        w,
+                        WS,
+                        &sh_a,
+                        1,
+                        Some(bad_sid),
+                        at + 18,
+                    ),
+                    Err(StoreError::Rejected(_))
+                ),
+                "expected set_active_session_if_generation to reject {bad_sid}"
+            );
+        }
+        assert_eq!(
+            conversation_scopes::read_scope_session_binding_in(w, WS, "sess_pg_scope")?,
+            conversation_scopes::ScopeSessionLookup::NotScope
+        );
+        let binding_json = serde_json::json!({
+            "scope_session": true,
+            "scope_hash": sh_a,
+            "generation": 1,
+            "read_only": true,
+            "tool_scope": serde_json::Value::Null,
+        })
+        .to_string();
+        w.exec(
+            sea_query::Query::insert()
+                .into_table("events")
+                .columns(["session_id", "ts", "kind", "data", "format"])
+                .values_panic([
+                    "sess_pg_bound".into(),
+                    (at + 19).into(),
+                    "system".into(),
+                    binding_json.into(),
+                    "steve.v1".into(),
+                ]),
+        )?;
+        assert!(matches!(
+            conversation_scopes::read_scope_session_binding_in(w, WS, "sess_pg_bound")?,
+            conversation_scopes::ScopeSessionLookup::Valid(ref b)
+                if b.scope_hash == sh_a && b.generation == 1 && b.read_only
+        ));
         assert!(!conversation_scopes::transition_turn_status(
             w,
             WS,

@@ -55,13 +55,20 @@ fn probe_session(ch: &Channels, ws: &str, session_id: Option<&str>) -> ChannelRe
     Ok(SessionProbe::AliveRunning)
 }
 
+enum SweepMode<'a> {
+    Startup,
+    Reconcile(&'a Arc<ScopeRuntime>),
+}
+
 async fn sweep_pending_turns(
     rt: &ScopeRuntime,
     ch: &Channels,
     core: Arc<dyn Core>,
     now_ms: i64,
-    dispatch_queued: bool,
+    mode: SweepMode<'_>,
 ) -> ChannelResult<RecoveryReport> {
+    let dispatch_queued = matches!(mode, SweepMode::Startup);
+    let is_reconcile = matches!(mode, SweepMode::Reconcile(_));
     let mut report = RecoveryReport::default();
     let mut runnable_scopes: BTreeSet<(String, String)> = BTreeSet::new();
     let mut idle_sessions: BTreeSet<(String, String)> = BTreeSet::new();
@@ -125,6 +132,18 @@ async fn sweep_pending_turns(
                 let scope = scope.expect("checked above");
                 match turn.status {
                     TurnStatus::Running => {
+                        if is_reconcile {
+                            let scope_lock = rt.scope_mutex(&ws, &scope.scope_hash);
+                            let Ok(_guard) = scope_lock.try_lock() else {
+                                // Skip turns mid-claim while `dispatch_next_turn` registers the active slot.
+                                continue;
+                            };
+                            if rt.is_turn_dispatching(&ws, &scope.scope_hash, &turn.id)
+                                || rt.is_turn_settling(&turn.id)
+                            {
+                                continue;
+                            }
+                        }
                         match probe_session(ch, &ws, scope.active_session_id.as_deref())? {
                             SessionProbe::Dead => {
                                 let changed = ch.store().write(|w| {
@@ -182,15 +201,24 @@ async fn sweep_pending_turns(
         }
     }
 
-    for (ws, sid) in idle_sessions {
-        if let Err(err) =
-            super::queue::on_session_event(rt, ch, core.clone(), &ws, &sid, now_ms).await
-        {
-            tracing::warn!(
-                ws = %ws,
-                session_id = %sid,
-                "scope recovery idle session completion check failed: {err}"
-            );
+    match mode {
+        SweepMode::Startup => {
+            for (ws, sid) in idle_sessions {
+                if let Err(err) =
+                    super::queue::on_session_event(rt, ch, core.clone(), &ws, &sid, now_ms).await
+                {
+                    tracing::warn!(
+                        ws = %ws,
+                        session_id = %sid,
+                        "scope recovery idle session completion check failed: {err}"
+                    );
+                }
+            }
+        }
+        SweepMode::Reconcile(rt_arc) => {
+            for (ws, sid) in idle_sessions {
+                rt_arc.dispatch_session_event_async(ch.clone(), core.clone(), ws, sid.into());
+            }
         }
     }
 
@@ -226,18 +254,18 @@ pub async fn recover_on_startup(
     core: Arc<dyn Core>,
     now_ms: i64,
 ) -> ChannelResult<RecoveryReport> {
-    sweep_pending_turns(rt, ch, core, now_ms, true).await
+    sweep_pending_turns(rt, ch, core, now_ms, SweepMode::Startup).await
 }
 
 /// Periodic reconciliation sweep recovering any `running` scope turns whose session transitioned to
 /// `idle` or a terminal failure state without a delivered `WorkEvent::Session` notification.
 pub(crate) async fn reconcile_running_turns(
-    rt: &ScopeRuntime,
+    rt: &Arc<ScopeRuntime>,
     ch: &Channels,
     core: Arc<dyn Core>,
     now_ms: i64,
 ) -> ChannelResult<RecoveryReport> {
-    sweep_pending_turns(rt, ch, core, now_ms, false).await
+    sweep_pending_turns(rt, ch, core, now_ms, SweepMode::Reconcile(rt)).await
 }
 
 /// Expires open scopes inactive before `now_ms - SCOPE_IDLE_TIMEOUT_MS` across all workspaces via

@@ -126,11 +126,11 @@ pub async fn check_cumulative_disclosure(
         )?;
         let rows =
             conversation_scopes::list_foreground_knowledge(r, ws, scope_hash, expected_generation)?;
+        if scope.knowledge_truncated {
+            return Ok(SnapshotPrep::Draft("knowledge_truncated"));
+        }
         if is_private && rows.is_empty() {
             return Ok(SnapshotPrep::PrivateSkip);
-        }
-        if !is_private && scope.knowledge_truncated {
-            return Ok(SnapshotPrep::Draft("knowledge_truncated"));
         }
         let Ok((account, _)) = bindings::connection_account(r, ws, connection_id) else {
             return Ok(SnapshotPrep::Draft("audience_unavailable"));
@@ -240,7 +240,7 @@ pub async fn check_cumulative_disclosure(
             {
                 return Ok(DisclosureDecision::AbortStaleGeneration);
             }
-            if !snap.is_private && scope.knowledge_truncated {
+            if scope.knowledge_truncated {
                 return Ok(DisclosureDecision::Draft {
                     reason: "toctou_truncated",
                 });

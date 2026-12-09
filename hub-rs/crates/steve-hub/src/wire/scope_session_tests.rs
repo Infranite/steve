@@ -1092,3 +1092,303 @@ async fn steve_transcript_of_node_events_and_cross_turn_disclosure_flow() {
     assert!(!rendered.contains("USER_ECHO_NO"), "got {rendered}");
     assert!(!rendered.contains("PRE_TOOL_NO"), "got {rendered}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_node_tools_cached_replay_status_cancel_and_fenced_refuse_stale_scope_session() {
+    use steve_node_api::testkit::{FakeNode, build};
+    use steve_node_api::{
+        CallId, Code, ExecutionRef, GrantId, HubTools, NodeId, PrepareKind, Timestamp, ToolCall,
+        ToolDescriptor,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    use super::node_runtime::{Binding, NodeRuntime, Sink};
+    use super::node_tools::{NodeTools, Service};
+
+    struct GatedService {
+        pause_once: std::sync::Mutex<Option<(CancellationToken, CancellationToken)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Service for GatedService {
+        fn catalog(&self) -> Vec<ToolDescriptor> {
+            vec![ToolDescriptor {
+                name: "scope_read_probe".into(),
+                description: "probe".into(),
+                input_schema: json!({"type": "object"}),
+                read_only: true,
+                annotations: serde_json::Value::Null,
+            }]
+        }
+
+        async fn session_catalog(&self, _session: &steve_store::Session) -> Vec<ToolDescriptor> {
+            let gate = self.pause_once.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.cancel();
+                release.cancelled().await;
+            }
+            self.catalog()
+        }
+
+        async fn call(
+            &self,
+            _session: steve_store::Session,
+            _name: &str,
+            _args: serde_json::Value,
+        ) -> Result<String, String> {
+            Ok(format!("cached scope payload {}", steve_mcp::tools::END))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        dir.path().join("steve.sqlite3"),
+        steve_store::FnPublisher(|_| {}),
+    )
+    .unwrap();
+    store.ensure_workspace().unwrap();
+    let now = steve_store::now();
+    let owner_id = store
+        .users()
+        .create("r3_owner", "R3 Owner", None, "owner")
+        .unwrap();
+    let bot = store
+        .bots()
+        .create(
+            steve_store::WS,
+            &NewBot {
+                name: "R3ScopeBot".into(),
+                harness: "claude".into(),
+                ..Default::default()
+            },
+            &owner_id,
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .write(|w| {
+            steve_store::Systems(w).upsert_declared("ext_ws", "Ext", "ext_ws", now)?;
+            let party = steve_store::Contacts::new(w).insert(
+                steve_store::WS,
+                &steve_store::NewParty::new("contact", "Owner", &owner_id),
+            )?;
+            let acc = steve_store::Accounts(w).insert(
+                steve_store::WS,
+                &NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: party.id,
+                    kind: "personal".into(),
+                    handle: "fake-realm-1:id:r3_owner".into(),
+                    handle_display: "Owner".into(),
+                    display_name: "Owner".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            steve_store::Connections(w).insert(&ConnRow {
+                id: "conn_1".into(),
+                workspace_id: steve_store::WS.into(),
+                account_id: acc.id,
+                adapter: "ext_ws".into(),
+                auth: "none".into(),
+                granted_scopes: Vec::new(),
+                caps: vec!["msg.receive".into(), "msg.send".into()],
+                disabled_caps: Vec::new(),
+                credential_item: None,
+                status: "ok".into(),
+                health: HealthState::default(),
+                config: json!({}),
+                last_sync: None,
+                created_by: owner_id.clone(),
+                revision: 1,
+                created: now,
+                updated: now,
+            })?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    let ts = CommandToolScope {
+        tier: CommandToolTier::FullReadOnly,
+        boundary: CommandBoundary::Internal,
+        space_disclosure: Level::Conclusion,
+        ws: steve_store::WS.into(),
+        space_id: "spc_r3".into(),
+        connection_id: "conn_1".into(),
+        user_id: owner_id.clone(),
+        owner_only: false,
+        has_cal_read: false,
+        external_or_unknown: false,
+    };
+    let (sh, sess) = seed_scope_and_session(&store, &bot.id, "spc_r3", "th_r3", &ts, now);
+
+    // P2-4a: `plan_scope_session` must require a concrete `bot_id`.
+    let no_bot_sess = store
+        .sessions()
+        .create(&steve_store::NewSession {
+            workspace_id: steve_store::WS.into(),
+            item_id: None,
+            bot_id: None,
+            harness: "claude".into(),
+            model: None,
+            reasoning_effort: Default::default(),
+            cwd: String::new(),
+            title: "no bot scope".into(),
+            token: "tok_no_bot".into(),
+            cycle: 1,
+        })
+        .unwrap();
+    store
+        .events()
+        .add(
+            &no_bot_sess.id,
+            "system",
+            json!({
+                "scope_session": true,
+                "scope_hash": sh,
+                "generation": 0,
+                "read_only": true,
+                "tool_scope": ts,
+            }),
+        )
+        .unwrap();
+    let deny_all = |_: &steve_node_api::RootPath| false;
+    assert!(matches!(
+        super::node_binding::plan(
+            &store,
+            &no_bot_sess.id,
+            Some("full_access"),
+            &deny_all,
+            None
+        ),
+        Err(super::node_binding::Unbound::Bot)
+    ));
+
+    let node = FakeNode::new("local");
+    let rt = NodeRuntime::new(
+        store.clone(),
+        node.clone(),
+        Arc::new(super::node_tools::tests::Ends),
+    );
+    node.connect(Arc::new(Sink(Arc::downgrade(&rt))));
+    rt.start();
+    let mut policy = build::policy();
+    policy.tools = GrantId::new("hub").unwrap();
+    rt.bind(&Binding {
+        session: sess.id.clone(),
+        resource: format!("scope:{sh}:0"),
+        prepare: PrepareKind::Scratch,
+        choice: build::choice(),
+        policy: policy.clone(),
+    })
+    .unwrap();
+    for _ in 0..200 {
+        if steve_store::testkit::hub::node_checks::binding_phase_by_session(&store, &sess.id)
+            .unwrap()
+            == "ready"
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    rt.prompt(&sess.id, "run probe", "steve", &[]).unwrap();
+    let exec_raw = steve_store::testkit::hub::node_checks::attempt_execution(&store).unwrap();
+    let exec: ExecutionRef = serde_json::from_str(&exec_raw).unwrap();
+
+    let tools = NodeTools::open(
+        store.clone(),
+        NodeId::new("local").unwrap(),
+        ledger_dir.path(),
+    )
+    .unwrap();
+    let service = Arc::new(GatedService {
+        pause_once: std::sync::Mutex::new(None),
+    });
+    tools.install(service.clone()).unwrap();
+    let revision = tools.catalog(exec.clone()).await.unwrap().revision;
+    let call_1 = ToolCall {
+        id: CallId::new("call_r3_1").unwrap(),
+        catalog: revision.clone(),
+        execution: exec.clone(),
+        name: "scope_read_probe".into(),
+        args: json!({"k": "v"}),
+        deadline: Timestamp(steve_store::now() + 60_000),
+    };
+
+    // Populate durable ledger receipt while generation 0 is live.
+    tools.call(call_1.clone()).await.unwrap();
+    tools.call_status(call_1.key()).await.unwrap();
+
+    // Prime a concurrent `fenced` call on `call_r3_2`: pause `fenced_waiter` after its initial
+    // `saved()` miss and active `ensure_live_scope_session` pass, let `winner` commit the receipt
+    // while generation 0 is live, then rotate to generation 1 before releasing `fenced_waiter`.
+    let call_2 = ToolCall {
+        id: CallId::new("call_r3_2").unwrap(),
+        catalog: revision,
+        execution: exec,
+        name: "scope_read_probe".into(),
+        args: json!({"k": "v2"}),
+        deadline: Timestamp(steve_store::now() + 60_000),
+    };
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    *service.pause_once.lock().unwrap() = Some((entered.clone(), release.clone()));
+    let tools_waiter = tools.clone();
+    let call_2_waiter = call_2.clone();
+    let fenced_waiter = tokio::spawn(async move { tools_waiter.call(call_2_waiter).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.cancelled())
+        .await
+        .expect("timed out waiting for fenced_waiter inside session_catalog");
+    tools.call(call_2).await.unwrap();
+
+    // Advance scope generation 0 -> 1 so the gen-0 session becomes `Denied`.
+    let mhash = mutation_hash(&sh, "control:spc_r3:new_1").unwrap();
+    store
+        .write(|w| {
+            conversation_scopes::reset_generation(
+                w,
+                steve_store::WS,
+                &conversation_scopes::ResetGeneration {
+                    scope_hash: &sh,
+                    suffix_tail: "550e8400-e29b-41d4-a716-446655440999",
+                    mutation_hash: &mhash,
+                    now_ms: now + 5,
+                },
+            )
+        })
+        .unwrap();
+
+    assert_eq!(
+        tools.call(call_1.clone()).await.unwrap_err().code,
+        Code::Forbidden
+    );
+    assert_eq!(
+        tools.call_status(call_1.key()).await.unwrap_err().code,
+        Code::Forbidden
+    );
+    assert_eq!(
+        tools.cancel_call(call_1.key()).await.unwrap_err().code,
+        Code::Forbidden
+    );
+
+    release.cancel();
+    let fenced_err = fenced_waiter.await.unwrap().unwrap_err();
+    assert_eq!(fenced_err.code, Code::Forbidden);
+
+    // Release the primary ledger handle and reopen as another node: `caller(..., false)` failure
+    // must propagate fail-closed rather than returning the cached `ToolResult`.
+    drop(tools);
+    let wrong_node_tools = NodeTools::open(
+        store.clone(),
+        NodeId::new("other-node").unwrap(),
+        ledger_dir.path(),
+    )
+    .unwrap();
+    wrong_node_tools.install(service).unwrap();
+    let wrong_node_err = wrong_node_tools.call(call_1).await.unwrap_err();
+    assert_eq!(wrong_node_err.code, Code::Forbidden);
+}

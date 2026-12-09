@@ -4903,7 +4903,7 @@ impl Tx<'_> {
             token: tok.clone(),
         })?;
         self.st.tokens.insert(s.id.clone(), tok);
-        self.db().event_add(
+        if let Err(err) = self.db().event_add(
             &s.id,
             "system",
             json!({
@@ -4913,7 +4913,11 @@ impl Tx<'_> {
                 "read_only": true,
                 "tool_scope": req.tool_scope,
             }),
-        )?;
+        ) {
+            self.st.tokens.remove(&s.id);
+            let _ = self.end_and_release(&s.id);
+            return Err(err);
+        }
         let sys_ctx = req
             .system_context
             .as_deref()
@@ -4961,7 +4965,14 @@ impl Tx<'_> {
         Ok(s)
     }
 
-    fn require_scope_session(&self, ws: &str, sid: &str) -> Result<Session> {
+    fn require_scope_session(
+        &self,
+        ws: &str,
+        sid: &str,
+    ) -> Result<(
+        Session,
+        steve_store::conversation_scopes::ScopeSessionLookup,
+    )> {
         let Some(s) = self.db().session(sid)? else {
             return Err(CoreError::Status(404, "scope session not found".into()));
         };
@@ -4979,7 +4990,7 @@ impl Tx<'_> {
         ) {
             return Err(CoreError::Status(404, "scope session not found".into()));
         }
-        Ok(s)
+        Ok((s, binding))
     }
 
     pub(crate) fn send_scope_session_message(
@@ -4989,7 +5000,16 @@ impl Tx<'_> {
         text: &str,
         actor: &str,
     ) -> Result<Prompted> {
-        let s = self.require_scope_session(ws, sid)?;
+        let (s, binding) = self.require_scope_session(ws, sid)?;
+        if !matches!(
+            binding,
+            steve_store::conversation_scopes::ScopeSessionLookup::Valid(_)
+        ) {
+            return Err(CoreError::Status(
+                409,
+                "scope session binding is invalid".into(),
+            ));
+        }
         // Never allow `Tx::session_message` to auto-reopen a retired scope session.
         if s.status == "ended" {
             return Err(CoreError::Status(
@@ -5002,11 +5022,11 @@ impl Tx<'_> {
         } else {
             actor
         };
-        self.session_message(sid, text, false, &[], actor)
+        self.session_message_inner(sid, text, false, &[], actor, true)
     }
 
     pub(crate) fn end_scope_session(&mut self, ws: &str, sid: &str) -> Result<()> {
-        let s = self.require_scope_session(ws, sid)?;
+        let (s, _) = self.require_scope_session(ws, sid)?;
         self.st.tokens.remove(sid);
         if s.status == "ended" {
             return Ok(());
@@ -10082,10 +10102,38 @@ impl Tx<'_> {
         files: &[FileRef],
         actor: &str,
     ) -> Result<Prompted> {
+        self.session_message_inner(sid, text, interrupt, files, actor, false)
+    }
+
+    fn session_message_inner(
+        &mut self,
+        sid: &str,
+        text: &str,
+        interrupt: bool,
+        files: &[FileRef],
+        actor: &str,
+        allow_scope_session: bool,
+    ) -> Result<Prompted> {
         let s = self
             .db()
             .session(sid)?
             .ok_or_else(|| msg(steve_i18n::t!("core.conversation.not_found")))?;
+        if !allow_scope_session {
+            let binding = steve_store::conversation_scopes::read_scope_session_binding(
+                self.db().store(),
+                &s.workspace_id,
+                sid,
+            )?;
+            if !matches!(
+                binding,
+                steve_store::conversation_scopes::ScopeSessionLookup::NotScope
+            ) {
+                return Err(CoreError::Status(
+                    409,
+                    "scope sessions must be messaged via the scope runtime".into(),
+                ));
+            }
+        }
         if let Some(i) = s.item_id.as_deref() {
             self.require_open_item(i)?;
             let item = self.item(i)?;

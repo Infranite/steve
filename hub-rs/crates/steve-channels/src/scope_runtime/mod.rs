@@ -16,6 +16,7 @@ pub mod resolve;
 mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -75,6 +76,19 @@ pub(crate) struct ActiveTurnSlot {
     pub(crate) started_at_ms: i64,
     pub(crate) cancel: CancellationToken,
     pub(crate) done: CancellationToken,
+    pub(crate) dispatching: Arc<AtomicBool>,
+}
+
+/// RAII handle clearing [`ActiveTurnSlot::dispatching`] once the turn's initial dispatch finishes,
+/// exits early, or unwinds.
+pub(crate) struct DispatchingGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for DispatchingGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -148,12 +162,26 @@ impl Drop for SettlingGuard {
 /// Durable state lives exclusively in `conversation_scopes`, `conversation_scope_mutations`,
 /// `conversation_scope_turns`, `conversation_scope_tasks`, and `conversation_scope_knowledge`.
 /// Neither the per-scope mutexes nor the inner registries are ever held across async I/O.
-#[derive(Default)]
 pub struct ScopeRuntime {
     locks: Mutex<HashMap<ScopeKey, Weak<tokio::sync::Mutex<()>>>>,
     active_turns: Mutex<HashMap<ScopeKey, ActiveTurnSlot>>,
     settling_turns: Arc<Mutex<HashSet<String>>>,
     session_cursors: Mutex<SessionCursorCache>,
+    session_dispatch_sem: Arc<Semaphore>,
+    session_dispatch_state: Arc<Mutex<SessionDispatchState>>,
+}
+
+impl Default for ScopeRuntime {
+    fn default() -> Self {
+        Self {
+            locks: Mutex::default(),
+            active_turns: Mutex::default(),
+            settling_turns: Arc::default(),
+            session_cursors: Mutex::default(),
+            session_dispatch_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SCOPE_WORKERS)),
+            session_dispatch_state: Arc::default(),
+        }
+    }
 }
 
 impl ScopeRuntime {
@@ -181,13 +209,15 @@ impl ScopeRuntime {
         turn_id: String,
         generation: i64,
         started_at_ms: i64,
-    ) -> ActiveTurnSlot {
+    ) -> (ActiveTurnSlot, DispatchingGuard) {
+        let dispatching = Arc::new(AtomicBool::new(true));
         let slot = ActiveTurnSlot {
             turn_id,
             generation,
             started_at_ms,
             cancel: CancellationToken::new(),
             done: CancellationToken::new(),
+            dispatching: dispatching.clone(),
         };
         let key = (ws.to_string(), scope_hash.to_string());
         let prev = self
@@ -199,7 +229,7 @@ impl ScopeRuntime {
             old.cancel.cancel();
             old.done.cancel();
         }
-        slot
+        (slot, DispatchingGuard { flag: dispatching })
     }
 
     pub(crate) fn release_active_turn(
@@ -262,6 +292,22 @@ impl ScopeRuntime {
             Some(_) => true,
             None => false,
         }
+    }
+
+    pub(crate) fn is_turn_dispatching(&self, ws: &str, scope_hash: &str, turn_id: &str) -> bool {
+        let key = (ws.to_string(), scope_hash.to_string());
+        self.active_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .is_some_and(|slot| slot.turn_id == turn_id && slot.dispatching.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn is_turn_settling(&self, turn_id: &str) -> bool {
+        self.settling_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(turn_id)
     }
 
     pub(crate) fn try_begin_settling(&self, turn_id: &str) -> Option<SettlingGuard> {
@@ -507,59 +553,73 @@ struct SessionDispatchState {
 struct InFlightSessionGuard {
     key: ScopeKey,
     state: Arc<Mutex<SessionDispatchState>>,
+    active: bool,
 }
 
 impl Drop for InFlightSessionGuard {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        // Abnormal exit only (task panic or closed semaphore): clear tracking so future events for
+        // this session are not permanently suppressed.
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.in_flight.remove(&self.key);
         guard.dirty.remove(&self.key);
     }
 }
 
-fn dispatch_session_event_async(
-    rt: Arc<ScopeRuntime>,
-    ch: Channels,
-    core: Arc<dyn Core>,
-    sem: Arc<Semaphore>,
-    state: Arc<Mutex<SessionDispatchState>>,
-    ws: String,
-    session_id: SessionId,
-) {
-    let key = (ws.clone(), session_id.as_str().to_string());
-    {
-        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.in_flight.contains(&key) {
-            guard.dirty.insert(key);
-            return;
-        }
-        guard.in_flight.insert(key.clone());
-    }
-    tokio::spawn(async move {
-        let _in_flight_guard = InFlightSessionGuard {
-            key: key.clone(),
-            state: state.clone(),
-        };
-        let Ok(_permit) = sem.acquire_owned().await else {
-            return;
-        };
-        loop {
-            if let Err(err) = rt
-                .handle_session_event(&ch, core.clone(), &ws, &session_id, None, ch.now())
-                .await
-            {
-                tracing::warn!(
-                    ws = %ws,
-                    session_id = %session_id,
-                    "scope runtime session event handling failed: {err}"
-                );
-            }
+impl ScopeRuntime {
+    /// Schedules asynchronous handling for an item-less session event using bounded concurrency and
+    /// per-session coalescing shared across the live event tap and periodic reconciliation ticks.
+    pub(crate) fn dispatch_session_event_async(
+        self: &Arc<Self>,
+        ch: Channels,
+        core: Arc<dyn Core>,
+        ws: String,
+        session_id: SessionId,
+    ) {
+        let key = (ws.clone(), session_id.as_str().to_string());
+        let state = self.session_dispatch_state.clone();
+        {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.dirty.remove(&key) {
-                break;
+            if guard.in_flight.contains(&key) {
+                guard.dirty.insert(key);
+                return;
             }
+            guard.in_flight.insert(key.clone());
         }
-    });
+        let rt = self.clone();
+        let sem = self.session_dispatch_sem.clone();
+        tokio::spawn(async move {
+            let mut in_flight_guard = InFlightSessionGuard {
+                key: key.clone(),
+                state: state.clone(),
+                active: true,
+            };
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            loop {
+                if let Err(err) = rt
+                    .handle_session_event(&ch, core.clone(), &ws, &session_id, None, ch.now())
+                    .await
+                {
+                    tracing::warn!(
+                        ws = %ws,
+                        session_id = %session_id,
+                        "scope runtime session event handling failed: {err}"
+                    );
+                }
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.dirty.remove(&key) {
+                    guard.in_flight.remove(&key);
+                    in_flight_guard.active = false;
+                    break;
+                }
+            }
+        });
+    }
 }
 
 /// Long-running Hub background job (`scope_idle_expiry`): runs startup pending-turn recovery once,
@@ -587,8 +647,6 @@ pub async fn run_scope_runtime_job(ch: Channels, mut events: mpsc::Receiver<Noti
         Err(err) => tracing::warn!("scope runtime startup recovery failed: {err}"),
     }
 
-    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SCOPE_WORKERS));
-    let dispatch_state = Arc::new(Mutex::new(SessionDispatchState::default()));
     let mut interval = tokio::time::interval(SCOPE_IDLE_SWEEP_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Avoid overlapping an unnecessary immediate idle sweep before the first scheduled tick window.
@@ -603,12 +661,9 @@ pub async fn run_scope_runtime_job(ch: Channels, mut events: mpsc::Receiver<Noti
                 if let Some(DomainEvent::Work(WorkEvent::Session { id, item_id, ws })) = note.event.as_domain()
                     && !matches!(item_id, Some(Some(_)))
                 {
-                    dispatch_session_event_async(
-                        rt.clone(),
+                    rt.dispatch_session_event_async(
                         ch.clone(),
                         core.clone(),
-                        sem.clone(),
-                        dispatch_state.clone(),
                         ws.as_str().to_string(),
                         id.clone(),
                     );

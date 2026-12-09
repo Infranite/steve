@@ -193,9 +193,27 @@ fn start_scope_session_uses_steve_via_and_cleans_up_on_refusal_or_prompt_error()
         .send_scope_session_message(WS, &session.id, "follow up", "me")
         .unwrap();
 
+    // Generic HTTP path (`Core::session_message`) must reject scope sessions (both live and ended).
+    let generic_live = k
+        .core
+        .session_message(&session.id, "bypass queue", false, &[], "me")
+        .unwrap_err();
+    assert!(
+        matches!(generic_live, CoreError::Status(409, _)),
+        "expected 409 for live scope session via Core::session_message, got {generic_live:?}"
+    );
+
     // Ending is idempotent; subsequent follow-up fails atomically with 409 without reviving.
     k.core.end_scope_session(WS, &session.id).unwrap();
     k.core.end_scope_session(WS, &session.id).unwrap();
+    let generic_ended = k
+        .core
+        .session_message(&session.id, "revive bypass", false, &[], "me")
+        .unwrap_err();
+    assert!(
+        matches!(generic_ended, CoreError::Status(409, _)),
+        "expected 409 for ended scope session via Core::session_message, got {generic_ended:?}"
+    );
     let ended_err = k
         .core
         .send_scope_session_message(WS, &session.id, "too late", "me")

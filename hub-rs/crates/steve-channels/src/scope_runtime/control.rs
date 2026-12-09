@@ -347,6 +347,8 @@ pub async fn handle_membership_changed(
 ) -> ChannelResult<usize> {
     let allow_tier_c = ch.allow_external_command_cross_source_tools();
     let mut reset_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut last_err: Option<crate::ChannelError> = None;
     let mut after: Option<(i64, String)> = None;
     let mut seen: HashSet<String> = HashSet::new();
     loop {
@@ -414,7 +416,7 @@ pub async fn handle_membership_changed(
                     )
                 }
             };
-            if let ResetOutcome::Reset { .. } = execute_reset_with_tool_scope(
+            match execute_reset_with_tool_scope(
                 rt,
                 ch,
                 core.clone(),
@@ -425,14 +427,37 @@ pub async fn handle_membership_changed(
                 tool_scope_update,
                 now_ms,
             )
-            .await?
+            .await
             {
-                reset_count += 1;
+                Ok(ResetOutcome::Reset { .. }) => {
+                    reset_count += 1;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    failed_count += 1;
+                    tracing::warn!(
+                        ws,
+                        space_id,
+                        scope_hash = %scope.scope_hash,
+                        "failed to reset open conversation scope after membership change: {err}"
+                    );
+                    last_err = Some(err);
+                }
             }
         }
         if page_len < SCOPE_LIST_PAGE_SIZE as usize {
             break;
         }
+    }
+    if let Some(err) = last_err {
+        tracing::warn!(
+            ws,
+            space_id,
+            reset_count,
+            failed_count,
+            "membership change sweep completed with per-scope reset failures"
+        );
+        return Err(err);
     }
     Ok(reset_count)
 }

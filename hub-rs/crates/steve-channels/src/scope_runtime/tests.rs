@@ -3638,4 +3638,520 @@ async fn r2_multi_owner_isolation_bot_collab_off_mode_send_dispatch_fail_and_pri
     )
     .await;
     assert_eq!(clean, disclosure::DisclosureDecision::Allow);
+
+    // P2-2b: private scope with `knowledge_truncated = true` must still fail closed to draft,
+    // even before any foreground rows are stored.
+    let trunc_ref = ConversationScopeRef::im_topic(WS, &dm_id, "th_priv_trunc");
+    let trunc_scope = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &trunc_ref,
+                    title: Some("DM Truncated"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now + 60,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+    for i in 0..=steve_types::MAX_KNOWLEDGE_RECORDS_PER_GENERATION {
+        let ku = KnowledgeUse {
+            source_type: "tool_result".into(),
+            source_id: format!("k_{i}"),
+            source_label: "Notes".into(),
+            level: steve_types::Level::Reasoning,
+            visibility: "private".into(),
+            text: format!("entry payload {i}"),
+            seq: None,
+        };
+        let _ = disclosure::record_foreground_knowledge_entry(
+            fx.env.store(),
+            WS,
+            &trunc_scope.scope_hash,
+            0,
+            &ku,
+            now + 61,
+        )
+        .unwrap();
+    }
+    let trunc_decision = disclosure::check_cumulative_disclosure(
+        &fx.ch,
+        WS,
+        &fx.own_conn,
+        &dm_id,
+        &trunc_scope.scope_hash,
+        0,
+        "Nothing sensitive mentioned here.",
+        None,
+        now + 62,
+    )
+    .await;
+    assert_eq!(
+        trunc_decision,
+        disclosure::DisclosureDecision::Draft {
+            reason: "knowledge_truncated",
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_reconcile_respects_settling_dispatching_early_idle_and_dirty_handoff() {
+    let fx = build_fixture().await;
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let rt = fx.ch.scope_runtime().expect("scope runtime wired").clone();
+
+    // 1. Worker A paused inside `outbound::check`: concurrent `reconcile_running_turns` and
+    // direct `handle_session_event` must neither advance the cursor nor mark the turn `Failed`.
+    let scope_ref = ConversationScopeRef::im_topic(WS, &space_id, "th_r3_settle");
+    let _m1 = send_v2_owner_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        "om_r3_1",
+        Some("th_r3_settle"),
+        "/a first turn",
+        now + 1,
+    )
+    .await;
+    let sh = scope_hash(&scope_ref).unwrap();
+    let (_, sid) = fx.core.started.lock().unwrap().last().cloned().unwrap();
+    let t1_id = fx
+        .env
+        .store()
+        .read(|r| {
+            conversation_scopes::list_turns_by_scope_status(
+                r,
+                WS,
+                &sh,
+                TurnStatus::Running,
+                Some(0),
+                1,
+            )
+        })
+        .unwrap()[0]
+        .id
+        .clone();
+
+    let ev = fx.env.store().events();
+    ev.add(&sid, "user", json!({"text": "first turn", "via": "steve"}))
+        .unwrap();
+    ev.add(
+        &sid,
+        "text",
+        json!({"role": "assistant", "message": "m_r3_1", "text": "healthy reply"}),
+    )
+    .unwrap();
+    set_session_status(fx.env.store(), &sid, "idle");
+
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    fx.check.push(CheckAction::Paused {
+        entered: entered.clone(),
+        release: release.clone(),
+        verdict: Verdict::Pass,
+    });
+    let rt_a = rt.clone();
+    let ch_a = fx.ch.clone();
+    let core_a = fx.core.clone();
+    let sid_a = sid.clone();
+    let worker_a = tokio::spawn(async move {
+        rt_a.handle_session_event(&ch_a, core_a, WS, &sid_a.into(), None, now + 2)
+            .await
+            .unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(10), entered.cancelled())
+        .await
+        .expect("timed out waiting for worker A disclosure check");
+
+    let cursor_during_settle = rt.session_cursor(&sid);
+    assert!(cursor_during_settle > 0);
+    // Append an extra thought event so any unguarded extraction would advance `session_cursor`.
+    ev.add(
+        &sid,
+        "text",
+        json!({"role": "thought", "message": "m_r3_late", "text": "late trace"}),
+    )
+    .unwrap();
+
+    let rec_report = recovery::reconcile_running_turns(&rt, &fx.ch, fx.core.clone(), now + 3)
+        .await
+        .unwrap();
+    assert_eq!(rec_report.failed_orphaned, 0);
+    rt.handle_session_event(
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sid.clone().into(),
+        None,
+        now + 3,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rt.session_cursor(&sid), cursor_during_settle);
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t1_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Running
+    );
+
+    // 4a. Live `dispatch_session_event_async` coalesces duplicate triggers via `dirty` while running.
+    let dispatch_key = (WS.to_string(), sid.clone());
+    rt.dispatch_session_event_async(
+        fx.ch.clone(),
+        fx.core.clone(),
+        WS.into(),
+        sid.clone().into(),
+    );
+    rt.dispatch_session_event_async(
+        fx.ch.clone(),
+        fx.core.clone(),
+        WS.into(),
+        sid.clone().into(),
+    );
+
+    release.cancel();
+    worker_a.await.unwrap();
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t1_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Delivered
+    );
+    assert_eq!(fx.driver.sent_messages().len(), 1);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let empty = {
+                let g = rt.session_dispatch_state.lock().unwrap();
+                !g.in_flight.contains(&dispatch_key) && !g.dirty.contains(&dispatch_key)
+            };
+            if empty {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for coalesced session dispatcher to drain");
+
+    // 3. Reusing an already-`idle` session when no `seq > after` event has been persisted yet:
+    // an early `"idle"` notification must leave Turn 2 `Running`, and once Turn 2's reply lands it
+    // completes normally.
+    let m2 = seed_msg(
+        fx.env.store(),
+        &space_id,
+        "om_r3_2",
+        &fx.owner_acc,
+        Some("th_r3_settle"),
+        None,
+        None,
+        "second turn on idle session",
+        json!([]),
+        now + 10,
+    );
+    fx.driver.seed_history_message(make_owner_created_event(
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        "om_r3_2",
+        Some("th_r3_settle"),
+        "second turn on idle session",
+        now + 10,
+    ));
+    let t2_id = match queue::enqueue_turn_for_input(
+        &rt,
+        &fx.ch,
+        fx.core.clone(),
+        &ScopeTurnInput {
+            ws: WS.into(),
+            connection_id: fx.own_conn.clone(),
+            space_id: space_id.clone(),
+            space_name: "Grp".into(),
+            message_id: m2,
+            external_id: "om_r3_2".into(),
+            thread_key: Some("th_r3_settle".into()),
+            scope_ref: scope_ref.clone(),
+            owner_user_id: OWNER_USER.into(),
+            tool_scope: None,
+            instruction: "second turn on idle session".into(),
+            primary_item_id: None,
+        },
+        now + 10,
+    )
+    .await
+    .unwrap()
+    {
+        EnqueueOutcome::Queued { turn, .. } => turn.id,
+        other => panic!("expected queued, got {other:?}"),
+    };
+    let step2 = queue::dispatch_next_turn(&rt, &fx.ch, fx.core.clone(), WS, &sh, now + 11)
+        .await
+        .unwrap();
+    assert!(matches!(step2, DispatchStep::Dispatched { ref session_id, .. } if session_id == &sid));
+    // Session is still `idle` and no `seq > after` event exists yet.
+    rt.handle_session_event(
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sid.clone().into(),
+        None,
+        now + 12,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t2_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Running
+    );
+    ev.add(
+        &sid,
+        "user",
+        json!({"text": "second turn on idle session", "via": "steve"}),
+    )
+    .unwrap();
+    ev.add(
+        &sid,
+        "text",
+        json!({"role": "assistant", "message": "m_r3_2", "text": "turn two reply"}),
+    )
+    .unwrap();
+    rt.handle_session_event(
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sid.clone().into(),
+        None,
+        now + 13,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t2_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Delivered
+    );
+    assert_eq!(fx.driver.sent_messages().len(), 2);
+
+    // 2. While `start_scope_session` is suspended (`dispatching = true`, `active_session_id = None`),
+    // `reconcile_running_turns` must skip Turn 1 instead of marking it `Dead` and starting Turn 2.
+    let started_before = fx.core.started.lock().unwrap().len();
+    let new_ref = ConversationScopeRef::im_topic(WS, &space_id, "th_r3_starting");
+    let new_sh = scope_hash(&new_ref).unwrap();
+    let mut queued_ids = Vec::new();
+    for (idx, ext) in ["om_r3_s1", "om_r3_s2"].iter().enumerate() {
+        let mid = seed_msg(
+            fx.env.store(),
+            &space_id,
+            ext,
+            &fx.owner_acc,
+            Some("th_r3_starting"),
+            None,
+            None,
+            "start race",
+            json!([]),
+            now + 20 + idx as i64,
+        );
+        match queue::enqueue_turn_for_input(
+            &rt,
+            &fx.ch,
+            fx.core.clone(),
+            &ScopeTurnInput {
+                ws: WS.into(),
+                connection_id: fx.own_conn.clone(),
+                space_id: space_id.clone(),
+                space_name: "Grp".into(),
+                message_id: mid,
+                external_id: (*ext).into(),
+                thread_key: Some("th_r3_starting".into()),
+                scope_ref: new_ref.clone(),
+                owner_user_id: OWNER_USER.into(),
+                tool_scope: None,
+                instruction: format!("start race {idx}"),
+                primary_item_id: None,
+            },
+            now + 20 + idx as i64,
+        )
+        .await
+        .unwrap()
+        {
+            EnqueueOutcome::Queued { turn, .. } => queued_ids.push(turn.id),
+            other => panic!("expected queued, got {other:?}"),
+        }
+    }
+    let pause = fx.core.pause_next_start();
+    let rt_s = rt.clone();
+    let ch_s = fx.ch.clone();
+    let core_s = fx.core.clone();
+    let sh_s = new_sh.clone();
+    let dispatch_task = tokio::spawn(async move {
+        queue::dispatch_next_turn(&rt_s, &ch_s, core_s, WS, &sh_s, now + 22)
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(10), pause.entered.cancelled())
+        .await
+        .expect("timed out waiting for paused start_scope_session");
+
+    assert!(rt.is_turn_dispatching(WS, &new_sh, &queued_ids[0]));
+    let start_rec = recovery::reconcile_running_turns(&rt, &fx.ch, fx.core.clone(), now + 23)
+        .await
+        .unwrap();
+    assert_eq!(start_rec.failed_orphaned, 0);
+    assert_eq!(start_rec.dispatched, 0);
+    assert_eq!(fx.core.started.lock().unwrap().len(), started_before);
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &queued_ids[0]))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Running
+    );
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &queued_ids[1]))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Queued
+    );
+    pause.release.cancel();
+    let first_step = dispatch_task.await.unwrap();
+    assert!(matches!(
+        first_step,
+        DispatchStep::Dispatched { ref turn_id, .. } if turn_id == &queued_ids[0]
+    ));
+    assert!(!rt.is_turn_dispatching(WS, &new_sh, &queued_ids[0]));
+    assert_eq!(fx.core.started.lock().unwrap().len(), started_before + 1);
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &queued_ids[1]))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Queued
+    );
+
+    // 4b. Tail-lock `InFlightSessionGuard` deactivation prevents `Drop` from erasing a concurrent
+    // producer's fresh `in_flight` / `dirty` registration inserted after the worker unlocks.
+    let handoff_state = Arc::new(Mutex::new(super::SessionDispatchState::default()));
+    let handoff_key = (WS.to_string(), "sess_tail_lock".to_string());
+    handoff_state
+        .lock()
+        .unwrap()
+        .in_flight
+        .insert(handoff_key.clone());
+    let mut guard = super::InFlightSessionGuard {
+        key: handoff_key.clone(),
+        state: handoff_state.clone(),
+        active: true,
+    };
+    {
+        let mut st = handoff_state.lock().unwrap();
+        assert!(!st.dirty.remove(&handoff_key));
+        st.in_flight.remove(&handoff_key);
+        guard.active = false;
+    }
+    {
+        let mut st = handoff_state.lock().unwrap();
+        st.in_flight.insert(handoff_key.clone());
+        st.dirty.insert(handoff_key.clone());
+    }
+    drop(guard);
+    let st = handoff_state.lock().unwrap();
+    assert!(st.in_flight.contains(&handoff_key));
+    assert!(st.dirty.contains(&handoff_key));
+}
+
+#[tokio::test]
+async fn r3_transcript_scan_cap_fails_closed_on_consecutive_assistant_deltas() {
+    let fx = build_fixture().await;
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let rt = fx.ch.scope_runtime().expect("scope runtime wired").clone();
+    let scope_ref = ConversationScopeRef::im_topic(WS, &space_id, "th_r3_cap");
+    let _m1 = send_v2_owner_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        "om_r3_cap_1",
+        Some("th_r3_cap"),
+        "/a oversized output",
+        now + 1,
+    )
+    .await;
+    let sh = scope_hash(&scope_ref).unwrap();
+    let (_, sid) = fx.core.started.lock().unwrap().last().cloned().unwrap();
+    let t1_id = fx
+        .env
+        .store()
+        .read(|r| {
+            conversation_scopes::list_turns_by_scope_status(
+                r,
+                WS,
+                &sh,
+                TurnStatus::Running,
+                Some(0),
+                1,
+            )
+        })
+        .unwrap()[0]
+        .id
+        .clone();
+
+    let ev = fx.env.store().events();
+    ev.add(
+        &sid,
+        "user",
+        json!({"text": "oversized output", "via": "steve"}),
+    )
+    .unwrap();
+    for i in 0..5_020 {
+        ev.add(
+            &sid,
+            "text",
+            json!({"role": "assistant", "message": "m_cap", "text": format!("c{i} ")}),
+        )
+        .unwrap();
+    }
+    set_session_status(fx.env.store(), &sid, "idle");
+    rt.handle_session_event(&fx.ch, fx.core.clone(), WS, &sid.into(), None, now + 2)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t1_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Failed
+    );
+    assert!(
+        fx.driver.sent_messages().is_empty(),
+        "truncated transcript past scan cap must fail closed without sending"
+    );
 }

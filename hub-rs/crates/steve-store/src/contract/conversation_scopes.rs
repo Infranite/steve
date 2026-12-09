@@ -1003,8 +1003,8 @@ pub enum LiveScopeSessionState {
     NotScope,
     /// Active read-only scope session whose binding matches the open live scope generation.
     Active {
-        binding: ScopeSessionBinding,
-        effective_tool_scope: CommandToolScope,
+        binding: Box<ScopeSessionBinding>,
+        effective_tool_scope: Box<CommandToolScope>,
     },
     /// Scope session whose binding is invalid, missing `tool_scope`, non-open, or stale-generation.
     /// Callers MUST fail closed (never fall through to unrestricted Bot permissions or tools).
@@ -1263,8 +1263,8 @@ pub fn validate_live_scope_session_in(
         });
     }
     Ok(LiveScopeSessionState::Active {
-        binding,
-        effective_tool_scope,
+        binding: Box::new(binding),
+        effective_tool_scope: Box::new(effective_tool_scope),
     })
 }
 

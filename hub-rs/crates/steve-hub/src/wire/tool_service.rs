@@ -961,7 +961,7 @@ impl ToolService {
                     effective_tool_scope,
                 }) => {
                     return self
-                        .call_scope_tool(s.clone(), binding, effective_tool_scope, name, args)
+                        .call_scope_tool(s.clone(), *binding, *effective_tool_scope, name, args)
                         .await;
                 }
                 Ok(steve_store::conversation_scopes::LiveScopeSessionState::Denied { reason })

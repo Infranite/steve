@@ -435,13 +435,19 @@ impl NodeTools {
         name: &str,
         args: Option<&serde_json::Value>,
     ) -> ApiResult<()> {
-        if let Caller::Research(run) = current
-            && !self
-                .service()?
-                .authorize_cached_research(run, name, args)
-                .await
-        {
-            return Err(denied());
+        match current {
+            Caller::Research(run)
+                if !self
+                    .service()?
+                    .authorize_cached_research(run, name, args)
+                    .await =>
+            {
+                return Err(denied());
+            }
+            Caller::Session(s) | Caller::DependencyManagement(s) => {
+                self.ensure_live_scope_session(s).await?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -527,11 +533,6 @@ impl HubTools for NodeTools {
             .saved(&key, Some(digest.clone()), Some(&q.args))
             .await?
         {
-            if let Ok(Caller::Session(s) | Caller::DependencyManagement(s)) =
-                self.authorized(&q.execution, false).await
-            {
-                self.ensure_live_scope_session(&s).await?;
-            }
             return Ok(r);
         }
         let permit = self.permits.clone().try_acquire_owned().map_err(|_| {
@@ -601,7 +602,12 @@ impl HubTools for NodeTools {
             .await?
         };
         if let Some(r) = fenced {
-            if q.name == super::diagnostics::TOOL || matches!(session, Caller::Research(_)) {
+            if q.name == super::diagnostics::TOOL
+                || matches!(
+                    session,
+                    Caller::Research(_) | Caller::Session(_) | Caller::DependencyManagement(_)
+                )
+            {
                 return self
                     .saved(&key, Some(fenced_digest), Some(&q.args))
                     .await?
