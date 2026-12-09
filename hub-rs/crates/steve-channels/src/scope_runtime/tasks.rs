@@ -342,15 +342,22 @@ fn format_spawn_error_zh(err: &ScopeTaskError) -> String {
     }
 }
 
-fn new_task_ref_code() -> String {
-    let b: [u8; 6] = rand::random();
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5]
-    )
-}
-
 const MAX_DERIVED_TASK_TITLE_CHARS: usize = 60;
+
+fn space_matches_scope_connection(
+    ch: &Channels,
+    ws: &str,
+    space_id: &str,
+    scope_conn: &str,
+) -> bool {
+    match ch
+        .store()
+        .read(|r| steve_store::channel_spaces::rows::get_in_workspace(r, ws, space_id))
+    {
+        Ok(Some(space)) => space.connection_id == scope_conn,
+        _ => false,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn spawn_and_bind_scope_task(
@@ -406,7 +413,7 @@ async fn spawn_and_bind_scope_task(
             ws: ws.to_string(),
             scope_hash: scope.scope_hash.clone(),
             generation: scope.generation,
-            ref_code: new_task_ref_code(),
+            ref_code: conversation_scopes::new_ref_code(),
             origin: ScopeTaskOrigin::Explicit,
             title: resolved_title,
             prompt: trimmed.to_string(),
@@ -525,13 +532,20 @@ pub(crate) async fn handle_task_command(
     sub: TaskSubcommand,
     now_ms: i64,
 ) -> ChannelResult<Response> {
+    if initial_scope.connection_id.as_deref() != Some(cmd.connection_id.as_str()) {
+        record_lifecycle(initial_scope.scope_kind, "owner_mismatch");
+        return Ok(Response::skipped(LABEL_SCOPE_SKIPPED_OWNER_MISMATCH));
+    }
     let scope = if initial_scope.effective_state() == ScopeState::Merged {
         match ch
             .store()
             .read(|r| resolve_live_target_scope(r, &cmd.ws, &initial_scope.scope_hash))?
         {
             Ok(terminal) => {
-                if terminal.owner_user_id != cmd.owner_user_id {
+                if terminal.owner_user_id != cmd.owner_user_id
+                    || terminal.connection_id.as_deref() != Some(cmd.connection_id.as_str())
+                {
+                    record_lifecycle(terminal.scope_kind, "owner_mismatch");
                     return Ok(Response::skipped(LABEL_SCOPE_SKIPPED_OWNER_MISMATCH));
                 }
                 terminal
@@ -543,6 +557,10 @@ pub(crate) async fn handle_task_command(
         }
     } else {
         initial_scope
+    };
+    let Some(scope_conn) = scope.connection_id.as_deref() else {
+        record_lifecycle(scope.scope_kind, "owner_mismatch");
+        return Ok(Response::skipped(LABEL_SCOPE_SKIPPED_OWNER_MISMATCH));
     };
 
     if matches!(
@@ -563,9 +581,22 @@ pub(crate) async fn handle_task_command(
         }
     }
 
-    // Reuse the existing instant reaction helper strictly for fresh (non-dedup) `/task` commands.
-    ch.react_instant_intent(&cmd.message_id, ReactionIntent::Action)
-        .await;
+    // Reuse the existing instant reaction helper strictly for fresh, valid `/task` commands whose
+    // workspace space row matches `scope_conn` (never cross-posting via another connection's row).
+    if !matches!(sub, TaskSubcommand::Invalid { .. }) {
+        if space_matches_scope_connection(ch, &cmd.ws, &cmd.space_id, scope_conn) {
+            ch.react_instant_intent(&cmd.message_id, ReactionIntent::Action)
+                .await;
+        } else {
+            tracing::debug!(
+                ws = %cmd.ws,
+                space_id = %cmd.space_id,
+                scope_conn,
+                message_id = %cmd.message_id,
+                "skipping instant /task reaction because space.connection_id differs from scope.connection_id"
+            );
+        }
+    }
 
     let mut created_item_id: Option<String> = None;
     let mut label = LABEL_SCOPE_TASK;
@@ -612,7 +643,7 @@ pub(crate) async fn handle_task_command(
                 core,
                 &cmd.ws,
                 &scope,
-                &cmd.connection_id,
+                scope_conn,
                 &cmd.message_id,
                 Some(&cmd.external_id),
                 cmd.thread_key.as_deref(),
@@ -665,7 +696,34 @@ pub(crate) async fn handle_task_command(
                 Some(task) => {
                     let guard_key = task_settling_key(&task.id);
                     let Some(_settling_guard) = rt.try_begin_settling(&guard_key) else {
-                        return Ok(Response::skipped(LABEL_SCOPE_TASK));
+                        let settling_reply =
+                            format!("任务 `{}` 正在结算中，请稍候查看结果。", task.ref_code);
+                        let out_message_id = deliver_control_confirmation(
+                            ch,
+                            &cmd.ws,
+                            scope_conn,
+                            &cmd.space_id,
+                            &scope,
+                            &cmd.message_id,
+                            &cmd.external_id,
+                            cmd.thread_key.as_deref(),
+                            "scope_task_ctrl",
+                            &settling_reply,
+                            now_ms,
+                        )
+                        .await;
+                        return Ok(Response {
+                            by: By::Trigger {
+                                instruction: "/task".to_string(),
+                            },
+                            act: Act::Reply,
+                            rule: None,
+                            label: LABEL_SCOPE_TASK.to_string(),
+                            decision_id: None,
+                            out_message_id,
+                            item_id: None,
+                            composer_skip: None,
+                        });
                     };
                     if let Some(item_id) = task.item_id.as_deref() {
                         match core.drop_item(&cmd.ws, item_id, &cmd.owner_user_id).await {
@@ -682,12 +740,13 @@ pub(crate) async fn handle_task_command(
                                 let out_message_id = deliver_control_confirmation(
                                     ch,
                                     &cmd.ws,
-                                    &cmd.connection_id,
+                                    scope_conn,
                                     &cmd.space_id,
                                     &scope,
                                     &cmd.message_id,
                                     &cmd.external_id,
                                     cmd.thread_key.as_deref(),
+                                    "scope_task_ctrl",
                                     &format!("停止任务 `{}` 失败，请稍后重试。", task.ref_code),
                                     now_ms,
                                 )
@@ -736,12 +795,13 @@ pub(crate) async fn handle_task_command(
     let out_message_id = deliver_control_confirmation(
         ch,
         &cmd.ws,
-        &cmd.connection_id,
+        scope_conn,
         &cmd.space_id,
         &scope,
         &cmd.message_id,
         &cmd.external_id,
         cmd.thread_key.as_deref(),
+        "scope_task_ctrl",
         &reply_text,
         now_ms,
     )
@@ -827,7 +887,7 @@ fn close_task_and_binding(
 pub(crate) async fn handle_item_event(
     rt: &ScopeRuntime,
     ch: &Channels,
-    core: Arc<dyn Core>,
+    _core: Arc<dyn Core>,
     ws: &str,
     item_id: &str,
     now_ms: i64,
@@ -1061,8 +1121,19 @@ pub(crate) async fn handle_item_event(
     }
 
     if is_human_requester {
-        ch.react_append_finish(&task.trigger_message_id, finish_reaction)
-            .await;
+        if space.connection_id == connection_id {
+            ch.react_append_finish(&task.trigger_message_id, finish_reaction)
+                .await;
+        } else {
+            tracing::debug!(
+                ws,
+                space_id = %space.id,
+                scope_conn = connection_id,
+                space_conn = %space.connection_id,
+                message_id = %task.trigger_message_id,
+                "skipping terminal task finish reaction because space.connection_id differs from scope.connection_id"
+            );
+        }
     }
 
     let latest_scope = ch
@@ -1071,7 +1142,6 @@ pub(crate) async fn handle_item_event(
     if let Some(live) = latest_scope
         && live.effective_state() == ScopeState::Open
         && live.generation == task.generation
-        && let Some(sid) = live.active_session_id.as_deref()
     {
         let brief = truncate_chars(
             if raw_body.trim().is_empty() {
@@ -1081,19 +1151,12 @@ pub(crate) async fn handle_item_event(
             },
             MAX_REINJECT_BRIEF_CHARS,
         );
-        let note = format!("[background task {} {status_word}: {brief}]", task.ref_code);
-        if let Err(err) = core
-            .send_scope_session_message(ws, sid, &note, &live.owner_user_id)
-            .await
-        {
-            tracing::warn!(
-                ws,
-                scope_hash = %live.scope_hash,
-                task_id = %task.id,
-                session_id = sid,
-                "failed to inject completed background task summary into foreground scope session: {err}"
-            );
-        }
+        let quoted_brief = steve_modules::outbound::quote_untrusted(&brief);
+        let entry = format!(
+            "- [background task {} {}] {}",
+            task.ref_code, status_word, quoted_brief
+        );
+        rt.push_pending_task_summary(ws, &task.scope_hash, task.generation, entry);
     }
     Ok(())
 }

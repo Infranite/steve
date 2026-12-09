@@ -213,6 +213,7 @@ pub async fn execute_reset_with_tool_scope(
         }
     }
 
+    rt.clear_pending_task_summaries(ws, &scope.scope_hash);
     if let Some(prev_sid) = previous_session_id.as_deref() {
         rt.clear_session_cursor(prev_sid);
         if let Err(err) = core.end_scope_session(ws, prev_sid).await {
@@ -319,6 +320,7 @@ pub(crate) async fn handle_inbound_control(
                 &cmd.message_id,
                 &cmd.external_id,
                 cmd.thread_key.as_deref(),
+                "scope_reset",
                 &confirmation_text,
                 now_ms,
             )

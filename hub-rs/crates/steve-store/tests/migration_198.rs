@@ -5570,7 +5570,7 @@ fn pr4a_bounded_turn_send_task_cap_workspace_busy_and_cas_helpers() {
     let sref_expired = ConversationScopeRef::im_topic("default", "spc_1", "omt_pr4a_expired");
     let wk = steve_types::format_workspace_key("nod_1", "/repos/app").unwrap();
 
-    store
+    let (scope_hash, wk_other) = store
         .write(|w| {
             let scope = conversation_scopes::open_or_get(
                 w,
@@ -5953,7 +5953,121 @@ fn pr4a_bounded_turn_send_task_cap_workspace_busy_and_cas_helpers() {
                 )?
                 .is_empty()
             );
-            Ok::<_, StoreError>(())
+
+            // P1-3 regression: when `workspace_key` is held by another workspace's running task,
+            // an unrelated constraint violation (e.g. duplicate `item_id` or `(scope_hash, ref_code)`)
+            // must surface as `Err(StoreError::Rejected(_))` instead of `WorkspaceBusy`.
+            let wk_other = steve_types::format_workspace_key("nod_2", "/repos/isolated").unwrap();
+            assert!(matches!(
+                conversation_scopes::create_task_bounded(
+                    w,
+                    other_ws_id,
+                    &NewScopeTask {
+                        scope_hash: &scope_other.scope_hash,
+                        generation: 0,
+                        task_kind: ScopeTaskKind::Item,
+                        item_id: Some(it_other),
+                        session_id: None,
+                        ref_code: "bbccddeeff01",
+                        origin: ScopeTaskOrigin::Explicit,
+                        title: "Hold wk in ws_2",
+                        workspace_key: Some(&wk_other),
+                        trigger_message_id: "cm_other_hold",
+                        trigger_external_id: None,
+                        now_ms: 400,
+                    },
+                    2,
+                )?,
+                conversation_scopes::CreateTaskOutcome::Created(_)
+            ));
+            assert_eq!(
+                conversation_scopes::create_task_bounded(
+                    w,
+                    "default",
+                    &NewScopeTask {
+                        scope_hash: &scope.scope_hash,
+                        generation: 0,
+                        task_kind: ScopeTaskKind::Item,
+                        item_id: Some(it3),
+                        session_id: None,
+                        ref_code: "bbccddeeff03",
+                        origin: ScopeTaskOrigin::Explicit,
+                        title: "Real cross-workspace busy",
+                        workspace_key: Some(&wk_other),
+                        trigger_message_id: "cm_real_busy",
+                        trigger_external_id: None,
+                        now_ms: 400,
+                    },
+                    4,
+                )?,
+                conversation_scopes::CreateTaskOutcome::WorkspaceBusy {
+                    conflicting_ref: None,
+                }
+            );
+            Ok::<_, StoreError>((scope.scope_hash, wk_other))
         })
         .expect("verify pr4a bounded helpers");
+    // SQLite inspects indexes in reverse creation order, so `conversation_scope_tasks_workspace_busy`
+    // otherwise fires before table-level `UNIQUE` constraints when both collide on the same row.
+    // Adding matching unique indexes after migration exposes SQLite's genuine `item_id` and
+    // `(scope_hash, ref_code)` `SQLITE_CONSTRAINT_UNIQUE` errors while `wk_other` stays running in `ws_2`.
+    {
+        let conn = open_fk_conn(&path);
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX test_p1_3_item_first ON conversation_scope_tasks(item_id);
+             CREATE UNIQUE INDEX test_p1_3_ref_first ON conversation_scope_tasks(scope_hash, ref_code);",
+        )
+        .expect("install test index order");
+    }
+    store
+        .write(|w| {
+            let dup_item_err = conversation_scopes::create_task_bounded(
+                w,
+                "default",
+                &NewScopeTask {
+                    scope_hash: &scope_hash,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Item,
+                    item_id: Some(it2),
+                    session_id: None,
+                    ref_code: "bbccddeeff02",
+                    origin: ScopeTaskOrigin::Explicit,
+                    title: "Duplicate item_id while wk_other is busy",
+                    workspace_key: Some(&wk_other),
+                    trigger_message_id: "cm_dup_item",
+                    trigger_external_id: None,
+                    now_ms: 401,
+                },
+                4,
+            );
+            assert!(
+                matches!(dup_item_err, Err(StoreError::Rejected(_))),
+                "expected unrelated unique constraint rejection, got {dup_item_err:?}"
+            );
+            let dup_ref_err = conversation_scopes::create_task_bounded(
+                w,
+                "default",
+                &NewScopeTask {
+                    scope_hash: &scope_hash,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Item,
+                    item_id: Some(it3),
+                    session_id: None,
+                    ref_code: "aabbccddeef2",
+                    origin: ScopeTaskOrigin::Explicit,
+                    title: "Duplicate (scope_hash, ref_code) while wk_other is busy",
+                    workspace_key: Some(&wk_other),
+                    trigger_message_id: "cm_dup_ref",
+                    trigger_external_id: None,
+                    now_ms: 402,
+                },
+                4,
+            );
+            assert!(
+                matches!(dup_ref_err, Err(StoreError::Rejected(_))),
+                "expected unrelated ref_code unique rejection, got {dup_ref_err:?}"
+            );
+            Ok::<_, StoreError>(())
+        })
+        .expect("verify unrelated constraint rejections while workspace_key is busy");
 }

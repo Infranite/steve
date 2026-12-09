@@ -467,3 +467,126 @@ fn spawn_scope_item_task_workspace_busy_rollback_propose_prompt_limit_and_drop_i
         Err(steve_types::ScopeTaskError::NotRunning)
     );
 }
+
+#[test]
+fn compute_scope_item_workspace_key_uses_unique_project_node_or_fails_closed() {
+    let k = Kit::new();
+    let store = k.db().store().clone();
+    let project = store
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "NoDeviceRepo".into(),
+                description: "Non-worktree project without device_id".into(),
+                device_id: String::new(),
+                path: "/tmp/no-device-repo/".into(),
+                kind: "git".into(),
+                worktree: false,
+                default_bot: None,
+                release: None,
+                remote_url: None,
+                default_branch: None,
+                build_artifact_paths: vec![],
+                review_skill_id: None,
+                pre_merge_checks: vec![],
+            },
+        )
+        .unwrap();
+    let item = store
+        .items()
+        .create(
+            WS,
+            &steve_store::NewItem {
+                title: "Probe".into(),
+                goal: "Probe".into(),
+                bot_id: String::new(),
+                project_id: Some(project.id.clone()),
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let mat = crate::orchestrator::MaterializedItem {
+        item,
+        placement: None,
+        bot: None,
+        project: Some(project.clone()),
+        blocked: None,
+        dispatching: false,
+        deferred_by_setting: false,
+    };
+
+    // 0 active bindings -> fail closed (`InvalidWorkspaceKey`).
+    let zero_err = store
+        .read(|r| {
+            Ok::<_, steve_store::StoreError>(crate::orchestrator::compute_scope_item_workspace_key(
+                r, WS, &mat,
+            ))
+        })
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(zero_err, steve_types::ScopeTaskError::InvalidWorkspaceKey);
+
+    let add_binding = |node_id: &str| {
+        store
+            .write(|w| {
+                steve_store::projects::upsert_binding(
+                    w,
+                    &steve_store::projects::UpsertProjectNodeBinding {
+                        project_id: &project.id,
+                        workspace_id: WS,
+                        node_id,
+                        status: steve_types::ProjectNodeBindingStatus::Active,
+                        mode: steve_types::ProjectNodeBindingMode::Directory,
+                        path: Some("/tmp/no-device-repo"),
+                        access_status: steve_types::ProjectNodeAccessStatus::Unknown,
+                        access_reason: None,
+                        access_detail: None,
+                        verified_at: None,
+                        next_check_at: None,
+                        proposed_by: None,
+                        proposed_reason: None,
+                        decision_id: None,
+                    },
+                )
+            })
+            .unwrap();
+    };
+
+    // Exactly 1 active binding -> use that unique node ID.
+    add_binding("nod_only");
+    let single = store
+        .read(|r| {
+            Ok::<_, steve_store::StoreError>(crate::orchestrator::compute_scope_item_workspace_key(
+                r, WS, &mat,
+            ))
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        single,
+        Some(steve_types::format_workspace_key("nod_only", "/tmp/no-device-repo").unwrap())
+    );
+
+    // 2 active bindings -> ambiguous target node -> fail closed (`InvalidWorkspaceKey`).
+    add_binding("nod_second");
+    let multi_err = store
+        .read(|r| {
+            Ok::<_, steve_store::StoreError>(crate::orchestrator::compute_scope_item_workspace_key(
+                r, WS, &mat,
+            ))
+        })
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(multi_err, steve_types::ScopeTaskError::InvalidWorkspaceKey);
+}

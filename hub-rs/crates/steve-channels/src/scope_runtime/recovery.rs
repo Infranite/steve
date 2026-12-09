@@ -474,6 +474,7 @@ pub async fn expire_idle_scopes_once(
                 expired_in_batch += 1;
                 report.expired += 1;
                 let _ = rt.cancel_active_turn_up_to(&ws, &scope.scope_hash, scope.generation);
+                rt.clear_pending_task_summaries(&ws, &scope.scope_hash);
                 record_lifecycle(scope.scope_kind, "expire");
                 if let Some(sid) = previous_session {
                     rt.clear_session_cursor(&sid);

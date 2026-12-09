@@ -4,7 +4,9 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use sea_query::{Alias, Expr, ExprTrait, Func, OnConflict, Order, Query, UpdateStatement};
+use sea_query::{
+    Alias, Expr, ExprTrait, Func, OnConflict, Order, Query, SelectStatement, UpdateStatement,
+};
 use steve_types::{
     CommandBoundary, CommandToolScope, CommandToolTier, ConversationScopeRef, Level,
     MAX_BACKGROUND_TASKS_CEILING, MAX_KNOWLEDGE_RECORDS_PER_GENERATION, MAX_SCOPE_MERGE_HOPS,
@@ -2728,20 +2730,6 @@ fn insert_scope_task_row(
     Ok(id)
 }
 
-fn has_any_running_task_with_workspace_key(r: &mut impl Read, workspace_key: &str) -> Result<bool> {
-    let hit = r.one(
-        Query::select()
-            .column("id")
-            .from("conversation_scope_tasks")
-            .and_where(Expr::col("workspace_key").is_not_null())
-            .and_where(Expr::col("workspace_key").eq(workspace_key))
-            .and_where(Expr::cust(SQL_TASK_RUNNING_PREDICATE))
-            .limit(1),
-        |_| Ok(()),
-    )?;
-    Ok(hit.is_some())
-}
-
 fn is_workspace_busy_rejection(msg: &str) -> bool {
     msg.contains("conversation_scope_tasks_workspace_busy")
         || msg.contains("conversation_scope_tasks.workspace_key")
@@ -2838,8 +2826,7 @@ pub fn create_task_bounded(
         Ok(id) => id,
         Err(StoreError::Rejected(msg)) => {
             if let Some(wk) = req.workspace_key
-                && (is_workspace_busy_rejection(&msg)
-                    || has_any_running_task_with_workspace_key(w, wk)?)
+                && is_workspace_busy_rejection(&msg)
             {
                 let conflicting_ref =
                     get_running_task_by_workspace_key(w, ws, wk)?.map(|task| task.ref_code);
@@ -2962,6 +2949,24 @@ pub fn list_tasks_by_scope_status(
     )
 }
 
+pub(crate) fn list_recent_tasks_by_scope_query(scope_hash: &str, limit: u64) -> SelectStatement {
+    let running_first = Expr::case(
+        Expr::col("status").eq(ScopeTaskStatus::Running.as_str()),
+        Expr::Constant(0_i64.into()),
+    )
+    .finally(Expr::Constant(1_i64.into()));
+    let mut query = Query::select();
+    query
+        .columns(TASK_COLUMNS)
+        .from("conversation_scope_tasks")
+        .and_where(Expr::col("scope_hash").eq(scope_hash))
+        .order_by_expr(running_first.into(), Order::Asc)
+        .order_by("updated_at", Order::Desc)
+        .order_by("id", Order::Desc)
+        .limit(limit);
+    query
+}
+
 /// Lists background tasks for `scope_hash` in `ws`, placing `running` tasks first followed by
 /// recent terminal rows ordered deterministically by `(updated_at DESC, id DESC)` (`limit == 0`
 /// returns empty; capped at [`MAX_SCOPE_LIST_LIMIT`]).
@@ -2977,22 +2982,8 @@ pub fn list_recent_tasks_by_scope(
     if !scope_in_workspace(r, ws, scope_hash)? {
         return Ok(Vec::new());
     }
-    let running_first = Expr::case(
-        Expr::col("status").eq(ScopeTaskStatus::Running.as_str()),
-        0_i64,
-    )
-    .finally(1_i64);
-    r.all(
-        Query::select()
-            .columns(TASK_COLUMNS)
-            .from("conversation_scope_tasks")
-            .and_where(Expr::col("scope_hash").eq(scope_hash))
-            .order_by_expr(running_first.into(), Order::Asc)
-            .order_by("updated_at", Order::Desc)
-            .order_by("id", Order::Desc)
-            .limit(limit),
-        task_from_row,
-    )
+    let query = list_recent_tasks_by_scope_query(scope_hash, limit);
+    r.all(&query, task_from_row)
 }
 
 /// Lists currently running background tasks belonging to workspace `ws` after an optional

@@ -93,10 +93,10 @@ pub enum ScopeSendOutcome {
 #[derive(Default)]
 struct TurnSendLimiter {
     last_milestone_at_ms: Option<i64>,
-    last_error_hash: Option<String>,
-    last_error_at_ms: Option<i64>,
+    notice_sent_at: HashMap<String, i64>,
     seen_content_hashes: HashSet<String>,
     disclosure_elapsed_ms: i64,
+    next_attempt_seq: i64,
 }
 
 #[derive(Default)]
@@ -295,9 +295,7 @@ impl ScopeRuntime {
             let map = self.send_limiters.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(lim) = map.get(&turn_id) {
                 if req.kind == ScopeSendKind::Notice {
-                    if lim.last_error_hash.as_deref() == Some(content_hash.as_str())
-                        && let Some(prev) = lim.last_error_at_ms
-                    {
+                    if let Some(&prev) = lim.notice_sent_at.get(&content_hash) {
                         let elapsed = now_ms.saturating_sub(prev);
                         if elapsed < THREAD_APPEND_SAME_ERROR_COOLDOWN_MS {
                             return Ok(ScopeSendOutcome::CooldownActive {
@@ -433,7 +431,17 @@ impl ScopeRuntime {
             return Ok(ScopeSendOutcome::StaleGeneration);
         }
 
-        let idempotency_base = format!("scope_turn:{turn_id}:msg:{next_seq}");
+        let attempt_seq = {
+            let mut map = self.send_limiters.lock().unwrap_or_else(|e| e.into_inner());
+            let lim = map.touch(&turn_id);
+            let seq = lim
+                .next_attempt_seq
+                .max(turn.sent_message_count)
+                .saturating_add(1);
+            lim.next_attempt_seq = seq;
+            seq
+        };
+        let idempotency_base = format!("scope_turn:{turn_id}:msg:{attempt_seq}");
         let (message_id, chunks) = match send_chunked_scope_message(
             ch,
             ws,
@@ -562,8 +570,7 @@ impl ScopeRuntime {
                 let mut map = self.send_limiters.lock().unwrap_or_else(|e| e.into_inner());
                 let lim = map.touch(&turn_id);
                 if req.kind == ScopeSendKind::Notice {
-                    lim.last_error_hash = Some(content_hash);
-                    lim.last_error_at_ms = Some(now_ms);
+                    lim.notice_sent_at.insert(content_hash, now_ms);
                 } else {
                     lim.seen_content_hashes.insert(content_hash);
                     if is_milestone {

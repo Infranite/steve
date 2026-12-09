@@ -891,6 +891,22 @@ fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
         super::Param::try_from(value)?;
     }
 
+    let (recent_tasks_sql, recent_tasks_values) = Dialect::Postgres.render(
+        &crate::conversation_scopes::list_recent_tasks_by_scope_query("a".repeat(64).as_str(), 20),
+    )?;
+    assert!(
+        recent_tasks_sql.contains("THEN 0 ELSE 1 END"),
+        "expected literal 0 and 1 in list_recent_tasks_by_scope CASE on PG: {recent_tasks_sql}"
+    );
+    assert!(
+        !recent_tasks_sql.contains("THEN $") && !recent_tasks_sql.contains("ELSE $"),
+        "list_recent_tasks_by_scope must not bind untyped CASE literals on PG: {recent_tasks_sql}"
+    );
+    assert_eq!(recent_tasks_values.0.len(), 3);
+    for value in &recent_tasks_values.0 {
+        super::Param::try_from(value)?;
+    }
+
     let dir = tempfile::tempdir().map_err(|e| StoreError::Storage(e.to_string()))?;
     let store = Store::open(dir.path().join("store.sqlite3"), FnPublisher(|_| {}))?;
     store.write(|w| Workspaces(w).insert("w", "Workspace", 1))?;
@@ -2308,6 +2324,16 @@ fn postgres_contract_conversation_scopes(f: &mut Fixture) -> Result<()> {
             )?,
             conversation_scopes::RecordTurnSendOutcome::AlreadyFinal
         );
+        assert!(conversation_scopes::transition_turn_status(
+            w,
+            WS,
+            &turn_send.id,
+            TurnStatus::Running,
+            0,
+            TurnStatus::Delivered,
+            None,
+            Some(at + 18),
+        )?);
 
         let wk = steve_types::format_workspace_key("node_pg", "/repo/shared").unwrap();
         let bg1 = match conversation_scopes::create_task_bounded(

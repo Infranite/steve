@@ -312,7 +312,9 @@ pub(crate) struct MaterializedItem {
     pub deferred_by_setting: bool,
 }
 
-fn compute_scope_item_workspace_key(
+pub(crate) fn compute_scope_item_workspace_key(
+    r: &mut impl steve_store::Read,
+    ws: &str,
     mat: &MaterializedItem,
 ) -> std::result::Result<Option<String>, steve_types::ScopeTaskError> {
     let Some(project) = mat.project.as_ref() else {
@@ -325,19 +327,41 @@ fn compute_scope_item_workspace_key(
     if raw_path.is_empty() {
         return Ok(None);
     }
-    let node_id = mat.placement.as_ref().map(|p| p.node.as_str()).or_else(|| {
-        let device = project.device_id.trim();
-        (!device.is_empty()).then_some(device)
-    });
-    let Some(node_id) = node_id else {
-        return Ok(None);
+    let resolved_node: String = match mat
+        .placement
+        .as_ref()
+        .map(|p| p.node.as_str().trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let device = project.device_id.trim();
+            (!device.is_empty()).then_some(device)
+        }) {
+        Some(node) => node.to_string(),
+        None => {
+            let bound = steve_store::projects::active_binding_nodes(r, ws, &project.id)
+                .map_err(|e| steve_types::ScopeTaskError::Internal(e.to_string()))?;
+            let mut unique: Vec<String> = Vec::new();
+            for raw in bound {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && !unique.iter().any(|existing| existing == trimmed) {
+                    unique.push(trimmed.to_string());
+                }
+            }
+            if unique.len() != 1 {
+                // Fail closed instead of silently skipping workspace mutual exclusion when the
+                // target node of a non-worktree project cannot be uniquely identified.
+                return Err(steve_types::ScopeTaskError::InvalidWorkspaceKey);
+            }
+            unique.remove(0)
+        }
     };
-    let cwd = if raw_path.len() > 1 {
-        raw_path.trim_end_matches('/')
+    let trimmed_path = raw_path.trim_end_matches('/');
+    let cwd = if trimmed_path.is_empty() {
+        "/"
     } else {
-        raw_path
+        trimmed_path
     };
-    steve_types::format_workspace_key(node_id, cwd)
+    steve_types::format_workspace_key(&resolved_node, cwd)
         .map(Some)
         .map_err(|_| steve_types::ScopeTaskError::InvalidWorkspaceKey)
 }
@@ -1109,7 +1133,7 @@ impl Core {
                     return Ok((mat, None));
                 }
                 let workspace_key =
-                    compute_scope_item_workspace_key(&mat).map_err(SpawnTxErr::Task)?;
+                    compute_scope_item_workspace_key(w, &req.ws, &mat).map_err(SpawnTxErr::Task)?;
                 let outcome = conversation_scopes::create_task_bounded(
                     w,
                     &req.ws,

@@ -74,7 +74,7 @@ fn scope_spawn_task_tool() -> ToolDescriptor {
                 },
                 "project": {
                     "type": "string",
-                    "description": "Optional target project identifier or name."
+                    "description": "Optional target project identifier."
                 },
                 "title": {
                     "type": "string",

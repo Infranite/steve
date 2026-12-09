@@ -46,6 +46,10 @@ pub const SCOPE_RESET_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub const SCOPE_DISCLOSURE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum number of per-session transcript cursors retained in memory before oldest-touched eviction.
 pub const MAX_SESSION_CURSORS: usize = 4_096;
+/// Maximum deferred background task terminal summaries retained per conversation scope generation.
+pub const MAX_PENDING_TASK_SUMMARIES_PER_SCOPE: usize = 16;
+/// Maximum number of scopes tracked in [`PendingTaskSummaryCache`] before oldest-touched eviction.
+pub const MAX_PENDING_TASK_SUMMARY_SCOPES: usize = 4_096;
 /// Maximum concurrent background `WorkEvent::Session` workers spawned by [`run_scope_runtime_job`].
 pub const MAX_CONCURRENT_SCOPE_WORKERS: usize = 32;
 /// Page size for workspace-scoped sweeps (strictly `<= steve_store::conversation_scopes::MAX_SCOPE_LIST_LIMIT`).
@@ -148,6 +152,111 @@ impl SessionCursorCache {
     }
 }
 
+#[derive(Default)]
+struct PendingTaskSummaryCache {
+    values: HashMap<ScopeKey, (i64, VecDeque<String>, u64)>,
+    order: VecDeque<(ScopeKey, u64)>,
+    next_stamp: u64,
+}
+
+impl PendingTaskSummaryCache {
+    fn bump_stamp_and_evict(&mut self, key: &ScopeKey) -> u64 {
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        let stamp = self.next_stamp;
+        self.order.push_back((key.clone(), stamp));
+        if let Some((_, _, cur_stamp)) = self.values.get_mut(key) {
+            *cur_stamp = stamp;
+        }
+        while self.values.len() > MAX_PENDING_TASK_SUMMARY_SCOPES {
+            let Some((oldest_key, oldest_stamp)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .values
+                .get(&oldest_key)
+                .is_some_and(|(_, _, cur_stamp)| *cur_stamp == oldest_stamp)
+            {
+                self.values.remove(&oldest_key);
+            }
+        }
+        if self.order.len() > MAX_PENDING_TASK_SUMMARY_SCOPES.saturating_mul(2) {
+            let values = &self.values;
+            self.order
+                .retain(|(k, st)| values.get(k).is_some_and(|(_, _, cur)| cur == st));
+        }
+        stamp
+    }
+
+    fn push(&mut self, key: ScopeKey, generation: i64, entry: String) {
+        match self.values.get_mut(&key) {
+            Some((stored_gen, _, _)) if generation < *stored_gen => return,
+            Some((stored_gen, queue, _)) => {
+                if generation > *stored_gen {
+                    queue.clear();
+                    *stored_gen = generation;
+                }
+                queue.push_back(entry);
+                while queue.len() > MAX_PENDING_TASK_SUMMARIES_PER_SCOPE {
+                    queue.pop_front();
+                }
+            }
+            None => {
+                let mut queue = VecDeque::with_capacity(1);
+                queue.push_back(entry);
+                self.values.insert(key.clone(), (generation, queue, 0));
+            }
+        }
+        self.bump_stamp_and_evict(&key);
+    }
+
+    fn take(&mut self, key: &ScopeKey, generation: i64) -> Vec<String> {
+        if self
+            .values
+            .get(key)
+            .is_some_and(|(stored_gen, _, _)| *stored_gen > generation)
+        {
+            return Vec::new();
+        }
+        match self.values.remove(key) {
+            Some((stored_gen, queue, _)) if stored_gen == generation => queue.into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn restore_front(&mut self, key: ScopeKey, generation: i64, entries: Vec<String>) {
+        if entries.is_empty() {
+            return;
+        }
+        match self.values.get_mut(&key) {
+            Some((stored_gen, _, _)) if generation < *stored_gen => return,
+            Some((stored_gen, queue, _)) => {
+                if generation > *stored_gen {
+                    queue.clear();
+                    *stored_gen = generation;
+                }
+                for entry in entries.into_iter().rev() {
+                    queue.push_front(entry);
+                }
+                while queue.len() > MAX_PENDING_TASK_SUMMARIES_PER_SCOPE {
+                    queue.pop_front();
+                }
+            }
+            None => {
+                let mut queue: VecDeque<String> = entries.into_iter().collect();
+                while queue.len() > MAX_PENDING_TASK_SUMMARIES_PER_SCOPE {
+                    queue.pop_front();
+                }
+                self.values.insert(key.clone(), (generation, queue, 0));
+            }
+        }
+        self.bump_stamp_and_evict(&key);
+    }
+
+    fn clear(&mut self, key: &ScopeKey) {
+        self.values.remove(key);
+    }
+}
+
 /// RAII claim guaranteeing at most one concurrent settlement attempt per `turn_id`.
 pub(crate) struct SettlingGuard {
     turn_id: String,
@@ -173,6 +282,7 @@ pub struct ScopeRuntime {
     send_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     in_flight_disclosures: Mutex<HashMap<String, Weak<AtomicBool>>>,
     pub(crate) send_limiters: Mutex<send::TurnSendLimiterCache>,
+    pending_task_summaries: Mutex<PendingTaskSummaryCache>,
     active_turns: Mutex<HashMap<ScopeKey, ActiveTurnSlot>>,
     settling_turns: Arc<Mutex<HashSet<String>>>,
     session_cursors: Mutex<SessionCursorCache>,
@@ -188,6 +298,7 @@ impl Default for ScopeRuntime {
             send_locks: Mutex::default(),
             in_flight_disclosures: Mutex::default(),
             send_limiters: Mutex::default(),
+            pending_task_summaries: Mutex::default(),
             active_turns: Mutex::default(),
             settling_turns: Arc::default(),
             session_cursors: Mutex::default(),
@@ -408,11 +519,60 @@ impl ScopeRuntime {
         self.send_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|k, v| k != turn_id && v.strong_count() > 0);
+            .retain(|_, v| v.strong_count() > 0);
         self.in_flight_disclosures
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|k, v| k != turn_id && v.strong_count() > 0);
+            .retain(|_, v| v.strong_count() > 0);
+    }
+
+    pub(crate) fn push_pending_task_summary(
+        &self,
+        ws: &str,
+        scope_hash: &str,
+        generation: i64,
+        entry: String,
+    ) {
+        let key = (ws.to_string(), scope_hash.to_string());
+        self.pending_task_summaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key, generation, entry);
+    }
+
+    pub(crate) fn take_pending_task_summaries(
+        &self,
+        ws: &str,
+        scope_hash: &str,
+        generation: i64,
+    ) -> Vec<String> {
+        let key = (ws.to_string(), scope_hash.to_string());
+        self.pending_task_summaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(&key, generation)
+    }
+
+    pub(crate) fn restore_pending_task_summaries_front(
+        &self,
+        ws: &str,
+        scope_hash: &str,
+        generation: i64,
+        entries: Vec<String>,
+    ) {
+        let key = (ws.to_string(), scope_hash.to_string());
+        self.pending_task_summaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restore_front(key, generation, entries);
+    }
+
+    pub(crate) fn clear_pending_task_summaries(&self, ws: &str, scope_hash: &str) {
+        let key = (ws.to_string(), scope_hash.to_string());
+        self.pending_task_summaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear(&key);
     }
 
     /// Offers a freshly stored (or dual-account duplicate) live `channel.v2` inbound message to
