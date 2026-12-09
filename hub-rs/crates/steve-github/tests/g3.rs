@@ -283,6 +283,7 @@ fn item(h: &H, no: i64, branch: Option<&str>) -> String {
                 question_template: None,
                 source: None,
                 wait: None,
+                card: None,
             })
         })
         .expect("accept decision");
@@ -314,6 +315,7 @@ fn request_open(h: &H, id: &str) {
                 }),
                 source: None,
                 wait: None,
+                card: None,
             })
         })
         .unwrap();

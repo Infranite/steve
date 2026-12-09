@@ -300,6 +300,61 @@ impl GitHub {
             question.push_str("（披露检查没跑完）");
         }
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes()));
+        let mut body_md = format!("- **发起方**：{bot}\n- **目标位置**：`{}`", t.label());
+        if let Some(login) = &pat {
+            body_md.push_str(&format!("\n- **发送身份**：通过 `{login}` 的 PAT 发布"));
+        }
+        if check.verdict == Verdict::Leak {
+            body_md.push_str("\n- **风险提醒**：披露检查提示可能包含内部信息");
+        } else if !cleared {
+            body_md.push_str("\n- **风险提醒**：披露检查尚未完成");
+        }
+        body_md.push_str(&format!("\n\n{body}"));
+        let mut sources = vec![steve_types::CardSource {
+            kind: steve_types::CardSourceKind::PullRequest,
+            label: t.label(),
+            href: Some(format!("https://github.com/{}", t.repo.full_name)),
+        }];
+        if let Some(ref item_id) = cx.item_id {
+            sources.push(steve_types::CardSource {
+                kind: steve_types::CardSourceKind::Item,
+                label: format!("事项 {item_id}"),
+                href: Some(format!("#/items/{item_id}")),
+            });
+        }
+        let mut terms = Vec::new();
+        if pat.is_some() {
+            terms.push(steve_types::CardTerm {
+                term: "PAT".into(),
+                plain: "个人访问令牌：代表你本人身份在 GitHub 公开操作的授权凭证".into(),
+            });
+        }
+        let comment_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+            title: format!(
+                "发 GitHub 评论到 {}？",
+                steve_types::clip_display_chars(&t.label(), 8)
+            ),
+            impact: "同意后，这条评论内容将公开发布在 GitHub 页面上".into(),
+            body: body_md,
+            sources,
+            options: vec![
+                steve_types::CardOption {
+                    id: "yes".into(),
+                    label: "批准发布评论".into(),
+                    effect: "公开提交这条 GitHub 评论并通知执行器".into(),
+                    recommended: false,
+                },
+                steve_types::CardOption {
+                    id: "no".into(),
+                    label: "不发评论".into(),
+                    effect: "取消发布，不在 GitHub 上留下这条评论".into(),
+                    recommended: false,
+                },
+            ],
+            terms,
+            allow_free_text: true,
+            fallback_used: false,
+        });
         let mut d = NewDecision {
             workspace_id: ws.clone(),
             kind: DecisionKind::Approve.code().into(),
@@ -318,6 +373,7 @@ impl GitHub {
             question_template: None,
             source: None,
             wait: None,
+            card: Some(comment_card),
         };
         let session_ref = cx.session_id.as_deref().unwrap_or("");
         self.store()

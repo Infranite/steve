@@ -534,6 +534,7 @@ async fn b3_proactive_outbox_lease_recovery_atomic_claim_and_terminal_fallback()
             requested_by: "steve".to_owned(),
             source: None,
             wait: None,
+            card: None,
         })
         .unwrap();
     store

@@ -556,6 +556,8 @@ pub struct DecisionView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub release_status: Option<ItemReleaseStatus>,
+    /// Validated structured owner-facing card payload.
+    pub card: crate::card::DecisionCard,
     /// Internal owning member id for member-scoped subjects (e.g. `goal_proposal`);
     /// filtered before API/SSE egress and never serialized.
     #[serde(default, skip_serializing)]

@@ -862,6 +862,7 @@ pub async fn call(
                     revision: format!("plugin_install:{subject_id}:{ver_key}:{settled}"),
                 }),
                 wait: None,
+                card: None,
             })?;
             Ok(Ok(()))
         })

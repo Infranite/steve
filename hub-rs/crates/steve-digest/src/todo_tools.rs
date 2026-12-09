@@ -471,6 +471,7 @@ impl TodoCall<'_> {
                     requested_by: "steve".into(),
                     source: None,
                     wait: None,
+                    card: None,
                 })?;
                 GoalProposals(tx).set_decision(&proposal_id, &decision.id, now)?;
                 Ok::<_, ApiError>((proposal_id, decision.id))

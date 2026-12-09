@@ -77,11 +77,52 @@ pub struct FileDeliveryArgs {
     pub interactive: Option<bool>,
 }
 
-/// What the agent leans towards on a `steve_ask` (both optional; shown on the owner's question card).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct AskHint {
-    pub recommended: Option<String>,
-    pub why: Option<String>,
+/// One structured option on a `steve_ask` card.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskOption {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub label: String,
+    pub effect: String,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// One plain-language glossary entry explaining an internal term.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardTermInput {
+    pub term: String,
+    pub plain: String,
+}
+
+/// Structured question card payload sent by `steve_ask`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskInput {
+    pub question: String,
+    pub impact: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    pub options: Vec<AskOption>,
+    #[serde(default)]
+    pub terms: Vec<CardTermInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_fault_key: Option<String>,
+}
+
+/// Structured external-effect approval card payload sent by `steve_request_approval`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalInput {
+    pub action: String,
+    pub impact: String,
+    pub detail: String,
+    #[serde(default)]
+    pub approve_label: Option<String>,
+    #[serde(default)]
+    pub reject_label: Option<String>,
+    #[serde(default)]
+    pub reject_effect: Option<String>,
+    #[serde(default)]
+    pub terms: Vec<CardTermInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_fault_key: Option<String>,
 }
@@ -124,17 +165,13 @@ pub trait Backend: Send + Sync + 'static {
     fn ask(
         &self,
         s: &Self::Session,
-        question: String,
-        options: Vec<String>,
-        hint: AskHint,
+        input: AskInput,
     ) -> impl Future<Output = Result<(), ToolError>> + Send;
 
     fn request_approval(
         &self,
         s: &Self::Session,
-        action: String,
-        detail: String,
-        health_fault_key: Option<String>,
+        input: ApprovalInput,
     ) -> impl Future<Output = Result<(), ToolError>> + Send;
 
     /// `unfinished`: plan steps (exact text) the agent deliberately left open; absent when not sent.
@@ -244,18 +281,28 @@ struct UpdateArgs {
 #[derive(Deserialize)]
 struct AskArgs {
     question: String,
-    options: Vec<String>,
+    impact: String,
     #[serde(default)]
-    recommended: Option<String>,
+    body: Option<String>,
+    options: Vec<AskOption>,
     #[serde(default)]
-    why: Option<String>,
+    terms: Vec<CardTermInput>,
     #[serde(default)]
     health_fault_key: Option<String>,
 }
 #[derive(Deserialize)]
 struct ApprovalArgs {
     action: String,
+    impact: String,
     detail: String,
+    #[serde(default)]
+    approve_label: Option<String>,
+    #[serde(default)]
+    reject_label: Option<String>,
+    #[serde(default)]
+    reject_effect: Option<String>,
+    #[serde(default)]
+    terms: Vec<CardTermInput>,
     #[serde(default)]
     health_fault_key: Option<String>,
 }
@@ -304,20 +351,37 @@ pub async fn run<B: Backend>(
         }
         tools::ASK => {
             let a: AskArgs = parse(args)?;
-            let hint = AskHint {
-                recommended: a.recommended,
-                why: a.why,
-                health_fault_key: a.health_fault_key,
-            };
-            b.ask(s, a.question, a.options, hint)
-                .await
-                .map(|_| format!("Question sent to the user. {END}"))
+            b.ask(
+                s,
+                AskInput {
+                    question: a.question,
+                    impact: a.impact,
+                    body: a.body,
+                    options: a.options,
+                    terms: a.terms,
+                    health_fault_key: a.health_fault_key,
+                },
+            )
+            .await
+            .map(|_| format!("Question sent to the user. {END}"))
         }
         tools::REQUEST_APPROVAL => {
             let a: ApprovalArgs = parse(args)?;
-            b.request_approval(s, a.action, a.detail, a.health_fault_key)
-                .await
-                .map(|_| format!("Approval requested. {END}"))
+            b.request_approval(
+                s,
+                ApprovalInput {
+                    action: a.action,
+                    impact: a.impact,
+                    detail: a.detail,
+                    approve_label: a.approve_label,
+                    reject_label: a.reject_label,
+                    reject_effect: a.reject_effect,
+                    terms: a.terms,
+                    health_fault_key: a.health_fault_key,
+                },
+            )
+            .await
+            .map(|_| format!("Approval requested. {END}"))
         }
         tools::DELIVER => {
             let a: DeliverArgs = parse(args)?;
