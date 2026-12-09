@@ -846,7 +846,7 @@ impl Core {
     pub fn tool_ask(&self, s: &Session, question: &str, options: &[String]) -> Result<()> {
         self.tx().tool_ask(s, question, options, None, None, None)
     }
-    /// `steve_ask` with the agent's `recommended` option and `why` (written to the card's draft).
+    /// `steve_ask` with the agent's `recommended` option and `why`.
     pub fn tool_ask_with(
         &self,
         s: &Session,
@@ -871,6 +871,15 @@ impl Core {
         self.tx()
             .tool_ask(s, question, options, recommended, why, health_fault_key)
     }
+    /// `steve_ask` with a validated/structured [`steve_types::DecisionCard`].
+    pub fn tool_ask_card(
+        &self,
+        s: &Session,
+        card: steve_types::DecisionCard,
+        health_fault_key: Option<&str>,
+    ) -> Result<()> {
+        self.tx().tool_ask_card(s, card, health_fault_key)
+    }
     pub fn tool_request_approval(&self, s: &Session, action: &str, detail: &str) -> Result<()> {
         self.tx().tool_request_approval(s, action, detail, None)
     }
@@ -883,6 +892,16 @@ impl Core {
     ) -> Result<()> {
         self.tx()
             .tool_request_approval(s, action, detail, health_fault_key)
+    }
+    /// `steve_request_approval` with a validated/structured [`steve_types::DecisionCard`].
+    pub fn tool_request_approval_card(
+        &self,
+        s: &Session,
+        card: steve_types::DecisionCard,
+        health_fault_key: Option<&str>,
+    ) -> Result<()> {
+        self.tx()
+            .tool_request_approval_card(s, card, health_fault_key)
     }
     pub fn tool_deliver(
         &self,
@@ -1249,6 +1268,7 @@ impl Core {
                 question_template: None,
                 source: Some(steve_store::DecisionSource::Record),
                 wait: None,
+                card: None,
             })
         })?;
         Ok(d.id)
@@ -2732,7 +2752,7 @@ impl Tx<'_> {
         lines.extend([
             "How to work with Steve — use the steve MCP tools:",
             "- steve_update: record a short plan first, and update it whenever your step or plan changes. Write `now` in Chinese.",
-            "- steve_ask: send questions that need the owner as a decision card, not as plain text. After calling it, end your turn.",
+            "- steve_ask: send questions that need the owner as a structured decision card (question <= 22 CJK chars, one-line impact, concrete action+effect options never bare yes/no, plain-language terms for jargon). After calling it, end your turn.",
             "- External effects: use scoped Steve tools for sends, Git host writes, payments and vault access. Do not use shell credentials as a substitute; ask the owner when there is no appropriate tool or authorization.",
             "- steve_deliver: deliver the result and the checks you actually ran. Mark finished steps with steve_update first and list deliberately open steps in `unfinished`. When presenting multiple plans or options, clearly state each option's trade-offs and your recommended choice. Then end your turn.",
         ].map(String::from));
@@ -3436,6 +3456,35 @@ impl Tx<'_> {
                 if let Some(p) = proposal_prompt.as_mut() {
                     steve_modules::outbound::strip_decision_prompt_fences(p);
                 }
+                let propose_card = proposal_prompt.is_none().then(|| {
+                    steve_types::build_template_card(&steve_types::TemplateCardInput {
+                        title: "按这个方案开始执行吗？".into(),
+                        impact: "同意后将按所列目标启动事项，拒绝则取消这次提议".into(),
+                        body: format!("- **拟定目标**：{}", proposal_draft.trim()),
+                        sources: vec![steve_types::CardSource {
+                            kind: steve_types::CardSourceKind::Item,
+                            label: format!("事项 {}", mat.item.id),
+                            href: Some(format!("#/items/{}", mat.item.id)),
+                        }],
+                        options: vec![
+                            steve_types::CardOption {
+                                id: "yes".into(),
+                                label: "按方案启动".into(),
+                                effect: "确认方案并立即开始推进这个事项".into(),
+                                recommended: true,
+                            },
+                            steve_types::CardOption {
+                                id: "no".into(),
+                                label: "暂不需要".into(),
+                                effect: "取消这个提议，不启动执行".into(),
+                                recommended: false,
+                            },
+                        ],
+                        terms: vec![],
+                        allow_free_text: false,
+                        fallback_used: false,
+                    })
+                });
                 steve_store::DecisionRows(w).open(&NewDecision {
                     workspace_id: spec.ws.clone(),
                     kind: "propose".into(),
@@ -3455,6 +3504,7 @@ impl Tx<'_> {
                         revision: format!("create:{}", mat.item.cycle),
                     }),
                     wait: None,
+                    card: propose_card,
                     ..Default::default()
                 })?;
             }
@@ -3568,6 +3618,18 @@ impl Tx<'_> {
                 "ask",
             )?;
             let mut rows = steve_store::DecisionRows(w);
+            let card = steve_store::card_fallback::synthesize_card(
+                "ask",
+                steve_types::NO_EXECUTOR,
+                ws,
+                None,
+                None,
+                "",
+                Some(&prompt),
+                "",
+                &options,
+                false,
+            );
             let (existing, inserted) = rows.open_in(&NewDecision {
                 workspace_id: ws.into(),
                 kind: "ask".into(),
@@ -3584,6 +3646,7 @@ impl Tx<'_> {
                     revision: format!("no_executor:{ws}:{epoch}"),
                 }),
                 wait: None,
+                card: Some(card),
             })?;
             let decision = if inserted {
                 existing
@@ -4558,6 +4621,18 @@ impl Tx<'_> {
             if i.bot_id.as_deref().is_some_and(|bot| bot != "steve") {
                 opts.push("tosteve".into());
             }
+            let stop_card_payload = steve_store::card_fallback::synthesize_card(
+                "fail",
+                "item",
+                item_id,
+                Some(item_id),
+                None,
+                "任务遇到阻塞，怎么处理？",
+                None,
+                &format!("- **异常说明**：{why}"),
+                &opts,
+                false,
+            );
             let (d, opened) = steve_store::DecisionRows(w).open_in(&NewDecision {
                 workspace_id: i.workspace_id.clone(),
                 kind: "fail".into(),
@@ -4568,6 +4643,7 @@ impl Tx<'_> {
                 options: Some(opts),
                 requested_by: "steve".into(),
                 source,
+                card: Some(stop_card_payload),
                 ..Default::default()
             })?;
             if !opened {
@@ -4677,7 +4753,6 @@ impl Tx<'_> {
         health_fault_key: Option<&str>,
     ) -> Result<()> {
         use crate::approval::{Outcome, Question, Request};
-        // A question has its own policy on the same port.
         let resolution = crate::approval::resolve(
             steve_types::ApprovalMode::Ask,
             None,
@@ -4690,14 +4765,21 @@ impl Tx<'_> {
         );
         match resolution.outcome {
             Outcome::OwnerDecision => {
-                /* the agent's recommendation is shown as a hint, not an answer */
-                let draft = crate::agent_questions::hint_draft(recommended, why);
+                let card = crate::agent_questions::build_ask_card(
+                    question,
+                    options,
+                    recommended,
+                    why,
+                    s.item_id.as_deref(),
+                    Some(&s.id),
+                );
                 let mut spec = NewDecision {
                     kind: "ask".into(),
                     subject_type: "question".into(),
-                    question: question.into(),
-                    draft,
+                    question: card.title.clone(),
+                    draft: (!card.body.trim().is_empty()).then(|| card.body.clone()),
                     options: Some(options.to_vec()),
+                    card: Some(card),
                     ..Default::default()
                 };
                 self.scope_owner_prompt(s, &mut spec)?;
@@ -4709,6 +4791,27 @@ impl Tx<'_> {
         }
     }
 
+    pub(crate) fn tool_ask_card(
+        &mut self,
+        s: &Session,
+        card: steve_types::DecisionCard,
+        health_fault_key: Option<&str>,
+    ) -> Result<()> {
+        let mut spec = NewDecision {
+            kind: "ask".into(),
+            subject_type: "question".into(),
+            question: card.title.clone(),
+            draft: (!card.body.trim().is_empty()).then(|| card.body.clone()),
+            options: Some(card.options.iter().map(|o| o.id.clone()).collect()),
+            card: Some(card),
+            ..Default::default()
+        };
+        self.scope_owner_prompt(s, &mut spec)?;
+        self.with_turn_receipt(s, |tx| {
+            tx.open_owner_prompt(s, spec, Mark::Asked, health_fault_key)
+        })
+    }
+
     pub(crate) fn tool_request_approval(
         &mut self,
         s: &Session,
@@ -4716,12 +4819,29 @@ impl Tx<'_> {
         detail: &str,
         health_fault_key: Option<&str>,
     ) -> Result<()> {
+        let card = crate::agent_questions::build_approval_card(
+            action,
+            None,
+            detail,
+            s.item_id.as_deref(),
+            Some(&s.id),
+        );
+        self.tool_request_approval_card(s, card, health_fault_key)
+    }
+
+    pub(crate) fn tool_request_approval_card(
+        &mut self,
+        s: &Session,
+        card: steve_types::DecisionCard,
+        health_fault_key: Option<&str>,
+    ) -> Result<()> {
         let mut spec = NewDecision {
             kind: "approve".into(),
             subject_type: "action".into(),
-            question: action.into(),
-            draft: Some(detail.into()),
+            question: card.title.clone(),
+            draft: (!card.body.trim().is_empty()).then(|| card.body.clone()),
             options: Some(vec!["yes".into(), "no".into()]),
+            card: Some(card),
             ..Default::default()
         };
         self.scope_owner_prompt(s, &mut spec)?;
@@ -5064,6 +5184,46 @@ impl Tx<'_> {
                     ),
                 },
             };
+            let design_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+                title: "设计已完成，下一步怎么推进？".into(),
+                impact: "选择按方案实现会立即继续开发，只保留设计会完成本轮交付".into(),
+                body: "- **设计产出**：请先查看「产出」标签里的完整方案\n- **决策选项**：确认是否继续进入代码实现阶段".into(),
+                sources: vec![
+                    steve_types::CardSource {
+                        kind: steve_types::CardSourceKind::Item,
+                        label: format!("事项 {item_id}"),
+                        href: Some(format!("#/items/{item_id}")),
+                    },
+                    steve_types::CardSource {
+                        kind: steve_types::CardSourceKind::Session,
+                        label: "执行会话".into(),
+                        href: Some(format!("#/sessions/{}", s.id)),
+                    },
+                ],
+                options: vec![
+                    steve_types::CardOption {
+                        id: IMPLEMENT_DESIGN.into(),
+                        label: IMPLEMENT_DESIGN.into(),
+                        effect: "基于这份设计继续编写代码并验证交付".into(),
+                        recommended: true,
+                    },
+                    steve_types::CardOption {
+                        id: "只保留设计".into(),
+                        label: "只保留设计".into(),
+                        effect: "保留当前设计文档，正式结束这次事项".into(),
+                        recommended: false,
+                    },
+                    steve_types::CardOption {
+                        id: "修改设计".into(),
+                        label: "修改设计".into(),
+                        effect: "给出修改意见，让助手调整设计方案".into(),
+                        recommended: false,
+                    },
+                ],
+                terms: vec![],
+                allow_free_text: true,
+                fallback_used: false,
+            });
             let d = self.db().decision_create(NewDecision {
                 workspace_id: item.workspace_id.clone(),
                 kind: "ask".into(),
@@ -5078,6 +5238,7 @@ impl Tx<'_> {
                 question_template: None,
                 source: Some(source),
                 wait: None,
+                card: Some(design_card),
             })?;
             flow_quiet(
                 self.db(),
@@ -5253,6 +5414,42 @@ impl Tx<'_> {
             crate::cycle::void::REDELIVER,
             "有新的交付，上一次交付作废",
         )?;
+        let accept_draft =
+            format!("{shown_summary}{check_text}{left}{unfinished_note}{branch_warning}");
+        let accept_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+            title: "已完成交付，验收通过吗？".into(),
+            impact: "验收通过将结束本轮事项，退回返工会按你的意见继续修改".into(),
+            body: accept_draft.clone(),
+            sources: vec![
+                steve_types::CardSource {
+                    kind: steve_types::CardSourceKind::Item,
+                    label: format!("事项 {item_id}"),
+                    href: Some(format!("#/items/{item_id}")),
+                },
+                steve_types::CardSource {
+                    kind: steve_types::CardSourceKind::Session,
+                    label: "执行会话".into(),
+                    href: Some(format!("#/sessions/{}", s.id)),
+                },
+            ],
+            options: vec![
+                steve_types::CardOption {
+                    id: "pass".into(),
+                    label: "验收通过".into(),
+                    effect: "确认结果达标，正式完成并关闭本轮事项".into(),
+                    recommended: true,
+                },
+                steve_types::CardOption {
+                    id: "rework".into(),
+                    label: "退回返工".into(),
+                    effect: "写明需要调整的地方，打回给助手继续修改".into(),
+                    recommended: false,
+                },
+            ],
+            terms: vec![],
+            allow_free_text: true,
+            fallback_used: false,
+        });
         let d = self.db().decision_create(NewDecision {
             workspace_id: item.workspace_id.clone(),
             kind: "accept".into(),
@@ -5261,9 +5458,7 @@ impl Tx<'_> {
             item_id: Some(item_id.into()),
             session_id: Some(s.id.clone()),
             question: "做完了，请验收".into(),
-            draft: Some(format!(
-                "{shown_summary}{check_text}{left}{unfinished_note}{branch_warning}"
-            )),
+            draft: Some(accept_draft),
             options: Some(vec!["pass".into(), "rework".into()]),
             requested_by: Self::by(s),
             question_template: None,
@@ -5272,6 +5467,7 @@ impl Tx<'_> {
                 revision: self.item(item_id)?.delivery_revision + 1,
             }),
             wait: None,
+            card: Some(accept_card),
         })?;
         self.mark_deliver(&item.workspace_id, item_id, &Self::by(s), Some(&d.id)); // stats (ST3)
         let updated = self.request_delivery_close(
@@ -5361,6 +5557,45 @@ impl Tx<'_> {
             ),
         };
         let source = plan.into_decision_source(attempt, origin);
+        let release_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+            title: format!(
+                "发布「{}」新版本？",
+                steve_types::clip_display_chars(&p.name, 9)
+            ),
+            impact: "同意后将执行线上发布；若含 Hub 改动服务会重启约一分钟".into(),
+            body: format!(
+                "- **目标分支**：`{branch}`\n- **发布说明**：{summary}\n- **回滚保障**：仅改前端不重启；检查不通过自动回到当前版本"
+            ),
+            sources: vec![
+                steve_types::CardSource {
+                    kind: steve_types::CardSourceKind::Item,
+                    label: format!("事项 {item_id}"),
+                    href: Some(format!("#/items/{item_id}")),
+                },
+                steve_types::CardSource {
+                    kind: steve_types::CardSourceKind::Session,
+                    label: "执行会话".into(),
+                    href: Some(format!("#/sessions/{}", s.id)),
+                },
+            ],
+            options: vec![
+                steve_types::CardOption {
+                    id: "yes".into(),
+                    label: "批准发布".into(),
+                    effect: "立即开始构建、验证并发布新版本到线上".into(),
+                    recommended: true,
+                },
+                steve_types::CardOption {
+                    id: "no".into(),
+                    label: "暂不发布".into(),
+                    effect: "取消本次发布操作，保留当前线上版本".into(),
+                    recommended: false,
+                },
+            ],
+            terms: vec![],
+            allow_free_text: false,
+            fallback_used: false,
+        });
         self.db().decision_create(NewDecision {
             workspace_id: s.workspace_id.clone(),
             kind: "approve".into(),
@@ -5375,6 +5610,7 @@ impl Tx<'_> {
             question_template: None,
             source: Some(source),
             wait: None,
+            card: Some(release_card),
         })?;
         self.mark(&s.id, Mark::Approval);
         Ok(())
@@ -6294,6 +6530,41 @@ impl Tx<'_> {
         self.db()
             .timeline_add(item_id, "steve", "sys", note, None)?;
         if !auto {
+            let goal_text = strip_untrusted_fences(&self.db().goal(item_id)?);
+            let mut dep_body = "- **状态**：所有前置依赖事项均已交付完成".to_owned();
+            if !goal_text.trim().is_empty() {
+                dep_body.push_str(&format!(
+                    "\n- **事项目标**：{}",
+                    steve_types::clip_display_chars(&goal_text, 120)
+                ));
+            }
+            let dep_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+                title: "前置事项已完成，现在开始？".into(),
+                impact: "同意后将立即为这个事项派发 Bot 开始执行".into(),
+                body: dep_body,
+                sources: vec![steve_types::CardSource {
+                    kind: steve_types::CardSourceKind::Item,
+                    label: format!("事项 {item_id}"),
+                    href: Some(format!("#/items/{item_id}")),
+                }],
+                options: vec![
+                    steve_types::CardOption {
+                        id: "yes".into(),
+                        label: "现在开始".into(),
+                        effect: "解除依赖等待并立即派发执行".into(),
+                        recommended: true,
+                    },
+                    steve_types::CardOption {
+                        id: "no".into(),
+                        label: "暂不开始".into(),
+                        effect: "保持暂停等待状态，稍后再决定是否启动".into(),
+                        recommended: false,
+                    },
+                ],
+                terms: vec![],
+                allow_free_text: false,
+                fallback_used: false,
+            });
             self.db().decision_create(NewDecision {
                 workspace_id: i.workspace_id.clone(),
                 kind: "propose".into(),
@@ -6301,12 +6572,13 @@ impl Tx<'_> {
                 subject_id: item_id.into(),
                 item_id: Some(item_id.into()),
                 question: "前置事项都已完成，现在开始？".into(),
-                draft: Some(strip_untrusted_fences(&self.db().goal(item_id)?)),
+                draft: Some(goal_text),
                 options: Some(vec!["yes".into(), "no".into()]),
                 requested_by: "steve".into(),
                 source: Some(steve_store::DecisionSource::Revision {
                     revision: format!("deps:{}:{wait_updated}", i.cycle),
                 }),
+                card: Some(dep_card),
                 ..Default::default()
             })?;
             return Ok(());

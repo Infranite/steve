@@ -24,7 +24,7 @@ import type { Cite } from "./api/knowledge"
 import { nextNoticeSeen, reconcileReadNotificationsAck, reconcileReadNotificationsError, sameNoticeScope, scopeOfShell, type NoticeCursorScope } from "./notify-cursor"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
-import type { BotAccessory, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemRelation, ItemRelationDirection, ItemRelationInput, ItemRelationKind, ItemReleaseStatus, ItemSourceKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadRouteAction, ThreadRouteActionResponse, ThreadSupplementSummary, UserTimezone, ViewKind } from "./gen"
+import type { BotAccessory, DecisionCard, DecisionPrompt, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemRelation, ItemRelationDirection, ItemRelationInput, ItemRelationKind, ItemReleaseStatus, ItemSourceKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadRouteAction, ThreadRouteActionResponse, ThreadSupplementSummary, UserTimezone, ViewKind } from "./gen"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, clearAllSpaceLive, setSpaceLive, spaceLive, updateChat } from "./data/live"
 import { EMPTY_SPACE_LIVE, SPACE_LIVE_CLEAR_DELAY_MS, isChannelLiveSpace, reduceSpaceLiveState } from "./channels/live-state"
@@ -38,7 +38,8 @@ export type Sess = { id: string; n: number; item: string | null; b: string | nul
   tokens?: number; costUsd?: number
   /** latest live CPU, memory, and disk-write snapshot for an active session */
   vitals?: SessionLiveVitals }
-export type Wait = { type: "approve" | "ask" | "accept" | "propose" | "fail" | "confirm"; subjectId?: string; q: string; prompt?: DecisionPrompt; draft?: string; opts?: string[]; since: string; decision: string; subject: string; session: string | null; options: string[]; by: string; busy?: boolean
+export type Wait = { type: "approve" | "ask" | "accept" | "propose" | "fail" | "confirm"; subjectId?: string; q: string; /** Untruncated decision text (`decisionText(d.question)`) for structured client parsers. */ rawQ?: string; prompt?: DecisionPrompt; draft?: string; opts?: string[]; since: string; decision: string; subject: string; session: string | null; options: string[]; by: string; busy?: boolean
+  card?: DecisionCard
   recovery?: SendRecoveryInfo
   /** True when an unhandled @-mention or DM draft escalated to Inbox after 4 working hours (#213). */
   escalated?: boolean
@@ -384,7 +385,7 @@ let waitsByView = new WeakMap<DecisionView, Wait>()
 function waitOf(d: DecisionView): Wait {
   const cached = waitsByView.get(d)
   if (cached) return cached
-  const w: Wait = { type: d.kind as Wait["type"], get q() { return decisionText(d.question) }, prompt: d.question.kind === "key" ? d.question.template : undefined, draft: d.draft, opts: d.kind === "ask" ? d.options : undefined, since: since(d.created), decision: d.id, subject: d.subject_type, subjectId: d.subject_id, session: d.session_id, options: d.options, by: d.requested_by, get busy() { return agentBusy(d) }, tier: d.tier, folded: d.folded ?? undefined, space: d.space_id ?? undefined,
+  const w: Wait = { type: d.kind as Wait["type"], get rawQ() { return decisionText(d.question) }, get q() { return d.question.kind === "key" ? decisionText(d.question) : (d.card?.title || decisionText(d.question)) }, prompt: d.question.kind === "key" ? d.question.template : undefined, draft: d.draft, opts: d.kind === "ask" ? d.options : undefined, since: since(d.created), decision: d.id, subject: d.subject_type, subjectId: d.subject_id, session: d.session_id, options: d.options, by: d.requested_by, card: d.card, get busy() { return agentBusy(d) }, tier: d.tier, folded: d.folded ?? undefined, space: d.space_id ?? undefined,
     recovery: d.subject_type === "chan_message" && d.kind === "fail" ? resultOf(d).recovery : undefined,
     escalated: d.subject_type === "chan_message" && d.kind === "approve" ? resultOf(d).escalated === true : undefined }
   waitsByView.set(d, w)
@@ -499,8 +500,12 @@ function choiceLabel(d: DecisionView) {
   if (d.subject_type === "disk_low") {
     return r.choice === "reclaim_all" ? t("core:choice.diskLowReclaimAll") : t("core:choice.diskLowLater")
   }
-  if (d.kind === "ask") return String(r.answer ?? "")
+  if (d.kind === "ask") return d.card?.options.find((opt) => opt.id === r.answer)?.label ?? String(r.answer ?? "")
   if (d.subject_type === "party_merge") return r.choice === "merge" ? t("core:choice.merge") : t("core:choice.notSame")
+  if (d.subject_type === "agents_proposal") {
+    const matched = d.card?.options.find((opt) => opt.id === r.choice)?.label
+    if (matched) return matched
+  }
   if (d.kind === "confirm") return r.choice === "yes" ? t("core:choice.confirmYes") : t("core:choice.confirmNo")
   if (d.kind === "propose") {
     if (d.subject_type === "item_proposal") {
@@ -1697,7 +1702,7 @@ export function done(): Done[] {
   const xs = settled()
   let out = doneLists.get(xs)
   if (!out) {
-    out = xs.map((d) => { const r = resultOf(d); const resolvedBy = d.resolved_by ?? (typeof r.decided_by === "string" ? r.decided_by : undefined); return { id: d.item_id ?? "", type: d.kind as Wait["type"], get q() { return decisionText(d.question) }, choice: choiceLabel(d), tm: tm(d.resolved), at: d.resolved ?? 0, decision: d.id, revision: d.revision, canUndo: (d.undo_until ?? 0) > Date.now(), rel: relOf(d),
+    out = xs.map((d) => { const r = resultOf(d); const resolvedBy = d.resolved_by ?? (typeof r.decided_by === "string" ? r.decided_by : undefined); return { id: d.item_id ?? "", type: d.kind as Wait["type"], get q() { return d.question.kind === "key" ? decisionText(d.question) : (d.card?.title || decisionText(d.question)) }, choice: choiceLabel(d), tm: tm(d.resolved), at: d.resolved ?? 0, decision: d.id, revision: d.revision, canUndo: (d.undo_until ?? 0) > Date.now(), rel: relOf(d),
       resolvedBy,
       how: r.dismissed ? "dismissed" : ["expired", "superseded"].includes(d.status) ? "expired" : "chose",
       via: typeof r.via?.name === "string" ? r.via.name : undefined } satisfies Done })

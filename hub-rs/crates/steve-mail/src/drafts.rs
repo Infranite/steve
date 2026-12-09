@@ -513,6 +513,44 @@ pub fn open_approval(
     }
     expire_open(tx, &d.workspace_id, &d.id)?;
     d.content_hash = hash;
+    let draft_text = decision_text(d);
+    let synth = steve_store::card_fallback::synthesize_card(
+        "approve",
+        SUBJECT_TYPE,
+        &d.id,
+        d.item_id.as_deref(),
+        d.session_id.as_deref(),
+        &decision_question(d),
+        None,
+        &draft_text,
+        &APPROVE_OPTIONS.map(String::from),
+        false,
+    );
+    let mut sources = vec![steve_types::CardSource {
+        kind: steve_types::CardSourceKind::Mail,
+        label: format!("邮件：{}", steve_types::clip_display_chars(&d.subject, 24)),
+        href: Some("#/mail".into()),
+    }];
+    if let Some(ref item_id) = d.item_id {
+        sources.push(steve_types::CardSource {
+            kind: steve_types::CardSourceKind::Item,
+            label: format!("事项 {item_id}"),
+            href: Some(format!("#/items/{item_id}")),
+        });
+    }
+    let card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+        title: format!(
+            "发送邮件「{}」？",
+            steve_types::clip_display_chars(&d.subject, 10)
+        ),
+        impact: "同意后，系统会正式向所列收件人投递这封邮件".into(),
+        body: synth.body,
+        sources,
+        options: synth.options,
+        terms: synth.terms,
+        allow_free_text: true,
+        fallback_used: false,
+    });
     let dec = steve_store::DecisionRows(tx).open(&NewDecision {
         workspace_id: d.workspace_id.clone(),
         kind: "approve".into(),
@@ -521,7 +559,7 @@ pub fn open_approval(
         item_id: d.item_id.clone(),
         session_id: d.session_id.clone(),
         question: decision_question(d),
-        draft: Some(decision_text(d)),
+        draft: Some(draft_text),
         options: Some(APPROVE_OPTIONS.map(String::from).to_vec()),
         requested_by: requested_by.into(),
         question_template: None,
@@ -530,6 +568,7 @@ pub fn open_approval(
             content_hash: d.content_hash.clone(),
         }),
         wait: None,
+        card: Some(card),
     })?;
     repo::set_draft_decision(tx, &d.id, Some(&dec.id), &d.content_hash)?;
     repo::draft_transition(tx, &d.id, &["draft", "pending", "failed"], "pending", now)?;

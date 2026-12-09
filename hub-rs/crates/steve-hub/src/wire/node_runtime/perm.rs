@@ -145,6 +145,21 @@ impl NodeRuntime {
             steve_core::thread::bound_chars(&request.title, PERMISSION_TITLE_MAX_CHARS);
         let raw_draft = serde_json::to_string_pretty(&request.action).unwrap_or_default();
         let bounded_draft = steve_core::thread::bound_chars(&raw_draft, PERMISSION_DRAFT_MAX_CHARS);
+        let card = steve_store::card_fallback::synthesize_card(
+            "approve",
+            "tool_call",
+            &request.id.to_string(),
+            scope.item.as_deref(),
+            Some(&session),
+            &format!(
+                "允许执行「{}」？",
+                steve_types::clip_display_chars(&bounded_title, 10)
+            ),
+            None,
+            &format!("- **操作名称**：{bounded_title}\n\n```json\n{bounded_draft}\n```"),
+            &options,
+            false,
+        );
         let (d, opened) = steve_store::DecisionRows(tx).open_in(&steve_store::NewDecision {
             workspace_id: scope.workspace,
             kind: "approve".into(),
@@ -162,6 +177,7 @@ impl NodeRuntime {
                 attempt: attempt.into(),
             }),
             wait,
+            card: Some(card),
         })?;
         if !opened {
             return Ok(None);

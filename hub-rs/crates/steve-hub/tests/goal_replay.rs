@@ -283,6 +283,7 @@ async fn three_goal_replay_drives_steps_alarms_and_silent_ticks_without_polling(
                 requested_by: "bot_1".into(),
                 source: None,
                 wait: None,
+                card: None,
             })?;
             Ok::<_, StoreError>(d)
         })

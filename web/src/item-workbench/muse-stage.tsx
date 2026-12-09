@@ -180,7 +180,7 @@ export function MuseItemStage({
       }
       const permWait = item.waits.find((w) => w.type === "approve" && w.subject === "tool_call")
       if (permWait) {
-        const permCmd = oneLine(permissionCommand(permWait.q))
+        const permCmd = oneLine(permissionCommand(permWait.rawQ ?? permWait.q))
         return (
           <div
             role="status"

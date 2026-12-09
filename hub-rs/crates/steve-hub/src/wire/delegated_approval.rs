@@ -919,6 +919,7 @@ mod tests {
                         revision: format!("test:{key}"),
                     }),
                     wait: None,
+                    card: None,
                 })?;
                 assert!(opened, "expected new card {key}");
                 Ok::<_, StoreError>(d)

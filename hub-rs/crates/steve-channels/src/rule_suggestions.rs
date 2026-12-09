@@ -156,6 +156,38 @@ pub fn on_message_ignored(
         space_id,
         DecisionKind::Propose.code(),
     )?;
+    let rule_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+        title: format!(
+            "「{}」同类消息以后只记录？",
+            steve_types::clip_display_chars(&title, 7)
+        ),
+        impact: "同意后，这类低频消息在当前群里只静默记录，不再发卡片打扰".into(),
+        body: format!(
+            "- **对话空间**：{title}\n- **触发统计**：近 {IGNORE_SUGGEST_WINDOW_DAYS} 天内同类别消息已连续忽略 {total} 次"
+        ),
+        sources: vec![steve_types::CardSource {
+            kind: steve_types::CardSourceKind::Chat,
+            label: format!("群聊：{title}"),
+            href: Some(format!("#/channels/space/{space_id}")),
+        }],
+        options: vec![
+            steve_types::CardOption {
+                id: "record_only".into(),
+                label: "仅做记录".into(),
+                effect: "以后这类消息只记入历史，不再弹出提醒".into(),
+                recommended: true,
+            },
+            steve_types::CardOption {
+                id: "keep".into(),
+                label: "保持现状".into(),
+                effect: "维持原规则，继续在需要时提示你".into(),
+                recommended: false,
+            },
+        ],
+        terms: vec![],
+        allow_free_text: false,
+        fallback_used: false,
+    });
     let d = DecisionRows(w).open(&NewDecision {
         workspace_id: ws.into(),
         kind: DecisionKind::Propose.code().into(),
@@ -174,6 +206,7 @@ pub fn on_message_ignored(
             revision: format!("ignore_rule:{}:{settled}", category.code()),
         }),
         wait: None,
+        card: Some(rule_card),
     })?;
     DecisionRows(w).set_result(
         &d.id,

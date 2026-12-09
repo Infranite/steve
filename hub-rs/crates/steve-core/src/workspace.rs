@@ -1962,6 +1962,7 @@ impl Core {
                             revision: format!("disk_low:{subject_id}:{}", now()),
                         }),
                         wait: None,
+                        card: None,
                     })?;
                     Ok(())
                 })?;

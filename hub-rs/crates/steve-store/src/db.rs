@@ -401,8 +401,10 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/192.sql"),
     // 193: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
     include_str!("../migrations/193.sql"),
-    // 194: project-level custom reclaimable build artifact paths (#740).
+    // 194: Structured owner-facing decision card payload column on decisions (#730).
     include_str!("../migrations/194.sql"),
+    // 195: project-level custom reclaimable build artifact paths (#740).
+    include_str!("../migrations/195.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

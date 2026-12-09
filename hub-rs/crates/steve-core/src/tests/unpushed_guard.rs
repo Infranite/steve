@@ -624,6 +624,7 @@ fn auto_accept_falls_back_to_manual_accept_on_open_gh_pr_open_or_verification_fa
             requested_by: "bot".into(),
             source: None,
             wait: None,
+            card: None,
         })
         .unwrap();
 

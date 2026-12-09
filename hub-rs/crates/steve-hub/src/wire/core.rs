@@ -7,8 +7,9 @@
 //!   may run git under its lock), so they run on the blocking pool.
 //! - [`CoreMcp`]: steve-mcp's backend, the Steve tools → `core.tool_*`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -2583,15 +2584,281 @@ impl CoreDomain {
 
 // ── steve-mcp backend ──
 
+/// Bounded per-`(session_id, producer)` rewrite-retry tracker that evicts the oldest entry
+/// instead of clearing all active sessions once [`CARD_RETRY_TRACKER_MAX_ENTRIES`] is reached.
+#[derive(Default)]
+pub struct CardRetryTracker {
+    next_seq: u64,
+    entries: HashMap<(String, &'static str), (u64, usize)>,
+}
+
+impl CardRetryTracker {
+    fn clear_key(&mut self, session_id: &str, producer: &'static str) -> usize {
+        self.entries
+            .remove(&(session_id.to_owned(), producer))
+            .map_or(0, |(_, count)| count)
+    }
+
+    fn record_failure(&mut self, session_id: &str, producer: &'static str) -> Option<usize> {
+        let key = (session_id.to_owned(), producer);
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= CARD_RETRY_TRACKER_MAX_ENTRIES
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        let entry = self.entries.entry(key).or_insert((seq, 0));
+        entry.0 = seq;
+        entry.1 += 1;
+        let count = entry.1;
+        if count > steve_types::CARD_REWRITE_MAX_ATTEMPTS {
+            self.entries.remove(&(session_id.to_owned(), producer));
+            None
+        } else {
+            Some(count)
+        }
+    }
+}
+
 pub struct CoreMcp {
     pub store: Store,
     pub core: Core,
     pub home: PathBuf,
     pub public_url: String,
     pub workspaces: Arc<super::workspaces::Workspaces>,
+    pub card_retries: Arc<Mutex<CardRetryTracker>>,
 }
 
+/// Upper bound on tracked `(session_id, producer)` rewrite-retry counters so abandoned sessions
+/// that never send a valid retry cannot grow memory without bound.
+const CARD_RETRY_TRACKER_MAX_ENTRIES: usize = 2048;
+
 type ToolResult = Result<(), steve_mcp::ToolError>;
+
+fn session_card_sources(s: &steve_store::Session) -> Vec<steve_types::CardSource> {
+    let mut sources = Vec::new();
+    if let Some(item_id) = s.item_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        sources.push(steve_types::CardSource {
+            kind: steve_types::CardSourceKind::Item,
+            label: format!("事项 {item_id}"),
+            href: Some(format!("#/items/{item_id}")),
+        });
+    }
+    sources.push(steve_types::CardSource {
+        kind: steve_types::CardSourceKind::Session,
+        label: "执行会话".into(),
+        href: Some(format!("#/sessions/{}", s.id)),
+    });
+    sources
+}
+
+fn validate_card_with_retries(
+    card_retries: &Mutex<CardRetryTracker>,
+    session_id: &str,
+    producer: &'static str,
+    tool_name: &'static str,
+    candidate: steve_types::DecisionCard,
+) -> Result<steve_types::DecisionCard, steve_mcp::ToolError> {
+    match steve_types::validate_card(&candidate, steve_types::ValidationProfile::ModelGenerated) {
+        Ok(()) => {
+            let prev = card_retries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_key(session_id, producer);
+            let outcome = if prev > 0 { "rewritten" } else { "valid" };
+            metrics::counter!(
+                "steve_decision_card_authoring_total",
+                "producer" => producer,
+                "outcome" => outcome
+            )
+            .increment(1);
+            Ok(candidate)
+        }
+        Err(violations) => {
+            for v in &violations {
+                metrics::counter!(
+                    "steve_decision_card_validation_failures_total",
+                    "producer" => producer,
+                    "reason" => v.code()
+                )
+                .increment(1);
+            }
+            let attempt = card_retries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_failure(session_id, producer);
+            if let Some(attempt) = attempt {
+                let attempt_label: &'static str = match attempt {
+                    1 => "1",
+                    2 => "2",
+                    _ => "other",
+                };
+                metrics::counter!(
+                    "steve_decision_card_rewrites_total",
+                    "producer" => producer,
+                    "attempt" => attempt_label
+                )
+                .increment(1);
+                return Err(steve_mcp::ToolError::from(format!(
+                    "{tool_name} card validation failed (attempt {attempt}/{}). Rewrite and retry with compliant fields:\n{}",
+                    steve_types::CARD_REWRITE_MAX_ATTEMPTS,
+                    steve_types::format_violations_for_rewrite(&violations),
+                )));
+            }
+            metrics::counter!(
+                "steve_decision_card_authoring_total",
+                "producer" => producer,
+                "outcome" => "template_fallback"
+            )
+            .increment(1);
+            Ok(steve_types::build_template_card(
+                &steve_types::TemplateCardInput {
+                    title: candidate.title,
+                    impact: candidate.impact,
+                    body: candidate.body,
+                    sources: candidate.sources,
+                    options: candidate.options,
+                    terms: candidate.terms,
+                    allow_free_text: candidate.allow_free_text,
+                    fallback_used: true,
+                },
+            ))
+        }
+    }
+}
+
+impl CoreMcp {
+    fn build_ask_card(
+        s: &steve_store::Session,
+        input: &steve_mcp::AskInput,
+    ) -> steve_types::DecisionCard {
+        let options = input
+            .options
+            .iter()
+            .enumerate()
+            .map(|(idx, opt)| {
+                let id = opt
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        let label = opt.label.trim();
+                        if label.is_empty() {
+                            format!("opt_{idx}")
+                        } else {
+                            label.to_owned()
+                        }
+                    });
+                steve_types::CardOption {
+                    id,
+                    label: opt.label.trim().to_owned(),
+                    effect: opt.effect.trim().to_owned(),
+                    recommended: opt.recommended,
+                }
+            })
+            .collect();
+        let terms = input
+            .terms
+            .iter()
+            .map(|t| steve_types::CardTerm {
+                term: t.term.trim().to_owned(),
+                plain: t.plain.trim().to_owned(),
+            })
+            .collect();
+        steve_types::DecisionCard {
+            title: input.question.trim().to_owned(),
+            impact: input.impact.trim().to_owned(),
+            body: input.body.as_deref().unwrap_or_default().trim().to_owned(),
+            sources: session_card_sources(s),
+            options,
+            terms,
+            allow_free_text: true,
+            fallback_used: false,
+        }
+    }
+
+    fn build_approval_card(
+        s: &steve_store::Session,
+        input: &steve_mcp::ApprovalInput,
+    ) -> steve_types::DecisionCard {
+        let approve_label = input
+            .approve_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("批准执行")
+            .to_owned();
+        let reject_label = input
+            .reject_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("暂不执行")
+            .to_owned();
+        let reject_effect = input
+            .reject_effect
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("拒绝这次操作，让助手改用其他安全方案")
+            .to_owned();
+        let terms = input
+            .terms
+            .iter()
+            .map(|t| steve_types::CardTerm {
+                term: t.term.trim().to_owned(),
+                plain: t.plain.trim().to_owned(),
+            })
+            .collect();
+        steve_types::DecisionCard {
+            title: input.action.trim().to_owned(),
+            impact: input.impact.trim().to_owned(),
+            body: input.detail.trim().to_owned(),
+            sources: session_card_sources(s),
+            options: vec![
+                steve_types::CardOption {
+                    id: "yes".into(),
+                    label: approve_label,
+                    effect: input.impact.trim().to_owned(),
+                    recommended: false,
+                },
+                steve_types::CardOption {
+                    id: "no".into(),
+                    label: reject_label,
+                    effect: reject_effect,
+                    recommended: false,
+                },
+            ],
+            terms,
+            allow_free_text: true,
+            fallback_used: false,
+        }
+    }
+
+    fn validate_or_fallback(
+        &self,
+        session_id: &str,
+        producer: &'static str,
+        tool_name: &'static str,
+        candidate: steve_types::DecisionCard,
+    ) -> Result<steve_types::DecisionCard, steve_mcp::ToolError> {
+        validate_card_with_retries(
+            &self.card_retries,
+            session_id,
+            producer,
+            tool_name,
+            candidate,
+        )
+    }
+}
 
 async fn tool(f: impl FnOnce() -> Result<(), CoreError> + Send + 'static) -> ToolResult {
     match tokio::task::spawn_blocking(f).await {
@@ -2665,46 +2932,50 @@ impl steve_mcp::Backend for CoreMcp {
             .run(tool(move || c.tool_update(&s, &now, &plan)))
             .await
     }
-    async fn ask(
-        &self,
-        s: &steve_store::Session,
-        question: String,
-        options: Vec<String>,
-        hint: steve_mcp::AskHint,
-    ) -> ToolResult {
+    async fn ask(&self, s: &steve_store::Session, input: steve_mcp::AskInput) -> ToolResult {
         let observation = super::diagnostics::ToolObservation::new(&self.store, s, "steve_ask");
+        let card = match self.validate_or_fallback(
+            &s.id,
+            "mcp_ask",
+            "steve_ask",
+            Self::build_ask_card(s, &input),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                return observation.run(async { Err(err) }).await;
+            }
+        };
+        let health_fault_key = input.health_fault_key.clone();
         let (c, s) = (self.core.clone(), s.clone());
         observation
             .run(tool(move || {
-                c.tool_ask_with_health_key(
-                    &s,
-                    &question,
-                    &options,
-                    hint.recommended.as_deref(),
-                    hint.why.as_deref(),
-                    hint.health_fault_key.as_deref(),
-                )
+                c.tool_ask_card(&s, card, health_fault_key.as_deref())
             }))
             .await
     }
     async fn request_approval(
         &self,
         s: &steve_store::Session,
-        action: String,
-        detail: String,
-        health_fault_key: Option<String>,
+        input: steve_mcp::ApprovalInput,
     ) -> ToolResult {
         let observation =
             super::diagnostics::ToolObservation::new(&self.store, s, "steve_request_approval");
+        let card = match self.validate_or_fallback(
+            &s.id,
+            "mcp_approval",
+            "steve_request_approval",
+            Self::build_approval_card(s, &input),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                return observation.run(async { Err(err) }).await;
+            }
+        };
+        let health_fault_key = input.health_fault_key.clone();
         let (c, s) = (self.core.clone(), s.clone());
         observation
             .run(tool(move || {
-                c.tool_request_approval_with_health_key(
-                    &s,
-                    &action,
-                    &detail,
-                    health_fault_key.as_deref(),
-                )
+                c.tool_request_approval_card(&s, card, health_fault_key.as_deref())
             }))
             .await
     }
@@ -3377,5 +3648,84 @@ mod routed_tests {
         assert!(rt.cwd_usable("s1", &target_str));
         // Empty cwd is immediately rejected without RPC.
         assert!(!rt.cwd_usable("s1", ""));
+    }
+
+    #[test]
+    fn mcp_card_validation_rejects_up_to_limit_then_falls_back_to_template() {
+        let retries: super::Mutex<super::CardRetryTracker> = Default::default();
+        let bad_ask = || steve_types::DecisionCard {
+            title: "这是一条明显超过了二十二个字符显示宽度的提问标题导致手机一屏幕根本放不下？"
+                .into(),
+            impact: "".into(),
+            body: "一大段未经整理的纯文字说明。".repeat(20) + " 里面还出现了 SKILL.md。",
+            sources: vec![],
+            options: vec![steve_types::CardOption {
+                id: "yes".into(),
+                label: "yes".into(),
+                effect: "".into(),
+                recommended: false,
+            }],
+            terms: vec![],
+            allow_free_text: true,
+            fallback_used: false,
+        };
+        for expected in 1..=steve_types::CARD_REWRITE_MAX_ATTEMPTS {
+            let err = super::validate_card_with_retries(
+                &retries,
+                "ses_retry_test",
+                "mcp_ask",
+                "steve_ask",
+                bad_ask(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(&format!("attempt {expected}/")),
+                "expected attempt {expected}: {err}"
+            );
+            assert!(err.contains("title_too_long"), "{err}");
+            assert!(err.contains("empty_impact"), "{err}");
+            assert!(err.contains("bare_option_label"), "{err}");
+        }
+        // Attempt MAX + 1 synthesizes a valid fallback card instead of sending raw invalid prose.
+        let fallback = super::validate_card_with_retries(
+            &retries,
+            "ses_retry_test",
+            "mcp_ask",
+            "steve_ask",
+            bad_ask(),
+        )
+        .expect("fallback card after retry exhaustion");
+        assert!(fallback.fallback_used);
+        assert!(steve_types::display_chars(&fallback.title) <= steve_types::CARD_TITLE_MAX_CHARS);
+        assert!(!fallback.impact.trim().is_empty());
+        assert!(fallback.terms.iter().any(|t| t.term == "SKILL.md"));
+        assert_eq!(
+            steve_types::validate_card(&fallback, steve_types::ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn mcp_card_validation_evicts_oldest_retry_entry_at_capacity() {
+        let mut tracker = super::CardRetryTracker::default();
+        for idx in 0..super::CARD_RETRY_TRACKER_MAX_ENTRIES {
+            assert_eq!(
+                tracker.record_failure(&format!("ses_{idx}"), "mcp_ask"),
+                Some(1)
+            );
+        }
+        assert_eq!(tracker.entries.len(), super::CARD_RETRY_TRACKER_MAX_ENTRIES);
+        // Inserting one more session evicts only the oldest entry (`ses_0`), keeping active sessions.
+        assert_eq!(tracker.record_failure("ses_overflow", "mcp_ask"), Some(1));
+        assert_eq!(tracker.entries.len(), super::CARD_RETRY_TRACKER_MAX_ENTRIES);
+        assert!(!tracker.entries.contains_key(&("ses_0".into(), "mcp_ask")));
+        assert!(tracker.entries.contains_key(&("ses_1".into(), "mcp_ask")));
+        assert!(
+            tracker
+                .entries
+                .contains_key(&("ses_overflow".into(), "mcp_ask"))
+        );
+        assert_eq!(tracker.record_failure("ses_1", "mcp_ask"), Some(2));
     }
 }
