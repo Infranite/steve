@@ -77,17 +77,32 @@ pub(crate) struct ActiveTurnSlot {
     pub(crate) cancel: CancellationToken,
     pub(crate) done: CancellationToken,
     pub(crate) dispatching: Arc<AtomicBool>,
+    pub(crate) saw_event_while_dispatching: Arc<AtomicBool>,
 }
 
 /// RAII handle clearing [`ActiveTurnSlot::dispatching`] once the turn's initial dispatch finishes,
-/// exits early, or unwinds.
+/// exits early, or unwinds. Uses `SeqCst` ordering paired with [`ScopeRuntime::defer_if_dispatching`].
 pub(crate) struct DispatchingGuard {
-    flag: Arc<AtomicBool>,
+    dispatching: Arc<AtomicBool>,
+    saw_event: Arc<AtomicBool>,
+    active: bool,
+}
+
+impl DispatchingGuard {
+    /// Clears `dispatching` with `SeqCst` ordering and returns whether an `"idle"` session event
+    /// deferred itself while dispatch was in flight.
+    pub(crate) fn finish_and_take_saw_event(mut self) -> bool {
+        self.dispatching.store(false, Ordering::SeqCst);
+        self.active = false;
+        self.saw_event.swap(false, Ordering::SeqCst)
+    }
 }
 
 impl Drop for DispatchingGuard {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
+        if self.active {
+            self.dispatching.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -211,6 +226,7 @@ impl ScopeRuntime {
         started_at_ms: i64,
     ) -> (ActiveTurnSlot, DispatchingGuard) {
         let dispatching = Arc::new(AtomicBool::new(true));
+        let saw_event = Arc::new(AtomicBool::new(false));
         let slot = ActiveTurnSlot {
             turn_id,
             generation,
@@ -218,6 +234,7 @@ impl ScopeRuntime {
             cancel: CancellationToken::new(),
             done: CancellationToken::new(),
             dispatching: dispatching.clone(),
+            saw_event_while_dispatching: saw_event.clone(),
         };
         let key = (ws.to_string(), scope_hash.to_string());
         let prev = self
@@ -229,7 +246,14 @@ impl ScopeRuntime {
             old.cancel.cancel();
             old.done.cancel();
         }
-        (slot, DispatchingGuard { flag: dispatching })
+        (
+            slot,
+            DispatchingGuard {
+                dispatching,
+                saw_event,
+                active: true,
+            },
+        )
     }
 
     pub(crate) fn release_active_turn(
@@ -300,7 +324,39 @@ impl ScopeRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
-            .is_some_and(|slot| slot.turn_id == turn_id && slot.dispatching.load(Ordering::Acquire))
+            .is_some_and(|slot| slot.turn_id == turn_id && slot.dispatching.load(Ordering::SeqCst))
+    }
+
+    /// Dekker `SeqCst` handshake paired with [`DispatchingGuard::finish_and_take_saw_event`].
+    /// Caller must hold `SettlingGuard` for `turn_id` so at most one worker updates `saw_event`.
+    /// Returns `true` when dispatch is still active and has been flagged to re-enqueue the event.
+    pub(crate) fn defer_if_dispatching(&self, ws: &str, scope_hash: &str, turn_id: &str) -> bool {
+        let pair = {
+            let key = (ws.to_string(), scope_hash.to_string());
+            self.active_turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .filter(|slot| slot.turn_id == turn_id)
+                .map(|slot| {
+                    (
+                        slot.dispatching.clone(),
+                        slot.saw_event_while_dispatching.clone(),
+                    )
+                })
+        };
+        let Some((dispatching, saw_event)) = pair else {
+            return false;
+        };
+        if !dispatching.load(Ordering::SeqCst) {
+            return false;
+        }
+        saw_event.store(true, Ordering::SeqCst);
+        if dispatching.load(Ordering::SeqCst) {
+            return true;
+        }
+        saw_event.store(false, Ordering::SeqCst);
+        false
     }
 
     pub(crate) fn is_turn_settling(&self, turn_id: &str) -> bool {

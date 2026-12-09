@@ -305,6 +305,11 @@ pub(crate) async fn handle_inbound_control(
             confirmation_text,
             ..
         } => {
+            ch.react_instant_intent_for_scope_control(
+                &cmd.message_id,
+                steve_types::ReactionIntent::Action,
+            )
+            .await;
             let out_message_id = super::queue::deliver_control_confirmation(
                 ch,
                 &cmd.ws,
