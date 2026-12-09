@@ -838,7 +838,7 @@ impl Models {
             (!c.models.is_empty()).then_some(c)
         };
         if let Some(p) = purpose_of(purpose)
-            && let Some(c) = without(self.recommended(p)).filter(|c| c.harness == choice.harness)
+            && let Some(c) = without(self.recommended(p)).filter(|c| c.harness.eq(&choice.harness))
         {
             return c;
         }
