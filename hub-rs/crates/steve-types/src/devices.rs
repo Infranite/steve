@@ -15,6 +15,13 @@ reasons! {
         UpgradeRequired = upgrade_required [Conflict] (),
         LocalNodeUpdating = local_node_updating [Unavailable] (),
         DirectoryMissing = directory_missing [NotFound] (),
+        AdminOnly = admin_only [Forbidden] (),
+        AdminNodeNotFound = admin_node_not_found [NotFound] (),
+        AdminActionNotFound = admin_action_not_found [NotFound] (),
+        AdminLocalManagedSeparately = admin_local_managed_separately [Conflict] (),
+        AdminAlreadyRevoked = admin_already_revoked [Conflict] (),
+        AdminStateConflict = admin_state_conflict [Conflict] (),
+        AdminNodesOff = admin_nodes_off [Conflict] (),
     }
     retired { }
 }
@@ -70,7 +77,7 @@ pub enum NodeProtocolOlder {
     Hub,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub enum NodeOfflineReason {
@@ -82,7 +89,7 @@ pub enum NodeOfflineReason {
     Unreachable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct NodeOffline {
     pub reason: NodeOfflineReason,
@@ -299,6 +306,77 @@ pub struct NodeHarnessSetupView {
     pub error: Option<String>,
 }
 
+/// Deterministic takeover state of one harness on one Node.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum HarnessTakeoverState {
+    Managed,
+    #[default]
+    Standby,
+    Unmanaged,
+    Disabled,
+}
+
+/// Stored per-Node override controlling whether a harness may run work on that Node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum HarnessOverrideState {
+    Enabled,
+    Disabled,
+}
+
+impl HarnessOverrideState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "enabled" => Some(Self::Enabled),
+            "disabled" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+}
+
+/// Requested per-Node takeover override transition (`"enabled" | "disabled" | "auto"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum HarnessOverrideAction {
+    Enabled,
+    Disabled,
+    Auto,
+}
+
+impl HarnessOverrideAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Summary of one Bot using a harness on a Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HarnessServingBot {
+    pub bot_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub follows_default: bool,
+}
+
 /// Read-only HTTP view of one harness observed on a single Node (`GET /api/node-harnesses`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -327,6 +405,21 @@ pub struct NodeHarnessView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub capabilities: Option<AdapterCapabilities>,
+    #[serde(default)]
+    pub takeover: HarnessTakeoverState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub serving_bots: Vec<HarnessServingBot>,
+    #[serde(default)]
+    pub sessions_30d: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub manual_login_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub disabled_undo_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub override_state: Option<HarnessOverrideState>,
 }
 
 /// Read-only HTTP view of one Node's harness probe report.
@@ -655,10 +748,9 @@ impl LocalServicePid {
 }
 
 /// Whether an observed local Node build `(version, commit)` matches the target Hub build
-/// `(target_version, target_commit)`. Mirrors remote-Node `upgrade_build_matches`: when
-/// `target_commit` is absent or blank (a development build without compiled-in release identity),
-/// falls back to version-only matching; when `target_commit` is non-empty, an absent or blank
-/// observed `commit` (for example a legacy two-line `service.pid`) fails closed (`false`).
+/// `(target_version, target_commit)`. When `target_commit` is absent or blank (a development Hub
+/// without compiled-in release identity), only the version is compared; otherwise an absent or blank
+/// observed `commit` (a two-line `service.pid` from a development Node) fails closed (`false`).
 pub fn local_build_matches(
     version: Option<&str>,
     commit: Option<&str>,
@@ -674,7 +766,7 @@ pub fn local_build_matches(
     commit.map(str::trim).filter(|c| !c.is_empty()) == Some(target_commit)
 }
 
-/// Status of the colocated local service Node while draining and waiting to replace an older build.
+/// Status of the colocated local service Node while draining and waiting to be replaced by the Hub's build.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LocalNodeUpdating {
@@ -931,15 +1023,28 @@ pub enum HarnessAutoUpgradeMode {
     Off,
 }
 
-/// Hub-owned automatic harness upgrade settings for one Node (owner-only, default off).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+/// Hub-owned automatic harness upgrade settings for one Node (defaults on for managed tools).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct HarnessAutoUpgradePolicy {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enabled: bool,
     /// Harness id -> explicit override; absent inherits `enabled`.
     #[serde(default)]
     pub harnesses: std::collections::BTreeMap<String, bool>,
+}
+
+impl Default for HarnessAutoUpgradePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            harnesses: std::collections::BTreeMap::new(),
+        }
+    }
 }
 
 impl HarnessAutoUpgradePolicy {
@@ -1175,6 +1280,10 @@ pub struct HarnessUpdatesResponse {
     pub retryable_unknown: Vec<String>,
     #[serde(default)]
     pub auto_upgrade: HarnessAutoUpgradePolicy,
+    /// Harness id -> component id -> target version whose background auto-upgrade failed
+    /// (suppresses repeating the same failed target version automatically).
+    #[serde(default)]
+    pub auto_failed: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     pub error: Option<String>,
     pub code: Option<String>,
 }
@@ -1184,6 +1293,182 @@ pub struct HarnessUpdatesResponse {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct UpgradeHarnessResponse {
     pub receipt: HarnessUpgradeReceipt,
+}
+
+/// Request body for `PUT /api/node-harnesses/{id}/{harness}/state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SetNodeHarnessState {
+    pub state: HarnessOverrideAction,
+}
+
+/// Typed dispatch eligibility reason for one Bot against a Node (`GET /api/nodes/{id}/dispatch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodeBotEligibilityReason {
+    Ok,
+    Paused,
+    NeedsRepo,
+    TagMismatch,
+    SignIn,
+    ModelUnavailable,
+    HarnessUnavailable,
+    NodeOffline,
+    Permission,
+    Unavailable,
+}
+
+/// Typed next-step action for an operator viewing Bot eligibility on a Node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodeBotEligibilityAction {
+    None,
+    ResumeNode,
+    LinkRepo,
+    EditTags,
+    FixHarness,
+}
+
+/// Dispatch eligibility of one Bot against a single Node (`GET /api/nodes/{id}/dispatch`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeBotEligibility {
+    pub bot_id: String,
+    pub name: String,
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub follows_default: bool,
+    pub eligible: bool,
+    pub reason_code: NodeBotEligibilityReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reason_detail: Option<String>,
+    pub bound: bool,
+    pub can_toggle_bind: bool,
+    pub action_kind: NodeBotEligibilityAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub action_target: Option<String>,
+}
+
+/// Response body for `GET /api/nodes/{id}/dispatch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeDispatchEligibilityView {
+    pub node_id: String,
+    pub bots: Vec<NodeBotEligibility>,
+}
+
+/// Request body for `PUT /api/nodes/{id}/bots/{bot_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SetNodeBotBinding {
+    pub bound: bool,
+}
+
+/// Category of an entry in `node_maintenance_log` (`GET /api/nodes/maintenance-log`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum MaintenanceLogCategory {
+    Node,
+    Upgrade,
+    Harness,
+    Dispatch,
+    #[serde(other)]
+    Unknown,
+}
+
+impl MaintenanceLogCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Upgrade => "upgrade",
+            Self::Harness => "harness",
+            Self::Dispatch => "dispatch",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "node" => Self::Node,
+            "upgrade" => Self::Upgrade,
+            "harness" => Self::Harness,
+            "dispatch" => Self::Dispatch,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Outcome of an entry in `node_maintenance_log` (`GET /api/nodes/maintenance-log`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum MaintenanceLogOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+    Recorded,
+    #[serde(other)]
+    Unknown,
+}
+
+impl MaintenanceLogOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Recorded => "recorded",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "succeeded" => Self::Succeeded,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            "recorded" => Self::Recorded,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// One maintenance/automation audit record displayed in the Node/Device activity timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeMaintenanceLogEntry {
+    pub id: i64,
+    pub at: i64,
+    pub node_id: String,
+    pub node_name: String,
+    pub actor: String,
+    pub category: MaintenanceLogCategory,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub target: Option<String>,
+    pub outcome: MaintenanceLogOutcome,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub detail: Option<String>,
+}
+
+/// Response body for `GET /api/nodes/maintenance-log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeMaintenanceLogResponse {
+    pub entries: Vec<NodeMaintenanceLogEntry>,
 }
 
 /// Filename of a Node's owner-controlled execution policy ceiling inside `$STEVE_HOME`.
@@ -1625,6 +1910,390 @@ pub enum LocalPolicyRpcResponse {
     },
 }
 
+/// Requester sentinel stored in `node_upgrades.requested_by` when auto-upgrade initiates a run.
+pub const NODE_UPGRADE_REQUESTER_HUB: &str = "hub";
+
+/// Lower bound for per-Node Hub-enforced upgrade download pacing (`64 KiB/s`): bounds total
+/// archive transfer duration so even a large (~93 MB) release finishes within ~25 minutes instead
+/// of stalling for hours when throttling is configured.
+pub const NODE_UPGRADE_RATE_LIMIT_MIN_BPS: i64 = 64 * 1024;
+
+/// Upper bound for per-Node Hub-enforced upgrade download pacing (`1 GiB/s`): bounds virtual-clock
+/// pacing arithmetic while covering full LAN throughput before disabling throttling (`None`).
+pub const NODE_UPGRADE_RATE_LIMIT_MAX_BPS: i64 = 1024 * 1024 * 1024;
+
+/// Maximum non-abandoned attempts per `(node_id, version, commit_sha)` (including the initial run
+/// and manual retries; under `auto`, at most two automatic retries follow the first failure).
+pub const NODE_UPGRADE_AUTO_RETRY_MAX_ATTEMPTS: usize = 3;
+
+/// Delivery channel carrying an upgrade archive to a Node during `staging`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodeUpgradeTransferPath {
+    Link,
+    Http,
+    #[serde(other)]
+    Unknown,
+}
+
+impl NodeUpgradeTransferPath {
+    pub fn metric_label(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::Http => "http",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::Http => "HTTP",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Upgrade step where the operation stopped, matching the 5-step progress bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodeUpgradeStep {
+    Preparing,
+    Staging,
+    Draining,
+    Switching,
+    Linking,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Typed failure reason emitted by either the Hub or the paired Node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodeUpgradeFailureCode {
+    PrepareFailed,
+    StageRefused,
+    StageStall,
+    UnpackTimeout,
+    DownloadStall,
+    DownloadFailed,
+    ClockSkew,
+    AuthRefused,
+    StageConflict,
+    RedirectRefused,
+    LocalStorage,
+    ChecksumMismatch,
+    SizeMismatch,
+    UnpackFailed,
+    DrainTimeout,
+    SwitchRefused,
+    SwitchUnknown,
+    RolledBack,
+    RollbackFailedHealth,
+    HubRestarted,
+    HubRestartedUnknown,
+    NodeFailed,
+    #[serde(other)]
+    Unknown,
+}
+
+impl NodeUpgradeFailureCode {
+    pub fn metric_label(self) -> &'static str {
+        match self {
+            Self::PrepareFailed => "prepare_failed",
+            Self::StageRefused => "stage_refused",
+            Self::StageStall => "stage_stall",
+            Self::UnpackTimeout => "unpack_timeout",
+            Self::DownloadStall => "download_stall",
+            Self::DownloadFailed => "download_failed",
+            Self::ClockSkew => "clock_skew",
+            Self::AuthRefused => "auth_refused",
+            Self::StageConflict => "stage_conflict",
+            Self::RedirectRefused => "redirect_refused",
+            Self::LocalStorage => "local_storage",
+            Self::ChecksumMismatch => "checksum_mismatch",
+            Self::SizeMismatch => "size_mismatch",
+            Self::UnpackFailed => "unpack_failed",
+            Self::DrainTimeout => "drain_timeout",
+            Self::SwitchRefused => "switch_refused",
+            Self::SwitchUnknown => "switch_unknown",
+            Self::RolledBack => "rolled_back",
+            Self::RollbackFailedHealth => "rollback_failed_health",
+            Self::HubRestarted => "hub_restarted",
+            Self::HubRestartedUnknown => "hub_restarted_unknown",
+            Self::NodeFailed => "node_failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Last transient failure kind observed while retrying an HTTP upgrade download before giving up
+/// with [`NodeUpgradeFailureCode::DownloadStall`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodeUpgradeTransientError {
+    TunnelFailed,
+    TlsError,
+    ConnectFailed,
+    ReadTimeout,
+    RateLimited,
+    ServerError,
+    StreamInterrupted,
+    /// Decodes unrecognized future values as `Unknown` when read by an older reader.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Machine-readable upgrade failure details stored cleanly in `node_upgrades.failure` and
+/// optionally reported by ordinary-mode Nodes, rendered into localized UI copy without string parsing.
+///
+/// Persisted JSON contract: any additive field MUST carry `#[serde(default)]`, and renaming,
+/// removing, or narrowing existing fields requires a database migration so existing rows continue
+/// decoding strictly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeUpgradeFailure {
+    pub step: NodeUpgradeStep,
+    pub code: NodeUpgradeFailureCode,
+    /// True only when the Node had already switched to the candidate release and rolled back.
+    pub switched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub path: Option<NodeUpgradeTransferPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub done: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub duration_ms: Option<u64>,
+    /// Signed clock difference (`hub_ms - local_ms`) in milliseconds when `code` is `ClockSkew`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub skew_ms: Option<i64>,
+    /// Last transient error kind observed before giving up with `DownloadStall`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub transient_error: Option<NodeUpgradeTransientError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub running_turns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub actual_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub detail: Option<String>,
+}
+
+impl NodeUpgradeFailure {
+    pub fn new(step: NodeUpgradeStep, code: NodeUpgradeFailureCode, switched: bool) -> Self {
+        Self {
+            step,
+            code,
+            switched,
+            path: None,
+            done: None,
+            total: None,
+            offset: None,
+            duration_ms: None,
+            skew_ms: None,
+            transient_error: None,
+            running_turns: None,
+            expected_sha256: None,
+            actual_sha256: None,
+            detail: None,
+        }
+    }
+
+    /// Whether a failed upgrade stopped during `staging` due to a transfer interruption eligible
+    /// for automatic retry under the `auto` policy.
+    pub fn is_auto_retryable_transfer_failure(&self) -> bool {
+        if self.switched || self.step != NodeUpgradeStep::Staging {
+            return false;
+        }
+        match self.code {
+            NodeUpgradeFailureCode::StageStall => true,
+            NodeUpgradeFailureCode::DownloadStall => match self.transient_error {
+                None
+                | Some(
+                    NodeUpgradeTransientError::TunnelFailed
+                    | NodeUpgradeTransientError::ConnectFailed
+                    | NodeUpgradeTransientError::ReadTimeout
+                    | NodeUpgradeTransientError::RateLimited
+                    | NodeUpgradeTransientError::ServerError
+                    | NodeUpgradeTransientError::StreamInterrupted,
+                ) => true,
+                Some(NodeUpgradeTransientError::TlsError | NodeUpgradeTransientError::Unknown) => {
+                    false
+                }
+            },
+            NodeUpgradeFailureCode::PrepareFailed
+            | NodeUpgradeFailureCode::StageRefused
+            | NodeUpgradeFailureCode::UnpackTimeout
+            | NodeUpgradeFailureCode::DownloadFailed
+            | NodeUpgradeFailureCode::ClockSkew
+            | NodeUpgradeFailureCode::AuthRefused
+            | NodeUpgradeFailureCode::StageConflict
+            | NodeUpgradeFailureCode::RedirectRefused
+            | NodeUpgradeFailureCode::LocalStorage
+            | NodeUpgradeFailureCode::ChecksumMismatch
+            | NodeUpgradeFailureCode::SizeMismatch
+            | NodeUpgradeFailureCode::UnpackFailed
+            | NodeUpgradeFailureCode::DrainTimeout
+            | NodeUpgradeFailureCode::SwitchRefused
+            | NodeUpgradeFailureCode::SwitchUnknown
+            | NodeUpgradeFailureCode::RolledBack
+            | NodeUpgradeFailureCode::RollbackFailedHealth
+            | NodeUpgradeFailureCode::HubRestarted
+            | NodeUpgradeFailureCode::HubRestartedUnknown
+            | NodeUpgradeFailureCode::NodeFailed
+            | NodeUpgradeFailureCode::Unknown => false,
+        }
+    }
+}
+
+/// Lifecycle action accepted by `POST /api/admin/nodes/{id}/{action}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum AdminNodeAction {
+    Pause,
+    Resume,
+    Revoke,
+}
+
+impl AdminNodeAction {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pause" => Some(Self::Pause),
+            "resume" => Some(Self::Resume),
+            "revoke" => Some(Self::Revoke),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Revoke => "revoke",
+        }
+    }
+
+    pub const fn audit_action(self) -> &'static str {
+        match self {
+            Self::Pause => "node.pause",
+            Self::Resume => "node.resume",
+            Self::Revoke => "node.revoke",
+        }
+    }
+}
+
+/// Lifecycle state reported on [`AdminNodeView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum AdminNodeLifecycle {
+    Pending,
+    Active,
+    Paused,
+    Revoked,
+}
+
+impl AdminNodeLifecycle {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "active" => Some(Self::Active),
+            "paused" => Some(Self::Paused),
+            "revoked" => Some(Self::Revoked),
+            _ => None,
+        }
+    }
+}
+
+/// Ownership classification displayed in the Hub admin Nodes table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum AdminNodeOwnerKind {
+    Hub,
+    User,
+}
+
+/// Why a Node listed in [`AdminNodeView`] is currently paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum AdminNodePauseReason {
+    Manual,
+    TakeoverSuspected,
+}
+
+/// Read-only HTTP view of one Node in the Hub admin inventory (`GET /api/admin/nodes`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AdminNodeView {
+    pub node_id: String,
+    pub name: String,
+    pub local: bool,
+    pub owner_kind: AdminNodeOwnerKind,
+    pub owner: String,
+    pub owner_name: Option<String>,
+    pub owner_is_hub_admin: bool,
+    pub is_mine: bool,
+    pub state: AdminNodeLifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub pause_reason: Option<AdminNodePauseReason>,
+    pub linked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub offline: Option<NodeOffline>,
+    pub node_version: Option<String>,
+    pub version_behind: bool,
+    pub last_seen: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub revoked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub revoked_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub revoked_by_name: Option<String>,
+    pub max_sessions: i64,
+    pub running: i64,
+    pub waiting: i64,
+    pub created: i64,
+}
+
+/// Response body of `GET /api/admin/nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AdminNodesResponse {
+    pub nodes: Vec<AdminNodeView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub off: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub hub_version: Option<String>,
+}
+
 #[cfg(test)]
 mod login_shell_path_tests {
     use super::*;
@@ -1850,5 +2519,176 @@ mod login_shell_path_tests {
         assert_eq!(wire.max_permissions, NodePolicyPermission::Auto);
         assert!(wire.full_network);
         assert!(!wire.jobs);
+    }
+
+    #[test]
+    fn node_upgrade_failure_round_trips_and_decodes_unknown_enums() {
+        let mut f = NodeUpgradeFailure::new(
+            NodeUpgradeStep::Staging,
+            NodeUpgradeFailureCode::StageStall,
+            false,
+        );
+        f.path = Some(NodeUpgradeTransferPath::Http);
+        f.done = Some(43_201_331);
+        f.total = Some(97_517_568);
+        f.duration_ms = Some(600_000);
+        let pinned = r#"{"step":"staging","code":"stage_stall","switched":false,"path":"http","done":43201331,"total":97517568,"duration_ms":600000}"#;
+        let raw = serde_json::to_string(&f).unwrap();
+        assert_eq!(raw, pinned);
+        assert_eq!(
+            serde_json::from_str::<NodeUpgradeFailure>(pinned).unwrap(),
+            f
+        );
+
+        let minimal_pinned = r#"{"step":"draining","code":"drain_timeout","switched":false}"#;
+        assert_eq!(
+            serde_json::from_str::<NodeUpgradeFailure>(minimal_pinned).unwrap(),
+            NodeUpgradeFailure::new(
+                NodeUpgradeStep::Draining,
+                NodeUpgradeFailureCode::DrainTimeout,
+                false
+            )
+        );
+
+        let unrecognized_values: NodeUpgradeFailure = serde_json::from_str(
+            r#"{"step":"future_step","code":"future_code","switched":false,"path":"future_path","transient_error":"future_transient","extra_hint":"ignored"}"#,
+        )
+        .expect("future enum variants and extra fields must decode as Unknown");
+        assert_eq!(unrecognized_values.step, NodeUpgradeStep::Unknown);
+        assert_eq!(unrecognized_values.code, NodeUpgradeFailureCode::Unknown);
+        assert_eq!(
+            unrecognized_values.path,
+            Some(NodeUpgradeTransferPath::Unknown)
+        );
+        assert_eq!(
+            unrecognized_values.transient_error,
+            Some(NodeUpgradeTransientError::Unknown)
+        );
+        assert!(!unrecognized_values.switched);
+
+        let mut skew = NodeUpgradeFailure::new(
+            NodeUpgradeStep::Staging,
+            NodeUpgradeFailureCode::ClockSkew,
+            false,
+        );
+        skew.path = Some(NodeUpgradeTransferPath::Http);
+        skew.skew_ms = Some(-420_000);
+        let skew_raw = serde_json::to_string(&skew).unwrap();
+        assert_eq!(
+            serde_json::from_str::<NodeUpgradeFailure>(&skew_raw).unwrap(),
+            skew
+        );
+        assert_eq!(
+            NodeUpgradeFailureCode::ClockSkew.metric_label(),
+            "clock_skew"
+        );
+        assert_eq!(
+            NodeUpgradeFailureCode::AuthRefused.metric_label(),
+            "auth_refused"
+        );
+        assert_eq!(
+            NodeUpgradeFailureCode::StageConflict.metric_label(),
+            "stage_conflict"
+        );
+        assert_eq!(
+            NodeUpgradeFailureCode::RedirectRefused.metric_label(),
+            "redirect_refused"
+        );
+        assert_eq!(
+            NodeUpgradeFailureCode::LocalStorage.metric_label(),
+            "local_storage"
+        );
+    }
+
+    #[test]
+    fn auto_retryable_transfer_failure_classification_is_exhaustive() {
+        assert_eq!(NODE_UPGRADE_RATE_LIMIT_MIN_BPS, 64 * 1024);
+        assert_eq!(NODE_UPGRADE_RATE_LIMIT_MAX_BPS, 1024 * 1024 * 1024);
+        assert_eq!(NODE_UPGRADE_AUTO_RETRY_MAX_ATTEMPTS, 3);
+
+        let all_codes = [
+            NodeUpgradeFailureCode::PrepareFailed,
+            NodeUpgradeFailureCode::StageRefused,
+            NodeUpgradeFailureCode::StageStall,
+            NodeUpgradeFailureCode::UnpackTimeout,
+            NodeUpgradeFailureCode::DownloadStall,
+            NodeUpgradeFailureCode::DownloadFailed,
+            NodeUpgradeFailureCode::ClockSkew,
+            NodeUpgradeFailureCode::AuthRefused,
+            NodeUpgradeFailureCode::StageConflict,
+            NodeUpgradeFailureCode::RedirectRefused,
+            NodeUpgradeFailureCode::LocalStorage,
+            NodeUpgradeFailureCode::ChecksumMismatch,
+            NodeUpgradeFailureCode::SizeMismatch,
+            NodeUpgradeFailureCode::UnpackFailed,
+            NodeUpgradeFailureCode::DrainTimeout,
+            NodeUpgradeFailureCode::SwitchRefused,
+            NodeUpgradeFailureCode::SwitchUnknown,
+            NodeUpgradeFailureCode::RolledBack,
+            NodeUpgradeFailureCode::RollbackFailedHealth,
+            NodeUpgradeFailureCode::HubRestarted,
+            NodeUpgradeFailureCode::HubRestartedUnknown,
+            NodeUpgradeFailureCode::NodeFailed,
+            NodeUpgradeFailureCode::Unknown,
+        ];
+        for code in all_codes {
+            let failure = NodeUpgradeFailure::new(NodeUpgradeStep::Staging, code, false);
+            let expected = matches!(
+                code,
+                NodeUpgradeFailureCode::StageStall | NodeUpgradeFailureCode::DownloadStall
+            );
+            assert_eq!(
+                failure.is_auto_retryable_transfer_failure(),
+                expected,
+                "unexpected classification for {code:?}"
+            );
+        }
+
+        let transient_cases = [
+            (None, true),
+            (Some(NodeUpgradeTransientError::TunnelFailed), true),
+            (Some(NodeUpgradeTransientError::ConnectFailed), true),
+            (Some(NodeUpgradeTransientError::ReadTimeout), true),
+            (Some(NodeUpgradeTransientError::RateLimited), true),
+            (Some(NodeUpgradeTransientError::ServerError), true),
+            (Some(NodeUpgradeTransientError::StreamInterrupted), true),
+            (Some(NodeUpgradeTransientError::TlsError), false),
+            (Some(NodeUpgradeTransientError::Unknown), false),
+        ];
+        for (transient, expected) in transient_cases {
+            let mut f = NodeUpgradeFailure::new(
+                NodeUpgradeStep::Staging,
+                NodeUpgradeFailureCode::DownloadStall,
+                false,
+            );
+            f.transient_error = transient;
+            assert_eq!(
+                f.is_auto_retryable_transfer_failure(),
+                expected,
+                "unexpected classification for transient {transient:?}"
+            );
+        }
+
+        let switched = NodeUpgradeFailure::new(
+            NodeUpgradeStep::Staging,
+            NodeUpgradeFailureCode::StageStall,
+            true,
+        );
+        assert!(!switched.is_auto_retryable_transfer_failure());
+
+        for non_staging_step in [
+            NodeUpgradeStep::Preparing,
+            NodeUpgradeStep::Draining,
+            NodeUpgradeStep::Switching,
+            NodeUpgradeStep::Linking,
+            NodeUpgradeStep::Unknown,
+        ] {
+            let f = NodeUpgradeFailure::new(
+                non_staging_step,
+                NodeUpgradeFailureCode::StageStall,
+                false,
+            );
+            assert!(!f.is_auto_retryable_transfer_failure());
+        }
     }
 }

@@ -34,6 +34,9 @@ pub(super) async fn execute_node(
         dry_run: run.dry_run,
         sender: sender.clone(),
         effects: Default::default(),
+        pending_links: Vec::new(),
+        source_ref_override: None,
+        path_override: None,
     };
     let step = choose_step(kind.as_ref(), &mut rcx, &run, &input, effectful, resume).await?;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;

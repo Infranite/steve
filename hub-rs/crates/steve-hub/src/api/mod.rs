@@ -21,8 +21,9 @@ mod node_env;
 mod node_harnesses;
 pub(crate) mod node_tags;
 pub(crate) mod outputs;
+mod profile;
 mod project_setup;
-mod projects;
+pub(crate) mod projects;
 mod sessions;
 pub mod slim;
 pub mod stats;
@@ -91,6 +92,27 @@ pub struct Inner {
     pub projection: Option<Arc<crate::projection::Projection>>,
     /// Unified deterministic health watch & silent-failure alert engine (B-24).
     pub health_watch: Option<Arc<crate::health_watch::HealthWatch>>,
+}
+
+pub fn is_hub_admin_role(role: Option<&str>) -> bool {
+    steve_store::is_hub_admin_role(role)
+}
+
+pub fn is_hub_admin(c: &Ctx) -> bool {
+    is_hub_admin_role(c.user.get("role").and_then(serde_json::Value::as_str))
+}
+
+pub fn is_hub_admin_in_db(r: &mut impl steve_store::Read, user: &str) -> steve_store::Result<bool> {
+    steve_store::UserRows(r).is_hub_admin(user)
+}
+
+pub async fn is_hub_admin_async(store: &steve_store::Store, user: &str) -> bool {
+    let store = store.clone();
+    let user = user.to_string();
+    matches!(
+        tokio::task::spawn_blocking(move || store.read(|r| is_hub_admin_in_db(r, &user))).await,
+        Ok(Ok(true))
+    )
 }
 
 fn runtime_routes(inner: &Inner) -> crate::projection::RuntimeRoutes {
@@ -644,6 +666,7 @@ pub fn router(st: AppState, modules: Router) -> Router {
         node_env::routes,
         files::routes,
         avatar::routes,
+        profile::routes,
         items::routes,
         diagnostics::routes,
         outputs::routes,
@@ -768,6 +791,7 @@ pub(crate) enum Noun {
     File,
     Project,
     Bot,
+    Skill,
 }
 
 impl Noun {
@@ -781,6 +805,7 @@ impl Noun {
             Noun::File => steve_i18n::t!("hub.not_found.file"),
             Noun::Project => steve_i18n::t!("hub.not_found.project"),
             Noun::Bot => steve_i18n::t!("hub.not_found.bot"),
+            Noun::Skill => steve_i18n::t!("hub.not_found.skill"),
         }
     }
 }
@@ -799,6 +824,15 @@ pub(crate) fn own_bot(r: &StoreBackend, id: &str, ws: &str) -> BResult<()> {
         Ok(())
     } else {
         Err(BackendError::not_found(Noun::Bot.missing()))
+    }
+}
+
+/// `ownSkill(id)`: the skill must exist in the current workspace.
+pub(crate) fn own_skill(r: &StoreBackend, id: &str, ws: &str) -> BResult<()> {
+    if r.skill_in_workspace(id, ws)? {
+        Ok(())
+    } else {
+        Err(BackendError::not_found(Noun::Skill.missing()))
     }
 }
 

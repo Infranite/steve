@@ -1,12 +1,14 @@
 import {
   ActivityIcon, ArchiveIcon, BotIcon, BrainIcon, BugIcon, CalendarClockIcon, CalendarDaysIcon,
   CalendarSearchIcon, CircleCheckIcon, ClipboardListIcon, ContactRoundIcon, CpuIcon, DownloadIcon,
-  FileCheckIcon, GitBranchIcon, GitForkIcon, GitPullRequestIcon, HistoryIcon, KeyRoundIcon, LibraryIcon,
+  FileCheckIcon, GitBranchIcon, GitForkIcon, GitMergeIcon, GitPullRequestIcon, HistoryIcon, KeyRoundIcon, LibraryIcon,
   LightbulbIcon, ListChecksIcon, ListPlusIcon, ListTodoIcon, MailIcon, MessageCircleQuestionIcon,
-  MessagesSquareIcon, MonitorIcon, NotebookPenIcon, PackageCheckIcon, PenLineIcon,
+  MessagesSquareIcon, MonitorIcon, NotebookPenIcon, PackageCheckIcon, PackagePlusIcon, PenLineIcon,
   RocketIcon, SearchIcon, SendIcon, ShieldCheckIcon, UserRoundIcon, WorkflowIcon, WrenchIcon,
   type LucideIcon,
 } from "lucide-react"
+
+import { stripStevePrefix } from "./data/steve-tool-display"
 
 /* One visual vocabulary for built-in tools in session cards, conversation steps and capability lists. */
 const ICONS: Record<string, LucideIcon> = {
@@ -29,6 +31,7 @@ const ICONS: Record<string, LucideIcon> = {
   steve_debug: BugIcon,
   steve_upgrade: DownloadIcon,
   steve_devices: MonitorIcon,
+  steve_project_bind_propose: MonitorIcon,
   steve_reply_source: HistoryIcon,
   steve_event_get: HistoryIcon,
   steve_im_read: MessagesSquareIcon,
@@ -49,7 +52,9 @@ const ICONS: Record<string, LucideIcon> = {
   steve_github_read: GitBranchIcon,
   steve_github_comment: MessagesSquareIcon,
   steve_github_open_pr: GitPullRequestIcon,
+  steve_github_merge_pr: GitMergeIcon,
   steve_github_open_issue: BugIcon,
+  steve_plugin_install: PackagePlusIcon,
   steve_mail_read: MailIcon,
   steve_mail_draft: PenLineIcon,
   steve_mail_send: SendIcon,
@@ -74,8 +79,8 @@ const ICONS: Record<string, LucideIcon> = {
   steve_onboard_done: CircleCheckIcon,
 }
 
-/** MCP server prefixes (including legacy `mcp__steve__*` stored records) are transport details; unknown names keep the caller's neutral fallback. */
+/** MCP server prefixes (including legacy `mcp__steve__*` and `mcp_steve_*` stored records) are transport details; unknown names keep the caller's neutral fallback. */
 export function steveToolIcon(name: string): LucideIcon | undefined {
-  const short = name.replace(/^mcp__.+?__/, "")
+  const short = stripStevePrefix(name)
   return Object.hasOwn(ICONS, short) ? ICONS[short] : undefined
 }

@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::Router;
-use serde_json::Value;
 use steve_core::{Core, ItemAction};
 use steve_modules::Modules;
 use steve_store::Store;
@@ -99,7 +98,9 @@ impl steve_flow::Core for FlowCore {
                     node: None,
                     node_tags: req.node_tag.into_iter().collect(),
                     required_specialties: vec![],
+                    excluded_bots: vec![],
                     project: req.project.map(Some),
+                    branch: req.branch,
                     source: Some(req.source),
                     parent: None,
                     tag_ids: req.tag_ids,
@@ -107,25 +108,62 @@ impl steve_flow::Core for FlowCore {
                     propose: req.propose,
                     proposal_prompt: req.proposal_prompt,
                     proposal_draft: req.proposal_draft,
+                    accept_auto: req.accept_auto,
                     opening: None,
                     files: vec![],
                     actor: Some("steve".into()),
                     requester: req.requester,
-                    ..Default::default()
+                    placement_reason: None,
+                    placement_why: None,
+                    title_fallback: false,
+                    origin: steve_core::CoreItemOrigin::Requested(req.requested_by),
                 })
                 .map_err(|e| e.to_string())?;
-            if req.accept_auto {
-                let p = steve_store::ItemPatch {
-                    accept_mode: Some(Some("auto".into())),
-                    ..Default::default()
-                };
-                c.store()
-                    .store()
-                    .items()
-                    .patch(&item.id, &p)
-                    .map_err(|e| e.to_string())?;
-            }
             Ok(item.id)
+        })
+        .await
+    }
+    async fn submit_item_candidate(
+        &self,
+        req: steve_flow::ports::ItemCandidateRequest,
+    ) -> Result<steve_types::IntakeOutcome, String> {
+        let c = self.core.clone();
+        blocking(move || {
+            c.submit_item_candidate(steve_core::ItemCandidate {
+                ws: req.ws,
+                title: req.title,
+                goal: req.goal,
+                bot: req.bot,
+                node: None,
+                node_tags: req.node_tag.into_iter().collect(),
+                required_specialties: vec![],
+                excluded_bots: vec![],
+                project: req.project.map(Some),
+                tag_ids: req.tag_ids,
+                deps: vec![],
+                source: req.source,
+                accept_auto: req.accept_auto,
+                opening: None,
+                files: vec![],
+                requester: None,
+                placement_reason: None,
+                placement_why: None,
+                title_fallback: req.title_fallback,
+                path: req.path,
+                source_ref: req.source_ref,
+                source_label: req.source_label,
+                sender_name: req.sender_name,
+                space_id: req.space_id,
+                summary: req.summary,
+                link_host: req.link_host,
+                sample: req.sample,
+                fold_key_override: req.fold_key_override,
+                ci_failure: req.ci_failure,
+                links: req.links,
+                tier_decide: req.tier_decide,
+                chat_origin: None,
+            })
+            .map_err(|e| e.to_string())
         })
         .await
     }
@@ -147,23 +185,43 @@ impl steve_flow::Core for FlowCore {
         })
         .await
     }
-    async fn post_steve_message(&self, ws: &str, text: &str, meta: Value) -> Result<(), String> {
-        let (s, ws, text) = (
-            self.core.store().store().clone(),
-            ws.to_string(),
-            text.to_string(),
-        );
-        blocking(move || {
-            s.messages()
-                .add(&ws, "steve", &text, None, &meta, "steve")
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        })
-        .await
-    }
     async fn digest_text(&self, ws: &str) -> Result<String, String> {
         let (c, ws) = (self.core.clone(), ws.to_string());
         blocking(move || c.digest_text(&ws).map_err(|e| e.to_string())).await
+    }
+    async fn create_digest_batch(
+        &self,
+        req: steve_flow::DigestBatchRequest,
+    ) -> Result<steve_flow::DigestBatchCreated, String> {
+        let c = self.core.clone();
+        blocking(move || {
+            let created = c
+                .create_digest_batch(steve_core::DigestBatchCreateRequest {
+                    ws: req.ws,
+                    flow_id: req.flow_id,
+                    flow_run_id: req.flow_run_id,
+                    schedule_name: req.schedule_name,
+                    local_day: req.local_day,
+                    mm_dd: req.mm_dd,
+                    what: req.what,
+                    planned: req.planned,
+                    last: req.last,
+                    bot: req.bot,
+                    project: req.project,
+                    tag_ids: req.tag_ids,
+                    requester: req.requester,
+                    propose: req.propose,
+                    accept_auto: req.accept_auto,
+                    now: req.now,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(steve_flow::DigestBatchCreated {
+                parent_item_id: created.parent_item_id,
+                child_item_id: created.child_item_id,
+                batch_no: created.batch_no,
+            })
+        })
+        .await
     }
     /// `item.link` (S2): the text goes to the item like a user supplement (`auto`: steer a running
     /// turn, else a new one).
@@ -233,6 +291,78 @@ impl steve_flow::Core for FlowCore {
         })
         .await
         .map_err(|e| steve_flow::SupplementError::Other(e.to_string()))?
+    }
+    async fn item_info(
+        &self,
+        ws: &str,
+        item_id: &str,
+    ) -> Result<Option<steve_flow::ItemSummary>, String> {
+        let (store, ws, id) = (
+            self.core.store().store().clone(),
+            ws.to_string(),
+            item_id.to_string(),
+        );
+        blocking(move || {
+            let Some(item) = store.items().get(&id).map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            if item.workspace_id != ws {
+                return Ok(None);
+            }
+            let payload = store
+                .read(|r| steve_store::item_delivery::payload(r, &id))
+                .map_err(|e| e.to_string())?;
+            let decision_summary = if payload.is_none() {
+                store
+                    .read(|r| steve_store::decision_repo::delivery_summary(r, &id))
+                    .map_err(|e| e.to_string())?
+            } else {
+                None
+            };
+            let latest_session_harness = store
+                .sessions()
+                .of_item(&id)
+                .ok()
+                .and_then(|v| v.into_iter().last())
+                .map(|s| s.harness);
+            Ok(Some(steve_flow::ItemSummary {
+                id: item.id,
+                workspace_id: item.workspace_id,
+                title: item.title,
+                phase: item.phase.as_str().into(),
+                outcome: item.outcome,
+                bot_id: item.bot_id,
+                project_id: item.project_id,
+                branch: item.branch,
+                source_kind: item.source.1,
+                latest_session_harness,
+                delivery_summary: payload
+                    .as_ref()
+                    .map(|p| p.summary.clone())
+                    .or(decision_summary),
+                delivery_result: payload.and_then(|p| p.result),
+            }))
+        })
+        .await
+    }
+    async fn open_escalation_decision(
+        &self,
+        req: steve_flow::EscalationDecisionRequest,
+    ) -> Result<String, String> {
+        let c = self.core.clone();
+        blocking(move || {
+            c.open_flow_escalation_decision(
+                &req.ws,
+                &req.subject_type,
+                &req.subject_id,
+                req.item_id.as_deref(),
+                &req.question,
+                &req.draft,
+                req.options,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
     }
 }
 
@@ -385,7 +515,17 @@ mod tests {
                     title: "Ended PR item".into(),
                     goal: "Already finished".into(),
                     bot_id: "steve".into(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![],
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .expect("create item")
@@ -431,7 +571,17 @@ mod tests {
                     title: "Cancelling PR item".into(),
                     goal: "Stopping".into(),
                     bot_id: "steve".into(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![],
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .expect("create closing item")

@@ -1238,8 +1238,8 @@ fn multi_hop_legacy_merge_and_missing_merge_row() {
     );
 
     let now = env.modules.clock.now();
-    // Simulate pre-PR2 unmoved chain A -> B -> me (with legacy `confirmed: None` rows)
-    // and orphan -> me (without any `merges` row).
+    // Simulate unmoved chain A -> B -> me (B -> me marked confirmed as written by
+    // merge_tx_confirmed or backfilled on upgrade) and orphan -> me (without any `merges` row).
     env.store()
         .write(|tx| {
             let mut cs = Contacts::new(tx);
@@ -1273,7 +1273,10 @@ fn multi_hop_legacy_merge_and_missing_merge_row() {
                 workspace_id: WS.into(),
                 from_id: b.id.clone(),
                 into_id: me_party.id.clone(),
-                moved: Moved::default(),
+                moved: Moved {
+                    confirmed: true,
+                    ..Default::default()
+                },
                 actor: ME.into(),
                 created: now + 1,
                 split: None,

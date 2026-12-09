@@ -1,4 +1,4 @@
-/* Devices · Hub (#/devices/hub, formerly 设置 · Hub 管理): the Hub's shared name and purpose, its version, address
+/* Settings · Devices (#/settings/devices): the Hub's shared name and purpose, its version, address
  * and ID, the alias this client shows it by; the computer it runs on and its own Node; how remote Nodes reach it; and
  * how clients sign in. The shared name is written with its revision: a conflict, a failed or timed-out save is read
  * back and compared, never taken for success, and a draft is kept until it is saved or discarded. */
@@ -15,8 +15,9 @@ import { Spinner } from "@/components/ui/spinner"
 import { Badge } from "@/components/ui/badge"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { FormField } from "@/components/affect/form-field-clean"
-import { Blank, Chevron, Panel, Row, Section, Tile, go } from "@/ui"
+import { Chevron, Panel, Row, Tile, go } from "@/ui"
 import { Select } from "@/view-shared"
+import { shouldShowUpdateIndicator } from "@/settings-access"
 import { deviceWorkEvidence, st, toast, useStore } from "@/store"
 import { api, HubError, type RTailcat, type RUpgradePolicy } from "@/api"
 import { access, type Oidc } from "@/api/access"
@@ -28,6 +29,7 @@ import { useDevices, useNodeVitals } from "@/devices-data"
 import { deviceGroups } from "@/devices-work"
 import { Chip, DCard, DRow, Figure } from "@/devices-ui"
 import { ContextDefaultRow } from "@/devices-context"
+import { HubAdminNodesSection } from "@/hub-admin-nodes"
 
 const draftOf = (m: HubMetadata): HubDraft => ({ display_name: m.display_name, purpose_note: m.purpose_note })
 const equal = (a: HubDraft, b: HubDraft) => JSON.stringify(normalizeHubDraft(a)) === JSON.stringify(normalizeHubDraft(b))
@@ -35,44 +37,34 @@ const equal = (a: HubDraft, b: HubDraft) => JSON.stringify(normalizeHubDraft(a))
 /** Read-only recovery view when the shell can load but the Hub cannot bootstrap. */
 export function HubOfflinePage() {
   const t = useT()
-  return <main className="h-dvh overflow-y-auto bg-background p-4 text-foreground sm:p-8"><div className="mx-auto flex max-w-3xl flex-col gap-6"><h1 className="type-title">{t("devices:tab.hub")}</h1><HubCard readOnly /><Button onClick={() => location.reload()} data-hub-reconnect>{t("common:action.retry")}</Button><HubChooser down /></div></main>
+  return <main className="h-dvh overflow-y-auto bg-background p-4 text-foreground sm:p-8"><div className="mx-auto flex max-w-3xl flex-col gap-6"><h1 className="type-title">{t("devices:hub.offlineTitle")}</h1><HubCard readOnly /><Button onClick={() => location.reload()} data-hub-reconnect>{t("common:action.retry")}</Button><HubChooser down /></div></main>
 }
 
-export function HubTab({ stacked = false }: { stacked?: boolean }) {
+export function HubTab() {
   const t = useT()
+  useStore()
   const { access: v } = useDevices()
-  if (stacked) {
-    return (
-      <div className="flex min-w-0 flex-col gap-8" data-devices-hub>
-        <div className="flex min-w-0 flex-col gap-4">
-          <HubCard route={v?.route ?? null} />
-          <HubMachine />
-          <RemoteNodes />
-        </div>
-        <Panel>
-          <Row
-            icon={<Tile I={LaptopIcon} />}
-            title={t("manage:hubDevices.ownNodesTitle")}
-            sub={t("manage:hubDevices.ownNodesSub")}
-            onClick={() => go("#/settings/mydevices")}
-            data-hub-own-nodes-link
-          >
-            <Chevron />
-          </Row>
-        </Panel>
-        {/* Phase 1 B4 slot: honest empty placeholder until the Hub admin list-all-nodes API lands. Zero fake rows. */}
-        <Section label={t("manage:hubDevices.allNodesTitle")} data-hub-all-nodes-slot>
-          <Blank>{t("manage:hubDevices.allNodesEmpty")}</Blank>
-        </Section>
-        <NodeDefaults />
-        <SignIn />
-      </div>
-    )
-  }
   return (
-    <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]" data-devices-hub>
-      <div className="flex min-w-0 flex-col gap-4"><HubCard route={v?.route ?? null} /><HubMachine /></div>
-      <div className="flex min-w-0 flex-col gap-4"><RemoteNodes /><NodeDefaults /><SignIn /></div>
+    <div className="flex min-w-0 flex-col gap-8" data-devices-hub>
+      <div className="flex min-w-0 flex-col gap-4">
+        <HubCard route={v?.route ?? null} />
+        <HubMachine />
+        <RemoteNodes />
+      </div>
+      <Panel>
+        <Row
+          icon={<Tile I={LaptopIcon} />}
+          title={t("manage:hubDevices.ownNodesTitle")}
+          sub={t("manage:hubDevices.ownNodesSub")}
+          onClick={() => go("#/settings/mydevices")}
+          data-hub-own-nodes-link
+        >
+          <Chevron />
+        </Row>
+      </Panel>
+      {st.owner ? <HubAdminNodesSection /> : null}
+      <NodeDefaults />
+      <SignIn />
     </div>
   )
 }
@@ -216,7 +208,7 @@ export function HubCard({ readOnly = false, route = null }: { readOnly?: boolean
         {!editing && !editable && status !== "loading" && <p className="type-footnote text-muted-foreground" data-hub-readonly>{t(readOnly ? "hub:recoveryReadOnly" : status === "online" && !st.down ? "hub:ownerOnly" : "hub:offlineDraft")}</p>}
         <dl className="grid gap-x-6 gap-y-2.5 sm:grid-cols-[9rem_minmax(0,1fr)]">
           <Fact label={t("devices:hub.version")}><span className="tabular-nums" data-hub-version>{version || t("hub:unread")}</span>
-            {st.update && <> · <a className="steve-link" href="#/settings/about" data-hub-update>{t("devices:hub.updateAvailable", { version: st.update.version })}</a></>}</Fact>
+            {shouldShowUpdateIndicator(st.update) && <> · <a className="steve-link" href="#/settings/about" data-hub-update>{t("devices:hub.updateAvailable", { version: st.update.version })}</a></>}</Fact>
           <Fact label={t("devices:hub.address")}>{info?.addresses.length
             /* every address the Hub answers on, as it reports them (public first); not read yet: the one this client uses */
             ? <span className="flex flex-col gap-1.5">{info.addresses.map(a => <span key={a.url} className="inline-flex flex-wrap items-center gap-2" data-hub-addresses={a.kind}><span className="type-code">{a.url}</span><Chip>{routeLabel(a.kind)}</Chip></span>)}</span>

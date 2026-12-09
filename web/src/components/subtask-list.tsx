@@ -1,11 +1,22 @@
 /* Unified view for subagents, background tasks and harness-native workflows inside a session turn.
  * Renders only what the harness adapter actually reported — unknown usage stays omitted, and Cancel
  * is shown only when the adapter advertises per-subtask cancellation (`can_cancel`). */
-import { useMemo, useState } from "react"
-import { BotIcon, ChevronDownIcon, SquareIcon, TerminalIcon, WorkflowIcon } from "lucide-react"
-import { api, type RSubtaskOrigin, type RSubtaskStatus, type RSubtaskUsage, type RSubtaskView } from "@/api"
-import { ParallelAttempts, type Attempt, type AttemptStatus, type PacLabels } from "@/components/affect/parallel-attempts-clean"
+import { useMemo, useRef, useState } from "react"
+import { cn } from "cn"
+import { BotIcon, ChevronDownIcon, ChevronUpIcon, SquareIcon, TerminalIcon, WorkflowIcon } from "lucide-react"
+import { api, type RSubtaskOrigin, type RSubtaskUsage, type RSubtaskView } from "@/api"
+import { ParallelAttempts, type Attempt, type PacLabels } from "@/components/affect/parallel-attempts-clean"
 import { Markdown } from "@/components/markdown"
+import {
+  COMPLETED_SUBTASKS_VISIBLE_MAX,
+  partitionFoldableSubtasks,
+  runGuardedCancel,
+  SUBTASK_STATUS_DOT,
+  toAttemptStatus,
+  toSubtaskDotTone,
+  hasReportedSubtaskUsage,
+} from "@/components/subtask-display"
+import { subtaskOriginText, subtaskStatusText, subtaskUsageLines } from "@/components/subtask-i18n"
 import { Button } from "@/components/ui/button"
 import { Trail, useTick, type TrailItem } from "@/components/work-trail"
 import { isActiveSubtaskStatus } from "@/data/transcript-model"
@@ -37,52 +48,9 @@ function originIcon(origin: RSubtaskOrigin) {
   return <BotIcon className="size-3.5" strokeWidth={1.75} aria-hidden />
 }
 
-function attemptStatus(status: RSubtaskStatus, live: boolean): AttemptStatus {
-  if (status === "running") return live ? "running" : "stopped"
-  if (status === "needs_you") return "waiting"
-  if (status === "queued") return "queued"
-  if (status === "done") return "done"
-  if (status === "failed") return "failed"
-  return "stopped"
-}
-
-function costUsdOf(u: RSubtaskUsage | null | undefined): number | undefined {
-  if (!u?.cost || u.cost.currency !== "USD") return undefined
-  const n = Number(u.cost.decimal)
-  return Number.isFinite(n) && n > 0 ? n : undefined
-}
-
-function usageTotals(u: RSubtaskUsage | null | undefined): { totalTokens?: number; costUsd?: number; contextPct?: number } {
-  if (!u) return {}
-  const hasParts = u.input != null || u.output != null || u.cache_read != null || u.cache_write != null || u.reasoning != null
-  const sumParts = hasParts
-    ? (u.input ?? 0) + (u.output ?? 0) + (u.cache_read ?? 0) + (u.cache_write ?? 0) + (u.reasoning ?? 0)
-    : undefined
-  const totalTokens = u.total_tokens != null ? u.total_tokens : sumParts
-  const costUsd = costUsdOf(u)
-  const contextPct = u.context_used != null && u.context_limit != null && u.context_limit > 0
-    ? Math.min(100, Math.round((u.context_used / u.context_limit) * 100))
-    : undefined
-  return { totalTokens, costUsd, contextPct }
-}
-
-function formatUsageCompact(u: RSubtaskUsage | null | undefined, t: ReturnType<typeof useT>): string {
-  const { totalTokens, costUsd, contextPct } = usageTotals(u)
-  if (totalTokens && totalTokens > 0 && costUsd) return `${fmtN(totalTokens)} · ${fmtUsd(costUsd)}`
-  if (totalTokens && totalTokens > 0) return t("core:subtask.tokens", { n: fmtN(totalTokens) })
-  if (costUsd) return fmtUsd(costUsd)
-  if (contextPct != null) return t("core:subtask.contextPct", { pct: contextPct })
-  return ""
-}
-
 function usageDetails(u: RSubtaskUsage | null | undefined, t: ReturnType<typeof useT>): string[] {
-  if (!u) return []
-  const parts: string[] = []
-  if (u.input != null) parts.push(t("core:subtask.inTokens", { n: fmtN(u.input) }))
-  if (u.output != null) parts.push(t("core:subtask.outTokens", { n: fmtN(u.output) }))
-  if (u.cache_read != null && u.cache_read > 0) parts.push(t("core:subtask.cacheTokens", { n: fmtN(u.cache_read) }))
-  const usd = costUsdOf(u)
-  if (usd != null) parts.push(fmtUsd(usd))
+  if (!u || !hasReportedSubtaskUsage(u)) return []
+  const parts = subtaskUsageLines(u, t)
   if (u.context_used != null && u.context_limit != null && u.context_limit > 0) {
     parts.push(t("core:subtask.contextUsed", { used: fmtN(u.context_used), size: fmtN(u.context_limit) }))
   }
@@ -90,7 +58,7 @@ function usageDetails(u: RSubtaskUsage | null | undefined, t: ReturnType<typeof 
 }
 
 function hasDetails(e: SubtaskEntry): boolean {
-  return e.children.length > 0 || !!e.subtask.summary || !!e.subtask.error || !!e.subtask.usage
+  return e.children.length > 0 || !!e.subtask.summary || !!e.subtask.error || hasReportedSubtaskUsage(e.subtask.usage)
 }
 
 export function SubtaskList({
@@ -109,18 +77,30 @@ export function SubtaskList({
   const now = useTick(anyActive)
   const defaultOpenId = useMemo(() => entries.find((e) => e.children.length > 0)?.subtask.id ?? null, [entries])
   const [selected, setSelected] = useState<string | null>(() => defaultOpenId)
+  const [expanded, setExpanded] = useState(false)
   const [cancelling, setCancelling] = useState<Record<string, boolean>>({})
+  const cancellingRef = useRef(new Set<string>())
 
-  const handleCancel = async (subtaskId: string) => {
-    setCancelling((m) => ({ ...m, [subtaskId]: true }))
-    try {
-      await api.cancelSubtask(sessionId, subtaskId)
-    } catch (err) {
-      toast((err as Error).message || t("core:error.generic"))
-    } finally {
-      setCancelling((m) => { const next = { ...m }; delete next[subtaskId]; return next })
-    }
-  }
+  const { visible, hiddenCount, totalFoldable } = useMemo(
+    () => partitionFoldableSubtasks(entries, (e) => e.subtask.status, expanded, COMPLETED_SUBTASKS_VISIBLE_MAX),
+    [entries, expanded],
+  )
+
+  const handleCancel = (subtaskId: string) =>
+    runGuardedCancel(
+      subtaskId,
+      cancellingRef.current,
+      (key, active) => {
+        setCancelling((m) => {
+          if (active) return { ...m, [key]: true }
+          const next = { ...m }
+          delete next[key]
+          return next
+        })
+      },
+      async () => { await api.cancelSubtask(sessionId, subtaskId) },
+      (err) => toast((err instanceof Error ? err.message : undefined) || t("core:error.generic")),
+    )
 
   const labels: Partial<PacLabels> = useMemo(() => ({
     working: t("core:subtask.status.running"),
@@ -135,11 +115,12 @@ export function SubtaskList({
     },
   }), [t])
 
-  const attempts: Attempt[] = entries.map((entry) => {
+  const attempts: Attempt[] = visible.map((entry) => {
     const s = entry.subtask
     const active = live && isActiveSubtaskStatus(s.status)
-    const status = attemptStatus(s.status, live)
-    const originLabel = t(`core:subtask.origin.${s.origin}`)
+    const status = toAttemptStatus(s.status, live)
+    const originLabel = subtaskOriginText(s.origin, t)
+    const statusText = subtaskStatusText(s.status, t)
     const approach = [
       originLabel,
       s.actor && s.actor !== s.title ? s.actor : undefined,
@@ -149,11 +130,25 @@ export function SubtaskList({
       ? s.duration_ms
       : active && entry.started
         ? Math.max(0, now - entry.started)
-        : entry.started && entry.ended && entry.ended >= entry.started
+        : entry.started && entry.ended && entry.ended > entry.started
           ? entry.ended - entry.started
           : undefined
     const durText = durMs != null ? fmtTime(durMs) : ""
-    const usageText = formatUsageCompact(s.usage, t)
+    const dotTone = toSubtaskDotTone(s.status)
+    const statusFig = (
+      <span className="inline-flex items-center gap-1.5">
+        <span className={cn("size-1.5 shrink-0 rounded-full", SUBTASK_STATUS_DOT[dotTone])} aria-hidden />
+        <span>{statusText}</span>
+      </span>
+    )
+    const usageLines = subtaskUsageLines(s.usage, t)
+    const hover = usageLines.length > 0
+      ? (
+        <span className="flex flex-col gap-0.5 tabular-nums" data-subtask-usage-hover={s.id}>
+          {usageLines.map((line) => <span key={line}>{line}</span>)}
+        </span>
+      )
+      : undefined
     const canCancel = !readOnly && !!s.can_cancel && active
     return {
       id: s.id,
@@ -164,8 +159,9 @@ export function SubtaskList({
       status,
       progress: status === "done" ? 1 : status === "queued" ? 0 : status === "running" ? 0.55 : 0.75,
       step: s.progress || entry.latestChildLabel || t("core:subtask.status.running"),
-      note: s.error || clip(s.summary) || s.progress || t(`core:subtask.status.${s.status}`),
-      figures: [durText, usageText],
+      note: s.error || clip(s.summary) || s.progress || statusText,
+      figures: [statusFig, durText],
+      hover,
       action: canCancel ? (
         <Button
           size="xs"
@@ -189,6 +185,26 @@ export function SubtaskList({
 
   const openEntry = selected ? entries.find((e) => e.subtask.id === selected && hasDetails(e)) : undefined
   const detailUsage = openEntry ? usageDetails(openEntry.subtask.usage, t) : []
+  const foldFooter = hiddenCount > 0 || (expanded && totalFoldable > COMPLETED_SUBTASKS_VISIBLE_MAX) ? (
+    <button
+      type="button"
+      data-subtasks-fold={expanded ? "expanded" : "collapsed"}
+      onClick={() => setExpanded((v) => !v)}
+      className="mt-0.5 inline-flex cursor-pointer items-center gap-1 px-2 py-0.5 type-footnote text-muted-foreground transition-colors hover:text-foreground"
+    >
+      {expanded ? (
+        <>
+          <ChevronUpIcon className="size-3.5" aria-hidden />
+          <span>{t("core:subtask.collapseCompleted")}</span>
+        </>
+      ) : (
+        <>
+          <ChevronDownIcon className="size-3.5" aria-hidden />
+          <span>{t("core:subtask.moreCompleted", { count: hiddenCount })}</span>
+        </>
+      )}
+    </button>
+  ) : undefined
 
   const hasAnyAction = attempts.some((a) => a.action !== undefined)
   return (
@@ -200,6 +216,7 @@ export function SubtaskList({
         labels={labels}
         formatCost={fmtUsd}
         selected={openEntry?.subtask.id ?? null}
+        footer={foldFooter}
         onSelect={(a) => {
           const entry = entries.find((e) => e.subtask.id === a.id)
           if (!entry || !hasDetails(entry)) return
@@ -210,7 +227,7 @@ export function SubtaskList({
         <div className="ml-2 rounded-xl border border-border/70 bg-muted/35 px-3.5 py-2.5 anim-in" data-subtask-detail={openEntry.subtask.id}>
           <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 type-footnote text-muted-foreground">
             <span className="font-medium text-foreground/90">{openEntry.subtask.title}</span>
-            <span>· {t(`core:subtask.origin.${openEntry.subtask.origin}`)}</span>
+            <span>· {subtaskOriginText(openEntry.subtask.origin, t)}</span>
             {openEntry.subtask.model && <span className="font-mono">{openEntry.subtask.model}</span>}
             {detailUsage.length > 0 && <span className="tabular-nums" data-subtask-usage>· {detailUsage.join(" · ")}</span>}
             <button

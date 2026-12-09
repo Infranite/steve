@@ -1,4 +1,4 @@
-// Browser smoke for #/github multi-App creation, coexistence, personal-App install notice, and repo linking.
+// Browser smoke for #/settings/connections/github multi-App creation, coexistence, personal-App install notice, and repo linking.
 // Runs against synthetic API fixtures only (no external network).
 import assert from "node:assert/strict"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
@@ -44,7 +44,7 @@ const orgConn = {
 
 const errors = []
 
-async function open({ overview, availableByConn = {}, width = 1280, hash = "/#/github" }) {
+async function open({ overview, availableByConn = {}, width = 1280, hash = "/#/settings/connections/github" }) {
   const manifestCalls = []
   const linkCalls = []
   let current = structuredClone(overview)
@@ -75,7 +75,7 @@ async function open({ overview, availableByConn = {}, width = 1280, hash = "/#/g
     if (path === "/api/hub/info") return json({ version: "fixture", web_version: "fixture", update: null })
     if (path === "/api/summary") return json({ ws: ws.id, workspace_name: ws.name, thinking: false, hold: null })
     if (path === "/api/notifications") return json([])
-    if (path === "/api/permission-policy") return json({ policy: { mode: "ask", revision: 1, actor: null }, editable: true, harnesses: [], unconfined_harnesses: ["Codex"] })
+    if (path === "/api/permission-policy") return json({ policy: { mode: "ask", preauthorized: { public_repo_push: true, plugin_repo_merge: true, plugin_install: true }, revision: 1, actor: null }, editable: true, harnesses: [], unconfined_harnesses: ["Codex"] })
     if (path === "/api/conversations/channels") return json({ channels: [] })
     if (path === "/api/conversations") return json({ conversations: [], has_more: false, next_offset: null, total: 0 })
     if (path === "/api/github" && req.method() === "GET") return json(current)
@@ -156,7 +156,7 @@ try {
   {
     const { page } = await open({
       overview: { apps: [personalApp, orgAppPending], connections: [personalConn], repos: [], suggestions: [] },
-      hash: "/#/github?app=created",
+      hash: "/#/settings/connections/github?app=created",
     })
     await page.locator("[data-gh-created]").waitFor()
     const personalInstallText = await page.locator('[data-gh-app="steve-personal"] [data-gh-install]').innerText()
@@ -190,7 +190,7 @@ try {
     await page.waitForFunction(() => location.hash.startsWith("#/settings/connections/github/ghr_7001"))
 
     // Back to overview and link org repo via connection switcher
-    await page.goto(base + "/#/github")
+    await page.goto(base + "/#/settings/connections/github")
     await page.locator("[data-gh-add]").click()
     await dlg.waitFor()
     await dlg.locator('[data-select="gh-conn"]').click()

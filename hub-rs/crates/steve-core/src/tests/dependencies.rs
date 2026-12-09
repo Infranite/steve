@@ -81,7 +81,7 @@ fn creation_saves_prerequisites_before_admission_and_starts_once_after_restart()
             deps: vec![first.clone(), second.clone()],
             opening: Some("original dispatch context".into()),
             files: vec![attachment.clone()],
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     assert_eq!(k.item_label(&i.id), "block");
@@ -164,7 +164,7 @@ fn creation_obeys_disabled_continuation_when_completion_calls_back_directly() {
             title: "blocked snapshot".into(),
             goal: "wait".into(),
             deps: vec![dep.clone()],
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     k.finish(&dep).unwrap();
@@ -184,11 +184,20 @@ fn creation_rejects_an_invalid_prerequisite_batch_without_leaving_an_item_or_ses
         .item_create(
             "other",
             &crate::repo::NewItem {
-                tags: k.task_tags("other"),
                 title: "foreign".into(),
                 goal: "private".into(),
                 bot_id: "steve".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                tags: k.task_tags("other"),
+                requested_by: Some("me".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap();
@@ -201,7 +210,7 @@ fn creation_rejects_an_invalid_prerequisite_batch_without_leaving_an_item_or_ses
                     title: "invalid".into(),
                     goal: "invalid prerequisites".into(),
                     deps: vec![valid.clone(), invalid.into()],
-                    ..Default::default()
+                    ..crate::CreateItem::test_me("", "", "")
                 })
                 .is_err()
         );
@@ -223,7 +232,7 @@ fn creation_waits_for_success_and_respects_notify_and_proposal_decisions() {
                 bot: Some("dev".into()),
                 deps: vec![dep.clone()],
                 propose,
-                ..Default::default()
+                ..crate::CreateItem::test_me("", "", "")
             })
             .unwrap()
     };
@@ -969,4 +978,325 @@ fn ordinary_dependency_added_after_wakeup_rearms_the_saved_policy() {
             assert_eq!(k.rt.prompts_of(&s.id).len(), 1);
         }
     }
+}
+
+#[test]
+fn relation_crud_atomicity_rollback_task_guard_and_noop_remove() {
+    use steve_types::{ItemRelationDirection, ItemRelationKind};
+
+    let k = Kit::new();
+    let a = k.item("run", "事项 A", None);
+    let b = k.item("run", "事项 B", None);
+    let c = k.item("run", "事项 C", None);
+    let chat_item = k
+        .db()
+        .store()
+        .items()
+        .create(
+            WS,
+            &steve_store::NewItem {
+                title: "Chat".into(),
+                goal: "chat".into(),
+                bot_id: "dev".into(),
+                project_id: None,
+                kind: Some("chat".into()),
+                phase: None,
+                source: None,
+                parent: None,
+                tags: Vec::new(),
+                requested_by: Some("me".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+
+    // Non-task item is rejected with 404.
+    assert!(matches!(
+        k.core.add_item_relation(
+            WS,
+            &a,
+            &chat_item,
+            ItemRelationKind::Relates,
+            "",
+            "manual",
+            "me",
+            None,
+        ),
+        Err(crate::CoreError::Status(404, _))
+    ));
+    assert!(matches!(
+        k.core.item_relations(WS, &chat_item),
+        Err(crate::CoreError::Status(404, _))
+    ));
+
+    // Removing non-existent blocks/relates writes zero timeline entries.
+    let tl_before = k.timeline_texts(&a).len();
+    k.core
+        .remove_item_relation(
+            WS,
+            &a,
+            &b,
+            ItemRelationKind::Blocks,
+            ItemRelationDirection::Outgoing,
+            "me",
+        )
+        .unwrap();
+    assert_eq!(k.timeline_texts(&a).len(), tl_before);
+
+    // Retype missing edge -> 404; cycle -> CoreError::DepCycle preserving old relates edge.
+    assert!(matches!(
+        k.core.retype_item_relation(
+            WS,
+            &a,
+            &b,
+            ItemRelationKind::From,
+            ItemRelationKind::Blocks,
+            ItemRelationDirection::Outgoing,
+            None,
+            "me",
+        ),
+        Err(crate::CoreError::Status(404, _))
+    ));
+    k.core
+        .add_item_relation(
+            WS,
+            &a,
+            &b,
+            ItemRelationKind::Blocks,
+            "ab",
+            "manual",
+            "me",
+            None,
+        )
+        .unwrap();
+    k.core
+        .add_item_relation(
+            WS,
+            &b,
+            &c,
+            ItemRelationKind::Blocks,
+            "bc",
+            "manual",
+            "me",
+            None,
+        )
+        .unwrap();
+    k.core
+        .add_item_relation(
+            WS,
+            &c,
+            &a,
+            ItemRelationKind::Relates,
+            "ca",
+            "manual",
+            "me",
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        k.core.retype_item_relation(
+            WS,
+            &c,
+            &a,
+            ItemRelationKind::Relates,
+            ItemRelationKind::Blocks,
+            ItemRelationDirection::Outgoing,
+            None,
+            "me",
+        ),
+        Err(crate::CoreError::DepCycle)
+    ));
+    assert!(
+        k.core
+            .item_relations(WS, &c)
+            .unwrap()
+            .iter()
+            .any(|r| r.item_id.as_str() == a && r.kind == ItemRelationKind::Relates)
+    );
+}
+
+#[test]
+fn relations_self_remove_forbidden_localized_retype_timeline_order_and_reason_clear() {
+    use steve_types::{ItemRelationDirection, ItemRelationKind};
+
+    let k = Kit::new();
+    let prereq = k.item("run", "未完成前置", None);
+    let dep = k
+        .core
+        .create_item(crate::CreateItem {
+            ws: WS.into(),
+            title: "被阻塞事项".into(),
+            goal: "等待前置完成".into(),
+            bot: Some("dev".into()),
+            deps: vec![prereq.clone()],
+            ..crate::CreateItem::test_me("", "", "")
+        })
+        .unwrap()
+        .id;
+
+    // 1. Cycle-reopen self-`From` link cannot be deleted through `remove_item_relation` (400).
+    k.core
+        .add_item_relation(
+            WS,
+            &dep,
+            &dep,
+            ItemRelationKind::From,
+            "cycle reopen",
+            "structured",
+            "me",
+            Some(json!({"prev_cycle": 1, "new_cycle": 2})),
+        )
+        .unwrap();
+    for kind in [
+        ItemRelationKind::From,
+        ItemRelationKind::Relates,
+        ItemRelationKind::Blocks,
+    ] {
+        assert!(matches!(
+            k.core.remove_item_relation(
+                WS,
+                &dep,
+                &dep,
+                kind,
+                ItemRelationDirection::Outgoing,
+                "me",
+            ),
+            Err(crate::CoreError::Status(400, _))
+        ));
+    }
+    assert!(
+        k.core
+            .item_relations(WS, &dep)
+            .unwrap()
+            .iter()
+            .any(|r| r.item_id.as_str() == dep && r.kind == ItemRelationKind::From),
+        "self-reopen origin link must stay intact after rejected DELETE"
+    );
+
+    // 2. Retype `blocks -> relates` records localized Chinese text (no raw "relates")
+    //    strictly BEFORE the automatic unblock timeline entry.
+    steve_i18n::with(steve_i18n::ZH_CN, || {
+        k.core
+            .retype_item_relation(
+                WS,
+                &dep,
+                &prereq,
+                ItemRelationKind::Blocks,
+                ItemRelationKind::Relates,
+                ItemRelationDirection::Outgoing,
+                Some("改为参考"),
+                "me",
+            )
+            .unwrap();
+    });
+    let lines = k.timeline_texts(&dep);
+    let retype_idx = lines
+        .iter()
+        .position(|t| t.contains(&prereq) && t.contains("相关事项"))
+        .unwrap_or_else(|| panic!("expected localized relates timeline entry, got: {lines:?}"));
+    assert!(
+        !lines[retype_idx].contains("relates"),
+        "raw enum must not appear in zh-CN timeline: {}",
+        lines[retype_idx]
+    );
+    let unblock_idx = lines
+        .iter()
+        .position(|t| t.contains("前置事项都已完成"))
+        .unwrap_or_else(|| panic!("expected unblock timeline entry, got: {lines:?}"));
+    assert!(
+        retype_idx < unblock_idx,
+        "retype entry ({retype_idx}) must precede unblock entry ({unblock_idx}): {lines:?}"
+    );
+
+    // 3. Same-kind retype with `Some("")` clears reason once, then becomes Noop (0 extra timeline lines).
+    let before_clear = k.timeline_texts(&dep).len();
+    steve_i18n::with(steve_i18n::EN, || {
+        k.core
+            .retype_item_relation(
+                WS,
+                &dep,
+                &prereq,
+                ItemRelationKind::Relates,
+                ItemRelationKind::Relates,
+                ItemRelationDirection::Outgoing,
+                Some(""),
+                "me",
+            )
+            .unwrap();
+    });
+    let after_clear = k.timeline_texts(&dep);
+    assert_eq!(after_clear.len(), before_clear + 1);
+    assert!(
+        after_clear.last().unwrap().contains("to related item"),
+        "expected English localized retype entry, got: {:?}",
+        after_clear.last()
+    );
+    let rel = k
+        .core
+        .item_relations(WS, &dep)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.item_id.as_str() == prereq && r.kind == ItemRelationKind::Relates)
+        .unwrap();
+    assert_eq!(rel.reason, None);
+
+    k.core
+        .retype_item_relation(
+            WS,
+            &dep,
+            &prereq,
+            ItemRelationKind::Relates,
+            ItemRelationKind::Relates,
+            ItemRelationDirection::Outgoing,
+            Some(""),
+            "me",
+        )
+        .unwrap();
+    assert_eq!(
+        k.timeline_texts(&dep).len(),
+        after_clear.len(),
+        "repeated empty-reason clear must be Noop with no duplicate timeline entry"
+    );
+
+    // 4. Verify `retyped_from` and `retyped_blocks` localized entries contain no raw enum in zh-CN.
+    steve_i18n::with(steve_i18n::ZH_CN, || {
+        k.core
+            .retype_item_relation(
+                WS,
+                &dep,
+                &prereq,
+                ItemRelationKind::Relates,
+                ItemRelationKind::From,
+                ItemRelationDirection::Outgoing,
+                None,
+                "me",
+            )
+            .unwrap();
+        k.core
+            .retype_item_relation(
+                WS,
+                &dep,
+                &prereq,
+                ItemRelationKind::From,
+                ItemRelationKind::Blocks,
+                ItemRelationDirection::Outgoing,
+                None,
+                "me",
+            )
+            .unwrap();
+    });
+    let tail = k.timeline_texts(&dep);
+    assert!(
+        tail.iter()
+            .any(|t| t.contains("调整为来源") && !t.contains("from"))
+    );
+    assert!(
+        tail.iter()
+            .any(|t| t.contains("调整为前置依赖") && !t.contains("blocks"))
+    );
 }

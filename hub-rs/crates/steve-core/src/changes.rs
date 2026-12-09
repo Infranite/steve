@@ -32,6 +32,16 @@ pub fn setting_defaults() -> Map<String, Value> {
         .collect()
 }
 
+fn workspace_settings_snapshot(db: &crate::repo::Db, ws: &str) -> Result<Map<String, Value>> {
+    let mut cur = setting_defaults();
+    for (k, v) in db.settings_all(ws)? {
+        if !ws_settings::is_member_scoped(&k) {
+            cur.insert(k, v);
+        }
+    }
+    Ok(cur)
+}
+
 fn tag_cat_shown(cat: &str) -> String {
     match cat {
         "project" => steve_i18n::t!("core.tag_cat.project"),
@@ -572,7 +582,6 @@ fn setting_label_shown(key: &str) -> Option<String> {
         "quotaWaitMinutes" => steve_i18n::t!("core.draft.setting.quotaWaitMinutes"),
         "archDays" => steve_i18n::t!("core.draft.setting.archDays"),
         "quiet" => steve_i18n::t!("core.draft.setting.quiet"),
-        "reduceMotion" => steve_i18n::t!("core.draft.setting.reduceMotion"),
         "keepSess" => steve_i18n::t!("core.draft.setting.keepSess"),
         "keepRaw" => steve_i18n::t!("core.draft.setting.keepRaw"),
         "keepMail" => steve_i18n::t!("core.draft.setting.keepMail"),
@@ -665,7 +674,6 @@ fn choice_shown(s: String) -> String {
         "跟随 Steve" => steve_i18n::t!("core.draft.value.follow"),
         "自动开始" => steve_i18n::t!("core.draft.value.deps_auto"),
         "提醒我开始" => steve_i18n::t!("core.draft.value.deps_remind"),
-        "关闭" => steve_i18n::t!("core.draft.value.closed"),
         "不发" => steve_i18n::t!("core.draft.value.no_send"),
         "标准" => steve_i18n::t!("core.draft.value.font_standard"),
         "大" => steve_i18n::t!("core.draft.value.font_large"),
@@ -697,12 +705,20 @@ fn new_bot_title(name: &str) -> String {
 /// The choice of a purpose that has no override.
 const FOLLOW: &str = "跟随 Steve";
 
+/// The web Settings page of a settings category (the `data` category lives on the Retention page).
+fn settings_route(cat: &str) -> &str {
+    match cat {
+        "data" => "retention",
+        other => other,
+    }
+}
+
 /// A settings category's name, in the request's language.
 fn cat_title(cat: &str) -> String {
     match cat {
         "general" => steve_i18n::t!("core.settings_cat.general"),
         "items" => steve_i18n::t!("core.settings_cat.items"),
-        "notify" => steve_i18n::t!("core.settings_cat.notify"),
+        "myconn" => steve_i18n::t!("core.settings_cat.myconn"),
         "look" => steve_i18n::t!("core.settings_cat.look"),
         "data" => steve_i18n::t!("core.settings_cat.data"),
         _ => "undefined".into(),
@@ -978,6 +994,9 @@ fn project_fields(p: &crate::repo::Project, bs: &[Bot]) -> Vec<FieldSpec> {
 fn setting_code_value_shown(key: &str, v: &Value) -> Option<String> {
     let s = v.as_str()?;
     match (key, s) {
+        (ws_settings::QUIET_HOURS_KEY, ws_settings::QUIET_HOURS_OFF) => {
+            Some(steve_i18n::t!("core.draft.value.closed"))
+        }
         ("quotaAutoHandoff", "on") => Some(steve_i18n::t!("core.draft.value.on")),
         ("quotaAutoHandoff", "off") => Some(steve_i18n::t!("core.draft.value.off")),
         ("quotaWaitMinutes", "0") => Some(steve_i18n::t!("core.draft.value.no_wait")),
@@ -1052,14 +1071,7 @@ pub struct ConfigAutoApplyOutcome {
 
 /// Settings a request in the conversation changes at once, with an undo on its card: local, and put
 /// back in one click. Retention (data is deleted) and the default acceptance still show a preview.
-const AUTO_SETTINGS: [&str; 6] = [
-    "awayH",
-    "depsAfter",
-    "archDays",
-    "quiet",
-    "reduceMotion",
-    "item_prefix",
-];
+const AUTO_SETTINGS: [&str; 5] = ["awayH", "depsAfter", "archDays", "quiet", "item_prefix"];
 /// The module operations a request in the conversation applies at once: field edits of a contact,
 /// an organization or a team. Creating, closing, adding and anything of GitHub, channels or
 /// mail stays a preview.
@@ -1249,12 +1261,11 @@ const NEW_BOT_OPTION: &str = "bot:new:<名字> — 新建一个 Bot，名字写�
 const CORE_KINDS: [&str; 5] = ["bot", "project", "settings", "models", "tags"];
 
 /// The option lines of the core targets after the bots and projects (prompt display text).
-fn core_options() -> [&'static str; 7] {
+fn core_options() -> [&'static str; 6] {
     [
         "settings:general — 离开期间汇报",
         "settings:items — 默认验收方式（自动验收）、事项编号前缀、前置完成后、完成后自动归档",
-        "settings:notify — 免打扰时段",
-        "settings:look — 动态效果",
+        "settings:myconn — 飞书自动拉取的安静时段",
         "settings:data — 会话记录、事件原文、邮件正文的保留期限",
         "models — Steve 自己做判断用的模型和推理强度，新会话的默认模型",
         "tags — 事项标签：新建、改名、改分类、改描述、删除",
@@ -1266,11 +1277,11 @@ impl Core {
     pub async fn draft(
         &self,
         ws: &str,
-        actor: &str,
         target: Target,
         request: &str,
+        who: Option<&str>,
     ) -> Result<Proposal> {
-        crate::stats::tagged("draft", ws, self.draft_untagged(ws, actor, target, request)).await
+        crate::stats::tagged("draft", ws, self.draft_untagged(ws, target, request, who)).await
     }
 
     /// The settings of category `cat` as draft fields, and their schema entries (for value labels).
@@ -1278,12 +1289,19 @@ impl Core {
         &self,
         ws: &str,
         cat: &str,
+        who: Option<&str>,
     ) -> Result<(&'static [SettingSpec], Vec<FieldSpec>)> {
         let db = self.store();
         let specs = ws_settings::category(cat)
             .ok_or_else(|| msg(steve_i18n::t!("core.settings.no_category")))?;
-        let mut cur = setting_defaults();
-        cur.extend(db.settings_all(ws)?);
+        let mut cur = workspace_settings_snapshot(db, ws)?;
+        let away_hours = match who {
+            Some(user) => db
+                .member_away_hours(ws, user)?
+                .unwrap_or_else(|| ws_settings::AWAY_HOURS_DEFAULT.into()),
+            None => ws_settings::AWAY_HOURS_DEFAULT.into(),
+        };
+        cur.insert(ws_settings::AWAY_HOURS_KEY.into(), json!(away_hours));
         let w = db
             .workspace(ws)?
             .ok_or_else(|| msg(steve_i18n::t!("core.space.not_found")))?;
@@ -1321,7 +1339,12 @@ impl Core {
     }
 
     /// How a core `target` is set now, without a model call: its card title, link and current values.
-    pub fn describe(&self, ws: &str, target: &Target) -> Result<(String, String, Vec<Current>)> {
+    pub fn describe(
+        &self,
+        ws: &str,
+        target: &Target,
+        who: Option<&str>,
+    ) -> Result<(String, String, Vec<Current>)> {
         let db = self.store();
         let harnesses = self.models().harnesses();
         let tid = target.id.clone().unwrap_or_default();
@@ -1376,7 +1399,7 @@ impl Core {
             }
             "settings" => {
                 let cat = target.id.clone().unwrap_or_else(|| "general".into());
-                let (specs, fs) = self.settings_fields(ws, &cat)?;
+                let (specs, fs) = self.settings_fields(ws, &cat, who)?;
                 let cur = fs
                     .iter()
                     .map(|f| {
@@ -1394,7 +1417,7 @@ impl Core {
                     .collect();
                 (
                     steve_i18n::t!("core.draft.title.settings", cat = cat_title(&cat)),
-                    format!("#/settings/{cat}"),
+                    format!("#/settings/{}", settings_route(&cat)),
                     cur,
                 )
             }
@@ -1492,13 +1515,13 @@ impl Core {
             };
             self.store_core_draft(
                 ws,
-                actor,
                 &target,
                 steve_i18n::t!("core.draft.title.bot", bot = b.display()),
                 format!("#/bots/{}", b.id),
                 changes,
                 patch,
                 request,
+                Some(actor),
             )
         })
         .await
@@ -1507,12 +1530,12 @@ impl Core {
     async fn draft_untagged(
         &self,
         ws: &str,
-        actor: &str,
         target: Target,
         request: &str,
+        who: Option<&str>,
     ) -> Result<Proposal> {
         let target = if target.kind == "global" {
-            self.pick_targets(ws, request, None)
+            self.pick_targets(ws, request, who)
                 .await?
                 .targets
                 .into_iter()
@@ -1524,7 +1547,7 @@ impl Core {
         } else {
             target
         };
-        let (title, href, _) = self.describe(ws, &target)?;
+        let (title, href, _) = self.describe(ws, &target, who)?;
         let db = self.store();
         let gw = self.gw();
         let harnesses = self.models().harnesses();
@@ -1670,7 +1693,7 @@ impl Core {
             }
             "settings" => {
                 let cat = target.id.clone().unwrap_or_else(|| "general".into());
-                let (specs, fs) = self.settings_fields(ws, &cat)?;
+                let (specs, fs) = self.settings_fields(ws, &cat, who)?;
                 let said = match try_draft_setting_deterministic(&specs, request) {
                     Some(deterministic) => {
                         steve_runtime::jobs::record_model_calls_avoided(
@@ -1726,7 +1749,7 @@ impl Core {
             }
             _ => {}
         }
-        self.store_core_draft(ws, actor, &target, title, href, changes, patch, request)
+        self.store_core_draft(ws, &target, title, href, changes, patch, request, who)
     }
 
     /// The tags draft: new tags, and existing ones renamed, moved to another category, described anew or
@@ -2037,7 +2060,7 @@ impl Core {
         ask: bool,
     ) -> Result<Drafted> {
         if ask {
-            let (title, href, current) = self.describe(ws, t)?;
+            let (title, href, current) = self.describe(ws, t, who)?;
             return Ok(Drafted {
                 title,
                 href,
@@ -2045,9 +2068,7 @@ impl Core {
                 current,
             });
         }
-        let p = self
-            .draft(ws, who.unwrap_or(""), t.clone(), request)
-            .await?;
+        let p = self.draft(ws, t.clone(), request, who).await?;
         if p.changes.is_empty() {
             if who.is_none_or(|actor| self.drop_draft(&p.id, actor, ws).is_err()) {
                 let _ = self.changes_modules().store.write(|tx| {
@@ -2059,7 +2080,7 @@ impl Core {
                 });
                 self.mark_proposal(ws, &p.id, Some("dropped"));
             }
-            let (title, href, current) = self.describe(ws, t)?;
+            let (title, href, current) = self.describe(ws, t, who)?;
             return Ok(Drafted {
                 title,
                 href,
@@ -2158,9 +2179,10 @@ impl Core {
             if !CORE_KINDS.contains(&kind) && who.is_none() {
                 continue;
             }
+            let member_caller = non_empty_actor(who).map(str::to_string);
             let caller = steve_modules::Caller {
                 ws: ws.into(),
-                me: who.unwrap_or("me").into(),
+                me: member_caller.as_deref().unwrap_or("me").into(),
             };
             let cid = id.to_string();
             let step = m
@@ -2179,6 +2201,11 @@ impl Core {
                             && op.get("patch").and_then(Value::as_object).is_some_and(|m| {
                                 !m.is_empty()
                                     && m.keys().all(|k| AUTO_SETTINGS.contains(&k.as_str()))
+                                    && (!m.keys().any(|k| ws_settings::is_member_scoped(k))
+                                        || (member_caller.is_some()
+                                            && non_empty_actor(
+                                                op.get("user_id").and_then(Value::as_str),
+                                            ) == member_caller.as_deref()))
                             })
                     });
                     let auto_module = cs.ops.iter().all(|op| {
@@ -2250,18 +2277,18 @@ impl Core {
     fn store_core_draft(
         &self,
         ws: &str,
-        actor: &str,
         target: &Target,
         title: String,
         href: String,
         changes: Vec<Change>,
         patch: Map<String, Value>,
         request: &str,
+        who: Option<&str>,
     ) -> Result<Proposal> {
         let m = self.changes_modules();
         let caller = steve_modules::Caller {
             ws: ws.into(),
-            me: actor.into(),
+            me: who.unwrap_or("").into(),
         };
         let tid = target.id.clone().unwrap_or_default();
         let ops = if changes.is_empty() {
@@ -2278,7 +2305,15 @@ impl Core {
                     json!({ "op": OP_PROJECT_PATCH, "id": tid, "patch": Value::Object(patch.clone()) }),
                 ],
                 "settings" => {
-                    vec![json!({ "op": OP_SETTINGS_PATCH, "patch": Value::Object(patch.clone()) })]
+                    let mut entry =
+                        json!({ "op": OP_SETTINGS_PATCH, "patch": Value::Object(patch.clone()) });
+                    if patch.keys().any(|k| ws_settings::is_member_scoped(k)) {
+                        let Some(uid) = non_empty_actor(who) else {
+                            return Err(msg(steve_i18n::t!("core.settings.member_only_self")));
+                        };
+                        entry["user_id"] = json!(uid);
+                    }
+                    vec![entry]
                 }
                 "tags" => {
                     vec![json!({ "op": OP_TAGS_APPLY, "patch": Value::Object(patch.clone()) })]
@@ -2694,6 +2729,30 @@ impl ChangeOp for CoreProjectPatch {
     }
 }
 
+fn non_empty_actor(who: Option<&str>) -> Option<&str> {
+    who.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn verify_member_setting_actor(
+    tx: &mut steve_store::W<'_>,
+    cx: &OpCx<'_>,
+    owner: Option<&str>,
+) -> ApiResult<String> {
+    let Some(target_user) = non_empty_actor(owner) else {
+        return Err(ApiError::forbidden(steve_i18n::t!(
+            "core.settings.member_only_self"
+        )));
+    };
+    if cx.actor != target_user
+        || !steve_store::settings::user_is_member(tx, cx.ws, target_user).map_err(core_err)?
+    {
+        return Err(ApiError::forbidden(steve_i18n::t!(
+            "core.settings.member_only_self"
+        )));
+    }
+    Ok(target_user.to_string())
+}
+
 struct CoreSettingsPatch(Core);
 impl ChangeOp for CoreSettingsPatch {
     fn apply(&self, tx: &mut steve_store::W<'_>, cx: &OpCx, op: &Value) -> ApiResult<Value> {
@@ -2702,10 +2761,10 @@ impl ChangeOp for CoreSettingsPatch {
             require_settings_workspace_owner(tx, cx.ws, cx.actor)?;
         }
         let db = self.0.store();
-        let mut cur = setting_defaults();
-        cur.extend(db.settings_all(cx.ws).map_err(core_err)?);
+        let cur = workspace_settings_snapshot(db, cx.ws).map_err(core_err)?;
         let mut rest = patch.clone();
         let prefix = rest.remove("item_prefix");
+        let away_h = rest.remove(ws_settings::AWAY_HOURS_KEY);
         for (k, v) in &rest {
             if !ws_settings::allowed(k, &jstr(v)) {
                 return Err(ApiError::rule(steve_i18n::t!("core.settings.not_found")));
@@ -2713,13 +2772,37 @@ impl ChangeOp for CoreSettingsPatch {
         }
         let mut before = Map::new();
         let mut after = Map::new();
+        let mut member_user: Option<String> = None;
+        if let Some(val) = away_h {
+            let target_user =
+                verify_member_setting_actor(tx, cx, op.get("user_id").and_then(Value::as_str))?;
+            let new_hours = jstr(&val);
+            if !ws_settings::allowed(ws_settings::AWAY_HOURS_KEY, &new_hours) {
+                return Err(ApiError::rule(steve_i18n::t!("core.settings.not_found")));
+            }
+            let prev_hours = steve_store::MemberSettings(tx)
+                .away_hours(cx.ws, &target_user)
+                .map_err(core_err)?
+                .unwrap_or_else(|| ws_settings::AWAY_HOURS_DEFAULT.into());
+            before.insert(ws_settings::AWAY_HOURS_KEY.into(), json!(prev_hours));
+            steve_store::MemberSettings(tx)
+                .set_away_hours(cx.ws, &target_user, &new_hours, steve_store::now())
+                .map_err(core_err)?;
+            tx.emit(steve_types::DomainEvent::from(
+                steve_types::ConfigEvent::Settings {
+                    ws: cx.ws.into(),
+                    id: cx.ws.into(),
+                },
+            ));
+            after.insert(ws_settings::AWAY_HOURS_KEY.into(), json!(new_hours));
+            member_user = Some(target_user);
+        }
         for k in rest.keys() {
             before.insert(k.clone(), cur.get(k).cloned().unwrap_or(Value::Null));
         }
         if !rest.is_empty() {
             db.settings_set(cx.ws, &rest, cx.actor).map_err(core_err)?;
-            let mut now = setting_defaults();
-            now.extend(db.settings_all(cx.ws).map_err(core_err)?);
+            let now = workspace_settings_snapshot(db, cx.ws).map_err(core_err)?;
             for k in rest.keys() {
                 after.insert(k.clone(), now.get(k).cloned().unwrap_or(Value::Null));
             }
@@ -2736,14 +2819,24 @@ impl ChangeOp for CoreSettingsPatch {
                 after.insert("item_prefix".into(), json!(w.item_prefix));
             }
         }
-        Ok(json!({ "before": before, "after": after }))
+        let mut out = json!({ "before": before, "after": after });
+        if let Some(uid) = member_user {
+            out["member_user"] = json!(uid);
+            metrics::counter!(
+                "steve_member_settings_updates_total",
+                "setting" => "away_hours",
+                "source" => "draft",
+            )
+            .increment(1);
+        }
+        Ok(out)
     }
 
     fn undo(
         &self,
         tx: &mut steve_store::W<'_>,
         cx: &OpCx,
-        _op: &Value,
+        op: &Value,
         before: &Value,
     ) -> ApiResult<()> {
         let (before_map, after_map) = before_after(before);
@@ -2753,8 +2846,29 @@ impl ChangeOp for CoreSettingsPatch {
             require_settings_workspace_owner(tx, cx.ws, cx.actor)?;
         }
         let db = self.0.store();
-        let mut now = setting_defaults();
-        now.extend(db.settings_all(cx.ws).map_err(core_err)?);
+        let mut now = workspace_settings_snapshot(db, cx.ws).map_err(core_err)?;
+        let op_touches_away = op
+            .get("patch")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key(ws_settings::AWAY_HOURS_KEY));
+        let touches_away = before_map.contains_key(ws_settings::AWAY_HOURS_KEY)
+            || after_map.contains_key(ws_settings::AWAY_HOURS_KEY)
+            || op_touches_away;
+        let member_user = if touches_away {
+            let owner = match before.get("member_user") {
+                Some(v) if !v.is_null() => v.as_str(),
+                _ => op.get("user_id").and_then(Value::as_str),
+            };
+            let target_user = verify_member_setting_actor(tx, cx, owner)?;
+            let current_hours = steve_store::MemberSettings(tx)
+                .away_hours(cx.ws, &target_user)
+                .map_err(core_err)?
+                .unwrap_or_else(|| ws_settings::AWAY_HOURS_DEFAULT.into());
+            now.insert(ws_settings::AWAY_HOURS_KEY.into(), json!(current_hours));
+            Some(target_user)
+        } else {
+            None
+        };
         if let Some(w) = db.workspace(cx.ws).map_err(core_err)? {
             now.insert("item_prefix".into(), json!(w.item_prefix));
         }
@@ -2763,12 +2877,39 @@ impl ChangeOp for CoreSettingsPatch {
             field_shown("settings", k, false, k, &harnesses)
         });
         let prefix = back.remove("item_prefix");
+        let away_back = back.remove(ws_settings::AWAY_HOURS_KEY);
+        let mut wrote_away = false;
+        if let Some(prev) = away_back {
+            let target_user = verify_member_setting_actor(tx, cx, member_user.as_deref())?;
+            let prev_hours = jstr(&prev);
+            if !ws_settings::allowed(ws_settings::AWAY_HOURS_KEY, &prev_hours) {
+                return Err(ApiError::rule(steve_i18n::t!("core.settings.not_found")));
+            }
+            steve_store::MemberSettings(tx)
+                .set_away_hours(cx.ws, &target_user, &prev_hours, steve_store::now())
+                .map_err(core_err)?;
+            tx.emit(steve_types::DomainEvent::from(
+                steve_types::ConfigEvent::Settings {
+                    ws: cx.ws.into(),
+                    id: cx.ws.into(),
+                },
+            ));
+            wrote_away = true;
+        }
         if !back.is_empty() {
             db.settings_set(cx.ws, &back, cx.actor).map_err(core_err)?;
         }
         if let Some(pre) = prefix.filter(truthy) {
             db.workspace_patch(cx.ws, patch![item_prefix: jstr(&pre)])
                 .map_err(core_err)?;
+        }
+        if wrote_away {
+            metrics::counter!(
+                "steve_member_settings_updates_total",
+                "setting" => "away_hours",
+                "source" => "undo",
+            )
+            .increment(1);
         }
         Ok(())
     }
@@ -2938,7 +3079,19 @@ mod tests {
         assert_eq!(d["archDays"], "30");
         assert_eq!(d["quotaAutoHandoff"], "on");
         assert_eq!(d["quotaWaitMinutes"], "10");
-        assert_eq!(d.len(), 12);
+        assert_eq!(d.len(), 11);
+        assert!(!d.contains_key("reduceMotion"));
+        assert!(
+            !ws_settings::allowed("reduceMotion", "开")
+                && !ws_settings::allowed("reduceMotion", "关")
+        );
+        assert!(!AUTO_SETTINGS.contains(&"reduceMotion"));
+        assert!(setting_label_shown("reduceMotion").is_none());
+        assert!(
+            !core_options()
+                .iter()
+                .any(|l| l.starts_with("settings:look"))
+        );
         assert!(!d.contains_key("lang") && !d.contains_key("home"));
         assert!(
             !ws_settings::allowed("lang", "简体中文") && !ws_settings::allowed("lang", "English")
@@ -2972,7 +3125,10 @@ mod tests {
             .into_iter()
             .map(|(k, _)| k)
             .collect();
-        assert_eq!(keys, ["general", "items", "notify", "look", "data"]);
+        assert_eq!(keys, ["general", "items", "myconn", "look", "data"]);
+        // each category's draft links an existing web Settings page
+        let routes: Vec<&str> = keys.iter().map(|k| settings_route(k)).collect();
+        assert_eq!(routes, ["general", "items", "myconn", "look", "retention"]);
     }
 
     #[test]

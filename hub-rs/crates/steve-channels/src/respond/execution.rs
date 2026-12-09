@@ -19,6 +19,12 @@ impl Channels {
                 return Ok(r);
             }
             match self.converse_web(plan, i).await {
+                Ok(Some(receipt)) if receipt.in_flight_duplicate => {
+                    let (label, reason) =
+                        crate::conversations::duplicate_in_flight_note(&receipt.message_id);
+                    r.label = label;
+                    r.composer_skip = Some(reason);
+                }
                 Ok(_) => r.label = NO_SEND_AS_YOU_COMMAND.into(),
                 Err(e) => {
                     tracing::warn!(
@@ -78,7 +84,7 @@ impl Channels {
     ) -> ChannelResult<Response> {
         let d = self.store().write(|tx| open_handoff(tx, plan))?;
         r.decision_id = Some(d);
-        if !plan.muted {
+        if plan.participation_mode == crate::spaces::ParticipationMode::Active {
             let owner = self
                 .store()
                 .read(|r| personas::owner_name_for_space(r, &plan.ws, &plan.space_id))?;
@@ -120,6 +126,14 @@ impl Channels {
                 return ControlFlow::Break(());
             }
             match self.converse(plan, command).await {
+                Ok(Some(receipt)) if receipt.in_flight_duplicate => {
+                    let (label, reason) =
+                        crate::conversations::duplicate_in_flight_note(&receipt.message_id);
+                    r.act = Act::Record;
+                    r.label = label;
+                    r.composer_skip = Some(reason);
+                    return ControlFlow::Break(());
+                }
                 Ok(Some(_)) => {
                     r.label = if command {
                         "你的指令，交给对话回答".into()
@@ -201,7 +215,7 @@ impl Channels {
                 r.out_message_id = Some(m);
                 r.decision_id = Some(d);
             }
-            Act::CreateItem(_) => {
+            Act::CreateItem => {
                 let d = self.store().write(|tx| open_handoff(tx, plan))?;
                 r.act = Act::Handoff;
                 r.label = "转给你，可以转成事项".into();

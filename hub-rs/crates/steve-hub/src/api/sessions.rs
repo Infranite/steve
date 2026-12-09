@@ -12,7 +12,7 @@ use steve_store::{StoreError, Views};
 
 use super::{
     ApiResult, AppState, Ctx, Noun, blocking, check_file_ids, check_len, json_body, objs, ok,
-    ok_true, own, sess_out, str_of,
+    ok_true, own, sess_out,
 };
 use crate::error::ApiError;
 use crate::wire::store::Obj;
@@ -378,12 +378,43 @@ pub async fn link(
     own_session(&st, &c.ws, &id).await?;
     let req: LinkBody = json_body(&b)?;
     st.write(move |r| {
-        let i = own(r.item_get(&req.item)?, &c.ws, Noun::Item)?;
-        let iid = str_of(&i, "id");
-        let mut p = Obj::new();
-        p.insert("item_id".into(), json!(iid));
-        p.insert("no".into(), json!(r.sessions_of_item(&iid)?.len() + 1));
-        r.session_patch(&id, &p)?;
+        let iid =
+            r.raw_store()
+                .write::<_, ApiError>(|w| {
+                    match steve_store::link_session_to_item_in(w, &c.ws, &id, &req.item)? {
+                        Ok(iid) => Ok(iid),
+                        Err(steve_store::SessionLinkRefusal::SessionNotFound) => {
+                            Err(ApiError::not_found(Noun::Session.missing()))
+                        }
+                        Err(steve_store::SessionLinkRefusal::ItemNotFound) => {
+                            Err(ApiError::not_found(Noun::Item.missing()))
+                        }
+                        Err(steve_store::SessionLinkRefusal::AlreadyBound) => Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.session.link_already_bound"),
+                        )),
+                        Err(steve_store::SessionLinkRefusal::Ended) => Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.session.link_ended"),
+                        )),
+                        Err(steve_store::SessionLinkRefusal::Readonly) => Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.session.imported_readonly"),
+                        )),
+                        Err(steve_store::SessionLinkRefusal::ItemNotTask) => Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.session.link_item_not_task"),
+                        )),
+                        Err(steve_store::SessionLinkRefusal::ItemClosed) => Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.item_gate.item_closed"),
+                        )),
+                        Err(steve_store::SessionLinkRefusal::ItemClosing) => Err(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.item_gate.item_closing"),
+                        )),
+                    }
+                })?;
         super::items::add_coded_timeline(
             r,
             &iid,
@@ -458,7 +489,7 @@ pub async fn resume(
 ) -> ApiResult {
     let s = own_session(&st, &c.ws, &id).await?;
     let homes = crate::resume::Homes::of(&st.cfg);
-    let is_owner = c.user.get("role").and_then(Value::as_str) == Some("owner");
+    let is_owner = super::is_hub_admin(&c);
     let session_state = if let Some(store) = st.modules.as_ref().map(|m| m.store.clone()) {
         let sid = id.clone();
         let data_dir = st.cfg.data_dir.clone();
@@ -501,7 +532,7 @@ pub async fn principal_state(
     Path(id): Path<String>,
 ) -> ApiResult {
     let s = own_session(&st, &c.ws, &id).await?;
-    if c.user.get("role").and_then(Value::as_str) != Some("owner") {
+    if !super::is_hub_admin(&c) {
         return Err(ApiError::Json(
             403,
             "Only the instance owner can inspect principal state directories.".into(),

@@ -51,6 +51,10 @@ impl W<'_> {
     }
 }
 
+pub fn changes_on<C: Read>(c: &mut C) -> Changes<'_, C> {
+    Changes(c)
+}
+
 fn changes(ws: &str) -> SelectStatement {
     Query::select()
         .columns([
@@ -116,6 +120,25 @@ impl<C: Read> Changes<'_, C> {
         self.0.all(
             q.order_by("created", order.clone())
                 .order_by("id", order)
+                .limit(limit.clamp(1, 500) as u64),
+            row,
+        )
+    }
+
+    pub fn for_targets(
+        &mut self,
+        ws: &str,
+        targets: &[String],
+        limit: usize,
+    ) -> Result<Vec<Change>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.0.all(
+            changes(ws)
+                .and_where(Expr::col("target").is_in(targets.iter().map(String::as_str)))
+                .order_by("created", Order::Desc)
+                .order_by("id", Order::Desc)
                 .limit(limit.clamp(1, 500) as u64),
             row,
         )

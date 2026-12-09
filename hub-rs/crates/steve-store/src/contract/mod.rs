@@ -16,14 +16,17 @@ pub mod account_rows;
 pub mod accounts;
 pub(crate) mod alarms;
 pub mod approval;
+pub mod attention_intake;
 mod attribute_rows;
 pub mod audit;
+pub mod auto_outputs;
 pub(crate) mod automation;
 mod backend;
 pub mod backup_policy;
 mod bot_rows;
 pub mod bots;
 mod catalog_rows;
+pub mod change_requests;
 pub mod changesets;
 pub mod channel_feed;
 pub mod channel_messages;
@@ -56,11 +59,13 @@ mod grant_rows;
 pub mod grants;
 pub mod health_watch;
 pub mod item_delivery;
+pub mod item_proposals;
 pub mod items;
 mod knowledge_references;
 pub mod links;
 pub mod mail;
 mod match_rules;
+pub mod member_settings;
 mod memory_index;
 mod merge_proposals;
 pub(crate) mod message_sources;
@@ -75,8 +80,10 @@ pub mod operations;
 pub mod parties;
 mod party_rows;
 mod passkey_rows;
+pub mod plugin_install_effects;
 #[cfg(test)]
 mod postgres;
+pub mod profile;
 mod project_rows;
 pub mod projects;
 pub(crate) mod read_models;
@@ -128,16 +135,26 @@ pub use flow_sources::{FlowSources, SourceConfig};
 pub use flow_triggers::{DueTrigger, FlowTriggers};
 pub use flow_waits::{FlowWaits, NewWait};
 pub use grant_rows::{FlowGrant, GrantRows, NewVaultGrant, VaultGrant, VaultGrantRecord};
+pub use item_proposals::{
+    ItemProposalRow, NewItemProposal, PendingChatOrigin, PendingLinkSpec, ProposalStatus,
+    StoredProposalCandidate,
+};
 pub use knowledge_references::{
     FileInfo, FileReads, ItemEvidence, MessageEvidence, ProjectRef, References, SessionEvidence,
 };
 pub use match_rules::{MatchRule, MatchRules, PrefixConfig};
+pub use member_settings::MemberSettings;
 pub use memory_index::{
     Added as AddedMemoryIndex, Index as MemoryIndexData, IndexedRange, MemoryIndex,
     Range as MemoryRange,
 };
-pub use merge_proposals::{ContactMerge, ContactMerges, MergeProposals, NewMergeProposal};
-pub use party_rows::{CANONICAL_PARTY_MAX_HOPS, ContactQuery, NewParty, Party, PartyPatch};
+pub use merge_proposals::{
+    ContactMerge, ContactMerges, MergeProposals, NewMergeProposal, Proposal, ProposalMeta,
+};
+pub use party_rows::{
+    ActiveHumanNameIndex, CANONICAL_PARTY_MAX_HOPS, ContactQuery, NameMatch, NewParty, Party,
+    PartyPatch, normalize_human_name,
+};
 pub use passkey_rows::{PasskeyInfo, PasskeyRows};
 pub use project_rows::{ProjectRows, TagRows};
 pub use revisions::Revisions;
@@ -150,9 +167,9 @@ pub(crate) use sqlite::Sqlite;
 pub use steward_rows::{Key as StewardKey, Steward, Stewards};
 pub use systems::{System, Systems, builtin_system_name, is_builtin_system};
 pub use team_rows::{Details as TeamDetails, MembershipRow, SyncedTeam, TeamRef, Teams};
-pub use user_rows::{AuthSessions, UserRows};
+pub use user_rows::{AuthSessions, HUB_ADMIN_ROLE, UserRows, is_hub_admin_role};
 pub use workspace_settings::{HTTP_ALLOW_PRIVATE, WorkspaceSettings};
-pub use workspaces::{Members, Workspaces};
+pub use workspaces::{Members, WORKSPACE_OWNER_ROLE, Workspaces, is_workspace_owner_role};
 
 use crate::{BusEvent, Result, Store, StoreError};
 
@@ -166,9 +183,9 @@ pub struct R<'a> {
 /// The write transaction (or a scope of it).
 pub struct W<'a> {
     db: &'a mut dyn Backend,
-    store: &'a Store,
+    pub(crate) store: &'a Store,
     // SQLite repositories reuse the writer for SQLite-specific queries and fixtures.
-    pub(super) conn: &'a Connection,
+    pub(crate) conn: &'a Connection,
 }
 
 pub(crate) struct ReadConnection {
@@ -414,8 +431,16 @@ mod sealed {
             s: &S,
             mut visit: impl FnMut(&Row<'_>) -> Result<()>,
         ) -> Result<()> {
+            #[cfg(feature = "testkit")]
+            crate::testkit::record_read_statement();
             let db = self.db();
             let (sql, values) = db.dialect().render(s)?;
+            #[cfg(feature = "testkit")]
+            return db.query(&sql, &values, &mut |row| {
+                crate::testkit::record_read_row();
+                visit(row)
+            });
+            #[cfg(not(feature = "testkit"))]
             db.query(&sql, &values, &mut visit)
         }
 

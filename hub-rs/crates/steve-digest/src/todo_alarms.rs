@@ -55,12 +55,15 @@ impl AlarmSource for TodoAlarms {
     }
 
     fn plan(&self, c: &mut W<'_>, ws: &str, id: &str, _now: i64) -> FlowResult<Vec<Want>> {
-        let p = Todos(c).get(ws, id)?.map(|row| Plan {
-            owner: row.owner,
-            state: row.state,
-            remind_at: row.fields.remind_at,
-            snooze_until: row.fields.snooze_until,
-        });
+        let p = Todos(c)
+            .get(ws, id)?
+            .filter(|row| row.fields.assignee != steve_types::TodoAssignee::Steve.as_str())
+            .map(|row| Plan {
+                owner: row.owner,
+                state: row.state,
+                remind_at: row.fields.remind_at,
+                snooze_until: row.fields.snooze_until,
+            });
         Ok(p.map(|p| wants(&p)).unwrap_or_default())
     }
 
@@ -71,7 +74,9 @@ impl AlarmSource for TodoAlarms {
         id: &str,
         _kind: &str,
     ) -> FlowResult<Option<AlarmLine>> {
-        let Some(row) = Todos(c).get(ws, id)?.filter(|row| row.state == "open") else {
+        let Some(row) = Todos(c).get(ws, id)?.filter(|row| {
+            row.state == "open" && row.fields.assignee != steve_types::TodoAssignee::Steve.as_str()
+        }) else {
             return Ok(None);
         };
         let zone = Zone::for_user(c, ws, Some(&row.owner))?;

@@ -139,7 +139,7 @@ pub struct ItemOut {
 
 fn event(tx: &mut W<'_>, ws: &str, item: &str) {
     tx.emit(steve_types::DomainEvent::from(
-        steve_types::VaultEvent::Vault {
+        steve_types::VaultEvent::VaultConfig {
             id: {
                 let value: String = item.into();
                 steve_types::VaultItemId::from(value)

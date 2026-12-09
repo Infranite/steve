@@ -686,8 +686,13 @@ pub async fn run(
                     tx.emit(steve_types::ChannelsEvent::Space {
                         ws: v.ws.clone().into(),
                         id: id.as_str().into(),
+                        kind: steve_types::SpaceEventKind::Config,
                     });
                 }
+                tx.emit(steve_types::ChannelsEvent::SpaceCleanup {
+                    ws: v.ws.clone().into(),
+                    id: t.account_id.as_str().into(),
+                });
                 Ok(s)
             })?;
             out.backup = Some(snapshot);

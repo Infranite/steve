@@ -14,6 +14,7 @@
 //! - Zero platform-specific logic or branching (`PlatformCode` is metadata only).
 //! - Single unified [`ChannelDriver`] + [`AccountMode`] replacing legacy split channel traits.
 
+pub mod attention;
 pub mod capabilities;
 pub mod content;
 pub mod driver;
@@ -31,7 +32,8 @@ pub use capabilities::{
     CapabilityState, CardSpec, ChannelCapabilities, ChannelHello, ChannelLimits, DeleteSpec,
     DepartmentRef, DirectorySpec, EditSpec, HistorySpec, InteractivitySpec, LiveTurnSpec,
     NativeLinkSpec, OrgMemberProfile, ProfileDecl, ReactionSpec, ReadStateSpec, ReplyQuoteSpec,
-    RichTextSpec, SignalSpec, TenantInfo, TenantKind, ThreadModel, ThreadSpec, WritePolicy,
+    RichTextSpec, SignalSpec, TenantInfo, TenantKind, ThreadModel, ThreadSpec, WorkLocation,
+    WritePolicy,
 };
 pub use content::{
     AttachmentRef, CardAction, CardActionStyle, CardField, CardHeader, CardSelectOption, CardTone,
@@ -209,8 +211,12 @@ pub const HUB_INTERNAL_ID_PREFIX: &str = "fp:";
 /// Maximum length of `DriverMetricsSnapshot::upstream_latency_ms` samples per report.
 pub const MAX_METRIC_LATENCY_SAMPLES: usize = 128;
 
-/// Maximum byte length of human-facing `tenant.name`, department names, and titles.
+/// Maximum byte length of human-facing `tenant.name`, department names, titles, and location
+/// city/region/site labels.
 pub const MAX_TENANT_NAME_BYTES: usize = 128;
+
+/// Maximum byte length of ISO country/region codes in [`WorkLocation::country_code`].
+pub const MAX_COUNTRY_CODE_BYTES: usize = 8;
 
 /// Maximum verified corporate email domains reported in `TenantInfo.verified_domains`.
 pub const MAX_VERIFIED_DOMAINS: usize = 32;

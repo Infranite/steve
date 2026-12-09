@@ -5834,6 +5834,7 @@ dependencies = [
  "axum",
  "chrono",
  "chrono-tz",
+ "metrics",
  "regex",
  "rust-i18n",
  "serde",
@@ -5858,6 +5859,7 @@ dependencies = [
  "axum",
  "chrono",
  "chrono-tz",
+ "metrics",
  "regex",
  "reqwest",
  "rquickjs",
@@ -6346,6 +6348,7 @@ dependencies = [
  "steve-node-api",
  "steve-runtime",
  "steve-store",
+ "steve-types",
  "tempfile",
  "tokio",
  "tracing",
@@ -6375,6 +6378,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "uuid",
 ]
 

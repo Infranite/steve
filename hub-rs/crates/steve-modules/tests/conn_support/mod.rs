@@ -579,7 +579,7 @@ pub async fn oauth_round_trip(h: &H, who: &Caller, start: Value) -> String {
 
 pub fn account_of(location: &str) -> String {
     location
-        .strip_prefix("/#/accounts/")
+        .strip_prefix("/#/settings/connections/accounts/")
         .unwrap_or_else(|| panic!("not a success redirect: {location}"))
         .to_string()
 }

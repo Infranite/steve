@@ -1,4 +1,4 @@
-/* Single-connection detail view (#/integrations/connections/:id?focus=<domain>):
+/* Single-connection detail view (#/settings/connections/connections/:id?focus=<domain>):
  * one account = one card, showing only the capabilities this connection actually has, direct jumps to its linked data,
  * live capability toggles, and abnormal-only status badges. */
 import { useEffect, useState } from "react"
@@ -26,7 +26,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Badge } from "@/components/affect/badge-clean"
 import { IntegrationRow } from "@/components/affect/integration-settings-clean"
-import { Disclosure, Empty, go, Group, Page, Row, SectionLabel } from "@/ui"
+import { Disclosure, Empty, go, Group, Row, SectionLabel } from "@/ui"
 import { SettingsFrame } from "@/settings-shell"
 import { Select } from "@/view-shared"
 import { t as tr, useT } from "@/i18n"
@@ -147,7 +147,7 @@ export function formatLinkedSub(link: ILinkedSummary, t: ReturnType<typeof useT>
 const DOMAIN_LINK_HREF: Partial<Record<DomainId, string>> = {
   calendar: "#/calendar",
   mail: "#/mail",
-  repo: "#/github",
+  repo: "#/settings/connections/github",
   directory: "#/orgs",
   docs: "#/knowledge",
 }
@@ -307,7 +307,6 @@ export function ConnectionDetailView({
   x,
   reload,
   onDisconnect,
-  embedded = false,
   back: backProp,
   paneId = "connections",
 }: {
@@ -316,22 +315,17 @@ export function ConnectionDetailView({
   x: Integrations
   reload: () => void
   onDisconnect: (req: DisconnectRequest) => void
-  embedded?: boolean
   back?: [string, string]
   paneId?: string
 }) {
   const t = useT()
   const resolved = findResolvedConnection(x, connId)
-  const back: [string, string] = backProp ?? ["#/integrations", t("integrations:page.title")]
+  const back: [string, string] = backProp ?? ["#/settings/connections", t("integrations:page.title")]
   if (!resolved) {
     const empty = <Empty title={t("integrations:detail.notFound")} sub={t("integrations:detail.notFoundSub")} />
-    return embedded ? (
-      <SettingsFrame title={back[1]} back={back} wide paneId={paneId}>{empty}</SettingsFrame>
-    ) : (
-      <Page title={t("integrations:page.title")} back={back}>{empty}</Page>
-    )
+    return <SettingsFrame title={back[1]} back={back} wide paneId={paneId}>{empty}</SettingsFrame>
   }
-  return <DetailBody resolved={resolved} focus={focus} x={x} reload={reload} onDisconnect={onDisconnect} embedded={embedded} back={back} paneId={paneId} />
+  return <DetailBody resolved={resolved} focus={focus} x={x} reload={reload} onDisconnect={onDisconnect} back={back} paneId={paneId} />
 }
 
 function DetailBody({
@@ -340,7 +334,6 @@ function DetailBody({
   x,
   reload,
   onDisconnect,
-  embedded,
   back,
   paneId,
 }: {
@@ -349,7 +342,6 @@ function DetailBody({
   x: Integrations
   reload: () => void
   onDisconnect: (req: DisconnectRequest) => void
-  embedded: boolean
   back: [string, string]
   paneId: string
 }) {
@@ -379,8 +371,8 @@ function DetailBody({
 
   const C = useHubQuery(
     ["integrations", "channels", "detail", c.id],
-    () => (hasIm ? channelsApi.accounts() : Promise.resolve([])),
-    { events: ["connection", "space", "channel"] },
+    () => (hasIm ? channelsApi.accounts(x) : Promise.resolve([])),
+    { events: ["connection", "channel", "persona"], refetchOnVisible: true },
   )
   const chans = C.data ?? null
   const chan = chans?.find((a) => a.connection.id === c.id) ?? null
@@ -673,14 +665,10 @@ function DetailBody({
       </div>
     </>
   )
-  return embedded ? (
+  return (
     <SettingsFrame title={titleNode} sub={metaParts.join(" · ")} lead={leadNode} toolbar={toolbarNode} back={back} wide paneId={paneId}>
       {body}
     </SettingsFrame>
-  ) : (
-    <Page title={titleNode} sub={metaParts.join(" · ")} lead={leadNode} toolbar={toolbarNode} back={back} max={760}>
-      {body}
-    </Page>
   )
 }
 
@@ -772,7 +760,7 @@ function ChannelSettingsBlock({
   const spaces = allSpaces ?? chan.spaces
 
   return (
-    <div className="mt-4 flex flex-col gap-2" data-channel-settings>
+    <div className="mt-4 flex flex-col gap-2" data-channel-settings data-spaces-loaded={kind !== "you" || !chan.trigger || allSpaces !== null ? "true" : "false"}>
       <SectionLabel className="mb-0">{t("integrations:detail.channelSettings")}</SectionLabel>
       <Group>
         <Row title={kind === "steve" ? t("integrations:inst.defaultNew") : t("integrations:inst.defaultAny")} data-default-role={v}>

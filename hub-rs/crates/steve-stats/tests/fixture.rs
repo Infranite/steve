@@ -1,7 +1,7 @@
 //! The metrics on a small database shaped like production, with the expected figures worked out
 //! by hand below.
 //!
-//! All times are minutes after 2026-11-01 00:00 UTC; the workspace's `stats.tz` is UTC.
+//! All times are minutes after 2026-11-01 00:00 UTC; the workspace's `stats.timezone` is UTC.
 
 use steve_stats::metrics::{By, Query, breakdown, daily, prices_of, summary, wip_by_day};
 use steve_stats::{refresh, views};
@@ -421,9 +421,9 @@ fn refresher_consumes_pending_rebuild_marker_and_recuts_days_atomically() {
         })
         .unwrap();
 
-    // Simulate migration 159 switching the workspace owner to Asia/Shanghai and flagging
-    // stat_rebuild_pending without having rebuilt stat_daily yet.
-    steve_store::testkit::modules::set_owner_timezone(&s, WS, Some("Asia/Shanghai")).unwrap();
+    // Simulate migration or owner update switching the workspace's stats timezone to Asia/Shanghai
+    // and flagging stat_rebuild_pending without having rebuilt stat_daily yet.
+    steve_store::testkit::stats::set_timezone(&s, WS, Some("Asia/Shanghai")).unwrap();
     s.write::<_, steve_store::StoreError>(|w| {
         steve_store::statistics::StatRebuilds(w).flag(WS, "migration_159_timezone", 1)?;
         Ok(())

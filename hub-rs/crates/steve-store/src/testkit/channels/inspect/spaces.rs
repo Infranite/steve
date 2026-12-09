@@ -269,7 +269,7 @@ pub fn space_member_role_by_space_and_account(
 pub fn space_coalescemax_by_space(store: &Store, space_id: &str) -> Result<Vec<Value>> {
     single_row(
         store,
-        r#"SELECT coalesce(max(muted), 0) FROM space_settings WHERE space_id = ?"#,
+        r#"SELECT coalesce(max(CASE WHEN participation_mode = 'active' THEN 0 ELSE 1 END), 0) FROM space_settings WHERE space_id = ?"#,
         [space_id],
     )
 }

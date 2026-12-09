@@ -31,7 +31,7 @@ use steve_store::{
 
 use super::repo::{self, AttrDef, AttrValue, PARTY, Party, PartyPatch};
 use super::service::{self as svc, ContactBrief};
-use super::{MergeContext, PartyHooks, Ports, SplitContext};
+use super::{MergeContext, MergeOrigin, PartyHooks, Ports, SplitContext};
 use crate::decisions::{self, DecisionCx, DecisionHandler, DecisionOutcome};
 use crate::{ApiError, ApiResult, Body, Caller, Modules, Registry};
 
@@ -81,9 +81,8 @@ pub struct Moved {
     pub tags_shared: Vec<String>,
     /// Steward rows (they move like accounts).
     pub stewards: super::stewards::MovedStewards,
-    /// Whether this merge ran through [`merge_tx_confirmed`]. `None` on pre-PR2 legacy rows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confirmed: Option<bool>,
+    /// Whether this merge ran through [`merge_tx_confirmed`].
+    pub confirmed: bool,
     /// [`PartyHooks::on_merge`] results by [`PartyHooks::name`].
     pub hooks: Map<String, Value>,
 }
@@ -235,7 +234,15 @@ pub fn merge_tx(
     from_id: &str,
     into_id: &str,
 ) -> ApiResult<String> {
-    merge_tx_inner(tx, hooks, viewer, actor, from_id, into_id, false)
+    merge_tx_inner(
+        tx,
+        hooks,
+        viewer,
+        actor,
+        from_id,
+        into_id,
+        MergeOrigin::Background,
+    )
 }
 
 /// Confirmed merge path allowing `into` to be “我”.
@@ -243,7 +250,7 @@ pub fn merge_tx(
 /// MUST ONLY be called from an explicit human-confirmed or OAuth-self-proven flow:
 /// - manual `POST /contacts/:id/merge` (`merge`)
 /// - human-approved `party_merge` decision resolution (`PartyMerge::resolve`)
-/// - OAuth-verified self identity claim (`accounts::claim::claim_self`)
+/// - OAuth-verified self identity reclaim (`accounts::claim::reclaim_self_keys`)
 pub fn merge_tx_confirmed(
     tx: &mut W<'_>,
     hooks: &[Arc<dyn PartyHooks>],
@@ -252,7 +259,15 @@ pub fn merge_tx_confirmed(
     from_id: &str,
     into_id: &str,
 ) -> ApiResult<String> {
-    merge_tx_inner(tx, hooks, viewer, actor, from_id, into_id, true)
+    merge_tx_inner(
+        tx,
+        hooks,
+        viewer,
+        actor,
+        from_id,
+        into_id,
+        MergeOrigin::Confirmed,
+    )
 }
 
 fn merge_tx_inner(
@@ -262,8 +277,9 @@ fn merge_tx_inner(
     actor: &str,
     from_id: &str,
     into_id: &str,
-    allow_into_me: bool,
+    origin: MergeOrigin,
 ) -> ApiResult<String> {
+    let allow_into_me = origin == MergeOrigin::Confirmed;
     let ws = viewer.ws.as_str();
     let from = own_contact(tx, viewer, from_id)?;
     let into = own_contact(tx, viewer, into_id)?;
@@ -287,7 +303,7 @@ fn merge_tx_inner(
     }
     let (fr, ir) = (pref(&from.id), pref(&into.id));
     let mut moved = Moved {
-        confirmed: Some(allow_into_me),
+        confirmed: allow_into_me,
         ..Default::default()
     };
     let id = uid("mg");
@@ -309,7 +325,7 @@ fn merge_tx_inner(
         from: &from.id,
         into: &into.id,
         actor,
-        confirmed: allow_into_me,
+        origin,
         now: ts,
     };
     for h in hooks {
@@ -597,21 +613,11 @@ pub struct Proposal {
     /// Human-readable label for `from` (placeholder like “未知飞书用户” while `from.name` is a raw
     /// handle or qualified `:value` tail).
     pub from_label: String,
-    /// `true` when `from.name` is still a raw/opaque handle rather than a real display name.
-    pub from_nameless: bool,
+    pub from_card: steve_types::MergePartyCard,
     pub into: ContactBrief,
-    pub account: Option<ProposalAccount>,
-    pub reason: String,
+    pub into_card: steve_types::MergePartyCard,
+    pub reason: steve_types::MergeProposalReason,
     pub decision_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ProposalAccount {
-    pub id: String,
-    pub handle: String,
-    pub opaque: bool,
-    pub system: String,
-    pub system_name: String,
 }
 
 /// `GET /merges`: `{proposals, unconfirmed, quiet}` (需要你判断).
@@ -735,14 +741,16 @@ pub fn split(m: &Modules, ports: &Ports, who: &Caller, id: &str) -> ApiResult<()
         .write(|tx| split_tx(tx, &ports.hooks, &viewer, &who.me, id))
 }
 
-/// `GET /merges`: open proposals whose two contacts are still active and visible, and the unconfirmed
-/// contacts.
+/// `GET /merges`: open proposals whose two contacts are still active and visible (filtering out
+/// name-based proposals rendered ambiguous by another active namesake across the workspace), and
+/// the unconfirmed contacts.
 pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
     let (viewer, _) = svc::start(m, who)?;
     m.store.read::<_, steve_store::StoreError>(|r| {
         Ok((|| {
             let platforms = crate::accounts::service::PlatformResolver::load(r, &viewer.ws)?;
             let rows = MergeProposals(r).pending(&viewer.ws)?;
+            let mut name_index: Option<steve_store::ActiveHumanNameIndex> = None;
             let mut proposals = Vec::new();
             for row in rows {
                 let (id, f, i, account, reason, decision_id) = (
@@ -759,47 +767,68 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
                 ) else {
                     continue;
                 };
-                let account = match account {
-                    Some(a) => match steve_store::Accounts(r).get(&a)? {
-                        Some(a) => {
-                            let sys = platforms.resolve_system(r, &a)?;
-                            let opaque =
-                                crate::accounts::is_opaque_handle(&a.family, &a.handle_display);
-                            Some(ProposalAccount {
-                                id: a.id,
-                                handle: a.handle_display,
-                                opaque,
-                                system: sys.id,
-                                system_name: sys.name,
-                            })
-                        }
-                        None => None,
-                    },
-                    None => None,
-                };
-                let mut from_nameless = party_name_is_raw(r, &viewer.ws, &f.id, &f.name)?;
-                if !from_nameless && let Some(pa) = account.as_ref() {
-                    let extra = steve_store::Accounts(r).handles_of(&pa.id)?;
-                    if crate::accounts::matches_raw_handle(
-                        &f.name,
-                        std::iter::once(pa.handle.as_str())
-                            .chain(extra.iter().map(|(h, _)| h.as_str())),
+                if matches!(
+                    reason,
+                    steve_types::MergeProposalReason::SameNameSameOrg { .. }
+                        | steve_types::MergeProposalReason::SignatureSameOrg { .. }
+                ) {
+                    let index = match name_index.as_mut() {
+                        Some(idx) => idx,
+                        None => name_index.insert(
+                            steve_store::Contacts::new(r).active_human_name_index(&viewer.ws)?,
+                        ),
+                    };
+                    if crate::accounts::identify::is_name_proposal_ambiguous_in_index(
+                        index, &f.id, &i.id, &reason,
                     ) {
-                        from_nameless = true;
+                        crate::accounts::identify::record_name_proposal_hidden_on_pending();
+                        continue;
                     }
                 }
-                let from_label = if from_nameless {
-                    unknown_label(account.as_ref().map(|a| a.system_name.as_str()))
+                let acc_row = match account {
+                    Some(a) => steve_store::Accounts(r).get(&a)?,
+                    None => None,
+                };
+                let mut is_nameless = party_name_is_raw(r, &viewer.ws, &f.id, &f.name)?;
+                let system_name = match acc_row.as_ref() {
+                    Some(a) => {
+                        let sys = platforms.resolve_system(r, a)?;
+                        if !is_nameless {
+                            let extra = steve_store::Accounts(r).handles_of(&a.id)?;
+                            if crate::accounts::matches_raw_handle(
+                                &f.name,
+                                std::iter::once(a.handle_display.as_str())
+                                    .chain(extra.iter().map(|(h, _)| h.as_str())),
+                            ) {
+                                is_nameless = true;
+                            }
+                        }
+                        Some(sys.name)
+                    }
+                    None => None,
+                };
+                let from_label = if is_nameless {
+                    unknown_label(system_name.as_deref())
                 } else {
                     f.name.clone()
                 };
+                let from_card = crate::accounts::identify::build_merge_party_card(
+                    r,
+                    &viewer,
+                    &f,
+                    acc_row.as_ref(),
+                    &platforms,
+                )?;
+                let into_card = crate::accounts::identify::build_merge_party_card(
+                    r, &viewer, &i, None, &platforms,
+                )?;
                 proposals.push(Proposal {
                     id,
                     from: svc::brief(r, &viewer, ports, &f)?,
                     from_label,
-                    from_nameless,
+                    from_card,
                     into: svc::brief(r, &viewer, ports, &i)?,
-                    account,
+                    into_card,
                     reason,
                     decision_id,
                 });
@@ -924,23 +953,35 @@ pub struct PartyMerge {
 
 fn proposal(tx: &mut W<'_>, id: &str) -> ApiResult<Option<(String, String, String, String)>> {
     Ok(MergeProposals(tx)
-        .get(id)?
+        .get_meta(id)?
         .map(|p| (p.ws, p.from, p.into, p.status)))
 }
 
 impl DecisionHandler for PartyMerge {
     fn resolve(&self, tx: &mut W<'_>, cx: &DecisionCx, d: &Decision) -> ApiResult<DecisionOutcome> {
-        let (ws, from, into, status) = proposal(tx, &d.subject_id)?
-            .filter(|p| p.0 == cx.ws)
+        let prop = MergeProposals(tx)
+            .get_one(&d.subject_id)?
+            .filter(|p| p.ws == cx.ws)
             .ok_or_else(|| ApiError::not_found("合并提议"))?;
-        if status != "open" {
+        if prop.status != "open" {
             return Err(ApiError::conflict(steve_i18n::t!(
                 "modules.merge.proposal_handled"
             )));
         }
+        let (ws, from, into, reason) = (prop.ws, prop.from, prop.into, prop.reason);
         let mut result = decisions::choice_result(cx);
         match cx.choice {
             "merge" => {
+                if crate::accounts::identify::is_name_proposal_ambiguous(
+                    tx, &ws, &from, &into, &reason,
+                )? {
+                    set_proposal(tx, &d.subject_id, "expired")?;
+                    crate::accounts::identify::record_name_proposal_expired();
+                    return Ok(DecisionOutcome::Expired(json!({
+                        "expired": true,
+                        "reason": "ambiguous_namesake"
+                    })));
+                }
                 // Marked first so that merge_tx leaves this decision to the dispatcher.
                 set_proposal(tx, &d.subject_id, "merged")?;
                 let viewer = Viewer::bare(&ws, cx.actor);

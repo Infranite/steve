@@ -44,11 +44,14 @@ async function open(options = {}) {
     if (p === "/api/me") return json({ user: { id: "user-member", name: me.name, email: null, role: "member" }, version: "fixture", web_version: "fixture" })
     if (p === "/api/me/contact") return model.meFail ? error() : json(me)
     if (p === "/api/me/notification-targets") return model.targetsFail ? error() : json({ targets: model.targets })
-    if (p === "/api/me/notification-policy" && method === "GET") return model.policyFail ? error() : json(resource.policy)
+    if (p === "/api/me/notification-policy" && method === "GET") {
+      if (options.otherPolicyGate && workspace === "ws_2") await options.otherPolicyGate
+      return model.policyFail ? error() : json(resource.policy)
+    }
     if (p === "/api/me/notification-policy" && method === "PUT") {
       if (model.putFail) return error()
       if (model.putGate) { model.putSent(); await model.putGate }
-      resource.policy = req.postDataJSON(); return json({ ok: true })
+      resource.policy = req.postDataJSON(); model.putDone?.(); return json({ ok: true })
     }
     if (p === "/api/me/notifications") return model.inboxFail ? error() : json(resource.inbox)
     if (p.endsWith("/seen") && p.startsWith("/api/me/notifications/")) {
@@ -67,6 +70,11 @@ async function open(options = {}) {
 const choose = async (page, hook, name) => { await page.locator(hook).click(); await page.getByRole("option", { name, exact: false }).click() }
 const fits = async (page) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `no overflow at ${(await page.viewportSize()).width}`)
 const saved = (page) => page.locator("[data-notify-save-status]").filter({ hasText: "已保存" })
+const waitPolicyReady = async (page, refreshLabel = "检查会话") => {
+  await page.locator("[data-notification-policy]").waitFor()
+  await page.locator("[data-notify-enabled]").waitFor()
+  if (refreshLabel) await page.locator("[data-personal-notifications] button:not([disabled])", { hasText: refreshLabel }).waitFor()
+}
 try {
   // GET error and retry; never render/save a fabricated default policy.
   {
@@ -83,6 +91,7 @@ try {
   // Real PUT shape, explicit consent, overnight minute inputs, failure is not reported as saved.
   {
     const { page, model, calls } = await open()
+    await waitPolicyReady(page)
     await page.locator("[data-notify-enabled]").click()
     await page.locator("[data-notify-consent]").waitFor()
     await choose(page, "[data-notify-mode]", "即时 · Bot 私聊")
@@ -114,6 +123,7 @@ try {
   // and saves no conversation (Steve never looks one up), a chosen one is saved as chosen.
   {
     const { page, model, calls } = await open()
+    await waitPolicyReady(page)
     await page.locator("[data-notify-enabled]").click()
     await choose(page, "[data-notify-mode]", "摘要 · 仅积累")
     assert.match(await page.locator("[data-notify-target]").innerText(), /只放进收件箱/)
@@ -153,6 +163,7 @@ try {
   // Settings has exactly one reading entry, no duplicate inbox or implicit seen calls.
   {
     const { page, calls } = await open()
+    await waitPolicyReady(page)
     await page.locator("[data-notification-feed]").waitFor()
     assert.equal(await page.locator("[data-notification-feed]").getAttribute("href"), "#/feed?kind=completion")
     assert.equal(await page.locator("[data-personal-notification]").count(), 0)
@@ -162,6 +173,7 @@ try {
   // Empty provider labels stay localized, never display opaque IDs as a human-readable option.
   {
     const { page, model } = await open({ targets: [{ ...target, space_name: "", party_name: "" }] })
+    await waitPolicyReady(page)
     await choose(page, "[data-notify-mode]", "即时 · Bot 私聊")
     await choose(page, "[data-notify-target]", "未命名会话")
     assert.match(await page.locator("[data-notify-target]").innerText(), /未命名会话/)
@@ -188,10 +200,12 @@ try {
   {
     const otherModel = { policy: { ...defaultPolicy, enabled: true, mode: "now", party_id: me.id, space_id: target.space_id }, inbox: [entry("b-waiting", { state: "waiting" })] }
     const unchangedB = structuredClone(otherModel)
-    let releasePut, putSent
+    let releasePut, putSent, putFinished, releaseOtherPolicy
     const putGate = new Promise((resolve) => { releasePut = resolve }), putStarted = new Promise((resolve) => { putSent = resolve })
-    const { page, calls, model, stateRequested, releaseState } = await open({ fullApp: true, otherModel, putGate, putSent, policy: { ...defaultPolicy, enabled: true, party_id: me.id } })
-    await page.locator("[data-notify-enabled]").waitFor()
+    const putDone = new Promise((resolve) => { putFinished = resolve })
+    const otherPolicyGate = new Promise((resolve) => { releaseOtherPolicy = resolve })
+    const { page, calls, model, stateRequested, releaseState } = await open({ fullApp: true, otherModel, putGate, putSent, putDone: putFinished, otherPolicyGate, policy: { ...defaultPolicy, enabled: true, party_id: me.id } })
+    await waitPolicyReady(page)
     await page.locator("[data-notify-enabled]").click()
     await page.locator("[data-notify-save]").click()
     await putStarted
@@ -210,16 +224,23 @@ try {
     await stateRequested
     await page.locator("[data-notify-enabled]").waitFor({ state: "detached" })
     releasePut()
-    for (let i = 0; i < 100 && model.policy.enabled !== false; i++) await new Promise((resolve) => setTimeout(resolve, 20))
+    await putDone
     assert.equal(model.policy.enabled, false, "A's save lands in A")
     const writes = calls.filter((c) => c.method === "PUT" || c.path.endsWith("/seen"))
     assert.equal(writes.length, 1)
     assert.ok(writes.every((c) => c.workspace === "ws_1"), "the in-flight save stays bound to A")
     assert.deepEqual(otherModel, unchangedB, "B policy and pending notification stay unchanged")
+    // Register the switch-completion toast before releasing ws_2 state: `[data-settings-back]` already set `#/`.
+    const switched = page.getByText("已切换到「Second workspace」").first().waitFor()
     releaseState()
+    await switched
     await page.waitForFunction(() => location.hash === "#/")
+    await page.locator("[data-chat-page]").waitFor()
     await page.goto(base + "/#/settings/notify")
     await page.locator("[data-notification-feed]").waitFor()
+    assert.equal(await page.locator("[data-notify-enabled]").count(), 0, "feed link renders independently before the policy form loads")
+    releaseOtherPolicy()
+    await waitPolicyReady(page)
     assert.ok(await page.locator("[data-notify-enabled]").isChecked(), "B must not inherit A's disabled draft")
     assert.equal(await page.locator('[data-personal-notification="n1"]').count(), 0)
     assert.deepEqual(otherModel, unchangedB)
@@ -228,7 +249,7 @@ try {
   // The actual full app, desktop/mobile viewports, both themes; accumulation modes explain their limits.
   for (const theme of ["light", "dark"]) for (const width of [1440, 390]) {
     const { page, calls } = await open({ theme, width, fullApp: true, policy: { ...defaultPolicy, quiet_start: 1320, quiet_end: 420 }, inbox: [entry("n1"), entry("n2", { body: "Long word: " + "portable".repeat(70), state: "submitted", seen_at: 1 })] })
-    await page.locator("[data-notify-enabled]").waitFor()
+    await waitPolicyReady(page)
     await choose(page, "[data-notify-mode]", "摘要 · 仅积累")
     assert.match(await page.locator("[data-notify-mode-scope]").innerText(), /只积累.*不生成.*不定时发送/)
     await fits(page)
@@ -273,7 +294,9 @@ try {
   }
   {
     const { page } = await open({ lang: "en", inbox: [], targets: [] })
+    await waitPolicyReady(page, "Check conversations")
     await page.getByRole("link", { name: "Read personal completion notifications in Feed", exact: true }).waitFor()
+    await page.locator("[data-notify-mode-scope]").waitFor()
     assert.match(await page.locator("[data-notify-mode-scope]").innerText(), /No messages or scheduled summaries/)
     await page.close()
   }

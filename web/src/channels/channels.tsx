@@ -2,7 +2,7 @@
  * connection that carries messages, whatever the provider, with provider badges and filters by provider and account;
  * the channel accounts; and 对外身份. Each space opens its own settings (rules, persona, mute, disclosure).
  * Routes: #/channels, #/channels/acc/:id, #/channels/space/:id, #/channels/personas[/:id]. Connecting a provider is
- * on 连接 (#/integrations); nothing here is specific to one provider. */
+ * on 连接 (#/settings/connections); nothing here is specific to one provider. */
 import { useMemo, useState } from "react"
 import { cn } from "cn"
 import { BanIcon, BellOffIcon, ChevronRightIcon, MessagesSquareIcon, PlugIcon } from "lucide-react"
@@ -37,9 +37,9 @@ const ALL = "__all"
 function ChannelsView() {
   const t = useT()
   const L = useHubQuery(["channels", "list"], async () => {
-    const [accounts, personas] = await Promise.all([channelsApi.accounts(), channelsApi.personas()])
-    return { accounts, personas }
-  }, { events: ["connection", "account", "space", "persona", "channel"] })
+    const accounts = await channelsApi.accounts()
+    return { accounts }
+  }, { events: ["connection", "account_config", "space", "space_cleanup", "persona", "channel"] })
   const [acc, setAcc] = useState(ALL), [showBlocked, setShowBlocked] = useState(false)
   const [busy, act] = useBusy()
   const data = L.data ?? null

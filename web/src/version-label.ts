@@ -8,17 +8,6 @@ export type BuildMeta = {
   commit?: string | null
 }
 
-/** Release builds are named `YYYYMMDD-HHMMSS-<commit>`; anything else (dev, SemVer, or hand-set STEVE_VERSION) is shown as is. */
-export function readableVersion(v: string): { when?: string; commit?: string; raw: string } {
-  const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})\d{2}-([0-9a-f]{6,40})(.*)$/i.exec(v)
-  return m ? { when: `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}`, commit: m[6].slice(0, 8) + m[7], raw: v } : { raw: v }
-}
-
-/** A version short enough for one line (the sidebar, ST-21): a legacy timestamp build by its commit, anything else as is. */
-export function shortVersion(v: string): string {
-  return readableVersion(v).commit ?? v
-}
-
 /** Whether the running Hub binary was built for the `pre-online` trial channel. */
 export function isPreOnlineBuild(meta?: BuildMeta | null): boolean {
   return meta?.channel?.trim() === PRE_ONLINE_CHANNEL
@@ -66,26 +55,24 @@ export function formatSidebarVersionLines(
   meta: BuildMeta | null | undefined,
   copy: SidebarVersionCopy,
 ): SidebarVersionLabels {
-  const webShort = shortVersion(loadedWeb)
   if (!hubVersion) {
     return {
       stacked: false,
-      text: copy.combined(webShort, copy.unknown),
+      text: copy.combined(loadedWeb, copy.unknown),
       title: copy.combined(loadedWeb, copy.fetching),
     }
   }
-  const hubShortBase = shortVersion(hubVersion)
   if (isPreOnlineBuild(meta)) {
     return {
       stacked: true,
-      frontend: copy.frontend(webShort),
-      backend: copy.backend(formatBuildVersion(hubShortBase, meta)),
+      frontend: copy.frontend(loadedWeb),
+      backend: copy.backend(formatBuildVersion(hubVersion, meta)),
       title: copy.combined(loadedWeb, formatBuildVersionTitle(hubVersion, meta)),
     }
   }
   return {
     stacked: false,
-    text: copy.combined(webShort, hubShortBase),
+    text: copy.combined(loadedWeb, hubVersion),
     title: copy.combined(loadedWeb, hubVersion),
   }
 }

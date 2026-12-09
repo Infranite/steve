@@ -234,6 +234,7 @@ fn cx(item: Option<&str>, session: Option<&str>) -> McpCx {
         bot_id: "mail".into(),
         item_id: item.map(String::from),
         session_id: session.map(String::from),
+        ..Default::default()
     }
 }
 
@@ -570,7 +571,10 @@ async fn to_item_and_the_panel() {
         assert_eq!(made[0].by, ME);
         assert_eq!(made[0].title, "预算审批流程");
         assert!(made[0].goal.contains("Alice"), "{}", made[0].goal);
-        assert_eq!(made[0].source, ("邮件".to_string(), "mail".to_string()));
+        assert_eq!(
+            made[0].source,
+            ("邮件".to_string(), steve_types::ItemSourceKind::Mail)
+        );
     }
     // once per thread while the item is open
     let (s, v) = call(&r, Some(&me()), "POST", &path, Some(&json!({}))).await;

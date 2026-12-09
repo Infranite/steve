@@ -16,16 +16,36 @@ use crate::methods::*;
 pub struct NodeServer<N: Node + ?Sized> {
     node: Arc<N>,
     /// True only for the colocated `--local-node` transport; remote Nodes refuse all host,
-    /// disk-housekeeping, project-setup, and stdio-MCP RPCs before decoding or dispatching.
+    /// disk-housekeeping, and stdio-MCP RPCs before decoding or dispatching.
     allow_host_ops: bool,
+    /// Live predicate controlling bounded remote project operations (`host.browse_dir`,
+    /// `host.describe_dir`, `host.register_root`, `host.unregister_root`, `host.project_setup_*`).
+    /// Evaluated on every RPC so `policy.json` hot-revocation takes effect immediately on
+    /// existing connections.
+    project_ops_gate: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl<N: Node + ?Sized> NodeServer<N> {
-    /// Server for a remote paired Node: refuses colocated host/disk/MCP RPCs.
+    /// Server for a remote paired Node: refuses colocated host/disk/MCP RPCs and defaults
+    /// remote project ops to closed unless enabled via [`Self::with_project_ops_gate`].
     pub fn new(node: Arc<N>) -> Arc<Self> {
         Arc::new(NodeServer {
             node,
             allow_host_ops: false,
+            project_ops_gate: Arc::new(|| false),
+        })
+    }
+
+    /// Server for a remote paired Node with a live predicate deciding whether bounded project
+    /// operations are currently permitted (e.g. `|| node.allows_project_ops()`).
+    pub fn with_project_ops_gate(
+        node: Arc<N>,
+        gate: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(NodeServer {
+            node,
+            allow_host_ops: false,
+            project_ops_gate: Arc::new(gate),
         })
     }
 
@@ -35,6 +55,7 @@ impl<N: Node + ?Sized> NodeServer<N> {
         Arc::new(NodeServer {
             node,
             allow_host_ops: true,
+            project_ops_gate: Arc::new(|| true),
         })
     }
 
@@ -51,6 +72,22 @@ impl<N: Node + ?Sized> NodeServer<N> {
         Err(Error::new(
             Code::Forbidden,
             "host operations are disabled on remote nodes",
+        ))
+    }
+
+    fn require_project_ops(&self, method: &str) -> ApiResult<()> {
+        if self.allow_host_ops || (self.project_ops_gate)() {
+            return Ok(());
+        }
+        metrics::counter!(
+            "steve_security_refusals_total",
+            "boundary" => "node_server",
+            "method" => method.to_owned()
+        )
+        .increment(1);
+        Err(Error::new(
+            Code::Forbidden,
+            "project operations require exec permission on this node",
         ))
     }
 }
@@ -86,6 +123,7 @@ impl<N: Node + ?Sized + 'static> Handler for NodeServer<N> {
             WORKSPACE_PREPARE => en(&n.prepare_workspace(de(p)?).await?),
             WORKSPACE_INSPECT => en(&n.workspace(de(p)?).await?),
             WORKSPACE_TIDY => en(&n.tidy_workspace(de(p)?).await?),
+            WORKSPACE_CHECK_REPO_ACCESS => en(&n.check_repo_access(de(p)?).await?),
             GIT_INSPECT => en(&n.git_facts(de(p)?).await?),
             GIT_APPLY => en(&n.git_apply(de(p)?).await?),
             EXEC_START => en(&n.exec(de(p)?).await?),
@@ -107,27 +145,35 @@ impl<N: Node + ?Sized + 'static> Handler for NodeServer<N> {
                 en(&n.scan_page(a.operation, a.page).await?)
             }
             HOST_BROWSE_DIR => {
-                self.require_host_ops(method)?;
+                self.require_project_ops(method)?;
                 en(&n.browse_dir(de(p)?).await?)
             }
             HOST_DESCRIBE_DIR => {
-                self.require_host_ops(method)?;
+                self.require_project_ops(method)?;
                 en(&n.describe_dir(de(p)?).await?)
+            }
+            HOST_REGISTER_ROOT => {
+                self.require_project_ops(method)?;
+                en(&n.register_root(de(p)?).await?)
+            }
+            HOST_UNREGISTER_ROOT => {
+                self.require_project_ops(method)?;
+                en(&n.unregister_root(de(p)?).await?)
             }
             HOST_PATH_CHECK => {
                 self.require_host_ops(method)?;
                 en(&n.path_check(de(p)?).await?)
             }
             HOST_PROJECT_SETUP_PREVIEW => {
-                self.require_host_ops(method)?;
+                self.require_project_ops(method)?;
                 en(&n.project_setup_preview(de(p)?).await?)
             }
             HOST_PROJECT_SETUP_START => {
-                self.require_host_ops(method)?;
+                self.require_project_ops(method)?;
                 en(&n.project_setup_start(de(p)?).await?)
             }
             HOST_PROJECT_SETUP_STATUS => {
-                self.require_host_ops(method)?;
+                self.require_project_ops(method)?;
                 en(&n.project_setup_status(de(p)?).await?)
             }
             WORKSPACE_DISK_INSPECT => {
@@ -177,6 +223,7 @@ impl<N: Node + ?Sized + 'static> Handler for NodeServer<N> {
             NODE_REMOVE => en(&n.remove_begin(de(p)?).await?),
             NODE_REMOVE_COMMIT => en(&n.remove_commit(de(p)?).await?),
             NODE_REMOVE_STATUS => en(&n.remove_status(de(p)?).await?),
+            NODE_UPGRADE_STATUS => en(&n.upgrade_status(de(p)?).await?),
             other => Err(unsupported(other)),
         }
     }

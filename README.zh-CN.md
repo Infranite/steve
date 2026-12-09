@@ -90,7 +90,7 @@ steve setup
   <img src="docs/assets/screenshots/zh/session.webp" alt="Steve 会话页：展示嵌套子代理、后台任务、独立取消按钮、上下文进度、花费统计与 CLI 恢复命令" width="100%">
 </picture>
 
-- **结构化子代理与后台任务**：子工具调用嵌套在对应子代理下，实时展示进度与花费，支持适配器能力的单子代理**取消**。
+- **结构化子代理与后台任务**：子工具调用嵌套在对应子代理下，支持单子代理**取消**；并在事项页打通「父事项 → 工作流子事项 → 各自会话里的子代理」两层嵌套展示（统一状态点、超过 3 条已完成折叠；仅当执行器明确上报按子代理用量时才在悬停显示，绝不估算）。
 - **同 Bot 自动交接**：遇到额度耗尽、连续服务异常或主人发起交接时，保留同一个 Bot 身份与记忆，只切换其备选 `harness + model + effort`。
 - **全程透明可控**：一眼看清上下文占用、估算与自报花费、改动文件、消息队列以及本机 CLI 恢复命令（[详情](docs/concepts.md#deterministic-session-handoff)）。
 
@@ -125,19 +125,21 @@ steve setup
 | **Antigravity CLI** | `antigravity` | `PATH`（`agy`） | 以 #610 的结论为准 | 已验证 — 子代理、后台任务、工作流、`agy update` |
 | **Kimi Code** | `kimi-code` | npm（`@moonshot-ai/kimi-code`） | — / `auto` | 已验证 — 子代理、后台任务、CLI 升级 |
 | **Pi** | `pi` | npm（`@openma/pi-acp` + `@earendil-works/pi-coding-agent`） | — / 仅完全放开 | 已验证 — 可选 `pi-subagents`、CLI 升级 |
-| **Gemini CLI** | `gemini` | npm（`@google/gemini-cli`） | — / 支持 | 通用 ACP |
-| **GitHub Copilot CLI** | `github-copilot-cli` | npm（`@github/copilot`） | — / `autopilot` | 通用 ACP |
-| **OpenCode** | `opencode` | npm（`@opencode/cli`） | — / — | 通用 ACP |
-| **Qwen Code** | `qwen-code` | npm（`@qwen-code/qwen-code`） | — / 支持 | 通用 ACP |
-| **goose** | `goose` | npm（`@aaif/goose-acp`） | `smart_approve` / `auto` | 通用 ACP |
-| **Grok Build** | `grok-build` | npm（`@xai-official/grok`） | — / 支持 | 通用 ACP |
-| **Kilo Code** | `kilo` | npm（`@kilocode/cli`） | — / — | 通用 ACP |
-| **Factory Droid** | `factory-droid` | npm（`droid`） | — / `auto-high` | 通用 ACP |
-| **CodeBuddy Code** | `codebuddy-code` | npm（`@tencent-ai/codebuddy-code`） | — / `fullAccess` | 通用 ACP |
-| **Cursor** | `cursor` | `PATH`（`cursor-agent`） | — / — | 通用 ACP |
-| **Kiro CLI** | `kiro` | `PATH`（`kiro-cli`） | — / — | 通用 ACP |
-| **Mistral Vibe** | `mistral-vibe` | `PATH`（`vibe-acp`） | `smart-approve` / `auto-approve` | 通用 ACP |
-| **Qoder CLI** | `qoder` | `PATH`（`qodercli`） | — / 支持 | 通用 ACP |
+| **Gemini CLI** | `gemini` | npm（`@google/gemini-cli`） | — / 支持 | 通用 ACP（暂不展示子代理） |
+| **GitHub Copilot CLI** | `github-copilot-cli` | npm（`@github/copilot`） | — / `autopilot` | 通用 ACP（暂不展示子代理） |
+| **OpenCode** | `opencode` | npm（`@opencode/cli`） | — / — | 通用 ACP（暂不展示子代理） |
+| **Qwen Code** | `qwen-code` | npm（`@qwen-code/qwen-code`） | — / 支持 | 通用 ACP（暂不展示子代理） |
+| **goose** | `goose` | npm（`@aaif/goose-acp`） | `smart_approve` / `auto` | 通用 ACP（暂不展示子代理） |
+| **Grok Build** | `grok-build` | npm（`@xai-official/grok`） | — / 支持 | 通用 ACP（暂不展示子代理） |
+| **Kilo Code** | `kilo` | npm（`@kilocode/cli`） | — / — | 通用 ACP（暂不展示子代理） |
+| **Factory Droid** | `factory-droid` | npm（`droid`） | — / `auto-high` | 通用 ACP（暂不展示子代理） |
+| **CodeBuddy Code** | `codebuddy-code` | npm（`@tencent-ai/codebuddy-code`） | — / `fullAccess` | 通用 ACP（暂不展示子代理） |
+| **Cursor** | `cursor` | `PATH`（`cursor-agent`） | — / — | 通用 ACP（暂不展示子代理） |
+| **Kiro CLI** | `kiro` | `PATH`（`kiro-cli`） | — / — | 通用 ACP（暂不展示子代理） |
+| **Mistral Vibe** | `mistral-vibe` | `PATH`（`vibe-acp`） | `smart-approve` / `auto-approve` | 通用 ACP（暂不展示子代理） |
+| **Qoder CLI** | `qoder` | `PATH`（`qodercli`） | — / 支持 | 通用 ACP（暂不展示子代理） |
+
+> 注：**Cursor**、**Gemini CLI**、**GitHub Copilot CLI** 等未验证子代理适配层的通用 ACP 执行器当前**暂不展示子代理**；Steve 只解析已验证适配层或标准协议事件，不靠猜工具名推断。
 
 ## 快速开始
 

@@ -90,7 +90,10 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
     () => (hidden.size ? rawEvents.filter((e) => !hidden.has(e.calendar.id)) : rawEvents),
     [rawEvents, hidden],
   )
-  const todos: Todo[] = todosState.todos ?? EMPTY_TODOS
+  const todos: Todo[] = useMemo(
+    () => (todosState.todos ?? EMPTY_TODOS).filter((x) => x.assignee !== "steve"),
+    [todosState.todos],
+  )
 
   const href = (v: View, day: string, ev?: string) => `#/calendar${ev ? "/e/" + encodeURIComponent(ev) : ""}?view=${v}${day !== today ? "&d=" + day : ""}`
   const nav: Nav = { day: (x) => href(view, x), event: (id) => href(view, d, id), selected: event }
@@ -188,7 +191,7 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
   }
   const lastPausedSync = lastSyncedAtOf(pausedSources)
   const pausedHref = pausedSources.length === 1
-    ? `#/integrations/connections/${encodeURIComponent(pausedSources[0].connection_id)}?focus=calendar`
+    ? `#/settings/connections/connections/${encodeURIComponent(pausedSources[0].connection_id)}?focus=calendar`
     : "#/settings/connections"
   const pausedBanner = connected && pausedSources.length > 0 && (
     <Notice

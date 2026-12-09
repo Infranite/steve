@@ -403,10 +403,13 @@ fn migration_is_prospective_and_assigns_final_commit_not_timestamp_order() {
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
                     file_ids: &[],
                     files_json: None,
                     mentions_json: None,
                     enqueue_task: true,
+                    dedup_in_flight: true,
                     validate_refs: false,
                 },
             )?;

@@ -76,7 +76,7 @@ pub(super) fn rearm_in(tx: &mut crate::W<'_>, item: &str) -> Result<()> {
         "SELECT EXISTS(SELECT 1 FROM item_deps d LEFT JOIN items p ON p.id=d.dep_id WHERE d.item_id=?
          AND (p.id IS NULL OR p.phase<>'closed' OR p.outcome IS NOT 'completed'))",
         [item],|r|r.get(0))?;
-    if i.is_closed() || i.archived || !open {
+    if i.is_closed() || i.phase == steve_types::ItemPhase::Closing || i.archived || !open {
         return Ok(());
     }
     let at = now();
@@ -123,6 +123,37 @@ pub(super) fn rearm_in(tx: &mut crate::W<'_>, item: &str) -> Result<()> {
     Ok(())
 }
 
+/// Clears any lingering `waiting` row for the current cycle of a `closing` item once it has no
+/// remaining open prerequisites, because `check_blocked` / `dependency_tick` skip non-running
+/// phases and a leftover `waiting` row would otherwise wedge `item_dependencies_completion_gate`.
+pub(super) fn clear_closing_wait_if_unblocked_in(tx: &mut crate::W<'_>, item: &str) -> Result<()> {
+    let Some(i) = one(
+        tx.conn,
+        "SELECT * FROM items WHERE id=?",
+        [item],
+        Item::from_row,
+    )?
+    else {
+        return Ok(());
+    };
+    if i.phase != steve_types::ItemPhase::Closing {
+        return Ok(());
+    }
+    let open: bool = tx.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM item_deps d LEFT JOIN items p ON p.id=d.dep_id WHERE d.item_id=?
+         AND (p.id IS NULL OR p.phase<>'closed' OR p.outcome IS NULL OR p.outcome<>'completed'))",
+        [item],
+        |r| r.get(0),
+    )?;
+    if !open {
+        tx.conn.execute(
+            "DELETE FROM item_dependency_waits WHERE item_id=? AND cycle=? AND state='waiting'",
+            params![item, i.cycle],
+        )?;
+    }
+    Ok(())
+}
+
 impl DependencyWaits<'_> {
     pub fn get(&self, item: &str) -> Result<Option<DependencyWait>> {
         self.0.read_conn(|c| get(c, item))
@@ -131,7 +162,26 @@ impl DependencyWaits<'_> {
     pub fn arm(&self, item: &str) -> Result<()> {
         self.0.write(|w| rearm_in(w, item))
     }
+}
 
+/// Deletes dependency wait rows for `item_id` at or above `min_cycle` inside the caller's write
+/// transaction (used when undoing an auto-opened cycle before restoring closed state).
+pub fn delete_dependency_waits_from_cycle_in(
+    w: &mut crate::W<'_>,
+    item_id: &str,
+    min_cycle: i64,
+) -> Result<u64> {
+    use sea_query::{Expr, ExprTrait, Query};
+
+    w.exec(
+        Query::delete()
+            .from_table("item_dependency_waits")
+            .and_where(Expr::col("item_id").eq(item_id))
+            .and_where(Expr::col("cycle").gte(min_cycle)),
+    )
+}
+
+impl DependencyWaits<'_> {
     pub fn take_workspace_wait(
         &self,
         item: &str,
@@ -181,15 +231,15 @@ impl DependencyWaits<'_> {
                 return Err(refuse("事项正在结束或已结束，不能登记等待"));
             }
             let authorized: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=? AND s.item_id=? AND
+                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=? AND s.item_id=? AND s.cycle=? AND
                  s.workspace_id=? AND s.bot_id IS ? AND s.readonly=0 AND s.status<>'ended'
                  AND s.source='Steve' AND s.device_id='hub'
                  AND EXISTS(SELECT 1 FROM bots b JOIN bot_workspaces m ON m.bot_id=b.id
                    WHERE b.id=s.bot_id AND b.enabled=1 AND b.deleted=0 AND m.workspace_id=s.workspace_id)
-                 AND s.id=(SELECT id FROM sessions WHERE item_id=? AND status<>'ended'
+                 AND s.id=(SELECT id FROM sessions WHERE item_id=? AND cycle=? AND status<>'ended'
                            AND readonly=0 AND source='Steve' AND device_id='hub'
                            ORDER BY no DESC,created DESC LIMIT 1))",
-                params![session,item,i.workspace_id,i.bot_id,item], |r| r.get(0))?;
+                params![session,item,i.cycle,i.workspace_id,i.bot_id,item,i.cycle], |r| r.get(0))?;
             if !authorized {
                 return Err(refuse("只有当前有效事项会话可以登记等待"));
             }
@@ -266,7 +316,14 @@ impl DependencyWaits<'_> {
 
     /// Persist both the wake-up and the status change. `queued` is claimed by the existing runtime,
     /// whose Node command ledger already owns retries and attempt identity.
-    pub fn ready(&self, item: &str, automatic: bool, session: &str, text: &str) -> Result<bool> {
+    pub fn ready(
+        &self,
+        item: &str,
+        automatic: bool,
+        session: &str,
+        text: &str,
+        files: &[crate::FileRef],
+    ) -> Result<bool> {
         self.0.write(|w| {
             let tx = w.conn;
             let Some(wait) = get(tx,item)?.filter(|w| w.state=="waiting") else { return Ok(false); };
@@ -283,16 +340,20 @@ impl DependencyWaits<'_> {
                                     else { ("notified","前置事项都已完成，等你开始") };
             if automatic {
                 let live: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=? AND s.item_id=? AND s.bot_id IS ?
+                    "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=? AND s.item_id=? AND s.cycle=? AND s.bot_id IS ?
                      AND s.workspace_id=? AND s.readonly=0 AND s.status<>'ended' AND s.source='Steve' AND s.device_id='hub'
-                     AND s.id=(SELECT id FROM sessions WHERE item_id=s.item_id AND status<>'ended'
+                     AND s.id=(SELECT id FROM sessions WHERE item_id=s.item_id AND cycle=? AND status<>'ended'
                        AND readonly=0 AND source='Steve' AND device_id='hub' ORDER BY no DESC,created DESC LIMIT 1)
                      AND EXISTS(SELECT 1 FROM bots b JOIN bot_workspaces m ON m.bot_id=b.id
                        WHERE b.id=s.bot_id AND b.enabled=1 AND b.deleted=0 AND m.workspace_id=s.workspace_id))",
-                    params![session,item,i.bot_id,i.workspace_id], |r| r.get(0))?;
+                    params![session,item,i.cycle,i.bot_id,i.workspace_id,i.cycle], |r| r.get(0))?;
                 if !live { return Err(refuse("当前会话不可续跑")); }
-                tx.execute("INSERT INTO queued(id,session_id,text,via,created,files) VALUES(?,?,?,'steve',?,'[]')",
-                           params![crate::uid("q"),session,text,at])?;
+                let files_json = super::to_json(&files)?;
+                tx.execute(
+                    "INSERT INTO queued(id,session_id,text,via,created,files) VALUES(?,?,?,'steve',?,?)",
+                    params![crate::uid("q"), session, text, at, files_json],
+                )?;
+                super::items::delete_deferred_supplements_in(w, item, i.cycle)?;
                 w.emit(steve_types::DomainEvent::from(
                     steve_types::WorkEvent::Session {
                         ws: i.workspace_id.clone().into(),
@@ -304,6 +365,44 @@ impl DependencyWaits<'_> {
                     },
                 ));
             } else {
+                let goal: String = one(
+                    tx,
+                    "SELECT text FROM item_goals WHERE item_id=? ORDER BY version DESC LIMIT 1",
+                    [item],
+                    |r| r.get(0),
+                )?
+                .unwrap_or_default();
+                let mut body = "- **状态**：所有前置依赖事项均已完成".to_owned();
+                if !goal.trim().is_empty() {
+                    body.push_str(&format!("\n- **目标**：{}", steve_types::clip_display_chars(&goal, 120)));
+                }
+                let card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+                    title: "前置事项已完成，现在开始？".into(),
+                    impact: "同意后将立即为这个事项派发 Bot 开始执行".into(),
+                    body,
+                    sources: vec![steve_types::CardSource {
+                        kind: steve_types::CardSourceKind::Item,
+                        label: format!("事项 {item}"),
+                        href: Some(format!("#/items/{item}")),
+                    }],
+                    options: vec![
+                        steve_types::CardOption {
+                            id: "yes".into(),
+                            label: "现在开始".into(),
+                            effect: "立即解除等待并派发执行".into(),
+                            recommended: true,
+                        },
+                        steve_types::CardOption {
+                            id: "no".into(),
+                            label: "暂不开始".into(),
+                            effect: "继续保持待开始状态，不派发 Bot".into(),
+                            recommended: false,
+                        },
+                    ],
+                    terms: vec![],
+                    allow_free_text: false,
+                    fallback_used: false,
+                });
                 crate::DecisionRows(w).open(&NewDecision {
                     workspace_id:i.workspace_id.clone(),kind:"propose".into(),subject_type:"item".into(),
                     subject_id:item.into(),item_id:Some(item.into()),question:"前置事项都已完成，现在开始？".into(),
@@ -311,6 +410,7 @@ impl DependencyWaits<'_> {
                     source: Some(crate::DecisionSource::Revision {
                         revision: format!("deps:{}:{}", wait.cycle, wait.updated),
                     }),
+                    card: Some(card),
                     ..Default::default()
                 })?;
             }
@@ -325,5 +425,169 @@ impl DependencyWaits<'_> {
             ));
             Ok(true)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{NewBot, NewItem, NewSession, NoPublisher, Store, WS};
+
+    #[test]
+    fn register_rejects_sessions_from_other_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.sqlite3"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let bot = store
+            .bots()
+            .create(
+                WS,
+                &NewBot {
+                    name: "Dev".into(),
+                    harness: "claude-code".into(),
+                    ..Default::default()
+                },
+                "owner",
+            )
+            .unwrap()
+            .unwrap();
+        let kind_tag = store
+            .tags()
+            .kinds(WS)
+            .unwrap()
+            .into_iter()
+            .find(|tag| tag.name == "feat")
+            .unwrap()
+            .id;
+        let origin = steve_types::ItemOrigin::Requested {
+            by: steve_types::RequestedBy::Member { id: "owner".into() },
+        };
+        let main = store
+            .items()
+            .create(
+                WS,
+                &NewItem {
+                    title: "Main".into(),
+                    goal: "Wait on dep".into(),
+                    bot_id: bot.id.clone(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![kind_tag.clone()],
+                    requested_by: Some("owner".into()),
+                    title_fallback: false,
+                    origin: origin.clone(),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let dep = store
+            .items()
+            .create(
+                WS,
+                &NewItem {
+                    title: "Dep".into(),
+                    goal: "Prereq".into(),
+                    bot_id: bot.id.clone(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![kind_tag],
+                    requested_by: Some("owner".into()),
+                    title_fallback: false,
+                    origin,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let s1 = store
+            .sessions()
+            .create(&NewSession {
+                workspace_id: WS.into(),
+                item_id: Some(main.id.clone()),
+                cycle: 1,
+                bot_id: Some(bot.id.clone()),
+                harness: "claude-code".into(),
+                cwd: "/tmp".into(),
+                title: "c1".into(),
+                token: crate::uid("tok"),
+                model: None,
+                reasoning_effort: steve_types::ReasoningEffort::Default,
+            })
+            .unwrap();
+        let s2 = store
+            .sessions()
+            .create(&NewSession {
+                workspace_id: WS.into(),
+                item_id: Some(main.id.clone()),
+                cycle: 2,
+                bot_id: Some(bot.id),
+                harness: "claude-code".into(),
+                cwd: "/tmp".into(),
+                title: "c2".into(),
+                token: crate::uid("tok"),
+                model: None,
+                reasoning_effort: steve_types::ReasoningEffort::Default,
+            })
+            .unwrap();
+
+        // When item is in cycle 2, cycle-1 session (s.cycle < i.cycle) is rejected, cycle-2 passes.
+        store
+            .write(|w| {
+                w.conn.execute(
+                    "UPDATE items SET cycle = 2, phase = 'active' WHERE id = ?",
+                    [&main.id],
+                )?;
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+        assert!(
+            store
+                .dependency_waits()
+                .register(
+                    &main.id,
+                    &s1.id,
+                    std::slice::from_ref(&dep.id),
+                    "automatic",
+                    "stale <"
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .dependency_waits()
+                .register(
+                    &main.id,
+                    &s2.id,
+                    std::slice::from_ref(&dep.id),
+                    "automatic",
+                    "current c2"
+                )
+                .unwrap()
+        );
+
+        // When cycle reverts to 1 (e.g. UndoReopen), leftover cycle-2 session (s.cycle > i.cycle) is rejected.
+        store
+            .write(|w| {
+                w.conn
+                    .execute("UPDATE items SET cycle = 1 WHERE id = ?", [&main.id])?;
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+        assert!(
+            store
+                .dependency_waits()
+                .register(
+                    &main.id,
+                    &s2.id,
+                    std::slice::from_ref(&dep.id),
+                    "automatic",
+                    "stale >"
+                )
+                .is_err()
+        );
     }
 }

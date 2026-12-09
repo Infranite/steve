@@ -354,8 +354,60 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/169.sql"),
     // 170: remove unused workspace settings `lang` and `home` (IA B1).
     include_str!("../migrations/170.sql"),
-    // 171: allow `'owner_reattributed'` in `memory_entries.origin_class` for self-merge/me-party reattribution.
+    // 171: retire `settings.reduceMotion` and initialize `stats.timezone` from primary owner `users.timezone`.
     include_str!("../migrations/171.sql"),
+    // 172: per-member away summary threshold (`awayH`) and notification read cursor (`notifySeen`).
+    include_str!("../migrations/172.sql"),
+    // 173: typed failure facts of Hub-run Node upgrades; `error` stays the plain English diagnostic.
+    include_str!("../migrations/173.sql"),
+    // 174: backfill `github_analysis_target` and `github_analysis_repo` index links from existing `github_analysis` rows.
+    include_str!("../migrations/174.sql"),
+    // 175: remove unreferenced empty-object (`{}`) Steve main-thread notices, obsolete `gh_notice` dedupe links, and stale `gh_repos.poll_state.pr_ci_notices` keys.
+    include_str!("../migrations/175.sql"),
+    // 176: drop workspace `quiet` settings outside allowed schema values (including former "关闭").
+    include_str!("../migrations/176.sql"),
+    // 177: mark stale open bot-notice, channel-fail, and CI decision cards due via wait_deadline.
+    include_str!("../migrations/177.sql"),
+    // 178: close open unkeyed item-less failure notices (#1125).
+    include_str!("../migrations/178.sql"),
+    // 179: record whether a pending attempt cancellation waits until session/prompt is written.
+    include_str!("../migrations/179.sql"),
+    // 180: per-Node Hub-enforced upgrade download rate limit and cancelled pre-switch phase.
+    include_str!("../migrations/180.sql"),
+    // 181: clear the retired `verify_failed` error state on Feishu / Lark app registrations (#1120).
+    include_str!("../migrations/181.sql"),
+    // 182: delete retired navigation counters and rewrite persisted `changesets.href` routes (#1120).
+    include_str!("../migrations/182.sql"),
+    // 183: drop open merge proposals, expire open party_merge decisions, and detach rule:email_prefix accounts (verified=1) and their records from me.
+    include_str!("../migrations/183.sql"),
+    // 184: unify space participation/intake switches, add `item_proposals` + `items.origin`, and strip flow/rule `mode`.
+    include_str!("../migrations/184.sql"),
+    // 185: remove automatic GitHub PR review and issue triage analysis settings, links, template flows, source types, open approvals, pending comment effects, and gh_deliveries.automation (#1204).
+    include_str!("../migrations/185.sql"),
+    // 186: daily digest parent items, child batch tracking, typed auto_outputs contract, and todo inferred_kind (#1202).
+    include_str!("../migrations/186.sql"),
+    // 187: per-Node harness takeover overrides and Node/harness maintenance audit log (#733).
+    include_str!("../migrations/187.sql"),
+    // 188: private owner profile derived cache (`profile_facts`) and source exclusions (#1208).
+    include_str!("../migrations/188.sql"),
+    // 189: bind sessions to item cycles (#673) and persist structured thread refs on reply tasks.
+    include_str!("../migrations/189.sql"),
+    // 190: per-member attention last-seen timestamp for cross-device away summary (#1205).
+    include_str!("../migrations/190.sql"),
+    // 191: Change-request review/merge pipeline state & timeline, project review settings, and item delivery payloads (#728).
+    include_str!("../migrations/191.sql"),
+    // 192: Steve's goals (#1206): todos.assignee, todo_waits, goal_proposals, goal_pending_ticks,
+    // thread_reply_tasks.turn_cause, goal time_alarms kinds, and dirty-subject triggers.
+    include_str!("../migrations/192.sql"),
+    // 193: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
+    include_str!("../migrations/193.sql"),
+    // 194: Structured owner-facing decision card payload column on decisions (#730).
+    include_str!("../migrations/194.sql"),
+    // 195: Attention P3 (#1207): typed TodoOrigin, upstream sync metadata, StepWait::Source,
+    // per-type settings, Not-mine tombstones, candidate ledger, and act-rate reviews.
+    include_str!("../migrations/195.sql"),
+    // 196: allow `'owner_reattributed'` in `memory_entries.origin_class` for self-merge/me-party reattribution (#1261).
+    include_str!("../migrations/196.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).
@@ -1127,10 +1179,10 @@ fn plan_timezone_migration_159(c: &Connection) -> Result<TimezoneMigration159Pla
             "SELECT wm.user_id, s.workspace_id, s.key, s.value, s.updated, wm.created
              FROM workspace_members wm
              JOIN settings s ON s.workspace_id = wm.workspace_id
-             WHERE wm.role = 'owner'
+             WHERE wm.role = ?1
                AND s.key IN ('tz', 'stats.tz')",
         )?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map([crate::WORKSPACE_OWNER_ROLE], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1179,14 +1231,14 @@ fn plan_timezone_migration_159(c: &Connection) -> Result<TimezoneMigration159Pla
             "SELECT w.id, (
                  SELECT wm.user_id
                  FROM workspace_members wm
-                 WHERE wm.workspace_id = w.id AND wm.role = 'owner'
+                 WHERE wm.workspace_id = w.id AND wm.role = ?1
                  ORDER BY wm.created ASC
                  LIMIT 1
              )
              FROM workspaces w
              ORDER BY w.id ASC",
         )?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map([crate::WORKSPACE_OWNER_ROLE], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
         for row in rows {

@@ -1,10 +1,10 @@
 /* Shared Hub-managed plugin dialogs:
  * - CompanionConfigDialog: owner-only setup/reconfiguration of a shared bundled companion daemon
  *   (PUT /api/plugins/installed/{store}/{plugin}/companion), used from both Settings -> Plugins
- *   and Connections (#/integrations).
+ *   and Connections (#/settings/connections).
  * - PluginConnectDialog: account/connection creation for an installed Hub-managed provider plugin
  *   (POST /api/plugins/installed/{store}/{plugin}/connect), used strictly from Connections
- *   (#/integrations) so Settings -> Plugins stays focused on software lifecycle. */
+ *   (#/settings/connections) so Settings -> Plugins stays focused on software lifecycle. */
 import { useEffect, useState } from "react"
 import { CpuIcon, LockIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"

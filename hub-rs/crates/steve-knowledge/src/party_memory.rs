@@ -8,7 +8,7 @@
 //!   `rels` contains `"me"` OR `audit` has `party.create` with `detail.me == true`) collapses into
 //!   `me.md` (`me:me`), or triggers [`crate::policy::reattribute_on_self_merge`] on confirmed
 //!   merges (`merge_tx_confirmed`).
-//! - Legacy display-name-linked rows lacking structural proof stay in `people/<id>.md` with a
+//! - Display-name-linked rows lacking structural proof stay in `people/<id>.md` with a
 //!   warning log and never escalate provenance or confidence tiers.
 //! - Non-owner workspace members and secondary co-owners keep their own `people/<id>.md` files;
 //!   `me.md` represents exclusively the primary workspace owner.
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use steve_modules::contacts::{MergeContext, PartyHooks, SplitContext};
+use steve_modules::contacts::{MergeContext, MergeOrigin, PartyHooks, SplitContext};
 use steve_modules::{ApiError, ApiResult, Modules};
 use steve_store::base::{Level, Visibility};
 use steve_store::knowledge::{
@@ -430,7 +430,7 @@ impl PartyHooks for MemoryFileHooks {
                 ws: ctx.ws,
                 from_party_id: ctx.from,
                 into_party_id: ctx.into,
-                confirmed: ctx.confirmed,
+                confirmed: ctx.origin == MergeOrigin::Confirmed,
                 merge_id: Some(ctx.merge_id),
                 actor: ctx.actor,
                 now: ctx.now,
@@ -1821,10 +1821,7 @@ pub fn reconcile_workspace_party_memories(
                 unconfirmed_me_merges.push(from_id.clone());
                 continue;
             }
-            let confirmed = merge_row
-                .as_ref()
-                .and_then(|m| m.moved.confirmed)
-                .unwrap_or(into_verified_me);
+            let confirmed = merge_row.as_ref().is_some_and(|m| m.moved.confirmed);
             let (st, si) = if into_verified_me && confirmed {
                 ("me", "me")
             } else {
@@ -1927,10 +1924,7 @@ pub fn reconcile_workspace_party_memories_tx(
                 report.unconfirmed_me_merges.push(from_id);
                 continue;
             }
-            let confirmed = merge_row
-                .as_ref()
-                .and_then(|m| m.moved.confirmed)
-                .unwrap_or(into_verified_me);
+            let confirmed = merge_row.as_ref().is_some_and(|m| m.moved.confirmed);
 
             let mut guard = FileRollbackGuard::new();
             let outcome = move_party_memories_tx(

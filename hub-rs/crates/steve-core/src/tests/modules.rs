@@ -84,7 +84,7 @@ fn new_item(k: &Kit, goal: &str) -> Item {
             ws: WS.into(),
             goal: goal.into(),
             title: "标题".into(),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap()
 }
@@ -131,7 +131,7 @@ async fn a_proposal_declined_is_a_drop() {
             goal: "g".into(),
             title: "t".into(),
             propose: true,
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     let d = k.db().decisions_of_item(&i.id).unwrap().remove(0);
@@ -289,8 +289,8 @@ fn protocol_teaches_workflow_run_to_normal_items_and_omits_it_for_wf_children() 
                 ws: WS.into(),
                 goal: "执行工作流子任务 A".into(),
                 title: "子任务 A".into(),
-                source: Some(("workflow".into(), "script".into())),
-                ..Default::default()
+                source: Some(("workflow".into(), steve_types::ItemSourceKind::Script)),
+                ..crate::CreateItem::test_me("", "", "")
             },
             |w, child, _placement, _blocked, _dispatching| {
                 let mut repo = steve_store::workflow_runs::WorkflowRuns(w);
@@ -410,7 +410,7 @@ fn declarative_append_system_context_routes_user_context_natively_or_to_protocol
             goal: "g1".into(),
             title: "t1".into(),
             bot: Some(native_bot.id),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     let s_native = k.db().sessions_of_item(&item_native.id).unwrap().remove(0);
@@ -455,7 +455,7 @@ fn declarative_append_system_context_routes_user_context_natively_or_to_protocol
             goal: "g2".into(),
             title: "t2".into(),
             bot: Some(fallback_bot.id),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     let s_fallback = k
@@ -590,41 +590,6 @@ async fn chat_without_a_user_sees_as_the_workspace_and_without_context_is_unchan
 struct Undo {
     refuse: AtomicBool,
     log: Log,
-}
-
-#[test]
-fn recovery_keeps_only_opted_in_cards_on_completed_items() {
-    struct ResultCard;
-    impl DecisionHandler for ResultCard {
-        fn resolve(
-            &self,
-            _: &mut W<'_>,
-            _: &DecisionCx,
-            _: &Decision,
-        ) -> ApiResult<DecisionOutcome> {
-            Ok(json!({}).into())
-        }
-
-        fn retain_on_completed_item_recovery(&self, d: &Decision) -> bool {
-            d.kind == "approve"
-        }
-    }
-
-    let k = Kit::new();
-    attach(&k, |r| {
-        r.decision("result_card", Box::new(ResultCard));
-    });
-    let done = k.item("done", "完成", None);
-    let dropped = k.item("drop", "作罢", None);
-    let approval = k.decision(&done, None, "approve", "result_card", &["yes", "no"]);
-    let ordinary = k.decision(&done, None, "approve", "other_card", &["yes", "no"]);
-    let dropped = k.decision(&dropped, None, "approve", "result_card", &["yes", "no"]);
-    k.core.recover().unwrap();
-
-    let status = |id: &str| k.db().decision(id).unwrap().unwrap().status;
-    assert_eq!(status(&approval), steve_types::DecisionStatus::Open);
-    assert_eq!(status(&ordinary), steve_types::DecisionStatus::Expired);
-    assert_eq!(status(&dropped), steve_types::DecisionStatus::Expired);
 }
 
 impl DecisionHandler for Undo {

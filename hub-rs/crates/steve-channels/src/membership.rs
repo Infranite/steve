@@ -319,6 +319,7 @@ pub(crate) fn finalize_v2_membership_meta(
             bot_member_count: None,
             verified_conn: None,
         },
+        steve_types::SpaceEventKind::Data,
         fin.now,
     )?)
 }
@@ -347,7 +348,7 @@ fn finish_member_delta_in_write(
         None => false,
     };
     if !emitted {
-        registration::emit(w, &cx.ws, space_id);
+        registration::emit(w, &cx.ws, space_id, steve_types::SpaceEventKind::Data);
     }
     // Invalidate inside the same `store.write` transaction as member row mutations
     // (lock order: `store.write -> MemberSyncState`) so an in-flight sync sees
@@ -749,10 +750,15 @@ impl Channels {
                         .existing
                         .as_ref()
                         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
-                    // Mark this connection's identity as left and remove its bot member row so
-                    // `own_active_bot_count` drops immediately and cannot mask a silent third-party bot.
-                    registration::leave_identity(w, &s.id, &cx.conn, cx.now)?;
-                    member_repo::remove(w, &s.id, &cx.facts.account_id)?;
+                    if !archived {
+                        // Mark this connection's identity as left and remove its bot member row so
+                        // `own_active_bot_count` drops immediately and cannot mask a silent third-party bot.
+                        // Archiving/disbanding is chat-level (`spaces.status = "archived"`) and preserves
+                        // per-connection `left_at` so unarchiving neither resurrects departed connections
+                        // nor strands active sibling connections.
+                        registration::leave_identity(w, &s.id, &cx.conn, cx.now)?;
+                        member_repo::remove(w, &s.id, &cx.facts.account_id)?;
+                    }
                     if s.kind != "dm" {
                         registration::reset_membership(w, &s.id, cx.now)?;
                     }
@@ -774,6 +780,7 @@ impl Channels {
                             w.emit(steve_types::ChannelsEvent::Space {
                                 id: s.id.clone().into(),
                                 ws: cx.ws.as_str().into(),
+                                kind: steve_types::SpaceEventKind::Config,
                             });
                         }
                         // nothing left to set up there: an open “新群” card goes away
@@ -784,7 +791,7 @@ impl Channels {
                             if archived { "disbanded" } else { "left" },
                         )?;
                     } else {
-                        registration::emit(w, &cx.ws, &s.id);
+                        registration::emit(w, &cx.ws, &s.id, steve_types::SpaceEventKind::Config);
                     }
                     Ok(SpaceChange::of(
                         &steve_store::channel_spaces::rows::get(w, &s.id)?
@@ -1032,7 +1039,7 @@ impl Channels {
                         || space_v2::is_v2_space(w, &cx.ws, &s.id, &s.connection_id)?;
                     let verified_conn = (!is_v2 && verified_base).then_some(cx.conn.as_str());
                     apply_info(w, &s.id, &info, verified_conn, cx.now)?;
-                    registration::emit(w, &cx.ws, &s.id);
+                    registration::emit(w, &cx.ws, &s.id, steve_types::SpaceEventKind::Config);
                     Ok(SpaceChange::of(&reload(w, &s.id)?))
                 })
                 .map(Some)
@@ -1075,15 +1082,26 @@ impl Channels {
                 bot_count: info.bot_count,
                 membership_verified_conn: verified_conn,
                 has_external,
-                muted: spaces::default_new_space_muted(mode, info.kind),
+                participation_mode: spaces::default_new_space_participation_mode(mode, info.kind),
                 now,
                 platform: facts.platform.as_deref(),
             },
         )?;
         if !created {
             // added back after leaving (or a space first seen through a message): refresh it
-            registration::set_state(w, &space.id, registration::State::Active, now)?;
-            if !fresh_info && space.kind != "dm" {
+            let rejoined = registration::rejoin_identity(w, &space.id, conn)?;
+            let attached = space.via.is_empty()
+                && registration::restore_connection(
+                    w,
+                    ws,
+                    &space.id,
+                    conn,
+                    &space.external_id,
+                    now,
+                )?;
+            let reactivated = space.status != "active"
+                && registration::set_state(w, &space.id, registration::State::Active, now)?;
+            if (!fresh_info || rejoined || attached || reactivated) && space.kind != "dm" {
                 registration::reset_membership(w, &space.id, now)?;
             }
             apply_info(
@@ -1103,10 +1121,10 @@ impl Channels {
         member_repo::add(w, ws, &space.id, &facts.account_id, "bot", now)?;
         let (n, _) = add_members(w, self.party_hooks(), ws, conn, facts, &space, members, now)?;
         let space = reload(w, &space.id)?;
-        // New bot groups default to silent record (`muted = true`, `configured = false`) and never
-        // push a 4-choice ask card into Inbox (#213); users can change the rule with one click on
+        // New bot groups default to silent record (`participation_mode = record`, `configured = false`) instead of
+        // opening a 4-choice ask decision in Inbox (#213); users can change the rule with one click on
         // the space page.
-        registration::emit(w, ws, &space.id);
+        registration::emit(w, ws, &space.id, steve_types::SpaceEventKind::Config);
         Ok(SpaceChange {
             created,
             decision_id: None,
@@ -1154,7 +1172,9 @@ impl Channels {
                             bot_count: info.bot_count,
                             membership_verified_conn: None,
                             has_external: info.has_external,
-                            muted: spaces::default_new_space_muted(mode, info.kind),
+                            participation_mode: spaces::default_new_space_participation_mode(
+                                mode, info.kind,
+                            ),
                             now,
                             platform: facts.platform.as_deref(),
                         },
@@ -1213,6 +1233,7 @@ fn reconcile_v2_member_snapshot(
     let mut synced_humans: u32 = 0;
     let mut synced_bots: u32 = 0;
     let mut any_external = force_external;
+    let mut members_changed = false;
     let mut unidentified_members = false;
     for m in &snapshot.members {
         if m.external {
@@ -1239,8 +1260,10 @@ fn reconcile_v2_member_snapshot(
                 m.avatar_asset_id.as_deref(),
             );
             let member_is_bot = m.role == "bot" || is_bot_account(w, &id.account_id)?;
-            if id.account_id != facts.account_id || !member_is_bot {
-                member_repo::add(w, ws, &space.id, &id.account_id, &m.role, now)?;
+            if (id.account_id != facts.account_id || !member_is_bot)
+                && member_repo::add(w, ws, &space.id, &id.account_id, &m.role, now)?
+            {
+                members_changed = true;
             }
             present_accounts.insert(id.account_id.clone());
             if member_is_bot {
@@ -1270,8 +1293,9 @@ fn reconcile_v2_member_snapshot(
         for existing in existing_members {
             if existing.account_id != facts.account_id
                 && !present_accounts.contains(&existing.account_id)
+                && member_repo::remove(w, &space.id, &existing.account_id)?
             {
-                let _ = member_repo::remove(w, &space.id, &existing.account_id)?;
+                members_changed = true;
             }
         }
     }
@@ -1317,18 +1341,26 @@ fn reconcile_v2_member_snapshot(
         && effective_meta.bot_member_count.is_some()
         && (is_dm || tracks_membership))
         .then_some(conn);
-    if !effective_meta.name.trim().is_empty() {
-        registration::rename_only(w, &space.id, effective_meta.name.trim(), now)?;
-    }
-    crate::avatars::sync_space_v2_metadata(
+    let renamed = !effective_meta.name.trim().is_empty()
+        && registration::rename_only(w, &space.id, effective_meta.name.trim(), now)?;
+    let sync_kind = if renamed {
+        steve_types::SpaceEventKind::Config
+    } else {
+        steve_types::SpaceEventKind::Data
+    };
+    let meta_emitted = crate::avatars::sync_space_v2_metadata(
         w,
         ws,
         &space.id,
         &effective_meta,
         members_complete,
         verified_conn,
+        sync_kind,
         now,
     )?;
+    if (renamed || members_changed) && !meta_emitted {
+        registration::emit(w, ws, &space.id, sync_kind);
+    }
     metrics::counter!(
         "steve_channel_v2_member_sync_total",
         "complete" => if members_complete { "true" } else { "false" },

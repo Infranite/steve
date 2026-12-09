@@ -14,7 +14,7 @@ fn a_new_session_no_backend_takes_is_refused_visibly() {
         ws: WS.into(),
         goal: "g".into(),
         title: "标题".into(),
-        ..Default::default()
+        ..crate::CreateItem::test_me("", "", "")
     });
     let i = match e {
         Err(e) => {
@@ -56,8 +56,8 @@ fn a_bot_that_cannot_run_gets_no_session_and_one_clear_error() {
         ws: WS.into(),
         goal: "g".into(),
         title: "整理记忆".into(),
-        source: Some(("定时".into(), "sched".into())),
-        ..Default::default()
+        source: Some(("定时".into(), steve_types::ItemSourceKind::Sched)),
+        ..crate::CreateItem::test_me("", "", "")
     });
     let i = match e {
         Err(e) => {
@@ -90,7 +90,7 @@ fn a_bot_that_cannot_run_gets_no_session_and_one_clear_error() {
             ws: WS.into(),
             goal: "g".into(),
             title: "能跑".into(),
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap();
     let before = k.db().sessions_of_item(&ok.id).unwrap();

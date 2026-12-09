@@ -19,6 +19,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { TextField } from "@/components/affect/text-field-clean"
 import { Button } from "@/components/ui/button"
 import { SetSelect } from "@/settings-controls"
+import { StructuredCardBody, cardOptionById } from "@/thread/structured-card"
 import { Card, Section } from "@/ui"
 
 /** The Team choice that asks for no Team, even where the workspace has a default one. */
@@ -377,12 +378,15 @@ export function NoExecutorDecisionBody({ w, act, busy, head, foot }: {
   const [picked, setPicked] = useState(() => enabledBots.find(k => !st.bots[k].main) ?? enabledBots[0] ?? "")
   const effectiveBot = enabledBots.includes(picked) ? picked : (enabledBots[0] ?? "")
   const proposal = prompt?.proposal
+  const retryOpt = cardOptionById(w.card, "retry_dispatch")
+  const laterOpt = cardOptionById(w.card, "later")
   return <>
     {head(w.q)}
     <div className="flex flex-col gap-3 px-4 pb-3" data-no-executor-card>
       {prompt?.team && <div className="flex items-center gap-2 type-footnote text-muted-foreground">
         <Badge>{prompt.team.name}</Badge>
       </div>}
+      <StructuredCardBody card={w.card} hideBody />
       {prompt && prompt.items.length > 0 && <div className="flex flex-col gap-1">
         <div className="type-footnote font-medium text-foreground/80">{t("manage:dispatch.noExecutorCard.waitingItems")}</div>
         <ul className="flex flex-col gap-1" data-no-executor-items>
@@ -430,8 +434,8 @@ export function NoExecutorDecisionBody({ w, act, busy, head, foot }: {
       <p className="type-footnote text-muted-foreground">{t("manage:dispatch.noExecutorCard.laterHint")}</p>
     </div>
     {foot(<div className="flex flex-wrap gap-2">
-      {w.options.includes("retry_dispatch") && <Button size="sm" variant="secondary" disabled={busy} data-no-executor-retry onClick={() => void act("retry_dispatch")}>{t("manage:dispatch.noExecutorCard.retryDispatch")}</Button>}
-      <Button size="sm" variant="outline" disabled={busy} data-no-executor-later onClick={() => void act("later")}>{t("manage:dispatch.noExecutorCard.later")}</Button>
+      {w.options.includes("retry_dispatch") && <Button size="sm" variant="secondary" title={retryOpt?.effect} disabled={busy} data-no-executor-retry onClick={() => void act("retry_dispatch")}>{retryOpt?.label ?? t("manage:dispatch.noExecutorCard.retryDispatch")}</Button>}
+      <Button size="sm" variant="outline" title={laterOpt?.effect} disabled={busy} data-no-executor-later onClick={() => void act("later")}>{laterOpt?.label ?? t("manage:dispatch.noExecutorCard.later")}</Button>
     </div>)}
   </>
 }
@@ -450,7 +454,7 @@ export function DispatchDetails({ dispatch, placement, unassigned }: { dispatch?
   </div>
 }
 
-export function BlockedPlacement({ blocked }: { blocked: PlacementBlocked }) {
+export function BlockedPlacement({ blocked, projectId }: { blocked: PlacementBlocked; projectId?: string | null }) {
   const t = useT()
   const reasons = [...new Set(blocked.rejected.map(b => b.reason))].filter(reason => reason !== blocked.reason)
   const botSetup: PlacementRejection[] = ["bot", "excluded", "no_bindings", "no_candidates", "outside_team", "unauthorized"]
@@ -458,11 +462,13 @@ export function BlockedPlacement({ blocked }: { blocked: PlacementBlocked }) {
   const projectSetup: PlacementRejection[] = ["project", "project_node_unbound"]
   const pickFix = (r: PlacementRejection): "bots" | "devices" | "projects" | undefined =>
     botSetup.includes(r) ? "bots" : deviceSetup.includes(r) ? "devices" : projectSetup.includes(r) ? "projects" : undefined
+  const FIX_HREF = { bots: "#/bots", devices: "#/settings/mydevices", projects: "#/projects" } as const
   const fix = pickFix(blocked.reason) ?? reasons.map(pickFix).find(Boolean)
+  const href = fix === "projects" && projectId ? `#/projects/${encodeURIComponent(projectId)}` : fix ? FIX_HREF[fix] : undefined
   return <div role="alert" className="rounded-lg bg-muted p-3 type-footnote" data-placement-blocked={blocked.reason}>
     <p>{reasonLabel(t, blocked.reason)}</p>
     {reasons.map(reason => <p key={reason} className="text-muted-foreground">{reasonLabel(t, reason)}</p>)}
-    {fix && <a href={`#/${fix}`} className="type-footnote underline">{t(`manage:dispatch.recover.${fix}`)}</a>}
+    {fix && href && <a href={href} className="type-footnote underline">{t(`manage:dispatch.recover.${fix}`)}</a>}
   </div>
 }
 

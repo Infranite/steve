@@ -41,9 +41,15 @@ impl<'a, C: Read> Accounts<'a, C> {
 
 /// Is `login` the GitHub account of one of the workspace's users (“你”)?
 pub fn is_user_handle(c: &mut impl Read, ws: &str, login: &str) -> Result<bool> {
-    c.one(
+    Ok(!user_ids_for_github_handle(c, ws, login)?.is_empty())
+}
+
+/// Deterministically resolves `login` (case-insensitive `github_user` handle) to distinct active
+/// workspace member `user_id`s. Used to assign inferred GitHub to-dos without model guessing.
+pub fn user_ids_for_github_handle(c: &mut impl Read, ws: &str, login: &str) -> Result<Vec<String>> {
+    let mut ids = c.all(
         Query::select()
-            .expr(Expr::cust("1"))
+            .column(("p", "user_id"))
             .from_as("accounts", "a")
             .join_as(
                 JoinType::InnerJoin,
@@ -59,10 +65,11 @@ pub fn is_user_handle(c: &mut impl Read, ws: &str, login: &str) -> Result<bool> 
                     .eq(Expr::from(Func::lower(login))),
             )
             .and_where(Expr::col(("p", "user_id")).is_not_null())
-            .limit(1),
-        |_| Ok(()),
-    )
-    .map(|row| row.is_some())
+            .order_by(("p", "user_id"), sea_query::Order::Asc),
+        |row| row.get::<String>(0),
+    )?;
+    ids.dedup();
+    Ok(ids)
 }
 
 pub(crate) fn display_handle(c: &mut impl Read, id: &str) -> Result<Option<String>> {

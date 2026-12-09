@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import { useEffect } from "react"
 import "../../src/index.css"
 import { ItemCard } from "../../src/thread/parts"
@@ -11,4 +11,4 @@ function Fixture() {
   useStore()
   return <main className="mx-auto max-w-2xl p-4"><ItemCard c={{ item: "ST-100", state: "done", delivery: { text: "Delivery browser fixture", at: 1 } }} /></main>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

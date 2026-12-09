@@ -14,7 +14,7 @@ pub use decisions::{ABOUT_CHAT_MESSAGE, DecisionPage, DecisionViews, SettledCurs
 use crate::{R, Read, W};
 
 /// Ids per `IN (…)` list.
-const CHUNK: usize = 500;
+pub(crate) const CHUNK: usize = 500;
 
 /// The view repositories, on a read snapshot and on the write transaction.
 pub trait Views: Read + Sized {
@@ -41,7 +41,7 @@ mod items;
 mod sessions;
 mod thread;
 
-pub use items::ItemViews;
+pub use items::{ItemViewBatch, ItemViews, SkippedItemRow, decode_release_status};
 pub use sessions::SessionViews;
 pub use thread::{FIRST_PAGE, MessageViews, TAIL};
 

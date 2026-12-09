@@ -187,7 +187,8 @@ async fn main_channel_turns_report_outcomes_without_using_the_hosts_voice() {
         .message_add_in(WS, crate::thread::MAIN, "me", "你好", None, &json!({}))
         .unwrap();
     for meta in [
-        json!({}),
+        json!({"onboard": true}),
+        json!({"notice": {"kind": "system", "level": "info", "ref": "ntc_test"}}),
         json!({"origin": ordinary}),
         json!({"origin": "missing"}),
     ] {
@@ -334,10 +335,41 @@ async fn work_from_a_chat_becomes_an_item_only_when_the_host_allows_it() {
     assert_eq!(ms[1].meta["offers"][0]["title"], "修告警脚本");
     assert_eq!(ms[1].meta["steps"]["route"]["guard"], "guest");
 
-    // an internal space: the item is made, its origin and announcement are in this conversation
+    // an internal space with a non-owner sender: opens an item-less proposal card first, with zero pre-created items
     let mid = turn(&k, "把告警脚本修一下", guest(true, true));
     let ms = settle(&k, SPACE, 4).await;
-    let id = ms[3].item_id.clone().expect("an item");
+    assert_eq!(
+        ms[3].item_id, None,
+        "non-owner chat proposal must not pre-create item"
+    );
+    assert_eq!(k.db().items(WS).unwrap().len(), before);
+    let open: Vec<_> = k
+        .db()
+        .decisions_open(WS)
+        .unwrap()
+        .into_iter()
+        .filter(|d| {
+            d.kind == "propose"
+                && d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
+                && d.item_id.is_none()
+        })
+        .collect();
+    assert_eq!(
+        open.len(),
+        1,
+        "one item-less item_proposal card asks you first"
+    );
+    // your approval, however much was said since, creates & starts it with the conversation it came from
+    for n in 0..210 {
+        k.db()
+            .message_add_in(WS, SPACE, "me", &format!("闲聊 {n}"), None, &json!({}))
+            .unwrap();
+    }
+    let resolved = k.core.resolve(&open[0].id, "create", "", "me").unwrap();
+    let id = resolved.result["item_id"]
+        .as_str()
+        .expect("approved chat proposal must record created item_id")
+        .to_owned();
     let ti = k
         .db()
         .store()
@@ -345,31 +377,9 @@ async fn work_from_a_chat_becomes_an_item_only_when_the_host_allows_it() {
         .unwrap()
         .unwrap();
     assert_eq!(ti.origin_message_id, mid);
-    // someone else asked: a proposal that waits for you, from a source Steve doesn't take for yours
     let it = k.db().item(&id).unwrap().unwrap();
-    assert_eq!(it.source.1, "chat_proposal");
-    assert!(
-        k.db().store().sessions().of_item(&id).unwrap().is_empty(),
-        "nothing runs"
-    );
-    let open: Vec<_> = k
-        .db()
-        .store()
-        .decisions()
-        .of_item(&id)
-        .unwrap()
-        .into_iter()
-        .filter(|d| d.kind == "propose" && d.status == steve_types::DecisionStatus::Open)
-        .collect();
-    assert_eq!(open.len(), 1, "a card asks you first");
-    // your yes, however much was said since, starts it with what it would have started with: the
-    // conversation it came from
-    for n in 0..210 {
-        k.db()
-            .message_add_in(WS, SPACE, "me", &format!("闲聊 {n}"), None, &json!({}))
-            .unwrap();
-    }
-    k.core.resolve(&open[0].id, "yes", "", "me").unwrap();
+    assert_eq!(it.origin, "inferred");
+    assert_eq!(it.source.1, steve_types::ItemSourceKind::ChatProposal);
     let ses = k.db().store().sessions().of_item(&id).unwrap();
     assert_eq!(ses.len(), 1, "it runs now");
     let first =
@@ -401,7 +411,10 @@ async fn work_from_a_chat_becomes_an_item_only_when_the_host_allows_it() {
     .await;
     let own = own.expect("your item");
     assert_ne!(own, id);
-    assert_eq!(k.db().item(&own).unwrap().unwrap().source.1, "chat");
+    assert_eq!(
+        k.db().item(&own).unwrap().unwrap().source.1,
+        steve_types::ItemSourceKind::Chat
+    );
     assert!(
         k.db()
             .store()
@@ -420,10 +433,23 @@ async fn work_from_a_chat_becomes_an_item_only_when_the_host_allows_it() {
             .origin_message_id,
         mine
     );
-    assert_eq!(ti.reply_message_id.as_deref(), Some(ms[3].id.as_str()));
-    host.wait_said(SPACE, &ms[3].id).await;
+    let announce_msg = k
+        .db()
+        .messages_in(WS, SPACE, 200)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.item_id.as_deref() == Some(id.as_str()) && m.meta["origin"] == json!(mid))
+        .expect("approved proposal announcement message in SPACE");
+    assert_eq!(
+        ti.reply_message_id.as_deref(),
+        Some(announce_msg.id.as_str())
+    );
+    host.wait_said(SPACE, &announce_msg.id).await;
     let said = host.said.lock().unwrap().clone();
-    assert!(said.iter().any(|(s, m)| s == SPACE && *m == ms[3].id));
+    assert!(
+        said.iter()
+            .any(|(s, m)| s == SPACE && *m == announce_msg.id)
+    );
     // flow-back goes to the chat's conversation, not the web's
     crate::thread::flowback::flow(
         k.db(),
@@ -669,7 +695,11 @@ async fn an_answer_that_needs_tools_is_handed_to_an_item_once() {
     assert_eq!(ms[1].meta["origin"], json!(mid));
     assert_eq!(ms[1].meta["handoff"]["why"], "needs_tools");
     let it = k.db().item(&id).unwrap().unwrap();
-    assert_eq!(it.source.1, "chat", "yours: the work starts");
+    assert_eq!(
+        it.source.1,
+        steve_types::ItemSourceKind::Chat,
+        "yours: the work starts"
+    );
     assert_eq!(k.db().goal(&id).unwrap(), "看下我现在磁盘情况");
     let placement = k
         .db()
@@ -948,7 +978,7 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
 
     // Even when `owner_only == false` (e.g. unverified v2 DM or shared internal chat), an owner
     // `/a` lookup/calendar query with `research: true, hands_on: true` must invoke the router
-    // (never short-circuiting to tool-less `without_router`) and run research.
+    // and run research.
     let conv = Conv {
         space: SPACE.into(),
         research: true,
@@ -974,7 +1004,7 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     assert_eq!(
         routed.lock().unwrap().len(),
         1,
-        "short owner `/a` lookup must consult router rather than without_router"
+        "short owner `/a` lookup must consult the router"
     );
 
     // Non-pure-question phrasing routed as `"answer"` with `"lookup"` signal (and no work
@@ -985,13 +1015,15 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     assert_eq!(ms[3].meta["origin"], json!(m2));
     assert_eq!(ms[3].meta["research_result"], json!("今天只有一场会"));
 
-    // Machine-tool requests still preflight deterministically to `needs_tools` (0 router calls).
+    // Machine-tool requests consult the router (no regex bypass), do not upgrade to research,
+    // and preflight in `answer()` deterministically to `NEEDS_TOOLS_HERE` (0 tool-less probes).
     let before_machine = routed.lock().unwrap().len();
     turn(&k, "看下我现在磁盘情况", conv.clone());
     let ms = settle(&k, SPACE, 6).await;
     assert_eq!(ms[5].text, crate::thread::handoff::NEEDS_TOOLS_HERE);
     assert_eq!(ms[5].meta["error"], json!(true));
-    assert_eq!(routed.lock().unwrap().len(), before_machine);
+    assert!(host.answered.lock().unwrap().is_empty());
+    assert_eq!(routed.lock().unwrap().len(), before_machine + 1);
 
     // Plain short question (`signals: ["question"]`, no `"lookup"`) in a non-owner-only
     // space must stay on the lightweight `answer` path rather than escalating to `research`.
@@ -1067,38 +1099,39 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     assert_eq!(ms[19].meta["origin"], json!(m_item));
     assert_eq!(k.db().items(WS).unwrap().len(), items_before + 1);
 
-    // Reverse assertion (`owner_only: true`): short question still skips the router (`routed.len()`
-    // unchanged) while `for_owner` upgrades the deterministic answer to research.
+    // Reverse assertion (`owner_only: true`): even when the router returns `"answer"` without
+    // `"lookup"`, `for_owner` upgrades it to research instead of using tool-less `host.answer`.
     let before_owner_only = routed.lock().unwrap().len();
     *res.script.lock().unwrap() = vec![Step::Text("私聊日程")];
     let m_owner_only = turn(
         &k,
-        "看下我今天的日程",
+        "今天天气怎么样？",
         Conv {
             owner_only: true,
             ..conv.clone()
         },
     );
     let ms = settle(&k, SPACE, 22).await;
-    assert_eq!(routed.lock().unwrap().len(), before_owner_only);
+    assert_eq!(routed.lock().unwrap().len(), before_owner_only + 1);
     assert_eq!(ms[21].meta["origin"], json!(m_owner_only));
     assert_eq!(ms[21].meta["research_result"], json!("私聊日程"));
+    assert_eq!(host.answered.lock().unwrap().len(), 3);
 
-    // Reverse assertion (`hands_on: false`): short question skips the router (`routed.len()`
-    // unchanged) and stays on lightweight tool-less `answer`.
+    // Reverse assertion (`hands_on: false`): `"answer"` with `"lookup"` signal stays on
+    // lightweight tool-less `answer` rather than upgrading to research.
     let before_non_hands_on = routed.lock().unwrap().len();
     let answered_before_hands_off = host.answered.lock().unwrap().len();
     *res.script.lock().unwrap() = vec![Step::Text("should not run research when hands_on=false")];
     let m_non_hands_on = turn(
         &k,
-        "看下我今天的日程",
+        "帮我看下今天的日程",
         Conv {
             hands_on: false,
             ..conv.clone()
         },
     );
     let ms = settle(&k, SPACE, 24).await;
-    assert_eq!(routed.lock().unwrap().len(), before_non_hands_on);
+    assert_eq!(routed.lock().unwrap().len(), before_non_hands_on + 1);
     assert_eq!(ms[23].meta["origin"], json!(m_non_hands_on));
     assert!(ms[23].meta.get("research_result").is_none());
     assert_eq!(
@@ -1107,8 +1140,7 @@ async fn owner_command_in_non_owner_only_space_routes_calendar_lookup_to_researc
     );
     assert_eq!(host.answered.lock().unwrap().last(), Some(&m_non_hands_on));
 
-    // English `lookup` query: short pure English question (`<= GUEST_SHORT`) in `owner_only: false,
-    // hands_on: true` skips `without_router`, calls the router (`routed.len() + 1`), and upgrades
+    // English `lookup` query: calls the router (`routed.len() + 1`), and upgrades
     // `kind: "answer"` + `signals: ["lookup", "question"]` to research.
     let before_en = routed.lock().unwrap().len();
     let answered_before_en = host.answered.lock().unwrap().len();
@@ -1292,5 +1324,60 @@ async fn must_2_non_owner_channel_space_does_not_reuse_or_persist_resume_session
     assert!(
         q2_req.resume.is_some(),
         "MAIN space follow-up must still resume within window"
+    );
+}
+
+#[tokio::test]
+async fn guest_channel_turn_emits_route_and_answer_thinking_phases() {
+    let k = Kit::new();
+    let host = Arc::new(Host::default());
+    assert!(k.core.set_conv_host(host.clone()));
+    let routed = Arc::new(Mutex::new(vec![]));
+    router(
+        &k,
+        routed.clone(),
+        |_| json!({"kind": "answer", "confidence": 0.9}),
+    );
+
+    let origin = turn(
+        &k,
+        "今天上午我们在运维群里同步了服务器扩容方案，请你帮我总结并回复",
+        guest(true, false),
+    );
+    let _ms = settle(&k, SPACE, 2).await;
+    assert_eq!(routed.lock().unwrap().len(), 1);
+    assert_eq!(host.answered.lock().unwrap().len(), 1);
+
+    let ev = k.events.lock().unwrap().clone();
+    let phases: Vec<(Option<String>, Option<String>)> = ev
+        .iter()
+        .filter_map(|e| match e {
+            steve_types::BusEvent::Live(steve_types::LiveEvent::Work(
+                steve_types::WorkLiveEvent::SteveThinking {
+                    on: true,
+                    ws,
+                    space: Some(s),
+                    mid,
+                    phase,
+                    ..
+                },
+            )) if ws.as_str() == WS && s == SPACE => {
+                Some((mid.as_ref().map(|m| m.as_str().to_owned()), phase.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        phases.iter().any(
+            |(mid, p)| mid.as_deref() == Some(origin.as_str()) && p.as_deref() == Some("route")
+        ),
+        "guest channel turn must emit route thinking phase with mid for {origin}, got {phases:?}"
+    );
+    assert!(
+        phases
+            .iter()
+            .any(|(mid, p)| mid.as_deref() == Some(origin.as_str())
+                && p.as_deref() == Some("answer")),
+        "guest_answer must emit answer thinking phase with mid for {origin}, got {phases:?}"
     );
 }

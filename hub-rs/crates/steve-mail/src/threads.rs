@@ -441,6 +441,14 @@ impl Mail {
                     &t.id,
                     &json!({ "state": { "from": t.state, "to": s } }),
                 )?;
+                if s == "muted" {
+                    let _ = steve_store::item_proposal_repo::supersede_open_by_scope(
+                        tx,
+                        &who.ws,
+                        &format!("mail_thread:{}", t.id),
+                        "mail_thread_muted",
+                    )?;
+                }
                 done = s == "done";
             }
             let t = repo::thread(tx, &t.id)?.ok_or_else(Self::nf_thread)?;

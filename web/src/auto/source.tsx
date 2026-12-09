@@ -56,8 +56,8 @@ export function SourceView({ adapter }: { adapter: string }) {
               <Row icon={<Tile I={PlusIcon} />} title={<span className="text-blue">{t("auto:source.addAccount")}</span>} onClick={() => go("#/settings/connections/accounts")} data-add-account />
             </Panel>
           </Section>}
-        {on && <Section label={t("auto:source.recent")} right={<a href="#/signals" className="font-normal steve-link">{t("auto:source.allSignals")}</a>}>
-          {recent.data?.items.length ? <Panel>{recent.data.items.slice(0, 5).map((e) => <Row key={e.id} title={<span className="block truncate">{e.summary}</span>} sub={e.outcome_label || t("auto:source.processing")} onClick={() => go("#/signals?e=" + e.id)}><span className="type-footnote tabular-nums text-muted-foreground">{tm(e.received)}</span></Row>)}</Panel>
+        {on && <Section label={t("auto:source.recent")} right={<a href="#/auto/signals" className="font-normal steve-link">{t("auto:source.allSignals")}</a>}>
+          {recent.data?.items.length ? <Panel>{recent.data.items.slice(0, 5).map((e) => <Row key={e.id} title={<span className="block truncate">{e.summary}</span>} sub={e.outcome_label || t("auto:source.processing")} onClick={() => go("#/auto/signals?e=" + e.id)}><span className="type-footnote tabular-nums text-muted-foreground">{tm(e.received)}</span></Row>)}</Panel>
             : <Blank>{recent.data ? t("auto:source.noRecent") : t("auto:loading")}</Blank>}
         </Section>}
         <Section label={t("auto:source.handling")} right={<Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => setNewRule(true)}><PlusIcon />{t("auto:newFlow")}</Button>}>

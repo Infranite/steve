@@ -31,9 +31,9 @@ const AREA_TO_DOMAIN: Record<string, DomainId> = {
 export const domainOfArea = (area: AreaId): DomainId => AREA_TO_DOMAIN[area] ?? "im"
 
 export const connectionHref = (id: string, focus?: DomainId): string =>
-  connectionHrefWithBase("#/integrations", id, focus)
+  connectionHrefWithBase("#/settings/connections", id, focus)
 
-/** Builds a connection detail hash under a specific base (`#/settings/myconn`, `#/settings/connections`, or `#/integrations`). */
+/** Builds a connection detail hash under a specific base (`#/settings/myconn` or `#/settings/connections`). */
 export const connectionHrefWithBase = (base: string, id: string, focus?: DomainId): string => {
   const clean = base.replace(/\/+$/, "")
   return `${clean}/connections/${encodeURIComponent(id)}${focus ? `?focus=${focus}` : ""}`
@@ -488,4 +488,20 @@ export function buildProviderIdentityLayout<P>(
     botPlugins,
     selfPlugins,
   }
+}
+
+/** Index of the last Feishu connection in an IM domain entry list (`-1` when absent). Uses structured `providerId`. */
+export function feishuQuietInsertIndex(entries: readonly DomainEntry[]): number {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].resolved.providerId === "feishu") return i
+  }
+  return -1
+}
+
+/** Index of the last Feishu connection in an account-view list (`-1` when absent). Uses structured `providerId`. */
+export function feishuQuietAccountInsertIndex(accounts: readonly ResolvedConnection[]): number {
+  for (let i = accounts.length - 1; i >= 0; i--) {
+    if (accounts[i].providerId === "feishu") return i
+  }
+  return -1
 }

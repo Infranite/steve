@@ -41,6 +41,7 @@ pub mod outside_mcp;
 pub mod ports;
 pub mod preflight;
 pub mod principal;
+pub mod project_access;
 pub mod release_exec;
 pub mod research;
 pub mod research_mcp;
@@ -63,6 +64,12 @@ use crate::error::BackendError;
 /// Localize a persisted item-gate blocker at the Hub edge.
 pub(crate) fn item_gate_reason(b: steve_store::item_gate::GateBlocker) -> String {
     match b {
+        steve_store::item_gate::GateBlocker::ItemClosed => {
+            steve_i18n::t!("hub.item_gate.item_closed")
+        }
+        steve_store::item_gate::GateBlocker::StaleCycle => {
+            steve_i18n::t!("hub.item_gate.stale_cycle")
+        }
         steve_store::item_gate::GateBlocker::ItemPaused => {
             steve_i18n::t!("hub.item_gate.item_paused")
         }
@@ -296,7 +303,6 @@ fn remote_nodes(
             cfg.data_dir.clone(),
             Arc::new(crate::nodes::upgrade::LiveFleet {
                 fleet: svc.fleet.clone(),
-                registry: svc.registry.clone(),
             }),
             crate::nodes::upgrade::Timing::from_vars(|k| vars(k)),
         );
@@ -507,9 +513,10 @@ pub(crate) mod test_local_node {
             svc.registry
                 .install(local_service::NODE_ID, 1, hub_conn.clone())
         );
-        let remote = svc.fleet.remote(&node_id);
-        assert!(remote.attach(hub_conn.clone(), false));
-        svc.fleet.linked(&node_id, steve_node_api::PROTOCOL);
+        assert!(
+            svc.fleet
+                .attach_link(&node_id, hub_conn.clone(), false, steve_node_api::PROTOCOL)
+        );
         if let Some(rt) = svc.fleet.runtime_for(local_service::NODE_ID) {
             rt.notify_linked();
         }

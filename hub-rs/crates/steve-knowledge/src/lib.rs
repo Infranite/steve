@@ -32,6 +32,7 @@ pub mod extract;
 pub mod ingest;
 pub mod memory_file;
 pub mod policy;
+pub mod profile;
 pub mod proposals;
 pub mod synthesis;
 

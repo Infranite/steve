@@ -299,6 +299,28 @@ pub fn seed_scoped_mail_threads(s: &Store) -> Result<()> {
     })
 }
 
+pub fn seed_profile_exclusion_origins(s: &Store) -> Result<()> {
+    s.write_locked(|c| {
+        c.execute_batch(
+            "INSERT INTO spaces (id, workspace_id, system_id, connection_id, kind, external_id, name, created, updated)
+             VALUES ('sp_excl', 'default', 'test', 'mail_conn', 'group', 'ext_sp_excl', 'Excluded Space 1', 1, 1),
+                    ('sp_excl2', 'default', 'test', 'scoped_mail_conn', 'group', 'ext_sp_excl2', 'Excluded Space 2', 1, 1);
+             INSERT INTO chan_messages (id, workspace_id, space_id, direction, on_behalf, status, created)
+             VALUES ('cm_excl', 'default', 'sp_excl', 'out', 'proxy', 'draft', 1),
+                    ('cm_excl2', 'default', 'sp_excl2', 'out', 'proxy', 'draft', 1);
+             INSERT INTO mail_drafts (id, workspace_id, connection_id, thread_id, mode, to_addrs, subject, body, author, content_hash, status, created, updated)
+             VALUES ('md_excl', 'default', 'mail_conn', 'private_mail', 'reply', '[]', 'Draft 1', 'Body 1', 'me', 'h1', 'draft', 1, 1),
+                    ('md_excl2', 'default', 'scoped_mail_conn', 'team_mail', 'reply', '[]', 'Draft 2', 'Body 2', 'me', 'h2', 'draft', 1, 1);
+             INSERT INTO digest_packets (id, workspace_id, conv, seq, kind, trigger, first_id, last_id, first_at, last_at, count, tokens, priority, facts, state, created, updated)
+             VALUES ('dp_space_excl', 'default', 'space:sp_excl', 1, 'window', 'quiet', 'm1', 'm1', 1, 1, 1, 10, 1, '{}', 'done', 1, 1),
+                    ('dp_mail_excl', 'default', 'mail_thread:private_mail', 1, 'window', 'quiet', 'm2', 'm2', 1, 1, 1, 10, 1, '{}', 'done', 1, 1),
+                    ('dp_space_excl2', 'default', 'space:sp_excl2', 1, 'window', 'quiet', 'm3', 'm3', 1, 1, 1, 10, 1, '{}', 'done', 1, 1),
+                    ('dp_mail_excl2', 'default', 'mail_thread:team_mail', 1, 'window', 'quiet', 'm4', 'm4', 1, 1, 1, 10, 1, '{}', 'done', 1, 1);",
+        )?;
+        Ok(())
+    })
+}
+
 pub fn stored_search_hits(s: &Store, user: &str) -> Result<(i64, String)> {
     s.sqlite_read(|c| {
             Ok(c.query_row(

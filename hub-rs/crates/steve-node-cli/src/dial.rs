@@ -62,13 +62,115 @@ fn same_host(hub_url: &str) -> Result<()> {
     Ok(())
 }
 
+/// TCP connect timeout when opening the HTTP upgrade download connection to the paired Hub.
+pub(crate) const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-read stall timeout while streaming bytes from `GET /node/upgrades/{operation}`; paired
+/// with [`crate::upgrade::BACKOFF_MAX`] (total <= 120 s) so multiple read stalls can retry within
+/// the 10-minute stall window without imposing a fixed total download ceiling.
+pub(crate) const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Short timeout for best-effort `POST /node/upgrades/{operation}/progress` reports.
+pub(crate) const PROGRESS_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Short timeout for pairing and key-rotation control requests.
+const CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug)]
+pub(crate) struct UpgradeHttpOpenError {
+    pub(crate) kind: steve_node_api::NodeUpgradeTransientError,
+    pub(crate) source: anyhow::Error,
+}
+
+impl UpgradeHttpOpenError {
+    fn new(kind: steve_node_api::NodeUpgradeTransientError, source: anyhow::Error) -> Self {
+        Self { kind, source }
+    }
+}
+
+impl std::fmt::Display for UpgradeHttpOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.source, f)
+    }
+}
+
+impl std::error::Error for UpgradeHttpOpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn client_with_trust(
+    trust: &Trust,
+    mut b: reqwest::ClientBuilder,
+) -> std::result::Result<reqwest::Client, UpgradeHttpOpenError> {
+    if let Some(cfg) = tls::client_config(trust).map_err(|e| {
+        UpgradeHttpOpenError::new(
+            steve_node_api::NodeUpgradeTransientError::TlsError,
+            anyhow!(e),
+        )
+    })? {
+        b = b.use_preconfigured_tls((*cfg).clone());
+    }
+    b.build().map_err(|e| {
+        UpgradeHttpOpenError::new(
+            steve_node_api::NodeUpgradeTransientError::ConnectFailed,
+            anyhow!(e),
+        )
+    })
+}
+
 fn http(trust: &Trust) -> Result<reqwest::Client> {
-    let b = reqwest::Client::builder().timeout(Duration::from_secs(20));
-    let b = match tls::client_config(trust).map_err(|e| anyhow!(e))? {
-        Some(cfg) => b.use_preconfigured_tls((*cfg).clone()),
-        None => b,
+    client_with_trust(
+        trust,
+        reqwest::Client::builder().timeout(CONTROL_HTTP_TIMEOUT),
+    )
+    .map_err(|e| e.source)
+}
+
+async fn resolve_http_target(
+    hub_url: &str,
+    pin: Option<&str>,
+    plain_ok: bool,
+    tailcat_program: Option<&Path>,
+) -> std::result::Result<(Trust, String, Option<Tunnel>), UpgradeHttpOpenError> {
+    let tunnel = match tailcat::parse(hub_url) {
+        Some((addr, port)) => Some(
+            match tailcat_program {
+                Some(prog) => Tunnel::open_with(prog, addr, port).await,
+                None => Tunnel::open(addr, port).await,
+            }
+            .map_err(|e| {
+                UpgradeHttpOpenError::new(
+                    steve_node_api::NodeUpgradeTransientError::TunnelFailed,
+                    e,
+                )
+            })?,
+        ),
+        None => None,
     };
-    Ok(b.build()?)
+    let (trust, base) = match &tunnel {
+        Some(t) => (Trust::LoopbackPlaintext, t.url.clone()),
+        None => {
+            let ws = ws_url(hub_url).map_err(|e| {
+                UpgradeHttpOpenError::new(
+                    steve_node_api::NodeUpgradeTransientError::ConnectFailed,
+                    e,
+                )
+            })?;
+            let trust = tls::policy(&ws, pin, plain_ok).map_err(|e| {
+                UpgradeHttpOpenError::new(
+                    steve_node_api::NodeUpgradeTransientError::TlsError,
+                    anyhow!(e),
+                )
+            })?;
+            same_host(hub_url).map_err(|e| {
+                UpgradeHttpOpenError::new(
+                    steve_node_api::NodeUpgradeTransientError::ConnectFailed,
+                    e,
+                )
+            })?;
+            (trust, hub_url.trim_end_matches('/').to_string())
+        }
+    };
+    Ok((trust, base.trim_end_matches('/').to_string(), tunnel))
 }
 
 /// How this machine reaches `hub_url` over HTTP: a client, the base to address, and the tunnel
@@ -78,19 +180,52 @@ async fn hub_http(
     pin: Option<&str>,
     plain_ok: bool,
 ) -> Result<(reqwest::Client, String, Option<Tunnel>)> {
-    let tunnel = match tailcat::parse(hub_url) {
-        Some((addr, port)) => Some(Tunnel::open(addr, port).await?),
-        None => None,
-    };
-    let (trust, base) = match &tunnel {
-        Some(t) => (Trust::LoopbackPlaintext, t.url.clone()),
-        None => {
-            let trust = tls::policy(&ws_url(hub_url)?, pin, plain_ok).map_err(|e| anyhow!(e))?;
-            same_host(hub_url)?;
-            (trust, hub_url.to_string())
-        }
-    };
+    let (trust, base, tunnel) = resolve_http_target(hub_url, pin, plain_ok, None)
+        .await
+        .map_err(|e| e.source)?;
     Ok((http(&trust)?, base, tunnel))
+}
+
+pub(crate) struct HubUpgradeHttp {
+    pub(crate) download: reqwest::Client,
+    pub(crate) progress: reqwest::Client,
+    pub(crate) base: String,
+    pub(crate) tunnel: Option<Tunnel>,
+}
+
+/// Opens the upgrade HTTP download + progress clients targeting solely the paired Hub (via the
+/// tailcat tunnel when `hub_url` is `tailcat:<addr>:<port>`). Uses per-read timeout without any
+/// total transfer ceiling and disables redirects so signed requests never leave the paired Hub.
+pub(crate) async fn hub_upgrade_http(
+    hub_url: &str,
+    pin: Option<&str>,
+    plain_ok: bool,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    tailcat_program: Option<&Path>,
+) -> std::result::Result<HubUpgradeHttp, UpgradeHttpOpenError> {
+    let (trust, base, tunnel) =
+        resolve_http_target(hub_url, pin, plain_ok, tailcat_program).await?;
+    let download = client_with_trust(
+        &trust,
+        reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .redirect(reqwest::redirect::Policy::none()),
+    )?;
+    let progress = client_with_trust(
+        &trust,
+        reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(PROGRESS_HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none()),
+    )?;
+    Ok(HubUpgradeHttp {
+        download,
+        progress,
+        base,
+        tunnel,
+    })
 }
 
 /// Replaces this Node's key (M4): the new key is made and kept aside, both keys sign the change
@@ -479,6 +614,127 @@ impl LinkStatus {
     }
 }
 
+/// Initial retry delay between dial attempts, reset after any link step returns `Ok`.
+const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+/// Maximum exponential backoff between dial attempts.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+type Transport = (steve_node_wire::FrameSink, steve_node_wire::FrameStream);
+
+/// The fault last acknowledged (`noted`) by the Hub, and when.
+///
+/// Invariant: remembered only after receiving `noted` for a report, and forgotten on any
+/// completed handshake (`Normal` or `Upgrade`).
+#[derive(Default)]
+struct ToldFault(std::sync::Mutex<Option<(String, std::time::Instant)>>);
+
+impl ToldFault {
+    fn should_report(&self, fault: &str, now: std::time::Instant) -> bool {
+        let guard = self.0.lock().unwrap();
+        match guard.as_ref() {
+            None => true,
+            Some((last, at)) => last != fault || now.saturating_duration_since(*at) >= RETELL,
+        }
+    }
+
+    fn remember(&self, fault: String, at: std::time::Instant) {
+        *self.0.lock().unwrap() = Some((fault, at));
+    }
+
+    fn forget(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+struct DialLoop<'a> {
+    node: &'a LocalNode,
+    server: &'a Arc<NodeServer<LocalNode>>,
+    link: &'a Arc<HubLink>,
+    node_id: &'a NodeId,
+    pairing: &'a Pairing,
+    id: &'a Identity,
+    home: Option<&'a Home>,
+    status: &'a LinkStatus,
+    known: std::sync::Mutex<Option<HubKey>>,
+    // what the next link trusts: a pinned Hub may announce new pins (L4)
+    pins_now: std::sync::Mutex<Option<String>>,
+    trust_now: std::sync::Mutex<Trust>,
+    told: ToldFault,
+    backoff: Duration,
+}
+
+impl DialLoop<'_> {
+    async fn step<C, Fut>(
+        &mut self,
+        url: Result<String>,
+        now: &(dyn Fn() -> std::time::Instant + Sync),
+        connect: &C,
+    ) -> Result<()>
+    where
+        C: Fn(String, Trust) -> Fut + Sync,
+        Fut: std::future::Future<Output = std::result::Result<Transport, String>> + Send,
+    {
+        let linked = match &url {
+            Ok(url) => {
+                let key = *self.known.lock().unwrap();
+                let learnt = |k| learn_hub_key(&self.known, self.home, k);
+                let pins_learnt = |pins: Vec<String>| {
+                    learn_hub_pins(&self.pins_now, &self.trust_now, self.home, pins);
+                };
+                let hub = HubOf {
+                    id: &self.pairing.hub_id,
+                    key,
+                    learnt: &learnt,
+                    pinned: self.pins_now.lock().unwrap().is_some(),
+                    pins_learnt: &pins_learnt,
+                };
+                let trust = self.trust_now.lock().unwrap().clone();
+                let on_linked = |mode| {
+                    // Forget the last reported fault at handshake completion so any fault after
+                    // recovery is reported again inside RETELL (matching the Hub clearing failures
+                    // when installing any link).
+                    self.told.forget();
+                    // A Mode::Upgrade link can fetch an upgrade, but is not proof the new build is healthy.
+                    if mode == steve_node_api::upgrade_v1::Mode::Normal {
+                        self.status.linked();
+                    }
+                };
+                link_once(
+                    self.node,
+                    self.server,
+                    self.link,
+                    url,
+                    self.node_id,
+                    hub,
+                    self.id,
+                    &trust,
+                    &on_linked,
+                    connect,
+                )
+                .await
+            }
+            Err(e) => Err(Stop::Retry(format!("{e:#}"))),
+        };
+        // a fault the Hub could not see from its side: told in place of a hello, so its owner
+        // sees it on the devices page; again when it changes or every few minutes (a Hub restart
+        // forgets it)
+        if let (Err(Stop::Fault(e)), Ok(url)) = (&linked, &url)
+            && self.told.should_report(e, now())
+        {
+            let trust = self.trust_now.lock().unwrap().clone();
+            if let Some(reported) =
+                report_link_fault(connect, url, &trust, self.node_id, self.pairing, self.id, e)
+                    .await
+            {
+                self.told.remember(reported, now());
+            }
+        }
+        record_dial_result(linked, self.status, self.link, &mut self.backoff)?;
+        self.link.set(None);
+        Ok(())
+    }
+}
+
 async fn serve_with(
     node: LocalNode,
     home: Option<Home>,
@@ -488,10 +744,6 @@ async fn serve_with(
     trust: &Trust,
     colocated: bool,
 ) -> Result<()> {
-    let known = std::sync::Mutex::new(p.hub_key.as_deref().and_then(key_of));
-    // what the next link trusts: a pinned Hub may announce new pins (L4)
-    let trust_now = std::sync::Mutex::new(trust.clone());
-    let pins_now = std::sync::Mutex::new(p.pin.clone());
     let link = HubLink::new();
     let _close_link = CloseLink(link.clone());
     let _policy_forwarder = spawn_policy_forwarder(node.clone(), link.clone());
@@ -512,58 +764,37 @@ async fn serve_with(
     let server = if colocated {
         NodeServer::colocated(Arc::new(node.clone()))
     } else {
-        NodeServer::new(Arc::new(node.clone()))
+        let gate_node = node.clone();
+        NodeServer::with_project_ops_gate(Arc::new(node.clone()), move || {
+            gate_node.allows_project_ops()
+        })
     };
-    let mut backoff = Duration::from_millis(200);
-    // the fault last told to the Hub, and when
-    let mut told: Option<(String, std::time::Instant)> = None;
+    let mut dial = DialLoop {
+        node: &node,
+        server: &server,
+        link: &link,
+        node_id: &node_id,
+        pairing: p,
+        id,
+        home: home.as_ref(),
+        status: &status,
+        known: std::sync::Mutex::new(p.hub_key.as_deref().and_then(key_of)),
+        pins_now: std::sync::Mutex::new(p.pin.clone()),
+        trust_now: std::sync::Mutex::new(trust.clone()),
+        told: ToldFault::default(),
+        backoff: INITIAL_BACKOFF,
+    };
     loop {
         // over tailcat, a new tunnel for every link: one whose far end went away (a Hub restart)
         // can stay up and lead nowhere
         let mut tunnel = None;
         let url = dial_address(&fixed, &over, &mut tunnel).await;
-        let linked = match &url {
-            Ok(url) => {
-                let key = *known.lock().unwrap();
-                let learnt = |k| learn_hub_key(&known, home.as_ref(), k);
-                let pins_learnt =
-                    |pins: Vec<String>| learn_hub_pins(&pins_now, &trust_now, home.as_ref(), pins);
-                let hub = HubOf {
-                    id: &p.hub_id,
-                    key,
-                    learnt: &learnt,
-                    pinned: pins_now.lock().unwrap().is_some(),
-                    pins_learnt: &pins_learnt,
-                };
-                let trust = trust_now.lock().unwrap().clone();
-                let linked = || status.linked();
-                link_once(
-                    &node, &server, &link, url, &node_id, hub, id, &trust, &linked,
-                )
-                .await
-            }
-            Err(e) => Err(Stop::Retry(format!("{e:#}"))),
-        };
-        // a fault the Hub could not see from its side: told in place of a hello, so its owner
-        // sees it on the devices page; again when it changes or every few minutes (a Hub restart
-        // forgets it)
-        if let (Err(Stop::Fault(e)), Ok(url)) = (&linked, &url)
-            && told
-                .as_ref()
-                .is_none_or(|(t, at)| t != e || at.elapsed() >= RETELL)
-        {
-            let trust = trust_now.lock().unwrap().clone();
-            told = report_link_fault(url, &trust, &node_id, p, id, e)
-                .await
-                .map(|e| (e, std::time::Instant::now()))
-                .or(told);
-        }
+        let result = dial.step(url, &std::time::Instant::now, &connect_ws).await;
         drop(tunnel);
-        record_dial_result(linked, &status, &link, &mut backoff)?;
-        link.set(None);
+        result?;
         // spread out: every Node of a restarted Hub dials again at once otherwise
-        tokio::time::sleep(steve_node_wire::jitter(backoff)).await;
-        backoff = (backoff * 2).min(Duration::from_secs(30));
+        tokio::time::sleep(steve_node_wire::jitter(dial.backoff)).await;
+        dial.backoff = (dial.backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -584,15 +815,20 @@ async fn dial_address(
 }
 
 /// Record whether a fault report reached the Hub; the caller owns the retell clock gate.
-async fn report_link_fault(
+async fn report_link_fault<C, Fut>(
+    connect: &C,
     url: &str,
     trust: &Trust,
     node_id: &NodeId,
     p: &Pairing,
     id: &Identity,
     e: &str,
-) -> Option<String> {
-    match tell_hub(url, trust, node_id, &p.hub_id, id, e).await {
+) -> Option<String>
+where
+    C: Fn(String, Trust) -> Fut + Sync,
+    Fut: std::future::Future<Output = std::result::Result<Transport, String>> + Send,
+{
+    match tell_hub(connect, url, trust, node_id, &p.hub_id, id, e).await {
         Ok(()) => Some(e.to_string()),
         Err(why) => {
             tracing::info!("telling the hub why the link failed: {why}");
@@ -609,7 +845,7 @@ fn record_dial_result(
     backoff: &mut Duration,
 ) -> Result<()> {
     match linked {
-        Ok(()) => *backoff = Duration::from_millis(200),
+        Ok(()) => *backoff = INITIAL_BACKOFF,
         Err(Stop::Refused(e)) => {
             link.set(None);
             status.failed(&format!("the hub refused this node: {e}"));
@@ -666,20 +902,29 @@ const CONNECT: Duration = Duration::from_secs(30);
 /// How often the same link fault is told to the Hub again.
 const RETELL: Duration = Duration::from_secs(300);
 
+async fn connect_ws(url: String, trust: Trust) -> std::result::Result<Transport, String> {
+    tokio::time::timeout(CONNECT, tls::connect(&url, &trust))
+        .await
+        .map_err(|_| format!("no answer from the hub within {}s", CONNECT.as_secs()))?
+        .map_err(|e| e.to_string())
+}
+
 /// Tells the Hub at `url` why this Node could not link (a handshake `report` instead of a hello),
 /// on a connection of its own that links nothing.
-async fn tell_hub(
+async fn tell_hub<C, Fut>(
+    connect: &C,
     url: &str,
     trust: &Trust,
     node_id: &NodeId,
     hub_id: &str,
     id: &Identity,
     why: &str,
-) -> Result<(), String> {
-    let (mut sink, mut stream) = tokio::time::timeout(CONNECT, tls::connect(url, trust))
-        .await
-        .map_err(|_| format!("no answer from the hub within {}s", CONNECT.as_secs()))?
-        .map_err(|e| e.to_string())?;
+) -> Result<(), String>
+where
+    C: Fn(String, Trust) -> Fut + Sync,
+    Fut: std::future::Future<Output = std::result::Result<Transport, String>> + Send,
+{
+    let (mut sink, mut stream) = connect(url.to_owned(), trust.clone()).await?;
     handshake::report(&mut sink, &mut stream, node_id, id, Some(hub_id), why)
         .await
         .map_err(|e| e.to_string())
@@ -720,7 +965,7 @@ struct HubOf<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn link_once(
+async fn link_once<C, Fut>(
     node: &LocalNode,
     server: &Arc<NodeServer<LocalNode>>,
     link: &Arc<HubLink>,
@@ -729,18 +974,17 @@ async fn link_once(
     hub: HubOf<'_>,
     id: &Identity,
     trust: &Trust,
-    linked: &(dyn Fn() + Sync),
-) -> Result<(), Stop> {
+    linked: &(dyn Fn(steve_node_api::upgrade_v1::Mode) + Sync),
+    connect: &C,
+) -> Result<(), Stop>
+where
+    C: Fn(String, Trust) -> Fut + Sync,
+    Fut: std::future::Future<Output = std::result::Result<Transport, String>> + Send,
+{
     // the TCP connect alone proves little (a tunnel's local end, a proxy): the upgrade is bounded too
-    let (mut sink, mut stream) = tokio::time::timeout(CONNECT, tls::connect(url, trust))
+    let (mut sink, mut stream) = connect(url.to_owned(), trust.clone())
         .await
-        .map_err(|_| {
-            Stop::Retry(format!(
-                "no answer from the hub within {}s",
-                CONNECT.as_secs()
-            ))
-        })?
-        .map_err(|e| Stop::Retry(e.to_string()))?;
+        .map_err(Stop::Retry)?;
     let (_, welcome) = handshake::dial(
         &mut sink,
         &mut stream,
@@ -778,10 +1022,7 @@ async fn link_once(
         },
     );
     tracing::info!(generation = welcome.generation, ?mode, "linked to the hub");
-    // An incompatible link can fetch an upgrade, but is not proof the new build is healthy.
-    if mode == steve_node_api::upgrade_v1::Mode::Normal {
-        linked();
-    }
+    linked(mode);
     link.set(Some(conn.clone()));
     let (code, reason) = conn.closed().await;
     link.set(None);
@@ -929,5 +1170,566 @@ mod tests {
         ] {
             assert!(same_host(bad).is_err(), "{bad}");
         }
+    }
+
+    struct FakeClock(std::sync::Mutex<std::time::Instant>);
+
+    impl FakeClock {
+        fn new(start: std::time::Instant) -> Self {
+            Self(std::sync::Mutex::new(start))
+        }
+
+        fn advance(&self, d: Duration) {
+            *self.0.lock().unwrap() += d;
+        }
+
+        fn now(&self) -> std::time::Instant {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    struct NoopHandler;
+
+    #[async_trait::async_trait]
+    impl steve_node_wire::Handler for NoopHandler {
+        async fn handle(
+            &self,
+            _method: &str,
+            _p: serde_json::Value,
+        ) -> steve_node_api::ApiResult<serde_json::Value> {
+            Ok(serde_json::Value::Null)
+        }
+    }
+
+    enum HubAction {
+        FailAdmit(&'static str),
+        MalformedChallenge,
+        AcceptReport,
+        RejectReport,
+        Link { proto: u32, close_code: u16 },
+    }
+
+    struct MockAdmission {
+        node_pubkey: [u8; 32],
+        allow_key: bool,
+        admit_result: std::result::Result<Option<handshake::Admitted>, String>,
+    }
+
+    #[async_trait::async_trait]
+    impl handshake::Admission for MockAdmission {
+        async fn key(&self, _node: &NodeId) -> std::result::Result<Option<[u8; 32]>, String> {
+            Ok(self.allow_key.then_some(self.node_pubkey))
+        }
+
+        async fn admit(
+            &self,
+            _hello: &handshake::Hello,
+        ) -> std::result::Result<Option<handshake::Admitted>, String> {
+            self.admit_result.clone()
+        }
+    }
+
+    struct ScriptedHub {
+        hub_id: String,
+        hub_identity: Arc<Identity>,
+        node_pubkey: [u8; 32],
+        actions: std::sync::Mutex<std::collections::VecDeque<HubAction>>,
+        handles: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+        reports: Arc<std::sync::Mutex<Vec<String>>>,
+        rejected: Arc<std::sync::atomic::AtomicUsize>,
+        generation: std::sync::atomic::AtomicU64,
+    }
+
+    impl ScriptedHub {
+        fn new(hub_id: &str, node_pubkey: [u8; 32], actions: Vec<HubAction>) -> Arc<Self> {
+            Arc::new(Self {
+                hub_id: hub_id.to_string(),
+                hub_identity: Arc::new(Identity::generate().unwrap()),
+                node_pubkey,
+                actions: std::sync::Mutex::new(actions.into()),
+                handles: std::sync::Mutex::new(Vec::new()),
+                reports: Arc::new(std::sync::Mutex::new(Vec::new())),
+                rejected: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                generation: std::sync::atomic::AtomicU64::new(1),
+            })
+        }
+
+        fn connect(
+            self: &Arc<Self>,
+        ) -> impl Future<Output = std::result::Result<Transport, String>> + Send + 'static {
+            let hub = Arc::clone(self);
+            async move {
+                let action = hub
+                    .actions
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted hub had no action queued for dial attempt");
+                let (node_end, mut hub_end) = steve_node_wire::testkit::pair();
+                let hub_id = hub.hub_id.clone();
+                let hub_identity = Arc::clone(&hub.hub_identity);
+                let reports = Arc::clone(&hub.reports);
+                let rejected = Arc::clone(&hub.rejected);
+                let next_gen = hub
+                    .generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let node_pubkey = hub.node_pubkey;
+                let handle = tokio::spawn(async move {
+                    if matches!(action, HubAction::MalformedChallenge) {
+                        let frame = steve_node_api::upgrade_v1::Frame::ctl(
+                            "c",
+                            steve_node_api::upgrade_v1::CHALLENGE,
+                            0,
+                            serde_json::json!({ "unexpected": true }),
+                        );
+                        let _ = hub_end
+                            .send_frame(steve_node_wire::Frame::Text(frame.encode().unwrap()))
+                            .await;
+                        return;
+                    }
+                    let (allow_key, admit_result, proto, close_after) = match action {
+                        HubAction::FailAdmit(msg) => {
+                            (true, Err(msg.to_string()), steve_node_api::PROTOCOL, None)
+                        }
+                        HubAction::MalformedChallenge => unreachable!(),
+                        HubAction::AcceptReport => (
+                            true,
+                            Err("unexpected hello on AcceptReport".to_string()),
+                            steve_node_api::PROTOCOL,
+                            None,
+                        ),
+                        HubAction::RejectReport => (
+                            false,
+                            Err("unexpected hello on RejectReport".to_string()),
+                            steve_node_api::PROTOCOL,
+                            None,
+                        ),
+                        HubAction::Link { proto, close_code } => (
+                            true,
+                            Ok(Some(handshake::Admitted {
+                                generation: next_gen,
+                            })),
+                            proto,
+                            Some(close_code),
+                        ),
+                    };
+                    let admission = MockAdmission {
+                        node_pubkey,
+                        allow_key,
+                        admit_result,
+                    };
+                    let res = handshake::accept_version(
+                        &mut hub_end.sink,
+                        &mut hub_end.stream,
+                        &hub_id,
+                        &admission,
+                        Some(&hub_identity),
+                        &[],
+                        proto,
+                    )
+                    .await;
+                    match (res, close_after) {
+                        (Ok((_hello, admitted)), Some(close_code)) => {
+                            let mode = steve_node_api::upgrade_v1::Mode::between(
+                                steve_node_api::PROTOCOL,
+                                proto,
+                            );
+                            let hub_conn = Conn::spawn(
+                                hub_end.sink,
+                                hub_end.stream,
+                                admitted.generation,
+                                Arc::new(NoopHandler),
+                                ConnOptions {
+                                    mode,
+                                    ..Default::default()
+                                },
+                            );
+                            hub_conn.close(None, close_code, "test-close");
+                            let _ = hub_conn.closed().await;
+                        }
+                        (Err(refused), None) if refused.code == handshake::REPORTED => {
+                            reports.lock().unwrap().push(refused.detail);
+                        }
+                        (Err(refused), None) if refused.code == handshake::DENIED && !allow_key => {
+                            rejected.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        (Err(refused), None) if refused.code == handshake::INTERNAL => {}
+                        (other, close) => {
+                            panic!("unexpected hub handshake outcome (close={close:?}): {other:?}");
+                        }
+                    }
+                });
+                hub.handles.lock().unwrap().push(handle);
+                Ok((node_end.sink, node_end.stream))
+            }
+        }
+
+        fn reports(&self) -> Vec<String> {
+            self.reports.lock().unwrap().clone()
+        }
+
+        fn rejected_count(&self) -> usize {
+            self.rejected.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn finish(&self) {
+            let handles = std::mem::take(&mut *self.handles.lock().unwrap());
+            for handle in handles {
+                handle.await.unwrap();
+            }
+            assert!(
+                self.actions.lock().unwrap().is_empty(),
+                "scripted hub had unused actions remaining"
+            );
+        }
+    }
+
+    struct TestNode {
+        dir: tempfile::TempDir,
+        node: LocalNode,
+        server: Arc<NodeServer<LocalNode>>,
+        link: Arc<HubLink>,
+        node_id: NodeId,
+        pairing: Pairing,
+        id: Identity,
+        status: LinkStatus,
+    }
+
+    impl TestNode {
+        fn open(hub_id: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let home = Home(dir.path().into());
+            let node_id = NodeId::new("dial-test-node").unwrap();
+            let node = LocalNode::open(home.node_config(node_id.clone()).unwrap()).unwrap();
+            let id = Identity::generate().unwrap();
+            let pairing = Pairing {
+                hub_url: "http://127.0.0.1:7777".into(),
+                node_id: node_id.to_string(),
+                hub_id: hub_id.into(),
+                pin: None,
+                loopback: true,
+                hub_key: None,
+                name: "dial-test".into(),
+            };
+            let status = LinkStatus(Some(dir.path().join(LINK_STATUS)));
+            let server = NodeServer::new(Arc::new(node.clone()));
+            let link = HubLink::new();
+            Self {
+                dir,
+                node,
+                server,
+                link,
+                node_id,
+                pairing,
+                id,
+                status,
+            }
+        }
+
+        fn dial_loop(&self) -> DialLoop<'_> {
+            DialLoop {
+                node: &self.node,
+                server: &self.server,
+                link: &self.link,
+                node_id: &self.node_id,
+                pairing: &self.pairing,
+                id: &self.id,
+                home: None,
+                status: &self.status,
+                known: std::sync::Mutex::new(None),
+                pins_now: std::sync::Mutex::new(None),
+                trust_now: std::sync::Mutex::new(Trust::LoopbackPlaintext),
+                told: ToldFault::default(),
+                backoff: INITIAL_BACKOFF,
+            }
+        }
+
+        fn status_path(&self) -> &Path {
+            self.dir.path()
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_link_forgets_reported_fault_within_retell() {
+        const HUB_ID: &str = "hub-forget-retell";
+        const STEP_SECS: Duration = Duration::from_secs(10);
+        const ONE_SECOND: Duration = Duration::from_secs(1);
+
+        // Non-initial delay used to confirm a successful link resets backoff to INITIAL_BACKOFF.
+        const ELEVATED_BACKOFF: Duration = Duration::from_secs(8);
+
+        let harness = TestNode::open(HUB_ID);
+        let hub = ScriptedHub::new(
+            HUB_ID,
+            harness.id.public(),
+            vec![
+                HubAction::FailAdmit("store down"),
+                HubAction::AcceptReport,
+                HubAction::FailAdmit("store down"),
+                HubAction::Link {
+                    proto: steve_node_api::PROTOCOL,
+                    close_code: close::GOODBYE,
+                },
+                HubAction::FailAdmit("store down"),
+                HubAction::AcceptReport,
+                HubAction::FailAdmit("store down"),
+                HubAction::FailAdmit("store down"),
+                HubAction::AcceptReport,
+            ],
+        );
+        let clock = FakeClock::new(std::time::Instant::now());
+        let now = || clock.now();
+        let connect = |_, _| hub.connect();
+        let mut dial = harness.dial_loop();
+        dial.backoff = ELEVATED_BACKOFF;
+
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.reports().len(), 1);
+        assert!(link_status(harness.status_path()).is_some());
+
+        clock.advance(STEP_SECS);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(
+            hub.reports().len(),
+            1,
+            "same fault within RETELL before recovery must stay suppressed"
+        );
+
+        clock.advance(STEP_SECS);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(link_status(harness.status_path()), None);
+        assert_eq!(dial.backoff, INITIAL_BACKOFF);
+
+        clock.advance(STEP_SECS);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        let reports = hub.reports();
+        assert_eq!(
+            reports.len(),
+            2,
+            "same fault after a successful link must be reported again within RETELL"
+        );
+        assert_eq!(reports[1], reports[0]);
+
+        clock.advance(RETELL - ONE_SECOND);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(
+            hub.reports().len(),
+            2,
+            "same fault within RETELL of the post-link report must stay suppressed"
+        );
+
+        clock.advance(ONE_SECOND);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.reports().len(), 3);
+
+        hub.finish().await;
+        harness.node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unacknowledged_report_is_not_remembered() {
+        const HUB_ID: &str = "hub-unack";
+        const SHORT_STEP: Duration = Duration::from_secs(5);
+
+        let harness = TestNode::open(HUB_ID);
+        let hub = ScriptedHub::new(
+            HUB_ID,
+            harness.id.public(),
+            vec![
+                HubAction::FailAdmit("store down"),
+                HubAction::RejectReport,
+                HubAction::FailAdmit("store down"),
+                HubAction::AcceptReport,
+                HubAction::FailAdmit("store down"),
+            ],
+        );
+        let clock = FakeClock::new(std::time::Instant::now());
+        let now = || clock.now();
+        let connect = |_, _| hub.connect();
+        let mut dial = harness.dial_loop();
+
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.rejected_count(), 1);
+        assert!(
+            hub.reports().is_empty(),
+            "discarded report without NOTED must not be remembered"
+        );
+
+        clock.advance(SHORT_STEP);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(
+            hub.reports().len(),
+            1,
+            "next failure retries reporting because the previous report was not noted"
+        );
+
+        clock.advance(SHORT_STEP);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.reports().len(), 1);
+
+        hub.finish().await;
+        harness.node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn link_closed_with_denied_and_upgrade_mode_both_forget_told() {
+        const HUB_ID: &str = "hub-denied-upgrade";
+        const STEP_SECS: Duration = Duration::from_secs(10);
+
+        let harness = TestNode::open(HUB_ID);
+        let hub = ScriptedHub::new(
+            HUB_ID,
+            harness.id.public(),
+            vec![
+                HubAction::FailAdmit("store down"),
+                HubAction::AcceptReport,
+                HubAction::Link {
+                    proto: steve_node_api::PROTOCOL,
+                    close_code: close::DENIED,
+                },
+                HubAction::FailAdmit("store down"),
+                HubAction::AcceptReport,
+                HubAction::Link {
+                    proto: steve_node_api::PROTOCOL + 1,
+                    close_code: close::GOODBYE,
+                },
+                HubAction::FailAdmit("store down"),
+                HubAction::AcceptReport,
+            ],
+        );
+        let clock = FakeClock::new(std::time::Instant::now());
+        let now = || clock.now();
+        let connect = |_, _| hub.connect();
+        let mut dial = harness.dial_loop();
+
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.reports().len(), 1);
+        assert!(link_status(harness.status_path()).is_some());
+
+        clock.advance(STEP_SECS);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert!(
+            link_status(harness.status_path()).is_some(),
+            "post-handshake DENIED sets retry failure status while still clearing told"
+        );
+
+        clock.advance(STEP_SECS);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.reports().len(), 2);
+
+        clock.advance(STEP_SECS);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert!(
+            link_status(harness.status_path()).is_some(),
+            "Mode::Upgrade must preserve link_status until a Mode::Normal link proves healthy"
+        );
+
+        clock.advance(STEP_SECS);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(
+            hub.reports().len(),
+            3,
+            "Mode::Upgrade link must still clear told because the Hub clears failures when installing any link"
+        );
+
+        hub.finish().await;
+        harness.node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn told_keeps_prior_fault_when_new_report_is_rejected() {
+        const HUB_ID: &str = "hub-keep-prior-fault";
+        const STEP_SECS: Duration = Duration::from_secs(10);
+        const INTERNAL_FAULT: &str = "internal: the hub could not decide; dial again";
+        const MALFORMED_FAULT: &str = "invalid: malformed challenge";
+
+        let harness = TestNode::open(HUB_ID);
+        let hub = ScriptedHub::new(
+            HUB_ID,
+            harness.id.public(),
+            vec![
+                HubAction::FailAdmit("store down"),
+                HubAction::AcceptReport,
+                HubAction::MalformedChallenge,
+                HubAction::RejectReport,
+                HubAction::FailAdmit("store down"),
+                HubAction::MalformedChallenge,
+                HubAction::AcceptReport,
+            ],
+        );
+        let clock = FakeClock::new(std::time::Instant::now());
+        let now = || clock.now();
+        let connect = |_, _| hub.connect();
+        let mut dial = harness.dial_loop();
+
+        // 1. Internal fault is reported and acknowledged (`noted`), entering RETELL suppression.
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.reports(), vec![INTERNAL_FAULT]);
+        assert_eq!(hub.rejected_count(), 0);
+
+        // 2. A distinct handshake fault triggers a report that is rejected (`DENIED`).
+        clock.advance(STEP_SECS);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.rejected_count(), 1);
+        assert_eq!(hub.reports(), vec![INTERNAL_FAULT]);
+
+        // 3. The prior internal fault within RETELL stays suppressed because step 2 did not overwrite `told`.
+        clock.advance(STEP_SECS);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.rejected_count(), 1);
+        assert_eq!(hub.reports(), vec![INTERNAL_FAULT]);
+
+        // 4. Retrying the second fault still reports immediately because the rejected report was not remembered.
+        clock.advance(STEP_SECS);
+        dial.step(Ok(harness.pairing.hub_url.clone()), &now, &connect)
+            .await
+            .unwrap();
+        assert_eq!(hub.reports(), vec![INTERNAL_FAULT, MALFORMED_FAULT]);
+
+        hub.finish().await;
+        harness.node.shutdown().await;
+    }
+
+    #[test]
+    fn serve_future_is_send() {
+        fn assert_future_send<F: std::future::Future + Send>(_f: F) {}
+        fn assert_serve_send(node: LocalNode, p: &Pairing, id: &Identity, trust: &Trust) {
+            assert_future_send(serve(node, p, id, trust));
+        }
+        let _: fn(LocalNode, &Pairing, &Identity, &Trust) = assert_serve_send;
     }
 }

@@ -422,7 +422,7 @@ async fn a_channel_service_platform_is_localized_searchable_and_used_in_context_
         sender_name: "测试甲".into(),
         act: steve_channels::rules::Act::Reply,
         rule: None,
-        muted: false,
+        participation_mode: steve_types::ParticipationMode::Active,
         trigger: None,
         burst_message_ids: vec![m.message_id.clone()],
     };

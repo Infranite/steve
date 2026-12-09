@@ -10,7 +10,7 @@ use steve_store::channel_message_repo::outbound as message_repo;
 use steve_store::{DecisionRows, NewDecision, W};
 
 use crate::ChannelResult;
-use crate::spaces::{self, Attention, Mode, ReplyAsYou, SUBJECT_SPACE};
+use crate::spaces::{self, Attention, ParticipationMode, SUBJECT_SPACE};
 
 /// Number of times similar messages must be ignored before suggesting "record only".
 pub const IGNORE_SUGGEST_THRESHOLD: usize = 3;
@@ -110,12 +110,8 @@ pub fn on_message_ignored(
         Err(steve_modules::ApiError::NotFound(_)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let voice_mode = crate::bindings::connection_account(w, ws, &space.connection_id)
-        .ok()
-        .map(|(_, mode)| mode);
-    let already_record_only = set.muted
-        || set.attention >= Attention::Quiet
-        || (voice_mode == Some(Mode::Own) && set.reply_as_you != ReplyAsYou::Draft);
+    let already_record_only =
+        set.participation_mode != ParticipationMode::Active || set.attention >= Attention::Quiet;
     if already_record_only {
         return Ok(None);
     }
@@ -160,6 +156,38 @@ pub fn on_message_ignored(
         space_id,
         DecisionKind::Propose.code(),
     )?;
+    let rule_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+        title: format!(
+            "「{}」同类消息以后只记录？",
+            steve_types::clip_display_chars(&title, 7)
+        ),
+        impact: "同意后，这类低频消息在当前群里只静默记录，不再发卡片打扰".into(),
+        body: format!(
+            "- **对话空间**：{title}\n- **触发统计**：近 {IGNORE_SUGGEST_WINDOW_DAYS} 天内同类别消息已连续忽略 {total} 次"
+        ),
+        sources: vec![steve_types::CardSource {
+            kind: steve_types::CardSourceKind::Chat,
+            label: format!("群聊：{title}"),
+            href: Some(format!("#/channels/space/{space_id}")),
+        }],
+        options: vec![
+            steve_types::CardOption {
+                id: "record_only".into(),
+                label: "仅做记录".into(),
+                effect: "以后这类消息只记入历史，不再弹出提醒".into(),
+                recommended: true,
+            },
+            steve_types::CardOption {
+                id: "keep".into(),
+                label: "保持现状".into(),
+                effect: "维持原规则，继续在需要时提示你".into(),
+                recommended: false,
+            },
+        ],
+        terms: vec![],
+        allow_free_text: false,
+        fallback_used: false,
+    });
     let d = DecisionRows(w).open(&NewDecision {
         workspace_id: ws.into(),
         kind: DecisionKind::Propose.code().into(),
@@ -178,6 +206,7 @@ pub fn on_message_ignored(
             revision: format!("ignore_rule:{}:{settled}", category.code()),
         }),
         wait: None,
+        card: Some(rule_card),
     })?;
     DecisionRows(w).set_result(
         &d.id,
@@ -366,13 +395,12 @@ mod tests {
         assert_eq!(sug.result["category"], "mention");
         assert_eq!(sug.result["ignored_count"], IGNORE_SUGGEST_THRESHOLD);
 
-        // Accepting "record_only" switches the space to record-only (muted + reply_as_you=record).
+        // Accepting "record_only" switches the space to `participation_mode = record`.
         decisions::dispatch(&h.env.modules, &caller(WS, ME), &sug.id, "record_only", "")
             .unwrap()
             .unwrap();
         let set = h.env.store().read(|r| spaces::settings(r, &space)).unwrap();
-        assert!(set.muted);
-        assert_eq!(set.reply_as_you, ReplyAsYou::Record);
+        assert_eq!(set.participation_mode, ParticipationMode::Record);
         assert!(set.configured);
 
         // Undo restores previous flags cleanly.
@@ -380,8 +408,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let restored = h.env.store().read(|r| spaces::settings(r, &space)).unwrap();
-        assert!(!restored.muted);
-        assert_eq!(restored.reply_as_you, ReplyAsYou::Draft);
+        assert_eq!(restored.participation_mode, ParticipationMode::Active);
     }
 
     #[tokio::test(flavor = "multi_thread")]

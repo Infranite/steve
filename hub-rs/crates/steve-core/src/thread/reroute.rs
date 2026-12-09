@@ -73,16 +73,20 @@ impl Core {
             (self.origin_of(ws, &m)?, Some(m.clone()))
         };
         let targeted_item = (m.author != "me").then(|| m.item_id.as_deref()).flatten();
-        match to {
+        let res = match to {
             RerouteTo::Inline => self.to_inline(ws, &origin, reply.as_ref(), targeted_item, by),
-            RerouteTo::Supplement(item) => self.to_supplement(ws, &origin, &item),
+            RerouteTo::Supplement(ref item) => self.to_supplement(ws, &origin, item),
             RerouteTo::Item => {
                 self.fence_origin(ws, &origin, "reroute")?;
                 match reply {
                     Some(r) if super::offer::has_open_offers(&r.meta) => {
                         self.offer(ws, &r.id, true, None, by)
                     }
-                    Some(r) if r.item_id.is_some() => {
+                    Some(r)
+                        if r.item_id.is_some()
+                            && r.meta.get("cycle_reopens").is_none()
+                            && r.meta.get("supplement_summaries").is_none() =>
+                    {
                         let item = self
                             .store()
                             .item(r.item_id.as_deref().unwrap_or_default())?;
@@ -136,7 +140,16 @@ impl Core {
                     _ => self.user_message_to_item(ws, &origin, by).await,
                 }
             }
+        }?;
+        if !res.already {
+            let label = match &to {
+                RerouteTo::Inline => "reroute_inline",
+                RerouteTo::Item => "reroute_item",
+                RerouteTo::Supplement(_) => "reroute_supplement",
+            };
+            super::record_route_override(label);
         }
+        Ok(res)
     }
 
     /// “改成在这里回答”: drop undelivered item(s) and enqueue a durable inline research revision.
@@ -369,6 +382,7 @@ impl Core {
                     conv_json: Some(&conv_json),
                     to_item: None,
                     to_reply_to: None,
+                    refs_json: None,
                     files_json: files_json.as_deref(),
                     mentions_json: None,
                     reply_to_message_id: reply_to,
@@ -689,14 +703,30 @@ impl Core {
             title: title.clone(),
             title_fallback,
             bot,
+            team: None,
+            node: None,
+            node_tags: Vec::new(),
+            required_specialties: Vec::new(),
+            excluded_bots: Vec::new(),
             project: project_req,
-            source: Some(("对话".into(), "chat".into())),
+            branch: None,
+            source: Some(("对话".into(), steve_types::ItemSourceKind::Chat)),
+            parent: None,
             tag_ids: tag_ids.clone(),
+            deps: Vec::new(),
             opening,
             files: files_of(&m, "chatFiles"),
             propose: false,
+            proposal_prompt: None,
+            proposal_draft: None,
+            accept_auto: false,
+            actor: by.map(String::from),
             requester: by.map(String::from),
-            ..Default::default()
+            placement_reason: None,
+            placement_why: None,
+            origin: crate::intake::CoreItemOrigin::Requested(steve_types::RequestedBy::Member {
+                id: by.unwrap_or("owner").to_owned(),
+            }),
         }) {
             Ok(item) => {
                 self.store().store().write(|w| {

@@ -23,7 +23,7 @@ fn make(k: &Kit, title: &str, goal: &str, tags: Vec<String>) -> String {
             title: title.into(),
             tag_ids: tags,
             propose: true,
-            ..Default::default()
+            ..crate::CreateItem::test_me("", "", "")
         })
         .unwrap()
         .id

@@ -153,4 +153,5 @@ export type { TypingEvent } from "./TypingEvent";
 export type { UnsupportedBlock } from "./UnsupportedBlock";
 export type { UnsupportedCategory } from "./UnsupportedCategory";
 export type { UpstreamState } from "./UpstreamState";
+export type { WorkLocation } from "./WorkLocation";
 export type { WritePolicy } from "./WritePolicy";

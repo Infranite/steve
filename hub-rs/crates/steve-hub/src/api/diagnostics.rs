@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use steve_store::Store;
 use tracing::Instrument;
 
@@ -19,7 +19,7 @@ use crate::{
 };
 
 fn owner(cx: &Ctx) -> bool {
-    cx.user.get("role").and_then(Value::as_str) == Some("owner")
+    super::is_hub_admin(cx)
 }
 
 fn store(st: &AppState) -> Result<Store, ApiError> {

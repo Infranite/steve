@@ -14,8 +14,30 @@ pub(crate) fn root_id(path: &Path) -> Option<RootId> {
     if trimmed.is_empty() {
         return None;
     }
-    RootId::new(derived_id("host-root", trimmed)).ok()
+    host_root_id(trimmed)
 }
+
+/// Convert a remote `directory` binding path into a [`RootPath`]:
+/// - Absolute path (registered via `host.register_root`): deterministic [`host_root_id`] with empty `rel`.
+/// - Root-relative path (`<root_id>` or `<root_id>/<rel>`): explicit [`RootId`] + [`RelPath`].
+pub(crate) fn remote_dir_root_path(path: &str) -> Option<RootPath> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        return Some(RootPath {
+            root: host_root_id(trimmed)?,
+            rel: RelPath::new("").ok()?,
+        });
+    }
+    let (root, rel) = trimmed.split_once('/').unwrap_or((trimmed, ""));
+    Some(RootPath {
+        root: RootId::new(root).ok()?,
+        rel: RelPath::new(rel).ok()?,
+    })
+}
+
 fn at(path: &str) -> Option<RootPath> {
     Some(RootPath {
         root: root_id(Path::new(path))?,
@@ -189,26 +211,45 @@ pub fn plan(
             .read(|r| steve_store::projects::active_binding(r, &s.workspace_id, pid, "local"))
             .map_err(|_| Unreadable)?
             .ok_or(NotHere)?;
-        if binding.mode != steve_types::ProjectNodeBindingMode::Directory {
-            return Err(NotHere);
-        }
-        let local_path = binding.path.as_deref().ok_or(OutsideRoots)?;
-        if p.kind == "git" && p.worktree {
-            PrepareKind::Worktree {
-                repository: at(local_path).ok_or(OutsideRoots)?,
-                branch: format!("steve/{}", item.id.to_lowercase()),
-                base: None,
-                at: match worktrees {
-                    Some(w) => Some(RootPath {
-                        root: root_id(w).ok_or(OutsideRoots)?,
-                        rel: RelPath::new(item.id.clone()).map_err(|_| Unreadable)?,
-                    }),
-                    None => None,
-                },
+        let branch = item
+            .branch
+            .clone()
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| format!("steve/{}", item.id.to_lowercase()));
+        match binding.mode {
+            steve_types::ProjectNodeBindingMode::Directory => {
+                let local_path = binding.path.as_deref().ok_or(OutsideRoots)?;
+                if p.kind == "git" && p.worktree {
+                    PrepareKind::Worktree {
+                        repository: at(local_path).ok_or(OutsideRoots)?,
+                        branch,
+                        base: p.default_branch.clone(),
+                        at: match worktrees {
+                            Some(w) => Some(RootPath {
+                                root: root_id(w).ok_or(OutsideRoots)?,
+                                rel: RelPath::new(item.id.clone()).map_err(|_| Unreadable)?,
+                            }),
+                            None => None,
+                        },
+                    }
+                } else {
+                    PrepareKind::Existing {
+                        dir: at(local_path).ok_or(OutsideRoots)?,
+                    }
+                }
             }
-        } else {
-            PrepareKind::Existing {
-                dir: at(local_path).ok_or(OutsideRoots)?,
+            steve_types::ProjectNodeBindingMode::RemoteGit => {
+                let remote_url = p
+                    .remote_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .ok_or(NotHere)?;
+                PrepareKind::RemoteGit {
+                    remote_url: remote_url.to_string(),
+                    branch,
+                    base: p.default_branch.clone(),
+                }
             }
         }
     } else {
@@ -220,7 +261,7 @@ pub fn plan(
                 return Err(OutsideRoots);
             }
         }
-        PrepareKind::Scratch => {}
+        PrepareKind::Scratch | PrepareKind::RemoteGit { .. } => {}
     }
     // A resource is immutable on the Node. A project/directory change gets a deterministic
     // identity of its own; retries use the same identity and never rewrite the old workspace.
@@ -275,7 +316,7 @@ fn item_worktree(
     Some(PrepareKind::Worktree {
         repository: at(local_path)?,
         branch: branch.to_string(),
-        base: None,
+        base: p.default_branch.clone(),
         at: Some(RootPath {
             root: root_id(worktrees)?,
             rel: RelPath::new(item.id.clone()).ok()?,
@@ -283,10 +324,18 @@ fn item_worktree(
     })
 }
 
-/// The first specification sent for the item's base resource. Later failed or pending requests
-/// must not redefine that immutable identity.
+/// The first specification sent for the item's base resource on `node_id`. Later failed or pending
+/// requests must not redefine that immutable identity.
+fn prepared_as_on(
+    store: &Store,
+    node_id: &str,
+    resource: &str,
+) -> Result<Option<PrepareKind>, StoreError> {
+    store.read(|r| steve_store::node_sessions::worktree::first_prepare(r, node_id, resource))
+}
+
 fn prepared_as(store: &Store, resource: &str) -> Result<Option<PrepareKind>, StoreError> {
-    store.read(|r| steve_store::node_sessions::worktree::first_prepare(r, "local", resource))
+    prepared_as_on(store, "local", resource)
 }
 
 fn workspace_resource(
@@ -300,21 +349,149 @@ fn workspace_resource(
     Ok(format!("{base}:workspace:{}", digest_of(desired)?.as_str()))
 }
 
-/// The strict router already checked ownership, tag, project and item affinity, and checks
-/// them once more in the bind transaction. Project items are never mapped to Scratch.
-pub(super) fn scoped_remote_plan(
+/// Build a workspace/session binding plan for a paired remote Node.
+///
+/// Supports:
+/// - scratch items (`item.project_id == None`) -> [`PrepareKind::Scratch`]
+/// - active remote `directory` project bindings -> [`PrepareKind::Worktree`] (git + worktree) or
+///   [`PrepareKind::Existing`] targeting [`remote_dir_root_path`]
+/// - active remote `remote_git` project bindings -> [`PrepareKind::RemoteGit`] (capability-gated
+///   fail-closed via [`Capabilities::supports_remote_git_workspace`])
+///
+/// Never reuses Hub-local `s.cwd` or `item.cwd` on a remote Node.
+pub(super) fn remote_plan(
     store: &Store,
+    node_id: &str,
     session: &str,
     perm: Option<&str>,
-) -> Option<Binding> {
-    let s = store.sessions().get(session).ok()??;
-    let item = store.items().get(s.item_id.as_deref()?).ok()??;
-    if item.project_id.is_some() {
-        return None;
+    remote_caps: Option<&Capabilities>,
+) -> Result<Binding, Unbound> {
+    use Unbound::*;
+    let s = store
+        .sessions()
+        .get(session)
+        .map_err(|_| Unreadable)?
+        .ok_or(Missing)?;
+    if s.status == "ended" {
+        return Err(Ended);
     }
-    let mut plan = binding_for(store, session, perm, &|_| true)?;
-    plan.prepare = PrepareKind::Scratch;
-    Some(plan)
+    if s.readonly != 0 {
+        return Err(ReadOnly);
+    }
+    if s.source != "Steve" {
+        return Err(NotHere);
+    }
+    let item = store
+        .items()
+        .get(s.item_id.as_deref().ok_or(NoItem)?)
+        .map_err(|_| Unreadable)?
+        .ok_or(NoItem)?;
+    if item.workspace_id != s.workspace_id {
+        return Err(NoItem);
+    }
+    let bot = match s.bot_id.as_deref() {
+        Some(id) => Some(store.bots().get(id).map_err(|_| Unreadable)?.ok_or(Bot)?),
+        None => None,
+    };
+    if let Some(b) = &bot
+        && (!b.enabled
+            || !store
+                .bots()
+                .in_workspace(&b.id, &s.workspace_id)
+                .map_err(|_| Unreadable)?)
+    {
+        return Err(Bot);
+    }
+    if let Some(b) = &bot
+        && !b.perm_mode.is_empty()
+        && PermissionMode::parse(&b.perm_mode).is_none()
+    {
+        return Err(Mode(b.perm_mode.clone()));
+    }
+    let mode = perm.unwrap_or(PermissionMode::Ask.as_str());
+    let permissions = PermissionMode::parse(mode).ok_or_else(|| Mode(mode.to_string()))?;
+
+    let prepare = if let Some(pid) = &item.project_id {
+        let p = store
+            .projects()
+            .get(pid)
+            .map_err(|_| Unreadable)?
+            .ok_or(NoItem)?;
+        if p.workspace_id != s.workspace_id {
+            return Err(NotHere);
+        }
+        if p.archived {
+            return Err(Archived);
+        }
+        let binding = store
+            .read(|r| steve_store::projects::active_binding(r, &s.workspace_id, pid, node_id))
+            .map_err(|_| Unreadable)?
+            .ok_or(NotHere)?;
+        let branch = item
+            .branch
+            .clone()
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| format!("steve/{}", item.id.to_lowercase()));
+        match binding.mode {
+            steve_types::ProjectNodeBindingMode::Directory => {
+                let raw_path = binding.path.as_deref().ok_or(OutsideRoots)?;
+                let repo_at = remote_dir_root_path(raw_path).ok_or(OutsideRoots)?;
+                if p.kind == "git" && p.worktree {
+                    PrepareKind::Worktree {
+                        repository: repo_at,
+                        branch,
+                        base: p.default_branch.clone(),
+                        at: None,
+                    }
+                } else {
+                    PrepareKind::Existing { dir: repo_at }
+                }
+            }
+            steve_types::ProjectNodeBindingMode::RemoteGit => {
+                if !remote_caps.is_some_and(Capabilities::supports_remote_git_workspace) {
+                    return Err(NotHere);
+                }
+                let remote_url = p
+                    .remote_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .ok_or(NotHere)?;
+                PrepareKind::RemoteGit {
+                    remote_url: remote_url.to_string(),
+                    branch,
+                    base: p.default_branch.clone(),
+                }
+            }
+        }
+    } else {
+        PrepareKind::Scratch
+    };
+
+    let base_resource = format!("item:{}", item.id);
+    let original = prepared_as_on(store, node_id, &base_resource).map_err(|_| Unreadable)?;
+    let resource =
+        workspace_resource(&base_resource, original.as_ref(), &prepare).map_err(|_| Unreadable)?;
+
+    Ok(Binding {
+        session: s.id,
+        resource,
+        prepare,
+        choice: HarnessChoice {
+            harness: s.harness,
+            model: s.model,
+            effort: s.reasoning_effort.non_default(),
+        },
+        policy: ExecutionPolicy {
+            revision: Revision::new(format!("host-{}", bot.as_ref().map_or(0, |b| b.revision)))
+                .map_err(|_| Unreadable)?,
+            permissions,
+            sandbox: SandboxRequirement::None,
+            readable: vec![],
+            network: NetworkScope::Unrestricted,
+            tools: GrantId::new("hub").map_err(|_| Unreadable)?,
+        },
+    })
 }
 
 /// Why a paired remote Node may not get a workspace's work ([`remote_refusal`]).
@@ -979,5 +1156,227 @@ mod host_tests {
         assert_eq!(PermissionMode::parse("acceptEdits"), None);
         assert_eq!(PermissionMode::parse("bypassPermissions"), None);
         assert_eq!(PermissionMode::parse("dontAsk"), None);
+    }
+
+    #[tokio::test]
+    async fn remote_plan_handles_directory_and_capability_gated_remote_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        // 1) Remote Directory binding -> PrepareKind::Worktree (or Existing when worktree=false).
+        let dir_proj = store
+            .projects()
+            .create(
+                steve_store::WS,
+                &steve_store::NewProject {
+                    name: "RemoteDir".into(),
+                    path: "/srv/remote/repo/".into(),
+                    kind: "git".into(),
+                    device_id: "nod_remote".into(),
+                    worktree: true,
+                    default_branch: Some("main".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let test_item = |title: &str, project_id: &str| steve_store::NewItem {
+            title: title.into(),
+            goal: format!("goal: {title}"),
+            bot_id: String::new(),
+            project_id: Some(project_id.into()),
+            kind: None,
+            phase: None,
+            source: None,
+            parent: None,
+            tags: Vec::new(),
+            requested_by: None,
+            title_fallback: false,
+            origin: steve_types::ItemOrigin::Requested {
+                by: steve_types::RequestedBy::Member { id: "me".into() },
+            },
+        };
+        let item_dir = store
+            .items()
+            .create(
+                steve_store::WS,
+                &test_item("Run on RemoteBox dir", &dir_proj.id),
+            )
+            .unwrap()
+            .unwrap();
+        let ses_dir = store
+            .sessions()
+            .create(&steve_store::NewSession {
+                workspace_id: steve_store::WS.into(),
+                item_id: Some(item_dir.id.clone()),
+                harness: "claude-code".into(),
+                cwd: String::new(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let dir_binding =
+            remote_plan(&store, "nod_remote", &ses_dir.id, None, None).expect("remote dir plan");
+        match dir_binding.prepare {
+            PrepareKind::Worktree {
+                repository,
+                at,
+                branch,
+                base,
+            } => {
+                assert_eq!(repository.root, host_root_id("/srv/remote/repo").unwrap());
+                assert_eq!(repository.rel.as_str(), "");
+                assert!(at.is_none());
+                assert!(branch.starts_with("steve/"));
+                assert_eq!(base.as_deref(), Some("main"));
+            }
+            other => panic!("expected Worktree prepare, got {other:?}"),
+        }
+
+        // 2) Portable RemoteGit binding -> capability-gated fail-closed via FEATURE_REMOTE_GIT_WORKSPACE.
+        let git_proj = store
+            .projects()
+            .create(
+                steve_store::WS,
+                &steve_store::NewProject {
+                    name: "PortableGit".into(),
+                    path: String::new(),
+                    kind: "git".into(),
+                    device_id: String::new(),
+                    worktree: true,
+                    remote_url: Some("https://github.com/org/portable.git".into()),
+                    default_branch: Some("main".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .write::<_, StoreError>(|w| {
+                steve_store::projects::upsert_binding(
+                    w,
+                    &steve_store::projects::UpsertProjectNodeBinding {
+                        project_id: &git_proj.id,
+                        workspace_id: steve_store::WS,
+                        node_id: "nod_remote",
+                        status: steve_types::ProjectNodeBindingStatus::Active,
+                        mode: steve_types::ProjectNodeBindingMode::RemoteGit,
+                        path: None,
+                        access_status: steve_types::ProjectNodeAccessStatus::Verified,
+                        access_reason: None,
+                        access_detail: None,
+                        verified_at: Some(100),
+                        next_check_at: Some(10_000),
+                        proposed_by: None,
+                        proposed_reason: None,
+                        decision_id: None,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let item_git = store
+            .items()
+            .create(
+                steve_store::WS,
+                &test_item("Run on RemoteBox remote git", &git_proj.id),
+            )
+            .unwrap()
+            .unwrap();
+        let ses_git = store
+            .sessions()
+            .create(&steve_store::NewSession {
+                workspace_id: steve_store::WS.into(),
+                item_id: Some(item_git.id.clone()),
+                harness: "claude-code".into(),
+                cwd: String::new(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Unknown or unupgraded remote Node capabilities MUST fail closed.
+        assert!(matches!(
+            remote_plan(&store, "nod_remote", &ses_git.id, None, None),
+            Err(Unbound::NotHere)
+        ));
+        let old_caps = Capabilities {
+            node: NodeId::new("nod_remote").unwrap(),
+            os: "macos".into(),
+            version: "0.0.0".into(),
+            harnesses: vec![],
+            roots: vec![],
+            capacity: Capacity {
+                sessions: 4,
+                jobs: 0,
+                execs: 4,
+            },
+            features: vec![FEATURE_REPO_ACCESS_CHECK.into()],
+        };
+        assert!(matches!(
+            remote_plan(&store, "nod_remote", &ses_git.id, None, Some(&old_caps)),
+            Err(Unbound::NotHere)
+        ));
+
+        // Node advertising FEATURE_REMOTE_GIT_WORKSPACE plans PrepareKind::RemoteGit.
+        let mut ready_caps = old_caps.clone();
+        ready_caps
+            .features
+            .push(FEATURE_REMOTE_GIT_WORKSPACE.into());
+        let git_binding = remote_plan(&store, "nod_remote", &ses_git.id, None, Some(&ready_caps))
+            .expect("capable remote_git plan");
+        match git_binding.prepare {
+            PrepareKind::RemoteGit {
+                remote_url,
+                branch,
+                base,
+            } => {
+                assert_eq!(remote_url, "https://github.com/org/portable.git");
+                assert!(branch.starts_with("steve/"));
+                assert_eq!(base.as_deref(), Some("main"));
+            }
+            other => panic!("expected RemoteGit prepare, got {other:?}"),
+        }
+
+        // Single-truth dispatch predicate agrees with remote_plan for both Directory and RemoteGit.
+        let (dir_ok, git_old_ok, git_ready_ok) = store
+            .read::<_, StoreError>(|r| {
+                let dir_ok = crate::wire::bot_dispatch::can_execute_project_binding(
+                    r,
+                    steve_store::WS,
+                    &dir_proj.id,
+                    false,
+                    steve_store::WS,
+                    None,
+                    "nod_remote",
+                    Some(&old_caps),
+                    true,
+                )?;
+                let git_old_ok = crate::wire::bot_dispatch::can_execute_project_binding(
+                    r,
+                    steve_store::WS,
+                    &git_proj.id,
+                    false,
+                    steve_store::WS,
+                    Some("https://github.com/org/portable.git"),
+                    "nod_remote",
+                    Some(&old_caps),
+                    true,
+                )?;
+                let git_ready_ok = crate::wire::bot_dispatch::can_execute_project_binding(
+                    r,
+                    steve_store::WS,
+                    &git_proj.id,
+                    false,
+                    steve_store::WS,
+                    Some("https://github.com/org/portable.git"),
+                    "nod_remote",
+                    Some(&ready_caps),
+                    true,
+                )?;
+                Ok((dir_ok, git_old_ok, git_ready_ok))
+            })
+            .unwrap();
+        assert!(dir_ok);
+        assert!(!git_old_ok);
+        assert!(git_ready_ok);
     }
 }

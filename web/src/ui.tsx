@@ -194,14 +194,14 @@ export function Row({ title, sub, children, onClick, icon, className, controls =
  *  stretches it to its container with equal segments. An option is a value, or [value, label, tooltip] – with
  *  `iconOnly` the label is an icon and the tooltip names it. data-seg on each option, data-slot tabs/tabs-list/
  *  tabs-trigger as before. */
-export function Segmented<T extends string>({ value, onChange, options, className, iconOnly = false, size = "default", label, pressed = false, full = false }: { value: T; onChange: (v: T) => void; options: readonly (T | readonly [T, ReactNode, string?])[]; className?: string; iconOnly?: boolean; size?: "default" | "sm"; label?: string; pressed?: boolean; full?: boolean }) {
+export function Segmented<T extends string>({ value, onChange, options, className, iconOnly = false, size = "default", label, pressed = false, full = false, disabled = false, data }: { value: T; onChange: (v: T) => void; options: readonly (T | readonly [T, ReactNode, string?])[]; className?: string; iconOnly?: boolean; size?: "default" | "sm"; label?: string; pressed?: boolean; full?: boolean; disabled?: boolean; data?: Record<`data-${string}`, string | undefined> }) {
   const opts = options.map((o) => {
     const [v, l, tip] = typeof o === "string" ? [o, o, undefined] : o
     return { value: v as T, ...(iconOnly ? { icon: l } : { label: l }), ariaLabel: tip, title: tip, data: { "data-seg": v, "data-slot": "tabs-trigger" } }
   })
   return (
-    <SegmentedControl options={opts} value={value} onChange={onChange} size={size === "sm" ? "md" : "lg"} variant="tray" fullWidth={full} kind={pressed ? "radio" : "tabs"}
-      aria-label={label} className={cn("steve-seg", className)} data={{ "data-slot": "tabs" }} trackData={{ "data-slot": "tabs-list" }} />
+    <SegmentedControl options={opts} value={value} onChange={onChange} size={size === "sm" ? "md" : "lg"} variant="tray" fullWidth={full} kind={pressed ? "radio" : "tabs"} disabled={disabled}
+      aria-label={label} className={cn("steve-seg", className)} data={{ "data-slot": "tabs", ...data }} trackData={{ "data-slot": "tabs-list" }} />
   )
 }
 /** filters (shadcn ToggleGroup) — single choice, never empty */
@@ -433,18 +433,30 @@ export function Disclosure({ label, children, open, onOpenChange, defaultOpen, c
 export const PANEL_W = "w-[320px]"
 /** Allocate the final docked width once, then reveal only the panel. Animating width makes the neighbouring
  * conversation rewrap and run its ResizeObserver/scroll anchoring on every animation frame. */
-export function SidePanel({ open, children, className, test }: { open: boolean; children: ReactNode; className?: string; test: Record<string, string> }) {
+export function SidePanel({ open, children, className, widthClass = PANEL_W, fallbackFocusSelector, test }: { open: boolean; children: ReactNode; className?: string; widthClass?: string; fallbackFocusSelector?: string; test: Record<string, string> }) {
   const [mounted, setMounted] = useState(open)
   const body = useRef<HTMLElement>(null), opener = useRef<HTMLElement | null>(null), focused = useRef(false)
   // Capture before a child such as history's search field takes focus in its mount effect.
   useLayoutEffect(() => {
-    if (open) { opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; focused.current = false }
+    if (open) {
+      const active = document.activeElement
+      opener.current = active instanceof HTMLElement && active !== document.body ? active : null
+      focused.current = false
+    }
   }, [open])
   useEffect(() => {
     if (open) { setMounted(true); return }
     // Inert may already have blurred a keyboard user to body. Restore only their opener, not focus
     // elsewhere (including the other panel's toggle during a mutual switch).
-    if (focused.current && (document.activeElement === document.body || body.current?.contains(document.activeElement))) opener.current?.focus({ preventScroll: true })
+    if (focused.current && (document.activeElement === document.body || body.current?.contains(document.activeElement))) {
+      const target =
+        opener.current && opener.current !== document.body && opener.current.isConnected
+          ? opener.current
+          : fallbackFocusSelector
+            ? document.querySelector<HTMLElement>(fallbackFocusSelector)
+            : null
+      target?.focus({ preventScroll: true })
+    }
     let live = true
     // Includes reduced motion, a canceled animation (e.g. a mutual panel switch), and no animation at all.
     // An old exit must not unmount a panel that was reopened in the meantime.
@@ -456,8 +468,8 @@ export function SidePanel({ open, children, className, test }: { open: boolean; 
   }, [open])
   if (!open && !mounted) return null
   return (
-    <div className={cn("flex shrink-0 justify-end overflow-hidden", PANEL_W)} inert={!open || undefined} data-side-panel data-state={open ? "open" : "closed"}>
-      <aside ref={body} onFocusCapture={() => { focused.current = true }} className={cn("side-panel-body flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar", PANEL_W, className)} {...(open ? test : {})}>{children}</aside>
+    <div className={cn("flex shrink-0 justify-end overflow-hidden", widthClass)} inert={!open || undefined} data-side-panel data-state={open ? "open" : "closed"}>
+      <aside ref={body} onFocusCapture={() => { focused.current = true }} className={cn("side-panel-body flex shrink-0 flex-col overflow-hidden border-l border-sidebar-border bg-sidebar", widthClass, className)} {...(open ? test : {})}>{children}</aside>
     </div>
   )
 }
@@ -644,7 +656,9 @@ export function ItemRef({ id }: { id: string }) {
           {progress ? ` · ${progress}` : ""}
         </ItemDescription>
       </ItemContent>
-      <ItemActions><Status s={itemDisplayStatus(i)} /></ItemActions>
+      <ItemActions>
+        <Status s={itemDisplayStatus(i)} />
+      </ItemActions>
     </UIItem>
   )
 }

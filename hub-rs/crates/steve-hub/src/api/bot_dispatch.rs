@@ -10,6 +10,7 @@ use steve_store::{
     Members, Read, Store, StoreError, W, bot_admin,
     bot_dispatch::{self, Member},
 };
+use steve_types::devices::{MaintenanceLogCategory, MaintenanceLogOutcome, SetNodeBotBinding};
 
 use super::{ApiResult, AppState, Ctx, ok};
 use crate::error::ApiError;
@@ -48,7 +49,7 @@ fn is_bot(c: &mut impl Read, ws: &str, id: &str) -> steve_store::Result<bool> {
 }
 
 fn is_owner(c: &mut impl Read, ws: &str, user: &str) -> steve_store::Result<bool> {
-    Ok(Members::new(c).role(ws, user)?.as_deref() == Some("owner"))
+    Members::new(c).is_owner(ws, user)
 }
 
 pub async fn list(State(st): State<AppState>, Extension(cx): Extension<Ctx>) -> ApiResult {
@@ -402,6 +403,117 @@ async fn confirm_proposal(
     ok(json!({ "id": bot }))
 }
 
+/// Returns per-Bot dispatch eligibility and current bindings for `node_id`.
+pub async fn node_dispatch(
+    State(st): State<AppState>,
+    Extension(cx): Extension<Ctx>,
+    Path(node_id): Path<String>,
+) -> ApiResult {
+    let view = st.domain.node_dispatch(&cx.ws, &cx.me, &node_id).await?;
+    Ok(Json(view).into_response())
+}
+
+/// Binds or unbinds `bot_id` to `node_id` for dispatch, checking eligibility and owner role.
+pub async fn set_node_bot_binding(
+    State(st): State<AppState>,
+    Extension(cx): Extension<Ctx>,
+    Path((node_id, bot_id)): Path<(String, String)>,
+    Json(body): Json<SetNodeBotBinding>,
+) -> ApiResult {
+    let s = required_store(&st)?;
+    if !s.read(|c| is_owner(c, &cx.ws, &cx.me)).map_err(error)? {
+        return Err(ApiError::Json(
+            403,
+            steve_i18n::t!("hub.dispatch.owner_only"),
+        ));
+    }
+    if !s.read(|c| is_bot(c, &cx.ws, &bot_id)).map_err(error)? {
+        return Err(ApiError::not_found(steve_i18n::t!(
+            "hub.dispatch.not_found"
+        )));
+    }
+    let eligibility = st.domain.node_dispatch(&cx.ws, &cx.me, &node_id).await?;
+    let entry = eligibility
+        .bots
+        .iter()
+        .find(|b| b.bot_id == bot_id)
+        .ok_or_else(|| ApiError::not_found(steve_i18n::t!("hub.dispatch.not_found")))?;
+    if body.bound && !entry.eligible {
+        return Err(ApiError::Json(
+            409,
+            steve_i18n::t!("hub.dispatch.not_candidate"),
+        ));
+    }
+    let bot_name = entry.name.clone();
+    let s_w = s.clone();
+    let nid = node_id.clone();
+    let bid = bot_id.clone();
+    let ws = cx.ws.clone();
+    let ws_after = ws.clone();
+    let me_after = cx.me.clone();
+    let actor = cx.me.clone();
+    let bound = body.bound;
+    operate(move || {
+        let result: Result<Value, DispatchWriteError> = s_w.write(|tx| {
+            require_owner(tx, &cx)?;
+            if bound && nid != "local" && !crate::wire::node_binding::node_takes(tx, &nid, &ws)? {
+                return Err(
+                    ApiError::Json(409, steve_i18n::t!("hub.dispatch.not_candidate")).into(),
+                );
+            }
+            let mut nodes = bot_dispatch::bindings(tx, &ws, &bid)?;
+            if bound {
+                if !nodes.contains(&nid) {
+                    nodes.push(nid.clone());
+                }
+            } else {
+                nodes.retain(|n| n != &nid);
+            }
+            bot_admin::set_bindings(tx, &ws, &bid, &nodes)?;
+            audit(tx, &cx, "bot.nodes", &bid, &json!({ "nodes": nodes }))?;
+            steve_store::nodes::append_maintenance_log(
+                tx,
+                steve_store::nodes::NewMaintenanceLog {
+                    at: crate::nodes::now(),
+                    node_id: &nid,
+                    actor: &actor,
+                    category: MaintenanceLogCategory::Dispatch.as_str(),
+                    action: if bound { "bind_bot" } else { "unbind_bot" },
+                    target: Some(&bid),
+                    outcome: MaintenanceLogOutcome::Succeeded.as_str(),
+                    summary: &if bound {
+                        format!("bound {bot_name} to {nid}")
+                    } else {
+                        format!("unbound {bot_name} from {nid}")
+                    },
+                    detail: None,
+                },
+            )?;
+            tx.emit(steve_types::DomainEvent::from(
+                steve_types::ConfigEvent::Bot {
+                    ws: ws.clone().into(),
+                    id: steve_types::BotId::from(bid),
+                },
+            ));
+            Ok(json!({ "ok": true }))
+        });
+        result.map_err(Into::into)
+    })
+    .await?;
+
+    st.node_harnesses.invalidate(&node_id);
+    ::metrics::counter!(
+        "steve_hub_node_dispatch_bindings_total",
+        "outcome" => if bound { "bound" } else { "unbound" }
+    )
+    .increment(1);
+    let updated = st
+        .domain
+        .node_dispatch(&ws_after, &me_after, &node_id)
+        .await?;
+    Ok(Json(updated).into_response())
+}
+
 /// Routes mounted behind the shared API login and body-limit layers.
 pub(crate) fn routes() -> axum::Router<super::AppState> {
     use super::*;
@@ -420,5 +532,10 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route(
             "/bots/{id}/execution-nodes",
             get(bot_dispatch::candidates).put(bot_dispatch::set_bindings),
+        )
+        .route("/nodes/{id}/dispatch", get(bot_dispatch::node_dispatch))
+        .route(
+            "/nodes/{id}/bots/{bot_id}",
+            put(bot_dispatch::set_node_bot_binding),
         )
 }

@@ -23,21 +23,26 @@ pub struct Extra {
     pub modules: Modules,
     pub ports: Ports,
     pub kb: steve_knowledge::Knowledge,
+    pub plugins: crate::plugins::Plugins,
     pub tools: super::modules::Tools,
     /// The Hub's connections to the library's MCP servers.
     pub library: std::sync::Arc<super::library_mcp::LibraryMcp>,
     /// Live Node and harness facts for Steve's read-only dispatch inspection tools.
     pub dispatch_facts: Option<super::research_mcp::DispatchFacts>,
+    /// Shared project/workspace coordinator (for binding proposal tools).
+    pub workspaces: std::sync::Arc<super::workspaces::Workspaces>,
 }
 
 /// Which module answers a tool name.
 #[derive(Clone, Copy)]
 pub(crate) enum Owner {
     Devices,
+    ProjectBindPropose,
     Diagnostics,
     Items,
     WorkflowRun,
     Upgrade,
+    Plugins,
     Contacts,
     Knowledge,
     Digest,
@@ -162,9 +167,81 @@ fn reply_source_tool() -> Value {
     })
 }
 
+/// `steve_project_bind_propose`: let Steve propose binding a project to a Node (`status=proposed`)
+/// for the workspace owner to confirm and verify before activation.
+pub const PROJECT_BIND_PROPOSE: &str = "steve_project_bind_propose";
+
+fn project_bind_propose_tool() -> Value {
+    json!({
+        "name": PROJECT_BIND_PROPOSE,
+        "description": "Propose binding a workspace project to an execution Node (creates a status=proposed binding and an owner confirmation card; never activates directly without owner confirmation and live repository access verification).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": { "type": "string", "minLength": 1, "description": "Target project ID in this workspace." },
+                "node_id": { "type": "string", "minLength": 1, "description": "Target Node ID (`local` or paired remote Node ID)." },
+                "mode": { "type": "string", "enum": ["directory", "remote_git"], "description": "How the Node accesses the project repository." },
+                "path": { "type": "string", "description": "Absolute directory path on the Node (required for mode=directory; omit for mode=remote_git)." },
+                "reason": { "type": "string", "description": "Short rationale shown to the owner on the confirmation card." }
+            },
+            "required": ["project_id", "node_id", "mode"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn parse_project_bind_propose_args(
+    args: &Value,
+) -> Result<
+    (
+        String,
+        String,
+        steve_types::ProposeProjectNodeBindingRequest,
+    ),
+    String,
+> {
+    let mut map = args
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "arguments must be an object".to_string())?;
+    let project_id = match map.remove("project_id") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        _ => return Err("project_id is required".to_string()),
+    };
+    let node_id = match map.remove("node_id") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        _ => return Err("node_id is required".to_string()),
+    };
+    let req =
+        serde_json::from_value::<steve_types::ProposeProjectNodeBindingRequest>(Value::Object(map))
+            .map_err(|e| format!("invalid project binding proposal arguments: {e}"))?;
+    Ok((project_id, node_id, req))
+}
+
+async fn project_bind_propose(x: &Extra, cx: &mcp::McpCx, args: &Value) -> Result<String, String> {
+    let (project_id, node_id, req) = parse_project_bind_propose_args(args)?;
+    let proposed_by = format!("bot:{}", cx.bot_id);
+    let svc = super::project_access::ProjectAccessService::from_workspaces(x.workspaces.clone());
+    let (binding, decision_id) = svc
+        .propose_binding(&cx.ws, &cx.user, &proposed_by, &project_id, &node_id, req)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::to_string(&json!({
+        "status": binding.status.as_str(),
+        "project_id": binding.project_id,
+        "node_id": binding.node_id,
+        "mode": binding.mode.as_str(),
+        "path": binding.path,
+        "decision_id": decision_id,
+    }))
+    .unwrap_or_default())
+}
+
 pub(crate) fn owner_of(name: &str) -> Option<Owner> {
     if name == DEVICES {
         Some(Owner::Devices)
+    } else if name == PROJECT_BIND_PROPOSE {
+        Some(Owner::ProjectBindPropose)
     } else if name == super::diagnostics::TOOL {
         Some(Owner::Diagnostics)
     } else if super::item_mcp::handles(name) {
@@ -173,6 +250,8 @@ pub(crate) fn owner_of(name: &str) -> Option<Owner> {
         Some(Owner::WorkflowRun)
     } else if name == "steve_upgrade" {
         Some(Owner::Upgrade)
+    } else if crate::plugins::mcp::handles(name) {
+        Some(Owner::Plugins)
     } else if name == steve_knowledge::candidates::REMEMBER || name == mcp::REMEMBER {
         Some(Owner::Remember)
     } else if mcp::handles(name) {
@@ -221,7 +300,9 @@ fn extra_tools() -> Vec<Value> {
     v.extend(steve_flow::mcp::tools().iter().cloned());
     v.push(reply_source_tool());
     v.push(devices_tool());
+    v.push(project_bind_propose_tool());
     v.extend(steve_channels::im_mcp::tools());
+    v.extend(crate::plugins::mcp::tools());
     v.push(json!({"name":"steve_upgrade","description":"Check Steve GitHub releases, inspect an upgrade, or request an instance upgrade. A request requires instance owner approval in Settings / Versions before execution. Never grants approval through an agent token.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["check","status","request"]},"version":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["action"]}}));
     v
 }
@@ -309,6 +390,7 @@ fn session_cx(store: &Store, s: &steve_store::Session) -> Result<mcp::McpCx, Str
         bot_id: s.bot_id.clone().unwrap_or_else(|| "agent".into()),
         item_id: s.item_id.clone(),
         session_id: Some(s.id.clone()),
+        ..Default::default()
     })
 }
 
@@ -571,6 +653,10 @@ async fn call_owned_inner(
         Owner::WorkflowRun => unreachable!("workflow_run preserves the session above"),
         Owner::A2a => unreachable!("remote agents are answered above"),
         Owner::Upgrade => call_upgrade(x, &cx, &args).await,
+        Owner::Plugins => {
+            let out = crate::plugins::mcp::call(&x.plugins, &x.store, &cx, name, &args).await;
+            approval(x, &cx, out)
+        }
         Owner::Contacts => mcp::call(&x.modules, &x.ports, &cx, name, &args).await,
         Owner::Digest => steve_digest::tools::call(&x.modules, &cx, name, &args).await,
         // the person's own todos: refused for a service session, applied at once and undoable
@@ -597,6 +683,7 @@ async fn call_owned_inner(
                 .await
                 .map_err(|e| e.to_string())?
         }
+        Owner::ProjectBindPropose => project_bind_propose(x, &cx, &args).await,
         Owner::ReplySource => reply_source(x, &cx, &args).await,
         Owner::Remember => {
             let m = x.modules.clone();
@@ -627,12 +714,9 @@ fn is_upgrade_owner(r: &mut impl steve_store::Read, cx: &mcp::McpCx) -> bool {
     }
     match super::principal::Principal::parse(&cx.user) {
         super::principal::Principal::Svc(ws) => ws == cx.ws,
-        super::principal::Principal::User(uid) => steve_store::UserRows(r)
-            .role(&uid)
-            .ok()
-            .flatten()
-            .as_deref()
-            .is_some_and(|role| crate::upgrades::is_instance_owner_role(Some(role))),
+        super::principal::Principal::User(uid) => {
+            crate::api::is_hub_admin_in_db(r, &uid).unwrap_or(false)
+        }
     }
 }
 
@@ -772,9 +856,18 @@ mod session_identity_tests {
                                 .id,
                         ],
                         title: "Digest fixture".into(),
+                        goal: String::new(),
                         bot_id: "steve".into(),
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
                         requested_by: user.map(str::to_string),
-                        ..Default::default()
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member { id: ME.into() },
+                        },
                     },
                 )
                 .unwrap()
@@ -882,8 +975,18 @@ mod devices_tests {
                 &steve_store::NewItem {
                     tags: vec![feat_tag],
                     title: "Device tag test".into(),
+                    goal: String::new(),
                     bot_id: "steve".into(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: ME.into() },
+                    },
                 },
             )
             .unwrap()
@@ -894,6 +997,7 @@ mod devices_tests {
             bot_id: "steve".into(),
             item_id: Some(item.id.clone()),
             session_id: None,
+            ..Default::default()
         };
         let schema = devices_tool();
         assert_eq!(schema["inputSchema"]["properties"]["tags"]["type"], "array");
@@ -1270,6 +1374,7 @@ mod upgrade_tests {
                 bot_id: "steve".into(),
                 item_id: None,
                 session_id: Some("sess-owner".into()),
+                ..Default::default()
             },
             &json!({"action": "status"}),
         )
@@ -1352,6 +1457,7 @@ mod upgrade_tests {
                 bot_id: "steve".into(),
                 item_id: None,
                 session_id: Some("sess-member".into()),
+                ..Default::default()
             },
             &json!({"action": "status"}),
         )
@@ -1375,6 +1481,7 @@ mod upgrade_tests {
                     bot_id: "steve".into(),
                     item_id: None,
                     session_id: Some("sess-shared".into()),
+                    ..Default::default()
                 },
                 &json!({"action": "status"}),
             )
@@ -1396,6 +1503,7 @@ mod upgrade_tests {
                     bot_id: "steve".into(),
                     item_id: None,
                     session_id: Some("sess-spoof".into()),
+                    ..Default::default()
                 },
                 &json!({"action": "status"}),
             )
@@ -1405,5 +1513,37 @@ mod upgrade_tests {
         }
 
         wired.domain.shutdown().await;
+    }
+
+    #[test]
+    fn parse_project_bind_propose_args_enforces_typed_request_contract() {
+        let (pid, nid, req) = parse_project_bind_propose_args(&json!({
+            "project_id": " prj_1 ",
+            "node_id": " local ",
+            "mode": "directory",
+            "path": "/srv/work/repo",
+            "reason": "move checkout",
+        }))
+        .unwrap();
+        assert_eq!(pid, "prj_1");
+        assert_eq!(nid, "local");
+        assert_eq!(req.mode, steve_types::ProjectNodeBindingMode::Directory);
+        assert_eq!(req.path.as_deref(), Some("/srv/work/repo"));
+        assert_eq!(req.reason.as_deref(), Some("move checkout"));
+
+        for bad in [
+            json!("not an object"),
+            json!({ "node_id": "local", "mode": "directory" }),
+            json!({ "project_id": "   ", "node_id": "local", "mode": "directory" }),
+            json!({ "project_id": "prj_1", "mode": "directory" }),
+            json!({ "project_id": "prj_1", "node_id": "local", "mode": "invalid" }),
+            json!({ "project_id": "prj_1", "node_id": "local", "mode": "directory", "path": 123 }),
+            json!({ "project_id": "prj_1", "node_id": "local", "mode": "directory", "extra": true }),
+        ] {
+            assert!(
+                parse_project_bind_propose_args(&bad).is_err(),
+                "{bad} must fail typed arg parsing"
+            );
+        }
     }
 }

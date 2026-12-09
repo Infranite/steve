@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { Toaster } from "@/components/ui/toaster"
 import { stats } from "../../src/api/stats"
@@ -6,7 +6,6 @@ import { api, type PlanStep, type RItemDetail, type Shell } from "../../src/api"
 import type { DecisionView, ItemView, SessionView } from "../../src/gen"
 import { SidebarProvider, SidebarInset } from "../../src/components/ui/sidebar"
 import { TooltipProvider } from "../../src/components/ui/tooltip"
-import { setLang } from "../../src/i18n"
 import { refresh, useStore, type Item } from "../../src/store"
 import { InboxView } from "../../src/inbox"
 import { ItemsView } from "../../src/items-list"
@@ -19,7 +18,6 @@ import { decisionView, itemView, sessionView } from "./wire-views.ts"
  * ?view=item|inbox|items · ?dark · ?en */
 const q = new URLSearchParams(location.search)
 document.documentElement.classList.toggle("dark", q.has("dark"))
-if (q.has("en")) void setLang("en")
 const m = (n: number) => Date.UTC(2026, 10, 12, 0, n)
 const sess = (id: string, no: number, status: "running" | "ended" | "idle", item: string): SessionView => sessionView({
   id, item_id: item, no, bot_id: "dev", harness: "claude-code", model: "claude-opus-5-5",
@@ -115,4 +113,4 @@ function Fixture() {
     {view === "inbox" ? <InboxView /> : view === "items" ? <ItemsView /> : <ItemPageView id="ST-9" />}
   </SidebarInset><Toaster /></SidebarProvider></TooltipProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />, { lang: q.has("en") ? "en" : undefined })

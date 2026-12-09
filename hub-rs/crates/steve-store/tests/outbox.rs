@@ -545,3 +545,78 @@ fn next_due_pauses_during_maintenance_and_wakes_when_cleared() {
     assert_eq!(d.next_due(&reopened).unwrap(), Some(0));
     assert_eq!(d.pump(&reopened, 1).unwrap().done, 1);
 }
+
+#[test]
+fn outbox_dead_notice_closes_on_revive_and_unregister() {
+    use steve_store::notify::{NoticeCause, NoticeClass, post_coded};
+    use steve_store::thread::list_notices;
+
+    let t = common::fresh();
+    let (a, b) = (Counter::new("a"), Counter::new("b"));
+    let d = disp(&[a.clone(), b.clone()]);
+    d.register(&t.store).unwrap();
+    emit(&t.store, "default", 1);
+    emit(&t.store, "w2", 2);
+    *a.fail.lock().unwrap() = Some(ConsumeError::Reject("dead a".into()));
+    *b.fail.lock().unwrap() = Some(ConsumeError::Reject("dead b".into()));
+    let p = d.pump(&t.store, 1).unwrap();
+    assert_eq!(p.newly_dead.len(), 4);
+
+    for (ws, consumer) in [("default", "a"), ("w2", "a"), ("default", "b")] {
+        post_coded(
+            &t.store,
+            ws,
+            "system",
+            NoticeClass::itemless_fail(NoticeCause::OutboxDead {
+                consumer_id: consumer,
+            }),
+            &format!("dead {consumer} in {ws}"),
+            "hub.notice.outbox_dead",
+            &json!({"consumer": consumer, "topic": TOPIC, "why": "dead"}),
+        )
+        .unwrap();
+    }
+
+    assert_eq!(outbox::revive(&t.store, Some("a")).unwrap(), 2);
+
+    let default_a = t
+        .store
+        .read(|r| list_notices(r, "default", 10))
+        .unwrap()
+        .into_iter()
+        .find(|n| n.text == "dead a in default")
+        .unwrap();
+    assert!(default_a.closed_at.is_some());
+    assert_eq!(default_a.closed_by.as_deref(), Some("recovered"));
+
+    let w2_a = t
+        .store
+        .read(|r| list_notices(r, "w2", 10))
+        .unwrap()
+        .into_iter()
+        .find(|n| n.text == "dead a in w2")
+        .unwrap();
+    assert!(w2_a.closed_at.is_some());
+    assert_eq!(w2_a.closed_by.as_deref(), Some("recovered"));
+
+    // Targeted revive keeps consumer b's dead notice open until b is revived or unregistered.
+    let default_b_before = t
+        .store
+        .read(|r| list_notices(r, "default", 10))
+        .unwrap()
+        .into_iter()
+        .find(|n| n.text == "dead b in default")
+        .unwrap();
+    assert_eq!(default_b_before.closed_at, None);
+
+    outbox::unregister(&t.store, "b").unwrap();
+    let default_b_after = t
+        .store
+        .read(|r| list_notices(r, "default", 10))
+        .unwrap()
+        .into_iter()
+        .find(|n| n.text == "dead b in default")
+        .unwrap();
+    assert!(default_b_after.closed_at.is_some());
+    assert_eq!(default_b_after.closed_by.as_deref(), Some("recovered"));
+}

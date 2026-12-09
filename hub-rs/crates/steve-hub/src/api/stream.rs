@@ -115,6 +115,50 @@ fn frame_bytes(event: &Delivery, lang: &'static str) -> Bytes {
     frame_bytes_for(&event.envelope, lang)
 }
 
+enum PatchFilter {
+    Unfiltered,
+    Skip,
+    Filtered(Envelope<BusEvent>),
+}
+
+fn filter_patch_for_user(event: &Envelope<BusEvent>, user: Option<&str>) -> PatchFilter {
+    let BusEvent::Patch(patch) = &event.event else {
+        return PatchFilter::Unfiltered;
+    };
+    let has_scoped_decision = patch.ops.iter().any(|op| {
+        matches!(
+            &op.view,
+            Some(steve_types::View::Decision(d)) if d.is_member_scoped()
+        )
+    });
+    if !has_scoped_decision {
+        return PatchFilter::Unfiltered;
+    }
+    let mut cloned = patch.clone();
+    cloned.ops.retain(|op| {
+        !matches!(
+            &op.view,
+            Some(steve_types::View::Decision(d)) if !d.is_visible_to(user)
+        )
+    });
+    if cloned.ops.is_empty() {
+        PatchFilter::Skip
+    } else {
+        PatchFilter::Filtered(Envelope {
+            event: BusEvent::Patch(cloned),
+            rev: event.rev,
+        })
+    }
+}
+
+fn frame_bytes_for_user(event: &Delivery, lang: &'static str, user: Option<&str>) -> Option<Bytes> {
+    match filter_patch_for_user(&event.envelope, user) {
+        PatchFilter::Unfiltered => Some(frame_bytes(event, lang)),
+        PatchFilter::Skip => None,
+        PatchFilter::Filtered(filtered) => Some(frame_bytes_for(&filtered, lang)),
+    }
+}
+
 /// One SSE frame, encoded once at the stream boundary and shared across readers and replay.
 #[derive(Debug)]
 pub struct Frame {
@@ -440,7 +484,16 @@ impl Sub {
                     if id <= last || !self.can_see(&f) {
                         continue;
                     }
-                    self.pending.push(Part::Frame(f, id));
+                    match filter_patch_for_user(&f.envelope, self.user.as_deref()) {
+                        PatchFilter::Unfiltered => self.pending.push(Part::Frame(f, id)),
+                        PatchFilter::Skip => continue,
+                        PatchFilter::Filtered(filtered) => {
+                            let bytes = frame_bytes_for(&filtered, self.lang);
+                            let epoch = self.pending.epoch.as_ref().to_owned();
+                            self.pending
+                                .push(Part::Bytes(Bytes::from(with_id(&epoch, id, &bytes))));
+                        }
+                    }
                 }
                 self.pending
                     .push(Part::Bytes(Bytes::from_static(gap_frame())));
@@ -486,10 +539,19 @@ impl Sub {
                     return None;
                 }
                 r.last = id;
-                visible.then(|| Bytes::from(with_id(r.bus.epoch(), id, &frame_bytes(f, self.lang))))
+                if !visible {
+                    return None;
+                }
+                let raw = frame_bytes_for_user(f, self.lang, self.user.as_deref())?;
+                Bytes::from(with_id(r.bus.epoch(), id, &raw))
             }
-            _ => visible.then(|| frame_bytes(f, self.lang)),
-        }?;
+            _ => {
+                if !visible {
+                    return None;
+                }
+                frame_bytes_for_user(f, self.lang, self.user.as_deref())?
+            }
+        };
         // a live frame on its way out: from its publish after commit to here
         frames_total(match &f.envelope.event {
             BusEvent::Patch(_) => FrameType::Patch,
@@ -1464,6 +1526,7 @@ mod tests {
                     on: true,
                     ws: ws.into(),
                     space: Some("chan:spc_alice_self".into()),
+                    mid: None,
                     phase: Some("private-secret-step".into()),
                     started_at: None,
                     at: None,
@@ -1474,6 +1537,7 @@ mod tests {
                     on: true,
                     ws: ws.into(),
                     space: Some("chan:spc_shared_bot".into()),
+                    mid: None,
                     phase: Some("shared-bot-step".into()),
                     started_at: None,
                     at: None,

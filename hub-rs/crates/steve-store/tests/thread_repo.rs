@@ -36,8 +36,18 @@ fn item(s: &Store, title: &str) -> String {
                 title: title.into(),
                 goal: title.into(),
                 bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
                 phase: Some(steve_types::ItemPhase::Active),
-                ..Default::default()
+                source: None,
+                parent: None,
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
@@ -68,10 +78,13 @@ fn submit_idempotency_digest_conflict_and_withdrawal_tombstone() {
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
                     file_ids: &[],
                     files_json: None,
                     mentions_json: None,
                     enqueue_task: true,
+                    dedup_in_flight: true,
                     validate_refs: true,
                 },
             )
@@ -107,10 +120,13 @@ fn submit_idempotency_digest_conflict_and_withdrawal_tombstone() {
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
                     file_ids: &[],
                     files_json: None,
                     mentions_json: None,
                     enqueue_task: true,
+                    dedup_in_flight: true,
                     validate_refs: true,
                 },
             )
@@ -122,6 +138,7 @@ fn submit_idempotency_digest_conflict_and_withdrawal_tombstone() {
             message_id: message_id.clone(),
             task_id,
             input_seq: 1,
+            in_flight: false,
         }
     );
 
@@ -144,10 +161,13 @@ fn submit_idempotency_digest_conflict_and_withdrawal_tombstone() {
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
                     file_ids: &[],
                     files_json: None,
                     mentions_json: None,
                     enqueue_task: true,
+                    dedup_in_flight: true,
                     validate_refs: true,
                 },
             )
@@ -187,10 +207,13 @@ fn submit_idempotency_digest_conflict_and_withdrawal_tombstone() {
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
                     file_ids: &[],
                     files_json: None,
                     mentions_json: None,
                     enqueue_task: true,
+                    dedup_in_flight: true,
                     validate_refs: true,
                 },
             )
@@ -229,10 +252,13 @@ fn claim_head_serial_fenced_commit_and_boot_recovery() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        ref_item_ids: &[],
+                        refs_json: None,
                         file_ids: &[],
                         files_json: None,
                         mentions_json: None,
                         enqueue_task: true,
+                        dedup_in_flight: true,
                         validate_refs: false,
                     },
                 )
@@ -472,26 +498,65 @@ fn dispatch_delivery_and_notice_contracts() {
         .unwrap();
     assert!(matches!(dc2, DeliveryRefClaim::Blocked(_)));
 
-    // Notices: later release supersedes open release failure; close_notice marks host line closed.
-    let n1 = s
-        .write(|w| thread::post_notice(w, WS, "release", "fail", "fail 1", Some("ST-1"), true, 10))
+    // Notices: later release supersedes open release failure; closing an item-less failure marks its host line closed.
+    let n1_id = s
+        .write(|w| {
+            notify::post_in(
+                w,
+                WS,
+                "release",
+                notify::NoticeClass::item_fail("ST-1"),
+                "fail 1",
+            )
+        })
         .unwrap();
-    let _n2 = s
-        .write(|w| thread::post_notice(w, WS, "release", "success", "ok", Some("ST-1"), false, 20))
+    let _n2_id = s
+        .write(|w| {
+            notify::post_in(
+                w,
+                WS,
+                "release",
+                notify::NoticeClass::success(Some("ST-1")),
+                "ok",
+            )
+        })
         .unwrap();
     let list = s.read(|r| thread::list_notices(r, WS, 10)).unwrap();
     assert_eq!(list.len(), 2);
     assert!(
         list.iter()
-            .find(|n| n.id == n1.id)
+            .find(|n| n.id == n1_id)
             .unwrap()
             .closed_at
             .is_some()
     );
+
+    let cause = notify::NoticeCause::UnlinkedRelease { version: "0.0.1" };
+    let n3_id = s
+        .write(|w| {
+            notify::post_in(
+                w,
+                WS,
+                "release",
+                notify::NoticeClass::itemless_fail(cause),
+                "fail unlinked",
+            )
+        })
+        .unwrap();
+    s.write(|w| notify::close_cause_in(w, WS, cause, notify::NoticeCloseReason::Recovered, 30))
+        .unwrap();
+    let n3 = s
+        .read(|r| thread::list_notices(r, WS, 10))
+        .unwrap()
+        .into_iter()
+        .find(|n| n.id == n3_id)
+        .unwrap();
+    assert!(n3.closed_at.is_some());
+    assert_eq!(n3.closed_by.as_deref(), Some("recovered"));
     // Host line view reflects closed=true via thread_notices.
-    let host_mid = n1.host_message_id.unwrap();
+    let host_mid = n3.host_message_id.unwrap();
     let view = s
-        .read(|r| r.message_views().of(WS, &[host_mid.clone()]))
+        .read(|r| r.message_views().of(WS, std::slice::from_ref(&host_mid)))
         .unwrap();
     let meta: serde_json::Value = serde_json::to_value(&view[0].meta).unwrap();
     assert_eq!(meta["notice"]["closed"], json!(true));
@@ -522,10 +587,13 @@ fn receipt_dispatch_contract_enforces_real_refs() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        ref_item_ids: &[],
+                        refs_json: None,
                         file_ids: &[],
                         files_json: None,
                         mentions_json: None,
                         enqueue_task: true,
+                        dedup_in_flight: true,
                         validate_refs: false,
                     },
                 )
@@ -708,10 +776,13 @@ fn claiming_a_held_message_places_it_after_the_preceding_reply() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        ref_item_ids: &[],
+                        refs_json: None,
                         file_ids: &[],
                         files_json: None,
                         mentions_json: None,
                         enqueue_task: true,
+                        dedup_in_flight: true,
                         validate_refs: false,
                     },
                 )
@@ -857,4 +928,826 @@ fn claiming_a_held_message_places_it_after_the_preceding_reply() {
             "评论是纯文本。",
         ]
     );
+}
+
+#[test]
+fn submit_message_dedups_inflight_same_digest_and_releases_after_terminal() {
+    let t = with_steve();
+    let s = &t.store;
+
+    let submit_one = |space: &str,
+                      actor_key: &str,
+                      submit_key: &str,
+                      payload_digest: &str,
+                      text: &str,
+                      enqueue_task: bool| {
+        s.write(|w| {
+            thread::submit_message(
+                w,
+                &SubmitInput {
+                    ws: WS,
+                    space,
+                    actor_key,
+                    submit_key,
+                    payload_digest,
+                    text,
+                    item_id: None,
+                    meta: &json!({}),
+                    user_id: (!actor_key.is_empty()).then_some(actor_key),
+                    project_id: None,
+                    conv_json: None,
+                    to_item: None,
+                    to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
+                    file_ids: &[],
+                    files_json: None,
+                    mentions_json: None,
+                    enqueue_task,
+                    dedup_in_flight: true,
+                    validate_refs: false,
+                },
+            )
+        })
+        .unwrap()
+    };
+
+    // 1. First submission -> Accepted.
+    let SubmitOutcome::Accepted {
+        message_id: m1,
+        task_id: t1,
+        input_seq: seq1,
+    } = submit_one(thread::MAIN_SPACE, "u1", "k1", "d_same", "查一下磁盘", true)
+    else {
+        panic!("expected first submit to be accepted");
+    };
+    let t1_id = t1.clone().expect("queued task id");
+
+    // 2. Resend with a DIFFERENT submit_key while task is queued -> Duplicate reusing m1/t1.
+    let dup_queued = submit_one(thread::MAIN_SPACE, "u1", "k2", "d_same", "查一下磁盘", true);
+    assert!(
+        matches!(
+            &dup_queued,
+            SubmitOutcome::Duplicate {
+                message_id,
+                task_id,
+                input_seq,
+                in_flight: true,
+            } if message_id == &m1 && task_id.as_deref() == Some(t1_id.as_str()) && *input_seq == seq1
+        ),
+        "queued resend with new submit_key should dedup, got {dup_queued:?}"
+    );
+    // Retrying with the SAME submit_key stays an idempotent same-key replay (`in_flight: false`).
+    let dup_same_key = submit_one(thread::MAIN_SPACE, "u1", "k1", "d_same", "查一下磁盘", true);
+    assert!(
+        matches!(
+            &dup_same_key,
+            SubmitOutcome::Duplicate {
+                message_id,
+                in_flight: false,
+                ..
+            } if message_id == &m1
+        ),
+        "same submit_key retry must report in_flight: false, got {dup_same_key:?}"
+    );
+    assert_eq!(
+        s.messages()
+            .list(WS, thread::MAIN_SPACE, 200)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. Claim task (now claimed) and resend with another submit_key -> still Duplicate.
+    let claimed = s
+        .write(|w| thread::claim_head(w, WS, thread::MAIN_SPACE, "lease_dedup", 10))
+        .unwrap()
+        .expect("claimed head");
+    assert_eq!(claimed.id, t1_id);
+    let dup_claimed = submit_one(thread::MAIN_SPACE, "u1", "k3", "d_same", "查一下磁盘", true);
+    assert!(
+        matches!(
+            &dup_claimed,
+            SubmitOutcome::Duplicate {
+                message_id,
+                task_id,
+                input_seq,
+                in_flight: true,
+            } if message_id == &m1 && task_id.as_deref() == Some(t1_id.as_str()) && *input_seq == seq1
+        ),
+        "claimed resend with new submit_key should dedup, got {dup_claimed:?}"
+    );
+
+    // 4. Isolation axes while claimed: different actor / different space / different digest / enqueue_task=false.
+    assert!(matches!(
+        submit_one(
+            thread::MAIN_SPACE,
+            "u2",
+            "k_u2",
+            "d_same",
+            "查一下磁盘",
+            true
+        ),
+        SubmitOutcome::Accepted { .. }
+    ));
+    assert!(matches!(
+        submit_one("chan:sp_other", "u1", "k_sp", "d_same", "查一下磁盘", true),
+        SubmitOutcome::Accepted { .. }
+    ));
+    assert!(matches!(
+        submit_one(
+            thread::MAIN_SPACE,
+            "u1",
+            "k_diff",
+            "d_other",
+            "看下日志",
+            true
+        ),
+        SubmitOutcome::Accepted { .. }
+    ));
+    assert!(matches!(
+        submit_one(
+            thread::MAIN_SPACE,
+            "u1",
+            "k_notask",
+            "d_same",
+            "查一下磁盘",
+            false
+        ),
+        SubmitOutcome::Accepted { .. }
+    ));
+
+    // 5. Settle the original claimed task -> new identical submission is Accepted!
+    let settled = s
+        .write(|w| {
+            thread::commit_reply(
+                w,
+                &CommitReplyInput {
+                    task_id: &claimed.id,
+                    lease_token: "lease_dedup",
+                    expected_generation: claimed.generation,
+                    allow_cancelled_stop: false,
+                    outcome: "answered",
+                    reply_text: Some("ok"),
+                    existing_reply_id: None,
+                    reply_item_id: None,
+                    reply_meta: &json!({}),
+                    error_code: None,
+                    route_kind: "answer",
+                    model_kind: "answer",
+                    route_guard: None,
+                    route_model: None,
+                    route_confidence: None,
+                    route_signals: &[],
+                    route_ms: 0,
+                    route_outcome: None,
+                    item_id: None,
+                    dispatch: ReceiptDispatch::NoDispatch,
+                    delivery_ref_id: None,
+                    model_call_id: None,
+                    user_id: Some("u1"),
+                    project_id: None,
+                    answer_model: None,
+                    harness: None,
+                    harness_session: None,
+                    tools: 0,
+                    turns: 0,
+                    first_text_ms: None,
+                    error_detail: None,
+                    record_attention_commit: false,
+                },
+            )
+        })
+        .unwrap();
+    assert!(matches!(settled, CommitOutcome::Committed { .. }));
+    let after_settle = submit_one(thread::MAIN_SPACE, "u1", "k4", "d_same", "查一下磁盘", true);
+    assert!(
+        matches!(&after_settle, SubmitOutcome::Accepted { message_id, .. } if message_id != &m1),
+        "identical message after task settlement must be accepted, got {after_settle:?}"
+    );
+
+    // 6. edit_queued updates active digest; withdraw_queued releases digest for new submit_key while keeping old key Conflict.
+    let sp_q = "chan:sp_edit_wd";
+    let SubmitOutcome::Accepted {
+        message_id: m_orig,
+        task_id: t_orig,
+        ..
+    } = submit_one(sp_q, "u1", "k_orig", "d_orig", "orig", true)
+    else {
+        panic!("expected accepted");
+    };
+    assert_eq!(
+        s.write(|w| thread::edit_queued(w, WS, &m_orig, "edited", "d_edited"))
+            .unwrap(),
+        EditQueuedOutcome::Updated
+    );
+    assert!(matches!(
+        submit_one(sp_q, "u1", "k_orig_resend", "d_orig", "orig", true),
+        SubmitOutcome::Accepted { .. }
+    ));
+    let dup_edited = submit_one(sp_q, "u1", "k_edited_resend", "d_edited", "edited", true);
+    assert!(
+        matches!(
+            &dup_edited,
+            SubmitOutcome::Duplicate { message_id, task_id, in_flight: true, .. }
+                if message_id == &m_orig && task_id == &t_orig
+        ),
+        "edited queued digest should dedup, got {dup_edited:?}"
+    );
+    assert!(matches!(
+        s.write(|w| thread::withdraw_queued(w, WS, &m_orig))
+            .unwrap(),
+        WithdrawOutcome::Withdrawn { .. }
+    ));
+    assert!(matches!(
+        submit_one(sp_q, "u1", "k_after_wd", "d_edited", "edited", true),
+        SubmitOutcome::Accepted { .. }
+    ));
+    assert_eq!(
+        submit_one(sp_q, "u1", "k_orig", "d_orig", "orig", true),
+        SubmitOutcome::Conflict {
+            reason: "withdrawn"
+        }
+    );
+}
+
+#[test]
+fn submit_message_skips_inflight_dedup_when_actor_key_empty() {
+    let t = with_steve();
+    let s = &t.store;
+    let submit_anon = |submit_key: &str, text: &str, dedup_in_flight: bool| {
+        s.write(|w| {
+            thread::submit_message(
+                w,
+                &SubmitInput {
+                    ws: WS,
+                    space: "chan:sp_anon",
+                    actor_key: "",
+                    submit_key,
+                    payload_digest: "d_same",
+                    text,
+                    item_id: None,
+                    meta: &json!({}),
+                    user_id: None,
+                    project_id: None,
+                    conv_json: None,
+                    to_item: None,
+                    to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
+                    file_ids: &[],
+                    files_json: None,
+                    mentions_json: None,
+                    enqueue_task: true,
+                    dedup_in_flight,
+                    validate_refs: false,
+                },
+            )
+        })
+        .unwrap()
+    };
+
+    let SubmitOutcome::Accepted {
+        message_id: m1,
+        task_id: t1,
+        ..
+    } = submit_anon("k_anon_1", "在吗", true)
+    else {
+        panic!("expected first anonymous submit to be accepted");
+    };
+    let m2_outcome = submit_anon("k_anon_2", "在吗", true);
+    assert!(
+        matches!(&m2_outcome, SubmitOutcome::Accepted { message_id, .. } if message_id != &m1),
+        "empty actor_key must fail open without cross-user in-flight dedup, got {m2_outcome:?}"
+    );
+    let _ = t1;
+
+    // Step 1 exact same submit_key replay still stays idempotent (`in_flight: false`).
+    let replay = submit_anon("k_anon_1", "在吗", true);
+    assert!(
+        matches!(
+            &replay,
+            SubmitOutcome::Duplicate {
+                message_id,
+                in_flight: false,
+                ..
+            } if message_id == &m1
+        ),
+        "exact same submit_key must remain idempotent even with empty actor_key, got {replay:?}"
+    );
+
+    // Explicitly passing `dedup_in_flight: false` skips Step 2b even for identified actors,
+    // while keeping Step 1 same-key idempotency intact.
+    let submit_identified = |submit_key: &str, dedup_in_flight: bool| {
+        s.write(|w| {
+            thread::submit_message(
+                w,
+                &SubmitInput {
+                    ws: WS,
+                    space: "chan:sp_anon",
+                    actor_key: "party:pty_rich",
+                    submit_key,
+                    payload_digest: "d_rich_same",
+                    text: "[消息]",
+                    item_id: None,
+                    meta: &json!({}),
+                    user_id: None,
+                    project_id: None,
+                    conv_json: None,
+                    to_item: None,
+                    to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
+                    file_ids: &[],
+                    files_json: None,
+                    mentions_json: None,
+                    enqueue_task: true,
+                    dedup_in_flight,
+                    validate_refs: false,
+                },
+            )
+        })
+        .unwrap()
+    };
+    let SubmitOutcome::Accepted { message_id: r1, .. } = submit_identified("k_rich_1", false)
+    else {
+        panic!("expected accepted");
+    };
+    let r2 = submit_identified("k_rich_2", false);
+    assert!(
+        matches!(&r2, SubmitOutcome::Accepted { message_id, .. } if message_id != &r1),
+        "dedup_in_flight=false must bypass Step 2b for rich/quoted turns, got {r2:?}"
+    );
+    let r1_replay = submit_identified("k_rich_1", false);
+    assert!(matches!(
+        &r1_replay,
+        SubmitOutcome::Duplicate { message_id, in_flight: false, .. } if message_id == &r1
+    ));
+}
+
+#[test]
+fn main_thread_steve_messages_require_non_empty_meta_or_item_and_commit_reply_populates_meta() {
+    let t = with_steve();
+    let s = &t.store;
+    let it = item(s, "linked item");
+
+    // All three write entrypoints must reject untyped Steve main-thread rows with StoreError::UntypedSteveMessage.
+    let untyped_values = [
+        serde_json::Value::Null,
+        json!({}),
+        json!(""),
+        json!("bad"),
+        json!(true),
+        json!(1),
+        json!([]),
+    ];
+    for bad_meta in &untyped_values {
+        let err_add = s
+            .messages()
+            .add(
+                WS,
+                "steve",
+                "untyped via add",
+                None,
+                bad_meta,
+                thread::MAIN_SPACE,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_add, StoreError::UntypedSteveMessage),
+            "messages().add with {bad_meta:?} should fail with UntypedSteveMessage, got {err_add:?}"
+        );
+
+        let err_append = s
+            .write(|w| {
+                steve_store::append_message(
+                    w,
+                    WS,
+                    "steve",
+                    "untyped via append",
+                    None,
+                    bad_meta,
+                    thread::MAIN_SPACE,
+                )
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_append, StoreError::UntypedSteveMessage),
+            "append_message with {bad_meta:?} should fail with UntypedSteveMessage, got {err_append:?}"
+        );
+
+        let err_ev = s
+            .write(|w| {
+                MessageEvidence(w).add(
+                    WS,
+                    "steve",
+                    "untyped via evidence",
+                    None,
+                    bad_meta,
+                    thread::MAIN_SPACE,
+                )
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_ev, StoreError::UntypedSteveMessage),
+            "MessageEvidence::add with {bad_meta:?} should fail with UntypedSteveMessage, got {err_ev:?}"
+        );
+    }
+    assert!(
+        s.messages()
+            .list(WS, thread::MAIN_SPACE, 50)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Item-linked Steve messages, user messages, non-main space messages, and typed main-thread
+    // Steve messages are all allowed.
+    assert!(
+        s.messages()
+            .add(
+                WS,
+                "steve",
+                "item update",
+                Some(&it),
+                &json!({}),
+                thread::MAIN_SPACE
+            )
+            .is_ok()
+    );
+    assert!(
+        s.messages()
+            .add(
+                WS,
+                "me",
+                "hello",
+                None,
+                &serde_json::Value::Null,
+                thread::MAIN_SPACE
+            )
+            .is_ok()
+    );
+    assert!(
+        s.messages()
+            .add(WS, "steve", "channel msg", None, &json!({}), "chan:sp_1")
+            .is_ok()
+    );
+    assert!(
+        s.messages()
+            .add(
+                WS,
+                "steve",
+                "welcome",
+                None,
+                &json!({"onboard": true}),
+                thread::MAIN_SPACE
+            )
+            .is_ok()
+    );
+
+    // `commit_reply` with `reply_meta = Null` or non-object still writes `origin`, `run`, `receipt`,
+    // and passes the guard instead of being rejected or persisted with NULL meta.
+    let sub_null = s
+        .write(|w| {
+            thread::submit_message(
+                w,
+                &SubmitInput {
+                    ws: WS,
+                    space: thread::MAIN_SPACE,
+                    actor_key: "u1",
+                    submit_key: "k_null_reply",
+                    payload_digest: "d_null",
+                    text: "question 1",
+                    item_id: None,
+                    meta: &json!({}),
+                    user_id: Some("u1"),
+                    project_id: None,
+                    conv_json: None,
+                    to_item: None,
+                    to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
+                    file_ids: &[],
+                    files_json: None,
+                    mentions_json: None,
+                    enqueue_task: true,
+                    dedup_in_flight: true,
+                    validate_refs: false,
+                },
+            )
+        })
+        .unwrap();
+    let SubmitOutcome::Accepted {
+        message_id: q1_id,
+        task_id: Some(t1_id),
+        ..
+    } = sub_null
+    else {
+        panic!("expected accepted");
+    };
+    let claimed = s
+        .write(|w| thread::claim_head(w, WS, thread::MAIN_SPACE, "lease_null", 10))
+        .unwrap()
+        .expect("claimed");
+    assert_eq!(claimed.id, t1_id);
+    let CommitOutcome::Committed {
+        reply_message_id: Some(r1_id),
+        receipt: rcpt1_id,
+        ..
+    } = s
+        .write(|w| {
+            thread::commit_reply(
+                w,
+                &CommitReplyInput {
+                    task_id: &claimed.id,
+                    lease_token: "lease_null",
+                    expected_generation: claimed.generation,
+                    allow_cancelled_stop: false,
+                    outcome: "answered",
+                    reply_text: Some("normal answer with null meta"),
+                    existing_reply_id: None,
+                    reply_item_id: None,
+                    reply_meta: &serde_json::Value::Null,
+                    error_code: None,
+                    route_kind: "answer",
+                    model_kind: "answer",
+                    route_guard: None,
+                    route_model: None,
+                    route_confidence: None,
+                    route_signals: &[],
+                    route_ms: 0,
+                    route_outcome: None,
+                    item_id: None,
+                    dispatch: ReceiptDispatch::NoDispatch,
+                    delivery_ref_id: None,
+                    model_call_id: None,
+                    user_id: Some("u1"),
+                    project_id: None,
+                    answer_model: None,
+                    harness: None,
+                    harness_session: None,
+                    tools: 0,
+                    turns: 0,
+                    first_text_ms: None,
+                    error_detail: None,
+                    record_attention_commit: true,
+                },
+            )
+        })
+        .unwrap()
+    else {
+        panic!("expected committed reply");
+    };
+    let r1 = s.messages().get(&r1_id).unwrap().expect("stored reply");
+    assert_eq!(r1.meta["origin"], json!(q1_id));
+    assert_eq!(r1.meta["run"], json!(t1_id));
+    assert_eq!(r1.meta["receipt"], json!(rcpt1_id.id));
+    assert_eq!(r1.meta["run_receipt"], json!(true));
+
+    // Also verify a non-object `reply_meta` (e.g. string `"bad"`) is normalized into an object.
+    let sub_str = s
+        .write(|w| {
+            thread::submit_message(
+                w,
+                &SubmitInput {
+                    ws: WS,
+                    space: thread::MAIN_SPACE,
+                    actor_key: "u1",
+                    submit_key: "k_str_reply",
+                    payload_digest: "d_str",
+                    text: "question 2",
+                    item_id: None,
+                    meta: &json!({}),
+                    user_id: Some("u1"),
+                    project_id: None,
+                    conv_json: None,
+                    to_item: None,
+                    to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
+                    file_ids: &[],
+                    files_json: None,
+                    mentions_json: None,
+                    enqueue_task: true,
+                    dedup_in_flight: true,
+                    validate_refs: false,
+                },
+            )
+        })
+        .unwrap();
+    let SubmitOutcome::Accepted {
+        message_id: q2_id,
+        task_id: Some(t2_id),
+        ..
+    } = sub_str
+    else {
+        panic!("expected accepted");
+    };
+    let claimed2 = s
+        .write(|w| thread::claim_head(w, WS, thread::MAIN_SPACE, "lease_str", 10))
+        .unwrap()
+        .expect("claimed 2");
+    assert_eq!(claimed2.id, t2_id);
+    let CommitOutcome::Committed {
+        reply_message_id: Some(r2_id),
+        receipt: rcpt2,
+        ..
+    } = s
+        .write(|w| {
+            thread::commit_reply(
+                w,
+                &CommitReplyInput {
+                    task_id: &claimed2.id,
+                    lease_token: "lease_str",
+                    expected_generation: claimed2.generation,
+                    allow_cancelled_stop: false,
+                    outcome: "answered",
+                    reply_text: Some("normal answer with string meta"),
+                    existing_reply_id: None,
+                    reply_item_id: None,
+                    reply_meta: &json!("bad"),
+                    error_code: None,
+                    route_kind: "answer",
+                    model_kind: "answer",
+                    route_guard: None,
+                    route_model: None,
+                    route_confidence: None,
+                    route_signals: &[],
+                    route_ms: 0,
+                    route_outcome: None,
+                    item_id: None,
+                    dispatch: ReceiptDispatch::NoDispatch,
+                    delivery_ref_id: None,
+                    model_call_id: None,
+                    user_id: Some("u1"),
+                    project_id: None,
+                    answer_model: None,
+                    harness: None,
+                    harness_session: None,
+                    tools: 0,
+                    turns: 0,
+                    first_text_ms: None,
+                    error_detail: None,
+                    record_attention_commit: false,
+                },
+            )
+        })
+        .unwrap()
+    else {
+        panic!("expected committed reply 2");
+    };
+    let r2 = s.messages().get(&r2_id).unwrap().expect("stored reply 2");
+    assert_eq!(r2.meta["origin"], json!(q2_id));
+    assert_eq!(r2.meta["run"], json!(t2_id));
+    assert_eq!(r2.meta["receipt"], json!(rcpt2.id));
+    assert!(r2.meta.get("run_receipt").is_none());
+}
+
+#[test]
+fn patch_meta_and_text_meta_enforce_guard_and_record_metrics() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct CounterRec(Mutex<BTreeMap<String, u64>>);
+    struct Handle(Arc<CounterRec>, String);
+    impl metrics::CounterFn for Handle {
+        fn increment(&self, v: u64) {
+            *self.0.0.lock().unwrap().entry(self.1.clone()).or_default() += v;
+        }
+        fn absolute(&self, v: u64) {
+            self.0.0.lock().unwrap().insert(self.1.clone(), v);
+        }
+    }
+    struct LocalRec(Arc<CounterRec>);
+    impl metrics::Recorder for LocalRec {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            let mut labels: Vec<String> = key
+                .labels()
+                .map(|l| format!("{}={}", l.key(), l.value()))
+                .collect();
+            labels.sort();
+            let id = format!("{}[{}]", key.name(), labels.join(","));
+            metrics::Counter::from_arc(Arc::new(Handle(self.0.clone(), id)))
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    let t = with_steve();
+    let s = &t.store;
+    let counts = Arc::new(CounterRec::default());
+    let rec = LocalRec(counts.clone());
+    metrics::with_local_recorder(&rec, || {
+        let _ = s
+            .messages()
+            .add(WS, "steve", "blocked", None, &json!({}), thread::MAIN_SPACE)
+            .unwrap_err();
+    });
+
+    let typed_id = s
+        .messages()
+        .add(
+            WS,
+            "steve",
+            "initial text",
+            None,
+            &json!({"origin": "msg_1"}),
+            thread::MAIN_SPACE,
+        )
+        .unwrap();
+    let user_id = s
+        .messages()
+        .add(
+            WS,
+            "me",
+            "user text",
+            None,
+            &serde_json::Value::Null,
+            thread::MAIN_SPACE,
+        )
+        .unwrap();
+    let it = item(s, "Task");
+    let item_steve_id = s
+        .messages()
+        .add(
+            WS,
+            "steve",
+            "item text",
+            Some(&it),
+            &json!({"step": 1}),
+            thread::MAIN_SPACE,
+        )
+        .unwrap();
+
+    metrics::with_local_recorder(&rec, || {
+        for bad in [&serde_json::Value::Null, &json!({}), &json!("str")] {
+            let e1 = s.messages().patch_meta(&typed_id, bad).unwrap_err();
+            assert!(matches!(e1, StoreError::UntypedSteveMessage));
+            let e2 = s
+                .messages()
+                .patch_text_meta(&typed_id, "overwritten", bad)
+                .unwrap_err();
+            assert!(matches!(e2, StoreError::UntypedSteveMessage));
+        }
+    });
+    let preserved = s.messages().get(&typed_id).unwrap().unwrap();
+    assert_eq!(preserved.text, "initial text");
+    assert_eq!(preserved.meta, json!({"origin": "msg_1"}));
+
+    // Allowed patches: non-empty object on main-thread steve row, and Null/{} on user or item rows.
+    s.messages()
+        .patch_text_meta(&typed_id, "updated", &json!({"origin": "msg_2"}))
+        .unwrap();
+    assert_eq!(
+        s.messages().get(&typed_id).unwrap().unwrap().text,
+        "updated"
+    );
+    s.messages().patch_meta(&user_id, &json!({})).unwrap();
+    s.messages()
+        .patch_text_meta(&item_steve_id, "item v2", &serde_json::Value::Null)
+        .unwrap();
+
+    let map = counts.0.lock().unwrap();
+    assert_eq!(
+        map.get("steve_store_untyped_message_rejections_total[op=insert]"),
+        Some(&1)
+    );
+    assert_eq!(
+        map.get("steve_store_untyped_message_rejections_total[op=patch]"),
+        Some(&6)
+    );
+    drop(map);
 }

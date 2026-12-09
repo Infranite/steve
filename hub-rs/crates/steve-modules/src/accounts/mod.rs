@@ -85,6 +85,7 @@ impl PartyHooks for AccountHooks {
         for a in &accounts {
             steve_store::Accounts(w).delete(&a.id)?;
             w.emit(service::account_event(ws, &a.id));
+            w.emit(service::account_config_event(ws, &a.id));
         }
         Ok(())
     }
@@ -100,6 +101,9 @@ impl PartyHooks for AccountHooks {
         let moved = accounts.move_party(ctx.ws, &ids, ctx.from, ctx.into)?;
         for id in &moved {
             w.emit(service::account_event(ctx.ws, id));
+            if ctx.origin == crate::contacts::MergeOrigin::Confirmed {
+                w.emit(service::account_config_event(ctx.ws, id));
+            }
         }
         Ok(json!({ "accounts": moved }))
     }
@@ -124,6 +128,7 @@ impl PartyHooks for AccountHooks {
             .unwrap_or_default();
         for id in steve_store::Accounts(w).move_party(ctx.ws, &ids, ctx.into, ctx.from)? {
             w.emit(service::account_event(ctx.ws, &id));
+            w.emit(service::account_config_event(ctx.ws, &id));
         }
         Ok(())
     }

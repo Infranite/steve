@@ -27,8 +27,8 @@ const open = async (opts, query = "", { openMenu = true } = {}) => {
 try {
   for (const theme of ["light", "dark"]) {
     const { page, v } = await open({ locale: "zh-CN", colorScheme: theme })
-    assert.equal((await v.innerText()).trim(), "网页 4d419d6a · Hub 0.2.53")
-    assert.equal(await v.getAttribute("title"), "网页 20261105-120301-4d419d6a · Hub 0.2.53")
+    assert.equal((await v.innerText()).trim(), "网页 0.24.1 · Hub 0.2.53")
+    assert.equal(await v.getAttribute("title"), "网页 0.24.1 · Hub 0.2.53")
     assert.equal(await page.evaluate(() => document.documentElement.classList.contains("dark")), theme === "dark")
     // readable on its menu surface, in both themes
     const [fg, bg] = await v.evaluate((el) => {
@@ -81,43 +81,42 @@ try {
   {
     const { page, v } = await open({ locale: "en", colorScheme: "light" })
     await page.waitForFunction(() => document.documentElement.lang === "en")
-    assert.equal((await v.innerText()).trim(), "Web 4d419d6a · Hub 0.2.53")
+    assert.equal((await v.innerText()).trim(), "Web 0.24.1 · Hub 0.2.53")
     await page.close()
   }
   {
     // not known yet: says so instead of an empty name
     const { page, v } = await open({ locale: "zh-CN" }, "?hub=")
-    assert.equal((await v.innerText()).trim(), "网页 4d419d6a · Hub …")
-    assert.equal(await v.getAttribute("title"), "网页 20261105-120301-4d419d6a · Hub 正在获取…")
+    assert.equal((await v.innerText()).trim(), "网页 0.24.1 · Hub …")
+    assert.equal(await v.getAttribute("title"), "网页 0.24.1 · Hub 正在获取…")
     await page.close()
   }
   {
     const commit = "afdc761960000000000000000000000000000000"
     const { page: zhRel, v: vZhRel } = await open({ locale: "zh-CN", colorScheme: "light" }, `?hub=0.24.2&commit=${commit}`)
-    assert.equal((await vZhRel.innerText()).trim(), "网页 4d419d6a · Hub 0.24.2")
+    assert.equal((await vZhRel.innerText()).trim(), "网页 0.24.1 · Hub 0.24.2")
     assert.equal(await vZhRel.getAttribute("data-build-channel"), null)
     await zhRel.close()
 
     const { page: enRel, v: vEnRel } = await open({ locale: "en", colorScheme: "light" }, `?hub=0.24.2&commit=${commit}`)
     await enRel.waitForFunction(() => document.documentElement.lang === "en")
-    assert.equal((await vEnRel.innerText()).trim(), "Web 4d419d6a · Hub 0.24.2")
+    assert.equal((await vEnRel.innerText()).trim(), "Web 0.24.1 · Hub 0.24.2")
     assert.equal(await vEnRel.getAttribute("data-build-channel"), null)
     await enRel.close()
 
     // pre-online build renders stacked so (pre-online @ <sha>) stays completely visible in the Account menu
     const { page: zhPre, v: vZhPre } = await open({ locale: "zh-CN", colorScheme: "light" }, `?hub=0.24.2&channel=pre-online&commit=${commit}`)
     assert.equal(await vZhPre.getAttribute("data-build-channel"), "pre-online")
-    assert.deepEqual((await vZhPre.innerText()).trim().split("\n").map((s) => s.trim()), ["网页 4d419d6a", "Hub 0.24.2 (pre-online @ afdc7619)"])
-    assert.equal(await vZhPre.getAttribute("title"), `网页 20261105-120301-4d419d6a · Hub 0.24.2 (pre-online @ ${commit})`)
+    assert.deepEqual((await vZhPre.innerText()).trim().split("\n").map((s) => s.trim()), ["网页 0.24.1", "Hub 0.24.2 (pre-online @ afdc7619)"])
+    assert.equal(await vZhPre.getAttribute("title"), `网页 0.24.1 · Hub 0.24.2 (pre-online @ ${commit})`)
     const overflowZh = await vZhPre.evaluate((el) => el.scrollWidth > el.clientWidth + 1)
     assert.equal(overflowZh, false, "stacked zh-CN pre-online label fits within Account menu width")
     await zhPre.close()
 
     const { page: enPre, v: vEnPre } = await open({ locale: "en", colorScheme: "light" }, `?hub=0.24.2&channel=pre-online&commit=${commit}`)
-    await enPre.waitForFunction(() => document.documentElement.lang === "en")
     assert.equal(await vEnPre.getAttribute("data-build-channel"), "pre-online")
-    assert.deepEqual((await vEnPre.innerText()).trim().split("\n").map((s) => s.trim()), ["Web 4d419d6a", "Hub 0.24.2 (pre-online @ afdc7619)"])
-    assert.equal(await vEnPre.getAttribute("title"), `Web 20261105-120301-4d419d6a · Hub 0.24.2 (pre-online @ ${commit})`)
+    assert.deepEqual((await vEnPre.innerText()).trim().split("\n").map((s) => s.trim()), ["Web 0.24.1", "Hub 0.24.2 (pre-online @ afdc7619)"])
+    assert.equal(await vEnPre.getAttribute("title"), `Web 0.24.1 · Hub 0.24.2 (pre-online @ ${commit})`)
     const overflowEn = await vEnPre.evaluate((el) => el.scrollWidth > el.clientWidth + 1)
     assert.equal(overflowEn, false, "stacked en pre-online label fits within Account menu width")
     await enPre.close()

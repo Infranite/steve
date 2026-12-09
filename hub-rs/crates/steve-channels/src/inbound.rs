@@ -8,10 +8,10 @@
 //!    page has it;
 //! 3. loop guard: a message from the connection's own account is not processed (a self account's
 //!    trigger words are C6's to check), one from another bot is only recorded unless the space has
-//!    `collab`. Nothing here mutes a space by itself: a space is muted only when you set it so. A
-//!    message from you (the owner's “我”, a contact merged into it, or one of its handles or aliases:
-//!    [`crate::arbiter::from_owner`]) received on your own account is yours too, whatever the adapter
-//!    made of its sender.
+//!    `collab`. Nothing here sets `participation_mode = record`: that only happens when set
+//!    explicitly or on new bot groups. A message from you (the owner's “我”, a contact merged into
+//!    it, or one of its handles or aliases: [`crate::arbiter::from_owner`]) received on your own
+//!    account is yours too, whatever the adapter made of its sender.
 //!
 //! The watermark ([`history_of`]) comes before all of that: a message written before the
 //! connection was (last) turned on, or arriving more than the connection's lateness after it was
@@ -24,8 +24,8 @@
 //! 4. your own account's trigger words come first (handed to the responder, C6);
 //! 5. a space with a live `flow_id` belongs to that flow: its `message` trigger took the event in
 //!    step 2, so nothing more happens here;
-//! 6. otherwise the space's rules (or the account's) decide ([`crate::rules`]); muted, everything but
-//!    `handoff` becomes `record`;
+//! 6. otherwise the space's rules (or the account's) decide ([`crate::rules`]); under `record` or
+//!    `off` no rule or intent judgement runs;
 //! 7. the action is carried out without sending anything ([`crate::respond`]).
 //!
 //! A chat is one space per installation whichever identities see it (`space_identities`), so the
@@ -63,8 +63,8 @@ pub const LABEL_BOT_ANSWERED: &str = "已经回应过这个机器人，等有人
 pub const LABEL_ELSEWHERE: &str = "已从另一个连接收到";
 /// `outcome_label` of Steve's own outbound message read back in.
 pub const LABEL_ECHO: &str = "Steve 发出的消息";
-/// The space is set not to reply for you (`reply_as_you = record`): recorded, no rule or flow runs.
-pub const LABEL_REPLY_RECORD: &str = "这里设为只记录：不替你回复";
+/// The space is set to record only (`participation_mode = record`): recorded, no rule or flow runs.
+pub const LABEL_REPLY_RECORD: &str = "这里设为只记录：不自动处理";
 /// … `off`: stored only.
 pub const LABEL_REPLY_OFF: &str = "这里设为不处理：只保存";
 /// `outcome_label` of a message in a space set to 不提醒.
@@ -562,7 +562,7 @@ impl Channels {
                     }
                     return Ok(InboundWriteStage::Duplicate(inbound));
                 }
-                ch.supersede_on_owner_message(&ws_owned, &conn_owned, &inbound, &msg, now)?;
+                ch.supersede_on_inbound_message(&ws_owned, &conn_owned, &inbound, &msg, now)?;
                 // a sender known only by an id: the name job looks them up soon (crate::names)
                 if steve_modules::accounts::looks_like_handle(&written.sender_name)
                     && !msg.sender.is_bot
@@ -685,7 +685,8 @@ impl Channels {
                     || s.bot_count.is_none()
                     || s.membership_verified_conn.is_none()
                     || s.membership_verified_at.is_none_or(|at| {
-                        now.saturating_sub(at) >= crate::disclosure::MEMBERSHIP_VERIFY_TTL_MS
+                        now.saturating_sub(at)
+                            >= steve_store::channel_spaces::v2::MEMBERSHIP_VERIFY_TTL_MS
                     })
                     || s.status == "left"
                     || s.via.is_empty())
@@ -855,7 +856,7 @@ impl Channels {
         }
     }
 
-    fn supersede_on_owner_message(
+    fn supersede_on_inbound_message(
         &self,
         ws: &str,
         conn: &str,
@@ -865,8 +866,8 @@ impl Channels {
     ) -> ChannelResult<()> {
         // Messages created before the connection was enabled (`History::Before`) predate any live
         // drafts or hand-off cards; skip supersession before touching the store (#939).
-        // `History::Backfill` and `History::Late` owner messages were written after `enabled_at`
-        // (e.g. reconnect gap repair or delayed delivery) and must still supersede older live
+        // `History::Backfill` and `History::Late` messages were written after `enabled_at`
+        // (e.g. reconnect gap repair or delayed delivery) and must still evaluate older live
         // drafts/ask cards via the indexed read-before-write path so stale cards cannot linger.
         if matches!(inbound.history, Some(History::Before)) {
             crate::presence::record_supersession_metric(
@@ -877,20 +878,55 @@ impl Channels {
             return Ok(());
         }
         let store = self.store();
-        // your own words in a space where your own account speaks: what Steve still has waiting to
-        // say for you about an older message you are now there for is stale
-        // (crate::presence::supersede). Not where a bot speaks (its hand-offs stay), not a bot
-        // account's own words, not another assistant's automatic reply on your account.
-        if inbound.next == Next::Record(crate::arbiter::LABEL_AUTOMATED) {
+        // Your own words or a peer's immediate follow-up in a group where your own account speaks
+        // can supersede older drafts/ask cards (`crate::presence::supersede`). Not where a bot
+        // speaks (its hand-offs stay), not Steve's own echo, and not another assistant's automatic
+        // reply on your account.
+        if inbound.next == Next::Record(crate::arbiter::LABEL_AUTOMATED)
+            || inbound.next == Next::Record(LABEL_ECHO)
+        {
             return Ok(());
         }
-        let should_supersede = store.read(|r| -> ChannelResult<bool> {
-            let yours = inbound.from_owner
-                || (inbound.next == Next::Own
-                    && spaces::channel_settings(r, ws, conn)?.is_some_and(|s| s.mode == Mode::Own));
-            Ok(yours && spaces::speaks_as_you(r, ws, &inbound.space_id, Some(conn))?)
-        })?;
-        if should_supersede {
+        let caller = store.read(
+            |r| -> ChannelResult<Option<crate::presence::SupersedeCaller>> {
+                let yours = inbound.from_owner
+                    || (inbound.next == Next::Own
+                        && spaces::channel_settings(r, ws, conn)?
+                            .is_some_and(|s| s.mode == Mode::Own));
+                if !spaces::speaks_as_you(r, ws, &inbound.space_id, Some(conn))? {
+                    return Ok(None);
+                }
+                if yours {
+                    return Ok(Some(crate::presence::SupersedeCaller::OwnerMessage));
+                }
+                if inbound.next == Next::Own || msg.sender.is_bot {
+                    return Ok(None);
+                }
+                // A non-owner follow-up right after the owner spoke in a group may satisfy
+                // `presence::about`'s `answered_back` branch for an earlier open draft/ask card.
+                // Check cheaply on the read snapshot before entering `supersede_store`.
+                let is_group = steve_store::channel_spaces::rows::get(r, &inbound.space_id)?
+                    .is_some_and(|s| s.kind != "dm");
+                if !is_group {
+                    return Ok(None);
+                }
+                let from = msg.created.saturating_sub(crate::presence::OWNER_LIVE_MS);
+                let to = msg.created.saturating_sub(1);
+                if to < from || !crate::presence::you_spoke(r, ws, &inbound.space_id, from, to)? {
+                    return Ok(None);
+                }
+                if !crate::presence::has_pending_supersession(
+                    r,
+                    ws,
+                    &inbound.space_id,
+                    msg.created,
+                )? {
+                    return Ok(None);
+                }
+                Ok(Some(crate::presence::SupersedeCaller::PeerFollowUp))
+            },
+        )?;
+        if let Some(caller) = caller {
             let (sid, mid, before) = (
                 inbound.space_id.clone(),
                 inbound.message_id.clone(),
@@ -907,11 +943,20 @@ impl Channels {
                 what,
                 crate::presence::BY_YOU,
                 &mid,
-                crate::presence::SupersedeCaller::OwnerMessage,
+                caller,
             ) {
                 Ok(0) => {}
-                Ok(n) => tracing::info!(space = sid, closed = n, "you answered: cards superseded"),
-                Err(e) => tracing::warn!(space = sid, "you answered: cards not superseded: {e}"),
+                Ok(n) => tracing::info!(
+                    space = sid,
+                    caller = caller.code(),
+                    closed = n,
+                    "cards superseded"
+                ),
+                Err(e) => tracing::warn!(
+                    space = sid,
+                    caller = caller.code(),
+                    "cards not superseded: {e}"
+                ),
             }
         }
         Ok(())
@@ -951,20 +996,22 @@ impl Channels {
     ) -> ChannelResult<RawEvent> {
         let store = self.store();
         // What the rules look at; the event carries it too, for flows converted from rules.
-        let (rf, addressed, reply_as_you) = store.read(|r| -> ChannelResult<_> {
+        let (rf, addressed, participation_mode) = store.read(|r| -> ChannelResult<_> {
             let rf = rule_facts(r, ws, facts, inbound, msg)?;
             // the gate holds for flows too: a message addressed to none of Steve's identities here starts no flow
             // (a flow already waiting for an answer in this conversation is still woken: it asked)
             let addressed = addressed(r, ws, conn, &inbound.space_id, &inbound.message_id, &rf)?;
-            // `reply_as_you` other than `draft` on your own account: no flow starts or wakes on someone
-            // else's message here (decided in code, before anything reads it); under `off` nothing else
-            // acts on it either, under `record` only an item's thread still takes it (crate::respond)
-            let reply_as_you = if inbound.next == Next::Handle {
-                spaces::reply_as_you_here(r, ws, &inbound.space_id, conn)?
+            // `participation_mode != active`: no flow starts or wakes on someone else's message here
+            // (decided in code, before anything reads it); under `off` nothing else acts on it
+            // either, under `record` only an item's thread still takes it (crate::respond).
+            let participation_mode = if inbound.next == Next::Handle {
+                spaces::settings(r, &inbound.space_id)
+                    .map(|s| s.participation_mode)
+                    .unwrap_or_default()
             } else {
-                spaces::ReplyAsYou::Draft
+                steve_types::ParticipationMode::Active
             };
-            Ok((rf, addressed, reply_as_you))
+            Ok((rf, addressed, participation_mode))
         })?;
 
         // Step 2, second half: the signal.
@@ -1008,10 +1055,12 @@ impl Channels {
             inbound.next,
             Next::Record(LABEL_BOT | LABEL_BOT_ANSWERED | crate::arbiter::LABEL_AUTOMATED)
         ) && inbound.history.is_none()
-            && reply_as_you == spaces::ReplyAsYou::Draft;
+            && participation_mode == steve_types::ParticipationMode::Active;
         ev.record_only = match &inbound.next {
-            Next::Handle if reply_as_you == spaces::ReplyAsYou::Off => Some(LABEL_REPLY_OFF.into()),
-            Next::Handle if reply_as_you == spaces::ReplyAsYou::Record => {
+            Next::Handle if participation_mode == steve_types::ParticipationMode::Off => {
+                Some(LABEL_REPLY_OFF.into())
+            }
+            Next::Handle if participation_mode == steve_types::ParticipationMode::Record => {
                 Some(LABEL_REPLY_RECORD.into())
             }
             Next::Handle if !addressed => Some(rules::LABEL_UNADDRESSED.into()),
@@ -1223,7 +1272,7 @@ impl InboundWrite<'_> {
             bot_count: info.bot_count,
             membership_verified_conn: verified_conn,
             has_external: info.has_external,
-            muted: spaces::default_new_space_muted(mode, info.kind),
+            participation_mode: spaces::default_new_space_participation_mode(mode, info.kind),
             now,
             platform: facts.platform.as_deref(),
         };
@@ -1301,8 +1350,8 @@ impl InboundWrite<'_> {
                 }
             }
         }
-        // New bot groups default to silent record (`muted = true`, `configured = false`) instead of
-        // opening a 4-choice ask decision in Inbox (#213).
+        // New bot groups default to silent record (`participation_mode = record`, `configured = false`)
+        // instead of opening a 4-choice ask decision in Inbox (#213).
         let _ = (history, mode);
 
         Ok(PreparedSpace {
@@ -1352,7 +1401,12 @@ impl InboundWrite<'_> {
                 now,
             )? && !msg.backfill
             {
-                steve_store::channel_spaces::registration::emit(w, ws, &space.id);
+                steve_store::channel_spaces::registration::emit(
+                    w,
+                    ws,
+                    &space.id,
+                    steve_types::SpaceEventKind::Data,
+                );
             }
         }
         let (sender_account, sender_party) = match &sender {
@@ -1917,7 +1971,6 @@ impl InboundWrite<'_> {
             ws,
             facts,
             msg,
-            sender_name,
             mode,
             ..
         } = *self;
@@ -1954,7 +2007,7 @@ impl InboundWrite<'_> {
             && !msg.sender.is_bot
         {
             // a new contact that looks like you: a merge proposal into “我”, never a merge
-            suggest_me(w, ws, facts, s, sender_name, &msg.sender)?;
+            suggest_me(w, ws, facts, s, &msg.sender)?;
         }
         Ok((sender_is_ours, from_owner, own))
     }
@@ -2093,7 +2146,6 @@ fn suggest_me(
     ws: &str,
     facts: &ConnFacts,
     s: &Identified,
-    name: Option<&str>,
     sender: &Sender,
 ) -> ChannelResult<()> {
     let user = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
@@ -2112,7 +2164,6 @@ fn suggest_me(
             &me.id,
             &s.party_id,
             &s.account_id,
-            name,
             &handles,
         )
     }) {
@@ -2122,7 +2173,6 @@ fn suggest_me(
 }
 
 /// `systems.id` of the connection's account (the space's `system_id`).
-
 pub(crate) fn facts_system(r: &mut impl Read, account: &str) -> ChannelResult<String> {
     let system = steve_store::accounts::system_handle(r, account)?;
     system
@@ -2296,7 +2346,7 @@ impl Channels {
         } else {
             None
         };
-        let mut r = self.respond_unmarked(ws, conn, inbound).await?;
+        let mut r = Box::pin(self.respond_unmarked(ws, conn, inbound)).await?;
         if let Some(a) = &alert {
             r.label = format!("{} · {}", r.label, a.label());
         }
@@ -2322,7 +2372,7 @@ impl Channels {
         // a bot's notice on your own account: proposed as an item by its structure or your setting,
         // never by its words (crate::decide, G0); otherwise recorded
         if label == Some(LABEL_BOT)
-            && let Some(r) = self.bot_notice(ws, conn, inbound).await?
+            && let Some(r) = Box::pin(self.bot_notice(ws, conn, inbound)).await?
         {
             return Ok(r);
         }
@@ -2351,15 +2401,9 @@ impl Channels {
             .blocking(move |ch| ch.response_context(&ws_owned, &conn_owned, &inbound_owned))
             .await?;
         let mut facts = inbound.facts.clone().unwrap_or_default();
-        // whether Steve replies for you here (your own account only): `off` leaves someone else's
-        // message alone, before anything reads it; `record` below, after an item's thread
-        let policy = if mode == Mode::Own {
-            set.reply_as_you
-        } else {
-            spaces::ReplyAsYou::Draft
-        };
+        let policy = set.participation_mode;
         let yours = inbound.next == Next::Own || inbound.from_owner;
-        if policy == spaces::ReplyAsYou::Off && !yours {
+        if policy == steve_types::ParticipationMode::Off && !yours {
             return Ok(Response::skipped(label.unwrap_or(LABEL_REPLY_OFF)));
         }
         if let Some(r) = self.forward_item_thread(ws, inbound, &plan).await? {
@@ -2392,7 +2436,7 @@ impl Channels {
                     // drafted for you (`record`) or no rule would hand it to you (crate::decide)
                     let starred = mode == Mode::Own
                         && crate::decide::starred(r, &ws_owned, sender_party_id.as_deref())?;
-                    if policy == spaces::ReplyAsYou::Record && !starred {
+                    if policy == steve_types::ParticipationMode::Record && !starred {
                         return Ok((starred, None, false));
                     }
                     let voice_mentioned = if voice_differs {
@@ -2406,7 +2450,7 @@ impl Channels {
                 })
             })
             .await?;
-        if policy == spaces::ReplyAsYou::Record && !starred {
+        if policy == steve_types::ParticipationMode::Record && !starred {
             return Ok(Response::skipped(LABEL_REPLY_RECORD));
         }
         // nobody speaks here: recorded only
@@ -2424,7 +2468,7 @@ impl Channels {
             return Ok(Response::skipped(rules::LABEL_UNADDRESSED));
         }
 
-        if policy == spaces::ReplyAsYou::Record {
+        if policy == steve_types::ParticipationMode::Record {
             plan.act = rules::Act::Handoff;
             return self.execute(&plan).await;
         }
@@ -2487,7 +2531,7 @@ impl Channels {
             sender_name: m.sender_name.clone(),
             act: rules::Act::Record,
             rule: None,
-            muted: set.muted,
+            participation_mode: set.participation_mode,
             trigger: None,
             burst_message_ids: Vec::new(),
         };
@@ -2614,74 +2658,238 @@ impl Channels {
             context: &context,
             cache: Some(self.intent_cache()),
         };
-        let verdict = rules::evaluate(&rules, &facts, set.muted, &judge).await;
+        let verdict = rules::evaluate(&rules, &facts, &judge).await;
         plan.act = verdict.act;
         plan.rule = verdict.rule;
-        if starred && plan.act == rules::Act::Record && !verdict.muted {
+        if starred && plan.act == rules::Act::Record {
             plan.act = rules::Act::Handoff;
         }
 
         // 7. carry it out (never sends: C6 does, after approval)
-        let mut r = self.execute(&plan).await?;
-        r.muted = verdict.muted;
+        let r = self.execute(&plan).await?;
         tracing::debug!(space = space.id, act = r.act.code(), rule = ?r.rule, "channel rules");
         Ok(r)
     }
 }
 
 impl Channels {
-    /// G0 for a bot's message received on your own account ([`crate::decide::bot_notice`]): a notice
-    /// proposed as an item (no receipt is said as you), or the same notice seen already. `None`: just
-    /// recorded, as any bot's message.
+    /// G0 for a bot's stored message received on your own account ([`crate::decide::bot_notice`]):
+    /// submits candidate notifications through `steve-core`'s intake gate without pre-creating an
+    /// `items` row; otherwise recorded. `None`: just recorded, as any bot's message.
     async fn bot_notice(
         &self,
         ws: &str,
         conn: &str,
         inbound: &Inbound,
     ) -> ChannelResult<Option<Response>> {
-        let (ws_owned, conn_owned, space_id, mid, now) = (
+        let Some(flow) = self.flow() else {
+            return Ok(None);
+        };
+        let now = self.now();
+        enum BotNoticePlan {
+            Seen,
+            Submit {
+                req: Box<steve_flow::ports::ItemCandidateRequest>,
+            },
+        }
+        let (ws_owned, conn_owned, space_id, message_id) = (
             ws.to_string(),
             conn.to_string(),
             inbound.space_id.clone(),
             inbound.message_id.clone(),
-            self.now(),
         );
-        let found = self
+        let prepared = self
             .blocking(move |ch| {
-                ch.store().read(|r| -> ChannelResult<_> {
-                    let (_, mode) = crate::bindings::connection_account(r, &ws_owned, &conn_owned)?;
-                    if mode != Mode::Own {
-                        return Ok(None);
-                    }
-                    let space = steve_store::channel_spaces::rows::get(r, &space_id)?
-                        .ok_or_else(|| ApiError::not_found("空间"))?;
-                    if spaces::reply_as_you(r, &space.id)? == spaces::ReplyAsYou::Off {
-                        return Ok(None);
-                    }
-                    let notice = crate::decide::bot_notice(r, &space, &mid, now)?;
-                    let plan = if matches!(notice, crate::decide::BotNotice::Item { .. }) {
-                        Some(crate::flow_actions::plan_in(r, &ws_owned, &mid)?)
-                    } else {
-                        None
-                    };
-                    Ok(Some((notice, plan)))
-                })
+                ch.store()
+                    .read(|r| -> ChannelResult<Option<BotNoticePlan>> {
+                        let (_, mode) =
+                            crate::bindings::connection_account(r, &ws_owned, &conn_owned)?;
+                        if mode != Mode::Own {
+                            return Ok(None);
+                        }
+                        let space = steve_store::channel_spaces::rows::get(r, &space_id)?
+                            .ok_or_else(|| ApiError::not_found("空间"))?;
+                        if !spaces::speaks_as_you(r, &ws_owned, &space.id, Some(&conn_owned))? {
+                            return Ok(None);
+                        }
+                        let set = spaces::settings(r, &space.id)?;
+                        if set.participation_mode != steve_types::ParticipationMode::Active
+                            || set.attention != Attention::Realtime
+                        {
+                            return Ok(None);
+                        }
+                        match crate::decide::bot_notice(r, &space, &message_id, now)? {
+                            crate::decide::BotNotice::Record => Ok(None),
+                            crate::decide::BotNotice::Seen => Ok(Some(BotNoticePlan::Seen)),
+                            crate::decide::BotNotice::Item {
+                                kind, url, summary, ..
+                            } => {
+                                let plan = crate::flow_actions::plan_in(r, &ws_owned, &message_id)?;
+                                let space_title = spaces::display_title(r, &space)?;
+                                let adapter = spaces::provider_system(
+                                    r,
+                                    &ws_owned,
+                                    &space.system_id,
+                                    &space.connection_id,
+                                )?;
+                                let safe_url = url.filter(|u| crate::decide::is_http_url(u));
+                                let clean_summary =
+                                    steve_modules::outbound::strip_untrusted_fences(&summary);
+                                let clean_title = if !clean_summary.trim().is_empty() {
+                                    clean_summary.chars().take(80).collect()
+                                } else if !plan.text.trim().is_empty() {
+                                    steve_modules::outbound::strip_untrusted_fences(&plan.text)
+                                        .split_whitespace()
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                        .chars()
+                                        .take(80)
+                                        .collect()
+                                } else {
+                                    format!("{space_title}：机器人消息建议")
+                                };
+                                let raw_body = if !plan.text.trim().is_empty() {
+                                    plan.text.clone()
+                                } else {
+                                    clean_summary.clone()
+                                };
+                                let mut goal = crate::replies::item_goal(&raw_body, &[], false);
+                                if let Some(ref u) = safe_url
+                                    && !goal.contains(u)
+                                {
+                                    if !goal.is_empty() {
+                                        goal.push('\n');
+                                    }
+                                    goal.push_str(u);
+                                }
+                                let sample_at = now;
+                                let sender_name = (!plan.sender_name.trim().is_empty())
+                                    .then(|| plan.sender_name.clone());
+                                let mut links = vec![steve_store::PendingLinkSpec {
+                                    predicate: "from".into(),
+                                    object_kind: "chan_message".into(),
+                                    object_id: plan.message_id.clone(),
+                                    props: json!({}),
+                                    source: crate::replies::LINK_SOURCE.into(),
+                                    confidence: 1.0,
+                                }];
+                                if let Some(party) = &plan.sender_party_id {
+                                    links.push(steve_store::PendingLinkSpec {
+                                        predicate: "raised_by".into(),
+                                        object_kind: "party".into(),
+                                        object_id: party.clone(),
+                                        props: json!({}),
+                                        source: crate::replies::LINK_SOURCE.into(),
+                                        confidence: 1.0,
+                                    });
+                                }
+                                let bot = set.item_defaults["bot_id"]
+                                    .as_str()
+                                    .filter(|id| !id.is_empty())
+                                    .map(str::to_owned);
+                                let req = steve_flow::ports::ItemCandidateRequest {
+                                    ws: ws_owned,
+                                    title: clean_title,
+                                    goal,
+                                    bot,
+                                    node_tag: None,
+                                    project: set.item_defaults["project_id"]
+                                        .as_str()
+                                        .map(String::from),
+                                    tag_ids: crate::compose::str_list(&set.item_defaults["tags"]),
+                                    source: (
+                                        space_title.clone(),
+                                        steve_types::ItemSourceKind::Chan,
+                                    ),
+                                    accept_auto: false,
+                                    run_id: String::new(),
+                                    title_fallback: false,
+                                    path: steve_types::ItemIntakePath::BotNotice,
+                                    source_ref: steve_types::SourceRef::ChannelSpace {
+                                        connection_id: plan.connection_id.clone(),
+                                        adapter,
+                                        space_id: plan.space_id.clone(),
+                                        thread_id: plan.thread_key.clone(),
+                                        sender_id: (!kind.sender_id.is_empty())
+                                            .then_some(kind.sender_id),
+                                    },
+                                    source_label: space_title,
+                                    sender_name: sender_name.clone(),
+                                    space_id: Some(plan.space_id.clone()),
+                                    summary: clean_summary.clone(),
+                                    link_host: kind.link_host,
+                                    sample: Some(steve_types::ItemProposalSample {
+                                        id: plan.message_id.clone(),
+                                        summary: clean_summary,
+                                        sender_name,
+                                        url: safe_url,
+                                        at: sample_at,
+                                    }),
+                                    fold_key_override: Some(format!(
+                                        "bot_notice:{}:{}",
+                                        plan.space_id, kind.key
+                                    )),
+                                    ci_failure: None,
+                                    links,
+                                    tier_decide: Some(false),
+                                };
+                                Ok(Some(BotNoticePlan::Submit { req: Box::new(req) }))
+                            }
+                        }
+                    })
             })
             .await?;
-        match found {
-            None | Some((crate::decide::BotNotice::Record, _)) => Ok(None),
-            Some((crate::decide::BotNotice::Seen, _)) => {
-                Ok(Some(Response::skipped(crate::decide::LABEL_BOT_SEEN)))
+        let Some(plan) = prepared else {
+            return Ok(None);
+        };
+        let req = match plan {
+            BotNoticePlan::Seen => {
+                return Ok(Some(Response::skipped(crate::decide::LABEL_BOT_SEEN)));
             }
-            Some((crate::decide::BotNotice::Item { .. }, Some(mut plan))) => {
-                plan.act = rules::Act::CreateItem(rules::ItemMode::Propose);
-                let mut r = self.execute(&plan).await?;
-                if r.item_id.is_some() {
-                    r.label = crate::decide::LABEL_BOT_ITEM.into();
-                }
-                Ok(Some(r))
+            BotNoticePlan::Submit { req } => *req,
+        };
+        let outcome = match flow.core.submit_item_candidate(req).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::warn!(space = inbound.space_id, "bot notice intake failed: {e}");
+                return Ok(None);
             }
-            Some((crate::decide::BotNotice::Item { .. }, None)) => Ok(None),
+        };
+        match outcome {
+            steve_types::IntakeOutcome::Proposed { decision_id } => Ok(Some(Response {
+                by: respond::By::Rules,
+                act: rules::Act::CreateItem,
+                rule: None,
+                label: crate::decide::LABEL_BOT_ITEM.into(),
+                decision_id: Some(decision_id),
+                out_message_id: None,
+                item_id: None,
+                composer_skip: None,
+            })),
+            steve_types::IntakeOutcome::Folded { decision_id } => Ok(Some(Response {
+                by: respond::By::Rules,
+                act: rules::Act::CreateItem,
+                rule: None,
+                label: crate::decide::LABEL_BOT_FOLDED.into(),
+                decision_id: Some(decision_id),
+                out_message_id: None,
+                item_id: None,
+                composer_skip: None,
+            })),
+            steve_types::IntakeOutcome::RateLimited => Ok(Some(Response::skipped(
+                crate::decide::LABEL_BOT_RATE_LIMITED,
+            ))),
+            steve_types::IntakeOutcome::Muted => Ok(None),
+            steve_types::IntakeOutcome::Created { item_id } => Ok(Some(Response {
+                by: respond::By::Rules,
+                act: rules::Act::CreateItem,
+                rule: None,
+                label: format!("机器人的通知，已直接建事项 {item_id}"),
+                decision_id: None,
+                out_message_id: None,
+                item_id: Some(item_id),
+                composer_skip: None,
+            })),
         }
     }
 }
@@ -2725,4 +2933,257 @@ fn mentions_account(r: &mut impl Read, id: &str, account: &str) -> ChannelResult
     let mentions =
         ingress::mentioned_accounts(r, id)?.ok_or_else(|| ApiError::not_found("消息"))?;
     Ok(mentions.iter().any(|id| id == account))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use steve_flow::testkit::FakeCore;
+    use steve_flow::{FlowSetup, LinearExecutor};
+    use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
+    use steve_modules::testkit::{ME, TestEnv, WS, caller};
+    use steve_modules::vault::Vault;
+    use steve_modules::vault::keystore::FileKeyStore;
+    use steve_store::testkit::channels::seed::people::{Bot, bots};
+
+    use crate::channel::{InboundMessage, SpaceKind};
+    use crate::decide::LABEL_BOT_ITEM;
+    use crate::fake::channel::FakeChannel;
+    use crate::outbound::{OutLink, Outbox};
+    use crate::respond::SUBJECT_MESSAGE;
+    use crate::{Channels, Replies, spaces};
+
+    struct BotRaceHarness {
+        env: TestEnv,
+        _keys: tempfile::TempDir,
+        ch: Channels,
+        core: Arc<FakeCore>,
+        conn: String,
+    }
+
+    impl BotRaceHarness {
+        fn new() -> Self {
+            let core = Arc::new(FakeCore::default());
+            let flow_setup = FlowSetup::new(core.clone());
+            let link = OutLink::new();
+            let reg_link = link.clone();
+            let env = TestEnv::new(|r| {
+                flow_setup.register(r);
+                connections::register(r);
+                r.decision(SUBJECT_MESSAGE, reg_link.handler());
+            });
+            link.bind_clock(env.clock.clone());
+            *core.store.lock().unwrap() = Some(env.store().clone());
+            bots(env.store(), &[Bot::default()]).unwrap();
+            let keys = tempfile::tempdir().unwrap();
+            let vault = Vault::new(
+                env.store().clone(),
+                Arc::new(FileKeyStore::open(keys.path()).unwrap()),
+            );
+            let fake = Arc::new(FakeChannel::new());
+            let conns = Connections::builder(
+                env.modules.clone(),
+                vault,
+                ConnectionsConfig::new(Vec::new(), true, |_| None),
+            )
+            .provider(fake.clone())
+            .build();
+            let outbox = Arc::new(Outbox::new(link));
+            let replies = Arc::new(Replies::new().outbound(outbox));
+            let flow = flow_setup
+                .connections(conns.clone())
+                .build(env.modules.clone(), Arc::new(LinearExecutor));
+            let ch = Channels::builder(env.modules.clone(), conns, Arc::new(flow.clone()))
+                .adapter(fake.clone())
+                .responder(replies)
+                .flow(flow)
+                .build();
+            let (conn, _) =
+                FakeChannel::seed_connection(env.store(), &caller(WS, ME), Some("upx")).unwrap();
+            fake.space(
+                "D_ALERT",
+                "",
+                SpaceKind::Dm,
+                false,
+                &[("ualert", "告警机器人")],
+            );
+            Self {
+                env,
+                _keys: keys,
+                ch,
+                core,
+                conn,
+            }
+        }
+
+        fn bot_card(&self, id: &str, text: &str, url: &str) -> InboundMessage {
+            let mut m = FakeChannel::message("D_ALERT", id, "ualert", text);
+            m.created = self.ch.now();
+            m.sender.is_bot = true;
+            m.attachments = vec![json!({
+                "type": "card",
+                "format": "schema",
+                "template": "blue",
+                "blocks": [
+                    {"t": "md", "text": text},
+                    {"t": "buttons", "items": [{"text": "去处理", "callback": false, "url": url}]}
+                ]
+            })];
+            m
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bot_notice_and_rules_respect_record_only_participation_mode() {
+        // Bug #1 regression: a space set to `participation_mode = record` must suppress BOTH G0
+        // bot-notice intake candidates AND all rules (including `When::Intent` model calls).
+        let h = BotRaceHarness::new();
+        let seed_in =
+            h.ch.on_message(
+                WS,
+                &h.conn,
+                h.bot_card("m1", "Alert 1", "https://h1.example.com/a/1"),
+            )
+            .await
+            .unwrap();
+        let space_id = seed_in.space_id.clone();
+        assert_eq!(seed_in.response.unwrap().label, LABEL_BOT_ITEM);
+        assert_eq!(h.core.candidates().len(), 1);
+
+        h.env
+            .store()
+            .write(|w| {
+                spaces::patch(
+                    w,
+                    &steve_store::base::Viewer::bare(WS, ME),
+                    &space_id,
+                    &spaces::SpacePatch {
+                        participation_mode: Some("record".into()),
+                        rules: Some(Some(
+                            json!([{"when": {"kind": "intent", "text": "需要排查"}, "act": "create_item"}]),
+                        )),
+                        ..Default::default()
+                    },
+                    h.ch.now(),
+                )
+            })
+            .unwrap();
+
+        h.env.clock.advance(10_000);
+        let suppressed_bot =
+            h.ch.on_message(
+                WS,
+                &h.conn,
+                h.bot_card("m2", "Alert 2", "https://h1.example.com/a/2"),
+            )
+            .await
+            .unwrap()
+            .response
+            .unwrap();
+        assert_eq!(suppressed_bot.act, crate::rules::Act::Record);
+        assert_eq!(suppressed_bot.label, super::LABEL_BOT);
+        assert_eq!(h.core.candidates().len(), 1);
+
+        // Non-bot human message in a `record` space skips rules with zero IntentJudge model calls.
+        let mut human_msg = FakeChannel::message("D_ALERT", "h1", "u_other", "服务器报错了");
+        human_msg.created = h.ch.now();
+        let suppressed_human =
+            h.ch.on_message(WS, &h.conn, human_msg)
+                .await
+                .unwrap()
+                .response
+                .unwrap();
+        assert_eq!(suppressed_human.act, crate::rules::Act::Record);
+        assert_eq!(suppressed_human.label, super::LABEL_REPLY_RECORD);
+        assert!(h.env.gateway.calls.lock().unwrap().is_empty());
+    }
+
+    /// Regression guard keeping inbound and backward-paging futures compact enough for
+    /// unoptimized debug builds executing on Tokio's 2 MiB multi-thread worker stacks (#1092).
+    #[test]
+    fn bot_notice_and_inbound_futures_stay_size_bounded() {
+        const MAX_PLAN_BYTES: usize = 512;
+        const MAX_RESPOND_FUTURE_BYTES: usize = 2 * 1024;
+        const MAX_RESPOND_UNMARKED_FUTURE_BYTES: usize = 12 * 1024;
+        const MAX_BOT_NOTICE_FUTURE_BYTES: usize = 8 * 1024;
+        const MAX_OLDER_HISTORY_FUTURE_BYTES: usize = 4 * 1024;
+
+        let h = BotRaceHarness::new();
+        let inbound = crate::inbound::Inbound {
+            message_id: "cm_1".into(),
+            space_id: "spc_1".into(),
+            duplicate: false,
+            blocked: false,
+            space_created: false,
+            decision_id: None,
+            sender_account_id: None,
+            sender_party_id: None,
+            sender_is_ours: false,
+            type_key: "im.dm".into(),
+            event: None,
+            next: crate::inbound::Next::Record(super::LABEL_BOT),
+            facts: None,
+            history: None,
+            from_owner: false,
+            response: None,
+        };
+        let viewer = steve_store::base::Viewer::bare(WS, ME);
+        let cursor = crate::history_paging::RemoteBeforeCursor {
+            before_ms: 1,
+            page_token: None,
+        };
+
+        let plan_bytes = std::mem::size_of::<crate::respond::Plan>();
+        let prompt_bytes = std::mem::size_of::<steve_types::DecisionPrompt>();
+        let respond_bytes = {
+            let fut = h.ch.respond(WS, &h.conn, &inbound);
+            std::mem::size_of_val(&fut)
+        };
+        let respond_unmarked_bytes = {
+            let fut = h.ch.respond_unmarked(WS, &h.conn, &inbound);
+            std::mem::size_of_val(&fut)
+        };
+        let bot_notice_bytes = {
+            let fut = h.ch.bot_notice(WS, &h.conn, &inbound);
+            std::mem::size_of_val(&fut)
+        };
+        let older_history_bytes = {
+            let fut =
+                crate::history_paging::older_history_fetch(&h.ch, &viewer, "spc_1", cursor, 50);
+            std::mem::size_of_val(&fut)
+        };
+
+        eprintln!(
+            "FUTURE_SIZES plan={} prompt={} respond={} respond_unmarked={} bot_notice={} older_history={}",
+            plan_bytes,
+            prompt_bytes,
+            respond_bytes,
+            respond_unmarked_bytes,
+            bot_notice_bytes,
+            older_history_bytes,
+        );
+
+        assert!(
+            plan_bytes <= MAX_PLAN_BYTES,
+            "Plan={plan_bytes} > {MAX_PLAN_BYTES}"
+        );
+        assert!(
+            respond_bytes <= MAX_RESPOND_FUTURE_BYTES,
+            "respond={respond_bytes} > {MAX_RESPOND_FUTURE_BYTES}"
+        );
+        assert!(
+            respond_unmarked_bytes <= MAX_RESPOND_UNMARKED_FUTURE_BYTES,
+            "respond_unmarked={respond_unmarked_bytes} > {MAX_RESPOND_UNMARKED_FUTURE_BYTES}"
+        );
+        assert!(
+            bot_notice_bytes <= MAX_BOT_NOTICE_FUTURE_BYTES,
+            "bot_notice={bot_notice_bytes} > {MAX_BOT_NOTICE_FUTURE_BYTES}"
+        );
+        assert!(
+            older_history_bytes <= MAX_OLDER_HISTORY_FUTURE_BYTES,
+            "older_history={older_history_bytes} > {MAX_OLDER_HISTORY_FUTURE_BYTES}"
+        );
+    }
 }

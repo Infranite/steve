@@ -103,9 +103,15 @@ impl CapturingThread {
 }
 
 impl Thread for CapturingThread {
-    fn say(&self, _ws: &str, turn: Turn) -> Result<String, String> {
+    fn say(
+        &self,
+        _ws: &str,
+        turn: Turn,
+    ) -> Result<steve_channels::conversations::SayReceipt, String> {
         self.turns.lock().unwrap().push(turn);
-        Ok(format!("m_turn_{}", self.turns.lock().unwrap().len()))
+        Ok(steve_channels::conversations::SayReceipt::accepted(
+            format!("m_turn_{}", self.turns.lock().unwrap().len()),
+        ))
     }
 }
 
@@ -197,7 +203,7 @@ fn seed_space_and_msg(
                     membership_verified_conn: None,
                     has_external: false,
                     disclosure: "internal",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("example"),
                     now: now_ms,
                 },
@@ -290,7 +296,7 @@ fn seed_private_dm_space_and_msg(
                     membership_verified_conn: Some(conn_id),
                     has_external: false,
                     disclosure: "private",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("example"),
                     now: now_ms,
                 },
@@ -314,6 +320,7 @@ fn seed_private_dm_space_and_msg(
                     bot_member_count: Some(1),
                     verified_conn: Some(conn_id),
                 },
+                steve_types::SpaceEventKind::Data,
                 now_ms,
             )?;
             let empty = serde_json::json!([]);
@@ -442,8 +449,18 @@ async fn b3_proactive_outbox_lease_recovery_atomic_claim_and_terminal_fallback()
             &NewItem {
                 title: "B3 Fallback Item".into(),
                 goal: "Test terminal fallback".into(),
+                bot_id: String::new(),
+                project_id: None,
+                kind: None,
                 phase: Some(ItemPhase::Active),
-                ..NewItem::default()
+                source: None,
+                parent: None,
+                tags: Vec::new(),
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -517,6 +534,7 @@ async fn b3_proactive_outbox_lease_recovery_atomic_claim_and_terminal_fallback()
             requested_by: "steve".to_owned(),
             source: None,
             wait: None,
+            card: None,
         })
         .unwrap();
     store
@@ -728,6 +746,7 @@ async fn b4_audience_completeness_fail_closed_and_store_web_s2_verified_clear() 
                     members_complete: false,
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 10,
             )
         })
@@ -892,6 +911,7 @@ async fn b4_audience_completeness_fail_closed_and_store_web_s2_verified_clear() 
                     members_complete: true,
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 50,
             )
         })
@@ -907,7 +927,9 @@ async fn b4_audience_completeness_fail_closed_and_store_web_s2_verified_clear() 
                 &space_prefs::Settings {
                     duty: "",
                     rules: Some(&rules_json),
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
+                    item_intake: None,
+                    item_intake_set_by: None,
                     collab: false,
                     memory_scope: "space",
                     disclosure: "internal",
@@ -1121,7 +1143,7 @@ async fn b5_unified_write_gates_block_forbidden_policy_auth_caps_blocks_and_spac
         "refused close must never leak final_markdown"
     );
 
-    // 3. DelegatedUser proxy gates: `ReplyAsYou::Off`, `Attention::Blocked`, and disabled
+    // 3. DelegatedUser proxy gates: `ParticipationMode::Off`, `Attention::Blocked`, and disabled
     //    `msg.send_as_user` MUST block `enforce_write_gate(DelegatedUserProxy)` & `thread_append`!
     let gate_cx = WriteGateCx {
         ws: WS,
@@ -1134,9 +1156,18 @@ async fn b5_unified_write_gates_block_forbidden_policy_auth_caps_blocks_and_spac
     // Initially allowed (FakeChannel::seed_connection enables msg.send_as_user).
     assert!(enforce_write_gate(WriteGatePath::ThreadAppend, store, &own_bound, &gate_cx).is_ok());
 
-    // ReplyAsYou::Off blocks proxy writes!
+    // ParticipationMode::Off blocks proxy writes!
     store
-        .write(|w| space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("off"), now + 11))
+        .write(|w| {
+            space_prefs::set_participation_mode(
+                w,
+                &own_space,
+                steve_types::ParticipationMode::Off,
+                true,
+                1,
+                now + 11,
+            )
+        })
         .unwrap();
     assert_eq!(
         enforce_write_gate(WriteGatePath::ThreadAppend, store, &own_bound, &gate_cx)
@@ -1145,7 +1176,16 @@ async fn b5_unified_write_gates_block_forbidden_policy_auth_caps_blocks_and_spac
         ChannelErrorCode::WriteForbidden
     );
     store
-        .write(|w| space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("draft"), now + 12))
+        .write(|w| {
+            space_prefs::set_participation_mode(
+                w,
+                &own_space,
+                steve_types::ParticipationMode::Active,
+                true,
+                2,
+                now + 12,
+            )
+        })
         .unwrap();
 
     // Attention::Blocked blocks writes!
@@ -2062,6 +2102,7 @@ async fn r2_b2_bot_live_streaming_requires_strict_private_audience_and_halts_on_
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -2097,6 +2138,7 @@ async fn r2_b2_bot_live_streaming_requires_strict_private_audience_and_halts_on_
                     bot_member_count: Some(1),
                     verified_conn: Some(&h.bot_con),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -2291,6 +2333,7 @@ async fn r2_b2_bot_live_streaming_requires_strict_private_audience_and_halts_on_
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 17,
             )
         })
@@ -2545,6 +2588,7 @@ async fn r2_s2_metadata_none_invalidates_and_disconnect_clears_unverified_intern
                     bot_member_count: Some(1),
                     verified_conn: Some(&h.bot_con),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -2608,6 +2652,7 @@ async fn r2_s2_metadata_none_invalidates_and_disconnect_clears_unverified_intern
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 20,
             )?;
             registration::clear_membership_verified_for_connection(w, &h.bot_con, now + 30)?;
@@ -2621,11 +2666,13 @@ async fn r2_s2_metadata_none_invalidates_and_disconnect_clears_unverified_intern
     assert_eq!(after_clear.external_boundary, ExternalBoundary::Unknown);
 }
 
-/// R2-S3 regression: `ReplyAsYou::Record`, `Attention::Quiet`, and `muted = true` block automated
+/// R2-S3 regression: `ParticipationMode::Record` and `Attention::Quiet` block automated
 /// writes (`ThreadAppend` / `ProactiveOutbox`) and `DelegatedUserProxy` writes while permitting
 /// explicit manual `SendIntent` (`MatchingHubMode`).
 #[tokio::test]
 async fn r2_s3_reply_as_you_record_attention_quiet_and_muted_write_gates() {
+    use steve_channels::outbound_v2::{WriteGateReason, enforce_write_gate_detailed};
+
     let h = setup_harness();
     let store = h.env.store();
     let now = h.ch.now();
@@ -2635,10 +2682,19 @@ async fn r2_s3_reply_as_you_record_attention_quiet_and_muted_write_gates() {
     let own_hello = own_fake.hello().await.unwrap();
     let own_bound = h.ch.drivers().register(&h.own_con, own_fake, own_hello);
 
-    // 1. ReplyAsYou::Record blocks ThreadAppend (automated) and DelegatedUserProxy SendIntent,
+    // 1. ParticipationMode::Record blocks ThreadAppend (automated) and DelegatedUserProxy SendIntent,
     //    but permits manual SendIntent (`MatchingHubMode`).
     store
-        .write(|w| space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("record"), now + 1))
+        .write(|w| {
+            space_prefs::set_participation_mode(
+                w,
+                &own_space,
+                steve_types::ParticipationMode::Record,
+                true,
+                1,
+                now + 1,
+            )
+        })
         .unwrap();
     let cx_proxy = WriteGateCx {
         ws: WS,
@@ -2649,16 +2705,16 @@ async fn r2_s3_reply_as_you_record_attention_quiet_and_muted_write_gates() {
         text: Some("hi"),
     };
     assert_eq!(
-        enforce_write_gate(WriteGatePath::ThreadAppend, store, &own_bound, &cx_proxy)
+        enforce_write_gate_detailed(WriteGatePath::ThreadAppend, store, &own_bound, &cx_proxy)
             .unwrap_err()
-            .code,
-        ChannelErrorCode::WriteForbidden
+            .reason,
+        WriteGateReason::SpaceRecordOnly
     );
     assert_eq!(
-        enforce_write_gate(WriteGatePath::SendIntent, store, &own_bound, &cx_proxy)
+        enforce_write_gate_detailed(WriteGatePath::SendIntent, store, &own_bound, &cx_proxy)
             .unwrap_err()
-            .code,
-        ChannelErrorCode::WriteForbidden
+            .reason,
+        WriteGateReason::SpaceRecordOnly
     );
     let cx_manual = WriteGateCx {
         requirement: WriteGateRequirement::MatchingHubMode,
@@ -2672,13 +2728,20 @@ async fn r2_s3_reply_as_you_record_attention_quiet_and_muted_write_gates() {
     );
     assert!(
         enforce_write_gate(WriteGatePath::SendIntent, store, &own_bound, &cx_manual).is_ok(),
-        "manual user SendIntent must still work under ReplyAsYou::Record"
+        "manual user SendIntent must still work under ParticipationMode::Record"
     );
 
     // 2. Attention::Quiet blocks automated writes (`ThreadAppend`) while permitting manual `SendIntent`.
     store
         .write(|w| {
-            space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("draft"), now + 3)?;
+            space_prefs::set_participation_mode(
+                w,
+                &own_space,
+                steve_types::ParticipationMode::Active,
+                true,
+                2,
+                now + 3,
+            )?;
             space_prefs::set(w, WS, &own_space, Preference::Attention("quiet"), now + 4)
         })
         .unwrap();
@@ -2691,30 +2754,6 @@ async fn r2_s3_reply_as_you_record_attention_quiet_and_muted_write_gates() {
     assert!(
         enforce_write_gate(WriteGatePath::SendIntent, store, &own_bound, &cx_manual).is_ok(),
         "manual SendIntent must still work under Attention::Quiet"
-    );
-
-    // 3. `muted = true` blocks automated writes while permitting manual `SendIntent`.
-    store
-        .write(|w| {
-            space_prefs::set(
-                w,
-                WS,
-                &own_space,
-                Preference::Attention("realtime"),
-                now + 5,
-            )?;
-            space_prefs::set_flags(w, &own_space, true, true, 1, now + 5)
-        })
-        .unwrap();
-    assert_eq!(
-        enforce_write_gate(WriteGatePath::ThreadAppend, store, &own_bound, &cx_proxy)
-            .unwrap_err()
-            .code,
-        ChannelErrorCode::WriteForbidden
-    );
-    assert!(
-        enforce_write_gate(WriteGatePath::SendIntent, store, &own_bound, &cx_manual).is_ok(),
-        "manual SendIntent must still work when space is muted"
     );
 }
 
@@ -2764,14 +2803,18 @@ async fn owner_command_in_unverified_v2_dm_enables_research_and_scopes_calendar_
         turns: Mutex<Vec<(String, Turn)>>,
     }
     impl Thread for StoreRecordingThread {
-        fn say(&self, ws: &str, turn: Turn) -> Result<String, String> {
+        fn say(
+            &self,
+            ws: &str,
+            turn: Turn,
+        ) -> Result<steve_channels::conversations::SayReceipt, String> {
             let id = self
                 .store
                 .messages()
                 .add(ws, "me", &turn.text, None, &turn.meta, &turn.space)
                 .map_err(|e| e.to_string())?;
             self.turns.lock().unwrap().push((id.clone(), turn));
-            Ok(id)
+            Ok(steve_channels::conversations::SayReceipt::accepted(id))
         }
     }
     let thread = Arc::new(StoreRecordingThread {
@@ -3778,7 +3821,7 @@ async fn command_turn_audience_classification_and_tier_c_audit_follow_disclosure
                         membership_verified_conn: verified_conn,
                         has_external: false,
                         disclosure: "internal",
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
                         platform: Some("fake"),
                         now,
                     },
@@ -3798,7 +3841,7 @@ async fn command_turn_audience_classification_and_tier_c_audit_follow_disclosure
                     bot_member_count,
                     verified_conn,
                 };
-                space_v2::update_meta(w, WS, &sp, &update, now)?;
+                space_v2::update_meta(w, WS, &sp, &update, steve_types::SpaceEventKind::Data, now)?;
                 Ok(sp)
             })
             .unwrap();
@@ -3968,14 +4011,14 @@ async fn command_im_history_e2e_pages_1050_remote_messages_backfill_and_forwards
             &self,
             ws: &str,
             turn: steve_channels::conversations::Turn,
-        ) -> Result<String, String> {
+        ) -> Result<steve_channels::conversations::SayReceipt, String> {
             let id = self
                 .store
                 .messages()
                 .add(ws, "me", &turn.text, None, &turn.meta, &turn.space)
                 .map_err(|e| e.to_string())?;
             self.turns.lock().unwrap().push(id.clone());
-            Ok(id)
+            Ok(steve_channels::conversations::SayReceipt::accepted(id))
         }
     }
 
@@ -4610,7 +4653,7 @@ async fn enforce_write_gate_detailed_records_reasons_logs_metrics_and_owner_comm
                     membership_verified_conn: None,
                     has_external: false,
                     disclosure: "internal",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("example"),
                     now: now + 1,
                 },
@@ -4631,11 +4674,18 @@ async fn enforce_write_gate_detailed_records_reasons_logs_metrics_and_owner_comm
 
     tracing::subscriber::with_default(subscriber, || {
         metrics::with_local_recorder(&recorder, || {
-            // 1. ReplyAsYou::Off blocks MatchingHubMode, DelegatedUserProxy, and ThreadAppend,
+            // 1. ParticipationMode::Off blocks MatchingHubMode, DelegatedUserProxy, and ThreadAppend,
             //    while permitting SendIntent + OwnerCommand.
             store
                 .write(|w| {
-                    space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("off"), now + 2)
+                    space_prefs::set_participation_mode(
+                        w,
+                        &own_space,
+                        steve_types::ParticipationMode::Off,
+                        true,
+                        1,
+                        now + 2,
+                    )
                 })
                 .unwrap();
 
@@ -4667,20 +4717,11 @@ async fn enforce_write_gate_detailed_records_reasons_logs_metrics_and_owner_comm
                     },
                 )
                 .unwrap_err();
-                assert_eq!(err.reason, WriteGateReason::ReplyAsYouOff);
-                assert!(
-                    err.user_message()
-                        .contains("[hub_write_gate reply_as_you_off]")
-                );
+                assert_eq!(err.reason, WriteGateReason::SpaceOff);
+                assert!(err.user_message().contains("[hub_write_gate space_off]"));
             }
-            assert_eq!(
-                local_metric_count(&counts, "send_intent", "reply_as_you_off"),
-                2
-            );
-            assert_eq!(
-                local_metric_count(&counts, "thread_append", "reply_as_you_off"),
-                1
-            );
+            assert_eq!(local_metric_count(&counts, "send_intent", "space_off"), 2);
+            assert_eq!(local_metric_count(&counts, "thread_append", "space_off"), 1);
 
             let ok_hello = enforce_write_gate_detailed(
                 WriteGatePath::SendIntent,
@@ -4695,7 +4736,7 @@ async fn enforce_write_gate_detailed_records_reasons_logs_metrics_and_owner_comm
                     text: Some("owner /a reply"),
                 },
             )
-            .expect("OwnerCommand allowed when reply_as_you=off");
+            .expect("OwnerCommand allowed when participation_mode=off");
             assert_eq!(ok_hello.auth_state, AuthState::Ready);
             assert_eq!(local_metric_count(&counts, "send_intent", "allowed"), 1);
 
@@ -4740,7 +4781,14 @@ async fn enforce_write_gate_detailed_records_reasons_logs_metrics_and_owner_comm
                         Preference::Attention("realtime"),
                         now + 7,
                     )?;
-                    space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("draft"), now + 7)
+                    space_prefs::set_participation_mode(
+                        w,
+                        &own_space,
+                        steve_types::ParticipationMode::Active,
+                        true,
+                        2,
+                        now + 7,
+                    )
                 })
                 .unwrap();
 
@@ -4967,7 +5015,7 @@ async fn enforce_write_gate_detailed_records_reasons_logs_metrics_and_owner_comm
         .filter_map(|(r, _)| r.clone())
         .collect();
     for expected in [
-        "reply_as_you_off",
+        "space_off",
         "space_attention_blocked",
         "write_blocked",
         "disclosure_blocked",

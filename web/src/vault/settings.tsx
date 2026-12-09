@@ -17,6 +17,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { Chevron, Empty, FieldRow, Loading, Notice, Panel, Row, Section, Tile, go } from "@/ui"
+import { ScopeHint } from "@/settings-shell"
 import { isWorkspaceOwner, tm, useShellStore } from "@/store"
 import { keyStoreState, vaultApi, type RVaultStatus } from "@/api/vault"
 import { useBusy } from "@/accounts/load"
@@ -49,7 +50,7 @@ export function PasskeysSection() {
         (e: Error) => ({ status, keys: [] as Awaited<ReturnType<typeof vaultApi.passkeys>>, error: e.message }),
       )
     },
-    { events: ["vault"] },
+    { events: ["vault_config"] },
   )
   const [, act] = useBusy()
   const [rm, setRm] = useState<{ id: string; name: string } | null>(null)
@@ -217,7 +218,15 @@ export function VaultMasterKeySections({ status: s, onReload }: { status: RVault
             </Button>
           </FieldRow>
         ) : (
-          <Row title={t("vault:settings.recover")} sub={t("vault:settings.ownerOnly")} data-vault-recover-owner-only />
+          <Row
+            title={t("vault:settings.recover")}
+            sub={<ScopeHint kind="owner">{t("vault:settings.ownerOnly")}</ScopeHint>}
+            data-vault-recover-owner-only
+          >
+            <Button size="sm" variant="outline" disabled title={t("vault:settings.ownerOnly")} data-recover>
+              {t("vault:settings.recover")}
+            </Button>
+          </Row>
         )}
       </Panel>
     </Section>
@@ -258,19 +267,25 @@ export function VaultMasterKeySections({ status: s, onReload }: { status: RVault
           <Row
             icon={<Tile I={LockKeyholeIcon} />}
             title={s.keystore?.label ?? t("vault:settings.macKeychain")}
-            sub={s.rotating ? t("vault:settings.rotating") : t("vault:settings.keySub", { v: s.kek_version })}
+            sub={
+              <span className="flex flex-col gap-1">
+                <span>{s.rotating ? t("vault:settings.rotating") : t("vault:settings.keySub", { v: s.kek_version })}</span>
+                {!wsOwner && <ScopeHint kind="owner" data-vault-rotate-owner-only>{t("vault:settings.ownerOnly")}</ScopeHint>}
+              </span>
+            }
             data-keystore={s.keystore?.kind ?? "keychain"}
             data-keychain-state={s.keychain}
           >
-            {wsOwner ? (
-              <Button size="sm" variant="outline" disabled={busy || s.rotating || bad} onClick={() => setAsk(true)} data-rotate>
-                {t("vault:settings.rotate")}
-              </Button>
-            ) : (
-              <span className="type-footnote text-muted-foreground" data-vault-rotate-owner-only>
-                {t("vault:settings.ownerOnly")}
-              </span>
-            )}
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!wsOwner || busy || s.rotating || bad}
+              onClick={wsOwner ? () => setAsk(true) : undefined}
+              title={!wsOwner ? t("vault:settings.ownerOnly") : undefined}
+              data-rotate
+            >
+              {t("vault:settings.rotate")}
+            </Button>
           </Row>
         </Panel>
       </Section>
@@ -280,7 +295,7 @@ export function VaultMasterKeySections({ status: s, onReload }: { status: RVault
 }
 
 export function VaultSettingsPane() {
-  const L = useHubQuery(["vault", "settings"], () => vaultApi.status(), { events: ["vault"] })
+  const L = useHubQuery(["vault", "settings"], () => vaultApi.status(), { events: ["vault_config"] })
   if (L.loading) return <Loading />
   if (L.error || !L.data) return <Empty title={L.error?.message ?? ""} />
   if (!L.data.initialized) {

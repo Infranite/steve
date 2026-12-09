@@ -16,6 +16,8 @@ import * as runtimeStatus from "../src/runtime-status.ts"
 import * as itemState from "../src/item-state.ts"
 
 import * as chatProgress from "../src/thread/chat-progress.ts"
+import * as settingsAccess from "../src/settings-access.ts"
+import * as settingsSchema from "../src/gen/settings-schema.ts"
 import * as tbl from "../src/data/table.ts"
 import * as streamCursor from "../src/stream-cursor.ts"
 
@@ -82,23 +84,25 @@ function fakeSync(snapshot) {
     onViews: (f) => t.subscribeAll(f),
     openDecisions: open,
     resetViews: () => { t.reset(); qc.clear(); scope++ },
-    settle: async (answer) => answer, settled: () => [], viewsCursor: () => cursor,
+    settle: async (answer) => answer, settled: () => snapshot.settled ?? [], viewsCursor: () => cursor,
   }
 }
 
 const compile = (file) => ts.transpileModule(readFileSync(new URL("../src/" + file, import.meta.url), "utf8"),
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2023 } }).outputText
 const code = compile("store.ts")
+const notifyCursorCode = compile("notify-cursor.ts")
 const channelLiveCode = compile("channels/live-state.ts")
 const liveCode = compile("data/live.ts")
 const transcriptCode = compile("data/transcript.ts")
+const steveToolDisplayCode = compile("data/steve-tool-display.ts")
 const transcriptModelCode = compile("data/transcript-model.ts")
 const page = (events = [], next = null) => ({ events, next })
 const chunk = (seq, text = "ABC"[seq - 1]) => ({ seq, ts: seq, kind: "text", data: { role: "assistant", text } })
 const flush = async () => { for (let i = 0; i < 40; i++) await Promise.resolve() }
 const defer = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b }); return { promise, resolve, reject } }
 const session = (id) => ({ id, no: 1, item_id: null, status: "running", created: 1, updated: 2, queued: 0, harness: "codex" })
-function harness(local = { getItem: () => "1" }) {
+function harness(local = { getItem: () => "1" }, doc = { querySelector: () => null }) {
   const state = { workspace: { id: "ws", item_prefix: "ST" }, workspaces: [], bots: [], allBots: [], projects: [], tags: [], settings: {}, devices: [], runtimes: [] }
   let onEvent, onOpen, cursorFn, opens = 0, closes = 0
   const timers = [], cues = [], notices = [], pageWs = [], looks = []
@@ -107,10 +111,12 @@ function harness(local = { getItem: () => "1" }) {
   const env = {
     require: (id) => {
       if (id === "@/thread/chat-progress") return chatProgress
+      if (id === "@/settings-access") return settingsAccess
       if (id === "@/channels/live-state" || id === "./channels/live-state") return channelLive
       if (id === "./api" || id === "../api") return { api, setPageWorkspace: (ws) => { pageWs.push(ws) }, stream: (event, open, cursor) => { onEvent = event; onOpen = open; cursorFn = cursor; opens++; return () => { closes++ } }, Unauthenticated: class extends Error {} }
       if (id === "./data/live") return chat
       if (id === "./data/transcript") return transcript
+      if (id === "./steve-tool-display" || id === "./data/steve-tool-display") return steveToolDisplay
       if (id === "./data/transcript-model" || id === "./transcript-model") return model
       if (id === "./data/sync" || id === "./sync") return views
       if (id === "./stream-cursor") return streamCursor
@@ -124,19 +130,21 @@ function harness(local = { getItem: () => "1" }) {
       if (id === "./composer-draft") return composerDraft
       if (id === "./runtime-status") return runtimeStatus
       if (id === "./item-state") return itemState
-      if (id === "./lib/motion") return { applyLook: (x) => looks.push({ reduceMotion: x.reduceMotion }) }
+      if (id === "./notify-cursor") return notifyCursor
       if (id === "./bus") return { cue: (x) => cues.push(x) }
       if (id === "./components/ui/toaster" || id === "../components/ui/toaster") return { toast: (x) => notices.push(x) }
+      if (id === "./gen/settings-schema" || id === "@/gen/settings-schema") return settingsSchema
       if (id === "@tanstack/react-query") return { isCancelledError }
       if (id === "react") return { useSyncExternalStore: (subscribe, read) => ({ subscribe, read }), useCallback: (fn) => fn, useRef: (v) => ({ current: v }) }
       throw new Error(id)
-    }, window: {}, document: { querySelector: () => null }, localStorage: local, location: {},
+    }, window: {}, document: doc, localStorage: local, location: {},
     setTimeout: (f, ms) => { const timer = { f, ms }; timers.push(timer); return timer }, clearTimeout: (timer) => { if (timer) timer.cancelled = true },
     requestAnimationFrame: (f) => { timers.push({ f, ms: 0 }); return 1 }, crypto: { randomUUID: () => "client-1" },
     AbortController, AbortSignal,
   }
   const load = (code) => { const exports = {}; runInNewContext(code, { ...env, exports }); return exports }
-  const model = load(transcriptModelCode), transcript = load(transcriptCode), channelLive = load(channelLiveCode), chat = load(liveCode), exports = load(code)
+  const steveToolDisplay = load(steveToolDisplayCode)
+  const model = load(transcriptModelCode), transcript = load(transcriptCode), notifyCursor = load(notifyCursorCode), channelLive = load(channelLiveCode), chat = load(liveCode), exports = load(code)
   const open = async (id) => { const release = transcript.observeTranscript(id); await flush(); return release }
   const tuples = (id) => transcript.getTranscript(id)?.turns.flatMap((turn) => turn.ev) ?? []
   return { patch: (kind, view) => views.applyPatch({ rev: ++snapshot.rev, ops: [{ type: kind, op: "upsert", id: view.id, view }] }), store: exports, chat, transcript, open, tuples, api, state, snapshot, cues, notices, pageWs, looks, event: (e) => onEvent(e), reconnect: (resumed) => onOpen(resumed), streamCursor: () => cursorFn?.(), opens: () => opens, closes: () => closes, cursorFn: () => cursorFn, tick: async (ms) => {
@@ -296,14 +304,18 @@ test("waiting patches update Node reasons without refreshing state or rebuilding
   assert.equal(h.transcript.getTranscript("a"), events)
 })
 
-test("each state refresh applies the Hub's reduced-motion setting to the page", async () => {
-  const h = harness(), s = h.store
+test("shell refresh does not write device-local reduced-motion storage from Hub settings", async () => {
+  const writes = []
+  const h = harness({
+    getItem: () => "1",
+    setItem: (k, v) => writes.push([k, v]),
+  })
+  const s = h.store
   h.state.settings = { reduceMotion: "开" }
   s.start(); await flush()
-  assert.deepEqual(h.looks.at(-1), { reduceMotion: "开" })
   h.state.settings = { reduceMotion: "关" }
   await s.refresh()
-  assert.deepEqual(h.looks.at(-1), { reduceMotion: "关" })
+  assert.deepEqual(writes, [])
 })
 
 const chatMessage = (id, author, origin) => ({ id, author, text: id, created: 1, item_id: null, meta: origin ? { origin } : {} })
@@ -622,7 +634,7 @@ test("acceptance modes round-trip through their Hub keys in en", async () => {
   await i18n.default.changeLanguage("en")
   try {
     const h = harness(), s = h.store, sent = []
-    h.snapshot.item = [{ id: "ST-1", title: "x", state: { kind: "active" }, cycle: 1, revision: 0, delivery: [], accept_mode: "auto", deps: [], source: [], tags: [], plan: [], sessionIds: [], timeline: [], created: 1, updated: 2 }]
+    h.snapshot.item = [{ id: "ST-1", title: "x", state: { kind: "active" }, cycle: 1, revision: 0, delivery: [], accept_mode: "auto", deps: [], source: "manual", tags: [], plan: [], sessionIds: [], timeline: [], created: 1, updated: 2 }]
     h.api.patchItem = async (id, p) => { sent.push([id, p]); return {} }
     s.start(); await flush()
     const i = s.getItem("ST-1")
@@ -639,11 +651,12 @@ test("an approved release that was not released says so by its outcome in en, no
   const s = harness().store
   await i18n.default.changeLanguage("en")
   try {
-    const d = (result) => ({ id: "d1", kind: "approve", subject_type: "release", status: "resolved", result: { approved: true, ...result } })
-    const not = s.relOf(d({ outcome: "not_released" }))
+    const d = (release_status) => ({ id: "d1", kind: "approve", subject_type: "release", status: "resolved", release_status })
+    const not = s.relOf(d({ decision_id: "d1", outcome: "not_released" }))
     assert.equal(not.tone, "fail"); assert.equal(not.outcome, "not_released"); assert.doesNotMatch(not.text, /[一-鿿]/)
-    assert.equal(s.relOf(d({ outcome: "not_released", reason: "no changes" })).outcome, "not_released")
-    assert.equal(s.relOf(d({ outcome: "failed" })).outcome, "failed")
+    assert.equal(s.relOf(d({ decision_id: "d1", outcome: "not_released", reason: "no changes" })).outcome, "not_released")
+    assert.equal(s.relOf(d({ decision_id: "d1", outcome: "failed" })).outcome, "failed")
+    assert.equal(s.relOf({ id: "d_raw", kind: "approve", subject_type: "release", status: "resolved", result: { approved: true, outcome: "released", kind: "hub" } }), undefined)
   } finally { await i18n.default.changeLanguage("zh-CN") }
 })
 
@@ -751,7 +764,7 @@ test("defaultHarness, permModes, defaultPermMode and makeBot adapt across hetero
 test("decision patches change the cards and their item without reading /api/shell again", async () => {
   const h = harness(), s = h.store
   let reads = 0; const read = h.api.shell; h.api.shell = async () => { reads++; return read() }
-  h.snapshot.item = [{ id: "ST-1", no: 1, title: "x", state: { kind: "active" }, cycle: 1, revision: 0, delivery: [], plan: [], sessionIds: [], tags: [], deps: [], source: ["你", "web"], created: 1, updated: 1, goal: "g" }]
+  h.snapshot.item = [{ id: "ST-1", no: 1, title: "x", state: { kind: "active" }, cycle: 1, revision: 0, delivery: [], plan: [], sessionIds: [], tags: [], deps: [], source: "manual", created: 1, updated: 1, goal: "g" }]
   h.snapshot.decision = [{ id: "d1", ws: "ws", kind: "ask", item_id: "ST-1", session_id: null, subject_type: "item", subject_id: "ST-1", question: { kind: "raw", text: "ok?" }, draft: "", options: [], status: "open", created: 1, tier: "decide" }]
   s.start(); await flush()
   assert.deepEqual(Array.from(s.pendingCards(), (c) => c.w.decision), ["d1"])
@@ -897,7 +910,7 @@ test("itemOf hides internal deferred_start and deferred_supplement timeline rows
     delivery: [],
     accept_mode: "auto",
     deps: [],
-    source: [],
+    source: "manual",
     tags: [],
     plan: [],
     sessionIds: [],
@@ -906,7 +919,7 @@ test("itemOf hides internal deferred_start and deferred_supplement timeline rows
     updated: 5,
   }
   const detail = {
-    source: ["web", "web"],
+    source: ["web", "manual"],
     goalsList: [{ text: "goal" }],
     plan: [],
     planRounds: [],
@@ -947,7 +960,7 @@ test("itemOf maps untrusted goal trust provenance and saveGoal preserves untrust
     delivery: [],
     accept_mode: "auto",
     deps: [],
-    source: [],
+    source: "sig",
     tags: [],
     plan: [],
     sessionIds: [],
@@ -1013,4 +1026,278 @@ test("itemOf maps untrusted goal trust provenance and saveGoal preserves untrust
     { id: "ST-77", text: "只重跑 rust-test", preserveUntrusted: true },
     { id: "ST-78", text: "改成 Python 脚本", preserveUntrusted: undefined },
   ])
+})
+
+test("chatSend surfaces duplicateInFlight toast and focuses live steps only when api.say reports in_flight: true", async () => {
+  const scrolled = []
+  const doc = {
+    querySelector: (sel) => (sel === "[data-live-steps]" ? { scrollIntoView: (opts) => scrolled.push(opts) } : null),
+  }
+  const h = harness(undefined, doc), s = h.store
+  h.api.say = async () => ({ ok: true, message_id: "m_1", duplicate: true, in_flight: true })
+  assert.equal(await s.chatSend("在途重发测试"), true)
+  await h.tick(10)
+  assert.deepEqual(h.notices, ["上一条相同消息仍在处理中"])
+  assert.equal(scrolled.length, 1, "in_flight duplicate should scroll live steps into view")
+
+  const h2 = harness(undefined, doc), s2 = h2.store
+  h2.api.say = async () => ({ ok: true, message_id: "m_2", duplicate: true, in_flight: false })
+  assert.equal(await s2.chatSend("同 key 重试"), true)
+  await h2.tick(10)
+  assert.deepEqual(h2.notices, [])
+  assert.equal(scrolled.length, 1, "same-client_id replay must not show in-flight duplicate toast or scroll")
+
+  const h3 = harness(undefined, doc), s3 = h3.store
+  h3.api.say = async () => ({ ok: true })
+  assert.equal(await s3.chatSend("正常发送"), true)
+  await h3.tick(10)
+  assert.deepEqual(h3.notices, [])
+  assert.equal(scrolled.length, 1)
+})
+
+test("member-scoped settings proposals lock apply/undo to the drafter and derive keys from schema", () => {
+  const h = harness()
+  const s = h.store
+  const schemaMemberKeys = new Set(
+    Object.values(settingsSchema.WORKSPACE_SETTINGS_SCHEMA)
+      .flat()
+      .filter((spec) => spec.scope === "member")
+      .map((spec) => spec.key),
+  )
+  assert.deepEqual([...s.MEMBER_SCOPED_SETTINGS], [...schemaMemberKeys])
+
+  s.st.me = { user_id: "usr_owner", name: "Owner", login: "owner", role: "member" }
+  s.st.workspace = { id: "ws_1", name: "Default", description: "", item_prefix: "ST", sort: 0, created: 0, role: "owner" }
+  s.st.workspaces = [s.st.workspace]
+  s.st.owner = false
+
+  const bobAwayDraft = { target: { kind: "settings", id: "general" }, patch: { awayH: "2" }, created_by: "usr_bob" }
+  const ownerAwayDraft = { targetRef: { kind: "settings", id: "general" }, patch: { awayH: "8" }, createdBy: "usr_owner" }
+  const quietDraft = { target: { kind: "settings", id: "notify" }, patch: { quiet: "22:00 – 09:00" }, created_by: "usr_bob" }
+  const depsAfterDraft = { target: { kind: "settings", id: "items" }, patch: { depsAfter: "提醒我开始" }, created_by: "usr_bob" }
+
+  assert.equal(s.proposalMemberSettingLocked(bobAwayDraft), true)
+  assert.equal(s.proposalMemberSettingLocked(ownerAwayDraft), false)
+  assert.equal(s.proposalMemberSettingLocked(quietDraft), false)
+  assert.equal(s.proposalMemberSettingLocked(depsAfterDraft), false)
+  assert.equal("WORKSPACE_OWNER_SETTINGS" in s, false, "removed WORKSPACE_OWNER_SETTINGS alias stays absent")
+  for (const spec of Object.values(settingsSchema.WORKSPACE_SETTINGS_SCHEMA).flat()) {
+    assert.equal(
+      s.touchesWorkspaceOwnerSetting({ [spec.key]: spec.def }),
+      spec.editor === "workspace_owner",
+      `touchesWorkspaceOwnerSetting(${spec.key}) matches schema editor`,
+    )
+  }
+  assert.equal(s.touchesWorkspaceOwnerSetting({ unknownKey: "x" }), false)
+  assert.equal(s.proposalMemberSettingLocked(depsAfterDraft), false)
+
+  for (const creator of ["", "  ", "me", "steve", "Steve"]) {
+    assert.equal(
+      s.proposalMemberSettingLocked({ target: { kind: "settings", id: "general" }, patch: { awayH: "2" }, createdBy: creator }),
+      true,
+      `creator ${JSON.stringify(creator)} must stay locked`,
+    )
+  }
+})
+
+test("Item classifications (waits, projNext, release_status, queued, source) read Hub view fields directly", async () => {
+  const h = harness()
+  const s = h.store
+  const active = { kind: "active" }
+  h.snapshot.item = [
+    {
+      id: "ST-WAIT",
+      title: "Waiting item",
+      state: active,
+      cycle: 1,
+      revision: 1,
+      delivery: [],
+      source: "sig",
+      waits: ["decision", "queued"],
+      project_pending_next_session: true,
+      release_status: { decision_id: "dec_rel_old", outcome: "released", target_kind: "hub+web", version: "0.9.1" },
+    },
+    {
+      id: "ST-NOWAIT",
+      title: "Active without waits",
+      state: active,
+      cycle: 1,
+      revision: 1,
+      delivery: [],
+      source: "mcp",
+      waits: [],
+    },
+  ]
+  // Even with an open decision present locally, ST-NOWAIT stays "run" unless Hub waits includes "decision";
+  // and even with empty settled() and no det, ST-WAIT gets projNext=true & rel from ItemView.
+  h.snapshot.decision = [
+    { id: "dec_open", ws: "ws", kind: "ask", item_id: "ST-NOWAIT", session_id: null, subject_type: "item", subject_id: "ST-NOWAIT", question: { kind: "raw", text: "?" }, draft: "", options: [], status: "open", created: 1, tier: "decide" },
+  ]
+  h.snapshot.session = [{ ...session("ses_1"), item_id: "ST-NOWAIT", status: "idle", queued: 0 }]
+  s.start()
+  await flush()
+
+  const waitItem = s.getItem("ST-WAIT")
+  assert.equal(waitItem.st, "wait")
+  assert.equal(waitItem.awaitingDecision, true)
+  assert.equal(waitItem.hasQueued, true)
+  assert.equal(waitItem.projNext, true)
+  assert.equal(waitItem.source, "sig")
+  assert.equal(waitItem.rel?.outcome, "released")
+  assert.equal(waitItem.rel?.key, "dec_rel_old")
+
+  const noWaitItem = s.getItem("ST-NOWAIT")
+  assert.equal(noWaitItem.st, "run")
+  assert.equal(noWaitItem.awaitingDecision, false)
+  assert.equal(noWaitItem.hasQueued, false)
+  assert.equal(noWaitItem.projNext, false, "unloaded det must never falsely imply projNext")
+  assert.equal(noWaitItem.source, "mcp")
+  assert.equal(noWaitItem.rel, undefined)
+})
+
+test("msgOf preserves route error metadata for one-click retry", () => {
+  const h = harness(), s = h.store
+  const msg = s.msgOf({
+    id: "m_err",
+    author: "steve",
+    text: "（消息判断失败）",
+    item_id: null,
+    created: 1000,
+    meta: {
+      origin: "m_user",
+      error: true,
+      error_code: "route_needs_tools",
+      system: true,
+    },
+  })
+  assert.equal(msg.error, true)
+  assert.equal(msg.errorCode, "route_needs_tools")
+  assert.equal(msg.origin, "m_user")
+})
+
+test("done() labels approved plugin_install and gh_pr_merge choice_result decisions as approve, not deny", async () => {
+  const h = harness()
+  const s = h.store
+  const approveLabel = i18n.default.t("core:choice.approve")
+  const denyLabel = i18n.default.t("core:choice.deny")
+  assert.notEqual(approveLabel, denyLabel)
+  h.snapshot.settled = [
+    {
+      id: "dec_pi_yes",
+      ws: "ws",
+      kind: "approve",
+      item_id: "ST-1",
+      session_id: null,
+      subject_type: "plugin_install",
+      subject_id: "store/echo",
+      question: { kind: "key", template: { code: "install_plugin", store: "store", plugin: "echo", version: "0.2.0" } },
+      draft: '{"store":"store","plugin":"echo","version":"0.2.0"}',
+      options: ["yes", "no"],
+      result: { choice: "yes" },
+      status: "resolved",
+      created: 1,
+      resolved: 2,
+      revision: 2,
+      tier: "decide",
+    },
+    {
+      id: "dec_pi_no",
+      ws: "ws",
+      kind: "approve",
+      item_id: "ST-1",
+      session_id: null,
+      subject_type: "plugin_install",
+      subject_id: "store/echo",
+      question: { kind: "key", template: { code: "install_plugin", store: "store", plugin: "echo", version: "0.2.0" } },
+      draft: '{"store":"store","plugin":"echo","version":"0.2.0"}',
+      options: ["yes", "no"],
+      result: { choice: "no" },
+      status: "resolved",
+      created: 1,
+      resolved: 3,
+      revision: 2,
+      tier: "decide",
+    },
+    {
+      id: "dec_merge_yes",
+      ws: "ws",
+      kind: "approve",
+      item_id: "ST-1",
+      session_id: null,
+      subject_type: "gh_pr_merge",
+      subject_id: "ghp_1",
+      question: { kind: "key", template: { code: "merge_pull_request", number: 7, repo: "example/plugin" } },
+      draft: "abc1234",
+      options: ["yes", "no"],
+      result: { choice: "yes", sha: "abc1234" },
+      status: "resolved",
+      created: 1,
+      resolved: 4,
+      revision: 2,
+      tier: "decide",
+    },
+    {
+      id: "dec_merge_no",
+      ws: "ws",
+      kind: "approve",
+      item_id: "ST-1",
+      session_id: null,
+      subject_type: "gh_pr_merge",
+      subject_id: "ghp_1",
+      question: { kind: "key", template: { code: "merge_pull_request", number: 7, repo: "example/plugin" } },
+      draft: "abc1234",
+      options: ["yes", "no"],
+      result: { choice: "no", sha: "abc1234" },
+      status: "resolved",
+      created: 1,
+      resolved: 5,
+      revision: 2,
+      tier: "decide",
+    },
+    {
+      id: "dec_action_approved",
+      ws: "ws",
+      kind: "approve",
+      item_id: "ST-1",
+      session_id: null,
+      subject_type: "action",
+      subject_id: "ST-1",
+      question: { kind: "raw", text: "Run?" },
+      draft: "",
+      options: ["yes", "no"],
+      result: { approved: true },
+      status: "resolved",
+      created: 1,
+      resolved: 6,
+      revision: 2,
+      tier: "decide",
+    },
+    {
+      id: "dec_action_denied",
+      ws: "ws",
+      kind: "approve",
+      item_id: "ST-1",
+      session_id: null,
+      subject_type: "action",
+      subject_id: "ST-1",
+      question: { kind: "raw", text: "Run?" },
+      draft: "",
+      options: ["yes", "no"],
+      result: { approved: false, choice: "yes" },
+      status: "resolved",
+      created: 1,
+      resolved: 7,
+      revision: 2,
+      tier: "decide",
+    },
+  ]
+  const byId = Object.fromEntries(s.done().map((d) => [d.decision, d.choice]))
+  assert.equal(byId.dec_pi_yes, approveLabel)
+  assert.equal(byId.dec_pi_no, denyLabel)
+  assert.equal(byId.dec_merge_yes, approveLabel)
+  assert.equal(byId.dec_merge_no, denyLabel)
+  assert.equal(byId.dec_action_approved, approveLabel)
+  assert.equal(byId.dec_action_denied, denyLabel)
+  assert.ok(s.STEVE_TOOL.steve_github_merge_pr && s.STEVE_TOOL.steve_github_merge_pr !== "steve_github_merge_pr")
+  assert.ok(s.STEVE_TOOL.steve_plugin_install && s.STEVE_TOOL.steve_plugin_install !== "steve_plugin_install")
 })

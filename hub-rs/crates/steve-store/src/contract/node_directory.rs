@@ -74,14 +74,15 @@ pub fn rotate_key(
     if registered_key(w, new, None)? {
         return Ok(false);
     }
-    Ok(w.exec(
+    let swapped = w.exec(
         Query::update()
             .table("nodes")
             .value("pubkey", new.to_vec())
             .value("fingerprint", fingerprint)
             .and_where(connectable(node))
             .and_where(Expr::col("pubkey").eq(old.to_vec())),
-    )? == 1)
+    )? == 1;
+    Ok(swapped)
 }
 
 /// How a link arrived, before any ordinary restart metadata is written.
@@ -300,7 +301,7 @@ fn workspace_access(ws: &str) -> (Expr, Expr) {
     };
     let owner = member()
         .and_where(Expr::col(("m", "user_id")).eq(Expr::col(("n", "owner"))))
-        .and_where(Expr::col(("m", "role")).eq("owner"))
+        .and_where(Expr::col(("m", "role")).eq(crate::WORKSPACE_OWNER_ROLE))
         .take();
     let shared = member()
         .and_where(Expr::col(("m", "user_id")).ne(Expr::col(("n", "owner"))))

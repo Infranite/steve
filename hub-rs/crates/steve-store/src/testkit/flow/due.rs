@@ -65,7 +65,7 @@ pub fn seed_due_alarm(store: &Store, ws: &str, owner: &str, id: &str, at: i64) -
 
 pub fn set_todo_reminder(store: &Store, ws: &str, owner: &str, now: i64, at: i64) -> Result<()> {
     store.write(|t| {
-            t.conn.execute("INSERT INTO todos(id,workspace_id,owner,text,state,source,writer,created,updated,remind_at) VALUES('change',?1,?2,'remind','open','you',?2,?3,?3,?4) ON CONFLICT(id) DO UPDATE SET remind_at=?4,updated=?3",params![ws,owner,now,at])?;
+            t.conn.execute("INSERT INTO todos(id,workspace_id,owner,text,state,origin_kind,origin_by,writer,created,updated,remind_at) VALUES('change',?1,?2,'remind','open','requested','owner',?2,?3,?3,?4) ON CONFLICT(id) DO UPDATE SET remind_at=?4,updated=?3",params![ws,owner,now,at])?;
             Ok(())
         })
 }
@@ -125,7 +125,7 @@ pub fn seed_alarm_line_failure(store: &Store, id: &str) -> Result<()> {
 pub fn seed_alarm_plan_failure(store: &Store, ws: &str, user: &str, now: i64) -> Result<()> {
     store.write_locked(|c| {
             c.execute_batch("CREATE TABLE claim_leaks(kind TEXT)")?;
-            c.execute("INSERT INTO todos(id,workspace_id,owner,text,state,source,writer,created,updated,remind_at) VALUES('plan',?1,?2,'retry planning','open','you',?2,?3,?3,?3)",params![ws,user,now])?;
+            c.execute("INSERT INTO todos(id,workspace_id,owner,text,state,origin_kind,origin_by,writer,created,updated,remind_at) VALUES('plan',?1,?2,'retry planning','open','requested','owner',?2,?3,?3,?3)",params![ws,user,now])?;
             Ok(())
         })
 }

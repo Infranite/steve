@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use jsonwebtoken::DecodingKey;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 pub use model::{
@@ -185,6 +185,36 @@ impl FakeGitHub {
                 .find(|p| p.repo == repo && p.number == number)
                 .cloned()
         })
+    }
+
+    pub fn set_repo_private(&self, repo: &str, private: bool) {
+        self.with(|w| {
+            if let Some(r) = w.repos.get_mut(repo) {
+                r.private = private;
+            }
+        });
+    }
+
+    pub fn set_repo_default_branch(&self, repo: &str, default_branch: &str) {
+        self.with(|w| {
+            if let Some(r) = w.repos.get_mut(repo) {
+                r.default_branch = default_branch.to_owned();
+            }
+        });
+    }
+
+    pub fn add_pull_review(&self, repo: &str, number: u64, login: &str, state: &str) {
+        self.with(|w| {
+            let id = w.id();
+            w.pull_reviews
+                .entry((repo.to_owned(), number))
+                .or_default()
+                .push(serde_json::json!({
+                    "id": id,
+                    "user": { "login": login, "type": "User" },
+                    "state": state,
+                }));
+        });
     }
 
     pub fn issue(&self, repo: &str, number: u64) -> Option<Issue> {
@@ -385,6 +415,24 @@ impl FakeGitHub {
         });
     }
 
+    /// Removes `branch` from `repo` (for testing deleted base branch handling).
+    pub fn remove_branch(&self, repo: &str, branch: &str) {
+        self.with(|w| {
+            if w.bare.contains(repo) {
+                let path = git::bare_path(&w.git_root, repo);
+                if git::branches(&path)
+                    .unwrap_or_default()
+                    .contains_key(branch)
+                {
+                    git::delete_branch(&path, branch).expect("delete bare branch");
+                }
+            }
+            if let Some(r) = w.repos.get_mut(repo) {
+                r.branches.remove(branch);
+            }
+        });
+    }
+
     /// Makes `repo` public or private (as a later visibility change on GitHub would).
     pub fn set_private(&self, repo: &str, private: bool) {
         self.with(|w| {
@@ -468,6 +516,8 @@ impl FakeGitHub {
                 base_ref,
                 base_sha,
                 user: user.into(),
+                author_association: "NONE".into(),
+                head_repo_id: None,
                 mergeable_state: "clean".into(),
                 merge_commit_sha: None,
                 created: t,
@@ -479,11 +529,75 @@ impl FakeGitHub {
         })
     }
 
+    /// Opens a fork PR (`head.repo.id != base.repo.id`) authored by `user` with explicit association.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_fork_pr(
+        &self,
+        repo: &str,
+        head: &str,
+        head_sha: &str,
+        title: &str,
+        body: &str,
+        user: &str,
+        author_association: &str,
+    ) -> Option<u64> {
+        let number = self.open_pr(repo, head, head_sha, title, body, user)?;
+        self.with(|w| {
+            let fork_repo_id = w.id() + 90_000;
+            if let Some(p) = w
+                .pulls
+                .iter_mut()
+                .find(|p| p.repo == repo && p.number == number)
+            {
+                p.head_repo_id = Some(fork_repo_id);
+                p.author_association = author_association.to_string();
+            }
+        });
+        Some(number)
+    }
+
+    pub fn set_author_association(&self, repo: &str, number: u64, author_association: &str) {
+        self.with(|w| {
+            if let Some(p) = w
+                .pulls
+                .iter_mut()
+                .find(|p| p.repo == repo && p.number == number)
+            {
+                p.author_association = author_association.to_string();
+            }
+        });
+    }
+
     pub fn set_compare(&self, repo: &str, base: &str, head: &str, comparison: Value) {
         self.with(|w| {
             w.comparisons
                 .insert((repo.into(), format!("{base}...{head}")), comparison);
         });
+    }
+
+    pub fn set_behind_by(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+        behind_by: u64,
+        files: &[&str],
+    ) {
+        let files_json: Vec<Value> = files
+            .iter()
+            .map(|f| json!({ "filename": f, "status": "modified" }))
+            .collect();
+        self.set_compare(
+            repo,
+            base,
+            head,
+            json!({
+                "behind_by": behind_by,
+                "ahead_by": 1,
+                "status": if behind_by > 0 { "diverged" } else { "ahead" },
+                "files": files_json,
+            }),
+        );
     }
 
     /// A new commit on the PR's head (pair with a `pull_request.synchronize` webhook).

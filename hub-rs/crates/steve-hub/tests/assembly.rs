@@ -487,7 +487,7 @@ async fn feishu_self_wires_without_feishu_bot() {
     let rt = w.lifecycle.as_ref().expect("a connection runtime");
     assert_eq!(rt.adapters(), ["ext_ws", "ext_ws.bot", "feishu_user"]);
     // Base jobs and the connection runtime; no legacy approval sweeps or trigger_report poller.
-    assert_eq!(w.jobs.len(), 22 + 18);
+    assert_eq!(w.jobs.len(), 22 + 20);
     // without both, the rest still wires
     let h = home();
     let asm = Assembly::builtin()
@@ -596,7 +596,7 @@ async fn an_extension_runs_its_own_connection_hook() {
     let rt = w.lifecycle.as_ref().expect("a connection runtime");
     assert_eq!(rt.adapters(), ["github_pat"]);
     // Base jobs and the connection runtime; no legacy approval sweeps or trigger_report poller.
-    assert_eq!(w.jobs.len(), 22 + 18);
+    assert_eq!(w.jobs.len(), 22 + 20);
 }
 
 #[tokio::test]
@@ -637,7 +637,7 @@ async fn an_assembly_registers_only_its_extensions() {
     );
     assert_eq!(w.tools.outbox.as_user_ids(), ["ext_ws"]);
     // Built-in jobs with this extension set, plus the probe's.
-    assert_eq!(w.jobs.len(), 24 + 18);
+    assert_eq!(w.jobs.len(), 24 + 20);
     // the device flow and the OAuth start of you on Feishu went with it; the bot's stayed, and
     // another extension's routes are under its own prefix
     let paths: BTreeSet<String> = [
@@ -679,7 +679,7 @@ async fn an_empty_assembly_still_wires_the_hub() {
     // the built-in extensions' two (registrations resumed, the connection runtime) are gone;
     // library MCP idle cleanup, the digest queue, personal notifications, proactive outbox, calendar sync and the
     // alarm clock remain in the base wiring.
-    assert_eq!(w.jobs.len(), 21 + 18);
+    assert_eq!(w.jobs.len(), 21 + 20);
     assert!(w.lifecycle.is_none());
 }
 
@@ -824,8 +824,10 @@ async fn all_hub_jobs_are_named_owned_and_stopped_together() {
         "nodes.harness_auto_upgrade",
         "nodes.vitals",
         "outbox.dispatch",
+        "plugins.decisions",
         "plugins.supervise",
         "prices.sync",
+        "profile_facts_refresh",
         "stats.refresh",
         "storage.retention",
     ];
@@ -1004,7 +1006,9 @@ async fn all_merge_paths_share_memory_hook() {
                 from: &dup_dec.id,
                 into: &me_party.id,
                 account: "",
-                reason: "assembly test",
+                reason: &steve_types::MergeProposalReason::ExternalHandleMatch {
+                    name: "Demo Owner".into(),
+                },
                 confidence: 0.9,
             })?;
             let dec = steve_store::DecisionRows(tx).open(&steve_store::NewDecision {
@@ -1021,6 +1025,7 @@ async fn all_merge_paths_share_memory_hook() {
                 question_template: None,
                 source: Some(steve_store::DecisionSource::Record),
                 wait: None,
+                card: None,
             })?;
             steve_store::MergeProposals(tx).set_decision(&mp_id, &dec.id)?;
             Ok::<_, steve_modules::ApiError>((dup_rest.id, e_rest_id, dup_dec.id, e_dec_id, dec.id))

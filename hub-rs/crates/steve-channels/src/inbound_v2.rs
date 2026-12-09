@@ -922,7 +922,7 @@ fn ensure_space_row(
             bot_count,
             has_external,
             membership_verified_conn: None,
-            muted: false,
+            participation_mode: steve_types::ParticipationMode::Active,
             now,
             platform: facts.platform.as_deref(),
         },
@@ -960,6 +960,7 @@ fn update_presentation_only(
     ws: &str,
     space_id: &str,
     meta: &SpaceMetadata,
+    kind: steve_types::SpaceEventKind,
     now: i64,
 ) -> ChannelResult<PresentationUpdate> {
     let existing = space_v2::get_meta(w, space_id)?;
@@ -981,6 +982,7 @@ fn update_presentation_only(
         space_id,
         avatar_asset_id.as_deref(),
         native_url.as_deref(),
+        kind,
         now,
     )?;
     Ok(PresentationUpdate {
@@ -2391,7 +2393,15 @@ fn apply_empty_space_metadata(
             .increment(1);
         }
     }
-    Ok(update_presentation_only(w, ws, &snap.id, meta, now)?.updated)
+    Ok(update_presentation_only(
+        w,
+        ws,
+        &snap.id,
+        meta,
+        steve_types::SpaceEventKind::Data,
+        now,
+    )?
+    .updated)
 }
 
 struct AvatarBackfillSnapshot {
@@ -2944,8 +2954,17 @@ async fn handle_space_updated(
                 && has_presentation_update(meta, None, None)
             {
                 let space_id = change.space_id.clone();
-                ch.store()
-                    .write(|w| update_presentation_only(w, ws, &space_id, meta, now).map(|_| ()))?;
+                ch.store().write(|w| {
+                    update_presentation_only(
+                        w,
+                        ws,
+                        &space_id,
+                        meta,
+                        steve_types::SpaceEventKind::Data,
+                        now,
+                    )
+                    .map(|_| ())
+                })?;
             }
             return Ok(InboundV2Outcome::SpaceSynced {
                 space_id: change.space_id,
@@ -2979,7 +2998,14 @@ async fn handle_space_updated(
                     let space_id = change.space_id.clone();
                     ch.store().write(|w| {
                         crate::avatars::sync_space_v2_metadata(
-                            w, ws, &space_id, meta, false, None, now,
+                            w,
+                            ws,
+                            &space_id,
+                            meta,
+                            false,
+                            None,
+                            steve_types::SpaceEventKind::Data,
+                            now,
                         )?;
                         invalidate_space_avatar_backfills(w, ch, &space_id, conn, ext)?;
                         invalidate_space_member_syncs(w, ch, &space_id, conn, ext)?;
@@ -3041,26 +3067,49 @@ async fn handle_space_updated(
                     ev.metadata.as_ref(),
                     now,
                 )?;
-                if matches!(ev.change, SpaceChangeKind::Unarchived) {
-                    registration::set_state(w, &space.id, registration::State::Active, now)?;
-                }
+                let unarchived = matches!(ev.change, SpaceChangeKind::Unarchived)
+                    && space.status == "archived"
+                    && steve_store::channel_spaces::is_active_connection(w, &space.id, conn)?
+                    && registration::set_state(w, &space.id, registration::State::Active, now)?;
                 let mut renamed_avatar_changed = false;
                 if let Some(meta) = ev.metadata.as_ref() {
                     match ev.change {
                         SpaceChangeKind::Renamed | SpaceChangeKind::AvatarChanged => {
                             // Presentation-only updates MUST NEVER refresh `membership_verified_conn` or
                             // `membership_verified_at` (prevents TTL resurrection on rename/avatar change).
-                            if !meta.name.trim().is_empty() {
-                                registration::rename_only(w, &space.id, meta.name.trim(), now)?;
+                            let renamed = !meta.name.trim().is_empty()
+                                && registration::rename_only(w, &space.id, meta.name.trim(), now)?;
+                            // Name changes alter config-plane identity; avatar-only presentation updates
+                            // stay Data across all ingress/backfill/event paths.
+                            let event_kind = if renamed {
+                                steve_types::SpaceEventKind::Config
+                            } else {
+                                steve_types::SpaceEventKind::Data
+                            };
+                            let pres =
+                                update_presentation_only(w, ws, &space.id, meta, event_kind, now)?;
+                            if renamed && !pres.updated {
+                                registration::emit(
+                                    w,
+                                    ws,
+                                    &space.id,
+                                    steve_types::SpaceEventKind::Config,
+                                );
                             }
-                            let pres = update_presentation_only(w, ws, &space.id, meta, now)?;
                             if ev.change == SpaceChangeKind::Renamed && pres.avatar_changed {
                                 renamed_avatar_changed = true;
                             }
                             // Fail-closed escalation if the update reports external members.
                             if meta.external_boundary == ExternalBoundary::HasExternal {
                                 crate::avatars::sync_space_v2_metadata(
-                                    w, ws, &space.id, meta, false, None, now,
+                                    w,
+                                    ws,
+                                    &space.id,
+                                    meta,
+                                    false,
+                                    None,
+                                    steve_types::SpaceEventKind::Data,
+                                    now,
                                 )?;
                                 invalidate_space_member_syncs(w, ch, &space.id, conn, ext)?;
                             }
@@ -3069,34 +3118,62 @@ async fn handle_space_updated(
                             // Metadata/boundary/unarchive updates invalidate verification until full
                             // paginated member sync re-verifies completeness (`members_complete = false`,
                             // `verified_conn = None`).
-                            if !meta.name.trim().is_empty() {
-                                registration::describe(
-                                    w,
-                                    &space.id,
-                                    meta.name.trim(),
-                                    meta.member_count
-                                        .and_then(|c| i64::try_from(c).ok())
-                                        .unwrap_or(space.member_count),
-                                    meta.bot_member_count.map(i64::from),
-                                    meta.external_boundary == ExternalBoundary::HasExternal,
-                                    None,
-                                    now,
-                                )?;
-                            }
+                            let trimmed_name = meta.name.trim();
+                            let name_changed =
+                                !trimmed_name.is_empty() && space.name != trimmed_name;
+                            let described = if !trimmed_name.is_empty() {
+                                let next_members = meta
+                                    .member_count
+                                    .and_then(|c| i64::try_from(c).ok())
+                                    .unwrap_or(space.member_count);
+                                let next_bot_count = meta.bot_member_count.map(i64::from);
+                                let next_has_external = space.has_external
+                                    || meta.external_boundary == ExternalBoundary::HasExternal;
+                                let changed = name_changed
+                                    || (next_members > 0 && space.member_count != next_members)
+                                    || space.bot_count != next_bot_count
+                                    || space.has_external != next_has_external
+                                    || space.membership_verified_conn.is_some()
+                                    || space.membership_verified_at.is_some();
+                                if changed {
+                                    registration::describe(
+                                        w,
+                                        &space.id,
+                                        trimmed_name,
+                                        next_members,
+                                        next_bot_count,
+                                        meta.external_boundary == ExternalBoundary::HasExternal,
+                                        None,
+                                        now,
+                                    )?;
+                                }
+                                changed
+                            } else {
+                                false
+                            };
                             let mut invalidated = meta.clone();
                             invalidated.human_member_count = None;
                             if invalidated.external_boundary != ExternalBoundary::HasExternal {
                                 invalidated.external_boundary = ExternalBoundary::Unknown;
                             }
-                            crate::avatars::sync_space_v2_metadata(
+                            let event_kind = if unarchived || name_changed {
+                                steve_types::SpaceEventKind::Config
+                            } else {
+                                steve_types::SpaceEventKind::Data
+                            };
+                            let meta_emitted = crate::avatars::sync_space_v2_metadata(
                                 w,
                                 ws,
                                 &space.id,
                                 &invalidated,
                                 false,
                                 None,
+                                event_kind,
                                 now,
                             )?;
+                            if (unarchived || described) && !meta_emitted {
+                                registration::emit(w, ws, &space.id, event_kind);
+                            }
                         }
                     }
                 } else if !matches!(
@@ -3105,7 +3182,25 @@ async fn handle_space_updated(
                 ) {
                     // Even when `ev.metadata` is omitted, boundary/metadata/unarchive updates MUST
                     // invalidate verification fail-closed BEFORE attempting a follow-up member sync.
-                    registration::clear_membership_verified(w, &space.id, now)?;
+                    let prev_meta = space_v2::get_meta(w, &space.id)?;
+                    let had_verified_state = space.membership_verified_conn.is_some()
+                        || space.membership_verified_at.is_some()
+                        || prev_meta.as_ref().is_some_and(|m| {
+                            m.members_complete
+                                || m.external_boundary != ExternalBoundary::Unknown
+                                || m.human_member_count.is_some()
+                        });
+                    if had_verified_state {
+                        registration::clear_membership_verified(w, &space.id, now)?;
+                    }
+                    if unarchived || had_verified_state {
+                        let event_kind = if unarchived {
+                            steve_types::SpaceEventKind::Config
+                        } else {
+                            steve_types::SpaceEventKind::Data
+                        };
+                        registration::emit(w, ws, &space.id, event_kind);
+                    }
                 }
                 // Invalidate caches *inside* the SQLite write transaction (lock order:
                 // `store.write -> cache state`) so no in-flight background task can observe stale valid
@@ -3400,8 +3495,17 @@ async fn handle_message_created(
         && has_presentation_update(meta, None, None)
     {
         let space_id_pres = inbound.space_id.clone();
-        ch.store()
-            .write(|w| update_presentation_only(w, ws, &space_id_pres, meta, now).map(|_| ()))?;
+        ch.store().write(|w| {
+            update_presentation_only(
+                w,
+                ws,
+                &space_id_pres,
+                meta,
+                steve_types::SpaceEventKind::Data,
+                now,
+            )
+            .map(|_| ())
+        })?;
     }
 
     if !inbound.blocked
@@ -3478,7 +3582,7 @@ async fn handle_message_created(
             )
             .await;
             let t_respond = Instant::now();
-            let r = ch.respond(ws, conn, &inbound).await?;
+            let r = Box::pin(ch.respond(ws, conn, &inbound)).await?;
             timings.respond_ms = timings.respond_ms.saturating_add(elapsed_ms(t_respond));
             inbound.response = Some(r);
         }
@@ -3639,7 +3743,14 @@ async fn handle_system_notice(
             now,
         )?;
         if let Some(meta) = prefetched_meta {
-            let _ = update_presentation_only(w, ws, &space.id, meta, now)?;
+            let _ = update_presentation_only(
+                w,
+                ws,
+                &space.id,
+                meta,
+                steve_types::SpaceEventKind::Data,
+                now,
+            )?;
         }
         if let (Some(actor_ref), Some(asset_id)) =
             (notice_actor.as_ref(), notice_actor_avatar.as_deref())

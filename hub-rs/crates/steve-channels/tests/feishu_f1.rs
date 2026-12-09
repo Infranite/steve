@@ -452,7 +452,7 @@ async fn user_connects_by_oauth_with_the_apps_client() {
     )
     .await;
     let acc = loc
-        .strip_prefix("/#/accounts/")
+        .strip_prefix("/#/settings/connections/accounts/")
         .unwrap_or_else(|| panic!("not a success: {loc}"))
         .to_string();
     let a = inspect::people::account_handle_system_id_user_id(h.env.store(), &acc).unwrap();
@@ -504,7 +504,10 @@ async fn user_without_some_scopes_or_refresh_is_flagged() {
         json!({"adapter": "feishu_user", "config": {"app_connection": app_con}}),
     )
     .await;
-    let acc = loc.strip_prefix("/#/accounts/").expect("ok").to_string();
+    let acc = loc
+        .strip_prefix("/#/settings/connections/accounts/")
+        .expect("ok")
+        .to_string();
     let c = inspect::connections::connection_id_caps_by_account(h.env.store(), &acc).unwrap();
     let caps: Value = serde_json::from_str(c[1].as_str().expect("caps")).expect("json");
     assert_eq!(
@@ -750,7 +753,10 @@ async fn you_join_the_apps_installation_and_reauth_asks_for_the_missing_scopes()
         json!({"adapter": "feishu_user", "config": {"app_connection": app_con}}),
     )
     .await;
-    assert!(loc.starts_with("/#/accounts/"), "{loc}");
+    assert!(
+        loc.starts_with("/#/settings/connections/accounts/"),
+        "{loc}"
+    );
 
     let x = integrations(&h);
     let insts = x["installations"].as_array().expect("installations");

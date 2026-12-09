@@ -84,7 +84,7 @@ pub(crate) use plan::{deliver_mid_turn, mid_turn_note, queue_in};
 pub use receive::Sink;
 pub use workspace::WorkspaceFact;
 
-use plan::cancelled_start_in;
+use plan::{CancelledStart, cancelled_start_in};
 #[cfg(test)]
 use send::exhausted_delay;
 use send::{command_any_session_in, receipt_state};
@@ -829,6 +829,10 @@ impl NodeRuntime {
     /// lifts the other.
     pub fn set_paused(self: &Arc<Self>, on: bool) {
         self.swap_hold_flag(&self.paused, on);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
     }
 
     /// Holds new turns while the Node drains active turns before a binary switch. Kept apart from

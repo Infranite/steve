@@ -9,6 +9,7 @@ import { SessionCards } from "@/thread/decision-card"
 import { HarnessMark } from "@/components/harness-mark"
 import { PlacementWhy } from "@/bot-dispatch"
 import { SessionIdentity } from "@/components/session-identity"
+import { Popover as AffectPopover } from "@/components/affect/popover-clean"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/affect/resizable-clean"
 import { RunningNow, type RunningTask } from "@/components/affect/running-now"
 import { Button } from "@/components/ui/button"
@@ -81,8 +82,9 @@ function SessionSubtasksPill({ k, run, ro }: { k: string; run: boolean; ro?: boo
     total: 0,
     state: subtask.status === "needs_you" ? "needs-you" : subtask.status === "queued" ? "paused" : "running",
     resumable: false,
+    pausable: !!subtask.can_cancel,
   }))
-  const allCancellable = activeSubtasks.every(({ subtask }) => !!subtask.can_cancel)
+  const anyCancellable = activeSubtasks.some(({ subtask }) => !!subtask.can_cancel)
   const focusSubtask = (id: string) => {
     const el = document.querySelector(`[data-subtask-id="${CSS.escape(id)}"]`)
     el?.scrollIntoView({ behavior: "smooth", block: "center" })
@@ -94,7 +96,7 @@ function SessionSubtasksPill({ k, run, ro }: { k: string; run: boolean; ro?: boo
   /* the bar's quiet count of subtasks under way: flat (no lifted button), and on a phone left to the transcript's
    * subtask list (which can cancel them too). The wrapper hides it: the component's own unlayered display rule would
    * win over a utility on it */
-  return <span className="max-sm:hidden"><RunningNow className="steve-rn-flat" tasks={runningTasks} align="end" onOpen={focusSubtask} onPause={allCancellable ? cancelSubtask : undefined} labels={{ title: t("core:subtask.runningTitle"), pause: t("core:subtask.cancel") }} /></span>
+  return <span className="max-sm:hidden"><RunningNow className="steve-rn-flat" tasks={runningTasks} align="end" onOpen={focusSubtask} onPause={anyCancellable ? cancelSubtask : undefined} labels={{ title: t("core:subtask.runningTitle"), pause: t("core:subtask.cancel") }} /></span>
 }
 
 function autoModeWarningEqual(a: AutoModeClassifierWarning | null, b: AutoModeClassifierWarning | null): boolean {
@@ -260,6 +262,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
   const [sheetPreview, setSheetPreview] = useState<{ o: Out; focus?: string } | null>(null)
   const [composerRef, setComposerRef] = useState<ComposerRefAttachment | null>(null)
   const [debugOpen, setDebugOpen] = useState(false)
+  const [devicePop, setDevicePop] = useState(false)
   const phone = useIsMobile()
   const wideXl = useDesktopLayout(DESKTOP_XL_BREAKPOINT_PX)
   const composer = useRef<ComposerHandle | null>(null)
@@ -288,6 +291,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
     setSheetTab("session")
     setSheetPreview(null)
     setComposerRef(null)
+    setDevicePop(false)
     return cancelScheduledFocus
   }, [k])
   const devices = useDeviceInventory(!!s?.node)
@@ -399,7 +403,40 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 type-footnote text-tertiary" data-session-runtime>
                 {s.ro && <span data-runtime-harness><SessionIdentity session={s} showNode={false} showStatus={false} /></span>}
                 {device
-                  ? <a href={"#/settings/mydevices/nodes/" + encodeURIComponent(device.id)} className="hover:text-foreground" data-runtime-device>{t("views:session.runsOn", { device: device.name })}</a>
+                  ? (
+                    <span className="relative inline-flex">
+                      <button
+                        type="button"
+                        onClick={() => setDevicePop((x) => !x)}
+                        className="cursor-pointer underline decoration-current/35 underline-offset-3 hover:text-foreground"
+                        data-runtime-device
+                      >
+                        {t("views:session.runsOn", { device: device.name })}
+                      </button>
+                      <AffectPopover
+                        open={devicePop}
+                        onClose={() => setDevicePop(false)}
+                        side="bottom"
+                        align="start"
+                        width={280}
+                        data-runtime-device-popover
+                      >
+                        <div className="flex flex-col gap-2 type-footnote">
+                          {s.placement
+                            ? <PlacementWhy value={s.placement} detail />
+                            : <p className="text-muted-foreground">{t("views:session.runsOnTip")}</p>}
+                          <a
+                            href={"#/settings/mydevices/nodes/" + encodeURIComponent(device.id)}
+                            onClick={() => setDevicePop(false)}
+                            className="w-fit font-medium text-foreground underline decoration-current/35 underline-offset-3"
+                            data-runtime-device-link
+                          >
+                            {t("views:session.openDevice")}
+                          </a>
+                        </div>
+                      </AffectPopover>
+                    </span>
+                  )
                   : s.node ? <span data-runtime-device>{t("views:session.runsOn", { device: s.node })}</span> : null}
                 <SessionPermission id={k} showApplied={false} />
                 {!s.ro && (

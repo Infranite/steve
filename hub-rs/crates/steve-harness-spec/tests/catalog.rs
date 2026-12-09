@@ -29,6 +29,7 @@ fn the_catalog_preserves_the_pre_extraction_registry() {
             "antigravity" => json!({"kind": "meta_append", "namespace": "antigravity"}),
             _ => Value::Null,
         };
+        entry["properties"]["tools_off_args"] = json!([]);
         if id == "claude-code" {
             entry["properties"]["state"]["login"]["entries"] = json!([
                 "apiKeyHelper",
@@ -140,6 +141,18 @@ fn the_catalog_preserves_the_pre_extraction_registry() {
                 "dirs": ["credentials", "oauth"],
             });
         }
+        entry["properties"]["login_cli"] = match id.as_str() {
+            "claude-code" => json!({"manual_command": "claude auth login"}),
+            "codex" => json!({"manual_command": "codex login --device-auth"}),
+            "gemini" => json!({"manual_command": "gemini"}),
+            "github-copilot-cli" => json!({"manual_command": "copilot login"}),
+            "opencode" => json!({"manual_command": "opencode auth login"}),
+            "qwen-code" => json!({"manual_command": "qwen"}),
+            "kimi-code" => json!({"manual_command": "kimi login"}),
+            "cursor" => json!({"manual_command": "cursor-agent login"}),
+            "antigravity" => json!({"manual_command": "agy"}),
+            _ => Value::Null,
+        };
         entry["env"]
             .as_array_mut()
             .unwrap()
@@ -652,5 +665,73 @@ fn kimi_login_declares_credential_and_oauth_dirs() {
             .unwrap()
             .login;
         assert!(!other.subdirs_only(), "{id} should not be subdirs_only");
+    }
+}
+
+#[test]
+fn separate_adapter_component_detection_distinguishes_split_packages() {
+    for id in ["claude-code", "codex", "pi"] {
+        assert!(
+            has_separate_adapter_component(id),
+            "{id} has a separate ACP adapter component"
+        );
+    }
+    for id in ["gemini", "opencode", "antigravity", "kimi-code"] {
+        assert!(
+            !has_separate_adapter_component(id),
+            "{id} should not be flagged as having a separate adapter component"
+        );
+    }
+}
+
+#[test]
+fn tools_off_args_property_key_is_declared() {
+    assert!(
+        PROPERTY_KEYS.contains(&"tools_off_args"),
+        "AdapterProperties / PROPERTY_KEYS must declare tools_off_args"
+    );
+    assert!(
+        builtin("claude-code")
+            .unwrap()
+            .properties
+            .tools_off_enforced()
+    );
+    assert!(
+        !builtin("antigravity")
+            .unwrap()
+            .properties
+            .tools_off_enforced()
+    );
+
+    let custom_entry: AdapterEntry = serde_json::from_value(json!({
+        "command": "/fixture/adapter",
+        "properties": {"tools_off_args": ["--no-tools"]}
+    }))
+    .unwrap();
+    let (_, declared) = split_entries([("custom-tools-off".into(), custom_entry)]);
+    let custom = spec("custom-tools-off", declared.get("custom-tools-off"));
+    assert!(custom.properties.tools_off_enforced());
+    assert_eq!(custom.properties.tools_off_args, vec!["--no-tools"]);
+
+    for (label, props) in [
+        ("null meta", json!({"tools_off_meta": null})),
+        ("empty object meta", json!({"tools_off_meta": {}})),
+        ("bool false meta", json!({"tools_off_meta": false})),
+        ("empty array meta", json!({"tools_off_meta": []})),
+        ("empty string meta", json!({"tools_off_meta": ""})),
+        ("empty arg", json!({"tools_off_args": [""]})),
+        ("whitespace arg", json!({"tools_off_args": ["  \t "]})),
+    ] {
+        let entry: AdapterEntry = serde_json::from_value(json!({
+            "command": "/fixture/adapter",
+            "properties": props,
+        }))
+        .unwrap();
+        let (_, decl) = split_entries([("neg".into(), entry)]);
+        let s = spec("neg", decl.get("neg"));
+        assert!(
+            !s.properties.tools_off_enforced(),
+            "{label} must not report tools_off_enforced = true"
+        );
     }
 }

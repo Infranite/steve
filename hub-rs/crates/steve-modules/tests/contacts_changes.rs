@@ -914,3 +914,86 @@ async fn an_undo_keeps_a_field_edited_since() {
     assert_eq!(c["rels"], json!(["friend"]), "your edit is kept");
     assert_eq!(c["important"], false, "still the change's value: put back");
 }
+
+#[tokio::test]
+async fn party_patch_op_cannot_promote_unproven_me_to_verified() {
+    use steve_store::base::changesets::{ChangeSets, NewChangeset};
+
+    let t = env();
+    let unproven_id = t
+        .store()
+        .write(|tx| {
+            let mut p = contacts::repo::NewParty::new("contact", "Legacy Me", ME);
+            p.user_id = Some(ME.into());
+            tx.contacts().insert(WS, &p)
+        })
+        .unwrap()
+        .id;
+    let verified = || {
+        t.store()
+            .read(|c| {
+                let p = c.contacts().party(&unproven_id)?.expect("contact");
+                c.contacts().is_verified_me_party(WS, &p)
+            })
+            .unwrap()
+    };
+    assert!(!verified());
+
+    let cs_add_me = t
+        .store()
+        .write(|tx| {
+            ChangeSets(tx).create(
+                WS,
+                &NewChangeset {
+                    target_type: "contact".into(),
+                    target_id: Some(unproven_id.clone()),
+                    title: "Patch unproven rels".into(),
+                    href: format!("#/contacts/{unproven_id}"),
+                    ops: vec![json!({
+                        "op": "party.patch",
+                        "id": unproven_id,
+                        "rels": ["me", "friend"],
+                    })],
+                    origin: "me".into(),
+                    created_by: ME.into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let err =
+        apply(&t, &cs_add_me.id).expect_err("PartyPatchOp must reject adding 'me' to unproven row");
+    assert!(
+        matches!(&err, ApiError::Invalid(fields) if fields.iter().any(|f| f == "rels")),
+        "expected Invalid([\"rels\"]) error, got {err:?}"
+    );
+    assert!(!verified(), "unproven row must remain unverified");
+
+    let cs_friend = t
+        .store()
+        .write(|tx| {
+            ChangeSets(tx).create(
+                WS,
+                &NewChangeset {
+                    target_type: "contact".into(),
+                    target_id: Some(unproven_id.clone()),
+                    title: "Patch friend rel".into(),
+                    href: format!("#/contacts/{unproven_id}"),
+                    ops: vec![json!({
+                        "op": "party.patch",
+                        "id": unproven_id,
+                        "rels": ["friend"],
+                    })],
+                    origin: "me".into(),
+                    created_by: ME.into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    apply(&t, &cs_friend.id).expect("PartyPatchOp without 'me' must succeed on unproven row");
+    assert!(
+        !verified(),
+        "unproven row stays unverified after ordinary rels patch"
+    );
+}

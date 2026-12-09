@@ -1,6 +1,6 @@
 //! Message text from a channel space for reply and intent context.
 
-use sea_query::{Expr, ExprTrait, Order, Query, SelectStatement};
+use sea_query::{Expr, ExprTrait, JoinType, Order, Query, SelectStatement};
 
 use crate::contract::Row;
 use crate::{Read, Result};
@@ -10,18 +10,39 @@ pub fn bot_notice_samples(
     space: &str,
     message: &str,
     since: i64,
+    limit: u64,
 ) -> Result<Vec<(String, serde_json::Value)>> {
+    let proposed = Query::select()
+        .expr(Expr::cust("1"))
+        .from_as("ext_events", "e")
+        .join_as(
+            JoinType::LeftJoin,
+            "decisions",
+            "d",
+            Expr::col(("d", "id")).equals(("e", "decision_id")),
+        )
+        .and_where(Expr::col(("e", "id")).equals(("m", "event_id")))
+        .and_where(
+            Expr::col(("e", "work_item_id"))
+                .is_not_null()
+                .or(Expr::col(("d", "subject_type")).eq(steve_types::ITEM_PROPOSAL_SUBJECT_TYPE)),
+        )
+        .take();
     r.all(
         Query::select()
-            .columns(["text", "attachments"])
-            .from("chan_messages")
-            .and_where(Expr::col("space_id").eq(space))
-            .and_where(Expr::col("direction").eq("in"))
-            .and_where(Expr::col("work_item_id").is_not_null())
-            .and_where(Expr::col("id").ne(message))
-            .and_where(Expr::col("created").gte(since))
-            .order_by("created", Order::Desc)
-            .limit(50),
+            .columns([("m", "text"), ("m", "attachments")])
+            .from_as("chan_messages", "m")
+            .and_where(Expr::col(("m", "space_id")).eq(space))
+            .and_where(Expr::col(("m", "direction")).eq("in"))
+            .and_where(
+                Expr::col(("m", "work_item_id"))
+                    .is_not_null()
+                    .or(Expr::exists(proposed)),
+            )
+            .and_where(Expr::col(("m", "id")).ne(message))
+            .and_where(Expr::col(("m", "created")).gte(since))
+            .order_by(("m", "created"), Order::Desc)
+            .limit(limit),
         |row| {
             let text: Option<String> = row.get(0)?;
             let attachments: Option<String> = row.get(1)?;

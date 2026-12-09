@@ -116,6 +116,10 @@ serve((head, rest) => {{
     if (text.includes("A2A 暂存测试")) return JSON.stringify({{kind:"item",confidence:0.95,signals:["change"],title:"A2A 暂存测试",goal:"A2A 暂存测试",project:null,explicit_no_project:true}})
     if (text.includes("A2A 默认项目测试")) return JSON.stringify({{kind:"item",confidence:0.95,signals:["change"],title:"A2A 默认项目测试",goal:"A2A 默认项目测试",project:null,explicit_no_project:false}})
     if (text.includes("A2A 路由异常默认项目测试")) return "not valid json"
+    if (text.includes("安排两件事")) return JSON.stringify({{kind:"item",confidence:0.95,signals:["change"],tasks:[{{"key":"t1","title":"接口限流","goal":"实现接口限流","bot":"steve"}},{{"key":"t2","title":"监控告警","goal":"基于限流补告警","bot":"steve","deps":["t1"]}}]}})
+    if (text.includes("按模型补充到")) return JSON.stringify({{kind:"supplement",confidence:0.96,item:text.match(/ST-[0-9]+/)?.[0],itemWhy:"正文中提到编号"}})
+    if (text.includes("假编号补充")) return JSON.stringify({{kind:"supplement",confidence:0.96,item:"ST-99999",itemWhy:"假引用"}})
+    if (text.includes("弱前置引用")) return JSON.stringify({{kind:"item",confidence:0.95,signals:["change"],title:"跟随开发",goal:"跟随开发目标",bot:"steve",relations:[{{"item":text.match(/ST-[0-9]+/)?.[0],"kind":"blocks","why":"也许需要先做","uncertain":true}}]}})
     return JSON.stringify(all.includes('User message: "帮我把') ? item : answer)
   }}
   if (!all.includes("排队") && all.includes("慢慢说")) {{
@@ -283,23 +287,19 @@ async fn a_finished_item_never_swallows_a_main_conversation_request() {
     assert_eq!(s, 200, "{v}");
     let thread = e.settle(before + 2).await;
     let card = thread.last().unwrap();
-    assert_eq!(card["meta"]["steps"]["route"]["guard"], "closed");
-    assert!(card["meta"].get("suggest").is_none(), "{card}");
-    assert_eq!(card["meta"]["offers"][0]["state"], "open");
+    assert_eq!(
+        card["meta"]["cancelled_routes"][0]["item_id"], old,
+        "{card}"
+    );
+    assert_eq!(
+        card["meta"]["cancelled_routes"][0]["state"], "open",
+        "{card}"
+    );
+    assert_eq!(
+        card["meta"]["steps"]["route"]["delivery"],
+        "cancelled_prompt"
+    );
     assert!(card["meta"].get("error").is_none(), "{card}");
-    let (s, v) = e
-        .call(
-            "POST",
-            &format!("/api/thread/{}/offer", card["id"].as_str().unwrap()),
-            Some(json!({"take": true})),
-        )
-        .await;
-    assert_eq!(s, 200, "{v}");
-    let new = v["item"]["id"].as_str().expect("separate work");
-    assert_ne!(new, old);
-    let (s, v) = e.call("GET", &format!("/api/items/{new}"), None).await;
-    assert_eq!(s, 200);
-    assert_eq!(v["goal"], text);
     let (_, v) = e.call("GET", &format!("/api/items/{old}"), None).await;
     assert_eq!(v["phase"], "closed");
 }
@@ -889,6 +889,7 @@ async fn research_runs_get_read_only_mcp() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        refs_json: None,
                         files_json: None,
                         mentions_json: None,
                         reply_to_message_id: None,
@@ -1415,6 +1416,7 @@ async fn the_first_meeting_writes_through_its_own_tools() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        refs_json: None,
                         files_json: None,
                         mentions_json: None,
                         reply_to_message_id: None,
@@ -2117,6 +2119,8 @@ async fn project_needed_offer_requires_project_and_rename_clears_title_fallback(
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();
@@ -2136,6 +2140,8 @@ async fn project_needed_offer_requires_project_and_rename_clears_title_fallback(
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();
@@ -2279,6 +2285,8 @@ async fn a2a_message_send_respects_bot_default_project_and_explicit_no_project()
                 release: None,
                 remote_url: None,
                 default_branch: None,
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();
@@ -2375,4 +2383,704 @@ async fn a2a_message_send_respects_bot_default_project_and_explicit_no_project()
     assert!(item3.title_fallback);
     assert_eq!(item3.bot_id.as_deref(), Some(worker_id));
     assert_eq!(item3.project_id.as_deref(), Some(prj.id.as_str()));
+}
+
+#[tokio::test]
+async fn structured_refs_routing_and_validation_over_http() {
+    let e = start().await;
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+
+    let (s, item_a) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"title": "路由目标 A", "goal": "结构化引用测试 A", "project": null, "bot": "steve"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{item_a}");
+    let id_a = item_a["id"].as_str().unwrap().to_string();
+
+    // 1. Over-limit refs (> MAX_THREAD_REFS) rejected with 400.
+    let too_many: Vec<Value> = (0..=steve_types::MAX_THREAD_REFS)
+        .map(|_| json!({"kind": "item", "id": id_a}))
+        .collect();
+    let (s, err_v) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "too many refs", "refs": too_many})),
+        )
+        .await;
+    assert_eq!(s, 400, "{err_v}");
+
+    // 2. Nonexistent ref rejected with 404.
+    let (s, nf_v) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "missing ref", "refs": [{"kind": "item", "id": "ST-99999"}]})),
+        )
+        .await;
+    assert_eq!(s, 404, "{nf_v}");
+
+    // 3. Long structured supplement lands verbatim in timeline while card summary is bounded.
+    let long_text = "x".repeat(220);
+    let (s, say_res) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": long_text, "refs": [{"kind": "item", "id": id_a}]})),
+        )
+        .await;
+    assert_eq!(s, 200, "{say_res}");
+    let ms = e.settle(2).await;
+    let reply_long = &ms[1];
+    assert_eq!(reply_long["item_id"], id_a);
+    assert_eq!(
+        reply_long["meta"]["supplement_summaries"][0]["truncated"],
+        true
+    );
+    assert!(
+        reply_long["meta"]["supplement_summaries"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count()
+            <= 160
+    );
+    let (s, det_a) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    assert_eq!(s, 200, "{det_a}");
+    assert!(
+        det_a["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["text"].as_str() == Some(long_text.as_str())),
+        "full long supplement must be stored verbatim in item timeline"
+    );
+
+    // 4. Closed target reopens into cycle 2 with cycle_reopens card + self-From link.
+    steve_store::core_fixture::item(
+        &store,
+        &id_a,
+        steve_store::core_fixture::ItemState::Closed {
+            outcome: "completed",
+        },
+    );
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "关闭后补充开新轮", "refs": [{"kind": "item", "id": id_a}]})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(4).await;
+    assert_eq!(ms[3]["meta"]["cycle_reopens"][0]["item_id"], id_a);
+    assert_eq!(ms[3]["meta"]["cycle_reopens"][0]["new_cycle"], 2);
+    assert_eq!(store.items().get(&id_a).unwrap().unwrap().cycle, 2);
+
+    // 5. Typed Blocks ref creates blocked item without premature session launch; multi-task offers preserve sibling deps.
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({
+                "text": "帮我把新任务排在后面",
+                "refs": [{"kind": "item", "id": id_a, "relation": "blocks", "why": "先A再新任务"}]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(6).await;
+    let blocked_item = ms[5]["item_id"].as_str().expect("created blocked item");
+    assert_ne!(blocked_item, id_a);
+    assert_eq!(store.deps().of(blocked_item).unwrap(), vec![id_a.clone()]);
+    assert!(store.sessions().of_item(blocked_item).unwrap().is_empty());
+
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "安排两件事：接口限流与监控告警"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(8).await;
+    let offers = ms[7]["meta"]["offers"]
+        .as_array()
+        .expect("multi-task offers");
+    assert_eq!(offers.len(), 2);
+    assert_eq!(offers[1]["deps"], json!(["t1"]));
+}
+
+#[tokio::test]
+async fn cycle_isolation_session_link_and_route_action_over_http() {
+    let e = start().await;
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+
+    // 1. POST /api/thread/:id/route-action handles UndoReopen & Reopen / CreateNew over HTTP.
+    let (s, item_done) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"title": "周期撤销测试项", "goal": "第一轮已完成", "project": null, "bot": "steve"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{item_done}");
+    let done_id = item_done["id"].as_str().unwrap().to_string();
+    steve_store::core_fixture::item(
+        &store,
+        &done_id,
+        steve_store::core_fixture::ItemState::Closed {
+            outcome: "completed",
+        },
+    );
+
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "重新打开做第二轮", "refs": [{"kind": "item", "id": done_id}]})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(2).await;
+    let reopen_msg_id = ms[1]["id"].as_str().unwrap();
+    assert_eq!(store.items().get(&done_id).unwrap().unwrap().cycle, 2);
+
+    // Link an ad-hoc session to cycle-2 open item -> must sync session.cycle = 2.
+    let adhoc = store
+        .sessions()
+        .create(&steve_store::NewSession {
+            workspace_id: steve_store::WS.into(),
+            item_id: None,
+            cycle: 1,
+            bot_id: Some("steve".into()),
+            harness: "claude-code".into(),
+            cwd: "/tmp".into(),
+            title: "adhoc".into(),
+            token: steve_store::uid("tok"),
+            model: None,
+            reasoning_effort: steve_types::ReasoningEffort::Default,
+        })
+        .unwrap();
+    let (s, link_ok) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc.id),
+            Some(json!({"item": done_id})),
+        )
+        .await;
+    assert_eq!(s, 200, "{link_ok}");
+    assert_eq!(store.sessions().get(&adhoc.id).unwrap().unwrap().cycle, 2);
+
+    // Historical cycle-1 session already bound to `done_id` cannot be re-linked to mutate cycle -> 409.
+    let hist_c1 = store
+        .sessions()
+        .create(&steve_store::NewSession {
+            workspace_id: steve_store::WS.into(),
+            item_id: Some(done_id.clone()),
+            cycle: 1,
+            bot_id: Some("steve".into()),
+            harness: "claude-code".into(),
+            cwd: "/tmp".into(),
+            title: "hist-c1".into(),
+            token: steve_store::uid("tok"),
+            model: None,
+            reasoning_effort: steve_types::ReasoningEffort::Default,
+        })
+        .unwrap();
+    let (s, relink_self) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", hist_c1.id),
+            Some(json!({"item": done_id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{relink_self}");
+    assert_eq!(store.sessions().get(&hist_c1.id).unwrap().unwrap().cycle, 1);
+
+    // Another item's bound session cannot be hijacked via /link -> 409.
+    let (s, other_item) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"title": "他项", "goal": "防止劫持", "project": null, "bot": "steve"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{other_item}");
+    let other_id = other_item["id"].as_str().unwrap().to_string();
+    let (s, hijack) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc.id),
+            Some(json!({"item": other_id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{hijack}");
+    assert_eq!(
+        store
+            .sessions()
+            .get(&adhoc.id)
+            .unwrap()
+            .unwrap()
+            .item_id
+            .as_deref(),
+        Some(done_id.as_str())
+    );
+
+    // Cross-workspace route-action returns 404 without mutating state.
+    let (s, other_ws) = e
+        .call("POST", "/api/workspaces", Some(json!({"name": "隔离空间"})))
+        .await;
+    assert_eq!(s, 200, "{other_ws}");
+    let other_ws_id = other_ws["id"].as_str().unwrap().to_string();
+    let (s, cross_ws_undo) = e
+        .call_ws(
+            "POST",
+            &format!("/api/thread/{reopen_msg_id}/route-action"),
+            &other_ws_id,
+            Some(json!({"item_id": done_id, "action": "undo_reopen"})),
+        )
+        .await;
+    assert_eq!(s, 404, "{cross_ws_undo}");
+    assert_eq!(store.items().get(&done_id).unwrap().unwrap().cycle, 2);
+
+    // UndoReopen over HTTP -> restores cycle 1 closed item, ends cycle 2 sessions (with cycle=0),
+    // and rejects double click with localized 409 (never raw "already").
+    let (s, undo_res) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{reopen_msg_id}/route-action"),
+            Some(json!({"item_id": done_id, "action": "undo_reopen"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{undo_res}");
+    assert_eq!(undo_res["state"], "undone");
+    assert_eq!(store.items().get(&done_id).unwrap().unwrap().cycle, 1);
+    assert!(store.items().get(&done_id).unwrap().unwrap().is_closed());
+    let adhoc_after = store.sessions().get(&adhoc.id).unwrap().unwrap();
+    assert_eq!(adhoc_after.status, "ended");
+    assert_eq!(adhoc_after.cycle, steve_store::UNDONE_SESSION_CYCLE);
+    let (s, undo_dup) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{reopen_msg_id}/route-action"),
+            Some(json!({"item_id": done_id, "action": "undo_reopen"})),
+        )
+        .await;
+    assert_eq!(s, 409, "{undo_dup}");
+    assert_ne!(undo_dup["error"].as_str(), Some("already"), "{undo_dup}");
+
+    // Linking an unbound live session to an already closed or closing item returns 409.
+    let adhoc2 = store
+        .sessions()
+        .create(&steve_store::NewSession {
+            workspace_id: steve_store::WS.into(),
+            item_id: None,
+            cycle: 1,
+            bot_id: Some("steve".into()),
+            harness: "claude-code".into(),
+            cwd: "/tmp".into(),
+            title: "adhoc2".into(),
+            token: steve_store::uid("tok"),
+            model: None,
+            reasoning_effort: steve_types::ReasoningEffort::Default,
+        })
+        .unwrap();
+    let (s, link_closed) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc2.id),
+            Some(json!({"item": done_id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{link_closed}");
+
+    steve_store::core_fixture::item(
+        &store,
+        &other_id,
+        steve_store::core_fixture::ItemState::Phase("closing"),
+    );
+    let (s, link_closing) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc2.id),
+            Some(json!({"item": other_id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{link_closing}");
+
+    // Target item with kind != "task" returns 409.
+    let non_task = store
+        .items()
+        .create(
+            steve_store::WS,
+            &steve_store::NewItem {
+                title: "非任务事项".into(),
+                goal: "目标".into(),
+                bot_id: "steve".into(),
+                project_id: None,
+                kind: Some("goal".into()),
+                phase: Some(steve_types::ItemPhase::Active),
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let (s, link_non_task) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc2.id),
+            Some(json!({"item": non_task.id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{link_non_task}");
+
+    // Ended or readonly imported session cannot be linked to an open task -> 409.
+    let (s, open_task) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"title": "开放任务", "goal": "校验会话状态", "project": null, "bot": "steve"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{open_task}");
+    let open_task_id = open_task["id"].as_str().unwrap().to_string();
+
+    store
+        .sessions()
+        .patch(
+            &adhoc2.id,
+            &steve_store::SessionPatch {
+                status: Some("ended".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (s, link_ended) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc2.id),
+            Some(json!({"item": open_task_id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{link_ended}");
+
+    let imported_id = store
+        .sessions()
+        .insert_imported(&steve_store::ImportedSession {
+            workspace_id: steve_store::WS.into(),
+            harness: "claude-code".into(),
+            cwd: "/tmp".into(),
+            title: "readonly-import".into(),
+            source: "local".into(),
+            import_key: steve_store::uid("imp"),
+            created: steve_store::now(),
+        })
+        .unwrap();
+    // Set non-ended so the test exercises the `readonly` check specifically, not `ended`.
+    store
+        .sessions()
+        .patch(
+            &imported_id,
+            &steve_store::SessionPatch {
+                status: Some("idle".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (s, link_ro) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{imported_id}/link"),
+            Some(json!({"item": open_task_id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{link_ro}");
+
+    // Cross-workspace session link (both foreign session and foreign target item) returns 404.
+    let (s, link_cross_ws) = e
+        .call_ws(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc2.id),
+            &other_ws_id,
+            Some(json!({"item": open_task_id})),
+        )
+        .await;
+    assert_eq!(s, 404, "{link_cross_ws}");
+    let other_ws_session = store
+        .sessions()
+        .create(&steve_store::NewSession {
+            workspace_id: other_ws_id.clone(),
+            item_id: None,
+            cycle: 1,
+            bot_id: Some("steve".into()),
+            harness: "claude-code".into(),
+            cwd: "/tmp".into(),
+            title: "other-ws-adhoc".into(),
+            token: steve_store::uid("tok"),
+            model: None,
+            reasoning_effort: steve_types::ReasoningEffort::Default,
+        })
+        .unwrap();
+    let (s, link_cross_item) = e
+        .call_ws(
+            "POST",
+            &format!("/api/sessions/{}/link", other_ws_session.id),
+            &other_ws_id,
+            Some(json!({"item": open_task_id})),
+        )
+        .await;
+    assert_eq!(s, 404, "{link_cross_item}");
+}
+
+#[tokio::test]
+async fn item_relations_http_crud_precreation_blocks_and_retype_safety() {
+    let e = start().await;
+    let (_, a) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"goal": "前置或任务 A", "project": null})),
+        )
+        .await;
+    let (_, b) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"goal": "任务 B", "project": null})),
+        )
+        .await;
+    let id_a = a["id"].as_str().unwrap().to_string();
+    let id_b = b["id"].as_str().unwrap().to_string();
+
+    // 1. POST /api/items with initial `blocks` merges into initial `deps` BEFORE launch (0 sessions started on blocked C).
+    let (s, c) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({
+                "goal": "阻塞新建事项 C",
+                "project": null,
+                "relations": [{"target": id_a, "kind": "blocks", "reason": "必须先完成 A"}]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{c}");
+    let id_c = c["id"].as_str().unwrap().to_string();
+    let (_, det_c) = e.call("GET", &format!("/api/items/{id_c}"), None).await;
+    assert_eq!(
+        det_c["deps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| *x == &id_a)
+            .count(),
+        1
+    );
+    assert!(
+        det_c["sessionIds"].as_array().unwrap().is_empty(),
+        "pre-creation Blocks must prevent premature session launch: {det_c}"
+    );
+    assert!(
+        det_c["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_a
+                && r["kind"] == "blocks"
+                && r["reason"] == "必须先完成 A")
+    );
+
+    // Cancel B and attach `relates` from A -> cancelled B.
+    let (s, _) = e
+        .call(
+            "POST",
+            &format!("/api/items/{id_b}/actions"),
+            Some(json!({"action": "drop"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (s, _) = e
+        .call(
+            "POST",
+            &format!("/api/items/{id_a}/relations"),
+            Some(json!({"target": id_b, "kind": "relates", "reason": "引用已取消项"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+
+    // 2. Retype non-existent relation returns 404.
+    let (s, _) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{id_b}/relations/{id_c}"),
+            Some(json!({"from_kind": "from", "to_kind": "relates"})),
+        )
+        .await;
+    assert_eq!(s, 404);
+
+    // 3. Cycle rollback on retype: `A relates C` -> `blocks` conflicts with `C blocks A`.
+    let (s, _) = e
+        .call(
+            "POST",
+            &format!("/api/items/{id_a}/relations"),
+            Some(json!({"target": id_c, "kind": "relates", "reason": "互相关联"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (s, cyc) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{id_a}/relations/{id_c}"),
+            Some(json!({"from_kind": "relates", "to_kind": "blocks"})),
+        )
+        .await;
+    assert_eq!(s, 400, "{cyc}");
+    let (_, det_a_after_cycle) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    assert!(
+        det_a_after_cycle["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_c && r["kind"] == "relates"),
+        "failed cycle retype must preserve relates edge: {det_a_after_cycle}"
+    );
+
+    // 4. Incoming Blocks -> From on A toward C (`C blocks A` -> `C from A`), orientation preserved!
+    let (s, _) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{id_a}/relations/{id_c}"),
+            Some(json!({"from_kind": "blocks", "to_kind": "from", "direction": "incoming"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (_, det_a) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    let (_, det_c_after) = e.call("GET", &format!("/api/items/{id_c}"), None).await;
+    assert!(
+        det_c_after["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_a && r["kind"] == "from")
+    );
+    assert!(
+        !det_a["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_c && r["kind"] == "from")
+    );
+
+    // 5. List snapshot relations_count matches GET /api/items/{id} relations.len().
+    let (_, snap) = e.call("GET", "/api/snapshot", None).await;
+    let list_a = snap["views"]["item"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == id_a)
+        .unwrap();
+    let expected_a = det_a["relations"].as_array().unwrap().len();
+    assert_eq!(
+        list_a
+            .get("relations_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        expected_a
+    );
+
+    // 6. DELETE self-loop relation returns 400 (protects cycle-reopen self-From links).
+    let (s, self_del) = e
+        .call(
+            "DELETE",
+            &format!("/api/items/{id_a}/relations/{id_a}?kind=from"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 400, "{self_del}");
+
+    // 7. PATCH same-kind with `reason: ""` clears stored reason; repeating is a Noop (no extra timeline).
+    let (s, _) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{id_a}/relations/{id_b}"),
+            Some(json!({"from_kind": "relates", "to_kind": "relates", "reason": ""})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (_, det_a_cleared) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    let rel_ab = det_a_cleared["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["item_id"] == id_b && r["kind"] == "relates")
+        .unwrap();
+    assert!(
+        rel_ab.get("reason").is_none() || rel_ab["reason"].is_null(),
+        "{rel_ab}"
+    );
+    let tl_len = det_a_cleared["timeline"].as_array().unwrap().len();
+    let (s, _) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{id_a}/relations/{id_b}"),
+            Some(json!({"from_kind": "relates", "to_kind": "relates", "reason": ""})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (_, det_a_repeat) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    assert_eq!(det_a_repeat["timeline"].as_array().unwrap().len(), tl_len);
+
+    // 8. Cross-workspace relation CRUD endpoints return 404 without mutating state.
+    let (s, other_ws) = e
+        .call("POST", "/api/workspaces", Some(json!({"name": "隔离空间"})))
+        .await;
+    assert_eq!(s, 200, "{other_ws}");
+    let other_ws_id = other_ws["id"].as_str().unwrap();
+    let (s, _) = e
+        .call_ws(
+            "GET",
+            &format!("/api/items/{id_a}/relations"),
+            other_ws_id,
+            None,
+        )
+        .await;
+    assert_eq!(s, 404);
+    let (s, _) = e
+        .call_ws(
+            "POST",
+            &format!("/api/items/{id_a}/relations"),
+            other_ws_id,
+            Some(json!({"target": id_b, "kind": "from"})),
+        )
+        .await;
+    assert_eq!(s, 404);
+    let (s, _) = e
+        .call_ws(
+            "PATCH",
+            &format!("/api/items/{id_a}/relations/{id_b}"),
+            other_ws_id,
+            Some(json!({"from_kind": "relates", "to_kind": "from"})),
+        )
+        .await;
+    assert_eq!(s, 404);
+    let (s, _) = e
+        .call_ws(
+            "DELETE",
+            &format!("/api/items/{id_a}/relations/{id_b}?kind=relates"),
+            other_ws_id,
+            None,
+        )
+        .await;
+    assert_eq!(s, 404);
 }

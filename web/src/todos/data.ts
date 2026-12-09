@@ -6,21 +6,52 @@ import { modReq, qs } from "@/api"
 import { t } from "@/i18n"
 import { st, toast, useHubEvents, type ModuleEvent } from "@/store"
 import type { HubEvent } from "@/api"
+import type { StepWait, TodoAssignee, TodoDropReason } from "@/gen"
 import type { Goal, Todo, TodoState } from "./model"
 
-export type NewTodo = { text: string; kind?: "todo" | "goal"; parent?: string; due?: number; due_date?: string; target_date?: string; pri?: number; star?: boolean; recur?: string }
+export type NewTodo = {
+  text: string
+  kind?: "todo" | "goal"
+  parent?: string
+  assignee?: TodoAssignee
+  waits?: StepWait[]
+  due?: number
+  due_date?: string
+  target_date?: string
+  pri?: number
+  star?: boolean
+  recur?: string
+}
 /** an absent field stays, `null` clears it */
-export type TodoPatch = Partial<{ text: string; parent: string | null; due: number | null; due_date: string | null; target_date: string | null; pri: number; star: boolean; recur: string | null; snooze_until: number | null }>
+export type TodoPatch = Partial<{
+  text: string
+  parent: string | null
+  assignee: TodoAssignee
+  due: number | null
+  due_date: string | null
+  target_date: string | null
+  pri: number
+  star: boolean
+  recur: string | null
+  snooze_until: number | null
+}>
 type Changed = { change?: string | null }
+export type TodoStateOptions = string | { item?: string; reason?: TodoDropReason }
 
 const enc = encodeURIComponent
 export const todosApi = {
-  list: (q: { state?: TodoState; kind?: "todo" | "goal"; parent?: string; limit?: number } = {}) => modReq<{ todos: Todo[] }>("GET", "/digest/todos" + qs(q)),
+  list: (q: { state?: TodoState; kind?: "todo" | "goal"; parent?: string; assignee?: TodoAssignee; limit?: number } = {}) => modReq<{ todos: Todo[] }>("GET", "/digest/todos" + qs(q)),
   get: (id: string) => modReq<Todo | Goal>("GET", `/digest/todos/${enc(id)}`),
   add: (b: NewTodo) => modReq<{ id: string; change: string }>("POST", "/digest/todos", b),
   patch: (id: string, p: TodoPatch) => modReq<{ ok: true; change: string }>("PATCH", `/digest/todos/${enc(id)}`, p),
-  state: (id: string, state: TodoState, item?: string) => modReq<{ ok: true; change: string; next: string | null }>("POST", `/digest/todos/${enc(id)}`, item ? { state, item } : { state }),
+  state: (id: string, state: TodoState, opts?: TodoStateOptions) => {
+    const body = typeof opts === "string"
+      ? { state, item: opts }
+      : { state, ...(opts?.item ? { item: opts.item } : {}), ...(opts?.reason ? { reason: opts.reason } : {}) }
+    return modReq<{ ok: true; change: string; next: string | null }>("POST", `/digest/todos/${enc(id)}`, body)
+  },
   link: (id: string, item: string, linked = true) => modReq<{ changed: boolean; change: string | null }>("POST", `/digest/todos/${enc(id)}/items`, { item, linked }),
+  keep: (id: string) => modReq<{ ok: true }>("POST", `/digest/todos/${enc(id)}/keep`, {}),
   undo: (change: string) => modReq<unknown>("POST", `/digest/changes/${enc(change)}/undo`, {}),
 }
 
@@ -31,6 +62,25 @@ const shared: Shared = { ws: null, todos: null, error: null, ver: 0 }
 const subs = new Set<() => void>()
 const bump = () => { shared.ver++; subs.forEach((f) => f()) }
 let inflight: Promise<void> | null = null, again = false
+
+/** Optimistically transitions a loaded todo in shared memory; `loadTodos()` reconciles in `finally`. */
+export function applyOptimisticTodoState(id: string, state: TodoState, now = Date.now()) {
+  if (!shared.todos) return
+  let changed = false
+  shared.todos = shared.todos.map((td) => {
+    if (td.id !== id) return td
+    changed = true
+    return {
+      ...td,
+      state,
+      writer: td.writer.startsWith("source:") ? (st.me?.user_id ?? "you") : td.writer,
+      source_closed_label: null,
+      closed: state === "done" ? now : state === "open" ? null : td.closed,
+      updated: now,
+    }
+  })
+  if (changed) bump()
+}
 
 /** (re)loads the list; a call while one is on its way loads once more after it */
 export function loadTodos(): Promise<void> {

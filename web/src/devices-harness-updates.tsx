@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { ChevronRightIcon, DownloadIcon, LockIcon } from "lucide-react"
 import { api } from "@/api"
-import { IntegrationRow, IntegrationSection } from "@/components/affect/integration-settings-clean"
 import { Badge } from "@/components/affect/badge-clean"
+import { Switch } from "@/components/affect/switch-clean"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
-import { Switch } from "@/components/ui/switch"
 import { useDevices } from "@/devices-data"
 import { useT } from "@/i18n"
 import type { NodeTab } from "@/node-detail-model"
@@ -17,10 +16,12 @@ import {
   hasUnmetRequirement,
   hasUpgradeAction,
   isAutoUpgradeOverridden,
+  isReceiptVisible,
   receiptStatus,
   selfUpdateTargets,
   supportsAutoUpgrade,
   unmetRequirementComponents,
+  UPGRADE_RECEIPT_TTL_MS,
   updateTargets,
   type HarnessAutoUpgradeMode,
   type HarnessAutoUpgradePolicy,
@@ -30,24 +31,27 @@ import {
 } from "@/harness-update-status"
 import { isUpgradeOnlyLink, type NodeView } from "@/device-model"
 
-/** Cache by Node id only; every receipt, installed version, and auto-upgrade policy comes from that target's API. */
+/** Cache by Node id only; receipts, installed versions, and auto-upgrade policy belong to that Node. */
 const cache = new Map<string, HarnessUpdates>()
 
-export const DEFAULT_AUTO_POLICY: HarnessAutoUpgradePolicy = { enabled: false, harnesses: {} }
+export const DEFAULT_AUTO_POLICY: HarnessAutoUpgradePolicy = { enabled: true, harnesses: {} }
 
-/** Shared state and actions for Node harness updates, used by both the unified Harness tab and Overview's "Needs your attention". */
+/** Shared state and actions for Node harness updates, used by AI Tools tab and Overview attention. */
 export function useNodeHarnessUpdates(v: NodeView) {
   useStore()
-  const t = useT(), { refreshHarnesses } = useDevices()
+  const t = useT(), { refreshHarnesses, harnesses, reloadMaintenanceLog } = useDevices()
   const [data, setData] = useState<HarnessUpdates | null>(() => cache.get(v.id) ?? null)
   const [busy, setBusy] = useState(false), [error, setError] = useState("")
   const [message, setMessage] = useState("")
   const [requesting, setRequesting] = useState<string | null>(null)
   const [savingAuto, setSavingAuto] = useState<string | null>(null)
+  const [finishedAt, setFinishedAt] = useState<Record<string, number>>({})
+  const [, setNowTick] = useState(() => Date.now())
   const reading = useRef(false), sending = useRef(false), mounted = useRef(true)
   const seeded = useRef(false), seenSucceeded = useRef<Set<string>>(new Set())
 
   const upgradeOnly = isUpgradeOnlyLink(v)
+  const probeReport = harnesses?.[v.id]
 
   const reload = useCallback(async (fresh = false) => {
     if (reading.current || upgradeOnly) return
@@ -58,31 +62,41 @@ export function useNodeHarnessUpdates(v: NodeView) {
       if (result.report && result.report.node !== v.id) throw new Error(t("devices:harnessUpdates.wrongNode"))
       cache.set(v.id, result)
       let newlySucceeded = false
-      for (const receipt of Object.values(result.runs ?? {})) {
+      const newlyFinishedAt: Record<string, number> = {}
+      const now = Date.now()
+      for (const [harnessId, receipt] of Object.entries(result.runs ?? {})) {
         if (receiptStatus(receipt) === "succeeded" && !seenSucceeded.current.has(receipt.operation)) {
           seenSucceeded.current.add(receipt.operation)
+          newlyFinishedAt[harnessId] = now
           if (seeded.current) newlySucceeded = true
         }
       }
       seeded.current = true
       if (mounted.current) {
+        if (Object.keys(newlyFinishedAt).length > 0) {
+          setFinishedAt((prev) => ({ ...newlyFinishedAt, ...prev }))
+        }
         setData(result)
         setError("")
       }
-      if (newlySucceeded) void refreshHarnesses(v.id)
+      if (newlySucceeded) {
+        void refreshHarnesses(v.id)
+        reloadMaintenanceLog()
+      }
     } catch (e) {
       if (mounted.current) setError((e as Error).message)
     } finally {
       reading.current = false
       if (mounted.current) setBusy(false)
     }
-  }, [v.id, t, refreshHarnesses, upgradeOnly])
+  }, [v.id, t, refreshHarnesses, reloadMaintenanceLog, upgradeOnly])
 
   useEffect(() => {
     mounted.current = true
     seeded.current = false
     seenSucceeded.current = new Set()
     setData(cache.get(v.id) ?? null)
+    setFinishedAt({})
     if (st.owner && v.state !== "revoked" && !upgradeOnly) void reload()
     return () => { mounted.current = false }
   }, [reload, v.id, v.state, st.owner, upgradeOnly])
@@ -98,6 +112,14 @@ export function useNodeHarnessUpdates(v: NodeView) {
     document.addEventListener("visibilitychange", visible)
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", visible) }
   }, [reload, active, v.state, st.owner, upgradeOnly])
+
+  // Refresh clock while any succeeded receipt is still visible so it auto-retires after UPGRADE_RECEIPT_TTL_MS.
+  const hasVisibleSucceeded = Object.values(finishedAt).some((ts) => Date.now() - ts < UPGRADE_RECEIPT_TTL_MS)
+  useEffect(() => {
+    if (!hasVisibleSucceeded) return
+    const tmr = setInterval(() => setNowTick(Date.now()), 5000)
+    return () => clearInterval(tmr)
+  }, [hasVisibleSucceeded])
 
   const prevPolicyExec = useRef<{ id: string; exec?: boolean }>({ id: v.id, exec: v.node?.host?.policy?.policy.exec })
   const policyExec = v.node?.host?.policy?.policy.exec
@@ -158,7 +180,7 @@ export function useNodeHarnessUpdates(v: NodeView) {
   }, [v.id, v.linked, v.state, data?.error, reload])
 
   const upgradeAvailable = useCallback(async () => {
-    const targets = availableUpgradableHarnesses(data)
+    const targets = availableUpgradableHarnesses(data, probeReport)
     if (sending.current || !targets.length || !v.linked || v.state !== "active" || !st.owner || data?.error) return
     sending.current = true
     setRequesting(targets.length === 1 ? targets[0].harness : "__all__")
@@ -193,7 +215,7 @@ export function useNodeHarnessUpdates(v: NodeView) {
         void reload()
       }
     }
-  }, [data, v.id, v.linked, v.state, reload])
+  }, [data, probeReport, v.id, v.linked, v.state, reload])
 
   const setNodeAutoUpgrade = useCallback(async (enabled: boolean) => {
     if (!st.owner || v.state === "revoked" || savingAuto) return
@@ -244,6 +266,7 @@ export function useNodeHarnessUpdates(v: NodeView) {
     message,
     requesting,
     savingAuto,
+    finishedAt,
     unavailable,
     reload,
     upgrade,
@@ -255,7 +278,7 @@ export function useNodeHarnessUpdates(v: NodeView) {
 
 export type NodeHarnessUpdatesState = ReturnType<typeof useNodeHarnessUpdates>
 
-/** Node-level auto-upgrade master toggle, displayed at the top of the Harness tab. */
+/** Node-level auto-upgrade master toggle, rendered cleanly without explanatory walls of text. */
 export function NodeAutoUpgradeBar({ state }: { state: NodeHarnessUpdatesState }) {
   useStore()
   const t = useT()
@@ -263,7 +286,7 @@ export function NodeAutoUpgradeBar({ state }: { state: NodeHarnessUpdatesState }
   const policy = state.data?.auto_upgrade ?? DEFAULT_AUTO_POLICY
   return (
     <div
-      className="flex items-center justify-between gap-3 rounded-xl border border-border/60 bg-muted/35 px-3.5 py-2.5"
+      className="devices-surface flex items-center justify-between gap-3 px-4 py-3"
       data-harness-auto-upgrade-card
     >
       <div className="min-w-0">
@@ -271,9 +294,10 @@ export function NodeAutoUpgradeBar({ state }: { state: NodeHarnessUpdatesState }
         <p className="type-footnote text-muted-foreground">{t("devices:harnessUpdates.autoNodeSub")}</p>
       </div>
       <Switch
+        size="sm"
         checked={policy.enabled}
         disabled={!st.owner || !state.data || state.unavailable || state.savingAuto !== null}
-        onCheckedChange={(checked) => void state.setNodeAutoUpgrade(checked)}
+        onChange={(e) => void state.setNodeAutoUpgrade(e.currentTarget.checked)}
         aria-label={t("devices:harnessUpdates.autoNodeTitle")}
         data-harness-auto-upgrade-node
       />
@@ -281,7 +305,7 @@ export function NodeAutoUpgradeBar({ state }: { state: NodeHarnessUpdatesState }
   )
 }
 
-/** Single shared explanation whenever a Node's `policy.json` (`"exec": false`) blocks adapter installs or upgrades. */
+/** Shared notice whenever a Node's policy (`policy.json` -> `exec: false`) blocks remote actions. */
 export function ExecDeniedNotice({
   local = false,
   context = "upgrade",
@@ -294,7 +318,7 @@ export function ExecDeniedNotice({
   const t = useT()
   return (
     <div
-      className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-muted/40 px-3 py-2 type-footnote"
+      className="flex flex-col gap-1.5 rounded-lg bg-muted/45 px-3 py-2.5 type-footnote"
       data-harness-blocked-reason="exec_denied"
     >
       <div className="flex items-start gap-1.5 font-medium text-foreground">
@@ -316,52 +340,57 @@ export function ExecDeniedNotice({
       </p>
       {onOpenTab && (
         <div>
-          <Button
-            size="xs"
-            variant="ghost"
-            className="group h-auto px-0 py-0.5 text-blue hover:bg-transparent"
-            onClick={() => onOpenTab("access")}
+          <button
+            type="button"
+            className="devices-link inline-flex items-center gap-0.5 type-footnote"
+            onClick={() => onOpenTab("settings")}
             data-open-access-policy
           >
-            <span className="steve-link">{t("devices:harnessUpdates.execDenied.openAccess")}</span>
+            <span>{t("devices:harnessUpdates.execDenied.openSettings")}</span>
             <ChevronRightIcon className="size-3.5" aria-hidden />
-          </Button>
+          </button>
         </div>
       )}
     </div>
   )
 }
 
-/** Compact on-card upgrade bar: shown only when an upgrade is actionable, active, blocked, or has a receipt. */
+/** Compact on-row upgrade bar: never renders "succeeded" beside an upgrade CTA, preserving unmet requirement notices. */
 export function HarnessUpgradeBanner({
   h,
   receipt,
+  finishedAtMs,
+  autoFailed,
   requesting,
   disabled,
   retry,
   showButton = true,
+  suppressExecDenied = false,
   local = false,
   onOpenTab,
   upgrade,
 }: {
   h: HarnessUpdate
   receipt?: HarnessReceipt | null
+  finishedAtMs?: number | null
+  autoFailed?: Record<string, string> | null
   requesting: boolean
   disabled: boolean
   retry: boolean
   showButton?: boolean
+  suppressExecDenied?: boolean
   local?: boolean
   onOpenTab?: (tab: NodeTab) => void
   upgrade: (retry: boolean) => void
 }) {
   const t = useT()
-  const status = receiptStatus(receipt)
   const versions = updateTargets(h)
-  const selfTargets = selfUpdateTargets(h)
   const canAction = showButton && hasUpgradeAction(h)
-  const available = Object.keys(versions).length > 0
-  const selfOnly = !available && selfTargets.length > 0
+  const showReceipt = isReceiptVisible(receipt, canAction, finishedAtMs)
+  const status = showReceipt ? receiptStatus(receipt) : null
   const activeSessions = h.active_sessions ?? 0
+  const autoFailedTargets = autoFailed ? Object.entries(autoFailed) : []
+  const blockedReason = suppressExecDenied && h.blocked_reason === "exec_denied" ? undefined : h.blocked_reason
   const detail =
     receipt?.state.state === "unknown"
       ? receipt.state.reason
@@ -374,11 +403,13 @@ export function HarnessUpgradeBanner({
     .map((c) => `${c.name} ${c.installed ?? "—"} < ${c.minimum ?? "—"}`)
     .join(" · ")
 
-  if (!canAction && !receipt && !requesting && !h.blocked_reason && !requirementUnmet) return null
+  if (!canAction && !showReceipt && !requesting && !blockedReason && autoFailedTargets.length === 0 && !requirementUnmet) return null
 
-  const upgradableSummary = h.components
-    .filter((c) => c.can_upgrade && c.state === "available" && c.latest && c.latest !== c.installed)
-    .map((c) => `${c.name} ${c.installed ?? "—"} → ${c.latest}`)
+  const upgradableSummary = Object.keys(versions).length > 0
+    ? h.components
+        .filter((c) => c.can_upgrade && c.state === "available" && c.latest && c.latest !== c.installed)
+        .map((c) => `${c.name} ${c.installed ?? "—"} → ${c.latest}`)
+    : []
 
   const buttonLabel = requesting
     ? t("devices:harnessUpdates.requesting")
@@ -390,36 +421,47 @@ export function HarnessUpgradeBanner({
           ? t("devices:harnessUpdates.retry")
           : activeSessions > 0
             ? t("devices:harnessUpdates.upgradeWhenIdle")
-            : selfOnly
-              ? t("devices:harnessUpdates.checkAndUpgrade")
-              : t("devices:harnessUpdates.upgrade")
+            : t("devices:harnessUpdates.upgrade")
 
   return (
-    <IntegrationSection>
-      <div className="flex flex-col gap-2">
-        {requirementUnmet && status !== "waiting" && status !== "running" && (
-          <p
-            className="rounded-lg bg-attention/10 px-2.5 py-1.5 type-footnote text-attention"
-            role="alert"
-            data-harness-requirement-unmet
-          >
-            {t("devices:harnessUpdates.requirementUnmetNotice", { detail: unmetDetail || h.name })}
+    <div className="flex flex-col gap-2 border-t border-border/60 pt-2">
+      {requirementUnmet && status !== "waiting" && status !== "running" && (
+        <p
+          className="rounded-lg bg-attention/10 px-2.5 py-1.5 type-footnote text-attention"
+          role="alert"
+          data-harness-requirement-unmet
+        >
+          {t("devices:harnessUpdates.requirementUnmetNotice", { detail: unmetDetail || h.name })}
+        </p>
+      )}
+      {autoFailedTargets.length > 0 && (
+        <div
+          className="rounded-lg bg-destructive/10 px-3 py-1.5 type-footnote text-destructive"
+          role="alert"
+          data-harness-auto-failed={h.harness}
+        >
+          {t("devices:harnessUpdates.autoFailedNote", {
+            detail: autoFailedTargets
+              .map(([compId, version]) => `${h.components.find((c) => c.id === compId)?.name ?? compId} → ${version}`)
+              .join("; "),
+          })}
+        </div>
+      )}
+      {activeSessions > 0 && canAction && status !== "waiting" && status !== "running" && (
+        <p className="type-footnote text-attention" data-harness-active-sessions={activeSessions}>
+          {t("devices:harnessUpdates.activeSessionsNotice", { count: activeSessions })}
+        </p>
+      )}
+      {blockedReason && status !== "waiting" && status !== "running" && (
+        blockedReason === "exec_denied" ? (
+          <ExecDeniedNotice local={local} context="upgrade" onOpenTab={onOpenTab} />
+        ) : (
+          <p className="type-footnote text-muted-foreground" data-harness-blocked-reason={blockedReason}>
+            {t(`devices:harnessUpdates.blockReason.${blockedReason}`)}
           </p>
-        )}
-        {activeSessions > 0 && canAction && status !== "waiting" && status !== "running" && (
-          <p className="type-footnote text-attention" data-harness-active-sessions={activeSessions}>
-            {t("devices:harnessUpdates.activeSessionsNotice", { count: activeSessions })}
-          </p>
-        )}
-        {h.blocked_reason && status !== "waiting" && status !== "running" && (
-          h.blocked_reason === "exec_denied" ? (
-            <ExecDeniedNotice local={local} context="upgrade" onOpenTab={onOpenTab} />
-          ) : (
-            <p className="type-footnote text-muted-foreground" data-harness-blocked-reason={h.blocked_reason}>
-              {t(`devices:harnessUpdates.blockReason.${h.blocked_reason}`)}
-            </p>
-          )
-        )}
+        )
+      )}
+      {(upgradableSummary.length > 0 || canAction || status) && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           {upgradableSummary.length > 0 && (
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 type-footnote text-muted-foreground">
@@ -451,43 +493,61 @@ export function HarnessUpgradeBanner({
             )}
           </div>
         </div>
-        {status === "unknown" && (
-          <p className="type-footnote text-muted-foreground">
-            {t(retry ? "devices:harnessUpdates.unknownRetry" : "devices:harnessUpdates.unknown")}
-          </p>
-        )}
-        {(status === "failed" || status === "unknown") && detail && (
-          <p
-            className="rounded-lg bg-attention/10 px-2.5 py-1.5 type-footnote text-attention break-words whitespace-pre-wrap"
-            role="alert"
-            data-harness-upgrade-detail
-          >
-            {detail}
-          </p>
-        )}
-      </div>
-    </IntegrationSection>
+      )}
+      {status === "unknown" && (
+        <p className="type-footnote text-muted-foreground">
+          {t(retry ? "devices:harnessUpdates.unknownRetry" : "devices:harnessUpdates.unknown")}
+        </p>
+      )}
+      {(status === "failed" || status === "unknown") && detail && (
+        <p
+          className="rounded-lg bg-attention/10 px-2.5 py-1.5 type-footnote text-attention break-words whitespace-pre-wrap"
+          role="alert"
+          data-harness-upgrade-detail
+        >
+          {detail}
+        </p>
+      )}
+    </div>
   )
 }
 
-/** Secondary component version breakdown and per-harness auto-upgrade override, tucked inside Details. */
+/** Secondary component version breakdown, manual self-updater (tucked in Details), and per-tool auto-upgrade switch. */
 export function HarnessUpgradeDetails({
   h,
+  receipt,
   policy,
+  requesting,
+  disabled,
   savingAuto,
   canEditAuto,
+  onSelfUpdate,
   onAutoMode,
 }: {
   h: HarnessUpdate
+  receipt?: HarnessReceipt | null
   policy: HarnessAutoUpgradePolicy
+  requesting?: boolean
+  disabled?: boolean
   savingAuto: boolean
   canEditAuto: boolean
+  onSelfUpdate?: () => void
   onAutoMode: (mode: HarnessAutoUpgradeMode) => void
 }) {
   const t = useT()
   const autoSupported = supportsAutoUpgrade(h)
   const autoEffective = effectiveAutoUpgrade(policy, h.harness)
   const autoOverridden = isAutoUpgradeOverridden(policy, h.harness)
+  const selfTargets = selfUpdateTargets(h)
+  const status = receiptStatus(receipt)
+  const showManualSelfUpdate =
+    st.owner &&
+    selfTargets.length > 0 &&
+    h.can_upgrade &&
+    status !== "succeeded" &&
+    status !== "running" &&
+    status !== "waiting" &&
+    !hasUpgradeAction(h)
 
   const autoHint = !autoSupported
     ? t("devices:harnessUpdates.autoUnsupported")
@@ -522,9 +582,7 @@ export function HarnessUpgradeDetails({
                           ? "warning"
                           : c.state === "current"
                             ? "success"
-                            : c.state === "check_on_upgrade"
-                              ? "info"
-                              : "neutral"
+                            : "neutral"
                       }
                     >
                       {t(`devices:harnessUpdates.state.${c.state}`)}
@@ -574,7 +632,21 @@ export function HarnessUpgradeDetails({
                     </p>
                   )}
                   {c.state === "check_on_upgrade" && (
-                    <p className="mt-1 text-muted-foreground">{t("devices:harnessUpdates.checkOnUpgradeNote")}</p>
+                    <div className="mt-1 flex flex-wrap items-center gap-2">
+                      <p className="text-muted-foreground">{t("devices:harnessUpdates.checkOnUpgradeNote")}</p>
+                      {showManualSelfUpdate && onSelfUpdate && (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={disabled || requesting}
+                          onClick={onSelfUpdate}
+                          data-harness-upgrade-manual={h.harness}
+                        >
+                          {requesting ? <Spinner /> : <DownloadIcon />}
+                          {t("devices:harnessUpdates.checkAndUpgrade")}
+                        </Button>
+                      )}
+                    </div>
                   )}
                 </li>
               )
@@ -584,8 +656,12 @@ export function HarnessUpgradeDetails({
       )}
 
       {canEditAuto && (
-        <div className="border-t border-border/60 pt-2">
-          <IntegrationRow title={t("devices:harnessUpdates.autoHarnessTitle")} hint={autoHint}>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+          <div className="min-w-0">
+            <div className="type-callout text-foreground">{t("devices:harnessUpdates.autoHarnessTitle")}</div>
+            <div className="type-footnote text-muted-foreground">{autoHint}</div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
             {autoSupported && autoOverridden && (
               <Button
                 size="xs"
@@ -601,11 +677,11 @@ export function HarnessUpgradeDetails({
               size="sm"
               checked={autoSupported && autoEffective}
               disabled={savingAuto || !autoSupported}
-              onCheckedChange={(next) => onAutoMode(next ? "on" : "off")}
+              onChange={(e) => onAutoMode(e.currentTarget.checked ? "on" : "off")}
               aria-label={t("devices:harnessUpdates.autoHarnessAria", { name: h.name })}
               data-harness-auto-upgrade={h.harness}
             />
-          </IntegrationRow>
+          </div>
         </div>
       )}
     </div>

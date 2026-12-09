@@ -403,7 +403,7 @@ try {
               text: ci.id,
               item_id: ci.id,
               created: now + rev,
-              meta: { origin: originId, card_only: true, card: { item: ci.id, state: "run" } },
+              meta: { origin: originId, reply_to: msgId, card_only: true, card: { item: ci.id, state: "run" } },
             }))
           }
         } else if (body.take && createdItems.length === 1) {
@@ -491,8 +491,33 @@ try {
     assert.equal((await postBatch).status(), 200)
     await batch.waitFor({ state: "detached" })
     assert.equal(await page.locator('[data-msg="m_offer_batch"] [data-card-link]').count(), 0, "batch offer message must not repeat card links after batch summary/card messages exist")
-    await page.locator('[data-msg^="card_m_offer_batch_"]').first().waitFor()
-    assert.equal(await page.locator('[data-msg^="card_m_offer_batch_"] [data-quote]').count(), 0, "batch card_only messages must not repeat quote header")
+    const scroller = page.locator('[data-chat-scroll]')
+    const savedScrollTop = await scroller.evaluate((el) => el.scrollTop)
+    const batchCardQuotesHandle = await page.waitForFunction(() => {
+      const el = document.querySelector("[data-chat-scroll]")
+      if (el) {
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight)
+        if (Math.abs(el.scrollTop - maxTop) > 1) {
+          el.scrollTop = el.scrollHeight
+          el.dispatchEvent(new Event("scroll"))
+        }
+      }
+      const quotes = Array.from(
+        document.querySelectorAll('[data-msg^="card_m_offer_batch_"] [data-quote="m_offer_batch"]'),
+      ).map((node) => (node instanceof HTMLElement ? node.innerText.trim() : ""))
+      return quotes.length === 2 && quotes.every(Boolean) ? quotes : null
+    })
+    const batchCardQuotes = await batchCardQuotesHandle.jsonValue()
+    assert.equal(batchCardQuotes.length, 2, `each batch card_only message must quote m_offer_batch: ${JSON.stringify(batchCardQuotes)}`)
+    assert.match(batchCardQuotes[0], /Steve .* 推荐的「后端接口」/)
+    assert.match(batchCardQuotes[1], /Steve .* 推荐的「前端页面」/)
+    for (const qt of batchCardQuotes) {
+      assert.doesNotMatch(qt, /建议拆解为后端与前端两步并行推进/)
+    }
+    await scroller.evaluate((el, y) => {
+      el.scrollTop = y
+      el.dispatchEvent(new Event("scroll"))
+    }, savedScrollTop)
     assert.equal(offerCalls.length, 2)
     assert.deepEqual(offerCalls[1], {
       id: "m_offer_batch",
@@ -615,7 +640,43 @@ try {
     assert.deepEqual(offerCalls[5], { id: "m_offer_2", body: { take: true, offer_id: "o1", bot: "bot_doc" } })
     assert.deepEqual(offerCalls[6], { id: "m_offer_2", body: { take: true, offer_id: "o1", bot: "bot_doc" } })
 
+    const scrollVirtualizedTo = async (selector) => {
+      const deadline = Date.now() + 10_000
+      while (Date.now() < deadline) {
+        const status = await page.evaluate((sel) => {
+          const scrollerEl = document.querySelector("[data-chat-scroll]")
+          if (!scrollerEl) return "missing"
+          const target = document.querySelector(sel)
+          if (target) {
+            const sr = scrollerEl.getBoundingClientRect()
+            const tr = target.getBoundingClientRect()
+            const visible = tr.height > 0 && tr.bottom > sr.top + 8 && tr.top < sr.bottom - 8
+            if (visible) return "ready"
+            scrollerEl.scrollTop = Math.max(0, scrollerEl.scrollTop + (tr.top - sr.top) - Math.floor(sr.height / 3))
+            scrollerEl.dispatchEvent(new Event("scroll"))
+            return "centering"
+          }
+          const maxTop = Math.max(0, scrollerEl.scrollHeight - scrollerEl.clientHeight)
+          if (scrollerEl.scrollTop >= maxTop - 1) {
+            scrollerEl.scrollTop = 0
+          } else {
+            const step = Math.max(120, Math.floor(scrollerEl.clientHeight * 0.35))
+            scrollerEl.scrollTop = Math.min(maxTop, scrollerEl.scrollTop + step)
+          }
+          scrollerEl.dispatchEvent(new Event("scroll"))
+          return "scanning"
+        }, selector)
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+        if (status === "ready") {
+          const stillMounted = await page.evaluate((sel) => Boolean(document.querySelector(sel)), selector)
+          if (stillMounted) return
+        }
+      }
+      throw new Error(`Timed out scrolling virtualized chat to ${selector}`)
+    }
+
     // 4. Rejected Steve choice surfaces the real rejection reason, blocks take until owner switches Bot.
+    await scrollVirtualizedTo('[data-offer-bot="m_offer_3"]')
     const bot3 = page.locator('[data-offer-bot="m_offer_3"]')
     await bot3.waitFor()
     assert.match(await bot3.innerText(), /停用测试 Bot（不可用）/)
@@ -635,8 +696,8 @@ try {
     assert.deepEqual(offerCalls[7], { id: "m_offer_3", body: { take: true, offer_id: "o1", bot: "steve" } })
 
     // 5. Pre-creation project_needed OFFER card surfaces fallback title badge and blocks take until project selected.
+    await scrollVirtualizedTo('[data-offer="m_offer_4"]')
     const offer4 = page.locator('[data-offer="m_offer_4"]')
-    await offer4.scrollIntoViewIfNeeded()
     await offer4.waitFor()
     await offer4.locator('[data-title-fallback]').waitFor()
     assert.equal(await offer4.locator('[data-offer-take]').isDisabled(), true)
@@ -800,8 +861,108 @@ try {
     assert.equal(await page.locator('[data-offer="m_offer_single"] [data-node-picker]').count(), 0, "single-node setup without tags must hide redundant Node picker")
     await page.close()
   }
+
+  // Relocated flow-back cards quoting a proactive offer message show the offer title (not Steve's opening text) and jump back on click; direct items still quote user text.
+  {
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1280, height: 700 }, reducedMotion: "reduce" })
+    page.setDefaultTimeout(10_000)
+    page.on("pageerror", (e) => errors.push(e.message))
+    page.on("console", (m) => { if (m.type() === "error" && m.text().includes("Base UI:")) errors.push(m.text()) })
+    const relocItems = [
+      itemView({ id: "ST-90", title: "排查线上告警", bot_id: "dev", project_id: null, state: { kind: "active" }, created: now - 55_000, updated: now - 10_000 }),
+      itemView({ id: "ST-91", title: "直接修一下登录", bot_id: "dev", project_id: null, state: { kind: "active" }, created: now - 40_000, updated: now - 5_000 }),
+    ]
+    const relocMessages = [
+      messageView({ id: "u_greet", ws: "default", author: "me", text: "hi", created: now - 60_000 }),
+      messageView({
+        id: "m_offer_reloc",
+        ws: "default",
+        author: "steve",
+        text: "你好，有什么可以帮你的？",
+        created: now - 55_000,
+        meta: {
+          origin: "u_greet",
+          offers: [{ id: "o_alert", title: "排查线上告警", goal: "检查告警原因", project: null, tags: [], bot: "dev", node: null, node_tags: [], deps: [], reason: "steve_selected", state: "taken", item: "ST-90" }],
+        },
+      }),
+      messageView({ id: "u_direct", ws: "default", author: "me", text: "直接修一下登录", created: now - 45_000 }),
+      messageView({ id: "m_gap_1", ws: "default", author: "steve", text: "中间消息 1", created: now - 40_000 }),
+      messageView({ id: "m_gap_2", ws: "default", author: "me", text: "中间消息 2", created: now - 35_000 }),
+      messageView({ id: "m_gap_3", ws: "default", author: "steve", text: "中间消息 3", created: now - 30_000 }),
+      messageView({
+        id: "m_moved_offer",
+        ws: "default",
+        author: "steve",
+        text: "ST-90 交付了：已定位原因",
+        item_id: "ST-90",
+        created: now - 20_000,
+        meta: {
+          origin: "u_greet",
+          reply_to: "m_offer_reloc",
+          card_only: true,
+          card: { item: "ST-90", state: "deliver", at: now - 20_000, delivery: { text: "已定位原因", full: false, at: now - 20_000 } },
+        },
+      }),
+      messageView({
+        id: "m_moved_direct",
+        ws: "default",
+        author: "steve",
+        text: "ST-91",
+        item_id: "ST-91",
+        created: now - 10_000,
+        meta: {
+          origin: "u_direct",
+          reply_to: "u_direct",
+          card_only: true,
+          card: { item: "ST-91", state: "run", at: now - 10_000 },
+        },
+      }),
+    ]
+    await page.route("**/*", async (route) => {
+      const u = new URL(route.request().url())
+      if (u.origin !== base) return route.abort()
+      if (u.pathname === "/auth/hello") return route.fulfill({ json: { name: "steve", version: "fixture", api: 2, login: { token: false, oidc: false } } })
+      if (!u.pathname.startsWith("/api/")) return route.continue()
+      const p = u.pathname
+      if (p === "/api/stream") return route.continue({ url: `http://127.0.0.1:${ssePort}${u.pathname}${u.search}` })
+      if (p === "/api/shell") return route.fulfill({ json: { modules: { feishuRegistration: false }, version: "fixture", web_version: "fixture", owner: true, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })), projects: [], tags: [], tagUses: {}, settings: { onboard: "1" }, devices: [], runtimes } })
+      if (p === "/api/runtimes") return route.fulfill({ json: runtimes })
+      if (p === "/api/tags") return route.fulfill({ json: { tags: [], uses: {} } })
+      if (p === "/api/devices") return route.fulfill({ json: { devices: [] } })
+      if (p === "/api/dispatch-nodes") return route.fulfill({ json: dispatchNodes })
+      if (p === "/api/snapshot") return route.fulfill({ json: snapshotViews({ item: relocItems, session: [], decision: [], message: pageResponse(relocMessages, 1, null) }, { rev: 1, cursor: "fixture:1" }) })
+      if (p === "/api/summary") return route.fulfill({ json: { ws: "default", workspace_name: "默认", thinking: false, hold: null } })
+      if (p === "/api/views") return route.fulfill({ json: viewsResponse(relocItems, 1) })
+      if (p === "/api/views/page") return route.fulfill({ json: pageResponse(relocItems, 1, null) })
+      if (p === "/api/notifications") return route.fulfill({ json: [] })
+      if (p === "/api/me") return route.fulfill({ json: { user: { id: "u1", name: "Owner", email: null, role: "owner" }, version: "fixture", web_version: "fixture" } })
+      if (p === "/api/conversations/channels") return route.fulfill({ json: { channels: [] } })
+      if (p === "/api/conversations") return route.fulfill({ json: { conversations: [], has_more: false, next_offset: null, total: 0 } })
+      if (p === "/api/plugins/themes") return route.fulfill({ json: { themes: [] } })
+      return route.fulfill({ status: 200, json: {} })
+    })
+    await page.addInitScript(() => {
+      localStorage.setItem("steve-lang", "zh-CN")
+      localStorage.setItem("steve-chat-rail", "0")
+      localStorage.setItem("steve-onboarded", "1")
+    })
+    await page.goto(base + "/")
+    const offerQuote = page.locator('[data-msg="m_moved_offer"] [data-quote="m_offer_reloc"]')
+    await offerQuote.waitFor()
+    const offerQuoteText = await offerQuote.innerText()
+    assert.match(offerQuoteText, /Steve .* 推荐的「排查线上告警」/)
+    assert.doesNotMatch(offerQuoteText, /\bhi\b|有什么可以帮你/)
+
+    const directQuote = page.locator('[data-msg="m_moved_direct"] [data-quote="u_direct"]')
+    await directQuote.waitFor()
+    assert.match(await directQuote.innerText(), /你 .* 说的「直接修一下登录」/)
+
+    await offerQuote.click()
+    await page.locator('[data-msg="m_offer_reloc"][data-flash]').waitFor()
+    await page.close()
+  }
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["offer preview reason", "disabled bots excluded", "default auto take", "switch target bot override", "unassigned preview fallback", "multi-offer batch & node/project override", "project_needed picker", "1280/390px"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["offer preview reason", "disabled bots excluded", "default auto take", "switch target bot override", "unassigned preview fallback", "multi-offer batch & node/project override", "project_needed picker", "relocated offer quote head", "1280/390px"] }))
 } finally {
   for (const c of sseClients) c.destroy()
   sse.close()

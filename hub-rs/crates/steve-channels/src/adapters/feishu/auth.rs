@@ -36,7 +36,7 @@ use steve_modules::accounts::connections::{
 use steve_modules::{ApiError, Caller, Modules};
 use zeroize::Zeroizing;
 
-use super::client::{self, Domain, FeishuClient, short};
+use super::client::{self, Domain, FeishuClient, NetworkKind};
 use super::verify;
 
 /// `connections.adapter` and `systems.id` of the bot.
@@ -53,6 +53,113 @@ pub const ENCRYPT_KEY: &str = "encrypt_key";
 
 /// Wrong App ID / App Secret (10014), invalid app_id (10003).
 const BAD_APP_CODES: &[i64] = &[10003, 10014];
+const TENANT_TOKEN_PATH: &str = "/open-apis/auth/v3/tenant_access_token/internal";
+pub(crate) const TENANT_TOKEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Typed failure of [`mint_tenant_token_with_timeout`]. Any provider `msg` field is scrubbed of
+/// `app_secret` and any echoed `tenant_access_token` before construction.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum MintError {
+    #[error("{0}")]
+    HostForbidden(String),
+    #[error("飞书暂时连不上（{0}）")]
+    Network(NetworkKind),
+    #[error("App ID 或 App Secret 不对（{code}）")]
+    CredentialsRejected { code: i64, msg: String, status: u16 },
+    #[error("App ID 或 App Secret 不对（HTTP {status}）")]
+    Unauthorized { status: u16, msg: String },
+    #[error("飞书限流了，请稍后再试")]
+    RateLimited {
+        code: Option<i64>,
+        msg: String,
+        status: u16,
+    },
+    #[error("飞书暂时不可用（HTTP {status}）")]
+    Server {
+        status: u16,
+        code: Option<i64>,
+        msg: String,
+    },
+    #[error("飞书没有给出应用令牌（{code}）")]
+    Rejected { code: i64, msg: String, status: u16 },
+    #[error("飞书的回答看不懂")]
+    Decode { status: u16 },
+    #[error("飞书没有给出应用令牌")]
+    MissingToken,
+}
+
+impl MintError {
+    pub(crate) fn code(&self) -> Option<i64> {
+        match self {
+            Self::CredentialsRejected { code, .. } | Self::Rejected { code, .. } => Some(*code),
+            Self::RateLimited { code, .. } | Self::Server { code, .. } => *code,
+            Self::HostForbidden(_)
+            | Self::Network(_)
+            | Self::Unauthorized { .. }
+            | Self::Decode { .. }
+            | Self::MissingToken => None,
+        }
+    }
+
+    pub(crate) fn metric_label(&self) -> &'static str {
+        match self {
+            Self::HostForbidden(_) => "forbidden",
+            Self::Network(_) => "network",
+            Self::CredentialsRejected { .. } | Self::Unauthorized { .. } => "auth",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::Server { .. } => "server",
+            Self::Rejected { .. } => "api",
+            Self::Decode { .. } | Self::MissingToken => "decode",
+        }
+    }
+
+    pub(crate) fn log_detail(&self) -> String {
+        fn with_msg(base: String, msg: &str) -> String {
+            if msg.is_empty() {
+                base
+            } else {
+                format!("{base}: {msg}")
+            }
+        }
+        match self {
+            Self::HostForbidden(m) => m.clone(),
+            Self::Network(k) => k.label().to_string(),
+            Self::CredentialsRejected { code, msg, status }
+            | Self::Rejected { code, msg, status } => {
+                with_msg(format!("HTTP {status}, code={code}"), msg)
+            }
+            Self::Unauthorized { status, msg } => with_msg(format!("HTTP {status}"), msg),
+            Self::RateLimited { code, msg, status } | Self::Server { status, code, msg } => {
+                let base = match code {
+                    Some(c) => format!("HTTP {status}, code={c}"),
+                    None => format!("HTTP {status}"),
+                };
+                with_msg(base, msg)
+            }
+            Self::Decode { status } => format!("HTTP {status}, invalid json or missing code"),
+            Self::MissingToken => "empty tenant_access_token".to_string(),
+        }
+    }
+}
+
+impl From<MintError> for ProviderError {
+    fn from(e: MintError) -> Self {
+        match e {
+            MintError::HostForbidden(m) => ProviderError::Config(m),
+            MintError::CredentialsRejected { .. } | MintError::Unauthorized { .. } => {
+                ProviderError::Auth(e.to_string())
+            }
+            MintError::Rejected { .. } => ProviderError::Rejected(e.to_string()),
+            MintError::Server { status, .. } => {
+                ProviderError::Transient(format!("飞书暂时不可用（HTTP {status}）"))
+            }
+            MintError::Network(_)
+            | MintError::RateLimited { .. }
+            | MintError::Decode { .. }
+            | MintError::MissingToken => ProviderError::Transient(e.to_string()),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Tenant token.
@@ -66,12 +173,50 @@ pub async fn mint_tenant_token(
     app_secret: &str,
     now: i64,
 ) -> Result<Minted, ProviderError> {
+    mint_tenant_token_with_timeout(http, base, app_id, app_secret, now, TENANT_TOKEN_TIMEOUT)
+        .await
+        .map_err(ProviderError::from)
+}
+
+pub(crate) async fn mint_tenant_token_with_timeout(
+    http: &reqwest::Client,
+    base: &str,
+    app_id: &str,
+    app_secret: &str,
+    now: i64,
+    timeout: Duration,
+) -> Result<Minted, MintError> {
+    let endpoint = client::feishu_endpoint_label(TENANT_TOKEN_PATH);
+    let started = std::time::Instant::now();
+    let outcome = mint_tenant_token_inner(http, base, app_id, app_secret, now, timeout).await;
+    let result_label = match &outcome {
+        Ok(_) => "ok",
+        Err(e) => e.metric_label(),
+    };
+    client::record_feishu_api(endpoint, result_label, started.elapsed().as_secs_f64());
+    if let Err(e) = &outcome {
+        tracing::warn!(
+            endpoint,
+            result = result_label,
+            feishu_code = e.code(),
+            detail = %e.log_detail(),
+            "feishu: tenant token mint failed"
+        );
+    }
+    outcome
+}
+
+async fn mint_tenant_token_inner(
+    http: &reqwest::Client,
+    base: &str,
+    app_id: &str,
+    app_secret: &str,
+    now: i64,
+    timeout: Duration,
+) -> Result<Minted, MintError> {
     let body = Zeroizing::new(json!({"app_id": app_id, "app_secret": app_secret}).to_string());
-    let url = format!(
-        "{}/open-apis/auth/v3/tenant_access_token/internal",
-        base.trim_end_matches('/')
-    );
-    client::guard_url(&url).map_err(|e| ProviderError::Config(e.to_string()))?;
+    let url = format!("{}{TENANT_TOKEN_PATH}", base.trim_end_matches('/'));
+    client::guard_url(&url).map_err(|e| MintError::HostForbidden(e.to_string()))?;
     let res = http
         .post(url)
         .header(
@@ -79,37 +224,70 @@ pub async fn mint_tenant_token(
             "application/json; charset=utf-8",
         )
         .body(body.to_string())
-        .timeout(Duration::from_secs(30))
+        .timeout(timeout)
         .send()
         .await
-        .map_err(|e| ProviderError::Transient(format!("飞书暂时连不上（{}）", short(&e))))?;
+        .map_err(|e| MintError::Network(NetworkKind::from_reqwest(&e)))?;
     let status = res.status().as_u16();
-    let v: Value = res.json().await.unwrap_or(Value::Null);
+    let bytes = res
+        .bytes()
+        .await
+        .map_err(|e| MintError::Network(NetworkKind::from_reqwest(&e)))?;
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let code = v.get("code").and_then(Value::as_i64);
-    match code {
-        Some(0) => {}
-        Some(c) if BAD_APP_CODES.contains(&c) => {
-            return Err(ProviderError::Auth(format!(
-                "App ID 或 App Secret 不对（{c}）"
-            )));
+    let raw_msg = v.get("msg").and_then(Value::as_str).unwrap_or_default();
+    let body_token = v
+        .get("tenant_access_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let msg = client::scrub_detail(raw_msg, &[app_secret, body_token]);
+    let err_code = code.filter(|&c| c != 0);
+    if !(code == Some(0) && (200..300).contains(&status)) {
+        match err_code {
+            Some(c) if BAD_APP_CODES.contains(&c) => {
+                return Err(MintError::CredentialsRejected {
+                    code: c,
+                    msg,
+                    status,
+                });
+            }
+            Some(c) if client::RATE_LIMIT_CODES.contains(&c) => {
+                return Err(MintError::RateLimited {
+                    code: Some(c),
+                    msg,
+                    status,
+                });
+            }
+            _ if status == 429 => {
+                return Err(MintError::RateLimited {
+                    code: err_code,
+                    msg,
+                    status,
+                });
+            }
+            _ if status >= 500 => {
+                return Err(MintError::Server {
+                    status,
+                    code: err_code,
+                    msg,
+                });
+            }
+            Some(c) => {
+                return Err(MintError::Rejected {
+                    code: c,
+                    msg,
+                    status,
+                });
+            }
+            None if status == 401 => return Err(MintError::Unauthorized { status, msg }),
+            None => return Err(MintError::Decode { status }),
         }
-        _ if status == 429 || status >= 500 => {
-            return Err(ProviderError::Transient(format!(
-                "飞书暂时不可用（HTTP {status}）"
-            )));
-        }
-        Some(c) => {
-            return Err(ProviderError::Rejected(format!(
-                "飞书没有给出应用令牌（{c}）"
-            )));
-        }
-        None => return Err(ProviderError::Transient("飞书的回答看不懂".into())),
     }
     let token = v
         .get("tenant_access_token")
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| ProviderError::Transient("飞书没有给出应用令牌".into()))?;
+        .ok_or(MintError::MissingToken)?;
     let expire = v
         .get("expire")
         .and_then(Value::as_i64)
@@ -1180,5 +1358,373 @@ mod tests {
         let get = |k: &str| f.iter().find(|(l, _)| l == k).map(|(_, v)| v.to_string());
         assert_eq!(get(REFRESH_EXPIRES_AT).as_deref(), Some("604801000"));
         assert_eq!(get(EXPIRES_AT).as_deref(), Some("7201000"));
+    }
+
+    #[test]
+    fn mint_tenant_token_records_api_metrics() {
+        use std::collections::{BTreeMap, VecDeque};
+
+        #[derive(Default)]
+        struct CaptureRecorder {
+            counters: Mutex<BTreeMap<String, u64>>,
+            histograms: Mutex<BTreeMap<String, usize>>,
+        }
+        struct CounterHandle(Arc<CaptureRecorder>, String);
+        struct HistHandle(Arc<CaptureRecorder>, String);
+        impl metrics::CounterFn for CounterHandle {
+            fn increment(&self, value: u64) {
+                *self
+                    .0
+                    .counters
+                    .lock()
+                    .unwrap()
+                    .entry(self.1.clone())
+                    .or_default() += value;
+            }
+            fn absolute(&self, value: u64) {
+                self.0
+                    .counters
+                    .lock()
+                    .unwrap()
+                    .insert(self.1.clone(), value);
+            }
+        }
+        impl metrics::HistogramFn for HistHandle {
+            fn record(&self, _value: f64) {
+                *self
+                    .0
+                    .histograms
+                    .lock()
+                    .unwrap()
+                    .entry(self.1.clone())
+                    .or_default() += 1;
+            }
+        }
+        struct ArcRecorder(Arc<CaptureRecorder>);
+        impl metrics::Recorder for ArcRecorder {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                let mut labels: Vec<String> = key
+                    .labels()
+                    .map(|l| format!("{}={}", l.key(), l.value()))
+                    .collect();
+                labels.sort();
+                let id = format!("{}[{}]", key.name(), labels.join(","));
+                metrics::Counter::from_arc(Arc::new(CounterHandle(self.0.clone(), id)))
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                let mut labels: Vec<String> = key
+                    .labels()
+                    .map(|l| format!("{}={}", l.key(), l.value()))
+                    .collect();
+                labels.sort();
+                let id = format!("{}[{}]", key.name(), labels.join(","));
+                metrics::Histogram::from_arc(Arc::new(HistHandle(self.0.clone(), id)))
+            }
+        }
+
+        std::thread::spawn(move || {
+            steve_modules::net::forbid_in_this_process();
+            let rec = ArcRecorder(Arc::new(CaptureRecorder::default()));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio rt");
+            metrics::with_local_recorder(&rec, || {
+                rt.block_on(async {
+                    let answers = Arc::new(Mutex::new(VecDeque::from([
+                        (
+                            200_u16,
+                            r#"{"code":0,"tenant_access_token":"t-ok","expire":7200}"#.to_string(),
+                        ),
+                        (400, r#"{"code":10014,"msg":"bad secret"}"#.to_string()),
+                        (429, r#"{"code":99991400,"msg":"rate limited"}"#.to_string()),
+                        (502, r#"{"msg":"bad gateway"}"#.to_string()),
+                        (400, r#"{"code":21001,"msg":"policy denied"}"#.to_string()),
+                        (200, "not-json".to_string()),
+                    ])));
+                    let q = answers.clone();
+                    let app = Router::new().route(
+                        TENANT_TOKEN_PATH,
+                        post(move || {
+                            let q = q.clone();
+                            async move {
+                                let (st, body) =
+                                    q.lock().unwrap().pop_front().expect("scripted answer");
+                                (
+                                    axum::http::StatusCode::from_u16(st).unwrap(),
+                                    [(
+                                        axum::http::header::CONTENT_TYPE,
+                                        "application/json; charset=utf-8",
+                                    )],
+                                    body,
+                                )
+                            }
+                        }),
+                    );
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind");
+                    let addr = listener.local_addr().expect("addr");
+                    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                    tokio::spawn(async move {
+                        let _ = axum::serve(listener, app)
+                            .with_graceful_shutdown(async {
+                                let _ = rx.await;
+                            })
+                            .await;
+                    });
+
+                    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind dead");
+                    let dead_addr = dead_listener.local_addr().expect("dead addr");
+                    drop(dead_listener);
+
+                    let http = reqwest::Client::new();
+                    let base = format!("http://{addr}");
+                    assert!(
+                        mint_tenant_token(&http, &base, "cli_a", "sec_a", 0)
+                            .await
+                            .is_ok()
+                    );
+                    for expected in ["auth", "rate_limited", "server", "api", "decode"] {
+                        let err = mint_tenant_token(&http, &base, "cli_a", "sec_a", 0)
+                            .await
+                            .err()
+                            .expect("scripted error");
+                        assert_eq!(
+                            match expected {
+                                "auth" => matches!(err, ProviderError::Auth(_)),
+                                "api" => matches!(err, ProviderError::Rejected(_)),
+                                _ => matches!(err, ProviderError::Transient(_)),
+                            },
+                            true,
+                            "unexpected variant for {expected}: {err:?}"
+                        );
+                    }
+                    let net_err = mint_tenant_token(
+                        &http,
+                        &format!("http://{dead_addr}"),
+                        "cli_a",
+                        "sec_a",
+                        0,
+                    )
+                    .await
+                    .err()
+                    .expect("network");
+                    assert!(matches!(net_err, ProviderError::Transient(_)));
+                    let forb_err = mint_tenant_token(
+                        &http,
+                        "https://feishu-proxy.example.com",
+                        "cli_a",
+                        "sec_a",
+                        0,
+                    )
+                    .await
+                    .err()
+                    .expect("forbidden");
+                    assert!(matches!(forb_err, ProviderError::Config(_)));
+                    let _ = tx.send(());
+                });
+            });
+            let counts = rec.0.counters.lock().unwrap().clone();
+            for result in [
+                "ok",
+                "auth",
+                "rate_limited",
+                "server",
+                "api",
+                "decode",
+                "network",
+                "forbidden",
+            ] {
+                let key = format!("steve_feishu_api_requests_total[endpoint=auth,result={result}]");
+                assert_eq!(
+                    counts.get(&key).copied(),
+                    Some(1),
+                    "missing {key}: {counts:?}"
+                );
+            }
+            let hists = rec.0.histograms.lock().unwrap().clone();
+            assert_eq!(
+                hists
+                    .get("steve_feishu_api_duration_seconds[endpoint=auth]")
+                    .copied(),
+                Some(8),
+                "{hists:?}"
+            );
+        })
+        .join()
+        .expect("metrics thread");
+    }
+
+    #[test]
+    fn mint_tenant_token_non_2xx_with_code_zero_omits_zero_code() {
+        std::thread::spawn(move || {
+            steve_modules::net::forbid_in_this_process();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio rt");
+            rt.block_on(async {
+                let answers = Arc::new(Mutex::new(std::collections::VecDeque::from([
+                    (400_u16, r#"{"code":0,"msg":"bad request"}"#.to_string()),
+                    (401, r#"{"code":0,"msg":"unauthorized"}"#.to_string()),
+                    (429, r#"{"code":0,"msg":"slow down"}"#.to_string()),
+                    (502, r#"{"code":0,"msg":"bad gateway"}"#.to_string()),
+                ])));
+                let q = answers.clone();
+                let app = Router::new().route(
+                    TENANT_TOKEN_PATH,
+                    post(move || {
+                        let q = q.clone();
+                        async move {
+                            let (st, body) = q.lock().unwrap().pop_front().expect("scripted");
+                            (
+                                axum::http::StatusCode::from_u16(st).unwrap(),
+                                [(
+                                    axum::http::header::CONTENT_TYPE,
+                                    "application/json; charset=utf-8",
+                                )],
+                                body,
+                            )
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async {
+                            let _ = rx.await;
+                        })
+                        .await;
+                });
+
+                let http = reqwest::Client::new();
+                let base = format!("http://{addr}");
+
+                let e400 = mint_tenant_token_inner(
+                    &http,
+                    &base,
+                    "cli_a",
+                    "sec_a",
+                    0,
+                    Duration::from_secs(5),
+                )
+                .await
+                .err()
+                .expect("400 error");
+                assert!(
+                    matches!(e400, MintError::Decode { status: 400 }),
+                    "{e400:?}"
+                );
+
+                let e401 = mint_tenant_token_inner(
+                    &http,
+                    &base,
+                    "cli_a",
+                    "sec_a",
+                    0,
+                    Duration::from_secs(5),
+                )
+                .await
+                .err()
+                .expect("401 error");
+                assert!(
+                    matches!(e401, MintError::Unauthorized { status: 401, .. }),
+                    "{e401:?}"
+                );
+
+                let e429 = mint_tenant_token_inner(
+                    &http,
+                    &base,
+                    "cli_a",
+                    "sec_a",
+                    0,
+                    Duration::from_secs(5),
+                )
+                .await
+                .err()
+                .expect("429 error");
+                assert!(
+                    matches!(
+                        e429,
+                        MintError::RateLimited {
+                            code: None,
+                            status: 429,
+                            ..
+                        }
+                    ),
+                    "{e429:?}"
+                );
+
+                let e502 = mint_tenant_token_inner(
+                    &http,
+                    &base,
+                    "cli_a",
+                    "sec_a",
+                    0,
+                    Duration::from_secs(5),
+                )
+                .await
+                .err()
+                .expect("502 error");
+                assert!(
+                    matches!(
+                        e502,
+                        MintError::Server {
+                            code: None,
+                            status: 502,
+                            ..
+                        }
+                    ),
+                    "{e502:?}"
+                );
+
+                let _ = tx.send(());
+            });
+        })
+        .join()
+        .expect("mint code 0 thread");
     }
 }

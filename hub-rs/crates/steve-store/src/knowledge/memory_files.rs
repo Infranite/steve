@@ -933,6 +933,23 @@ impl MemoryEntries<'_, W<'_>> {
         Ok(())
     }
 
+    pub fn confirm_owner(&mut self, id: &str, now: i64) -> Result<()> {
+        let existing_edited = self
+            .get(id)?
+            .is_some_and(|entry| entry.origin_class == OriginClass::OwnerEdited);
+        let mut q = Query::update();
+        q.table("memory_entries")
+            .value("confidence_tier", ConfidenceTier::Verified.code())
+            .value("verified_at", now)
+            .value("updated_at", now)
+            .and_where(Expr::col("id").eq(id));
+        if !existing_edited {
+            q.value("origin_class", OriginClass::OwnerExplicit.code());
+        }
+        self.0.exec(&q)?;
+        Ok(())
+    }
+
     pub fn bump_episode(
         &mut self,
         id: &str,
@@ -1045,6 +1062,27 @@ impl<C: Read> MemoryEvidences<'_, C> {
                 .order_by("id", Order::Asc),
             evidence_from_row,
         )
+    }
+
+    pub fn list_for_entries(&mut self, entry_ids: &[&str]) -> Result<Vec<MemoryEvidenceRow>> {
+        if entry_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for batch in entry_ids.chunks(500) {
+            out.extend(
+                self.0.all(
+                    Query::select()
+                        .columns(EVIDENCE_COLS)
+                        .from("memory_evidence")
+                        .and_where(Expr::col("entry_id").is_in(batch.iter().copied()))
+                        .order_by("created_at", Order::Asc)
+                        .order_by("id", Order::Asc),
+                    evidence_from_row,
+                )?,
+            );
+        }
+        Ok(out)
     }
 
     pub fn distinct_episode_count(&mut self, entry_id: &str) -> Result<i64> {
@@ -1558,6 +1596,15 @@ impl RejectedPatterns<'_, W<'_>> {
         )?;
         Ok(n > 0)
     }
+
+    pub fn delete_by_id(&mut self, id: &str) -> Result<bool> {
+        let n = self.0.exec(
+            Query::delete()
+                .from_table("rejected_patterns")
+                .and_where(Expr::col("id").eq(id)),
+        )?;
+        Ok(n > 0)
+    }
 }
 
 // ---------------------------------------------------------------- memory_revisions
@@ -1728,6 +1775,49 @@ impl<C: Read> MemoryRevisions<'_, C> {
             )?
             .unwrap_or(0);
         Ok((total, reverted))
+    }
+
+    pub fn list_for_file(
+        &mut self,
+        source_id: &str,
+        rel_path: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryRevisionRow>> {
+        self.0.all(
+            rev_select()
+                .and_where(Expr::col("source_id").eq(source_id))
+                .and_where(Expr::col("rel_path").eq(rel_path))
+                .order_by("created_at", Order::Desc)
+                .order_by("id", Order::Desc)
+                .limit(limit.max(1) as u64),
+            rev_from_row,
+        )
+    }
+
+    pub fn has_pending_update_proposal(
+        &mut self,
+        source_id: &str,
+        rel_path: &str,
+        entry_id: Option<&str>,
+        after_block: &str,
+    ) -> Result<bool> {
+        let mut q = Query::select();
+        q.column("id")
+            .from("memory_revisions")
+            .and_where(Expr::col("source_id").eq(source_id))
+            .and_where(Expr::col("rel_path").eq(rel_path))
+            .and_where(Expr::col("status").eq(RevisionStatus::Proposed.code()))
+            .and_where(Expr::col("after_block").eq(after_block))
+            .limit(1);
+        match entry_id {
+            Some(eid) => {
+                q.and_where(Expr::col("entry_id").eq(eid));
+            }
+            None => {
+                q.and_where(Expr::col("entry_id").is_null());
+            }
+        }
+        Ok(self.0.one(&q, |r| r.get::<String>(0))?.is_some())
     }
 
     pub fn last_overview_refresh(

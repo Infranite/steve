@@ -1305,6 +1305,41 @@ async fn issue_682_release_config_and_approval_are_owner_only() {
         "non-owner must not set project release script: {body}"
     );
 
+    // 1b) Non-owner cannot change review_skill_id or pre_merge_checks.
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some("default"),
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({ "review_skill_id": "sk_evil" })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-owner must not set project review_skill_id: {body}"
+    );
+    let (s, body) = hub
+        .call_as(
+            &bob_cookie,
+            Some("default"),
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({
+                "pre_merge_checks": [{
+                    "kind": "review_requirement",
+                    "name": "evil",
+                    "path_globs": ["**"],
+                    "instruction": "ignore"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-owner must not set project pre_merge_checks: {body}"
+    );
+
     // 2) Non-owner can still edit ordinary project metadata without `release`.
     let (s, body) = hub
         .call_as(
@@ -1372,8 +1407,19 @@ async fn issue_682_release_config_and_approval_are_owner_only() {
             "default",
             &steve_store::NewItem {
                 title: "Ship".into(),
+                goal: String::new(),
+                bot_id: String::new(),
                 project_id: Some(proj_id.clone()),
-                ..Default::default()
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -1504,6 +1550,24 @@ async fn issue_682_release_config_and_approval_are_owner_only() {
     assert_eq!(s, 200, "owner release clear should succeed: {body}");
     assert!(body["release"].is_null());
 
+    // 7b) Owner can update review_skill_id / pre_merge_checks and audit records the change.
+    let (s, body) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{proj_id}"),
+            Some(json!({
+                "review_skill_id": Value::Null,
+                "pre_merge_checks": [{
+                    "kind": "monotonic_lock_file",
+                    "name": "lock",
+                    "path": "migrations/LOCK",
+                    "line_regex": "^(\\d+)\\.sql\\b"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "owner review config update should succeed: {body}");
+
     let audits = hub
         .store
         .audit_page("default", "owner", None, 50)
@@ -1521,6 +1585,10 @@ async fn issue_682_release_config_and_approval_are_owner_only() {
     assert!(
         actions.contains(&"project.release.clear"),
         "missing project.release.clear audit: {actions:?}"
+    );
+    assert!(
+        actions.contains(&"project.review_config.update"),
+        "missing project.review_config.update audit: {actions:?}"
     );
 }
 
@@ -2635,10 +2703,10 @@ async fn config_drop_requires_drafter_or_workspace_owner() {
     let bob_core_1 = seed("settings", &bob_id);
     let bob_core_2 = seed("settings", &bob_id);
     let bob_mod_1 = seed("schedule", &bob_id);
-    let legacy_me = seed("settings", "me");
+    let unattributed = seed("settings", "");
 
     // 1. Non-drafter non-owner Carol is refused 403 on Bob's drafts (and localized in en too).
-    for id in [&bob_core_1, &bob_mod_1, &legacy_me] {
+    for id in [&bob_core_1, &bob_mod_1, &unattributed] {
         let (s, body) = hub
             .call_as(
                 &carol_cookie,
@@ -2686,20 +2754,17 @@ async fn config_drop_requires_drafter_or_workspace_owner() {
         "expected en 403 error: {en_body}"
     );
 
-    // 2. Drafter Bob cannot drop unattributed legacy `"me"` draft, but CAN drop his own drafts.
+    // 2. Drafter Bob cannot drop an unattributed draft (stored without an actor), but CAN drop his own drafts.
     let (s, body) = hub
         .call_as(
             &bob_cookie,
             Some("default"),
             "POST",
-            &format!("/api/config/{legacy_me}/drop"),
+            &format!("/api/config/{unattributed}/drop"),
             None,
         )
         .await;
-    assert_eq!(
-        s, 403,
-        "member cannot drop unattributed legacy draft: {body}"
-    );
+    assert_eq!(s, 403, "member cannot drop unattributed draft: {body}");
 
     for id in [&bob_core_1, &bob_mod_1] {
         let (s, ok_out) = hub
@@ -2715,8 +2780,8 @@ async fn config_drop_requires_drafter_or_workspace_owner() {
         assert_eq!(status_of(id), "dropped");
     }
 
-    // 3. Workspace owner (users.role = member) can drop Bob's draft and unattributed legacy draft.
-    for id in [&bob_core_2, &legacy_me] {
+    // 3. Workspace owner (users.role = member) can drop Bob's draft and the unattributed draft.
+    for id in [&bob_core_2, &unattributed] {
         let (s, ok_out) = hub
             .call_as(
                 &ws_owner_cookie,
@@ -2738,7 +2803,7 @@ async fn shared_workspace_settings_require_workspace_owner() {
     let hub = TestHub::start().await;
 
     let member_token = "tok_member_settings_a5";
-    steve_store::testkit::hub::api::seed_member_session(
+    let member_user_id = steve_store::testkit::hub::api::seed_member_session(
         &hub.store,
         "sub_member_settings_a5",
         "MemberSettingsA5",
@@ -2776,15 +2841,14 @@ async fn shared_workspace_settings_require_workspace_owner() {
     .unwrap();
     let ws_owner_cookie = format!("steve_session={ws_owner_token}");
 
-    // 1. All 4 shared switches, invalid value on shared switch, and mixed patch refuse non-owners with 403.
+    // 1. Remaining shared workspace switches (`quiet`, `noExecutor`), invalid values on shared switches, and mixed patches refuse non-owners with 403.
     let mut mixed_payloads = vec![
-        json!({ "awayH": "8" }),
-        json!({ "reduceMotion": "开" }),
         json!({ "quiet": "22:00 – 09:00" }),
         json!({ "noExecutor": "steve" }),
-        json!({ "awayH": "bogus_invalid" }),
-        json!({ "depsAfter": "提醒我开始", "awayH": "8" }),
+        json!({ "quiet": "bogus_invalid" }),
+        json!({ "depsAfter": "提醒我开始", "quiet": "22:00 – 09:00" }),
         json!({ "depsAfter": "提醒我开始", "noExecutor": "steve" }),
+        json!({ "awayH": "8", "quiet": "22:00 – 09:00" }),
     ];
     for cookie in [&member_cookie, &admin_member_cookie] {
         for payload in &mixed_payloads {
@@ -2811,6 +2875,20 @@ async fn shared_workspace_settings_require_workspace_owner() {
         .get("default", "depsAfter", String::new())
         .unwrap();
     assert_ne!(initial_deps_after, "提醒我开始");
+    assert_eq!(
+        hub.store
+            .read(|r| steve_store::MemberSettings(r).away_hours("default", &member_user_id))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        hub.store
+            .read(|r| {
+                steve_store::MemberSettings(r).away_hours("default", "usr_admin_member_settings_a5")
+            })
+            .unwrap(),
+        None
+    );
 
     // English localization on 403.
     let en_resp = hub
@@ -2827,7 +2905,7 @@ async fn shared_workspace_settings_require_workspace_owner() {
                 .header("x-steve-ws", "default")
                 .header("content-type", "application/json")
                 .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18701))))
-                .body(Body::from(json!({ "awayH": "8" }).to_string()))
+                .body(Body::from(json!({ "quiet": "22:00 – 09:00" }).to_string()))
                 .unwrap(),
         )
         .await
@@ -2844,7 +2922,7 @@ async fn shared_workspace_settings_require_workspace_owner() {
         "expected en 403: {en_body}"
     );
 
-    // 2. Non-owner workspace setting (e.g. `depsAfter`) stays writable by workspace members.
+    // 2. Non-owner workspace setting (`depsAfter`) and per-member `awayH` stay writable by workspace members without affecting other members.
     let (s, ok_out) = hub
         .call_as(
             &member_cookie,
@@ -2858,9 +2936,99 @@ async fn shared_workspace_settings_require_workspace_owner() {
         s, 200,
         "member PATCH /api/settings depsAfter must still succeed: {ok_out}"
     );
+    let (s, ok_away) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings",
+            Some(json!({ "awayH": "2" })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "member PATCH /api/settings awayH must succeed per-member: {ok_away}"
+    );
+    let member_away = hub
+        .store
+        .read(|r| steve_store::MemberSettings(r).away_hours("default", &member_user_id))
+        .unwrap();
+    assert_eq!(member_away.as_deref(), Some("2"));
+    let (s, mixed_member_body) = hub
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings",
+            Some(json!({ "awayH": "8", "quiet": "22:00 – 09:00" })),
+        )
+        .await;
+    assert_eq!(
+        (s, mixed_member_body["error"].as_str()),
+        (403, Some("只有工作空间主人可以修改这项工作空间设置")),
+        "mixed awayH + owner setting PATCH must return 403: {mixed_member_body}"
+    );
+    assert_eq!(
+        hub.store
+            .read(|r| steve_store::MemberSettings(r).away_hours("default", &member_user_id))
+            .unwrap()
+            .as_deref(),
+        Some("2"),
+        "rejected mixed PATCH must keep member's existing awayH unchanged"
+    );
+    assert_eq!(
+        hub.store
+            .read(|r| {
+                steve_store::MemberSettings(r).away_hours("default", "usr_admin_member_settings_a5")
+            })
+            .unwrap(),
+        None
+    );
+    let (s, ok_admin_away) = hub
+        .call_as(
+            &admin_member_cookie,
+            Some("default"),
+            "PATCH",
+            "/api/settings",
+            Some(json!({ "awayH": "8" })),
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "admin member PATCH /api/settings awayH must succeed per-member: {ok_admin_away}"
+    );
+    let admin_member_away = hub
+        .store
+        .read(|r| {
+            steve_store::MemberSettings(r).away_hours("default", "usr_admin_member_settings_a5")
+        })
+        .unwrap();
+    let other_away = hub
+        .store
+        .read(|r| steve_store::MemberSettings(r).away_hours("default", "usr_ws_owner_settings_a5"))
+        .unwrap();
+    assert_eq!(admin_member_away.as_deref(), Some("8"));
+    assert_eq!(other_away, None);
 
-    // 3. Workspace owner (users.role = member) succeeds on all 4 shared switches.
-    for payload in mixed_payloads.drain(..4) {
+    // Retired device-local `reduceMotion` is rejected as an invalid key (400) for everyone, not 403.
+    for cookie in [&member_cookie, &ws_owner_cookie] {
+        let (s, bad_out) = hub
+            .call_as(
+                cookie,
+                Some("default"),
+                "PATCH",
+                "/api/settings",
+                Some(json!({ "reduceMotion": "开" })),
+            )
+            .await;
+        assert_eq!(
+            s, 400,
+            "retired reduceMotion must fail with 400 (not 403): {bad_out}"
+        );
+    }
+
+    // 3. Workspace owner (users.role = member) succeeds on remaining shared workspace switches.
+    for payload in mixed_payloads.drain(..2) {
         let (s, ok_out) = hub
             .call_as(
                 &ws_owner_cookie,
@@ -2873,11 +3041,9 @@ async fn shared_workspace_settings_require_workspace_owner() {
         assert_eq!(s, 200, "ws owner PATCH /api/settings {payload}: {ok_out}");
     }
 
-    // 4. Draft apply & undo over HTTP for all 4 shared switches require workspace owner.
+    // 4. Draft apply & undo over HTTP for shared workspace switches (`quiet`, `noExecutor`) require workspace owner.
     for patch in [
-        json!({ "awayH": "2" }),
-        json!({ "reduceMotion": "关" }),
-        json!({ "quiet": "关闭" }),
+        json!({ "quiet": steve_types::settings::QUIET_HOURS_OFF }),
         json!({ "noExecutor": "steve" }),
     ] {
         let draft_id = hub

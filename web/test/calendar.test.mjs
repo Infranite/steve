@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
-  agendaDays, awaitsReply, BANNER_DURATION_MS, CALENDAR_PALETTE, countLiveFailedCalendars, dayIn, daysBetween, daysOf, eventDays, firstOfMonth, FULL_DAY_HOURS, groupCalendars, hmIn, initialScrollMinutes, isBannerEvent, isDay, isMeeting, isoWeekday, isoWeekNumber, isSourcePaused, isSourceReadOnly, lastOfMonth, lastSyncedAtOf, layoutDay, layoutMonth, layoutMonthWeek, layoutSpan, layoutTimeGrid, marksOn,
+  agendaDays, awaitsReply, BANNER_DURATION_MS, CALENDAR_PALETTE, countLiveFailedCalendars, dayIn, daysBetween, daysOf, eventDays, firstOfMonth, FULL_DAY_HOURS, groupCalendars, hmIn, indexMarksByDay, initialScrollMinutes, isBannerEvent, isDay, isMeeting, isoWeekday, isoWeekNumber, isSourcePaused, isSourceReadOnly, lastOfMonth, lastSyncedAtOf, layoutDay, layoutMonth, layoutMonthWeek, layoutSpan, layoutTimeGrid, marksOn,
   minutesOn, mondayOf, MONTH_CELL_MAX_ROWS, sameClock, monthGrid, monthWeeks, nextMeeting, plusDays, plusMonths, rangeOf, safeUrl, step, summarize, todoDay, tzOffsetForRange, tzOffsetLabel, colorOf,
 } from "../src/calendar/model.ts"
 
@@ -18,7 +18,7 @@ const ev = (start, end, extra = {}) => ({
 const allDay = (from, to, extra = {}) => ev(0, 0, { all_day: true, start: from, end: to, ...extra })
 const todo = (extra = {}) => ({
   id: "td" + ++n, text: "todo " + n, state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: null, due_date: null,
-  source: "you", writer: "u1", created: 0, updated: 0, closed: null, kind: "todo", parent: null, target_date: null,
+  origin: { kind: "requested", by: "owner" }, writer: "u1", created: 0, updated: 0, closed: null, kind: "todo", parent: null, target_date: null,
   remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [], ...extra,
 })
 
@@ -416,4 +416,29 @@ test("structured source status helpers detect paused and read-only without inspe
     ]),
     3,
   )
+})
+
+test("calendar marks and day summary exclude Steve-assigned goals and steps", () => {
+  const myTodo = todo({ id: "td_mine", due_date: "2026-11-18" })
+  const myGoal = todo({ id: "g_mine", kind: "goal", target_date: "2026-11-18" })
+  const steveStep = todo({ id: "td_steve", due_date: "2026-11-18", assignee: "steve" })
+  const steveGoal = todo({ id: "g_steve", kind: "goal", target_date: "2026-11-18", assignee: "steve" })
+  const all = [myTodo, myGoal, steveStep, steveGoal]
+
+  const marks = marksOn(all, "2026-11-18", TZ, NOW)
+  assert.deepEqual(
+    marks.map((m) => m.todo.id),
+    ["g_mine", "td_mine"],
+  )
+
+  const indexed = indexMarksByDay(all, "2026-11-18", "2026-11-19", TZ, NOW)
+  assert.deepEqual(
+    (indexed.get("2026-11-18") ?? []).map((m) => m.todo.id),
+    ["g_mine", "td_mine"],
+  )
+
+  const summary = summarize([], all, "2026-11-18", TZ, NOW)
+  assert.deepEqual(summary.dueToday.map((t) => t.id), ["td_mine"])
+  assert.deepEqual(summary.goals.map((t) => t.id), ["g_mine"])
+  assert.deepEqual(summary.overdue, [])
 })

@@ -839,6 +839,7 @@ async fn execution_deliveries_resolve_actual_paths_and_reject_changed_boundaries
         Cancel {
             target: OperationId::new("op_delivery").unwrap(),
             reason: "test complete".into(),
+            mode: CancelMode::Immediate,
         },
     ))
     .await
@@ -984,6 +985,7 @@ async fn a_cancel_ends_the_attempt_as_cancelled() {
         Cancel {
             target: OperationId::new("op_t").unwrap(),
             reason: "paused".into(),
+            mode: CancelMode::Immediate,
         },
     ))
     .await
@@ -1052,6 +1054,7 @@ async fn a_late_cancel_never_reaches_the_next_attempt() {
         Cancel {
             target: OperationId::new("op_a").unwrap(),
             reason: "late".into(),
+            mode: CancelMode::Immediate,
         },
     ))
     .await
@@ -1105,6 +1108,7 @@ async fn an_answer_after_the_cancel_is_stale() {
         Cancel {
             target: OperationId::new("op_t").unwrap(),
             reason: "stop".into(),
+            mode: CancelMode::Immediate,
         },
     ))
     .await
@@ -1713,6 +1717,7 @@ async fn steves_tools_reach_the_hub_as_the_running_attempt() {
         Cancel {
             target: OperationId::new("op_t").unwrap(),
             reason: "x".into(),
+            mode: CancelMode::Immediate,
         },
     ))
     .await
@@ -2020,6 +2025,7 @@ async fn a_cancel_while_starting_means_no_prompt_at_all() {
         Cancel {
             target: OperationId::new("op_t").unwrap(),
             reason: "x".into(),
+            mode: CancelMode::Immediate,
         },
     ))
     .await
@@ -2027,6 +2033,339 @@ async fn a_cancel_while_starting_means_no_prompt_at_all() {
     t.wait_for("the end", |t| !t.ended().is_empty()).await;
     assert_eq!(t.ended()[0].outcome, Outcome::Cancelled);
     assert_eq!(t.sent("session/prompt"), 0);
+}
+
+struct Gated {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl HubFiles for Gated {
+    async fn fetch(
+        &self,
+        _a: FileAccess,
+        _id: ArtifactId,
+        _o: u64,
+        _m: u32,
+    ) -> ApiResult<ReadChunk> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(ReadChunk {
+            offset: 0,
+            bytes: b"x".to_vec(),
+            eof: true,
+        })
+    }
+    async fn begin_upload(&self, _b: BeginUpload) -> ApiResult<Transfer> {
+        Err(Error::new(Code::Unsupported, "x"))
+    }
+    async fn upload(&self, _c: BlobChunk) -> ApiResult<Transfer> {
+        Err(Error::new(Code::Unsupported, "x"))
+    }
+    async fn upload_status(&self, _t: TransferId) -> ApiResult<TransferState> {
+        Err(Error::new(Code::Unsupported, "x"))
+    }
+    async fn finish_upload(&self, _t: TransferId) -> ApiResult<ArtifactRef> {
+        Err(Error::new(Code::Unsupported, "x"))
+    }
+    async fn abort_upload(&self, _t: TransferId) -> ApiResult<TransferState> {
+        Err(Error::new(Code::Unsupported, "x"))
+    }
+}
+
+fn log_records(t: &T) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(&t.log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_after_prompt_while_preparing_sends_prompt_then_cancel() {
+    let t = T::new(&[]);
+    let n = LocalNode::open(t.config()).unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    n.connect(
+        t.sink.clone(),
+        Some(Arc::new(Gated {
+            started: started.clone(),
+            release: release.clone(),
+        })),
+    );
+    ready(&n, "s_1").await;
+    let mut tr = turn("s_1", "t_1", "a_1", "@sleep 5000");
+    tr.run.prompt.push(Part::File {
+        artifact: ArtifactRef {
+            id: ArtifactId::new("f_1").unwrap(),
+            sha256: Digest::sha256(b"x"),
+            size: 1,
+            mime: "text/plain".into(),
+        },
+        name: "a.txt".into(),
+    });
+    n.start_turn(now_cmd("op_t", tr)).await.unwrap();
+    started.notified().await;
+
+    n.cancel(now_cmd(
+        "op_c",
+        Cancel {
+            target: OperationId::new("op_t").unwrap(),
+            reason: "steer".into(),
+            mode: CancelMode::AfterPrompt,
+        },
+    ))
+    .await
+    .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(t.sent("session/prompt"), 0);
+    assert!(t.ended().is_empty());
+
+    release.notify_one();
+    t.wait_for("the end", |t| !t.ended().is_empty()).await;
+    assert_eq!(t.ended()[0].outcome, Outcome::Cancelled);
+    assert_eq!(t.sent("session/prompt"), 1);
+    assert_eq!(t.sent("session/cancel"), 1);
+
+    let log = log_records(&t);
+    let prompt_idx = log
+        .iter()
+        .position(|m| m["method"] == "session/prompt")
+        .unwrap();
+    let cancel_idx = log
+        .iter()
+        .position(|m| m["method"] == "session/cancel")
+        .unwrap();
+    assert!(prompt_idx < cancel_idx, "{log:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_after_prompt_while_opening_sends_prompt_then_cancel() {
+    let gate_dir = tempfile::tempdir().unwrap();
+    let gate = gate_dir.path().join("open.gate");
+    let t = T::new(&[("FAKE_ACP_LOAD_GATE", gate.to_str().unwrap())]);
+    let n = t.node();
+    ready(&n, "s_1").await;
+
+    let pid: i32 = log_records(&t)
+        .into_iter()
+        .find_map(|m| m["spawn"]["pid"].as_i64())
+        .and_then(|p| i32::try_from(p).ok())
+        .expect("adapter pid");
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    t.wait_for("adapter exit", |t| {
+        t.sink.events().iter().any(
+            |e| matches!(&e.body, EventBody::Diagnostic { code, .. } if code == "adapter_exited"),
+        )
+    })
+    .await;
+
+    n.start_turn(now_cmd("op_t", turn("s_1", "t_1", "a_1", "@sleep 5000")))
+        .await
+        .unwrap();
+    t.wait_for("session/load", |t| t.sent("session/load") == 1)
+        .await;
+
+    n.cancel(now_cmd(
+        "op_c",
+        Cancel {
+            target: OperationId::new("op_t").unwrap(),
+            reason: "steer".into(),
+            mode: CancelMode::AfterPrompt,
+        },
+    ))
+    .await
+    .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(t.sent("session/prompt"), 0);
+    assert!(t.ended().is_empty());
+
+    std::fs::write(&gate, "go").unwrap();
+    t.wait_for("the end", |t| !t.ended().is_empty()).await;
+    assert_eq!(t.ended()[0].outcome, Outcome::Cancelled);
+    assert_eq!(t.sent("session/prompt"), 1);
+    assert_eq!(t.sent("session/cancel"), 1);
+
+    let log = log_records(&t);
+    let prompt_idx = log
+        .iter()
+        .position(|m| m["method"] == "session/prompt")
+        .unwrap();
+    let cancel_idx = log
+        .iter()
+        .position(|m| m["method"] == "session/cancel")
+        .unwrap();
+    assert!(prompt_idx < cancel_idx, "{log:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn immediate_cancel_upgrades_after_prompt_during_prepare() {
+    let t = T::new(&[]);
+    let n = LocalNode::open(t.config()).unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    n.connect(
+        t.sink.clone(),
+        Some(Arc::new(Gated {
+            started: started.clone(),
+            release,
+        })),
+    );
+    ready(&n, "s_1").await;
+    let mut tr = turn("s_1", "t_1", "a_1", "@sleep 5000");
+    tr.run.prompt.push(Part::File {
+        artifact: ArtifactRef {
+            id: ArtifactId::new("f_1").unwrap(),
+            sha256: Digest::sha256(b"x"),
+            size: 1,
+            mime: "text/plain".into(),
+        },
+        name: "a.txt".into(),
+    });
+    n.start_turn(now_cmd("op_t", tr)).await.unwrap();
+    started.notified().await;
+
+    n.cancel(now_cmd(
+        "op_c1",
+        Cancel {
+            target: OperationId::new("op_t").unwrap(),
+            reason: "steer".into(),
+            mode: CancelMode::AfterPrompt,
+        },
+    ))
+    .await
+    .unwrap();
+    tokio::task::yield_now().await;
+    assert!(t.ended().is_empty());
+
+    n.cancel(now_cmd(
+        "op_c2",
+        Cancel {
+            target: OperationId::new("op_t").unwrap(),
+            reason: "stop".into(),
+            mode: CancelMode::Immediate,
+        },
+    ))
+    .await
+    .unwrap();
+    t.wait_for("immediate end", |t| !t.ended().is_empty()).await;
+    assert_eq!(t.ended()[0].outcome, Outcome::Cancelled);
+    assert_eq!(t.sent("session/prompt"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_after_prompt_transient_rpc_error_ends_as_cancelled() {
+    assert!(steve_acp::is_transient("HTTP 503 service unavailable"));
+    let t = T::new(&[]);
+    let n = LocalNode::open(t.config()).unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    n.connect(
+        t.sink.clone(),
+        Some(Arc::new(Gated {
+            started: started.clone(),
+            release: release.clone(),
+        })),
+    );
+    ready(&n, "s_1").await;
+    let mut tr = turn("s_1", "t_1", "a_1", "@fail 1 HTTP 503 service unavailable");
+    tr.run.prompt.push(Part::File {
+        artifact: ArtifactRef {
+            id: ArtifactId::new("f_1").unwrap(),
+            sha256: Digest::sha256(b"x"),
+            size: 1,
+            mime: "text/plain".into(),
+        },
+        name: "a.txt".into(),
+    });
+    n.start_turn(now_cmd("op_t", tr)).await.unwrap();
+    started.notified().await;
+
+    n.cancel(now_cmd(
+        "op_c",
+        Cancel {
+            target: OperationId::new("op_t").unwrap(),
+            reason: "steer".into(),
+            mode: CancelMode::AfterPrompt,
+        },
+    ))
+    .await
+    .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(t.sent("session/prompt"), 0);
+    assert!(t.ended().is_empty());
+
+    release.notify_one();
+    t.wait_for("cancelled end", |t| !t.ended().is_empty()).await;
+    let ended = &t.ended()[0];
+    assert_eq!(ended.outcome, Outcome::Cancelled);
+    assert_eq!(ended.stop_reason, "cancelled");
+    assert!(!ended.transient);
+    assert!(ended.error.is_none());
+    assert_eq!(t.sent("session/prompt"), 1);
+    assert_eq!(t.sent("session/cancel"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_after_prompt_non_transient_rpc_error_ends_as_cancelled_preserving_error() {
+    assert!(!steve_acp::is_transient("prompt is too long"));
+    let t = T::new(&[]);
+    let n = LocalNode::open(t.config()).unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    n.connect(
+        t.sink.clone(),
+        Some(Arc::new(Gated {
+            started: started.clone(),
+            release: release.clone(),
+        })),
+    );
+    ready(&n, "s_1").await;
+    let mut tr = turn("s_1", "t_1", "a_1", "@fail 1 prompt is too long");
+    tr.run.prompt.push(Part::File {
+        artifact: ArtifactRef {
+            id: ArtifactId::new("f_1").unwrap(),
+            sha256: Digest::sha256(b"x"),
+            size: 1,
+            mime: "text/plain".into(),
+        },
+        name: "a.txt".into(),
+    });
+    n.start_turn(now_cmd("op_t", tr)).await.unwrap();
+    started.notified().await;
+
+    n.cancel(now_cmd(
+        "op_c",
+        Cancel {
+            target: OperationId::new("op_t").unwrap(),
+            reason: "steer".into(),
+            mode: CancelMode::AfterPrompt,
+        },
+    ))
+    .await
+    .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(t.sent("session/prompt"), 0);
+    assert!(t.ended().is_empty());
+
+    release.notify_one();
+    t.wait_for("cancelled end", |t| !t.ended().is_empty()).await;
+    let ended = &t.ended()[0];
+    assert_eq!(ended.outcome, Outcome::Cancelled);
+    assert_eq!(ended.stop_reason, "cancelled");
+    assert!(!ended.transient);
+    let err = ended.error.as_ref().expect("non-transient error preserved");
+    assert_eq!(err.code, Code::Internal);
+    assert_eq!(err.retry, Retry::Never);
+    assert!(err.safe_detail.contains("prompt is too long"), "{err:?}");
+    assert_eq!(t.sent("session/prompt"), 1);
+    assert_eq!(t.sent("session/cancel"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2320,6 +2659,7 @@ async fn terminal_commit_retries_preserve_closing_and_release() {
         Cancel {
             target: OperationId::new("op_t1").unwrap(),
             reason: "cleanup".into(),
+            mode: CancelMode::Immediate,
         },
     ))
     .await
@@ -2372,6 +2712,7 @@ async fn missing_operations_are_invalid_for_recover_as_for_query_cancel_and_aban
             Cancel {
                 target: target.clone(),
                 reason: "test".into(),
+                mode: CancelMode::Immediate,
             },
         ))
         .await
@@ -3286,6 +3627,7 @@ async fn a_full_disk_stops_new_work_but_not_stopping_or_the_end() {
             Cancel {
                 target: OperationId::new("op_t1").unwrap(),
                 reason: "disk full".into(),
+                mode: CancelMode::Immediate,
             },
         ))
         .await;
@@ -3353,6 +3695,7 @@ async fn the_ack_compacts_the_journal_under_low_water_and_work_is_taken_again() 
             Cancel {
                 target: OperationId::new("op_t4").unwrap(),
                 reason: "x".into(),
+                mode: CancelMode::Immediate,
             },
         ))
         .await;
@@ -4712,7 +5055,7 @@ async fn a_fetch_and_the_remotes_tags_come_from_origin() {
             tags: vec![("v1.0.0".into(), main)]
         }
     );
-    // a remote that is not there: the fetch says so, nothing else is answered
+    // a remote that is not there: fetch refuses cleanly
     git_in(
         &repo,
         &["remote", "set-url", "origin", "/nonexistent/x.git"],
@@ -5131,6 +5474,7 @@ async fn a_cancel_and_a_shutdown_get_past_a_full_ingress_queue() {
         Cancel {
             target: OperationId::new("op_t1").unwrap(),
             reason: "paused".into(),
+            mode: CancelMode::Immediate,
         },
     ))
     .await
@@ -6006,6 +6350,7 @@ async fn live_session_capacity_changes_the_actual_limiter_without_stopping_turns
             Cancel {
                 target: OperationId::new(op).unwrap(),
                 reason: "test".into(),
+                mode: CancelMode::Immediate,
             },
         ))
         .await
@@ -6044,6 +6389,7 @@ async fn pruned_commands_are_stale_recent_commands_deduplicate_and_snapshot_page
                 Cancel {
                     target: OperationId::new("unused").unwrap(),
                     reason: "test".into(),
+                    mode: CancelMode::Immediate,
                 },
             )
         })

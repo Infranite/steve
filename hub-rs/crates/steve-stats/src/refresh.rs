@@ -6,9 +6,9 @@ use std::time::Duration;
 use chrono_tz::Tz;
 use steve_store::statistics::{
     DailyKey, DailyRows, DecisionReads, GatewayCalls, ItemHistory, ItemStats, Measures,
-    StatRebuilds, TurnFact, TurnFacts, UsageFact, UsageFacts,
+    StatRebuilds, StatsSettings, TurnFact, TurnFacts, UsageFact, UsageFacts,
 };
-use steve_store::{Read, Result, Store, TimezoneSettings, W, now};
+use steve_store::{Read, Result, Store, W, now};
 
 use crate::items;
 
@@ -16,9 +16,9 @@ use crate::items;
 pub const BATCH: usize = 200;
 const EVERY: Duration = Duration::from_secs(2);
 
-/// The resolved clock used to cut days for `ws` (workspace owner's `users.timezone` > Hub machine zone).
+/// The resolved clock used to cut days for `ws` (workspace `stats.timezone` > Hub machine zone).
 pub fn timezone(c: &mut impl Read, ws: &str) -> Result<Option<Tz>> {
-    let explicit = TimezoneSettings(c).owner_of(ws)?;
+    let explicit = StatsSettings(c).timezone(ws)?;
     let resolved = steve_runtime::tz::resolve_user_zone(explicit.as_deref());
     Ok(resolved.name().parse().ok())
 }

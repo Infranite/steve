@@ -7,8 +7,9 @@
 //!   may run git under its lock), so they run on the blocking pool.
 //! - [`CoreMcp`]: steve-mcp's backend, the Steve tools → `core.tool_*`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -36,7 +37,7 @@ pub struct CreateItem {
     /// `None` → the bot's default project; `Some(None)` → explicitly no project.
     pub project: Option<Option<String>>,
     pub tag_ids: Vec<String>,
-    pub source: [String; 2],
+    pub source: (String, steve_types::ItemSourceKind),
     /// `start` or `propose`.
     pub mode: String,
     pub actor: String,
@@ -63,6 +64,7 @@ pub struct Route {
     pub explicit_no_project: bool,
     pub tag_ids: Vec<String>,
     pub new_tags: Vec<NewTag>,
+    pub relations: Vec<steve_core::gateway::RouteRelation>,
     pub reply: String,
 }
 
@@ -143,6 +145,10 @@ fn cerr(e: CoreError) -> BackendError {
             status: 403,
             message: steve_i18n::t!("hub.release.maintainer_workflow_required"),
         },
+        CoreError::DelegatedRedLineBlocked { rule_code, reason } => BackendError {
+            status: 400,
+            message: format!("delegated approval red-line blocked ({rule_code}): {reason}"),
+        },
         CoreError::Handoff(error) => BackendError {
             status: error.http_status(),
             message: handoff_error_text(error),
@@ -175,6 +181,14 @@ fn cerr(e: CoreError) -> BackendError {
         CoreError::Store(steve_store::StoreError::TypedConflict(c)) => BackendError {
             status: 409,
             message: super::store::conflict_shown(&c),
+        },
+        CoreError::Store(steve_store::StoreError::InvalidItemSource(error)) => BackendError {
+            status: 400,
+            message: error.to_string(),
+        },
+        CoreError::DepCycle | CoreError::Store(steve_store::StoreError::DepCycle) => BackendError {
+            status: 400,
+            message: CoreError::DepCycle.to_string(),
         },
         CoreError::NoNodeAvailable(message) => BackendError {
             status: 503,
@@ -544,6 +558,23 @@ impl RoutedRuntime {
         Ok(())
     }
 
+    fn stop_with_mode(
+        &self,
+        turn: &steve_core::Running,
+        mode: steve_node_api::CancelMode,
+    ) -> steve_core::Result<steve_core::Stop> {
+        match self.route(&turn.session) {
+            Backend::Node(n) => Ok(
+                if n.cancel_attempt_with_mode(&turn.session, &turn.attempt, mode)? {
+                    steve_core::Stop::Requested
+                } else {
+                    steve_core::Stop::NotRunning
+                },
+            ),
+            Backend::Parked | Backend::Unbound => Ok(steve_core::Stop::NotRunning),
+        }
+    }
+
     fn route_to(&self, node: Option<String>) -> Backend {
         let Some(node) = node else {
             return Backend::Unbound;
@@ -728,6 +759,7 @@ impl steve_core::AgentRuntime for RoutedRuntime {
         project: &steve_store::Project,
         node: &str,
     ) -> steve_core::Result<bool> {
+        let caps = self.node_capabilities(node);
         Ok(self.store.read(|r| {
             super::bot_dispatch::can_execute_project_binding(
                 r,
@@ -735,7 +767,10 @@ impl steve_core::AgentRuntime for RoutedRuntime {
                 &project.id,
                 project.archived,
                 &project.workspace_id,
+                project.remote_url.as_deref(),
                 node,
+                caps.as_ref(),
+                true,
             )
         })?)
     }
@@ -775,24 +810,29 @@ impl steve_core::AgentRuntime for RoutedRuntime {
         })
     }
     fn makes_worktrees(&self) -> bool {
-        self.node.is_some() && self.worktrees.is_some()
+        (self.node.is_some() && self.worktrees.is_some()) || self.fleet.is_some()
     }
-    /// Only the local Node makes worktrees; a remote one takes no item of a project.
     fn would_make_workspace(&self, session_id: &str) -> bool {
         self.makes_worktrees()
-            && self
-                .local_binding(session_id)
-                .is_some_and(|b| matches!(b.prepare, steve_node_api::PrepareKind::Worktree { .. }))
+            && self.local_binding(session_id).is_some_and(|b| {
+                matches!(
+                    b.prepare,
+                    steve_node_api::PrepareKind::Worktree { .. }
+                        | steve_node_api::PrepareKind::RemoteGit { .. }
+                )
+            })
     }
     fn makes_workspace(&self, session_id: &str) -> bool {
-        let Some(n) = &self.node else { return false };
+        let Some(n) = self.node_for(session_id) else {
+            return false;
+        };
         n.makes_workspace(session_id).unwrap_or_else(|e| {
             tracing::error!("workspace of {session_id}: {e}");
             false
         })
     }
     fn tidy(&self, session_id: &str, keep_branch: bool) -> steve_core::Result<bool> {
-        let Some(n) = &self.node else {
+        let Some(n) = self.node_for(session_id) else {
             return Ok(false);
         };
         Ok(n.tidy_session_workspace(session_id, keep_branch)?)
@@ -936,14 +976,13 @@ impl steve_core::AgentRuntime for RoutedRuntime {
     }
     /// A Node session's stop goes to its coordinator, only for the attempt it names.
     fn stop(&self, turn: &steve_core::Running) -> steve_core::Result<steve_core::Stop> {
-        match self.route(&turn.session) {
-            Backend::Node(n) => Ok(if n.cancel_attempt(&turn.session, &turn.attempt)? {
-                steve_core::Stop::Requested
-            } else {
-                steve_core::Stop::NotRunning
-            }),
-            Backend::Parked | Backend::Unbound => Ok(steve_core::Stop::NotRunning),
-        }
+        self.stop_with_mode(turn, steve_node_api::CancelMode::Immediate)
+    }
+    fn stop_after_prompt(
+        &self,
+        turn: &steve_core::Running,
+    ) -> steve_core::Result<steve_core::Stop> {
+        self.stop_with_mode(turn, steve_node_api::CancelMode::AfterPrompt)
     }
     /// The user's Stop: a Node may also retire a control of the session whose outcome is unknown.
     fn user_stop(&self, session_id: &str) -> steve_core::Result<steve_core::Stop> {
@@ -1028,21 +1067,22 @@ impl steve_core::AgentRuntime for RoutedRuntime {
             .is_some_and(|n| n.is_uncertain(session_id))
     }
     fn cwd_usable(&self, session_id: &str, cwd: &str) -> bool {
-        if cwd.is_empty() {
-            return false;
-        }
         // Only check colocated local Node paths; remote Nodes verify workspace usability on
-        // open/turn without stalling the Core lock on WAN RTT.
+        // open/turn without stalling the Core lock on WAN RTT (and remote-only / RemoteGit
+        // sessions intentionally leave Hub-local `cwd` empty).
         if let Some(node) = node_of(&self.store, session_id).filter(|n| !n.is_empty())
             && node != super::local_service::NODE_ID
         {
             return true;
         }
-        if self
-            .node_for(session_id)
-            .is_some_and(|n| n.pending_workspace_prepare(session_id).unwrap_or(false))
-        {
+        if self.node_for(session_id).is_some_and(|n| {
+            n.pending_workspace_prepare(session_id).unwrap_or(false)
+                || n.makes_workspace(session_id).unwrap_or(false)
+        }) {
             return true;
+        }
+        if cwd.is_empty() {
+            return false;
         }
         // Never block Core's lock/transaction on a Node RPC: read the bounded TTL cache populated
         // asynchronously by `prefetch_cwd_usable` / `prefetch_queued_cwds`, and on a cold miss
@@ -1175,6 +1215,13 @@ impl CoreDomain {
                 None
             }
             fn stop(&self, _: &steve_core::Running) -> steve_core::Result<steve_core::Stop> {
+                Ok(steve_core::Stop::NotRunning)
+            }
+            fn stop_after_prompt(
+                &self,
+                _: &steve_core::Running,
+            ) -> steve_core::Result<steve_core::Stop> {
+                // NoSessions never executes live turns.
                 Ok(steve_core::Stop::NotRunning)
             }
             fn is_busy(&self, _: &str) -> bool {
@@ -1481,7 +1528,7 @@ impl CoreDomain {
 
     pub async fn create_item(&self, p: CreateItem) -> Result<Obj, crate::error::ApiError> {
         let c = self.core.clone();
-        let [a, b] = p.source;
+        let (a, b) = p.source;
         let n = steve_core::CreateItem {
             ws: p.ws,
             goal: p.goal,
@@ -1495,18 +1542,23 @@ impl CoreDomain {
             excluded_bots: vec![],
             deps: p.deps,
             project: p.project,
+            branch: None,
             source: Some((a, b)),
             parent: None,
             tag_ids: p.tag_ids,
             propose: p.mode == "propose",
             proposal_prompt: None,
             proposal_draft: None,
+            accept_auto: false,
             opening: p.opening,
             files: vec![],
-            actor: Some(p.actor),
+            actor: Some(p.actor.clone()),
             requester: None,
             placement_reason: None,
             placement_why: None,
+            origin: steve_core::CoreItemOrigin::Requested(steve_types::RequestedBy::Member {
+                id: p.actor,
+            }),
         };
         let rt = self.routed.clone();
         let result =
@@ -1549,6 +1601,14 @@ impl CoreDomain {
 
     pub async fn disk_report(&self) -> BResult<Value> {
         let r = self.core.disk_report_async().await.map_err(cerr)?;
+        serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
+    }
+    pub async fn closed_unsubmitted_report(&self) -> BResult<Value> {
+        let r = self
+            .core
+            .closed_unsubmitted_report_async()
+            .await
+            .map_err(cerr)?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
     }
     pub async fn reclaim_workspaces(&self) -> BResult<Value> {
@@ -1595,6 +1655,7 @@ impl CoreDomain {
                     description: t.description,
                 })
                 .collect(),
+            relations: r.relations,
             reply: r.reply,
         }))
     }
@@ -1786,6 +1847,109 @@ impl CoreDomain {
             actor.to_string(),
         );
         blocking(move || c.rm_dep(&id, &dep, &actor)).await
+    }
+    pub async fn item_relations(
+        &self,
+        ws: &str,
+        id: &str,
+    ) -> BResult<Vec<steve_types::ItemRelation>> {
+        let (c, ws, id) = (self.core.clone(), ws.to_string(), id.to_string());
+        blocking(move || c.item_relations(&ws, &id)).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_item_relation(
+        &self,
+        ws: &str,
+        id: &str,
+        target: &str,
+        kind: steve_types::ItemRelationKind,
+        reason: &str,
+        source: &str,
+        actor: &str,
+    ) -> BResult<()> {
+        let (c, ws, id, target, reason, source, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            id.to_string(),
+            target.to_string(),
+            reason.to_string(),
+            source.to_string(),
+            actor.to_string(),
+        );
+        blocking(move || {
+            c.add_item_relation(&ws, &id, &target, kind, &reason, &source, &actor, None)
+        })
+        .await
+    }
+    pub async fn apply_item_relations(
+        &self,
+        ws: &str,
+        id: &str,
+        relations: Vec<(String, steve_types::ItemRelationKind, String, String)>,
+        actor: &str,
+    ) -> BResult<()> {
+        let (c, ws, id, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            id.to_string(),
+            actor.to_string(),
+        );
+        blocking(move || {
+            c.apply_item_relations(&ws, &id, &relations, &actor);
+            Ok(())
+        })
+        .await
+    }
+    pub async fn remove_item_relation(
+        &self,
+        ws: &str,
+        id: &str,
+        target: &str,
+        kind: steve_types::ItemRelationKind,
+        direction: steve_types::ItemRelationDirection,
+        actor: &str,
+    ) -> BResult<()> {
+        let (c, ws, id, target, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            id.to_string(),
+            target.to_string(),
+            actor.to_string(),
+        );
+        blocking(move || c.remove_item_relation(&ws, &id, &target, kind, direction, &actor)).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn retype_item_relation(
+        &self,
+        ws: &str,
+        id: &str,
+        target: &str,
+        from_kind: steve_types::ItemRelationKind,
+        to_kind: steve_types::ItemRelationKind,
+        direction: steve_types::ItemRelationDirection,
+        reason: Option<String>,
+        actor: &str,
+    ) -> BResult<()> {
+        let (c, ws, id, target, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            id.to_string(),
+            target.to_string(),
+            actor.to_string(),
+        );
+        blocking(move || {
+            c.retype_item_relation(
+                &ws,
+                &id,
+                &target,
+                from_kind,
+                to_kind,
+                direction,
+                reason.as_deref(),
+                &actor,
+            )
+        })
+        .await
     }
 
     pub async fn session_message(
@@ -2022,6 +2186,7 @@ impl CoreDomain {
         })
         .await
     }
+    #[allow(clippy::too_many_arguments)]
     pub async fn say_to(
         &self,
         ws: &str,
@@ -2031,8 +2196,9 @@ impl CoreDomain {
         mentions: Vec<steve_modules::contacts::item_people::Mention>,
         item: Option<String>,
         reply_to: Option<String>,
+        item_refs: Vec<steve_types::ThreadRef>,
         client_id: Option<String>,
-    ) -> BResult<()> {
+    ) -> BResult<steve_core::thread::SayReceipt> {
         let files = refs(files)?;
         let (c, ws, user, text) = (
             self.core.clone(),
@@ -2043,9 +2209,10 @@ impl CoreDomain {
         let to = steve_core::thread::SayTo {
             item: item.map(|i| i.trim().trim_start_matches('#').to_uppercase()),
             reply_to,
+            refs: item_refs,
         };
         blocking(move || {
-            c.say_to_with_key(
+            c.say_to_with_key_receipt(
                 &ws,
                 Some(&user),
                 &text,
@@ -2054,7 +2221,6 @@ impl CoreDomain {
                 to,
                 client_id.as_deref(),
             )
-            .map(|_| ())
         })
         .await
     }
@@ -2109,6 +2275,23 @@ impl CoreDomain {
                 .await
                 .map_err(cerr)?,
         )
+    }
+    pub async fn thread_route_action(
+        &self,
+        ws: &str,
+        msg_id: &str,
+        item_id: &str,
+        action: steve_types::ThreadRouteAction,
+        by: &str,
+    ) -> BResult<steve_types::ThreadRouteActionResponse> {
+        let (c, ws, msg_id, item_id, by) = (
+            self.core.clone(),
+            ws.to_string(),
+            msg_id.to_string(),
+            item_id.to_string(),
+            by.to_string(),
+        );
+        blocking(move || c.thread_route_action(&ws, &msg_id, &item_id, action, Some(&by))).await
     }
     pub async fn offer(
         &self,
@@ -2233,11 +2416,30 @@ impl CoreDomain {
         blocking(move || rt.dispatch_nodes(&ws)).await
     }
 
+    pub async fn node_dispatch(
+        &self,
+        ws: &str,
+        me: &str,
+        node_id: &str,
+    ) -> BResult<steve_types::devices::NodeDispatchEligibilityView> {
+        let (rt, ws, me, node_id) = (
+            self.routed.clone(),
+            ws.to_string(),
+            me.to_string(),
+            node_id.to_string(),
+        );
+        blocking(move || rt.node_dispatch(&ws, &me, &node_id)).await
+    }
+
     pub async fn bot_harnesses(
         &self,
         bot: Option<&str>,
     ) -> BResult<Vec<steve_core::harnesses::Harness>> {
         Ok(self.core.models().bot_harnesses(bot))
+    }
+
+    pub fn referenced_harnesses(&self, ws: &str) -> std::collections::BTreeSet<String> {
+        self.core.models().referenced_harnesses(ws)
     }
 
     pub async fn models_view(&self, ws: &str) -> BResult<Value> {
@@ -2320,7 +2522,12 @@ impl CoreDomain {
                     .map_err(cerr)?,
             );
         }
-        to_obj(self.core.draft(ws, actor, t, text).await.map_err(cerr)?)
+        to_obj(
+            self.core
+                .draft(ws, t, text, Some(actor))
+                .await
+                .map_err(cerr)?,
+        )
     }
     pub async fn config_mark(&self, ws: &str, id: &str, state: Option<&str>) -> BResult<()> {
         let (c, id, ws, state) = (
@@ -2339,15 +2546,281 @@ impl CoreDomain {
 
 // ── steve-mcp backend ──
 
+/// Bounded per-`(session_id, producer)` rewrite-retry tracker that evicts the oldest entry
+/// instead of clearing all active sessions once [`CARD_RETRY_TRACKER_MAX_ENTRIES`] is reached.
+#[derive(Default)]
+pub struct CardRetryTracker {
+    next_seq: u64,
+    entries: HashMap<(String, &'static str), (u64, usize)>,
+}
+
+impl CardRetryTracker {
+    fn clear_key(&mut self, session_id: &str, producer: &'static str) -> usize {
+        self.entries
+            .remove(&(session_id.to_owned(), producer))
+            .map_or(0, |(_, count)| count)
+    }
+
+    fn record_failure(&mut self, session_id: &str, producer: &'static str) -> Option<usize> {
+        let key = (session_id.to_owned(), producer);
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= CARD_RETRY_TRACKER_MAX_ENTRIES
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        let entry = self.entries.entry(key).or_insert((seq, 0));
+        entry.0 = seq;
+        entry.1 += 1;
+        let count = entry.1;
+        if count > steve_types::CARD_REWRITE_MAX_ATTEMPTS {
+            self.entries.remove(&(session_id.to_owned(), producer));
+            None
+        } else {
+            Some(count)
+        }
+    }
+}
+
 pub struct CoreMcp {
     pub store: Store,
     pub core: Core,
     pub home: PathBuf,
     pub public_url: String,
     pub workspaces: Arc<super::workspaces::Workspaces>,
+    pub card_retries: Arc<Mutex<CardRetryTracker>>,
 }
 
+/// Upper bound on tracked `(session_id, producer)` rewrite-retry counters so abandoned sessions
+/// that never send a valid retry cannot grow memory without bound.
+const CARD_RETRY_TRACKER_MAX_ENTRIES: usize = 2048;
+
 type ToolResult = Result<(), steve_mcp::ToolError>;
+
+fn session_card_sources(s: &steve_store::Session) -> Vec<steve_types::CardSource> {
+    let mut sources = Vec::new();
+    if let Some(item_id) = s.item_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        sources.push(steve_types::CardSource {
+            kind: steve_types::CardSourceKind::Item,
+            label: format!("事项 {item_id}"),
+            href: Some(format!("#/items/{item_id}")),
+        });
+    }
+    sources.push(steve_types::CardSource {
+        kind: steve_types::CardSourceKind::Session,
+        label: "执行会话".into(),
+        href: Some(format!("#/sessions/{}", s.id)),
+    });
+    sources
+}
+
+fn validate_card_with_retries(
+    card_retries: &Mutex<CardRetryTracker>,
+    session_id: &str,
+    producer: &'static str,
+    tool_name: &'static str,
+    candidate: steve_types::DecisionCard,
+) -> Result<steve_types::DecisionCard, steve_mcp::ToolError> {
+    match steve_types::validate_card(&candidate, steve_types::ValidationProfile::ModelGenerated) {
+        Ok(()) => {
+            let prev = card_retries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_key(session_id, producer);
+            let outcome = if prev > 0 { "rewritten" } else { "valid" };
+            metrics::counter!(
+                "steve_decision_card_authoring_total",
+                "producer" => producer,
+                "outcome" => outcome
+            )
+            .increment(1);
+            Ok(candidate)
+        }
+        Err(violations) => {
+            for v in &violations {
+                metrics::counter!(
+                    "steve_decision_card_validation_failures_total",
+                    "producer" => producer,
+                    "reason" => v.code()
+                )
+                .increment(1);
+            }
+            let attempt = card_retries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_failure(session_id, producer);
+            if let Some(attempt) = attempt {
+                let attempt_label: &'static str = match attempt {
+                    1 => "1",
+                    2 => "2",
+                    _ => "other",
+                };
+                metrics::counter!(
+                    "steve_decision_card_rewrites_total",
+                    "producer" => producer,
+                    "attempt" => attempt_label
+                )
+                .increment(1);
+                return Err(steve_mcp::ToolError::from(format!(
+                    "{tool_name} card validation failed (attempt {attempt}/{}). Rewrite and retry with compliant fields:\n{}",
+                    steve_types::CARD_REWRITE_MAX_ATTEMPTS,
+                    steve_types::format_violations_for_rewrite(&violations),
+                )));
+            }
+            metrics::counter!(
+                "steve_decision_card_authoring_total",
+                "producer" => producer,
+                "outcome" => "template_fallback"
+            )
+            .increment(1);
+            Ok(steve_types::build_template_card(
+                &steve_types::TemplateCardInput {
+                    title: candidate.title,
+                    impact: candidate.impact,
+                    body: candidate.body,
+                    sources: candidate.sources,
+                    options: candidate.options,
+                    terms: candidate.terms,
+                    allow_free_text: candidate.allow_free_text,
+                    fallback_used: true,
+                },
+            ))
+        }
+    }
+}
+
+impl CoreMcp {
+    fn build_ask_card(
+        s: &steve_store::Session,
+        input: &steve_mcp::AskInput,
+    ) -> steve_types::DecisionCard {
+        let options = input
+            .options
+            .iter()
+            .enumerate()
+            .map(|(idx, opt)| {
+                let id = opt
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        let label = opt.label.trim();
+                        if label.is_empty() {
+                            format!("opt_{idx}")
+                        } else {
+                            label.to_owned()
+                        }
+                    });
+                steve_types::CardOption {
+                    id,
+                    label: opt.label.trim().to_owned(),
+                    effect: opt.effect.trim().to_owned(),
+                    recommended: opt.recommended,
+                }
+            })
+            .collect();
+        let terms = input
+            .terms
+            .iter()
+            .map(|t| steve_types::CardTerm {
+                term: t.term.trim().to_owned(),
+                plain: t.plain.trim().to_owned(),
+            })
+            .collect();
+        steve_types::DecisionCard {
+            title: input.question.trim().to_owned(),
+            impact: input.impact.trim().to_owned(),
+            body: input.body.as_deref().unwrap_or_default().trim().to_owned(),
+            sources: session_card_sources(s),
+            options,
+            terms,
+            allow_free_text: true,
+            fallback_used: false,
+        }
+    }
+
+    fn build_approval_card(
+        s: &steve_store::Session,
+        input: &steve_mcp::ApprovalInput,
+    ) -> steve_types::DecisionCard {
+        let approve_label = input
+            .approve_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("批准执行")
+            .to_owned();
+        let reject_label = input
+            .reject_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("暂不执行")
+            .to_owned();
+        let reject_effect = input
+            .reject_effect
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("拒绝这次操作，让助手改用其他安全方案")
+            .to_owned();
+        let terms = input
+            .terms
+            .iter()
+            .map(|t| steve_types::CardTerm {
+                term: t.term.trim().to_owned(),
+                plain: t.plain.trim().to_owned(),
+            })
+            .collect();
+        steve_types::DecisionCard {
+            title: input.action.trim().to_owned(),
+            impact: input.impact.trim().to_owned(),
+            body: input.detail.trim().to_owned(),
+            sources: session_card_sources(s),
+            options: vec![
+                steve_types::CardOption {
+                    id: "yes".into(),
+                    label: approve_label,
+                    effect: input.impact.trim().to_owned(),
+                    recommended: false,
+                },
+                steve_types::CardOption {
+                    id: "no".into(),
+                    label: reject_label,
+                    effect: reject_effect,
+                    recommended: false,
+                },
+            ],
+            terms,
+            allow_free_text: true,
+            fallback_used: false,
+        }
+    }
+
+    fn validate_or_fallback(
+        &self,
+        session_id: &str,
+        producer: &'static str,
+        tool_name: &'static str,
+        candidate: steve_types::DecisionCard,
+    ) -> Result<steve_types::DecisionCard, steve_mcp::ToolError> {
+        validate_card_with_retries(
+            &self.card_retries,
+            session_id,
+            producer,
+            tool_name,
+            candidate,
+        )
+    }
+}
 
 async fn tool(f: impl FnOnce() -> Result<(), CoreError> + Send + 'static) -> ToolResult {
     match tokio::task::spawn_blocking(f).await {
@@ -2421,46 +2894,50 @@ impl steve_mcp::Backend for CoreMcp {
             .run(tool(move || c.tool_update(&s, &now, &plan)))
             .await
     }
-    async fn ask(
-        &self,
-        s: &steve_store::Session,
-        question: String,
-        options: Vec<String>,
-        hint: steve_mcp::AskHint,
-    ) -> ToolResult {
+    async fn ask(&self, s: &steve_store::Session, input: steve_mcp::AskInput) -> ToolResult {
         let observation = super::diagnostics::ToolObservation::new(&self.store, s, "steve_ask");
+        let card = match self.validate_or_fallback(
+            &s.id,
+            "mcp_ask",
+            "steve_ask",
+            Self::build_ask_card(s, &input),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                return observation.run(async { Err(err) }).await;
+            }
+        };
+        let health_fault_key = input.health_fault_key.clone();
         let (c, s) = (self.core.clone(), s.clone());
         observation
             .run(tool(move || {
-                c.tool_ask_with_health_key(
-                    &s,
-                    &question,
-                    &options,
-                    hint.recommended.as_deref(),
-                    hint.why.as_deref(),
-                    hint.health_fault_key.as_deref(),
-                )
+                c.tool_ask_card(&s, card, health_fault_key.as_deref())
             }))
             .await
     }
     async fn request_approval(
         &self,
         s: &steve_store::Session,
-        action: String,
-        detail: String,
-        health_fault_key: Option<String>,
+        input: steve_mcp::ApprovalInput,
     ) -> ToolResult {
         let observation =
             super::diagnostics::ToolObservation::new(&self.store, s, "steve_request_approval");
+        let card = match self.validate_or_fallback(
+            &s.id,
+            "mcp_approval",
+            "steve_request_approval",
+            Self::build_approval_card(s, &input),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                return observation.run(async { Err(err) }).await;
+            }
+        };
+        let health_fault_key = input.health_fault_key.clone();
         let (c, s) = (self.core.clone(), s.clone());
         observation
             .run(tool(move || {
-                c.tool_request_approval_with_health_key(
-                    &s,
-                    &action,
-                    &detail,
-                    health_fault_key.as_deref(),
-                )
+                c.tool_request_approval_card(&s, card, health_fault_key.as_deref())
             }))
             .await
     }
@@ -2749,21 +3226,62 @@ mod routed_tests {
             rt.node_offline("s1").as_deref(),
             Some("internal: control message hello is 69214 bytes, over the 65536 limit")
         );
-        assert_eq!(fleet.link_failure("local").map(|f| f.0), Some(5));
-        assert_eq!(fleet.link_failure("n2"), None, "nothing reported yet");
+        assert_eq!(
+            fleet.link_snapshot("local").link_failure.map(|f| f.at),
+            Some(5)
+        );
+        assert_eq!(
+            fleet.link_snapshot("n2").link_failure,
+            None,
+            "nothing reported yet"
+        );
         // a remote Node's reason arrives in its handshake report, and goes once it links
         let n2 = steve_node_api::NodeId::new("n2").unwrap();
-        fleet.link_failed(&n2, 7, "invalid: a welcome whose signature does not hold");
+        let attempt = fleet.begin_link_attempt();
+        assert!(
+            fleet
+                .link_failed(
+                    &n2,
+                    7,
+                    "invalid: a welcome whose signature does not hold",
+                    attempt
+                )
+                .is_ok()
+        );
         assert_eq!(
-            fleet.link_failure("n2"),
-            Some((7, "invalid: a welcome whose signature does not hold".into()))
+            fleet.link_snapshot("n2").link_failure,
+            Some(crate::nodes::LinkFailure {
+                at: 7,
+                reason: "invalid: a welcome whose signature does not hold".into(),
+            })
         );
         assert_eq!(
             fleet.offline(&n2).as_deref(),
             Some("invalid: a welcome whose signature does not hold")
         );
-        fleet.linked(&n2, steve_node_api::PROTOCOL);
-        assert_eq!(fleet.link_failure("n2"), None);
+        let (h_end, n_end) = steve_node_wire::testkit::pair();
+        let fake_n2 = steve_node_api::testkit::FakeNode::new("n2");
+        let node_conn = steve_node_wire::Conn::spawn(
+            n_end.sink,
+            n_end.stream,
+            1,
+            steve_node_wire::NodeServer::new(fake_n2),
+            Default::default(),
+        );
+        let hub_conn = steve_node_wire::Conn::spawn(
+            h_end.sink,
+            h_end.stream,
+            1,
+            steve_node_wire::NodeServer::new(steve_node_api::testkit::FakeNode::new("hub")),
+            Default::default(),
+        );
+        assert!(fleet.attach_link(&n2, hub_conn.clone(), false, steve_node_api::PROTOCOL));
+        let n2_snap = fleet.link_snapshot("n2");
+        assert_eq!(n2_snap.link_failure, None);
+        assert_eq!(fleet.offline(&n2), None);
+        assert_eq!(n2_snap.protocol, Some(steve_node_api::PROTOCOL));
+        hub_conn.close(None, steve_node_wire::close::GOODBYE, "done");
+        node_conn.close(None, steve_node_wire::close::GOODBYE, "done");
     }
 
     /// A RoutedRuntime with the local Node on (a fake one), item `i1` with an idle session `s1`
@@ -3092,5 +3610,84 @@ mod routed_tests {
         assert!(rt.cwd_usable("s1", &target_str));
         // Empty cwd is immediately rejected without RPC.
         assert!(!rt.cwd_usable("s1", ""));
+    }
+
+    #[test]
+    fn mcp_card_validation_rejects_up_to_limit_then_falls_back_to_template() {
+        let retries: super::Mutex<super::CardRetryTracker> = Default::default();
+        let bad_ask = || steve_types::DecisionCard {
+            title: "这是一条明显超过了二十二个字符显示宽度的提问标题导致手机一屏幕根本放不下？"
+                .into(),
+            impact: "".into(),
+            body: "一大段未经整理的纯文字说明。".repeat(20) + " 里面还出现了 SKILL.md。",
+            sources: vec![],
+            options: vec![steve_types::CardOption {
+                id: "yes".into(),
+                label: "yes".into(),
+                effect: "".into(),
+                recommended: false,
+            }],
+            terms: vec![],
+            allow_free_text: true,
+            fallback_used: false,
+        };
+        for expected in 1..=steve_types::CARD_REWRITE_MAX_ATTEMPTS {
+            let err = super::validate_card_with_retries(
+                &retries,
+                "ses_retry_test",
+                "mcp_ask",
+                "steve_ask",
+                bad_ask(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(&format!("attempt {expected}/")),
+                "expected attempt {expected}: {err}"
+            );
+            assert!(err.contains("title_too_long"), "{err}");
+            assert!(err.contains("empty_impact"), "{err}");
+            assert!(err.contains("bare_option_label"), "{err}");
+        }
+        // Attempt MAX + 1 synthesizes a valid fallback card instead of sending raw invalid prose.
+        let fallback = super::validate_card_with_retries(
+            &retries,
+            "ses_retry_test",
+            "mcp_ask",
+            "steve_ask",
+            bad_ask(),
+        )
+        .expect("fallback card after retry exhaustion");
+        assert!(fallback.fallback_used);
+        assert!(steve_types::display_chars(&fallback.title) <= steve_types::CARD_TITLE_MAX_CHARS);
+        assert!(!fallback.impact.trim().is_empty());
+        assert!(fallback.terms.iter().any(|t| t.term == "SKILL.md"));
+        assert_eq!(
+            steve_types::validate_card(&fallback, steve_types::ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn mcp_card_validation_evicts_oldest_retry_entry_at_capacity() {
+        let mut tracker = super::CardRetryTracker::default();
+        for idx in 0..super::CARD_RETRY_TRACKER_MAX_ENTRIES {
+            assert_eq!(
+                tracker.record_failure(&format!("ses_{idx}"), "mcp_ask"),
+                Some(1)
+            );
+        }
+        assert_eq!(tracker.entries.len(), super::CARD_RETRY_TRACKER_MAX_ENTRIES);
+        // Inserting one more session evicts only the oldest entry (`ses_0`), keeping active sessions.
+        assert_eq!(tracker.record_failure("ses_overflow", "mcp_ask"), Some(1));
+        assert_eq!(tracker.entries.len(), super::CARD_RETRY_TRACKER_MAX_ENTRIES);
+        assert!(!tracker.entries.contains_key(&("ses_0".into(), "mcp_ask")));
+        assert!(tracker.entries.contains_key(&("ses_1".into(), "mcp_ask")));
+        assert!(
+            tracker
+                .entries
+                .contains_key(&("ses_overflow".into(), "mcp_ask"))
+        );
+        assert_eq!(tracker.record_failure("ses_1", "mcp_ask"), Some(2));
     }
 }

@@ -84,11 +84,15 @@ install! { install(reg, cx) [conns, declared, digest, gh, item_events, late, mai
         .action(Arc::new(steve_mail::nodes::WithMailLinks(
             steve_github::flow::GhItemLink,
         )))
-        .action(Arc::new(steve_github::automation::Analyze::new(&gh)))
+        .change_request_host(Arc::new(steve_github::change_request::GitHubHost::new(
+            gh.clone(),
+        )))
         .item_finder("gh_pr", Arc::new(steve_github::flow::GhPrFinder))
         // a todo's reminder and snooze wake-up, a member's morning brief (`time_alarms`)
         .alarm_source(Arc::new(steve_digest::todo_alarms::TodoAlarms))
         .alarm_source(Arc::new(steve_digest::brief::BriefAlarms))
+        .alarm_source(Arc::new(steve_digest::goals::GoalStepAlarms))
+        .alarm_source(Arc::new(steve_digest::goals::GoalTickAlarms))
         .schedule_guard(Arc::new(KnowledgeStewardGuard));
     let flow = setup.build(modules.clone(), Arc::new(steve_flow::GraphEngine));
     mail_events.bind(&flow);

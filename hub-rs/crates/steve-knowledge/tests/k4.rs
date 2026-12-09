@@ -111,6 +111,7 @@ impl Env {
             bot_id: "steve".into(),
             item_id: Some(item.into()),
             session_id: Some(sid.into()),
+            ..Default::default()
         }
     }
 

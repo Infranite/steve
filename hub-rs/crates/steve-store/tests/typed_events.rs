@@ -105,7 +105,18 @@ fn real_work_producers_keep_scope_through_mutation_and_deletion() {
                     title: "Work".into(),
                     goal: "Result".into(),
                     bot_id: bot.id.clone(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    requested_by: Some("usr_dev".into()),
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member {
+                            id: "usr_dev".into(),
+                        },
+                    },
                 },
             )
             .unwrap()
@@ -115,6 +126,7 @@ fn real_work_producers_keep_scope_through_mutation_and_deletion() {
             .create(&NewSession {
                 workspace_id: ws.clone(),
                 item_id: Some(item.id.clone()),
+                cycle: 1,
                 bot_id: Some(bot.id),
                 harness: "claude-code".into(),
                 cwd: "/tmp".into(),
@@ -260,7 +272,18 @@ fn annotations_tags_and_rollback_preserve_the_changed_rows_workspace() {
                     title: "Notes".into(),
                     goal: "Review".into(),
                     bot_id: bot.id,
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    requested_by: Some("usr_dev".into()),
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member {
+                            id: "usr_dev".into(),
+                        },
+                    },
                 },
             )
             .unwrap()

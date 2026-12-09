@@ -1844,7 +1844,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             membership_verified_conn: None,
                             has_external: false,
                             disclosure: "internal",
-                            muted: false,
+                            participation_mode: steve_types::ParticipationMode::Active,
                             platform: Some("feishu"),
                             now,
                         },
@@ -1869,6 +1869,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             bot_member_count: None,
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
 
@@ -1886,7 +1887,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             membership_verified_conn: None,
                             has_external: false,
                             disclosure: "internal",
-                            muted: false,
+                            participation_mode: steve_types::ParticipationMode::Active,
                             platform: Some("feishu"),
                             now,
                         },
@@ -1914,6 +1915,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             bot_member_count: None,
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
 
@@ -1931,7 +1933,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             membership_verified_conn: None,
                             has_external: true,
                             disclosure: "public",
-                            muted: false,
+                            participation_mode: steve_types::ParticipationMode::Active,
                             platform: Some("feishu"),
                             now,
                         },
@@ -1956,6 +1958,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             bot_member_count: Some(0),
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
 
@@ -1973,7 +1976,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             membership_verified_conn: None,
                             has_external: false,
                             disclosure: "internal",
-                            muted: false,
+                            participation_mode: steve_types::ParticipationMode::Active,
                             platform: Some("feishu"),
                             now,
                         },
@@ -2001,6 +2004,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             bot_member_count: None,
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
 
@@ -2018,7 +2022,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             membership_verified_conn: None,
                             has_external: false,
                             disclosure: "internal",
-                            muted: false,
+                            participation_mode: steve_types::ParticipationMode::Active,
                             platform: Some("feishu"),
                             now,
                         },
@@ -2043,6 +2047,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             bot_member_count: None,
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
                     registration::create(
@@ -2059,7 +2064,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             membership_verified_conn: None,
                             has_external: false,
                             disclosure: "internal",
-                            muted: false,
+                            participation_mode: steve_types::ParticipationMode::Active,
                             platform: Some("feishu"),
                             now,
                         },
@@ -2087,6 +2092,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                             bot_member_count: None,
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
                     let _ = SpaceKind::Direct;
@@ -2160,6 +2166,7 @@ async fn owner_command_turn_exposes_scoped_calendar_tools_only_with_cal_read() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        refs_json: None,
                         files_json: None,
                         mentions_json: None,
                         reply_to_message_id: None,
@@ -2620,7 +2627,7 @@ async fn tier_b_read_only_registry_connectors_and_disclosure_backstop_e2e() {
                     membership_verified_conn: Some(&conn_id),
                     has_external: false,
                     disclosure: "internal",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("feishu"),
                     now,
                 },
@@ -2657,6 +2664,7 @@ async fn tier_b_read_only_registry_connectors_and_disclosure_backstop_e2e() {
                     bot_member_count: Some(0),
                     verified_conn: Some(&conn_id),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )?;
 
@@ -2674,7 +2682,7 @@ async fn tier_b_read_only_registry_connectors_and_disclosure_backstop_e2e() {
                     membership_verified_conn: Some(&conn_id),
                     has_external: true,
                     disclosure: "public",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("feishu"),
                     now,
                 },
@@ -2699,6 +2707,7 @@ async fn tier_b_read_only_registry_connectors_and_disclosure_backstop_e2e() {
                     bot_member_count: Some(0),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )?;
             let _ = SpaceKind::Group;
@@ -2742,6 +2751,7 @@ async fn tier_b_read_only_registry_connectors_and_disclosure_backstop_e2e() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        refs_json: None,
                         files_json: None,
                         mentions_json: None,
                         reply_to_message_id: None,
@@ -3017,7 +3027,7 @@ async fn must_1_is_space_only_enforces_user_id_mismatch_and_missing_origin_with_
                             membership_verified_conn: Some(&conn_id),
                             has_external: true,
                             disclosure: "public",
-                            muted: false,
+                            participation_mode: steve_types::ParticipationMode::Active,
                             platform: Some("feishu"),
                             now,
                         },
@@ -3041,6 +3051,7 @@ async fn must_1_is_space_only_enforces_user_id_mismatch_and_missing_origin_with_
                             bot_member_count: Some(0),
                             verified_conn: None,
                         },
+                        steve_types::SpaceEventKind::Data,
                         now,
                     )?;
                     Ok(sp)
@@ -3091,6 +3102,7 @@ async fn must_1_is_space_only_enforces_user_id_mismatch_and_missing_origin_with_
                             conv_json: None,
                             to_item: None,
                             to_reply_to: None,
+                            refs_json: None,
                             files_json: None,
                             mentions_json: None,
                             reply_to_message_id: None,
@@ -3266,7 +3278,7 @@ async fn must_3_external_tool_audit_persist_failure_refuses_returning_unaudited_
                     membership_verified_conn: Some(&conn_id),
                     has_external: true,
                     disclosure: "public",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("feishu"),
                     now,
                 },
@@ -3290,6 +3302,7 @@ async fn must_3_external_tool_audit_persist_failure_refuses_returning_unaudited_
                     bot_member_count: Some(0),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )?;
             Ok(sp)
@@ -3343,6 +3356,7 @@ async fn must_3_external_tool_audit_persist_failure_refuses_returning_unaudited_
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    refs_json: None,
                     files_json: None,
                     mentions_json: None,
                     reply_to_message_id: None,

@@ -229,7 +229,6 @@ impl GitHub {
                     if !st.is_object() {
                         st = json!({});
                     }
-                    let _ = crate::ci_triage::prune_closed_pr_ci_notices(w, &r.id, &mut st)?;
                     st["last_poll"] = json!(now);
                     st["last_attempt"] = json!(now);
                     if let Some(obj) = st.as_object_mut() {
@@ -496,9 +495,7 @@ impl GitHub {
         if !self.take_delivery(key) {
             return Ok(());
         }
-        let out = self
-            .apply_as(&source, event, payload, false, Some(key))
-            .await;
+        let out = self.apply_as(&source, event, payload, false).await;
         self.delivered(source.kind(), key, event, &out);
         self.release_delivery(key);
         Ok(())

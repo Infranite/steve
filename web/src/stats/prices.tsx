@@ -2,18 +2,23 @@
  * 价格两个来源：价格表（自己的行或内置官方价，优先，可改、可恢复默认）和 Models.dev 自动同步的价格（表里没有的模型用它）。
  * 价格只用来估算，页面上的费用都标“估”。 */
 import { useEffect, useState } from "react"
-import { ChartNoAxesColumnIcon, PlusIcon, RefreshCwIcon, TrashIcon } from "lucide-react"
+import { ChartNoAxesColumnIcon, CheckIcon, PlusIcon, RefreshCwIcon, TrashIcon } from "lucide-react"
+import { Badge } from "@/components/affect/badge-clean"
+import { Button as AffectButton } from "@/components/affect/button-clean"
+import { Select } from "@/components/affect/select-clean"
+import { TextField as AffectTextField } from "@/components/affect/text-field-clean"
 import { Button } from "@/components/ui/button"
 import { TextField } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { stats, type Price, type Prices, type Quote } from "@/api/stats"
-import { TimezoneFollowInline } from "@/timezone"
 import { isWorkspaceOwner, st, toast, useShellStore } from "@/store"
+import { ScopeHint } from "@/settings-shell"
 import { Group, Notice, Row, SectionLabel } from "@/ui"
 import { t, useT } from "@/i18n"
 import { num } from "@/i18n/format"
 import { useHubQuery } from "@/data/use-hub-query"
 import { fmtN, time } from "@/stats/format"
+import { browserTimezone, isValidIanaTimezone, timezoneSelectOptions } from "@/timezone-model"
 
 /** the settings category: [id, title, icon, subtitle]. The title and subtitle are getters, so whoever reads them
  *  while rendering gets the current language (the tuple itself is built once, at import). */
@@ -57,10 +62,29 @@ function CatalogSync({ v, reload }: { v: Prices; reload: () => void }) {
       <SectionLabel right={<a href="https://models.dev" target="_blank" rel="noreferrer" className="type-footnote steve-link">models.dev</a>}>{t("stats:prices.catalog")}</SectionLabel>
       <p className="mb-2 type-callout text-muted-foreground">{t("stats:prices.catalogIntro")}</p>
       <Group>
-        <Row title={t("stats:prices.syncStatus")} sub={<span data-catalog-status>{status}</span>}>
-          {c.enabled && (st.owner
-            ? <Button size="sm" variant="outline" disabled={busy} onClick={() => void sync()} data-catalog-sync>{busy ? <Spinner /> : <RefreshCwIcon />}{t("stats:prices.syncNow")}</Button>
-            : <span className="type-footnote text-muted-foreground" data-catalog-sync-owner-only>{t("stats:prices.syncOwnerOnly")}</span>)}
+        <Row
+          title={t("stats:prices.syncStatus")}
+          sub={
+            <span className="flex flex-col gap-1">
+              <span data-catalog-status>{status}</span>
+              {c.enabled && !st.owner && (
+                <ScopeHint kind="hub" data-catalog-sync-owner-only>{t("stats:prices.syncOwnerOnly")}</ScopeHint>
+              )}
+            </span>
+          }
+        >
+          {c.enabled && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!st.owner || busy}
+              onClick={st.owner ? () => void sync() : undefined}
+              title={!st.owner ? t("stats:prices.syncOwnerOnly") : undefined}
+              data-catalog-sync
+            >
+              {busy ? <Spinner /> : <RefreshCwIcon />}{t("stats:prices.syncNow")}
+            </Button>
+          )}
         </Row>
       </Group>
       {c.enabled && c.error && (
@@ -70,6 +94,177 @@ function CatalogSync({ v, reload }: { v: Prices; reload: () => void }) {
             : t(c.synced ? "stats:prices.syncErrorKeep" : "stats:prices.syncErrorTable", { error: c.error })}
         </div>
       )}
+    </section>
+  )
+}
+
+const FOLLOW_HUB = "__hub__"
+const CUSTOM_ZONE = "__custom__"
+
+function StatsTimezoneSection({ v, reload, wsOwner }: { v: Prices; reload: () => void; wsOwner: boolean }) {
+  const t = useT()
+  const browserTz = browserTimezone()
+  const [busy, setBusy] = useState(false)
+  const [customMode, setCustomMode] = useState(false)
+  const [customDraft, setCustomDraft] = useState("")
+  const [error, setError] = useState("")
+
+  const canEdit = Boolean(v.can_edit_tz)
+  const hubName = v.hub_tz || browserTz || "UTC"
+  const effective = v.tz || hubName
+  const explicit = v.tz_explicit ?? null
+  const source = v.tz_source ?? (explicit ? "workspace" : "hub")
+  const zones = timezoneSelectOptions({ explicit, hub: hubName, effective }, browserTz)
+  const selectValue = customMode ? CUSTOM_ZONE : (explicit ?? FOLLOW_HUB)
+  const customValid = isValidIanaTimezone(customDraft)
+
+  const save = async (next: string | null) => {
+    if (busy) return
+    setBusy(true)
+    setError("")
+    try {
+      const r = await stats.setTimezone(next)
+      setCustomMode(false)
+      setCustomDraft("")
+      toast(t(r.rebuilding ? "stats:prices.tzSavedRebuilding" : "stats:prices.tzSaved", { tz: r.effective }))
+      reload()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section data-stats-tz>
+      <SectionLabel>{t("stats:prices.tzSection")}</SectionLabel>
+      <Group>
+        <div className="min-w-0">
+          <Row
+            className="max-sm:flex-col max-sm:items-stretch max-sm:gap-2"
+            title={t("stats:prices.tz")}
+            sub={canEdit ? t("stats:prices.tzSub") : (
+              <span className="flex flex-col gap-1">
+                <span>{t("stats:prices.tzSubMember")}</span>
+                <ScopeHint kind="owner">{t("manage:settings.scopeWsOwnerOnly")}</ScopeHint>
+              </span>
+            )}
+          >
+            {canEdit ? (
+              <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+                <Select
+                  aria-label={t("stats:prices.tz")}
+                  data-stats-tz-select=""
+                  className="w-72 max-w-full"
+                  align="end"
+                  size="sm"
+                  disabled={busy}
+                  value={selectValue}
+                  onChange={(next) => {
+                    setError("")
+                    if (next === CUSTOM_ZONE) {
+                      setCustomDraft(explicit ?? effective)
+                      setCustomMode(true)
+                      return
+                    }
+                    setCustomMode(false)
+                    void save(next === FOLLOW_HUB ? null : next)
+                  }}
+                  options={[
+                    {
+                      value: FOLLOW_HUB,
+                      label: t("people:me.timezone.followHub", { tz: hubName }),
+                      description: t("people:me.timezone.followHubDesc"),
+                    },
+                    ...zones.map((z) => ({ value: z, label: z })),
+                    {
+                      value: CUSTOM_ZONE,
+                      label: t("people:me.timezone.customOption"),
+                      description: t("people:me.timezone.customOptionDesc"),
+                    },
+                  ]}
+                />
+                <Badge tone={source === "workspace" ? "info" : "neutral"} data-stats-tz-source={source}>
+                  {t(source === "workspace" ? "stats:prices.tzSourceWorkspace" : "stats:prices.tzSourceHub")}
+                </Badge>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+                <span className="type-callout text-muted-foreground" data-stats-tz-readonly={effective}>
+                  {effective}
+                </span>
+                <Badge tone={source === "workspace" ? "info" : "neutral"} data-stats-tz-source={source}>
+                  {t(source === "workspace" ? "stats:prices.tzSourceWorkspace" : "stats:prices.tzSourceHub")}
+                </Badge>
+              </div>
+            )}
+          </Row>
+          {canEdit && customMode && (
+            <div className="mx-2 mb-2.5 flex flex-wrap items-start gap-2 rounded-lg border border-border bg-muted/20 p-2.5" data-stats-tz-custom>
+              <AffectTextField
+                size="sm"
+                className="min-w-48 flex-1"
+                aria-label={t("people:me.timezone.customInput")}
+                placeholder={t("people:me.timezone.customPlaceholder")}
+                value={customDraft}
+                onChange={(e) => {
+                  setCustomDraft(e.currentTarget.value)
+                  setError("")
+                }}
+                error={customDraft.trim() && !customValid ? t("people:me.timezone.invalid") : undefined}
+                data-stats-tz-input
+              />
+              <AffectButton
+                size="sm"
+                variant="primary"
+                loading={busy}
+                disabled={!customValid}
+                icon={<CheckIcon className="size-3.5" />}
+                onClick={() => void save(customDraft.trim())}
+                data-stats-tz-save
+              >
+                {t("common:action.save")}
+              </AffectButton>
+              <AffectButton
+                size="sm"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => {
+                  setCustomMode(false)
+                  setError("")
+                }}
+              >
+                {t("common:action.cancel")}
+              </AffectButton>
+            </div>
+          )}
+          {canEdit && error && (
+            <p role="alert" className="mx-2 mb-2 type-footnote text-destructive" data-stats-tz-error>
+              {error}
+            </p>
+          )}
+        </div>
+        <Row
+          title={t("stats:prices.rebuild")}
+          sub={
+            <span className="flex flex-col gap-1">
+              <span>{t("stats:prices.rebuildSub")}</span>
+              {!wsOwner && <ScopeHint kind="owner" data-stats-rebuild-owner-only>{t("stats:prices.rebuildOwnerOnly")}</ScopeHint>}
+            </span>
+          }
+        >
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!wsOwner}
+            onClick={wsOwner ? () => void stats.rebuild().then(() => toast(t("stats:prices.rebuilding")), (e) => toast(e instanceof Error ? e.message : String(e))) : undefined}
+            title={!wsOwner ? t("stats:prices.rebuildOwnerOnly") : undefined}
+            data-stats-rebuild
+          >
+            {t("stats:prices.rebuildButton")}
+          </Button>
+        </Row>
+      </Group>
     </section>
   )
 }
@@ -150,7 +345,7 @@ export function StatsSettingsPane({ embedded = false }: { embedded?: boolean }) 
       <section>
         <SectionLabel right={v.custom ? <span className="type-footnote">{t("stats:prices.custom")}</span> : <span className="type-footnote">{t("stats:prices.default")}</span>}>{t("stats:prices.table")} <span className="font-normal">{t("stats:prices.tableSub")}</span></SectionLabel>
         <p className="mb-3 type-callout text-muted-foreground">{t("stats:prices.tableIntro")}</p>
-        {!wsOwner && <Notice tone="neutral" className="mb-3" data-price-owner-only>{t("stats:prices.ownerOnly")}</Notice>}
+        {!wsOwner && <ScopeHint kind="owner" className="mb-3" data-price-owner-only>{t("stats:prices.ownerOnly")}</ScopeHint>}
         <div className="-mx-4 overflow-x-auto px-4 sm:mx-0 sm:px-0">
           <table className="w-full min-w-[620px] type-callout" aria-label={t("stats:prices.table")}>
             <thead className="border-b text-left type-footnote text-muted-foreground"><tr><th className="py-2 font-medium">{t("stats:col.model")}</th>{cols.map(([, l]) => <th key={l} className="w-20 py-2 pl-2 font-medium">{l}</th>)}<th className="py-2 pl-2 font-medium">{t("stats:col.note")}</th><th className="w-8" /></tr></thead>
@@ -174,25 +369,7 @@ export function StatsSettingsPane({ embedded = false }: { embedded?: boolean }) 
           </div>
         )}
       </section>
-      <section>
-        <SectionLabel>{t("stats:prices.tzSection")}</SectionLabel>
-        <Group>
-          <Row title={t("stats:prices.tz")} sub={t((v.tz_follows_me ?? st.owner) ? "stats:prices.tzSub" : "stats:prices.tzSubMember")} className="max-sm:flex-col max-sm:items-start max-sm:gap-2">
-            {(v.tz_follows_me ?? st.owner) ? (
-              <TimezoneFollowInline tzOverride={v.tz} className="type-callout text-muted-foreground" />
-            ) : (
-              <span className="type-callout text-muted-foreground" data-tz-owner>
-                {t("stats:prices.tzFollowsOwner", { tz: v.tz || v.hub_tz || "UTC" })}
-              </span>
-            )}
-          </Row>
-          <Row title={t("stats:prices.rebuild")} sub={t("stats:prices.rebuildSub")}>
-            {wsOwner
-              ? <Button size="sm" variant="outline" onClick={() => void stats.rebuild().then(() => toast(t("stats:prices.rebuilding")), (e) => toast(e instanceof Error ? e.message : String(e)))} data-stats-rebuild>{t("stats:prices.rebuildButton")}</Button>
-              : <span className="type-footnote text-muted-foreground" data-stats-rebuild-owner-only>{t("stats:prices.rebuildOwnerOnly")}</span>}
-          </Row>
-        </Group>
-      </section>
+      <StatsTimezoneSection v={v} reload={reload} wsOwner={wsOwner} />
     </div>
   )
 }

@@ -64,6 +64,17 @@ pub fn proposal_status(store: &Store, mp: &str) -> Result<String> {
     )
 }
 
+pub fn delete_proposal(store: &Store, id: &str) -> Result<()> {
+    store.write(|w| {
+        w.exec(
+            sea_query::Query::delete()
+                .from_table("merge_proposals")
+                .and_where(sea_query::ExprTrait::eq(sea_query::Expr::col("id"), id)),
+        )?;
+        Ok(())
+    })
+}
+
 pub fn sender_party(store: &Store) -> Result<String> {
     scalar(
         store,

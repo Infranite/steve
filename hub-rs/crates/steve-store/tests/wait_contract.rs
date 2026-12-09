@@ -39,7 +39,18 @@ fn seed_item(store: &steve_store::Store, title: &str) -> String {
                 title: title.into(),
                 goal: "goal".into(),
                 bot_id: "dev".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
@@ -475,4 +486,21 @@ fn unified_due_sweep_handles_decision_dependency_operation_github_and_mail_timeo
     );
     // Remaining next_due is strictly in the future (from the newly opened escalation cards).
     assert!(s.read(|r| wait_repo::next_due(r)).unwrap().unwrap() > deadline);
+}
+
+#[test]
+fn seed_orphan_draft_sets_non_due_wait_contract() {
+    let t = fresh();
+    let db_path = t.dir.path().join("steve.sqlite3");
+    steve_store::testkit::hub::outbox_checks::seed_orphan_draft(&db_path)
+        .expect("seed_orphan_draft");
+    let now = steve_store::now();
+    let due = t
+        .store
+        .read(|r| wait_repo::due_decisions(r, now, 10))
+        .expect("due_decisions");
+    assert!(
+        due.is_empty(),
+        "seeded orphan draft must not be immediately due for expiration: {due:?}"
+    );
 }

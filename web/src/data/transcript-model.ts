@@ -1,8 +1,11 @@
 /* A page starts at a user prompt. Each turn keeps its mapped rows and incremental build state,
  * so earlier pages, completed turns, and earlier segments inside the live turn keep their
  * identities as live events arrive without O(N^2) turn rebuilds. */
-import type { REvent, RSubtaskStatus, RSubtaskView } from "../api"
+import type { REvent, RSubtaskStatus, RSubtaskUsage, RSubtaskView } from "../api"
+import type { SessionSubtaskSummary } from "../gen/SessionSubtaskSummary"
+import type { SessionSubtaskUsage } from "../gen/SessionSubtaskUsage"
 import i18n, { t } from "../i18n"
+import { describeSteveTool, resolveSteveToolLabel, unwrapSteveTool } from "./steve-tool-display"
 
 export type Ev = any[]
 export const toolId = (e: Ev): string => (e[0] === "tool" && typeof e[15] === "string" ? e[15] : "")
@@ -10,9 +13,61 @@ export const toolParent = (e: Ev): string | undefined => (e[0] === "tool" && typ
 export const toolDurationMs = (e: Ev): number | undefined => (e[0] === "tool" && typeof e[17] === "number" && Number.isFinite(e[17]) ? e[17] : undefined)
 export const isSubtaskEv = (e: Ev): boolean => e[0] === "sub" && !!e[1]
 export const subtaskOf = (e: Ev): RSubtaskView | undefined => (e[0] === "sub" ? (e[1] as RSubtaskView) : undefined)
-export const subtaskTimes = (e: Ev): { started?: number; ended?: number } => (e[0] === "sub"
-  ? { started: typeof e[2] === "number" ? e[2] : undefined, ended: typeof e[3] === "number" ? e[3] : undefined }
+export const subtaskTimes = (e: Ev): { started?: number; ended?: number; updated?: number } => (e[0] === "sub"
+  ? {
+    started: typeof e[2] === "number" ? e[2] : undefined,
+    ended: typeof e[3] === "number" ? e[3] : undefined,
+    updated: typeof e[4] === "number" ? e[4] : undefined,
+  }
   : {})
+
+type UsageInput = RSubtaskUsage | SessionSubtaskUsage | null | undefined
+
+function pickUsageFields(u: UsageInput): SessionSubtaskUsage | undefined {
+  if (!u) return undefined
+  const out: SessionSubtaskUsage = {
+    ...(u.input != null ? { input: u.input } : {}),
+    ...(u.output != null ? { output: u.output } : {}),
+    ...(u.cache_read != null ? { cache_read: u.cache_read } : {}),
+    ...(u.cache_write != null ? { cache_write: u.cache_write } : {}),
+    ...(u.reasoning != null ? { reasoning: u.reasoning } : {}),
+    ...(u.total_tokens != null ? { total_tokens: u.total_tokens } : {}),
+    ...(u.context_used != null ? { context_used: u.context_used } : {}),
+    ...(u.context_limit != null ? { context_limit: u.context_limit } : {}),
+    ...(u.cost != null && u.cost.decimal.trim() ? { cost: u.cost } : {}),
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function mergeSubtaskUsage(prev: UsageInput, next: UsageInput): SessionSubtaskUsage | undefined {
+  const a = pickUsageFields(prev)
+  const b = pickUsageFields(next)
+  if (!a) return b
+  if (!b) return a
+  return { ...a, ...b }
+}
+
+const GENERIC_SUBTASK_TITLES = new Set(["", "Subagent"])
+
+function mergeSubtaskView(prev: RSubtaskView, next: RSubtaskView): RSubtaskView {
+  const keepPrevTitle = GENERIC_SUBTASK_TITLES.has(next.title) && !GENERIC_SUBTASK_TITLES.has(prev.title)
+  const duration_ms =
+    next.duration_ms != null && (next.duration_ms > 0 || prev.duration_ms == null || prev.duration_ms === 0)
+      ? next.duration_ms
+      : prev.duration_ms
+  return {
+    ...prev,
+    ...next,
+    title: keepPrevTitle ? prev.title : next.title,
+    actor: next.actor ?? prev.actor,
+    model: next.model ?? prev.model,
+    progress: next.progress ?? prev.progress,
+    summary: next.summary ?? prev.summary,
+    error: next.error ?? prev.error,
+    duration_ms,
+    usage: mergeSubtaskUsage(prev.usage, next.usage),
+  }
+}
 export const isActiveSubtaskStatus = (s: RSubtaskStatus | string | undefined): boolean => s === "running" || s === "queued" || s === "needs_you"
 /** one line for a prompt Steve hands an agent (the task brief runs to pages: role, rules, retrieved knowledge) */
 export function briefHead(text: string): string {
@@ -27,22 +82,30 @@ const diffLines = (s: unknown) => String(s ?? "").split("\n").filter((l, _i, a) 
 const diffText = (d: any) => [...diffLines(d.old).map((l) => "- " + l), ...diffLines(d.new).map((l) => "+ " + l)].join("\n")
 export type FileDiff = [path: string, added: number, removed: number]
 function toolName(name: string) {
-  const label = i18n.getResource(i18n.language, "core", "steveTool." + name)
-  return typeof label === "string" ? label : name
+  return resolveSteveToolLabel(name, (short) => {
+    const label = i18n.getResource(i18n.language, "core", "steveTool." + short)
+    return typeof label === "string" ? label : undefined
+  })
 }
 
 /** a tool's whole current view (transcript `tool`, the Node protocol's ToolView) → its transcript tuple, in place */
 function toolEv(t: Ev, v: any) {
-  const name = String(v.name ?? ""), short = name.replace(/^mcp__[^_]+__/, ""), title = String(v.title ?? "")
+  const rawName = String(v.name ?? ""), title = String(v.title ?? "")
   const steve = v.origin === "steve" || v.category === "steve", live = v.phase === "succeeded" || v.phase === "failed" ? 0 : 1
-  const args = v.action?.type === "tool" && v.action.args && typeof v.action.args === "object" ? v.action.args : undefined
+  const rawArgs = v.action?.type === "tool" ? v.action.args : undefined
+  const unwrapped = steve ? unwrapSteveTool(rawName, rawArgs) : { tool: rawName, args: rawArgs }
+  const name = steve ? unwrapped.tool : rawName
+  const args = unwrapped.args
+  const steveDesc = steve
+    ? describeSteveTool(name, args, String(v.target ?? (title !== "Steve" ? title : ""))) || String(v.description ?? "").trim()
+    : ""
   const result: any[] = Array.isArray(v.result) ? v.result : [], diffs = result.filter((p) => p?.type === "diff")
   const text = result.filter((p) => p?.type === "text").map((p) => String(p.text ?? "")).join("\n")
   const kind = KIND[v.category] ?? (v.action?.type === "exec" ? "run" : "other")
   let fileDiffs: FileDiff[] | undefined
   let perFilePatches: Record<string, string> | undefined
   t.length = 0
-  if (steve) t.push("tool", "steve", toolName(short), "Steve", "", live)
+  if (steve) t.push("tool", "steve", toolName(name), steveDesc, "", live)
   else t.push("tool", kind, name || title.split(" ")[0] || i18n.t("core:tool.fallback"), v.target ?? title.split(" ").slice(1).join(" ").slice(0, 80), "", live)
   if (diffs.length) {
     t[4] = diffs.map(diffText).filter(Boolean).join("\n⋯\n")
@@ -78,6 +141,7 @@ function toolEv(t: Ev, v: any) {
   if (a?.type === "exec") t[11] = a.command; else if (a?.type === "search") t[11] = a.query; else if (a?.type === "fetch") t[11] = a.url
   else if (t[1] === "run" && v.target) t[11] = v.target
   if (!steve && v.description) t[10] = v.description
+  if (steve && steveDesc) t[10] = steveDesc
   if (args) {
     if (typeof args.now === "string") t[10] = args.now
     if (Array.isArray(args.plan)) t[12] = args.plan.map((x: any) => [String(x.step ?? ""), !!x.done])
@@ -411,14 +475,16 @@ export function appendToTurn(prev: TranscriptTurn, fresh: readonly REvent[]): Tr
       const had = state.subtasks.get(id)
       if (had) {
         const started = had.ev[2], ended = had.ev[3]
-        const nextEv: Ev = ["sub", v, started ?? e.ts, ended != null || over ? (ended ?? e.ts) : undefined]
+        const prev = subtaskOf(had.ev)
+        const merged = prev ? mergeSubtaskView(prev, v) : v
+        const nextEv: Ev = ["sub", merged, started ?? e.ts, ended != null || over ? (ended ?? e.ts) : undefined, e.ts]
         ev[had.idx] = nextEv
         had.ev = nextEv
         if (state.buf.length > 0 && had.idx >= state.buf[0]) state.workRev++
         else if (had.idx < firstNewTuple) needSegmentRebuild = true
         continue
       }
-      const sub: Ev = ["sub", v, e.ts, over ? e.ts : undefined]
+      const sub: Ev = ["sub", v, e.ts, over ? e.ts : undefined, e.ts]
       const idx = ev.length
       state.subtasks.set(id, { idx, ev: sub })
       push(sub, e.seq)
@@ -492,17 +558,26 @@ export function autoModeWarningOf(transcript: Transcript | undefined): AutoModeC
 }
 
 export type ActiveSubtask = { subtask: RSubtaskView; started?: number; childSteps: number }
-/** Active (running/queued/needs_you) subtasks in the latest turn, for the header's RunningNow capsule. */
+/** Active (running/queued/needs_you) subtasks in the latest turn after any turn-end boundary, for the header's RunningNow capsule. */
 export function activeSubtasksOf(transcript: Transcript | undefined): ActiveSubtask[] {
   if (!transcript?.turns.length) return []
   const latest = transcript.turns.at(-1)!
+  let startAfter = 0
+  for (let i = latest.ev.length - 1; i >= 0; i--) {
+    if (latest.ev[i]?.[0] === "end") {
+      startAfter = i + 1
+      break
+    }
+  }
+  if (startAfter >= latest.ev.length) return []
   const childCounts = new Map<string, number>()
   for (const e of latest.ev) {
     const p = toolParent(e)
     if (p) childCounts.set(p, (childCounts.get(p) ?? 0) + 1)
   }
   const out: ActiveSubtask[] = []
-  for (const e of latest.ev) {
+  for (let i = startAfter; i < latest.ev.length; i++) {
+    const e = latest.ev[i]
     const s = subtaskOf(e)
     if (s && isActiveSubtaskStatus(s.status)) {
       const { started } = subtaskTimes(e)
@@ -510,6 +585,157 @@ export function activeSubtasksOf(transcript: Transcript | undefined): ActiveSubt
     }
   }
   return out
+}
+
+/** Deduplicated session-layer subtasks across all loaded turns in chronological order. */
+export function sessionSubtasksOf(transcript: Transcript | undefined): SessionSubtaskSummary[] {
+  if (!transcript?.turns.length) return []
+  const out: SessionSubtaskSummary[] = []
+  const indexById = new Map<string, number>()
+  for (const turn of transcript.turns) {
+    for (const e of turn.ev) {
+      const s = subtaskOf(e)
+      if (!s?.id) continue
+      const { started, ended, updated } = subtaskTimes(e)
+      const prevIdx = indexById.get(s.id)
+      const prev = prevIdx != null ? out[prevIdx] : undefined
+      const base = prev ? mergeSubtaskView(prev as unknown as RSubtaskView, s) : s
+      const mergedUsage = mergeSubtaskUsage(prev?.usage, s.usage)
+      const updatedAt = updated ?? ended ?? started ?? prev?.updated_at
+      const merged: SessionSubtaskSummary = {
+        id: base.id,
+        origin: base.origin,
+        status: base.status,
+        title: base.title,
+        ...(base.actor != null ? { actor: base.actor } : {}),
+        ...(base.model != null ? { model: base.model } : {}),
+        ...(base.progress != null ? { progress: base.progress } : {}),
+        ...(base.summary != null ? { summary: base.summary } : {}),
+        ...(base.error != null ? { error: base.error } : {}),
+        can_cancel: !!base.can_cancel,
+        ...(base.duration_ms != null ? { duration_ms: base.duration_ms } : {}),
+        ...(prev?.started_at != null || started != null ? { started_at: prev?.started_at ?? started } : {}),
+        ...(updatedAt != null ? { updated_at: updatedAt } : {}),
+        ...(mergedUsage ? { usage: mergedUsage } : {}),
+      }
+      if (prevIdx != null) out[prevIdx] = merged
+      else {
+        indexById.set(s.id, out.length)
+        out.push(merged)
+      }
+    }
+  }
+  return out
+}
+
+function mergeSessionSubtaskEntry(
+  prev: SessionSubtaskSummary,
+  next: SessionSubtaskSummary,
+): SessionSubtaskSummary {
+  const base = mergeSubtaskView(prev as unknown as RSubtaskView, next as unknown as RSubtaskView)
+  const mergedUsage = mergeSubtaskUsage(prev.usage, next.usage)
+  const startedAt =
+    prev.started_at != null && next.started_at != null
+      ? Math.min(prev.started_at, next.started_at)
+      : (prev.started_at ?? next.started_at)
+  const updatedAt = next.updated_at ?? prev.updated_at
+  return {
+    id: base.id,
+    origin: base.origin,
+    status: base.status,
+    title: base.title,
+    ...(base.actor != null ? { actor: base.actor } : {}),
+    ...(base.model != null ? { model: base.model } : {}),
+    ...(base.progress != null ? { progress: base.progress } : {}),
+    ...(base.summary != null ? { summary: base.summary } : {}),
+    ...(base.error != null ? { error: base.error } : {}),
+    can_cancel: !!base.can_cancel,
+    ...(base.duration_ms != null ? { duration_ms: base.duration_ms } : {}),
+    ...(startedAt != null ? { started_at: startedAt } : {}),
+    ...(updatedAt != null ? { updated_at: updatedAt } : {}),
+    ...(mergedUsage ? { usage: mergedUsage } : {}),
+  }
+}
+
+/**
+ * Merge persisted item-level subtasks (`GET /api/items/{id}`, covering all turns) with subtasks
+ * extracted from the loaded transcript window by `id`.
+ *
+ * Because session events are append-only, retaining `fallback`-only entries preserves earlier-turn
+ * subtasks both when the transcript is paginated (`oldest != null`) and during live SSE startup
+ * before the initial page completes. For matching ids:
+ * - While `live`, transcript entries supersede persisted rows when `updated_at` is strictly newer,
+ *   or equal without regressing a settled persisted status back to an active one.
+ * - While `!live`, cached transcript entries supersede persisted rows only when strictly newer
+ *   (`updated_at > fallback.updated_at`), preventing same-ms stale `running` caches from winning.
+ */
+export function mergeSessionBlockSubtasks(
+  fallback: SessionSubtaskSummary[],
+  transcriptSubtasks: SessionSubtaskSummary[],
+  live: boolean,
+): SessionSubtaskSummary[] {
+  if (!transcriptSubtasks.length) return fallback
+  if (!fallback.length) return transcriptSubtasks
+  const byId = new Map<string, SessionSubtaskSummary>()
+  for (const item of transcriptSubtasks) byId.set(item.id, item)
+  const out: SessionSubtaskSummary[] = []
+  const seen = new Set<string>()
+  for (const persisted of fallback) {
+    seen.add(persisted.id)
+    const incoming = byId.get(persisted.id)
+    if (!incoming) {
+      out.push(persisted)
+      continue
+    }
+    const pUpdated = persisted.updated_at ?? 0
+    const iUpdated = incoming.updated_at ?? 0
+    const shouldTakeIncoming = live
+      ? iUpdated > pUpdated || (
+        iUpdated === pUpdated &&
+        !(isActiveSubtaskStatus(incoming.status) && !isActiveSubtaskStatus(persisted.status))
+      )
+      : iUpdated > pUpdated
+    out.push(shouldTakeIncoming ? mergeSessionSubtaskEntry(persisted, incoming) : persisted)
+  }
+  for (const incoming of transcriptSubtasks) {
+    if (!seen.has(incoming.id)) out.push(incoming)
+  }
+  return out
+}
+
+export function sessionSubtasksEqual(a: SessionSubtaskSummary[], b: SessionSubtaskSummary[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let idx = 0; idx < a.length; idx++) {
+    const x = a[idx], y = b[idx]
+    if (
+      x.id !== y.id ||
+      x.origin !== y.origin ||
+      x.status !== y.status ||
+      x.title !== y.title ||
+      x.actor !== y.actor ||
+      x.model !== y.model ||
+      x.progress !== y.progress ||
+      x.summary !== y.summary ||
+      x.error !== y.error ||
+      x.can_cancel !== y.can_cancel ||
+      x.duration_ms !== y.duration_ms ||
+      x.started_at !== y.started_at ||
+      x.updated_at !== y.updated_at ||
+      (x.usage == null) !== (y.usage == null) ||
+      x.usage?.input !== y.usage?.input ||
+      x.usage?.output !== y.usage?.output ||
+      x.usage?.cache_read !== y.usage?.cache_read ||
+      x.usage?.cache_write !== y.usage?.cache_write ||
+      x.usage?.reasoning !== y.usage?.reasoning ||
+      x.usage?.total_tokens !== y.usage?.total_tokens ||
+      x.usage?.context_used !== y.usage?.context_used ||
+      x.usage?.context_limit !== y.usage?.context_limit ||
+      x.usage?.cost?.decimal !== y.usage?.cost?.decimal ||
+      x.usage?.cost?.currency !== y.usage?.cost?.currency
+    ) return false
+  }
+  return true
 }
 
 export type WorkPartition = {

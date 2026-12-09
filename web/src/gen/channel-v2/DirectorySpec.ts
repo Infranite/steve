@@ -31,6 +31,10 @@ supports_search: boolean,
  */
 provides_reporting_line: boolean, 
 /**
+ * Directory populates [`OrgMemberProfile::work_location`] for the synced member.
+ */
+provides_work_location: boolean, 
+/**
  * Maximum items returned per directory page (`1..=MAX_DIRECTORY_PAGE_LIMIT`).
  */
 max_page_limit: number, };

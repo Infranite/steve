@@ -1,7 +1,8 @@
-import { updateChat } from "../../src/data/live"
+import { setSpaceLive, spaceLive, updateChat } from "../../src/data/live"
+import { reduceSpaceLiveState, type ChannelWorkLiveEvent } from "../../src/channels/live-state"
 import { fixtureItem, fixtureWorkspace, seedDecisions, seedItems, seedMessages } from "./view-data"
 import { useEffect, useRef, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { ChatView } from "../../src/chat-view"
 import ImPage from "../../src/channels/im"
@@ -75,7 +76,7 @@ function Fixture() {
     : conv ? <ImPage space={conv} focusMessage={searchFocus} /> : <ChatView />
   return <SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}>{page}</main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)
 
 /* Authoritative chat phases for Thinking State regression. No model request is made by these events. */
 window.addEventListener("fixture-thinking-stage", (event) => {
@@ -128,4 +129,9 @@ window.addEventListener("fixture-thinking-stage", (event) => {
         tools:[{name:"Read",kind:"read",description:"读取主入口文件",args:{brief:"src/app.ts"},excerpt:"export function App() {}",status:"ok",ms:20},{name:"Read",kind:"read",args:{brief:"src/config.ts"},status:"ok",ms:20},{name:"Bash",kind:"exec",args:{brief:"npm run check"},result:{records:Array.from({length:1200}, (_, i) => `output record ${i}`),end:"fixture output end"},status:"failed",error:"transport",ms:500}]}}) }])
   }
   emit()
+})
+
+window.addEventListener("fixture-space-live", (event) => {
+  const { space, event: liveEv } = (event as CustomEvent<{ space: string; event: ChannelWorkLiveEvent }>).detail
+  setSpaceLive(space, reduceSpaceLiveState(spaceLive(space), liveEv, Date.now()))
 })

@@ -1,6 +1,6 @@
 import { updateChat } from "../../src/data/live"
 import { fixtureRawBot, fixtureShell, seedMessages } from "./view-data"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { Toaster } from "@/components/ui/toaster"
 import { api, type A2uiRecord, type A2uiSubmit, type ConversationMessage } from "../../src/api"
@@ -133,4 +133,4 @@ if (location.search.includes("stream")) {
   emit()
 }
 function Fixture() { useStore(); return <TooltipProvider><SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}><ChatView /></main><Toaster /></SidebarProvider></TooltipProvider> }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

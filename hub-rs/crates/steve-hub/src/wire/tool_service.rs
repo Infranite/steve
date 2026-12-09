@@ -274,6 +274,7 @@ pub(super) async fn call_research_builtin(
         bot_id: "steve".into(),
         item_id: None,
         session_id: None,
+        ..Default::default()
     };
     match target {
         steve_knowledge::steward::LIST => {
@@ -860,6 +861,7 @@ fn session_github_tools(
     Ok(&[
         "steve_github_read",
         steve_github::mcp::OPEN_PR,
+        steve_github::mcp::MERGE_PR,
         steve_github::mcp::OPEN_ISSUE,
     ])
 }

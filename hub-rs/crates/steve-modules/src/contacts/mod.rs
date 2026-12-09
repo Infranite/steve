@@ -50,6 +50,17 @@ pub use item_people::{
 };
 pub use teams::{Seen, SeenMessage, SeenSpace, SpacePort, TeamSync};
 
+/// Distinguishes background enrichment merges from explicit human-confirmed or
+/// OAuth-verified merges so settings/config SSE subscribers stay quiet during sync
+/// and only confirmed merges may reattribute memories into `me.md`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeOrigin {
+    /// Automatic data-plane enrichment (`merge_tx`, e.g. `accounts::enrich`).
+    Background,
+    /// Explicit manual merge, approved `party_merge` decision, or `reclaim_self_keys` (`merge_tx_confirmed`).
+    Confirmed,
+}
+
 /// Typed transaction context delivered to [`PartyHooks::on_merge`].
 #[derive(Debug, Clone, Copy)]
 pub struct MergeContext<'a> {
@@ -58,8 +69,9 @@ pub struct MergeContext<'a> {
     pub from: &'a str,
     pub into: &'a str,
     pub actor: &'a str,
-    /// `true` when invoked via an explicit human-confirmed or OAuth-proven flow (`merge_tx_confirmed`).
-    pub confirmed: bool,
+    /// Whether invoked via background enrichment (`merge_tx`) or an explicit human-confirmed /
+    /// OAuth-proven flow (`merge_tx_confirmed`).
+    pub origin: MergeOrigin,
     pub now: i64,
 }
 

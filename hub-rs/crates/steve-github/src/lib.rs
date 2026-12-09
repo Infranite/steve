@@ -28,7 +28,8 @@
 //!    `steve_flow::EventSink::ingest(ws, Some(connection_id), RawEvent { source: "github", .. })`
 //!    (field mapping on [`EventSink`]); register `github` as an event source with the types
 //!    `github.check_failed|check_passed|review_requested|review|pr_comment|pr_merged|pr_closed|issue_opened`;
-//! 6. SSE: the store publishes `IntegrationsEvent::Gh { id, ws }` after commit;
+//! 6. SSE: the store publishes `IntegrationsEvent::Gh { id, ws }` on data-plane sync/activity
+//!    and `IntegrationsEvent::GhConfig { id, ws }` on repository/manifest/grant config mutations;
 //! 7. `tokio::spawn(gh.run_jobs())` once the runtime is up (poll every 30 s what is due, prune deliveries).
 //!
 //! G3 (items, opening and merging PRs: [`link`], [`accept`], [`push`], [`flow`]):
@@ -72,7 +73,7 @@
 //!     [`config::CommentGrants`] ([`config::GrantCapability`]: Chinese name “在 GitHub 评论”, the
 //!     repo as resource, `plan_grant` → a `gh.grant.add` operation); the grants list shows the
 //!     resource with `resource_label`;
-//! 22. web: `#/github/:repo` reads `GET /github/repos/:id`; Issue rows' “转成事项” posts to-item.
+//! 22. web: `#/settings/connections/github/:repo` reads `GET /github/repos/:id`; Issue rows' “转成事项” posts to-item.
 
 steve_i18n::init!();
 
@@ -80,9 +81,9 @@ pub mod accept;
 pub mod adapters;
 pub mod after;
 pub mod api;
+pub mod attention;
 pub mod auth;
-pub mod automation;
-pub(crate) mod automation_rules;
+pub mod change_request;
 pub mod ci_triage;
 pub mod comment;
 pub mod config;
@@ -93,6 +94,7 @@ pub mod events;
 pub mod flow;
 pub mod hooks;
 pub mod issues;
+pub mod item_source;
 pub mod link;
 pub mod manifest;
 pub mod mcp;
@@ -186,6 +188,12 @@ impl GitHubEnv {
     }
 }
 
+/// Deterministic lookup of whether a linked GitHub repository (`owner/name`) is configured as a
+/// plugin library store on this Hub.
+pub trait PluginRepos: Send + Sync {
+    fn is_plugin_repo(&self, full_name: &str) -> bool;
+}
+
 /// The GitHub module's service. Cheap to clone.
 #[derive(Clone)]
 pub struct GitHub(Arc<Inner>);
@@ -208,8 +216,10 @@ struct Inner {
     sessions: RwLock<Option<Arc<dyn SessionSink>>>,
     /// Items' git on their Nodes ([`push::GitNodes`]); none: the Hub's own git.
     git_nodes: RwLock<Option<Arc<dyn push::GitNodes>>>,
-    /// Settle delay before running an Issue triage model call (default: [`automation::ISSUE_TRIAGE_SETTLE_DELAY`]).
-    issue_triage_settle_delay: RwLock<std::time::Duration>,
+    /// Unified attention intake submitter (`steve-core::Core`) for owner to-dos (`#1207`).
+    attention: RwLock<Option<Arc<dyn steve_modules::item_sources::AttentionSubmitter>>>,
+    /// Configured plugin library repositories for deterministic `PluginRepoMerge` checks.
+    plugin_repos: RwLock<Option<Arc<dyn PluginRepos>>>,
 }
 
 impl GitHub {
@@ -235,27 +245,30 @@ impl GitHub {
             effect_wake: Default::default(),
             sessions: RwLock::new(None),
             git_nodes: RwLock::new(None),
-            issue_triage_settle_delay: RwLock::new(automation::ISSUE_TRIAGE_SETTLE_DELAY),
+            attention: RwLock::new(None),
+            plugin_repos: RwLock::new(None),
         }))
     }
 
-    /// Overrides the Issue triage settle delay (e.g. shorter or zero in tests).
-    pub fn set_issue_triage_settle_delay(&self, delay: std::time::Duration) {
+    /// Registers the deterministic lookup of configured plugin library repositories.
+    pub fn set_plugin_repos(&self, repos: Arc<dyn PluginRepos>) {
         *self
             .0
-            .issue_triage_settle_delay
+            .plugin_repos
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = delay;
+            .unwrap_or_else(|e| e.into_inner()) = Some(repos);
     }
 
-    pub(crate) fn issue_triage_settle_delay(&self) -> std::time::Duration {
-        *self
-            .0
-            .issue_triage_settle_delay
+    /// Returns `true` strictly when `full_name` (`owner/name`) matches a configured plugin store
+    /// repository. Fails closed (`false`) when no lookup is wired.
+    pub fn is_plugin_repo(&self, full_name: &str) -> bool {
+        self.0
+            .plugin_repos
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|p| p.is_plugin_repo(full_name))
     }
-
     /// steve-core for the wrap-up (finish, fail, progress). Default: [`NoCore`].
     pub fn set_core(&self, c: Arc<dyn ItemCore>) {
         *self.0.core.write().unwrap_or_else(|e| e.into_inner()) = c;
@@ -307,6 +320,24 @@ impl GitHub {
             Some(s) => s.send(ws, item, session, text).await,
             None => tracing::warn!(item = ?item, "github: no session sink, message dropped"),
         }
+    }
+
+    /// Wires the shared attention intake gate (`steve-core::Core`, `#1207`).
+    pub fn set_attention_submitter(
+        &self,
+        submitter: Arc<dyn steve_modules::item_sources::AttentionSubmitter>,
+    ) {
+        *self.0.attention.write().unwrap_or_else(|e| e.into_inner()) = Some(submitter);
+    }
+
+    pub(crate) fn attention_submitter(
+        &self,
+    ) -> Option<Arc<dyn steve_modules::item_sources::AttentionSubmitter>> {
+        self.0
+            .attention
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Where signal events go (S1's `ingest`, wired by the integrator). Default: dropped.

@@ -7,6 +7,7 @@
 //! certification ([`SuiteReport::is_certified`], requiring zero failures and zero
 //! `HarnessNotProvided` skips) from live smoke runs ([`SuiteReport::smoke_passed`]).
 
+pub mod attention;
 pub mod content;
 pub mod directory;
 pub mod errors;
@@ -90,10 +91,11 @@ pub enum SuiteGroup {
     TInteractive,
     TDirectory,
     TLiveTurn,
+    TAttention,
 }
 
 impl SuiteGroup {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::G0HandshakeHonesty,
         Self::G1CursorAckGap,
         Self::G2IdempotencyIdentity,
@@ -108,6 +110,7 @@ impl SuiteGroup {
         Self::TInteractive,
         Self::TDirectory,
         Self::TLiveTurn,
+        Self::TAttention,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -126,6 +129,7 @@ impl SuiteGroup {
             Self::TInteractive => "T.interactive",
             Self::TDirectory => "T.directory",
             Self::TLiveTurn => "T.live_turn",
+            Self::TAttention => "T.attention",
         }
     }
 }
@@ -442,6 +446,12 @@ pub trait ConformanceHarness: Send + Sync {
     ) -> bool {
         false
     }
+
+    /// Optional hook: supplies an [`attention::AttentionConformanceTarget`] when certifying a
+    /// plugin or intake gate that declares attention owner to-dos (`T.attention`).
+    fn attention_target(&self) -> Option<&dyn attention::AttentionConformanceTarget> {
+        None
+    }
 }
 
 /// Entry point executing all 12 `channel.v2` conformance groups against any [`ChannelDriver`].
@@ -482,6 +492,12 @@ impl ConformanceSuite {
         cases.extend(interactive::run(driver, &hello, harness, cfg).await);
         cases.extend(directory::run(driver, &hello, cfg).await);
         cases.extend(live_turn::run(driver, &hello, harness, cfg).await);
+        match harness.and_then(ConformanceHarness::attention_target) {
+            Some(target) => cases.extend(attention::run_attention_conformance(target).await),
+            None => cases.extend(attention::skipped_cases(
+                CapabilityGapReason::PlatformUnsupported,
+            )),
+        }
         // G6 runs last because it exercises graceful `disconnect(revoke_upstream: true)`.
         cases.extend(ops::run(driver, &hello, harness, cfg).await);
 

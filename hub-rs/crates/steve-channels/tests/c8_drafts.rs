@@ -259,7 +259,7 @@ async fn space_example_rules_disclosure_and_duty() {
         "duty",
         "configured",
         "persona",
-        "muted",
+        "participation_mode",
     ] {
         assert_eq!(back[k], before[k], "{k}");
     }
@@ -269,13 +269,13 @@ async fn space_example_rules_disclosure_and_duty() {
 async fn a_stale_draft_is_409() {
     let h = setup();
     let g1 = space_of(&h, &h.con, "G1", "m1").await;
-    // New bot groups default to silent record (#213); enable it before drafting a mute change.
+    // New bot groups default to silent record (#213); enable it before drafting a participation change.
     let (s, _) = call(
         &h.api,
         Some(&me()),
         "PATCH",
         &format!("/spaces/{g1}"),
-        Some(&json!({"muted": false})),
+        Some(&json!({"participation_mode": "active"})),
     )
     .await;
     assert_eq!(s, 200);
@@ -283,11 +283,11 @@ async fn a_stale_draft_is_409() {
         &h,
         "space",
         &g1,
-        "静默",
-        json!({"ops": [set("muted", json!("静默"))]}),
+        "只记录",
+        json!({"ops": [set("participation_mode", json!("record"))]}),
     )
     .await;
-    assert_eq!(p.changes, vec![line("工作状态", "工作中", "静默")]);
+    assert_eq!(p.changes, vec![line("参与方式", "正常参与", "只记录")]);
     // the space changes after drafting
     let (s, _) = call(
         &h.api,
@@ -300,7 +300,10 @@ async fn a_stale_draft_is_409() {
     assert_eq!(s, 200);
     let e = apply(&h, &p.id).expect_err("stale");
     assert_eq!((e.status(), e.to_string()), (409, STALE.to_string()));
-    assert_eq!(get(&h, &format!("/spaces/{g1}")).await["muted"], false);
+    assert_eq!(
+        get(&h, &format!("/spaces/{g1}")).await["participation_mode"],
+        "active"
+    );
 
     // same for personas and channels
     let per = new_persona(&h, json!({"name": "值班小运", "bot_id": "ops"})).await;

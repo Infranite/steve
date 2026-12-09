@@ -458,14 +458,22 @@ async fn your_own_messages_are_never_answered_as_you_however_the_adapter_names_y
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_contact_with_your_name_and_your_domain_is_proposed_not_merged() {
+async fn a_new_contact_with_your_name_and_your_domain_is_never_merged_or_proposed_into_me() {
     let h = setup(false);
     let name = inspect::people::party_name(h.env.store(), &h.me).unwrap();
     let name = name.as_str().unwrap().to_string();
-    // “我” has a work email at corp.example
+    // “我” has a verified work email at corp.example
     h.env
         .store()
         .write(|tx| {
+            tx.contacts().update(
+                &h.me,
+                &steve_store::PartyPatch {
+                    aliases: Some(vec!["lee.self@corp.example".into()]),
+                    ..Default::default()
+                },
+                None,
+            )?;
             steve_modules::accounts::repo::insert(
                 tx,
                 WS,
@@ -485,35 +493,63 @@ async fn a_new_contact_with_your_name_and_your_domain_is_proposed_not_merged() {
             )
         })
         .expect("account");
-    let m = InboundMessage::text("P1", "n1", FakeChannel::handle("ulee2"), "hi", h.ch.now());
-    let mut m = m;
-    m.sender = Sender::new(FakeChannel::handle("ulee2"))
+    // Stranger #1 sharing your display name and email domain must NOT merge or propose into "我".
+    let mut m1 = InboundMessage::text("P1", "n1", FakeChannel::handle("ulee2"), "hi", h.ch.now());
+    m1.sender = Sender::new(FakeChannel::handle("ulee2"))
         .display_name(&name)
         .alias(HandleRef::new("mail", "lee.p@corp.example"));
-    let r = push(&h, &h.mine, m).await;
-    // a namesake in your domain may be someone else: not treated as you, only proposed
-    assert!(!r.from_owner);
-    let p = r.sender_party_id.clone().expect("party");
-    assert_ne!(p, h.me);
-    let reason =
-        inspect::merge_proposals::merge_proposal_reason_by_from_and_into(h.env.store(), &p, &h.me)
-            .unwrap();
-    assert!(
-        reason.as_str().unwrap().contains("corp.example"),
-        "{reason}"
+    let r1 = push(&h, &h.mine, m1).await;
+    assert!(!r1.from_owner);
+    let p1 = r1.sender_party_id.clone().expect("party 1");
+    assert_ne!(p1, h.me);
+
+    // Stranger #2 with the same display name and domain creates another separate contact (zero merges, zero proposals).
+    let mut m2 = InboundMessage::text(
+        "P1",
+        "n2",
+        FakeChannel::handle("ulee3"),
+        "hello",
+        h.ch.now(),
+    );
+    m2.sender = Sender::new(FakeChannel::handle("ulee3"))
+        .display_name(&name)
+        .alias(HandleRef::new("mail", "lee.w@corp.example"));
+    let r2 = push(&h, &h.mine, m2).await;
+    assert!(!r2.from_owner);
+    let p2 = r2.sender_party_id.clone().expect("party 2");
+    assert_ne!(p2, h.me);
+    assert_ne!(p2, p1);
+    assert_eq!(
+        inspect::merge_proposals::count_merge_proposals(h.env.store()).unwrap(),
+        0
     );
     assert_eq!(
         inspect::decisions::count_decisions_by_party_merge_and_open(h.env.store()).unwrap(),
-        1
+        0
     );
-    // someone with another name in another domain: nothing proposed
-    let mut m = InboundMessage::text("P1", "n2", FakeChannel::handle("uzed"), "hi", h.ch.now());
-    m.sender = Sender::new(FakeChannel::handle("uzed"))
-        .display_name("赵六")
-        .alias(HandleRef::new("mail", "zed@other.example"));
-    push(&h, &h.mine, m).await;
+
+    // A stranger presenting a unique email belonging to "我" (`me.aliases`) still opens MeEmail normally.
+    let mut m3 = InboundMessage::text("P1", "n3", FakeChannel::handle("umatch"), "hey", h.ch.now());
+    m3.sender = Sender::new(FakeChannel::handle("umatch"))
+        .display_name("Other Name")
+        .alias(HandleRef::new("mail", "lee.self@corp.example"));
+    let r3 = push(&h, &h.mine, m3).await;
+    // Loop guard recognizes the owner's configured alias without auto-merging `p3` into `h.me`.
+    assert!(r3.from_owner);
+    let p3 = r3.sender_party_id.clone().expect("party 3");
+    assert_ne!(p3, h.me);
+    let reason =
+        inspect::merge_proposals::merge_proposal_reason_by_from_and_into(h.env.store(), &p3, &h.me)
+            .unwrap();
     assert_eq!(
-        inspect::merge_proposals::count_merge_proposals(h.env.store()).unwrap(),
+        reason,
+        steve_types::MergeProposalReason::MeEmail {
+            email: "lee.self@corp.example".into(),
+            me_name: name,
+        }
+    );
+    assert_eq!(
+        inspect::decisions::count_decisions_by_party_merge_and_open(h.env.store()).unwrap(),
         1
     );
 }
@@ -525,6 +561,7 @@ fn cx(user: &str) -> McpCx {
         bot_id: "agent".into(),
         item_id: None,
         session_id: None,
+        ..Default::default()
     }
 }
 

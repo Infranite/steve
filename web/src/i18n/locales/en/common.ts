@@ -106,6 +106,7 @@ export default {
     hover: "{{name}} · {{kind}}",
     disambiguated: "{{name}} ({{extra}})",
     delegatedApproval: "Delegated approval",
+    preauthorizedApproval: "Pre-authorized",
   },
   imageViewer: {
     zoomIn: "Zoom in",

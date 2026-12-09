@@ -35,7 +35,7 @@ pub struct FixtureItem<'a> {
     pub title: &'a str,
     pub bot: &'a str,
     pub project: Option<&'a str>,
-    pub source: &'a serde_json::Value,
+    pub source: (&'a str, steve_types::ItemSourceKind),
     pub requester: Option<&'a str>,
     pub tag_ids: &'a [String],
     pub propose: bool,
@@ -62,7 +62,7 @@ pub fn create_item(store: &Store, req: FixtureItem<'_>) -> Result<String> {
                         req.bot,
                         if req.accept_auto { Some("auto") } else { None },
                         req.project,
-                        req.source.to_string(),
+                        serde_json::to_string(&(req.source.0, req.source.1))?,
                         req.requester,
                         now,
                         now

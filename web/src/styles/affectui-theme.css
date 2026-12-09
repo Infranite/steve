@@ -130,3 +130,18 @@
 /* Channel approval card: OriginalMessage handles its own collapse/expand, so let the preview grow naturally
  * without clipping conversation jump links on narrow viewports or trapping expanded text in an inner scrollbox. */
 .steve-ap-channel .ui-apc__preview { max-height: none; overflow-y: visible; }
+/* Narrow conversation right rail: keep shared DecisionCard and ApprovalCard readable without clipping options or titles. */
+[data-chat-right-decision] { container-type: inline-size; }
+[data-chat-right-decision] .steve-ap .ui-apc__pending > .ui-apc__card { padding: 12px; }
+[data-chat-right-decision] .steve-ap .ui-apc__title,
+[data-chat-right-decision] .steve-ap .ui-apc__desc { white-space: normal; overflow-wrap: anywhere; }
+[data-chat-right-decision] .steve-ap .ui-apc__actions { flex-wrap: wrap; }
+[data-chat-right-decision] .steve-dc .ui-dcc__opt { align-items: flex-start; padding-block: 6px; }
+[data-chat-right-decision] .steve-dc .ui-dcc__title { display: block; overflow: visible; -webkit-line-clamp: unset; line-clamp: unset; overflow-wrap: anywhere; }
+[data-chat-right-decision] .steve-dc .ui-dcc__own { flex-wrap: wrap; }
+[data-chat-right-decision] .steve-dc .ui-dcc__input { min-width: min(10rem, 100%); }
+@container (max-width: 380px) {
+  [data-chat-right-decision] [data-card-waited] { display: none; }
+  [data-chat-right-decision] .steve-ap .ui-apc__risk-word { display: none; }
+  [data-chat-right-decision] .steve-ap .ui-apc__risk-short { display: inline; }
+}

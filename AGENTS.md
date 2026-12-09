@@ -34,3 +34,22 @@ Read the "Development checks" and "Changes and releases" sections of `CONTRIBUTI
 - Fetch items with `python3 scripts/affectui-pull.py <slug>` into `web/src/components/affect/`. Pro items need the maintainer's key (`AFFECTUI_TOKEN` or `~/.config/affectui/token`). Never commit the key.
 - Keep the notice the script writes on line 1 of every affectUI file. Pro files stay under the affectUI license, not Steve's. They may be adapted inside Steve but not published on their own.
 - Wire components to real Steve data. Don't add another component library for something affectUI covers.
+
+## Pre-merge automation checks
+
+```steve-pre-merge
+[
+  {
+    "kind": "monotonic_lock_file",
+    "name": "migration_lock",
+    "path": "hub-rs/crates/steve-store/migrations/LOCK",
+    "line_regex": "^(\\d+)\\.sql\\b"
+  },
+  {
+    "kind": "review_requirement",
+    "name": "quiet_ui_screenshots",
+    "path_globs": ["web/src/**"],
+    "instruction": "Inspect before/after UI screenshots and verify Quiet UI rules: ongoing execution stays continuously visible, and regions maintain clear yet quiet boundaries without heavy boxes or card stacking."
+  }
+]
+```

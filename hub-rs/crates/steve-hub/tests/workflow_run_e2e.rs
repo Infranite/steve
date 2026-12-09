@@ -232,6 +232,12 @@ impl AgentRuntime for TestRuntime {
         }
     }
 
+    fn stop_after_prompt(&self, turn: &Running) -> steve_core::Result<Stop> {
+        // TestRuntime::prompt records prompts synchronously before returning, so there is no
+        // async pre-prompt startup window.
+        self.stop(turn)
+    }
+
     fn is_busy(&self, session_id: &str) -> bool {
         self.st.lock().unwrap().turning.contains(session_id)
     }
@@ -585,6 +591,7 @@ impl Env {
             home: env.mcp.home,
             public_url: "http://127.0.0.1:18701".into(),
             workspaces,
+            card_retries: Default::default(),
         };
         Self {
             dir: env.dir,
@@ -667,6 +674,7 @@ impl Env {
             home,
             public_url: "http://127.0.0.1:18701".into(),
             workspaces,
+            card_retries: Default::default(),
         };
         Self {
             dir,
@@ -703,9 +711,16 @@ impl Env {
                     goal: "Complete workflow".into(),
                     bot_id: "steve".into(),
                     project_id,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags: vec![tag],
                     requested_by: Some("owner".into()),
-                    ..Default::default()
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "owner".into() },
+                    },
                 },
             )
             .unwrap()
@@ -723,6 +738,7 @@ impl Env {
                 cwd: self.dir.path().to_string_lossy().into(),
                 title: "Coordinator".into(),
                 token: format!("tok-{}", item.id),
+                ..Default::default()
             })
             .unwrap();
         self.store
@@ -4705,9 +4721,17 @@ async fn rework_05_reviewer_exclusion_no_reviewer_left_assign_reassign_dispatch_
                 title: "Parent on coder".into(),
                 goal: "Ensure parent bot is excluded from review".into(),
                 bot_id: "coder".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
                 tags: vec![tag],
                 requested_by: Some("owner".into()),
-                ..Default::default()
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "owner".into() },
+                },
             },
         )
         .unwrap()
@@ -4725,6 +4749,7 @@ async fn rework_05_reviewer_exclusion_no_reviewer_left_assign_reassign_dispatch_
             cwd: env.dir.path().to_string_lossy().into(),
             title: "Parent on coder".into(),
             token: "tok-third".into(),
+            ..Default::default()
         })
         .unwrap();
     env.store
@@ -4800,13 +4825,34 @@ async fn rework_06_verbatim_protocol_example_runs_end_to_end() {
         .core
         .create_item(steve_core::CreateItem {
             ws: WS.into(),
-            title: "Multi-part feature with protocol example".into(),
             goal: "Implement Part A and Part B then verify with independent review".into(),
+            title: "Multi-part feature with protocol example".into(),
             bot: Some("steve".into()),
+            team: None,
+            node: None,
+            node_tags: vec![],
+            required_specialties: vec![],
+            excluded_bots: vec![],
             project: Some(None),
+            branch: None,
+            source: None,
+            parent: None,
             tag_ids: vec![tag],
+            deps: vec![],
+            propose: false,
+            proposal_prompt: None,
+            proposal_draft: None,
+            accept_auto: false,
+            opening: None,
+            files: vec![],
             actor: Some("owner".into()),
-            ..Default::default()
+            requester: None,
+            placement_reason: None,
+            placement_why: None,
+            title_fallback: false,
+            origin: steve_core::CoreItemOrigin::Requested(steve_types::RequestedBy::Member {
+                id: "owner".into(),
+            }),
         })
         .unwrap();
     let parent_sess = env.store.sessions().of_item(&parent.id).unwrap().remove(0);

@@ -6,6 +6,10 @@ use rusqlite::{Connection, OptionalExtension};
 /// Structured reason an item session cannot start another turn or run fresh tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateBlocker {
+    /// The item is already closed.
+    ItemClosed,
+    /// The session belongs to a different cycle than the item's current cycle.
+    StaleCycle,
     /// The item is paused until resumed.
     ItemPaused,
     /// The item has an active prerequisite wait in the current cycle.
@@ -17,6 +21,8 @@ pub enum GateBlocker {
 impl GateBlocker {
     pub const fn code(self) -> &'static str {
         match self {
+            Self::ItemClosed => "item_closed",
+            Self::StaleCycle => "stale_cycle",
             Self::ItemPaused => "item_paused",
             Self::DependencyWait => "dependency_wait",
             Self::OpenPrerequisite => "open_prerequisite",
@@ -25,6 +31,8 @@ impl GateBlocker {
 
     fn from_code(code: &str) -> Option<Self> {
         match code {
+            "item_closed" => Some(Self::ItemClosed),
+            "stale_cycle" => Some(Self::StaleCycle),
             "item_paused" => Some(Self::ItemPaused),
             "dependency_wait" => Some(Self::DependencyWait),
             "open_prerequisite" => Some(Self::OpenPrerequisite),
@@ -42,6 +50,8 @@ pub(crate) fn session_blocker_on(
     let code = c
         .query_row(
             "SELECT CASE
+              WHEN i.phase='closed' THEN 'item_closed'
+              WHEN s.cycle<>i.cycle THEN 'stale_cycle'
               WHEN i.phase='paused' THEN 'item_paused'
               WHEN EXISTS(
                 SELECT 1 FROM item_dependency_waits dw
@@ -148,6 +158,29 @@ mod tests {
                     [],
                 )?;
                 assert_eq!(session_blocker(w, "s1")?, None);
+
+                w.conn
+                    .execute("UPDATE items SET cycle=2 WHERE id='ST-1'", [])?;
+                assert_eq!(session_blocker(w, "s1")?, Some(GateBlocker::StaleCycle));
+
+                w.conn.execute(
+                    "INSERT INTO sessions(id,workspace_id,item_id,cycle,harness,cwd,status,created,updated)
+                     VALUES ('s2','w','ST-1',2,'fixture','/tmp','idle',0,0)",
+                    [],
+                )?;
+                assert_eq!(session_blocker(w, "s2")?, None);
+
+                // UndoReopen reverts item.cycle back to 1: cycle-2 session must still be blocked (`2 != 1`).
+                w.conn
+                    .execute("UPDATE items SET cycle=1 WHERE id='ST-1'", [])?;
+                assert_eq!(session_blocker(w, "s2")?, Some(GateBlocker::StaleCycle));
+
+                w.conn.execute(
+                    "UPDATE items SET phase='closed',outcome='completed' WHERE id='ST-1'",
+                    [],
+                )?;
+                assert_eq!(session_blocker(w, "s1")?, Some(GateBlocker::ItemClosed));
+                assert_eq!(session_blocker(w, "s2")?, Some(GateBlocker::ItemClosed));
                 Ok::<_, crate::StoreError>(())
             })
             .unwrap();

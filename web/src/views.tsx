@@ -1,9 +1,11 @@
+import { DigestBatchCard, DigestRollupCard } from "@/digest/digest-rollup-card"
 import { SessionPermission } from "@/approval"
 import type { BotPlacementError, RAnnotation } from "@/api"
 import { useTranscript } from "@/data/transcript"
 import { useItemState, useViewKinds } from "@/data/sync"
-import { useItemDetail, useNotices, useSessionQueue, useShellStore } from "@/store"
+import { useItemDetail, useSessionQueue, useShellStore } from "@/store"
 import { getItem, getItems, getSession, isMainBotId, itemDisplayStatus } from "@/store"
+import { isWorkflowChildItem } from "@/items-hierarchy"
 import { VirtualList } from "@/components/virtual-list"
 import { itemState } from "@/item-state"
 import { clip } from "@/thread/topics"
@@ -25,6 +27,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { Badge } from "@/components/affect/badge-clean"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/affect/resizable-clean"
 import { draftKey, newClientId } from "@/composer-draft"
 import { copyText } from "@/lib/clipboard"
@@ -81,6 +84,7 @@ const GitWorkbenchPane = lazyView(() => import("@/item-workbench/git-pane").then
 const OutputsWorkbenchPane = lazyView(() => import("@/item-workbench/outputs-pane").then((m) => ({ default: m.OutputsWorkbenchPane })))
 const EmbeddedOutputPreview = lazyView(() => import("@/item-workbench/outputs-pane").then((m) => ({ default: m.EmbeddedOutputPreview })))
 const DepsWorkbenchPane = lazyView(() => import("@/item-workbench/deps-pane").then((m) => ({ default: m.DepsWorkbenchPane })))
+import { totalItemRelations } from "@/item-workbench/relations-count"
 
 /* priority is stored as these ASCII codes; only its labels are translated (due presets: dueLabel in view-shared; acceptance modes: ACC in the store) */
 const PRI_LABEL = { high: "views:item.priHigh", medium: "views:item.priMid", low: "views:item.priLow" } as const
@@ -510,7 +514,7 @@ function ItemProperties({
             {dependents.length > 0 && <Prop label={t("views:item.propDependents")}><div className="flex flex-col gap-1 pt-1">{dependents.map((x) => <a key={x.id} href={"#/items/" + x.id} className="flex items-center gap-2 hover:underline"><StatusDot s={x.st} /><span className="flex min-w-0 items-baseline gap-1.5"><ItemNo id={x.id} /><span className="truncate">{x.t}</span></span></a>)}</div></Prop>}
             {i.cwd && <Prop label={t("views:item.propCwd")}><span className="block break-all pt-1 type-code text-muted-foreground" data-cwd>{homeTilde(i.cwd)}</span></Prop>}
             {i.branch && <Prop label={t("views:item.propBranch")}><span className="block break-all pt-1 type-code" data-branch>{i.branch}</span></Prop>}
-            <Prop label={t("views:item.propSource")}><span className="block pt-1">{i.parent?.item ? <a href={"#/items/" + i.parent.item} className="hover:underline">{t(i.src[1] === "script" || i.src[0] === "workflow" ? "views:item.workflowChildOf" : "views:item.forkedFrom", { id: i.parent.item })}</a> : i.src[1] === "chat" ? <a href="#/" className="hover:underline">{t("views:item.fromChat")}</a> : i.src[0]}</span>
+            <Prop label={t("views:item.propSource")}><span className="block pt-1">{i.parent?.item ? <a href={"#/items/" + i.parent.item} className="hover:underline">{t(i.src[1] === "digest_batch" ? "views:item.digestChildOf" : isWorkflowChildItem(i) ? "views:item.workflowChildOf" : "views:item.forkedFrom", { id: i.parent.item })}</a> : i.originView?.href ? <a href={i.originView.href} className="hover:underline">{i.originView.label ? `${i.originView.label} · ${i.originView.text}` : i.originView.text}</a> : i.originView?.text ? <span>{i.originView.label ? `${i.originView.label} · ${i.originView.text}` : i.originView.text}</span> : i.source === "chat" ? <a href="#/" className="hover:underline">{t("views:item.fromChat")}</a> : i.src[0]}</span>
               {itemThread(i.id) && <label className="mt-1.5 flex items-center gap-2 pl-0.5 type-footnote text-muted-foreground" data-thread-follow><Switch size="sm" checked={!itemThread(i.id)!.follow} onCheckedChange={(v) => void threadFollow(i.id, !v)} />{t("views:item.noFollow")}</label>}</Prop>
           </dl>
         </CollapsibleContent>
@@ -573,7 +577,6 @@ export function ItemView({ id }: { id: string }) {
   const i = useItemDetail(id)
   const hasDispatchTimeline = !!i?.tl.some((e) => e[0] === "dispatch")
   const { data: dispatchNodes } = useDispatchNodes(hasDispatchTimeline)
-  useNotices(i?.rel?.tone === "fail")
   const work = useItemState(id)
   useSessionQueue(i?.qs)
 
@@ -608,8 +611,8 @@ export function ItemView({ id }: { id: string }) {
   const worklogRows = useMemo<WorklogRow[]>(() => {
     if (!i) return []
     const feed = i.tl.map((e, n) => ({ e, n }))
-    /* the system's bookkeeping folds; a Bot's own account of its progress is what the page is read for and stays open */
-    const days = byDay(foldProcess(feed, (x) => (x.e[0] === "sys" || x.e[0] === "dispatch") && x.e[10] !== "progress" && !queued.byComment.has(x.n)))
+    /* the system's bookkeeping folds; a Bot's progress notes and pre-authorized action traces stay visible */
+    const days = byDay(foldProcess(feed, (x) => (x.e[0] === "sys" || x.e[0] === "dispatch") && x.e[10] !== "progress" && x.e[10] !== "preauthorized" && !queued.byComment.has(x.n)))
     const out: WorklogRow[] = []
     days.forEach(([day, gs], dayIndex) => {
       if (day) out.push({ id: `day:${day}:${dayIndex}`, kind: "day", day, first: dayIndex === 0 })
@@ -865,7 +868,14 @@ export function ItemView({ id }: { id: string }) {
   )
 
   const replies: Reply[] = i.tl.flatMap((e) => e[0] === "reply" && e[1] ? [e[1]] : [])
-  const actorCtx = { me: st.me, members: st.members, bots: st.bots, systemName: t("common:actor.kind.system"), delegatedApprovalName: t("common:actor.delegatedApproval") }
+  const actorCtx = {
+    me: st.me,
+    members: st.members,
+    bots: st.bots,
+    systemName: t("common:actor.kind.system"),
+    delegatedApprovalName: t("common:actor.delegatedApproval"),
+    preauthorizedApprovalName: t("common:actor.preauthorizedApproval"),
+  }
   const actorOf = (e: any[]) => resolveActor(
     typeof e[9] === "string" && e[9] ? e[9] : e[0] === "me" ? "me" : "system",
     actorCtx,
@@ -879,7 +889,7 @@ export function ItemView({ id }: { id: string }) {
   ])
   const shownName = (act: ReturnType<typeof actorOf>) => formatActorName(act.name, timelineDisambig.get(act.id ?? act.name), (n, extra) => t("common:actor.disambiguated", { name: n, extra }))
   const entry = ({ e, n }: { e: any[]; n: number }) => {
-    if (e[0] === "sess") return <SessionBlock key={e[1]} k={e[1]} defaultOpen={false} replies={replies} />
+    if (e[0] === "sess") return <SessionBlock key={e[1]} k={e[1]} defaultOpen={false} replies={replies} subtasks={i.sessionSubtasks?.[e[1]]} />
     if (e[0] === "reply") return <ReplyBlock key={"reply:" + e[1].s + ":" + e[1].turn} r={e[1]} />
     const actor = actorOf(e)
     const extra = timelineDisambig.get(actor.id ?? actor.name)
@@ -905,6 +915,22 @@ export function ItemView({ id }: { id: string }) {
         <span className="mt-px">{mark}</span>
         <p className="line-clamp-3 min-w-0 flex-1 break-words type-callout text-foreground/85">{!own && <span className="mr-1.5 font-medium" data-timeline-actor>{shownName(actor)}</span>}{String(e[1] ?? "")}</p>
         <span className="shrink-0 type-footnote tabular-nums text-tertiary">{when(e)}</span>
+      </div>
+    )
+    if (e[10] === "preauthorized") return (
+      <div
+        key={n}
+        className="my-1 flex items-start gap-2 rounded-lg border border-border/70 bg-muted/35 px-3 py-2"
+        data-timeline-preauthorized
+      >
+        <ShieldCheckIcon className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden />
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge tone="success" size="sm" data-timeline-actor>{shownName(actor)}</Badge>
+            <span className="type-footnote tabular-nums text-tertiary">{when(e)}</span>
+          </div>
+          <p className="min-w-0 break-words type-callout text-foreground">{String(e[1] ?? "")}</p>
+        </div>
       </div>
     )
     const sysText = e[0] === "dispatch" ? formatDispatchTimeline(String(e[1] ?? ""), t, dispatchNodes?.nodes) : String(e[1] ?? "")
@@ -979,7 +1005,7 @@ export function ItemView({ id }: { id: string }) {
     { id: "workflow", label: t("views:item.workbench.tabs.workflow"), badge: hasActiveWorkflow ? <span className="size-1.5 rounded-full bg-foreground" /> : undefined },
     { id: "git", label: t("views:item.workbench.tabs.git") },
     { id: "outputs", label: t("views:item.workbench.tabs.outputs"), badge: i.outs.length > 0 ? <span className="type-footnote tabular-nums text-tertiary" aria-hidden>{i.outs.length}</span> : undefined },
-    { id: "deps", label: t("views:item.workbench.tabs.deps"), badge: i.st === "block" ? <span className="size-1.5 rounded-full bg-attention" aria-hidden /> : undefined },
+    { id: "deps", label: t("views:item.workbench.tabs.deps"), badge: i.st === "block" ? <span className="size-1.5 rounded-full bg-attention" aria-hidden /> : totalItemRelations(i, dependents) > 0 ? <span className="type-footnote tabular-nums text-tertiary" aria-hidden>{totalItemRelations(i, dependents)}</span> : undefined },
   ]
 
   const leftPage = (
@@ -1012,7 +1038,7 @@ export function ItemView({ id }: { id: string }) {
           <button type="button" className="font-mono tabular-nums hover:text-foreground" title={t("views:item.copyId")} data-copy-id onClick={async () => { const res = await copyText(i.id); if (!res.ok) { console.warn("item id copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("views:item.idCopied", { id: i.id })) }}>{i.id}</button>
           {i.parent?.item && (
             <a href={"#/items/" + i.parent.item} className="inline-flex items-center gap-1 hover:text-foreground hover:underline" data-parent-item={i.parent.item}>
-              {t(i.src[1] === "script" || i.src[0] === "workflow" ? "views:item.workflowChildOf" : "views:item.parentItem", { id: i.parent.item })}
+              {t(i.src[1] === "digest_batch" ? "views:item.digestChildOf" : isWorkflowChildItem(i) ? "views:item.workflowChildOf" : "views:item.parentItem", { id: i.parent.item })}
             </a>
           )}
           {i.star && <StarIcon className="size-3 fill-current" aria-label={t("views:item.starred")} data-starred />}
@@ -1070,6 +1096,8 @@ export function ItemView({ id }: { id: string }) {
       {showWorklog && (
         <div className="flex min-w-0 flex-col gap-5">
           {goal}
+          {i.digestRollup && <DigestRollupCard rollup={i.digestRollup} />}
+          {i.digestBatch && <DigestBatchCard batch={i.digestBatch} />}
           <MuseItemStage
             item={i}
             state={state}

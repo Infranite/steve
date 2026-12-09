@@ -69,7 +69,7 @@ const detail = (e) => ({ ...e, attendees: e.id === "ev_yf" ? [
 ] : [], excerpt: e.id === "ev_yf" ? "议程：\n1. Q3 收入口径\n2. 下一轮时间表" : undefined, as_of: local(e.id.startsWith("ev_p_") ? PAUSED_AT : NOW - 2 * 60_000) })
 
 let n = 0
-const todo = (text, extra = {}) => ({ id: "td_" + ++n, text, state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: null, due_date: null, source: "you", writer: "reader", created: 0, updated: 0, closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [], ...extra })
+const todo = (text, extra = {}) => ({ id: "td_" + ++n, text, state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: null, due_date: null, origin: { kind: "requested", by: "owner" }, writer: "reader", created: 0, updated: 0, closed: null, kind: "todo", parent: null, target_date: null, remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [], ...extra })
 const todos = () => { n = 0; return [
   todo("回复周可「Q3 数据口径确认」", { due_date: "2026-11-16" }),
   todo("报销单提交", { due: at(18, 18) }),
@@ -614,7 +614,7 @@ try {
     assert.equal(await banner.getAttribute("data-cal-paused-scope"), "all")
     assert.match(await banner.innerText(), /已暂停/)
     assert.match(await banner.innerText(), /09:52/)
-    assert.equal(await page.locator("[data-cal-paused-action]").getAttribute("href"), "#/integrations/connections/con_plugin_cal?focus=calendar")
+    assert.equal(await page.locator("[data-cal-paused-action]").getAttribute("href"), "#/settings/connections/connections/con_plugin_cal?focus=calendar")
     assert.equal(await page.locator("[data-cal-fresh-paused]").innerText(), "已暂停 · 只读")
     assert.equal(await page.locator("[data-cal-source]").count(), 19)
     assert.equal(await page.locator('[data-cal-source][data-cal-source-paused="true"][data-cal-source-readonly="true"]').count(), 19)

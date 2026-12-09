@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
 import { AccountsRoute } from "../../src/accounts"
@@ -12,11 +12,13 @@ function Fixture() {
     window.addEventListener("hashchange", change)
     return () => window.removeEventListener("hashchange", change)
   }, [])
-  const parts = hash.replace(/^#\/?/, "").split("/")
-  const isIntegrations = parts[0] === "integrations"
-  const accountId = parts[0] === "settings" && parts[1] === "connections" && parts[2] === "accounts" ? parts[3] : parts[1]
+  const parts = hash.replace(/^#\/?/, "").split("?")[0].split("/")
+  const isConnections = parts[0] === "settings" && parts[1] === "connections"
+  const isAccount = isConnections && parts[2] === "accounts"
+  const accountId = isAccount ? parts[3] : undefined
+  const providerId = isConnections && !isAccount ? parts[2] : undefined
   return <SidebarProvider><main className="mx-auto h-svh w-full max-w-3xl overflow-hidden">
-    {isIntegrations ? <IntegrationsRoute id={parts[1]} /> : <AccountsRoute route="accounts" id={accountId} />}
+    {isAccount ? <AccountsRoute route={hash} id={accountId} /> : <IntegrationsRoute id={providerId} />}
   </main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

@@ -18,7 +18,8 @@ use steve_store::uid;
 
 use crate::accept::Slot;
 use crate::repos::{
-    RepoPatch, Settings, check_project, own_github_connection_in_tx, patch_repo_tx, repo_snapshot,
+    OWNER_ONLY_SETTING_KEYS, RepoPatch, Settings, check_project, own_github_connection_in_tx,
+    patch_repo_tx, repo_snapshot,
 };
 use steve_store::github::RepoRow;
 use steve_store::grants::COMMENT_CAP;
@@ -357,7 +358,7 @@ impl DraftTarget for RepoTarget {
             target_id: Some(r.id.clone()),
             revision: Some(r.revision),
             title: format!("仓库 {}", r.full_name),
-            href: format!("#/github/{}", r.id),
+            href: format!("#/settings/connections/github/{}", r.id),
             subject: format!("the GitHub repository \"{}\"", r.full_name),
             fields,
             ops: vec![OpSpec::new(
@@ -510,8 +511,19 @@ impl ChangeOp for RepoPatchOp {
         let p = RepoPatch::parse_with(op, &["op", "id"])?;
         let id = op["id"].as_str().unwrap_or("");
         let before = repo_snapshot(&own_repo(tx, cx.ws, id)?);
-        patch_repo_tx(tx, cx.ws, cx.actor, id, &p, now_of(&self.0))?;
-        crate::events::emit(tx, cx.ws, id);
+        let (_, changed, closed) = patch_repo_tx(tx, cx.ws, cx.actor, id, &p, now_of(&self.0))?;
+        if changed {
+            crate::events::emit_config(tx, cx.ws, id);
+        }
+        if closed > 0 {
+            cx.after_commit(move || {
+                crate::ci_triage::NoticeMetric::closed_infra(
+                    crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
+                    closed,
+                )
+                .record();
+            });
+        }
         Ok(before)
     }
 
@@ -536,10 +548,22 @@ impl ChangeOp for RepoPatchOp {
             check_project(tx, cx.ws, p, Some(&r.id))?;
         }
         r.project_id = project;
-        r.settings = before["settings"].clone();
-        if !r.settings.is_object() {
-            r.settings = json!({});
+        let next_settings = if before["settings"].is_object() {
+            before["settings"].clone()
+        } else {
+            json!({})
+        };
+        if OWNER_ONLY_SETTING_KEYS
+            .iter()
+            .any(|k| r.settings.get(k) != next_settings.get(k))
+            && !steve_store::approval::release_owner(tx, cx.ws, cx.actor)?
+        {
+            return Err(ApiError::forbidden(
+                "only hub admin/workspace owner can revert automated review settings",
+            ));
         }
+        r.settings = next_settings;
+        let was_enabled = r.enabled;
         if let Some(e) = before["enabled"].as_bool() {
             if e && !r.enabled && conn.status == "revoked" {
                 return Err(ApiError::conflict(steve_i18n::t!(
@@ -552,7 +576,31 @@ impl ChangeOp for RepoPatchOp {
         if after != was {
             r.revision += 1;
             r.updated = now_of(&self.0);
+            if was_enabled && !r.enabled {
+                crate::ci_triage::clear_default_branch_infra_streak(
+                    &mut r.poll_state,
+                    &r.default_branch,
+                );
+            }
             steve_store::github::update_repo(tx, &r)?;
+            if was_enabled && !r.enabled {
+                let closed = crate::ci_triage::close_repo_infra_streak_notices(
+                    tx,
+                    cx.ws,
+                    &r.id,
+                    crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
+                    r.updated,
+                )?;
+                if closed > 0 {
+                    cx.after_commit(move || {
+                        crate::ci_triage::NoticeMetric::closed_infra(
+                            crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
+                            closed,
+                        )
+                        .record();
+                    });
+                }
+            }
             steve_store::audit_repo::revise(
                 tx, cx.ws, "gh_repo", &r.id, r.revision, &was, &after, cx.actor,
             )?;
@@ -563,7 +611,7 @@ impl ChangeOp for RepoPatchOp {
                 &r.id,
                 &json!({"undo": true}),
             )?;
-            crate::events::emit(tx, cx.ws, id);
+            crate::events::emit_config(tx, cx.ws, id);
         }
         Ok(())
     }
@@ -621,7 +669,7 @@ impl ChangeOp for GrantOp {
             &json!({"grant": id, "capability": COMMENT_CAP, "bot": a.bot, "hours": a.hours,
                 "changeset": cx.changeset_id}),
         )?;
-        crate::events::emit(tx, cx.ws, a.repo);
+        crate::events::emit_config(tx, cx.ws, a.repo);
         Ok(json!({ "grant": id }))
     }
 
@@ -637,13 +685,17 @@ impl ChangeOp for GrantOp {
         };
         let n = steve_store::grants::revoke(tx, cx.ws, id, now_of(&self.0))?;
         if n > 0 {
+            let repo = op["repo"].as_str().unwrap_or("");
             tx.audit(
                 cx.ws,
                 cx.actor,
                 "grant.revoke",
-                op["repo"].as_str().unwrap_or(""),
+                repo,
                 &json!({"grant": id, "capability": COMMENT_CAP, "undo": true}),
             )?;
+            if !repo.is_empty() {
+                crate::events::emit_config(tx, cx.ws, repo);
+            }
         }
         Ok(())
     }

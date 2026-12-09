@@ -426,7 +426,7 @@ test("ChannelMessageBody uses generic sourceApp fallback and prioritizes content
   assert.doesNotMatch(untitledSysNotice, /Feishu system notice/)
   assert.doesNotMatch(untitledSysNotice, /data-v2-unsupported/)
 
-  const legacySysMsg = renderToStaticMarkup(
+  const untitledSysMsg = renderToStaticMarkup(
     React.createElement(ChannelMessageBody, {
       message: {
         id: "cm_msg_sys_unsup",
@@ -451,10 +451,9 @@ test("ChannelMessageBody uses generic sourceApp fallback and prioritizes content
       },
     }),
   )
-  assert.match(legacySysMsg, /data-message-system-notice/)
-  assert.match(legacySysMsg, /channels:body\.unsupportedCategory\.system/)
-  assert.doesNotMatch(legacySysMsg, /Feishu system message/)
-  assert.doesNotMatch(legacySysMsg, /data-v2-unsupported/)
+  // A message is never promoted to a notice by its content: plugins send system notices as `system_notice`.
+  assert.match(untitledSysMsg, /data-v2-unsupported="system"/)
+  assert.doesNotMatch(untitledSysMsg, /data-message-system-notice/)
 
   const titledSysMsg = renderToStaticMarkup(
     React.createElement(ChannelMessageBody, {
@@ -505,7 +504,7 @@ test("ChannelMessageBody uses generic sourceApp fallback and prioritizes content
   assert.match(finMsg, /data-v2-unsupported="hongbao"/)
   assert.doesNotMatch(finMsg, /data-message-system-notice/)
 
-  const recalledLegacySys = renderToStaticMarkup(
+  const recalledSysMsg = renderToStaticMarkup(
     React.createElement(ChannelMessageBody, {
       message: {
         id: "cm_msg_sys_recalled",
@@ -521,8 +520,8 @@ test("ChannelMessageBody uses generic sourceApp fallback and prioritizes content
       },
     }),
   )
-  assert.match(recalledLegacySys, /data-message-recalled/)
-  assert.doesNotMatch(recalledLegacySys, /data-message-system-notice/)
+  assert.match(recalledSysMsg, /data-message-recalled/)
+  assert.doesNotMatch(recalledSysMsg, /data-message-system-notice/)
 })
 
 test("ReactionPills counts unnamed reactors separately and deduplicates duplicate entries per actor", () => {
@@ -795,7 +794,7 @@ test("ImRow uses single card frame without outer bubble chrome for standalone ca
   const imSrc = readFileSync(new URL("../src/channels/im.tsx", import.meta.url), "utf8")
   assert.match(imSrc, /isStandaloneCardMessage\(r\)/)
   assert.match(imSrc, /data-im-card-frame/)
-  assert.match(imSrc, /cardFrame\s*\?\s*"w-full max-w-\[520px\]"\s*:\s*cn\("rounded-2xl px-3\.5 py-2"/)
+  assert.match(imSrc, /cardFrame\s*\?\s*"w-full max-w-\[520px\]"\s*:\s*isSteve\b/)
 })
 
 test("ReactionPills displays actor names visibly and summarizes overflow and unnamed reactors", () => {
@@ -920,6 +919,50 @@ test("Inline card links wrap naturally and heading/note/blockquote hierarchy sta
   assert.match(html, /type-callout/)
   assert.match(html, /bg-muted\/30/)
   assert.match(html, /data-v2-note/)
+})
+
+test("routeSpaceLiveEvent tracks steve.thinking mid/phase without bleeding into main and shell locales cover all phases", () => {
+  const { zh, en } = (() => {
+    const zhShell = loadTs("../src/i18n/locales/zh-CN/shell.ts", {}).default
+    const enShell = loadTs("../src/i18n/locales/en/shell.ts", {}).default
+    return { zh: zhShell, en: enShell }
+  })()
+  const phases = ["start", "route", "research", "answer", "supplement", "config", "item"]
+  for (const k of phases) {
+    assert.equal(typeof zh.chat.phase[k], "string", `zh-CN shell.chat.phase.${k} missing`)
+    assert.ok(zh.chat.phase[k].length > 0, `zh-CN shell.chat.phase.${k} empty`)
+    assert.equal(typeof en.chat.phase[k], "string", `en shell.chat.phase.${k} missing`)
+    assert.ok(en.chat.phase[k].length > 0, `en shell.chat.phase.${k} empty`)
+  }
+
+  let map = new Map()
+  const t0 = 1_700_000_000_000
+  const r1 = routeSpaceLiveEvent(
+    map,
+    { type: "steve.thinking", on: true, ws: "default", space: "chan:sp1", mid: "m1", phase: "route", started_at: t0, at: t0 + 10 },
+    t0 + 10,
+  )
+  assert.equal(r1.target, "chan:sp1")
+  map = r1.next
+  assert.equal(map.get("chan:sp1")?.thinking, true)
+  assert.equal(map.get("chan:sp1")?.phase, "route")
+  assert.equal(map.get("chan:sp1")?.thinkingStartedAt, t0)
+
+  const r2 = routeSpaceLiveEvent(
+    map,
+    { type: "steve.thinking", on: true, ws: "default", space: "chan:sp1", mid: "m1", phase: "research", at: t0 + 50 },
+    t0 + 50,
+  )
+  assert.equal(r2.next.get("chan:sp1")?.phase, "research")
+  assert.equal(r2.next.get("chan:sp1")?.thinkingStartedAt, t0)
+
+  const mainEv = routeSpaceLiveEvent(
+    r2.next,
+    { type: "steve.thinking", on: true, ws: "default", phase: "route", started_at: t0 + 99 },
+    t0 + 99,
+  )
+  assert.equal(mainEv.target, "main")
+  assert.equal(mainEv.next.get("chan:sp1")?.phase, "research")
 })
 
 test("emojiLabel wraps lowercase ASCII slugs and renders human-readable shortcodes without colons", () => {
