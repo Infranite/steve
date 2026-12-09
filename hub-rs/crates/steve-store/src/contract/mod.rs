@@ -545,32 +545,36 @@ pub(crate) fn lock_row_exclusive_query(
         q.and_where(sea_query::Expr::col(ws_col).eq(ws_val));
     }
     q.and_where(sea_query::Expr::col(key_col).eq(key_val))
-        .lock_exclusive();
+        .lock(sea_query::LockType::NoKeyUpdate);
     q
 }
 
 impl W<'_> {
-    /// Acquires a row-level exclusive lock (`SELECT <key_col> FROM <table> WHERE ... FOR UPDATE`)
-    /// on MVCC backends (`Dialect::Postgres`, where transactions run at `READ COMMITTED`).
-    /// SQLite write transactions already serialize globally under `BEGIN IMMEDIATE` and reject
-    /// `FOR UPDATE` syntax, so SQLite returns `Ok(())` without emitting an extra statement.
+    /// Acquires a row-level `FOR NO KEY UPDATE` lock
+    /// (`SELECT <key_col> FROM <table> WHERE ... FOR NO KEY UPDATE`) on MVCC backends
+    /// (`Dialect::Postgres`, where transactions run at `READ COMMITTED`), serializing row updates
+    /// without blocking or inverting PostgreSQL foreign-key `FOR KEY SHARE` checks. Returns
+    /// `Ok(true)` if the row was locked (or on SQLite, where write transactions already serialize
+    /// globally under `BEGIN IMMEDIATE` and reject row-lock clauses) and `Ok(false)` on
+    /// PostgreSQL when no matching row exists so callers can fail immediately with
+    /// [`StoreError::NotFound`] instead of performing an unlocked follow-up read.
     pub(crate) fn lock_row_exclusive(
         &mut self,
         table: &'static str,
         scope: Option<(&'static str, &str)>,
         key_col: &'static str,
         key_val: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         match sealed::Q::db(self).dialect() {
             Dialect::Sqlite => {
                 let _ = (table, scope, key_col, key_val);
-                Ok(())
+                Ok(true)
             }
             #[cfg(test)]
             Dialect::Postgres => {
                 let q = lock_row_exclusive_query(table, scope, key_col, key_val);
-                let _: Option<String> = self.one(&q, |row| row.get(0))?;
-                Ok(())
+                let found: Option<String> = self.one(&q, |row| row.get(0))?;
+                Ok(found.is_some())
             }
         }
     }

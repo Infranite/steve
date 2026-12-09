@@ -4710,3 +4710,128 @@ fn r2_security_concurrency_bounds_and_isolation_regressions() {
         })
         .expect("verify ingress root_id trimming, purged filter, and id tie-break");
 }
+
+#[test]
+fn r3_create_task_rejects_merged_scope_with_conflict() {
+    let (_dir, _path, store) = setup_store_with_seed();
+    let ref_src = ConversationScopeRef::web_topic("default", "r3_merged_src");
+    let ref_tgt = ConversationScopeRef::web_topic("default", "r3_merged_tgt");
+    store
+        .write(|w| {
+            let src = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &ref_src,
+                    title: None,
+                    connection_id: None,
+                    owner_user_id: "u_owner",
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 100,
+                },
+            )?;
+            let tgt = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &ref_tgt,
+                    title: None,
+                    connection_id: None,
+                    owner_user_id: "u_owner",
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 101,
+                },
+            )?;
+            assert!(conversation_scopes::merge_into(
+                w,
+                "default",
+                &src.scope.scope_hash,
+                &tgt.scope.scope_hash,
+                102,
+            )?);
+            let err = conversation_scopes::create_task(
+                w,
+                "default",
+                &NewScopeTask {
+                    scope_hash: &src.scope.scope_hash,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Research,
+                    item_id: None,
+                    session_id: Some("sess_1"),
+                    ref_code: "r3merged0001",
+                    origin: ScopeTaskOrigin::Auto,
+                    title: "Task on merged scope",
+                    workspace_key: None,
+                    trigger_message_id: "msg_r3_merged",
+                    trigger_external_id: None,
+                    now_ms: 103,
+                },
+            )
+            .expect_err("create_task on merged scope must return Conflict");
+            assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
+            Ok::<_, StoreError>(())
+        })
+        .expect("verify create_task merged-scope guard");
+}
+
+#[test]
+fn r3_create_task_rejects_stale_generation_with_conflict() {
+    const UUID_GEN1: &str = "550e8400-e29b-41d4-a716-446655440301";
+    let (_dir, _path, store) = setup_store_with_seed();
+    let scope_ref = ConversationScopeRef::web_topic("default", "r3_stale_gen");
+    store
+        .write(|w| {
+            let opened = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &scope_ref,
+                    title: None,
+                    connection_id: None,
+                    owner_user_id: "u_owner",
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 200,
+                },
+            )?;
+            let sh = opened.scope.scope_hash;
+            let mh = mutation_hash(&sh, "r3_reset_1").expect("valid mutation hash");
+            assert!(matches!(
+                conversation_scopes::reset_generation(
+                    w,
+                    "default",
+                    &ResetGeneration {
+                        scope_hash: &sh,
+                        mutation_hash: &mh,
+                        suffix_tail: UUID_GEN1,
+                        now_ms: 201,
+                    },
+                )?,
+                ResetGenerationOutcome::Reset {
+                    previous_generation: 0,
+                    ..
+                }
+            ));
+            let err = conversation_scopes::create_task(
+                w,
+                "default",
+                &NewScopeTask {
+                    scope_hash: &sh,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Research,
+                    item_id: None,
+                    session_id: Some("sess_1"),
+                    ref_code: "r3stale00001",
+                    origin: ScopeTaskOrigin::Auto,
+                    title: "Task on stale generation",
+                    workspace_key: None,
+                    trigger_message_id: "msg_r3_stale",
+                    trigger_external_id: None,
+                    now_ms: 202,
+                },
+            )
+            .expect_err("create_task on stale generation must return Conflict");
+            assert!(matches!(err, StoreError::Conflict(_)), "got {err:?}");
+            Ok::<_, StoreError>(())
+        })
+        .expect("verify create_task stale-generation guard");
+}

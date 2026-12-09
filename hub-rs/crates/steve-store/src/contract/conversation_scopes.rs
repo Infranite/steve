@@ -50,26 +50,35 @@ fn clamp_list_limit(limit: u64) -> Option<u64> {
 //                                              PostgreSQL's implicit `FOR KEY SHARE` FK check on
 //                                              `conversation_scope_knowledge.scope_hash` cannot
 //                                              deadlock against `record_foreground_knowledge`'s
-//                                              Level-2 `FOR UPDATE` -> Level-3 task update)
+//                                              Level-2 `FOR NO KEY UPDATE` -> Level-3 task update)
 // No helper holding a Level 3 lock may acquire a Level 1 or Level 2 lock, and
 // no helper holding a Level 2 lock may acquire a Level 1 lock. SQLite write
 // transactions already serialize globally under `BEGIN IMMEDIATE`.
 
 fn lock_workspace_row(w: &mut W<'_>, ws: &str) -> Result<()> {
-    w.lock_row_exclusive("workspaces", None, "id", ws)
+    if !w.lock_row_exclusive("workspaces", None, "id", ws)? {
+        return Err(StoreError::NotFound("workspace not found"));
+    }
+    Ok(())
 }
 
 fn lock_scope_row(w: &mut W<'_>, ws: &str, scope_hash: &str) -> Result<()> {
-    w.lock_row_exclusive(
+    if !w.lock_row_exclusive(
         "conversation_scopes",
         Some(("workspace_id", ws)),
         "scope_hash",
         scope_hash,
-    )
+    )? {
+        return Err(StoreError::NotFound("conversation scope not found"));
+    }
+    Ok(())
 }
 
 fn lock_task_row(w: &mut W<'_>, task_id: &str) -> Result<()> {
-    w.lock_row_exclusive("conversation_scope_tasks", None, "id", task_id)
+    if !w.lock_row_exclusive("conversation_scope_tasks", None, "id", task_id)? {
+        return Err(StoreError::NotFound("scope task not found"));
+    }
+    Ok(())
 }
 
 fn ensure_entity_in_workspace(
@@ -1182,7 +1191,10 @@ pub fn merge_into(
     if source_scope_hash == target_scope_hash {
         return Err(rejected("scope cannot merge into itself"));
     }
-    lock_workspace_row(w, ws)?;
+    lock_workspace_row(w, ws).map_err(|err| match err {
+        StoreError::NotFound(_) => StoreError::NotFound("source conversation scope not found"),
+        other => other,
+    })?;
     let Some(src) = get(w, ws, source_scope_hash)? else {
         return Err(StoreError::NotFound("source conversation scope not found"));
     };
@@ -1821,9 +1833,10 @@ fn get_task_unchecked(r: &mut impl Read, id: &str) -> Result<Option<ScopeTask>> 
     )
 }
 
-/// Inserts a background [`ScopeTask`] in `ws` under the Level-2 scope row lock, validating
-/// `item`/`research` invariants, canonical `workspace_key`, and same-workspace ownership of
-/// `item_id` and `session_id` (#1262).
+/// Inserts a background [`ScopeTask`] in `ws` under the Level-2 scope row lock, rejecting merged
+/// scopes and stale generations (`StoreError::Conflict`) and validating `item`/`research`
+/// invariants, canonical `workspace_key`, and same-workspace ownership of `item_id` and
+/// `session_id` (#1262).
 pub fn create_task(w: &mut W<'_>, ws: &str, req: &NewScopeTask<'_>) -> Result<ScopeTask> {
     validate_sha256_hex("scope_hash", req.scope_hash).map_err(map_val_err)?;
     validated_scope_part("trigger_message_id", req.trigger_message_id).map_err(map_val_err)?;
@@ -1866,14 +1879,24 @@ pub fn create_task(w: &mut W<'_>, ws: &str, req: &NewScopeTask<'_>) -> Result<Sc
     lock_scope_row(w, ws, req.scope_hash)?;
     let scope = get(w, ws, req.scope_hash)?
         .ok_or_else(|| StoreError::NotFound("conversation scope not found"))?;
+    if scope.effective_state() == ScopeState::Merged {
+        return Err(StoreError::Conflict(
+            "cannot create task on a merged conversation scope".into(),
+        ));
+    }
+    if req.generation != scope.generation {
+        return Err(StoreError::Conflict(format!(
+            "stale task generation {}: current scope generation is {}",
+            req.generation, scope.generation
+        )));
+    }
     if let Some(item_id) = req.item_id {
         ensure_entity_in_workspace(w, "items", item_id, ws, "task item not found")?;
     }
     if let Some(session_id) = req.session_id {
         ensure_entity_in_workspace(w, "sessions", session_id, ws, "task session not found")?;
     }
-    let initial_knowledge_truncated =
-        i64::from(scope.generation == req.generation && scope.knowledge_truncated);
+    let initial_knowledge_truncated = i64::from(scope.knowledge_truncated);
 
     let id = crate::uid("csk");
     w.exec(
@@ -2222,7 +2245,11 @@ pub fn record_task_knowledge(
     lock_task_row(w, task_id)?;
     let task =
         get_task(w, ws, task_id)?.ok_or_else(|| StoreError::NotFound("scope task not found"))?;
-    debug_assert_eq!(task.scope_hash, initial.scope_hash);
+    if task.scope_hash != initial.scope_hash {
+        return Err(StoreError::Conflict(
+            "conversation scope task changed scope unexpectedly".into(),
+        ));
+    }
     let entry_hash = record.entry_hash();
 
     let existing: Option<i64> = w.one(

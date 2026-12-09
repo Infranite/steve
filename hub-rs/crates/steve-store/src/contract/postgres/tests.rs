@@ -996,14 +996,14 @@ fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
         .map_err(|e| StoreError::Storage(e.to_string()))?;
     assert_eq!(excl_count, 1);
 
-    // Verify PostgreSQL dialect rendering for row-level `FOR UPDATE` locking and atomic `record_turn_send`.
+    // Verify PostgreSQL dialect rendering for row-level `FOR NO KEY UPDATE` locking and atomic `record_turn_send`.
     let scope_h = "a".repeat(64);
     let (ws_lock_sql, ws_lock_vals) = Dialect::Postgres.render(
         &super::super::lock_row_exclusive_query("workspaces", None, "id", "w"),
     )?;
     assert_eq!(
         ws_lock_sql,
-        r#"SELECT "id" FROM "workspaces" WHERE "id" = $1 FOR UPDATE"#
+        r#"SELECT "id" FROM "workspaces" WHERE "id" = $1 FOR NO KEY UPDATE"#
     );
     assert_eq!(ws_lock_vals.0.len(), 1);
     for value in &ws_lock_vals.0 {
@@ -1018,7 +1018,7 @@ fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
         ))?;
     assert_eq!(
         scope_lock_sql,
-        r#"SELECT "scope_hash" FROM "conversation_scopes" WHERE "workspace_id" = $1 AND "scope_hash" = $2 FOR UPDATE"#
+        r#"SELECT "scope_hash" FROM "conversation_scopes" WHERE "workspace_id" = $1 AND "scope_hash" = $2 FOR NO KEY UPDATE"#
     );
     assert_eq!(scope_lock_vals.0.len(), 2);
     for value in &scope_lock_vals.0 {
