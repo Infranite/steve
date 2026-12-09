@@ -129,7 +129,7 @@ pub(crate) use backend::{Backend, Dialect, Json, Row};
 pub use bot_rows::{BotPrompt, BotRef, BotRows, ReplyBot};
 pub use catalog_rows::{DeviceIdentity, DeviceRows, PersonaIdentity, PersonaRows};
 pub use connection_rows::{ConnRow, ConnectionBrief, DirectoryConnection, HealthState};
-pub use contacts::{AccountIdentity, Contacts};
+pub use contacts::{AccountIdentity, Contacts, MePartyProof};
 pub use decisions::DecisionRows;
 pub use digest_notes::{DigestEntry, DigestNotes};
 pub use flow_rows::{FlowRow, FlowRows, NewFlowRow, NewTrigger, SchedulePatch};
@@ -154,8 +154,8 @@ pub use merge_proposals::{
     ContactMerge, ContactMerges, MergeProposals, NewMergeProposal, Proposal, ProposalMeta,
 };
 pub use party_rows::{
-    ActiveHumanNameIndex, ContactQuery, NameMatch, NewParty, Party, PartyPatch,
-    normalize_human_name,
+    ActiveHumanNameIndex, CANONICAL_PARTY_MAX_HOPS, ContactQuery, NameMatch, NewParty, Party,
+    PartyPatch, normalize_human_name,
 };
 pub use passkey_rows::{PasskeyInfo, PasskeyRows};
 pub use project_rows::{ProjectRows, TagRows};
@@ -380,6 +380,21 @@ impl<'a> W<'a> {
     /// Published after the commit; dropped if this write, or the scope it is in, rolls back.
     pub fn emit(&mut self, e: impl Into<BusEvent>) {
         self.store.emit_event(e.into());
+    }
+
+    /// Registers a rollback hook scoped to the current transaction or nested [`W::scope`].
+    ///
+    /// Hooks run in LIFO order if the enclosing scope (`ROLLBACK TO SAVEPOINT`) or root write
+    /// (`ROLLBACK` / panic unwind) aborts. When a nested scope succeeds (`RELEASE SAVEPOINT`), its
+    /// hooks move to the parent scope. Hooks are discarded without running once the root
+    /// transaction commits successfully. Callbacks must not re-enter the same `Store::write`,
+    /// because the writer mutex is still held while root rollback hooks run.
+    pub fn on_rollback(&mut self, f: impl FnOnce() + Send + 'static) {
+        let staged = self.store.try_stage_on_rollback(Box::new(f));
+        debug_assert!(staged, "a contract write has an active transaction");
+        if !staged {
+            tracing::error!("W::on_rollback called without an active write transaction frame");
+        }
     }
 
     pub(crate) fn diagnostic(&self, event: crate::diagnostics::Record) {

@@ -1,7 +1,8 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use sea_query::{Expr, ExprTrait, Iden, Query};
+use sea_query::{Expr, ExprTrait, Iden, Order, Query};
 
+use super::party_rows::{CANONICAL_PARTY_MAX_HOPS, Party, parties, party};
 use crate::{R, Read, Result, W};
 
 #[derive(Iden, Clone, Copy)]
@@ -121,6 +122,25 @@ impl<C: Read> Contacts<'_, C> {
     }
 }
 
+/// Structural evidence proving an active `contact` row with `user_id IS NOT NULL` was created
+/// explicitly as `"me"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MePartyProof {
+    RelsMe,
+    PartyCreateAudit,
+}
+
+impl MePartyProof {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::RelsMe => "rels_me",
+            Self::PartyCreateAudit => "party_create_audit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountIdentity {
     pub party: String,
     pub name: String,
@@ -132,6 +152,7 @@ impl<C: Read> Contacts<'_, C> {
         Contacts(handle)
     }
 
+    /// Returns the active party linked to `(ws, user)` with deterministic oldest-first ordering.
     pub fn user_party(&mut self, ws: &str, user: &str) -> Result<Option<String>> {
         self.0.one(
             Query::select()
@@ -139,8 +160,57 @@ impl<C: Read> Contacts<'_, C> {
                 .from("parties")
                 .and_where(Expr::col("workspace_id").eq(ws))
                 .and_where(Expr::col("user_id").eq(user))
+                .and_where(Expr::col("status").eq("active"))
+                .order_by("created", Order::Asc)
+                .order_by("id", Order::Asc)
                 .limit(1),
             |row| row.get(0),
+        )
+    }
+
+    /// Resolves `id` along active `merged_into` links inside `ws` within [`CANONICAL_PARTY_MAX_HOPS`],
+    /// validating `workspace_id == ws` and cycle freedom at every hop.
+    pub fn canonical_party_id(&mut self, ws: &str, id: &str) -> Result<String> {
+        let Some(mut cur) = self.party(id)? else {
+            return Ok(id.to_owned());
+        };
+        if cur.workspace_id != ws {
+            return Ok(id.to_owned());
+        }
+        let mut seen = HashSet::new();
+        seen.insert(cur.id.clone());
+        for _ in 0..CANONICAL_PARTY_MAX_HOPS {
+            if cur.status != "merged" {
+                break;
+            }
+            let Some(next_id) = cur.merged_into.as_deref() else {
+                break;
+            };
+            if !seen.insert(next_id.to_owned()) {
+                break;
+            }
+            let Some(next) = self.party(next_id)? else {
+                break;
+            };
+            if next.workspace_id != ws {
+                break;
+            }
+            cur = next;
+        }
+        Ok(cur.id)
+    }
+
+    /// Lists all active `contact` rows in `ws` with `user_id IS NOT NULL`, ordered deterministically.
+    pub fn active_user_parties(&mut self, ws: &str) -> Result<Vec<Party>> {
+        self.0.all(
+            parties()
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("type").eq("contact"))
+                .and_where(Expr::col("user_id").is_not_null())
+                .and_where(Expr::col("status").eq("active"))
+                .order_by("created", Order::Asc)
+                .order_by("id", Order::Asc),
+            party,
         )
     }
 
@@ -313,21 +383,35 @@ impl<C: Read> Contacts<'_, C> {
         }))
     }
 
-    /// Single source of truth for whether `party` is a structurally verified `"me"` contact in
-    /// `ws`: requires workspace ownership, `kind == "contact"`, `status == "active"`, non-null
-    /// `user_id`, and either `rels` containing `"me"` or a `party.create` audit with `detail.me == true`.
-    pub fn is_verified_me_party(&mut self, ws: &str, party: &crate::Party) -> Result<bool> {
+    /// Single source of truth returning the structural proof that `party` is a verified `"me"`
+    /// contact in `ws`: requires workspace ownership, `kind == "contact"`, `status == "active"`,
+    /// non-null `user_id`, and either `rels` containing `"me"` or a `party.create` audit with
+    /// `detail.me == true`.
+    pub fn verified_me_party_proof(
+        &mut self,
+        ws: &str,
+        party: &crate::Party,
+    ) -> Result<Option<MePartyProof>> {
         if party.workspace_id != ws
             || party.kind != "contact"
             || party.status != "active"
             || party.user_id.is_none()
         {
-            return Ok(false);
+            return Ok(None);
         }
         if party.rels.iter().any(|r| r == "me") {
-            return Ok(true);
+            return Ok(Some(MePartyProof::RelsMe));
         }
-        self.has_me_create_audit(ws, &party.id)
+        if self.has_me_create_audit(ws, &party.id)? {
+            return Ok(Some(MePartyProof::PartyCreateAudit));
+        }
+        Ok(None)
+    }
+
+    /// Single source of truth for whether `party` is a structurally verified `"me"` contact in
+    /// `ws`. Delegates to [`Self::verified_me_party_proof`].
+    pub fn is_verified_me_party(&mut self, ws: &str, party: &crate::Party) -> Result<bool> {
+        Ok(self.verified_me_party_proof(ws, party)?.is_some())
     }
 
     /// Whether the `"me"` relation on `party` is locked and must be preserved across edits: true

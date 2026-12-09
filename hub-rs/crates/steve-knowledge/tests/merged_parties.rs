@@ -673,3 +673,116 @@ fn digest_ingest_and_resolve_subject_write_to_merge_target_and_keep_tier_rules()
         })
         .unwrap();
 }
+
+#[tokio::test]
+async fn canonical_party_stops_at_cross_workspace_intermediate_hop() {
+    let e = setup();
+    let _viewer = e.start_owner();
+    let a_ws1 = e.create_contact(WS, "Hop A WS1");
+    let b_ws2 = e.create_contact(WS2, "Hop B WS2");
+    let c_ws1 = e.create_contact(WS, "Hop C WS1");
+
+    // Simulate corrupt cross-workspace chain A(ws1) -> B(ws2) -> C(ws1).
+    e.env
+        .store()
+        .write(|tx| {
+            let mut cs = Contacts::new(tx);
+            cs.update(
+                &a_ws1.id,
+                &steve_store::PartyPatch {
+                    status: Some("merged".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            cs.set_merged_into(&a_ws1.id, Some(&b_ws2.id))?;
+            cs.update(
+                &b_ws2.id,
+                &steve_store::PartyPatch {
+                    status: Some("merged".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            cs.set_merged_into(&b_ws2.id, Some(&c_ws1.id))?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    e.write_entry(
+        "party",
+        &a_ws1.id,
+        &a_ws1.name,
+        "A memory whose merge hop crossed workspaces",
+        MemoryKind::Fact,
+        "ep_hop_a",
+    );
+    e.write_entry(
+        "party",
+        &c_ws1.id,
+        &c_ws1.name,
+        "Unrelated target C memory in WS1",
+        MemoryKind::Fact,
+        "ep_hop_c",
+    );
+
+    let (status, subs) = e.me("GET", "/kb/subjects", None).await;
+    assert_eq!(status, 200, "{subs}");
+    let c_row = subs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["type"] == "party" && x["id"] == c_ws1.id.as_str())
+        .expect("C row listed in WS1");
+    assert_eq!(
+        c_row["mems"], 1,
+        "canonical resolution must stop before intermediate cross-workspace hop B(ws2): {subs}"
+    );
+}
+
+#[tokio::test]
+async fn production_shape_me_party_and_me_md_collapse_in_subjects_list() {
+    let e = setup();
+    let (_viewer, me_party) = e.start_owner();
+    // Simulate PR1 pre-sweep production shape: unmerged active `me_party` holding entries
+    // alongside 2 zero-memory merged duplicate contacts, plus an entry directly in `me.md`.
+    for idx in 1..=2 {
+        let dup = e.create_contact(WS, &format!("Zero Merged Twin {idx}"));
+        let hooks = steve_modules::accounts::ports().hooks;
+        e.env
+            .store()
+            .write(|tx| {
+                merge_tx_confirmed(tx, &hooks, &Viewer::bare(WS, ME), ME, &dup.id, &me_party.id)
+            })
+            .unwrap();
+    }
+    e.write_entry(
+        "party",
+        &me_party.id,
+        &me_party.name,
+        "Pre-sweep party-scoped owner rule from legacy ingestion",
+        MemoryKind::Rule,
+        "ep_pr1_me_party",
+    );
+    e.write_entry(
+        "me",
+        "me",
+        "Personal Context",
+        "Existing me.md preference for structured changelogs",
+        MemoryKind::Preference,
+        "ep_pr1_me_md",
+    );
+
+    let (status, subs) = e.me("GET", "/kb/subjects", None).await;
+    assert_eq!(status, 200, "{subs}");
+    let rows = subs.as_array().unwrap();
+    let me_rows: Vec<_> = rows.iter().filter(|x| x["type"] == "me").collect();
+    assert_eq!(me_rows.len(), 1, "expected single me row: {subs}");
+    assert_eq!(me_rows[0]["mems"], 2, "combined mems count: {subs}");
+    assert!(
+        !rows
+            .iter()
+            .any(|x| x["type"] == "party" && x["id"] == me_party.id.as_str()),
+        "me_party must not appear as duplicate party row alongside me:me: {subs}"
+    );
+}

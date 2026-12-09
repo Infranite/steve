@@ -42,6 +42,6 @@ install! { finish(reg, _cx) [directory, mut ports] => [ports] {
         .push(Arc::new(steve_mail::timeline::MailTimeline));
 }}
 
-install! { routes(reg, _cx) [mut module_routes, ports] => [module_routes] {
-    module_routes = module_routes.merge(steve_modules::contacts::routes(ports));
+install! { routes(reg, _cx) [mut module_routes, ports] => [module_routes, ports] {
+    module_routes = module_routes.merge(steve_modules::contacts::routes(ports.clone()));
 }}

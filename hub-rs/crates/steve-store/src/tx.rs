@@ -11,12 +11,15 @@ use crate::{BusEvent, Store, StoreError};
 
 static NEXT_SAVEPOINT_ID: AtomicU64 = AtomicU64::new(1);
 
+type RollbackHook = Box<dyn FnOnce() + Send + 'static>;
+
 #[derive(Default)]
 struct Staged {
     events: Vec<BusEvent>,
     diagnostics: Vec<crate::diagnostics::Record>,
     diagnostic_until: i64,
     outbox: bool,
+    on_rollback: Vec<RollbackHook>,
 }
 
 impl Staged {
@@ -25,6 +28,15 @@ impl Staged {
         self.diagnostics.extend(child.diagnostics);
         self.diagnostic_until = self.diagnostic_until.max(child.diagnostic_until);
         self.outbox |= child.outbox;
+        self.on_rollback.extend(child.on_rollback);
+    }
+
+    fn run_rollbacks(self) {
+        for hook in self.on_rollback.into_iter().rev() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)).is_err() {
+                tracing::error!("store write on_rollback callback panicked");
+            }
+        }
     }
 }
 
@@ -140,12 +152,17 @@ struct RootScopeGuard {
 impl Drop for RootScopeGuard {
     fn drop(&mut self) {
         let store_id = self.store_id;
-        ACTIVE_WRITES.with(|cell| {
+        let removed = ACTIVE_WRITES.with(|cell| {
             let mut list = cell.borrow_mut();
-            if let Some(pos) = list.iter().position(|(id, _)| *id == store_id) {
-                list.swap_remove(pos);
-            }
+            list.iter()
+                .position(|(id, _)| *id == store_id)
+                .map(|pos| list.swap_remove(pos).1)
         });
+        if let Some(entry) = removed {
+            for frame in entry.frames.into_iter().rev() {
+                frame.run_rollbacks();
+            }
+        }
     }
 }
 
@@ -182,12 +199,15 @@ impl Drop for NestedFrameGuard {
             return;
         }
         let store_id = self.store_id;
-        ACTIVE_WRITES.with(|cell| {
+        let popped = ACTIVE_WRITES.with(|cell| {
             let mut list = cell.borrow_mut();
-            if let Some((_, entry)) = list.iter_mut().find(|(id, _)| *id == store_id) {
-                let _ = entry.frames.pop();
-            }
+            list.iter_mut()
+                .find(|(id, _)| *id == store_id)
+                .and_then(|(_, entry)| entry.frames.pop())
         });
+        if let Some(frame) = popped {
+            frame.run_rollbacks();
+        }
     }
 }
 
@@ -283,6 +303,20 @@ impl Store {
         })
     }
 
+    pub(crate) fn try_stage_on_rollback(&self, hook: RollbackHook) -> bool {
+        let store_id = self.inner_id();
+        ACTIVE_WRITES.with(|cell| {
+            let mut list = cell.borrow_mut();
+            if let Some((_, entry)) = list.iter_mut().find(|(id, _)| *id == store_id)
+                && let Some(frame) = entry.frames.last_mut()
+            {
+                frame.on_rollback.push(hook);
+                return true;
+            }
+            false
+        })
+    }
+
     /// Opens a nested scope on the active write: a `SAVEPOINT` and a staging frame of its own.
     pub(crate) fn open_scope(&self, db: &mut dyn Backend) -> Result<Scope, StoreError> {
         let meter =
@@ -326,7 +360,9 @@ impl Store {
                 let _ = db.batch(&format!(
                     "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
                 ));
+                let child = frame.take();
                 drop(meter);
+                child.run_rollbacks();
                 return Err(e.into());
             }
             if let Some(m) = meter {
@@ -348,13 +384,14 @@ impl Store {
             });
             return out;
         }
-        drop(frame);
         let rollback = db
             .batch(&format!(
                 "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
             ))
             .map_err(|e| StoreError::Storage(format!("rolling back a scope: {e}")));
+        let child = frame.take();
         drop(meter);
+        child.run_rollbacks();
         rollback?;
         out
     }
@@ -402,7 +439,7 @@ impl Store {
         if let Some(m) = write.meter.take() {
             m.commit();
         }
-        let staged = ACTIVE_WRITES.with(|cell| {
+        let mut staged = ACTIVE_WRITES.with(|cell| {
             let mut list = cell.borrow_mut();
             let pos = list
                 .iter()
@@ -411,6 +448,7 @@ impl Store {
             let (_, mut entry) = list.swap_remove(pos);
             entry.frames.pop().unwrap_or_default()
         });
+        staged.on_rollback.clear();
         drop(root_guard);
 
         if staged.diagnostic_until > 0 {
@@ -440,5 +478,100 @@ impl Store {
         }
         let c = self.acquire_reader()?;
         f(c.conn())
+    }
+}
+
+#[cfg(test)]
+mod rollback_hook_tests {
+    use std::sync::{Arc, Mutex};
+
+    use crate::{NoPublisher, Store, StoreError};
+
+    fn open_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("tx_rollback.sqlite3"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn root_commit_discards_on_rollback_callbacks() {
+        let (_dir, store) = open_store();
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_a = Arc::clone(&log);
+        let log_b = Arc::clone(&log);
+        store
+            .write::<_, StoreError>(|w| {
+                w.on_rollback(move || log_a.lock().unwrap().push("outer"));
+                w.scope::<_, StoreError>(|w| {
+                    w.on_rollback(move || log_b.lock().unwrap().push("inner"));
+                    Ok(())
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn root_rollback_and_nested_scope_rollback_run_lifo() {
+        let (_dir, store) = open_store();
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let res = store.write::<(), StoreError>(|w| {
+            let l1 = Arc::clone(&log);
+            w.on_rollback(move || l1.lock().unwrap().push("outer_1"));
+
+            let inner_err = w.scope::<(), StoreError>(|w| {
+                let l2 = Arc::clone(&log);
+                let l3 = Arc::clone(&log);
+                w.on_rollback(move || l2.lock().unwrap().push("rolled_inner_1"));
+                w.on_rollback(move || l3.lock().unwrap().push("rolled_inner_2"));
+                Err(StoreError::Hook("inner fail".into()))
+            });
+            assert!(inner_err.is_err());
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec!["rolled_inner_2", "rolled_inner_1"]
+            );
+
+            w.scope::<(), StoreError>(|w| {
+                let l4 = Arc::clone(&log);
+                w.on_rollback(move || l4.lock().unwrap().push("released_inner"));
+                Ok(())
+            })?;
+            let l5 = Arc::clone(&log);
+            w.on_rollback(move || l5.lock().unwrap().push("outer_2"));
+            Err(StoreError::Hook("outer fail".into()))
+        });
+        assert!(res.is_err());
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "rolled_inner_2",
+                "rolled_inner_1",
+                "outer_2",
+                "released_inner",
+                "outer_1",
+            ]
+        );
+    }
+
+    #[test]
+    fn panic_inside_write_runs_on_rollback_lifo() {
+        let (_dir, store) = open_store();
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let l1 = Arc::clone(&log);
+        let l2 = Arc::clone(&log);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = store.write::<(), StoreError>(|w| {
+                w.on_rollback(move || l1.lock().unwrap().push("first"));
+                w.scope::<(), StoreError>(|w| {
+                    w.on_rollback(move || l2.lock().unwrap().push("second"));
+                    panic!("boom inside savepoint");
+                })
+            });
+        }));
+        assert!(caught.is_err());
+        assert_eq!(*log.lock().unwrap(), vec!["second", "first"]);
     }
 }

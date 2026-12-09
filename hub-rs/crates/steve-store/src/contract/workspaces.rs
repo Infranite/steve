@@ -41,7 +41,8 @@ impl<C: Read> Members<'_, C> {
                 .from("workspace_members")
                 .and_where(Expr::col("workspace_id").eq(ws))
                 .and_where(Expr::col("role").eq(WORKSPACE_OWNER_ROLE))
-                .order_by("created", Order::Asc),
+                .order_by("created", Order::Asc)
+                .order_by("user_id", Order::Asc),
             |row| row.get(0),
         )
     }
@@ -70,6 +71,7 @@ impl<C: Read> Members<'_, C> {
                 .and_where(Expr::col("workspace_id").eq(ws))
                 .and_where(Expr::col("role").eq(WORKSPACE_OWNER_ROLE))
                 .order_by("created", Order::Asc)
+                .order_by("user_id", Order::Asc)
                 .limit(1),
             |row| row.get(0),
         )

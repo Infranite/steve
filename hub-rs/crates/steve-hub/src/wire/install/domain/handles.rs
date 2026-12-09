@@ -20,7 +20,7 @@ install! { install(reg, cx) [calendar, channels, flow, gh, gh_sink, mail, mail_e
     };
 }}
 
-install! { finish(reg, _cx) [caps, flow, jobs, kb, library, lifecycle, modules, plugins, root_routes, routes, seams, tools] => [] {
+install! { finish(reg, _cx) [caps, flow, jobs, kb, library, lifecycle, modules, plugins, ports, root_routes, routes, seams, tools] => [] {
     reg.built = Some(Built {
         plugins,
         modules,
@@ -34,5 +34,6 @@ install! { finish(reg, _cx) [caps, flow, jobs, kb, library, lifecycle, modules, 
         lifecycle,
         caps,
         library,
+        ports,
     });
 }}

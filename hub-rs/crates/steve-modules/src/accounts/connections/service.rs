@@ -714,6 +714,10 @@ impl Connections {
     pub fn provider_ids(&self) -> Vec<String> {
         self.0.providers.keys().cloned().collect()
     }
+    /// Names of all wired [`PartyHooks`] invoked on contact merge/split/delete.
+    pub fn party_hook_names(&self) -> Vec<&str> {
+        self.0.party_hooks.iter().map(|h| h.name()).collect()
+    }
     fn provider_or_404(&self, id: &str) -> VaultResult<Arc<dyn ConnectionProvider>> {
         self.provider(id)
             .ok_or_else(|| ApiError::not_found("接入方式").into())

@@ -1372,10 +1372,15 @@ async fn accounts_follow_a_merge_and_come_back_on_split() {
         .write(|tx| {
             hooks.on_merge(
                 tx,
-                WS,
-                &got.party_id,
-                &a.sarah,
-                contacts::MergeOrigin::Confirmed,
+                &steve_modules::contacts::MergeContext {
+                    ws: WS,
+                    merge_id: "mg_test",
+                    from: &got.party_id,
+                    into: &a.sarah,
+                    actor: ME,
+                    origin: contacts::MergeOrigin::Confirmed,
+                    now: 1,
+                },
             )
         })
         .unwrap();
@@ -1416,7 +1421,20 @@ async fn accounts_follow_a_merge_and_come_back_on_split() {
     .await;
     fixtures::merge_marker(t.store(), &got.party_id, None).unwrap();
     t.store()
-        .write(|tx| hooks.on_split(tx, WS, &got.party_id, &a.sarah, &moved))
+        .write(|tx| {
+            hooks.on_split(
+                tx,
+                &steve_modules::contacts::SplitContext {
+                    ws: WS,
+                    merge_id: "mg_test",
+                    from: &got.party_id,
+                    into: &a.sarah,
+                    actor: ME,
+                    now: 2,
+                },
+                &moved,
+            )
+        })
         .unwrap();
     let back = ok(
         &r,
@@ -1449,7 +1467,20 @@ async fn accounts_follow_a_merge_and_come_back_on_split() {
     assert_eq!(on_tom[0]["id"], json!(id(&extra)));
     // an empty or foreign `moved` does nothing
     t.store()
-        .write(|tx| hooks.on_split(tx, WS, &got.party_id, &a.sarah, &Value::Null))
+        .write(|tx| {
+            hooks.on_split(
+                tx,
+                &steve_modules::contacts::SplitContext {
+                    ws: WS,
+                    merge_id: "mg_test",
+                    from: &got.party_id,
+                    into: &a.sarah,
+                    actor: ME,
+                    now: 3,
+                },
+                &Value::Null,
+            )
+        })
         .unwrap();
 }
 
@@ -2550,10 +2581,15 @@ async fn account_config_events_follow_explicit_mutations_not_background_enrichme
         .write(|tx| {
             AccountHooks.on_merge(
                 tx,
-                WS,
-                &party_b,
-                &known.party_id,
-                contacts::MergeOrigin::Confirmed,
+                &contacts::MergeContext {
+                    ws: WS,
+                    merge_id: "mg_cfg",
+                    from: &party_b,
+                    into: &known.party_id,
+                    actor: ME,
+                    origin: contacts::MergeOrigin::Confirmed,
+                    now: 1,
+                },
             )
         })
         .unwrap();
@@ -2566,7 +2602,20 @@ async fn account_config_events_follow_explicit_mutations_not_background_enrichme
     );
 
     t.store()
-        .write(|tx| AccountHooks.on_split(tx, WS, &party_b, &known.party_id, &moved))
+        .write(|tx| {
+            AccountHooks.on_split(
+                tx,
+                &contacts::SplitContext {
+                    ws: WS,
+                    merge_id: "mg_cfg",
+                    from: &party_b,
+                    into: &known.party_id,
+                    actor: ME,
+                    now: 2,
+                },
+                &moved,
+            )
+        })
         .unwrap();
     let split_evs = t.take_events();
     assert_eq!(

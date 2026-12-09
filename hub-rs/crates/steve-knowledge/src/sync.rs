@@ -249,6 +249,9 @@ pub fn sweep(m: &Modules) -> Result<usize> {
         if let Err(e) = crate::memory_file::migrate_rules_and_preferences_for_ws(m, ws, now) {
             tracing::warn!(ws = %ws, "kb.sweep: rules/preferences split migration failed: {e}");
         }
+        if let Err(e) = crate::party_memory::reconcile_workspace_party_memories(m, ws, now) {
+            tracing::warn!(ws = %ws, "kb.sweep: party memory reconciliation failed: {e}");
+        }
     }
     let (n, total_pending) = m.store.write(|tx| {
         let mut n = 0usize;

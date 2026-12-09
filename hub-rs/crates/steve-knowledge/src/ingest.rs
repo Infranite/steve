@@ -533,27 +533,32 @@ pub fn resolve_subject(
     } else {
         None
     };
-    let Some(first) = about.first() else {
-        return Ok(("me".into(), "me".into(), "Personal Context".into()));
-    };
-    let resolved = if first.kind == "party" {
-        ObjRef::new(
+    let resolved = match about.first() {
+        Some(first) if first.kind == "party" => ObjRef::new(
             "party",
             &crate::subjects::canonical_party_id(c, ws, &first.id)?,
-        )
-    } else {
-        first.clone()
+        ),
+        Some(first) => first.clone(),
+        None => return Ok(("me".into(), "me".into(), "Personal Context".into())),
     };
+    resolve_subject_with_me(c, me_party.as_deref(), &resolved)
+}
+
+fn resolve_subject_with_me(
+    c: &mut impl Read,
+    me_party: Option<&str>,
+    resolved: &ObjRef,
+) -> ApiResult<(String, String, String)> {
     if (resolved.kind == "me" && resolved.id == "me")
-        || (resolved.kind == "party" && me_party.as_deref() == Some(resolved.id.as_str()))
+        || (resolved.kind == "party" && me_party == Some(resolved.id.as_str()))
     {
         return Ok(("me".into(), "me".into(), "Personal Context".into()));
     }
     let name = References(c)
-        .name(&resolved)?
+        .name(resolved)?
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| resolved.id.clone());
-    Ok((resolved.kind, resolved.id, name))
+    Ok((resolved.kind.clone(), resolved.id.clone(), name))
 }
 
 // ---------------------------------------------------------------- Unified MCP Tool Entry Points
@@ -873,10 +878,11 @@ pub fn ingest_digest_memory_in(
             break;
         }
     }
-    let about: Vec<ObjRef> = target_party
-        .map(|id| vec![ObjRef::new("party", &id)])
-        .unwrap_or_default();
-    let (subject_type, subject_id, subject_name) = resolve_subject(tx, ws, user, &about)?;
+    let resolved_ref = target_party
+        .map(|id| ObjRef::new("party", &id))
+        .unwrap_or_else(|| ObjRef::new("me", "me"));
+    let (subject_type, subject_id, subject_name) =
+        resolve_subject_with_me(tx, me_party.as_deref(), &resolved_ref)?;
     let is_explicit =
         source_tier == SourceTrustTier::Tier1Owner && origin_class == OriginClass::OwnerExplicit;
     let item = IngestItem {
