@@ -815,6 +815,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Recomputations of daily digest parent summary progress. Label: trigger (batch_started, batch_lease, batch_closed, packet_finish, packet_failed, chunk).",
     ),
     MetricSpec::counter(
+        "steve_disk_backfill_freed_bytes_total",
+        Bytes,
+        "Bytes of closed-item build artifacts freed by the one-time closed-artifacts backfill maintenance pass.",
+    ),
+    MetricSpec::counter(
         "steve_dispatch_invalid_choice_total",
         Count,
         "Bot choices proposed by Steve that failed hard validation. Labels: source (offer, job), reason.",
@@ -1159,6 +1164,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_hub_node_maintenance_log_reads_total",
         Count,
         "Owner reads of the merged Node maintenance log. Label: outcome (ok, forbidden, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_hub_node_ops_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of direct Node-channel coordinator and HTTP operations. Label: op.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_ops_total",
+        Count,
+        "Direct Node-channel coordinator and HTTP operations by op and outcome. Labels: op, outcome.",
     ),
     MetricSpec::counter(
         "steve_hub_node_policy_requests_total",
@@ -1510,7 +1526,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_no_executor_decisions_settled_total",
         Count,
-        "Workspace-scoped no-executor decision cards settled. Label: choice (assign_bot, confirm_proposal, retry_dispatch, later, dismiss, supersede).",
+        "Workspace-scoped no-executor decision cards settled. Label: choice (assign_bot, join_bot, confirm_proposal, retry_dispatch, later, dismiss, supersede).",
     ),
     MetricSpec::gauge(
         "steve_node_adapter_cpu_seconds",
@@ -1556,6 +1572,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::unitless_gauge(
         "steve_node_cpu_load_ratio",
         "One-minute machine load per logical CPU. Label: node.",
+    ),
+    MetricSpec::counter(
+        "steve_node_disk_cache_requests_total",
+        Count,
+        "Incremental Node disk size cache lookups. Label: result (hit, miss).",
+    ),
+    MetricSpec::histogram(
+        "steve_node_disk_inspect_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of a Node workspace disk inspection pass. Label: mode (full, branch, presence).",
+    ),
+    MetricSpec::counter(
+        "steve_node_disk_reclaim_bytes_total",
+        Bytes,
+        "Bytes of rebuildable build artifacts and trash reclaimed by the Node.",
     ),
     MetricSpec::gauge(
         "steve_node_disk_written_bytes",
@@ -2252,6 +2284,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         Buckets::Count,
         "Store connections the snapshot handler took after authorization.",
+    ),
+    MetricSpec::counter(
+        "steve_proposals_action_total",
+        Count,
+        "Owner or workflow actions applied to Proposal Pool entries. Labels: action.",
+    ),
+    MetricSpec::histogram(
+        "steve_proposals_api_seconds",
+        Seconds,
+        Buckets::Default,
+        "Latency of Proposal Pool API handlers. Labels: endpoint, outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_proposals_ingest_total",
+        Count,
+        "Proposals ingested into the Proposal Pool by source and outcome. Labels: source_kind, outcome.",
     ),
     MetricSpec::counter(
         "steve_release_config_mutations_total",

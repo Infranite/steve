@@ -456,6 +456,7 @@ impl Rig {
                 path: root.join("work"),
                 display: "~/work".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 4,

@@ -166,7 +166,7 @@ fn assert_foreign_key_check_clean(conn: &Connection) {
 }
 
 #[test]
-fn migration_196_upgrades_existing_db_and_reopens_cleanly() {
+fn migration_198_upgrades_existing_db_and_reopens_cleanly() {
     let idx = scope_migration_index();
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("upgrade.sqlite3");

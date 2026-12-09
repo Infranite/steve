@@ -14,6 +14,8 @@
   "digest.brief.origin": "第一次用待办时 Steve 开启",
   "digest.brief.overdue": "逾期",
   "digest.brief.pending": "待处理 %{n} 张",
+  "digest.brief.proposals": "提议池 · 要不要现在做",
+  "digest.brief.proposals_synth_hint": "同一项目「%{project}」有 %{n} 条到期提议，可打开提议池勾选合成一个事项。",
   "digest.brief.quiet": "今天没有安排。",
   "digest.brief.run_feed": "只留在信息流：通知没有设为立即发送",
   "digest.brief.run_late": "过了 12:00，只留在信息流",

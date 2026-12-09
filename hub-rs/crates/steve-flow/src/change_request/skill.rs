@@ -171,6 +171,7 @@ mod tests {
                     default_branch: None,
                     review_skill_id: Some("sk_proj".into()),
                     pre_merge_checks: Vec::new(),
+                    ..Default::default()
                 },
             )
             .unwrap();

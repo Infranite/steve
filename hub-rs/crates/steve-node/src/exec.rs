@@ -59,6 +59,8 @@ pub(crate) struct Run {
     /// push from its throwaway repository) or an explicitly approved unsandboxed release step
     /// does not.
     pub confined: bool,
+    /// When true, enforce fail-closed read-only confinement with an ephemeral `TMPDIR`.
+    pub readonly: bool,
     /// How the child's base environment is constructed before layering `env` and `secret_env`.
     pub env_mode: steve_node_api::ExecEnvMode,
     /// What it may read although the sandbox hides it: its secret files' directory.
@@ -91,7 +93,7 @@ pub(crate) fn run(inner: &Arc<crate::Inner>, op: &OperationId, r: &Run) -> Resul
     if inner.closed.load(Ordering::SeqCst) {
         return Err("node shutting down".into());
     }
-    let mut child = spawn_command(inner, r)?;
+    let (mut child, _readonly_scratch) = spawn_command(inner, r)?;
     let pid = child.id() as i64;
     let started = procs::start_time(pid);
     if let Err(e) = inner
@@ -183,7 +185,10 @@ pub(crate) fn run(inner: &Arc<crate::Inner>, op: &OperationId, r: &Run) -> Resul
 }
 
 /// Build and spawn the gated command; its journal identity is still recorded before go.
-fn spawn_command(inner: &Arc<crate::Inner>, r: &Run) -> Result<Child, String> {
+fn spawn_command(
+    inner: &Arc<crate::Inner>,
+    r: &Run,
+) -> Result<(Child, Option<tempfile::TempDir>), String> {
     // `read` takes the go line a byte at a time, so a secret written after it is the command's stdin
     let wrapper = if r.stdin.is_some() {
         "IFS= read -r go || exit 125; exec /bin/sh -c \"$1\""
@@ -194,7 +199,32 @@ fn spawn_command(inner: &Arc<crate::Inner>, r: &Run) -> Result<Child, String> {
         .into_iter()
         .map(Into::into)
         .collect();
-    let (program, args) = if r.confined {
+    let (scratch, readonly_tmp) = if r.readonly {
+        if !inner.confine.has_readonly_backend() {
+            return Err("read-only exec sandbox unavailable on this host".into());
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("steve-exec-ro-")
+            .tempdir()
+            .map_err(|e| e.to_string())?;
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        let canon = std::fs::canonicalize(&tmp).unwrap_or(tmp);
+        (Some(dir), Some(canon))
+    } else {
+        (None, None)
+    };
+    let (program, args) = if r.readonly {
+        let tmp = readonly_tmp.as_deref().expect("readonly temp dir");
+        inner.confine.wrap_readonly_exec(
+            "/bin/sh".into(),
+            args,
+            &r.readable,
+            tmp,
+            Some(&r.dir),
+            &inner.cfg.acp.user_home,
+        )?
+    } else if r.confined {
         inner
             .confine
             .wrap_in("/bin/sh".into(), args, &r.readable, &[], Some(&r.dir))
@@ -220,7 +250,7 @@ fn spawn_command(inner: &Arc<crate::Inner>, r: &Run) -> Result<Child, String> {
         }
         steve_node_api::ExecEnvMode::Inherit => {
             // level 2 of the sandbox: a fresh login environment, then the command's own
-            if r.confined
+            if (r.confined || r.readonly)
                 && let Some(fresh) = inner.confine.fresh_env()
             {
                 cmd.env_clear();
@@ -237,6 +267,9 @@ fn spawn_command(inner: &Arc<crate::Inner>, r: &Run) -> Result<Child, String> {
     for (k, v) in &r.env {
         cmd.env(k, v);
     }
+    if let Some(tmp) = readonly_tmp {
+        cmd.env("TMPDIR", tmp);
+    }
     for (k, v) in &r.secret_env {
         use std::os::unix::ffi::OsStrExt;
         cmd.env(k, std::ffi::OsStr::from_bytes(v));
@@ -247,7 +280,7 @@ fn spawn_command(inner: &Arc<crate::Inner>, r: &Run) -> Result<Child, String> {
     let spawned = cmd.spawn().map_err(|e| e.to_string());
     // the builder holds copies of the environment's values: gone as soon as the child runs
     drop(cmd);
-    spawned
+    spawned.map(|child| (child, scratch))
 }
 
 /// Waits (bounded) for the group to be gone, and drops its record once it is.

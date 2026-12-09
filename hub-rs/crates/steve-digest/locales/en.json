@@ -14,6 +14,8 @@
   "digest.brief.origin": "Turned on by Steve when you first used todos",
   "digest.brief.overdue": "Overdue",
   "digest.brief.pending": "Pending cards: %{n}",
+  "digest.brief.proposals": "Proposal Pool · Ready for review",
+  "digest.brief.proposals_synth_hint": "%{n} proposals in \"%{project}\" are due; you can select and synthesize them into one item.",
   "digest.brief.quiet": "Nothing planned today.",
   "digest.brief.run_feed": "Kept in the Feed only: notifications are not set to send right away",
   "digest.brief.run_late": "Past 12:00; kept in the Feed only",

@@ -57,6 +57,7 @@ pub mod people;
 pub mod placement;
 pub mod profile;
 pub mod projects;
+pub mod proposals;
 pub mod raw;
 pub mod routes;
 pub mod settings;
@@ -115,12 +116,14 @@ pub use stream::StreamControl;
 pub use view::{
     ById, CiFailedCheck, CiFailureCategory, CiFailureIdentity, CiFailureProposalData,
     CiFailureTarget, CiSuggestedAction, CloseKind, ClosedBy, DecisionPrompt, DecisionStatus,
-    DecisionTier, DecisionView, FoldReason, GH_CI_RERUN, ItemOutcome, ItemParent, ItemPhase,
-    ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView, ItemWait, MessageView, Op,
-    OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag,
-    PullRequestBaseSource, ReleaseOutcome, ReleaseTargetKind, Said, SessionLiveVitals, SessionView,
-    SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
+    DecisionTier, DecisionView, DiskReclaimCandidate, FoldReason, GH_CI_RERUN, ItemOutcome,
+    ItemParent, ItemPhase, ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView,
+    ItemWait, MessageView, Op, OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp,
+    PatchTag, PullRequestBaseSource, ReleaseOutcome, ReleaseTargetKind, Said, SessionLiveVitals,
+    SessionView, SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
 };
+/// Subject type for owner-actionable low-disk reclaim decision cards in Inbox ("需要处理").
+pub const DISK_LOW: &str = "disk_low";
 pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction};
 
 #[cfg(test)]
@@ -187,7 +190,8 @@ pub use conversation_scope::{
 };
 pub use devices::{
     AdminNodeAction, AdminNodeLifecycle, AdminNodeOwnerKind, AdminNodePauseReason, AdminNodeView,
-    AdminNodesResponse, DevicesEvent, NodeReason, SessionOpenReason,
+    AdminNodesResponse, DevicesEvent, NODE_ACTION_SUBJECT, NodeReason, RootCategory,
+    SessionOpenReason, VolumeLocation, VolumeVitals,
 };
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
 pub use goals::{
@@ -211,6 +215,7 @@ pub use people::{
     TimezoneSource, UserTimezone,
 };
 pub use profile::*;
+pub use proposals::*;
 pub use stats::StatsEvent;
 pub use thread_routing::{
     ItemRelation, ItemRelationDirection, ItemRelationInput, ItemRelationKind, MAX_ITEM_RELATIONS,

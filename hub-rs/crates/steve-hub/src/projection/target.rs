@@ -49,6 +49,7 @@ pub(super) fn target(e: &DomainEvent) -> Dirty<'_> {
             WorkEvent::WorkflowRun { item_id, ws, .. } => {
                 Dirty::One(ws.as_str(), ViewKind::Item, item_id.as_str())
             }
+            WorkEvent::Proposal { .. } => Dirty::None,
         },
         DomainEvent::Config(e) => match e {
             ConfigEvent::Workspace { ws, .. } => Dirty::Chats(ws.as_str()),

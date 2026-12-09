@@ -32,10 +32,11 @@ const EXPECTED_ADMIN_ORDER = [
   "look",
   "myconn",
   "mydevices",
-  /* workspace (10) */
+  /* workspace (11) */
   "workspace",
   "permissions",
   "items",
+  "proposals",
   "tags",
   "models",
   "connections",
@@ -54,31 +55,31 @@ const EXPECTED_ADMIN_ORDER = [
 
 const ADMIN_ONLY_IDS = ["audit", "devices", "health", "plugins", "storage"]
 
-test("settings catalog defines exact 3 body groups + end footer and 21 unique categories in design order", () => {
+test("settings catalog defines exact 3 body groups + end footer and 22 unique categories in design order", () => {
   assert.deepEqual([...SETTINGS_GROUPS], ["mine", "workspace", "hub", "end"])
   assert.deepEqual([...SETTINGS_BODY_GROUPS], ["mine", "workspace", "hub"])
   const ids = SETTINGS_CATEGORIES.map((c) => c.id)
-  assert.equal(ids.length, 21)
-  assert.equal(new Set(ids).size, 21)
+  assert.equal(ids.length, 22)
+  assert.equal(new Set(ids).size, 22)
   assert.deepEqual(ids, EXPECTED_ADMIN_ORDER)
 })
 
-test("Hub admin sees 21 categories across 4 groups; non-admin sees 16 across 3 groups (no hub group, no audit)", () => {
+test("Hub admin sees 22 categories across 4 groups; non-admin sees 17 across 3 groups (no hub group, no audit)", () => {
   const adminCats = visibleSettingsCategories({ hubAdmin: true })
-  assert.equal(adminCats.length, 21)
+  assert.equal(adminCats.length, 22)
   const adminGroups = visibleSettingsGroups({ hubAdmin: true })
   assert.deepEqual(
     adminGroups.map((g) => [g.id, g.items.length]),
     [
       ["mine", 6],
-      ["workspace", 10],
+      ["workspace", 11],
       ["hub", 4],
       ["end", 1],
     ],
   )
 
   const memberCats = visibleSettingsCategories({ hubAdmin: false })
-  assert.equal(memberCats.length, 16)
+  assert.equal(memberCats.length, 17)
   for (const id of ADMIN_ONLY_IDS) {
     assert.equal(memberCats.some((c) => c.id === id), false, `non-admin must not see ${id}`)
   }
@@ -87,7 +88,7 @@ test("Hub admin sees 21 categories across 4 groups; non-admin sees 16 across 3 g
     memberGroups.map((g) => [g.id, g.items.length]),
     [
       ["mine", 6],
-      ["workspace", 9],
+      ["workspace", 10],
       ["end", 1],
     ],
   )

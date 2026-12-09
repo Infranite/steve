@@ -212,9 +212,31 @@ impl Default for NodeLoadSnapshot {
     }
 }
 
+/// Live link, execution policy, and harness readiness snapshot for a non-local remote Node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteNodeSnapshot {
+    pub id: String,
+    pub name: String,
+    pub online: bool,
+    pub paused: bool,
+    pub upgrade_only: bool,
+    pub offline_reason: Option<steve_types::devices::NodeOfflineReason>,
+    pub transport: Option<String>,
+    pub rtt_ms: Option<i64>,
+    pub exec_allowed: Option<bool>,
+    pub confinement: Option<steve_node_api::ConfinementStatus>,
+    pub ready_harnesses: Vec<String>,
+    pub unavailable_harnesses: Vec<String>,
+}
+
 /// Where sessions run (the Hub routes them to their Nodes): per-session harnesses, the prompt
 /// queue, permissions, and the release hold.
 pub trait AgentRuntime: Send + Sync {
+    /// Inspect non-local remote Nodes visible in `workspace` via the Node channel.
+    fn inspect_remote_nodes(&self, _workspace: &str) -> Result<Vec<RemoteNodeSnapshot>> {
+        Ok(vec![])
+    }
+
     /// Assess one authorized binding against the current Node and its capability report.
     fn assess_placement_node(
         &self,

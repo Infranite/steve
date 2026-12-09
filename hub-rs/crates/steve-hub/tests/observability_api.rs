@@ -306,6 +306,7 @@ async fn stats_node_session_vitals_and_session_views_contract() {
         mem_total: Some(16 << 30),
         mem_available: Some(8 << 30),
         roots: vec![],
+        volumes: vec![],
         sessions: 1,
         adapter_disk_written_bytes: adapter_written,
         session_vitals: vec![SessionVitals {

@@ -27,6 +27,7 @@ export type SettingsCatId =
   | "workspace"
   | "permissions"
   | "items"
+  | "proposals"
   | "tags"
   | "models"
   | "connections"
@@ -69,6 +70,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategorySpec[] = Object.freez
   { id: "workspace", group: "workspace" },
   { id: "permissions", group: "workspace" },
   { id: "items", group: "workspace" },
+  { id: "proposals", group: "workspace" },
   { id: "tags", group: "workspace" },
   { id: "models", group: "workspace", wide: true },
   { id: "connections", group: "workspace", wide: true },

@@ -88,7 +88,7 @@ try {
     releaseSlowImage = resolve
   })
 
-  await page.route("**/api/**", async (route) => {
+  await page.route((u) => u.pathname.startsWith("/api/"), async (route) => {
     const u = new URL(route.request().url())
     if (u.pathname === "/api/files/md_loaded" || u.pathname === "/api/files/md_badge" || u.pathname === "/api/file-deliveries/del_img/content") {
       return route.fulfill({ status: 200, contentType: "image/png", body: PNG_1X1 })

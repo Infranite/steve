@@ -1090,6 +1090,36 @@ fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
             "001.sql must reject invalid workspace_key {bad_wk:?}"
         );
     }
+
+    // Verify Postgres 001.sql `projects` includes `build_artifact_paths` defaulting to '[]'.
+    check_conn
+        .execute(
+            "INSERT INTO projects (id, workspace_id) VALUES ('prj_default', 'w')",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    let default_paths: String = check_conn
+        .query_row(
+            "SELECT build_artifact_paths FROM projects WHERE id = 'prj_default'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    assert_eq!(default_paths, "[]");
+    check_conn
+        .execute(
+            "INSERT INTO projects (id, workspace_id, build_artifact_paths) VALUES ('prj_custom', 'w', '[\"dist\",\"out\"]')",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    let custom_paths: String = check_conn
+        .query_row(
+            "SELECT build_artifact_paths FROM projects WHERE id = 'prj_custom'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    assert_eq!(custom_paths, "[\"dist\",\"out\"]");
     Ok(())
 }
 
@@ -1494,6 +1524,262 @@ fn goals_round_trip(f: &mut Fixture) -> Result<()> {
         );
         Ok(())
     })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated PostgreSQL server"]
+fn postgres_contract_proposals() -> Result<()> {
+    use steve_types::{
+        CreateProposalFilterRuleRequest, CreateProposalRequest, ProjectId, ProposalAuditAction,
+        ProposalExternalProvider, ProposalExternalRemoteState, ProposalExternalSyncStatus,
+        ProposalFilterRuleKind, ProposalIngestOutcome, ProposalSourceKind, ProposalStatus,
+        ProposalWakeKind, ProposalWeeklyCapMode, UpdateProposalRequest,
+        UpdateProposalSettingsRequest,
+    };
+    let url = std::env::var("STEVE_TEST_POSTGRES_URL").expect("isolated PostgreSQL URL");
+    let mut f = Fixture::open(&url)?;
+    migrate(&mut f.pg)?;
+    f.write(|w| {
+        w.db().batch(
+            "INSERT INTO workspaces (id, name, created) VALUES ('default','Default',0);
+             INSERT INTO projects (id, workspace_id, name, kind, path, archived, device_id)
+             VALUES ('proj-pg', 'default', 'PG Project', 'general', '/tmp/pg', 0, 'hub');
+             INSERT INTO items (id, workspace_id, bot_id, title)
+             VALUES ('ST-PG', 'default', 'bot-1', 'PG parent');
+             INSERT INTO chan_messages (id, workspace_id, space_id, direction, sender_party_id, status, created)
+             VALUES ('cm-pg-1', 'default', 'sp-pg', 'in', 'pty-pg', 'received', 1);",
+        )
+    })?;
+    let mk = |title: &str, project: Option<&str>, is_auto: bool| CreateProposalRequest {
+        title: title.into(),
+        source_kind: ProposalSourceKind::Manual,
+        source_quote: "quote".into(),
+        source_link: "#/".into(),
+        source_thread_key: None,
+        source_external_ref: None,
+        project_id: project.map(ProjectId::from),
+        project_assign_mode: None,
+        tags: vec!["pg".into()],
+        suggested_tag: None,
+        proposer_party_id: None,
+        proposer_name: "Alice".into(),
+        beneficiary_party_id: None,
+        beneficiary_name: String::new(),
+        owner_party_id: None,
+        owner_name: "Steve".into(),
+        conclusion: String::new(),
+        known_context: String::new(),
+        options: Vec::new(),
+        recommendation: String::new(),
+        why_parked: "later".into(),
+        capability_kind: None,
+        capability_hint: String::new(),
+        capability_connect_target: None,
+        wake_kind: Some(ProposalWakeKind::None),
+        wake_at: None,
+        wake_lead_ms: None,
+        wake_condition_label: String::new(),
+        wake_target_ref: None,
+        link_reason: String::new(),
+        related_item_id: None,
+        related_proposal_id: None,
+        origin_offer_message_id: None,
+        origin_offer_id: None,
+        is_auto,
+        is_maintenance: false,
+        maintenance_reason: String::new(),
+    };
+    let now = 10_000_000_i64;
+    let res = f.write(|w| {
+        crate::proposals::ingest_proposal(
+            w,
+            "default",
+            "owner",
+            &mk("PG proposal check", Some("proj-pg"), false),
+            now,
+        )
+    })?;
+    assert_eq!(res.outcome, ProposalIngestOutcome::CreatedResting);
+    assert_eq!(res.audit.action, ProposalAuditAction::Recorded);
+    let pid = res.proposal.unwrap().id;
+    let list = f.read(|r| crate::proposals::list_proposals(r, "default", now))?;
+    assert_eq!(list.resting.len(), 1);
+    assert_eq!(list.weekly_auto_used, 0);
+
+    let cleared = f.write(|w| {
+        crate::proposals::update_proposal(
+            w,
+            "default",
+            pid.as_str(),
+            &UpdateProposalRequest {
+                project_id: Some(None),
+                wake_at: Some(None),
+                wake_condition_label: Some(None),
+                ..Default::default()
+            },
+            now + 1,
+        )
+    })?;
+    assert!(cleared.project_id.is_none());
+
+    let assigned = f.write(|w| {
+        crate::proposals::batch_assign_project(
+            w,
+            "default",
+            std::slice::from_ref(&pid),
+            "proj-pg",
+            now + 2,
+        )
+    })?;
+    assert_eq!(assigned, 1);
+
+    let p2 = f
+        .write(|w| {
+            crate::proposals::ingest_proposal(
+                w,
+                "default",
+                "owner",
+                &mk("PG merge source", Some("proj-pg"), true),
+                now + 3,
+            )
+        })?
+        .proposal
+        .unwrap()
+        .id;
+    let p3 = f
+        .write(|w| {
+            crate::proposals::ingest_proposal(
+                w,
+                "default",
+                "owner",
+                &mk("PG synth sibling", Some("proj-pg"), true),
+                now + 4,
+            )
+        })?
+        .proposal
+        .unwrap()
+        .id;
+    let merged = f.write(|w| {
+        crate::proposals::merge_into(
+            w,
+            "default",
+            "owner",
+            p2.as_str(),
+            pid.as_str(),
+            "dup",
+            now + 5,
+        )
+    })?;
+    assert_eq!(merged.occurrences, 2);
+
+    let synth = f.write(|w| {
+        crate::proposals::mark_started_parent_synthesis(
+            w,
+            "default",
+            "owner",
+            &[pid.clone(), p3.clone()],
+            "ST-PG",
+            now + 6,
+        )
+    })?;
+    assert_eq!(synth.len(), 2);
+    let for_item = f.read(|r| crate::proposals::proposals_for_item(r, "default", "ST-PG"))?;
+    assert!(for_item.is_parent_synthesis);
+    assert_eq!(for_item.active_count, 2);
+
+    let returned = f.write(|w| {
+        crate::proposals::return_from_parent(
+            w,
+            "default",
+            "owner",
+            p3.as_str(),
+            Some("ST-PG"),
+            "defer",
+            now + 7,
+        )
+    })?;
+    assert_eq!(returned.status, ProposalStatus::Resting);
+
+    let (settings, settings_audit) = f.write(|w| {
+        crate::proposals::update_settings(
+            w,
+            "default",
+            "owner",
+            &UpdateProposalSettingsRequest {
+                weekly_cap_mode: ProposalWeeklyCapMode::Unlimited,
+                weekly_cap_limit: 35,
+                weekly_digest_enabled: false,
+                auto_archive_days: Some(7),
+                repetition_wake_threshold: None,
+                expected_revision: Some(0),
+            },
+            now + 8,
+        )
+    })?;
+    assert_eq!(settings.weekly_cap_mode, ProposalWeeklyCapMode::Unlimited);
+    f.write(|w| crate::proposals::mark_digest_sent(w, "default", now + 9))?;
+    let after_digest = f.read(|r| crate::proposals::get_settings(r, "default"))?;
+    assert_eq!(after_digest.revision, settings.revision);
+    assert_eq!(after_digest.last_digest_sent_at, Some(now + 9));
+
+    let rule = f.write(|w| {
+        crate::proposals::upsert_filter_rule(
+            w,
+            "default",
+            &CreateProposalFilterRuleRequest {
+                rule_kind: ProposalFilterRuleKind::ExcludeMaintenanceReview,
+                target_value: String::new(),
+                reason: "skip maintenance".into(),
+            },
+            now + 10,
+        )
+    })?;
+    assert_eq!(rule.target_value, "");
+
+    let ext = f.write(|w| {
+        crate::proposals::upsert_external_link(
+            w,
+            "default",
+            pid.as_str(),
+            ProposalExternalProvider::GithubIssue,
+            "acme/app#7",
+            "https://github.com/acme/app/issues/7",
+            ProposalExternalRemoteState::Open,
+            ProposalExternalSyncStatus::Synced,
+            "",
+            now + 11,
+        )
+    })?;
+    assert_eq!(ext.external_id, "acme/app#7");
+
+    let wake_targets =
+        f.read(|r| crate::proposals::chan_message_wake_targets(r, "default", "cm-pg-1"))?;
+    assert!(wake_targets.contains(&"pty-pg".to_owned()));
+    assert!(wake_targets.contains(&"sp-pg".to_owned()));
+
+    let archived =
+        f.write(|w| crate::proposals::auto_archive_stale(w, "default", now + 10 * 86_400_000))?;
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].id, p3);
+
+    let settings_audit_id = settings_audit.unwrap().id;
+    let undone = f.write(|w| {
+        crate::proposals::undo_audit(w, "default", "owner", &settings_audit_id, now + 12)
+    })?;
+    assert!(undone.undone_at.is_some());
+    assert!(matches!(
+        f.write(|w| crate::proposals::undo_audit(
+            w,
+            "default",
+            "owner",
+            &settings_audit_id,
+            now + 13
+        )),
+        Err(crate::StoreError::Conflict(_))
+    ));
+    let after_undo = f.read(|r| crate::proposals::get_settings(r, "default"))?;
+    assert_eq!(after_undo.last_digest_sent_at, Some(now + 9));
     Ok(())
 }
 

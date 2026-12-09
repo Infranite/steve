@@ -6,12 +6,12 @@ import { type ModuleScope, type RItemDetail } from "@/api"
 import { botDispatchApi, type BotTeam, type CandidateNode as Candidate, type DispatchNodeList, type ItemDispatch, type NodeList, type TeamList, type TeamMember } from "@/api/bot-dispatch"
 import { modelsApi } from "@/api/models"
 import { useHubQuery } from "@/data/use-hub-query"
-import type { BotProposal, DispatchNodeSummary, PlacementBlocked, PlacementExplanation, PlacementRejection } from "@/gen"
+import type { BotProposal, DispatchNodeSummary, JoinableBotCandidate, PlacementBlocked, PlacementExplanation, PlacementRejection } from "@/gen"
 import { formatDispatchTimelineEvent, type DispatchTimelineNode, type DispatchTimelineT } from "@/dispatch-timeline"
 import { decisionView } from "@/data/sync"
 import { hubBase } from "@/hub"
 import { useT } from "@/i18n"
-import { botName, refresh, st, type Wait } from "@/store"
+import { botName, decideCards, refresh, st, type Wait } from "@/store"
 import { Badge } from "@/components/affect/badge-clean"
 import { Checkbox } from "@/components/affect/checkbox-clean"
 import { Select, type SelectOption } from "@/components/affect/select-clean"
@@ -362,6 +362,49 @@ export function PlacementWhy({ value, detail = false }: { value: PlacementExplan
   </div>
 }
 
+export function noExecutorWaitForItem(itemId: string, openDecs: ReturnType<typeof import("@/data/sync").openDecisions>, itemWaits: Wait[] = []): Wait | undefined {
+  const own = itemWaits[0]
+  if (own) return own
+  for (const dec of Object.values(openDecs)) {
+    if (dec.subject_type !== "no_executor") continue
+    const dv = decisionView(dec.id)
+    if (!(dv?.question.kind === "key" && dv.question.template.code === "no_executor")) continue
+    if (!dv.question.template.items.some((it) => it.id === itemId)) continue
+    return decideCards([dec])[0]?.w
+  }
+  return undefined
+}
+
+function PermModeField({
+  testId,
+  modes,
+  value,
+  disabled,
+  onChange,
+}: {
+  testId: string
+  modes: string[]
+  value: string
+  disabled: boolean
+  onChange: (v: string) => void
+}) {
+  const t = useT()
+  if (modes.length <= 1) return null
+  return <div className="flex flex-wrap items-center gap-2">
+    <SetSelect
+      testId={testId}
+      label={t("manage:dispatch.noExecutorCard.permLabel")}
+      value={value}
+      disabled={disabled}
+      onChange={onChange}
+      options={modes.map(m => ({
+        v: m,
+        l: m === "plan" ? t("manage:dispatch.noExecutorCard.permPlan") : t("manage:dispatch.noExecutorCard.permAsk"),
+      }))}
+    />
+  </div>
+}
+
 export function NoExecutorDecisionBody({ w, act, busy, head, foot }: {
   w: Wait
   act: (choice: string, text?: string) => Promise<void>
@@ -377,14 +420,26 @@ export function NoExecutorDecisionBody({ w, act, busy, head, foot }: {
   const enabledBots = Object.keys(st.bots).filter(k => st.bots[k].on)
   const [picked, setPicked] = useState(() => enabledBots.find(k => !st.bots[k].main) ?? enabledBots[0] ?? "")
   const effectiveBot = enabledBots.includes(picked) ? picked : (enabledBots[0] ?? "")
+  const joinableBots: JoinableBotCandidate[] = prompt?.joinable_bots ?? []
+  const [pickedJoin, setPickedJoin] = useState(() => joinableBots[0]?.id ?? "")
+  const effectiveJoinBot = joinableBots.some(b => b.id === pickedJoin) ? pickedJoin : (joinableBots[0]?.id ?? "")
   const proposal = prompt?.proposal
+  const supportedModes = proposal?.supported_perm_modes?.length ? proposal.supported_perm_modes : (proposal?.perm_mode ? [proposal.perm_mode] : ["ask"])
+  const defaultPerm = proposal?.perm_mode ?? "ask"
+  const [permMode, setPermMode] = useState(defaultPerm)
+  const effectivePerm = supportedModes.includes(permMode) ? permMode : defaultPerm
+  const targetNodeLabel = prompt?.target_node_name ?? (prompt?.target_node === "local" ? t("manage:dispatch.local") : prompt?.target_node)
+  const proposalNodeLabel = proposal ? (proposal.node_name ?? (proposal.node === "local" ? t("manage:dispatch.local") : proposal.node)) : undefined
+  const showAssignSection = !prompt?.target_node || enabledBots.some(k => !st.bots[k].main)
+  const useCardLabel = !w.prompt
   const retryOpt = cardOptionById(w.card, "retry_dispatch")
   const laterOpt = cardOptionById(w.card, "later")
   return <>
     {head(w.q)}
     <div className="flex flex-col gap-3 px-4 pb-3" data-no-executor-card>
-      {prompt?.team && <div className="flex items-center gap-2 type-footnote text-muted-foreground">
-        <Badge>{prompt.team.name}</Badge>
+      {(prompt?.team || targetNodeLabel) && <div className="flex flex-wrap items-center gap-2 type-footnote text-muted-foreground">
+        {prompt?.team && <Badge>{prompt.team.name}</Badge>}
+        {targetNodeLabel && <Badge data-no-executor-target-node>{t("manage:dispatch.noExecutorCard.targetNode", { node: targetNodeLabel })}</Badge>}
       </div>}
       <StructuredCardBody card={w.card} hideBody />
       {prompt && prompt.items.length > 0 && <div className="flex flex-col gap-1">
@@ -405,7 +460,26 @@ export function NoExecutorDecisionBody({ w, act, busy, head, foot }: {
             </ul>
           : <p className="text-muted-foreground">{reasonLabel(t, prompt.reason)}</p>}
       </div>}
-      <div className="flex flex-col gap-2 border-t pt-3">
+      {joinableBots.length > 0 && w.options.includes("join_bot") && <div className="flex flex-col gap-2 rounded-lg border p-3" data-no-executor-join-section>
+        <div className="type-footnote font-medium text-foreground/80">{t("manage:dispatch.noExecutorCard.joinLabel")}</div>
+        <div className="flex flex-wrap items-center gap-2">
+          <SetSelect
+            testId="no-executor-join-bot"
+            label={t("manage:dispatch.noExecutorCard.pickJoinBot")}
+            value={effectiveJoinBot}
+            disabled={busy}
+            onChange={setPickedJoin}
+            options={joinableBots.map(b => ({
+              v: b.id,
+              l: [b.name, b.harness, b.workspaces?.length ? b.workspaces.join(", ") : undefined].filter(Boolean).join(" · "),
+            }))}
+          />
+          <Button size="sm" disabled={busy || !effectiveJoinBot} data-no-executor-join onClick={() => void act("join_bot", effectiveJoinBot)}>
+            {t("manage:dispatch.noExecutorCard.joinAction")}
+          </Button>
+        </div>
+      </div>}
+      {showAssignSection && <div className="flex flex-col gap-2 border-t pt-3">
         <div className="type-footnote font-medium text-foreground/80">{t("manage:dispatch.noExecutorCard.assignLabel")}</div>
         {enabledBots.length > 0 ? <div className="flex flex-wrap items-center gap-2">
           <SetSelect testId="no-executor-bot" label={t("manage:dispatch.noExecutorCard.pickBot")} value={effectiveBot} disabled={busy} onChange={setPicked}
@@ -414,7 +488,7 @@ export function NoExecutorDecisionBody({ w, act, busy, head, foot }: {
             {t("manage:dispatch.noExecutorCard.assignAction")}
           </Button>
         </div> : <p className="type-footnote text-muted-foreground">{t("manage:dispatch.noExecutorCard.noAvailableBots")}</p>}
-      </div>
+      </div>}
       {proposal && w.options.includes("confirm_proposal") && <div className="flex flex-col gap-2 rounded-lg border p-3" data-no-executor-proposal>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="type-footnote font-medium">{t("manage:dispatch.proposal.title")} · {proposal.name}</span>
@@ -425,17 +499,25 @@ export function NoExecutorDecisionBody({ w, act, busy, head, foot }: {
             specialties: proposal.specialties,
             harness: proposal.harness,
             model: proposal.model,
+            perm_mode: effectivePerm,
           }))}>{t("manage:dispatch.noExecutorCard.proposalAction")}</Button>
         </div>
+        <PermModeField
+          testId="no-executor-proposal-perm"
+          modes={supportedModes}
+          value={effectivePerm}
+          disabled={busy}
+          onChange={setPermMode}
+        />
         <p className="type-footnote text-muted-foreground">
-          {[proposal.role, t("manage:dispatch.proposal.node", { node: proposal.node === "local" ? t("manage:dispatch.local") : proposal.node }), proposal.team && t("manage:dispatch.proposal.team", { team: proposal.team.name })].filter(Boolean).join(" · ")}
+          {[proposal.role, proposalNodeLabel && t("manage:dispatch.proposal.node", { node: proposalNodeLabel }), proposal.team && t("manage:dispatch.proposal.team", { team: proposal.team.name })].filter(Boolean).join(" · ")}
         </p>
       </div>}
       <p className="type-footnote text-muted-foreground">{t("manage:dispatch.noExecutorCard.laterHint")}</p>
     </div>
     {foot(<div className="flex flex-wrap gap-2">
-      {w.options.includes("retry_dispatch") && <Button size="sm" variant="secondary" title={retryOpt?.effect} disabled={busy} data-no-executor-retry onClick={() => void act("retry_dispatch")}>{retryOpt?.label ?? t("manage:dispatch.noExecutorCard.retryDispatch")}</Button>}
-      <Button size="sm" variant="outline" title={laterOpt?.effect} disabled={busy} data-no-executor-later onClick={() => void act("later")}>{laterOpt?.label ?? t("manage:dispatch.noExecutorCard.later")}</Button>
+      {w.options.includes("retry_dispatch") && <Button size="sm" variant="secondary" title={retryOpt?.effect} disabled={busy} data-no-executor-retry onClick={() => void act("retry_dispatch")}>{(useCardLabel && retryOpt?.label) || t("manage:dispatch.noExecutorCard.retryDispatch")}</Button>}
+      <Button size="sm" variant="outline" title={laterOpt?.effect} disabled={busy} data-no-executor-later onClick={() => void act("later")}>{(useCardLabel && laterOpt?.label) || t("manage:dispatch.noExecutorCard.later")}</Button>
     </div>)}
   </>
 }

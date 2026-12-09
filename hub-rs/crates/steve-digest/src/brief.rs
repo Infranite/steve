@@ -255,6 +255,18 @@ pub struct SteveGoalLine {
     pub preview: Option<String>,
 }
 
+/// One Proposal Pool entry surfaced for review in today's morning brief.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalBriefLine {
+    pub id: String,
+    pub code: String,
+    pub title: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+}
+
 /// What a member's brief says, made by rule ([`day_agenda`]). Stored with the brief it was sent as.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agenda {
@@ -282,12 +294,18 @@ pub struct Agenda {
     pub finished: usize,
     /// Their unread personal notifications since [`Agenda::since`] (briefs not counted).
     pub unread: usize,
+    /// Attention-due Proposal Pool entries ("要不要现在做").
+    #[serde(default)]
+    pub proposals: Vec<ProposalBriefLine>,
 }
 
 impl Agenda {
     /// Nothing due and no 待处理: not pushed, the feed says so in one line.
     pub fn is_quiet(&self) -> bool {
-        self.overdue.is_empty() && self.today.is_empty() && self.pending == 0
+        self.overdue.is_empty()
+            && self.today.is_empty()
+            && self.pending == 0
+            && self.proposals.is_empty()
     }
 
     fn ids(&self) -> std::collections::BTreeSet<String> {
@@ -310,6 +328,7 @@ impl Agenda {
                     .iter()
                     .map(|i| format!("item:{}:{}", i.id, i.status)),
             )
+            .chain(self.proposals.iter().map(|p| format!("proposal:{}", p.id)))
             .collect()
     }
 
@@ -369,6 +388,16 @@ pub fn day_agenda(
         })
         .collect();
     a.unread = FeedReads(c).unread_since(ws, user, since, "briefing")?;
+    a.proposals = steve_store::proposals::brief_attention_proposals(c, ws, now, SECTION_MAX)?
+        .into_iter()
+        .map(|p| ProposalBriefLine {
+            id: p.id.as_str().to_owned(),
+            code: p.code,
+            title: crate::cut(p.title.trim(), crate::todo_alarms::LINE_MAX),
+            project_id: p.project_id.map(|id| id.as_str().to_owned()),
+            project_name: p.project_name,
+        })
+        .collect();
     Ok(a)
 }
 
@@ -588,6 +617,7 @@ pub fn render(a: &Agenda) -> String {
         && a.goals.is_empty()
         && a.steve_goals.is_empty()
         && a.stuck.is_empty()
+        && a.proposals.is_empty()
     {
         return out;
     }
@@ -605,6 +635,7 @@ pub fn render(a: &Agenda) -> String {
     render_goals(&mut out, a);
     render_steve_goals(&mut out, a);
     render_items(&mut out, a);
+    render_proposals(&mut out, a);
     let mut tail = Vec::new();
     if a.pending > 0 {
         tail.push(steve_i18n::t!("digest.brief.pending", n = a.pending));
@@ -709,6 +740,40 @@ fn render_items(out: &mut String, a: &Agenda) {
                 "\n{}",
                 steve_i18n::t!("digest.brief.more", n = a.stuck.len() - SECTION_MAX)
             ));
+        }
+    }
+}
+
+fn render_proposals(out: &mut String, a: &Agenda) {
+    if a.proposals.is_empty() {
+        return;
+    }
+    out.push_str(&format!("\n\n{}", steve_i18n::t!("digest.brief.proposals")));
+    let mut project_counts: std::collections::BTreeMap<&str, (usize, &str)> =
+        std::collections::BTreeMap::new();
+    for p in a.proposals.iter().take(SECTION_MAX) {
+        if let Some(proj) = p.project_name.as_deref() {
+            out.push_str(&format!("\n- [{}] {} · {proj}", p.code, p.title));
+        } else {
+            out.push_str(&format!("\n- [{}] {}", p.code, p.title));
+        }
+        if let Some(pid) = p.project_id.as_deref() {
+            let label = p.project_name.as_deref().unwrap_or(pid);
+            let entry = project_counts.entry(pid).or_insert((0, label));
+            entry.0 += 1;
+        }
+    }
+    for (_, (count, label)) in project_counts {
+        if count >= 2 {
+            out.push_str(&format!(
+                "\n{}",
+                steve_i18n::t!(
+                    "digest.brief.proposals_synth_hint",
+                    project = label,
+                    n = count
+                )
+            ));
+            break;
         }
     }
 }

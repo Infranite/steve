@@ -1,8 +1,12 @@
 import { DigestBatchCard, DigestRollupCard } from "@/digest/digest-rollup-card"
 import { SessionPermission } from "@/approval"
-import type { BotPlacementError, RAnnotation } from "@/api"
+import { api, type BotPlacementError, type RAnnotation } from "@/api"
+import { reclaimText } from "@/disk"
+import { fmtBytes } from "@/stats/format"
 import { useTranscript } from "@/data/transcript"
+import { useHubQuery } from "@/data/use-hub-query"
 import { useItemState, useViewKinds } from "@/data/sync"
+import { proposalsApi } from "@/api/proposals"
 import { useItemDetail, useSessionQueue, useShellStore } from "@/store"
 import { getItem, getItems, getSession, isMainBotId, itemDisplayStatus } from "@/store"
 import { isWorkflowChildItem } from "@/items-hierarchy"
@@ -55,12 +59,13 @@ import { ClosedItemCycleComposer, MuseItemStage } from "@/item-workbench/muse-st
 import { recallItemScroll, rememberItemScroll } from "@/item-workbench/scroll-memory"
 import { useDesktopLayout, useItemGit, useItemWorkflow, useWorkbenchState, type ComposerRefAttachment } from "@/item-workbench/state"
 import { WorkflowSubtasks } from "@/item-workbench/workflow-subtasks"
+import { ParentSynthesisPanel } from "@/item-workbench/parent-synthesis-panel"
 import { ItemPeopleProp } from "@/people/item-people"
 import { QueuedComment, queuedComments, queueNote, QueueStrip } from "@/queue"
 import { homeTilde } from "@/lib/path"
 import { NativeIdLine } from "@/resume"
 import { ItemStatsRows } from "@/stats/drill"
-import { ACC, accKey, botName, closedSt, setDesignGate, accOf, active, addDep, archive, defaultHarness, deleteItem, depsOpen, doFork, handoff, hm, importSessions, it, itemThread, link, loadLocalSessions, markDone, newItem, patchItem, reassign, rmDep, runtimeName, saveGoal, setAcc, actOnItem, setTags, setKind, kindOf, kindTags, isKind, DOMAIN_CATS, st, star, startItemCycle, supp, tag, tagCatLabel, tagDesc, tagLabel, threadFollow, tm, toast, type Item, type Out, type Reply } from "@/store"
+import { ACC, accKey, botName, closedSt, setDesignGate, accOf, active, addDep, archive, defaultHarness, deleteItem, depsOpen, doFork, handoff, hm, importSessions, it, itemThread, link, loadItem, loadLocalSessions, markDone, newItem, patchItem, reassign, rmDep, runtimeName, saveGoal, setAcc, actOnItem, setTags, setKind, kindOf, kindTags, isKind, DOMAIN_CATS, st, star, startItemCycle, supp, tag, tagCatLabel, tagDesc, tagLabel, threadFollow, tm, toast, type Item, type Out, type Reply } from "@/store"
 import { BotName, closeSheet, Empty, getTheme, go, Group, ItemNo, KindTag, Meta, openSheet, Page, Pill, Row, SectionLabel, Status, StatusDot, Strip, Tags, Chevron, Panel, Section, Tile } from "@/ui"
 import { disambiguateActors, formatActorName, memberActor, resolveActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
@@ -71,7 +76,7 @@ import { ChoiceCards, dueLabel, ProjectChip, Select } from "@/view-shared"
 import { cn } from "cn"
 import { t as tr, useT } from "@/i18n"
 import { dayHeading, hm as clock, num } from "@/i18n/format"
-import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, CheckIcon, ChevronRightIcon, ChevronsUpDownIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, GitPullRequestIcon, LinkIcon, ListIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MoreHorizontalIcon, PanelRightIcon, PauseIcon, PencilIcon, PlayIcon, PlusIcon, RotateCcwIcon, SettingsIcon, ShieldCheckIcon, SquareTerminalIcon, StarIcon, SunMoonIcon, TrashIcon, XIcon, ZapIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
+import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, CheckIcon, ChevronRightIcon, ChevronsUpDownIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, GitPullRequestIcon, HardDriveIcon, LinkIcon, ListIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MoreHorizontalIcon, PanelRightIcon, PauseIcon, PencilIcon, PlayIcon, PlusIcon, RotateCcwIcon, SettingsIcon, ShieldCheckIcon, SquareTerminalIcon, StarIcon, SunMoonIcon, TrashIcon, XIcon, ZapIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 export { ChoiceCards,ItemRowExport,Select } from "@/view-shared"
 const RelationGraph = lazyView(() => import("@/graph").then((m) => ({ default: m.RelationGraph })))
@@ -558,6 +563,8 @@ export function ItemView({ id }: { id: string }) {
   const [mobileTab, setMobileTab] = useState<MobileItemTab>("live")
   const [mobilePropsOpen, setMobilePropsOpen] = useState(false)
   const [mobilePreview, setMobilePreview] = useState<{ o: Out; focus?: string } | null>(null)
+  const [reclaimingDisk, setReclaimingDisk] = useState(false)
+  useEffect(() => { setReclaimingDisk(false) }, [id])
 
   useEffect(() => {
     cancelScheduledFocus()
@@ -582,6 +589,16 @@ export function ItemView({ id }: { id: string }) {
 
   const wfQuery = useItemWorkflow(i?.id, i?.up, !!i)
   const wfData = wfQuery.data ?? null
+  const itemProposalsQuery = useHubQuery(
+    ["item-proposals", i?.id ?? "none"],
+    (sig) => (i?.id ? proposalsApi.forItem(i.id, sig) : Promise.resolve(null)),
+    { enabled: !!i?.id, events: ["proposal", "item"] },
+  )
+  const itemProposals = itemProposalsQuery.data ?? null
+  const isParentSynthesis =
+    !!itemProposals &&
+    (itemProposals.is_parent_synthesis ||
+      (!!wfData?.run && wfData.run.calls.length > 0 && itemProposals.proposals.length > 0))
 
   const hasActiveWorkflow = wfData?.run?.status === "running" || wfData?.run?.status === "paused"
   const wb = useWorkbenchState({
@@ -1048,6 +1065,40 @@ export function ItemView({ id }: { id: string }) {
         </Meta>
       }
     >
+      {!i.arch && i.phase !== "closed" && i.diskUsage?.exceeds_warn && (
+        <div className="mb-6 flex flex-wrap items-center gap-3 rounded-xl border border-attention/30 bg-attention/10 px-4 py-2.5 type-callout" data-item-disk-warn>
+          <HardDriveIcon className="size-4 shrink-0 text-attention" />
+          <span className="min-w-0 flex-1">
+            {t("views:item.diskWarn", {
+              bytes: fmtBytes(i.diskUsage.bytes),
+              cache: fmtBytes(i.diskUsage.cache_bytes),
+              threshold: fmtBytes(i.diskUsage.warn_bytes),
+            })}
+          </span>
+          {i.diskUsage.cache_bytes > 0 && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={reclaimingDisk}
+              data-item-disk-reclaim
+              onClick={async () => {
+                setReclaimingDisk(true)
+                try {
+                  const res = await api.reclaimItemArtifacts(i.id)
+                  toast(reclaimText(res))
+                  await loadItem(i.id, true)
+                } catch (e) {
+                  toast((e as Error).message)
+                } finally {
+                  setReclaimingDisk(false)
+                }
+              }}
+            >
+              {reclaimingDisk ? t("views:item.reclaimingArtifacts") : t("views:item.reclaimArtifacts")}
+            </Button>
+          )}
+        </div>
+      )}
       {i.arch && <div className="mb-6 flex items-center gap-3 rounded-xl bg-muted/60 px-4 py-2.5 type-callout" data-arch-banner><ArchiveIcon className="size-4 text-muted-foreground" /><span className="flex-1">{t("views:item.archived")}</span><Button size="sm" variant="ghost" onClick={() => archive([i.id], false)}>{t("views:item.restore")}</Button></div>}
 
       {/* a phone's way to what the desktop rail and workbench hold: one row of words, the open one underlined, and the
@@ -1108,12 +1159,22 @@ export function ItemView({ id }: { id: string }) {
             hoverDone={hoverDone}
             phone={!desktop}
           />
-          {wfData?.run && wfData.run.calls.length > 0 && (
-            <WorkflowSubtasks
-              run={wfData.run}
-              hideReviewGate={desktop && wb.workbenchOpen && wb.activeTab === "workflow"}
+          {i && isParentSynthesis && itemProposals ? (
+            <ParentSynthesisPanel
+              item={i}
+              itemProposals={itemProposals}
+              run={wfData?.run ?? null}
+              onReloadProposals={itemProposalsQuery.reload}
               onOpenWorkflow={() => (desktop ? wb.focusPinnedTab("workflow") : setMobileTab("workflow"))}
             />
+          ) : (
+            wfData?.run && wfData.run.calls.length > 0 && (
+              <WorkflowSubtasks
+                run={wfData.run}
+                hideReviewGate={desktop && wb.workbenchOpen && wb.activeTab === "workflow"}
+                onOpenWorkflow={() => (desktop ? wb.focusPinnedTab("workflow") : setMobileTab("workflow"))}
+              />
+            )
           )}
           <section className="flex flex-col gap-3 border-t border-border pt-5" data-item-blockers={work.blockers.map((b) => b.kind).join(" ")} data-item-closing-waits={work.waiting.join(" ")}>
             <div className="flex items-center justify-between">

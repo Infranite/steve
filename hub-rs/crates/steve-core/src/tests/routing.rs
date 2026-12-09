@@ -7660,6 +7660,7 @@ async fn route_action_undo_progress_guard_cleanup_and_cancelled_actions() {
                     default_branch: None,
                     review_skill_id: None,
                     pre_merge_checks: Vec::new(),
+                    build_artifact_paths: Vec::new(),
                 },
             )
             .unwrap();
@@ -8662,6 +8663,8 @@ async fn router_needs_tools_retry_switches_to_fallback_model_when_configured() {
         floor: 0,
         low: 0,
         idle_ms: i64::MAX,
+        alert_bytes: Some(0),
+        item_warn_bytes: u64::MAX,
     };
     for d in [&cfg.worktrees, &cfg.scratch] {
         std::fs::create_dir_all(d).unwrap();

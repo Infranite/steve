@@ -10,7 +10,7 @@ import type { PlacementRejection } from "./PlacementRejection";
 /**
  * Typed contract for one proposal inside `messages.meta.offers` on inline Steve answers.
  */
-export type ThreadOffer = { id: string, title: string, goal: string, project?: string | null, tags?: Array<string>, bot?: string | null, node?: string | null, node_tags?: Array<string>, deps?: Array<string>, relations?: Array<OfferRelation>, group?: string | null, recommended?: boolean, rationale?: string | null, why?: string | null, reason?: PlacementReason | null, rejected?: PlacementRejection | null, warnings?: Array<OfferWarning>, title_fallback?: boolean, project_needed?: boolean, explicit_no_project?: boolean, project_candidates?: Array<OfferProjectCandidate>, state: OfferState, item?: string, folded?: boolean, 
+export type ThreadOffer = { id: string, title: string, goal: string, project?: string | null, tags?: Array<string>, bot?: string | null, node?: string | null, node_tags?: Array<string>, deps?: Array<string>, relations?: Array<OfferRelation>, group?: string | null, recommended?: boolean, rationale?: string | null, why?: string | null, reason?: PlacementReason | null, rejected?: PlacementRejection | null, warnings?: Array<OfferWarning>, title_fallback?: boolean, project_needed?: boolean, explicit_no_project?: boolean, project_candidates?: Array<OfferProjectCandidate>, state: OfferState, item?: string, proposal_id?: string, folded?: boolean, 
 /**
  * Delivery round identifier (`{item_id}:{cycle}:{delivery_revision}`) isolating
  * offers across multiple deliveries that reuse the same flow-back host message.

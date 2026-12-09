@@ -4627,6 +4627,7 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
                 default_branch: None,
                 review_skill_id: None,
                 pre_merge_checks: Vec::new(),
+                build_artifact_paths: Vec::new(),
             },
         )
         .unwrap();
@@ -4649,6 +4650,7 @@ fn remote_bound_sessions_use_node_relative_prompt_and_keep_hub_auth() {
                 default_branch: Some("main".into()),
                 review_skill_id: None,
                 pre_merge_checks: Vec::new(),
+                build_artifact_paths: Vec::new(),
             },
         )
         .unwrap();

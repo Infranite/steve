@@ -87,6 +87,7 @@ import { syncPluginThemes } from "@/plugin-themes"
 import { HoldBanner, LocalNodeBanner } from "@/hold-banner"
 import { parseImRouteSegment } from "@/channels/conversation-link"
 const StatsRoute = lazyView(() => import("@/stats/page").then((m) => ({ default: m.StatsRoute })))
+const ProposalsView = lazyView(() => import("@/proposals/page").then((m) => ({ default: m.ProposalsRoute })))
 const TodosView = lazyView(() => import("@/todos/page").then((m) => ({ default: m.TodosView })))
 const TodoRoute = lazyView(() => import("@/todos/page").then((m) => ({ default: m.TodoRoute })))
 const CalendarView = lazyView(() => import("@/calendar/page").then((m) => ({ default: m.CalendarView })))
@@ -401,6 +402,7 @@ function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: s
     a.split("?")[0] === "todos" ? (b ? <TodoRoute key={b} id={b} /> : <TodosView query={a.split("?")[1]} />) :
     a.split("?")[0] === "calendar" ? <CalendarView query={(b === "e" ? c ?? "" : a).split("?")[1]} event={b === "e" && c ? decodeURIComponent(c.split("?")[0]) : undefined} /> :
     a === "items" ? (b ? <ItemView key={b} id={b} /> : <ItemsView />) :
+    a.split("?")[0] === "proposals" ? <ProposalsView sub={b} query={a.split("?")[1]} /> :
     a === "projects" ? (b ? <ProjectView key={b} id={b} /> : <ProjectsView />) :
     a === "sessions" ? (b ? <SessionView key={b} k={b} s={session} /> : <SessionsView />) :
     routeRoot === "settings" ? <SettingsSubRoute b={b} c={c} d={d} e={e} rawHash={rawHash} hubAdmin={owner} isDesktop={isDesktop} /> :

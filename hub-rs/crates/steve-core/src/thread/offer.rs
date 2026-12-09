@@ -20,8 +20,9 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::LazyLock;
 use steve_store::{DispatchClaim, PendingChatOrigin, ReceiptDispatch, thread};
 use steve_types::{
-    IntakeOutcome, ItemIntakePath, ItemProposalSample, OfferState, OfferWarning, PlacementBlocked,
-    PlacementBlocker, PlacementReason, PlacementRejection, RequestedBy, SourceRef, ThreadOffer,
+    CreateProposalRequest, IntakeOutcome, ItemIntakePath, ItemProposalSample, OfferState,
+    OfferWarning, PlacementBlocked, PlacementBlocker, PlacementReason, PlacementRejection,
+    ProposalProjectAssignMode, ProposalSourceKind, RequestedBy, SourceRef, ThreadOffer,
 };
 
 fn record_dispatch_invalid_choice(source: &'static str, reason: PlacementRejection) {
@@ -91,6 +92,11 @@ pub enum OfferAction {
     /// Dismiss targeted open offers, or all open offers when `offer_ids` is empty.
     Dismiss {
         offer_ids: Vec<String>,
+    },
+    /// Park targeted open offers (or all open offers when `offer_ids` is empty) into the Proposal Pool.
+    Park {
+        offer_ids: Vec<String>,
+        reason: Option<String>,
     },
 }
 
@@ -205,7 +211,7 @@ fn wrap_offer_placement(offer: &ThreadOffer, err: CoreError) -> CoreError {
 }
 
 /// The result of a click on an offer, a suggestion card or a correction.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Handled {
     /// Steve's message that says what happened (or the message continued)
     pub message_id: String,
@@ -213,12 +219,34 @@ pub struct Handled {
     pub item: Option<Item>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposal_ids: Vec<String>,
     /// it was handled before: nothing changed now (the API answers 409 with this result)
     #[serde(skip)]
     pub already: bool,
     /// Durable `thread_dispatch_refs.id` when this action created or appended to an item.
     #[serde(skip)]
     pub dispatch_ref_id: Option<String>,
+}
+
+fn resolve_target_offer_ids(offers: &[ThreadOffer], offer_ids: &[String]) -> Result<Vec<String>> {
+    if offer_ids.is_empty() {
+        return Ok(offers.iter().map(|o| o.id.clone()).collect());
+    }
+    let mut deduped = Vec::with_capacity(offer_ids.len());
+    for raw in offer_ids {
+        let id = raw.trim().to_owned();
+        if id.is_empty() || !offers.iter().any(|o| o.id == id) {
+            return Err(CoreError::Status(
+                400,
+                steve_i18n::t!("core.message.no_offer"),
+            ));
+        }
+        if !deduped.contains(&id) {
+            deduped.push(id);
+        }
+    }
+    Ok(deduped)
 }
 
 /// A short reply that confirms Steve's last proposal.
@@ -818,6 +846,7 @@ impl Core {
                 project_candidates: project_candidates.to_vec(),
                 state: OfferState::Open,
                 item: None,
+                proposal_id: None,
                 folded: None,
                 round: None,
             });
@@ -1529,24 +1558,7 @@ impl Core {
 
         // 1. Dismiss targeted open offers (or all open offers when `offer_ids` is empty).
         if let OfferAction::Dismiss { offer_ids } = &action {
-            let target_ids: Vec<String> = if offer_ids.is_empty() {
-                offers.iter().map(|o| o.id.clone()).collect()
-            } else {
-                let mut deduped = Vec::with_capacity(offer_ids.len());
-                for raw in offer_ids {
-                    let id = raw.trim().to_owned();
-                    if id.is_empty() || !offers.iter().any(|o| o.id == id) {
-                        return Err(CoreError::Status(
-                            400,
-                            steve_i18n::t!("core.message.no_offer"),
-                        ));
-                    }
-                    if !deduped.contains(&id) {
-                        deduped.push(id);
-                    }
-                }
-                deduped
-            };
+            let target_ids = resolve_target_offer_ids(&offers, offer_ids)?;
             let mut changed = false;
             for o in &mut offers {
                 if target_ids.contains(&o.id) && o.state == OfferState::Open {
@@ -1576,6 +1588,7 @@ impl Core {
                     items,
                     already: true,
                     dispatch_ref_id,
+                    ..Default::default()
                 });
             }
             meta.insert("offers".into(), serde_json::to_value(&offers)?);
@@ -1596,10 +1609,139 @@ impl Core {
             super::record_route_override("offer_dismiss");
             return Ok(Handled {
                 message_id: msg_id.into(),
-                item: None,
-                items: vec![],
-                already: false,
-                dispatch_ref_id: None,
+                ..Default::default()
+            });
+        }
+
+        // 1b. Park targeted open offers into the Proposal Pool ("先放着").
+        if let OfferAction::Park { offer_ids, reason } = &action {
+            let target_ids = resolve_target_offer_ids(&offers, offer_ids)?;
+            let space = self.conv_of(&origin);
+            let why_parked = reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("owner_parked")
+                .to_owned();
+            let actor = by.unwrap_or("owner");
+            let ts = now();
+            let quote = js_head(&m.text, 400).to_owned();
+            let mut parked_ids = Vec::new();
+            let mut already_ids = Vec::new();
+
+            for o in &mut offers {
+                if !target_ids.contains(&o.id) {
+                    continue;
+                }
+                if o.state != OfferState::Open {
+                    if let Some(pid) = &o.proposal_id {
+                        already_ids.push(pid.clone());
+                    }
+                    continue;
+                }
+                let offer_id = o.id.clone();
+                let title = if o.title.trim().is_empty() {
+                    js_head(&m.text, 72).to_owned()
+                } else {
+                    o.title.clone()
+                };
+                let project_id = o.project.clone().map(steve_types::ProjectId::from);
+                let project_assign_mode = Some(if project_id.is_some() {
+                    ProposalProjectAssignMode::Deterministic
+                } else {
+                    ProposalProjectAssignMode::Unassigned
+                });
+                let res = self.store().store().write(|w| {
+                    steve_store::proposals::ingest_proposal(
+                        w,
+                        ws,
+                        actor,
+                        &CreateProposalRequest {
+                            title,
+                            source_kind: ProposalSourceKind::ChatOffer,
+                            source_quote: quote.clone(),
+                            source_link: "#/".to_owned(),
+                            source_thread_key: (!space.is_empty())
+                                .then(|| format!("chat:{ws}:{space}")),
+                            source_external_ref: Some(format!("offer:{msg_id}:{offer_id}")),
+                            project_id,
+                            project_assign_mode,
+                            tags: o.tags.clone(),
+                            suggested_tag: None,
+                            proposer_party_id: None,
+                            proposer_name: "Steve".to_owned(),
+                            beneficiary_party_id: None,
+                            beneficiary_name: String::new(),
+                            owner_party_id: None,
+                            owner_name: String::new(),
+                            conclusion: o.goal.clone(),
+                            known_context: o.why.clone().unwrap_or_default(),
+                            options: Vec::new(),
+                            recommendation: o.goal.clone(),
+                            why_parked: why_parked.clone(),
+                            capability_kind: None,
+                            capability_hint: String::new(),
+                            capability_connect_target: None,
+                            wake_kind: None,
+                            wake_at: None,
+                            wake_lead_ms: None,
+                            wake_condition_label: String::new(),
+                            wake_target_ref: None,
+                            link_reason: String::new(),
+                            related_item_id: None,
+                            related_proposal_id: None,
+                            origin_offer_message_id: Some(steve_types::MessageId::from(msg_id)),
+                            origin_offer_id: Some(offer_id),
+                            is_auto: false,
+                            is_maintenance: false,
+                            maintenance_reason: String::new(),
+                        },
+                        ts,
+                    )
+                })?;
+                if let Some(prop) = res.proposal {
+                    let pid = prop.id.as_str().to_owned();
+                    o.state = OfferState::Parked;
+                    o.proposal_id = Some(pid.clone());
+                    parked_ids.push(pid);
+                }
+            }
+
+            if parked_ids.is_empty() {
+                record_offer_action("already", "auto");
+                return Ok(Handled {
+                    message_id: msg_id.into(),
+                    proposal_ids: already_ids,
+                    already: true,
+                    ..Default::default()
+                });
+            }
+
+            meta.insert("offers".into(), serde_json::to_value(&offers)?);
+            if !offers.iter().any(|o| o.state == OfferState::Open) {
+                meta.remove("chat");
+            }
+            self.store()
+                .message_patch_meta(msg_id, &Value::Object(meta))?;
+            if offers
+                .iter()
+                .all(|o| matches!(o.state, OfferState::Parked | OfferState::Dismissed))
+            {
+                self.store().store().write(|w| {
+                    thread::update_receipt_outcome(
+                        w,
+                        &origin,
+                        "offer_parked",
+                        None,
+                        ReceiptDispatch::NoDispatch,
+                    )
+                })?;
+            }
+            record_offer_action("park", "auto");
+            return Ok(Handled {
+                message_id: msg_id.into(),
+                proposal_ids: parked_ids,
+                ..Default::default()
             });
         }
         // 2. Collect targeted offers + per-offer overrides for TakeOne / TakeAll.
@@ -1691,7 +1833,7 @@ impl Core {
                     out
                 }
             }
-            OfferAction::Dismiss { .. } => unreachable!(),
+            OfferAction::Dismiss { .. } | OfferAction::Park { .. } => unreachable!(),
         };
 
         let taken_groups: HashMap<ExclusiveGroupKey, String> = offers
@@ -1753,6 +1895,7 @@ impl Core {
                 items,
                 already: true,
                 dispatch_ref_id,
+                ..Default::default()
             });
         }
 
@@ -1922,7 +2065,7 @@ impl Core {
                 (bot, reason, why)
             } else {
                 let require_when_auto = eff_node.is_some() || !eff_node_tags.is_empty();
-                self.assess_offer_placement(
+                match self.assess_offer_placement(
                     ws,
                     None,
                     eff_project_arg,
@@ -1931,9 +2074,33 @@ impl Core {
                     None,
                     None,
                     require_when_auto,
-                )
-                .map_err(|e| wrap_offer_placement(offer, e))?;
-                (None, None, None)
+                ) {
+                    Ok(_) => (None, None, None),
+                    Err(CoreError::Placement(ref blocked))
+                        if eff_node.as_deref().is_some_and(|node_id| {
+                            matches!(
+                                blocked.reason,
+                                PlacementRejection::NoCandidates
+                                    | PlacementRejection::NoBindings
+                                    | PlacementRejection::OutsideTeam
+                                    | PlacementRejection::Specialty
+                            ) && self
+                                .rt()
+                                .inspect_remote_nodes(ws)
+                                .ok()
+                                .and_then(|nodes| nodes.into_iter().find(|n| n.id == node_id))
+                                .is_some_and(|n| {
+                                    super::remote_node::diagnose_remote_node(&n)
+                                        == super::remote_node::RemoteNodeVerdict::Ready
+                                })
+                        }) =>
+                    {
+                        // Remote Node is online and ready on the Node channel, just missing an
+                        // eligible workspace Bot: let item creation proceed into NoExecutor wait.
+                        (None, None, None)
+                    }
+                    Err(e) => return Err(wrap_offer_placement(offer, e)),
+                }
             };
 
             plans.push(PlannedTake {
@@ -2062,6 +2229,7 @@ impl Core {
                             message_id: msg_id.into(),
                             item: None,
                             items: vec![],
+                            proposal_ids: vec![],
                             already: false,
                             dispatch_ref_id: None,
                         });
@@ -2190,6 +2358,7 @@ impl Core {
                 items: created_items,
                 already: true,
                 dispatch_ref_id: first_disp,
+                ..Default::default()
             });
         }
 
@@ -2211,6 +2380,7 @@ impl Core {
             items: created_items,
             already: false,
             dispatch_ref_id: first_disp,
+            ..Default::default()
         })
     }
 

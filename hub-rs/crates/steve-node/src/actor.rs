@@ -2874,10 +2874,24 @@ async fn open_harness(
             let _ = std::fs::create_dir_all(d);
         }
     }
-    // its toolchains' outputs and caches in the item's and the person's own places
-    let tools = crate::toolchain::for_run(
+    // its toolchains' outputs and caches in the item's (or shared review checkout's) and the person's own places
+    let mut worktrees_roots = vec![
+        inner.cfg.home.join("worktrees"),
+        inner.cfg.acp.steve_home.join("worktrees"),
+    ];
+    for root in inner.roots().iter() {
+        if root.category == Some(steve_node_api::RootCategory::Worktrees)
+            && !worktrees_roots.iter().any(|p| p == &root.path)
+        {
+            worktrees_roots.push(root.path.clone());
+        }
+    }
+    let review_build =
+        crate::workspace::review_build_dir(std::path::Path::new(&cwd), &worktrees_roots);
+    let tools = crate::toolchain::for_run_in(
         &inner.cfg.home,
         std::path::Path::new(&cwd),
+        review_build.as_deref(),
         row.open.state.as_ref(),
     );
     // level 2 of the sandbox: a fresh login environment, then Steve's own for the run
