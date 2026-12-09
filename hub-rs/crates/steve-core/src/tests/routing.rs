@@ -7660,6 +7660,7 @@ async fn route_action_undo_progress_guard_cleanup_and_cancelled_actions() {
                     default_branch: None,
                     review_skill_id: None,
                     pre_merge_checks: Vec::new(),
+                    build_artifact_paths: Vec::new(),
                 },
             )
             .unwrap();
