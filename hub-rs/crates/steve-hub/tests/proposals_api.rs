@@ -638,6 +638,14 @@ async fn proposal_pool_work_life_code_park_search_and_cap_flows() {
         remaining_anns.is_empty(),
         "parked draft annotation should be cleared: {remaining_anns:?}"
     );
+    let (s, _) = e
+        .call(
+            "POST",
+            &format!("/api/items/{}/annotations/park", ann_item.id),
+            Some(json!({ "ids": [ann_id] })),
+        )
+        .await;
+    assert_eq!(s, 400);
     e.jobs.stop().await;
 }
 
@@ -1024,12 +1032,24 @@ async fn proposal_pool_security_boundaries_null_clear_and_validation() {
         .await;
     assert_eq!(s, 400);
 
-    // Contradictory {take: true, park: true} on offer returns 400.
+    // Contradictory {take: true, park: true} and oversized why_parked on offer return 400.
     let (s, _) = e
         .call(
             "POST",
             "/api/thread/msg_dummy/offer",
             Some(json!({ "take": true, "park": true })),
+        )
+        .await;
+    assert_eq!(s, 400);
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread/msg_dummy/offer",
+            Some(json!({
+                "take": false,
+                "park": true,
+                "why_parked": "x".repeat(steve_types::MAX_PROPOSAL_REASON_CHARS + 1)
+            })),
         )
         .await;
     assert_eq!(s, 400);
@@ -1161,6 +1181,30 @@ async fn proposal_pool_security_boundaries_null_clear_and_validation() {
             "POST",
             &format!("/api/proposals/{pid}/dismiss"),
             Some(json!({ "reason": "cannot dismiss started" })),
+        )
+        .await;
+    assert_eq!(s, 409);
+
+    // Pulling a non-observing proposal returns 409.
+    let (s, _) = e
+        .call("POST", &format!("/api/proposals/{pid}/pull"), None)
+        .await;
+    assert_eq!(s, 409);
+
+    // Owner undoing the same audit entry twice returns 200 then 409.
+    let (s, _) = e
+        .call(
+            "POST",
+            &format!("/api/proposals/audit/{settings_audit_id}/undo"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (s, _) = e
+        .call(
+            "POST",
+            &format!("/api/proposals/audit/{settings_audit_id}/undo"),
+            None,
         )
         .await;
     assert_eq!(s, 409);

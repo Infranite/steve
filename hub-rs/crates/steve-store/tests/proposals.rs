@@ -799,7 +799,7 @@ fn state_machine_null_clear_manual_cap_audit_over_50_and_cross_ws_guards() {
         )),
         Err(StoreError::Conflict(_))
     ));
-    store
+    let merged = store
         .write(|w| {
             proposals::merge_into(
                 w,
@@ -812,6 +812,7 @@ fn state_machine_null_clear_manual_cap_audit_over_50_and_cross_ws_guards() {
             )
         })
         .unwrap();
+    assert_eq!(merged.occurrences, 2);
     // Re-merging already-merged row or merging dst back into merged src rejected.
     assert!(matches!(
         store.write(|w| proposals::merge_into(
@@ -865,4 +866,81 @@ fn state_machine_null_clear_manual_cap_audit_over_50_and_cross_ws_guards() {
         .read(|r| proposals::get_settings(r, "default"))
         .unwrap();
     assert_eq!(after_undo.last_digest_sent_at, Some(now + 40));
+
+    // P1-A: double-undo returns Conflict.
+    assert!(matches!(
+        store.write(|w| proposals::undo_audit(
+            w,
+            "default",
+            "owner",
+            &settings_audit_id,
+            now + 201
+        )),
+        Err(StoreError::Conflict(_))
+    ));
+
+    // P1-A: pulling an observing proposal twice returns Conflict on the second call,
+    // and failed undo_audit(PullObserving) rolls back its undone_at claim.
+    let ov_prop = ov_res.proposal.unwrap();
+    let ov_audit_id = ov_res.audit.id;
+    let pulled = store
+        .write(|w| {
+            proposals::pull_from_observing(w, "default", "owner", ov_prop.id.as_str(), now + 202)
+        })
+        .unwrap();
+    assert_eq!(pulled.status, ProposalStatus::Resting);
+    assert!(matches!(
+        store.write(|w| proposals::pull_from_observing(
+            w,
+            "default",
+            "owner",
+            ov_prop.id.as_str(),
+            now + 203
+        )),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.write(|w| proposals::undo_audit(w, "default", "owner", &ov_audit_id, now + 204)),
+        Err(StoreError::Conflict(_))
+    ));
+    let ov_audit_after = store
+        .read(|r| proposals::list_audit_logs(r, "default", 200))
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == ov_audit_id)
+        .unwrap();
+    assert!(
+        ov_audit_after.undone_at.is_none(),
+        "failed undo_audit must roll back undone_at claim"
+    );
+
+    // P2-1: stale expected_revision returns Conflict under CAS.
+    assert!(matches!(
+        store.write(|w| proposals::update_settings(
+            w,
+            "default",
+            "owner",
+            &UpdateProposalSettingsRequest {
+                weekly_cap_mode: ProposalWeeklyCapMode::Limit,
+                weekly_cap_limit: 20,
+                weekly_digest_enabled: true,
+                auto_archive_days: None,
+                repetition_wake_threshold: None,
+                expected_revision: Some(after_undo.revision - 1),
+            },
+            now + 205,
+        )),
+        Err(StoreError::Conflict(_))
+    ));
+
+    // P2-2: remove_draft_annotations handles empty and >SQL_IN_CHUNK_SIZE batches returning 0 when absent.
+    let empty_removed = store
+        .write(|w| proposals::remove_draft_annotations(w, "default", "ST-12", &[]))
+        .unwrap();
+    assert_eq!(empty_removed, 0);
+    let many_missing: Vec<String> = (0..205).map(|i| format!("ann_missing_{i}")).collect();
+    let chunked_removed = store
+        .write(|w| proposals::remove_draft_annotations(w, "default", "ST-12", &many_missing))
+        .unwrap();
+    assert_eq!(chunked_removed, 0);
 }

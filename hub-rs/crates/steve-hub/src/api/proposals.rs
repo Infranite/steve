@@ -1764,9 +1764,13 @@ async fn park_annotations(
     let item_id_w = id;
     let out = tokio::task::spawn_blocking(move || {
         raw_store.write(|w| {
-            let ingested = proposal_repo::ingest_proposal(w, &ws, &actor, &create_req, now)?;
-            let _ = proposal_repo::remove_draft_annotations(w, &ws, &item_id_w, &note_ids)?;
-            Ok(ingested)
+            let removed = proposal_repo::remove_draft_annotations(w, &ws, &item_id_w, &note_ids)?;
+            if removed == 0 {
+                return Err(steve_store::StoreError::Conflict(
+                    "draft_annotations_already_removed".into(),
+                ));
+            }
+            proposal_repo::ingest_proposal(w, &ws, &actor, &create_req, now)
         })
     })
     .await

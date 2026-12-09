@@ -704,21 +704,27 @@ pub fn remove_draft_annotations(
     if ids.is_empty() {
         return Ok(0);
     }
-    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let n = w.exec(
-        Query::delete()
-            .from_table("annotations")
-            .and_where(Expr::col("item_id").eq(item_id))
-            .and_where(Expr::col("status").eq("draft"))
-            .and_where(Expr::col("id").is_in(id_refs)),
-    )?;
-    if n > 0 {
+    let mut removed = 0_u64;
+    for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let id_refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        removed += w.exec(
+            Query::delete()
+                .from_table("annotations")
+                .and_where(Expr::col("item_id").eq(item_id))
+                .and_where(Expr::col("status").eq("draft"))
+                .and_where(Expr::col("id").is_in(id_refs)),
+        )?;
+    }
+    if removed > 0 {
         w.emit(DomainEvent::from(WorkEvent::Item {
             ws: WorkspaceId::from(ws),
             id: ItemId::from(item_id),
         }));
     }
-    Ok(n)
+    Ok(removed)
 }
 
 fn emit_proposal(w: &mut W<'_>, ws: &str, id: &str) {
@@ -1015,50 +1021,41 @@ pub fn get_settings(r: &mut impl Read, ws: &str) -> Result<ProposalSettingsView>
     }))
 }
 
-fn save_settings_row(w: &mut W<'_>, ws: &str, settings: &ProposalSettingsView) -> Result<()> {
-    w.exec(
-        Query::insert()
-            .into_table("proposal_settings")
-            .columns([
-                "workspace_id",
-                "weekly_cap_mode",
-                "weekly_cap_limit",
-                "weekly_digest_enabled",
-                "auto_archive_days",
-                "repetition_wake_threshold",
-                "last_digest_sent_at",
-                "revision",
-                "updated_by",
-                "updated_at",
+fn save_settings_row(
+    w: &mut W<'_>,
+    ws: &str,
+    expected_revision: i64,
+    settings: &ProposalSettingsView,
+    now: i64,
+) -> Result<()> {
+    ensure_settings_row(w, ws, now)?;
+    let updated = w.exec(
+        Query::update()
+            .table("proposal_settings")
+            .values([
+                ("weekly_cap_mode", settings.weekly_cap_mode.as_str().into()),
+                ("weekly_cap_limit", settings.weekly_cap_limit.into()),
+                (
+                    "weekly_digest_enabled",
+                    i64::from(settings.weekly_digest_enabled).into(),
+                ),
+                ("auto_archive_days", settings.auto_archive_days.into()),
+                (
+                    "repetition_wake_threshold",
+                    settings.repetition_wake_threshold.into(),
+                ),
+                ("revision", settings.revision.into()),
+                ("updated_by", settings.updated_by.as_str().into()),
+                ("updated_at", settings.updated_at.into()),
             ])
-            .values_panic([
-                ws.into(),
-                settings.weekly_cap_mode.as_str().into(),
-                settings.weekly_cap_limit.into(),
-                i64::from(settings.weekly_digest_enabled).into(),
-                settings.auto_archive_days.into(),
-                settings.repetition_wake_threshold.into(),
-                settings.last_digest_sent_at.into(),
-                settings.revision.into(),
-                settings.updated_by.as_str().into(),
-                settings.updated_at.into(),
-            ])
-            .on_conflict(
-                sea_query::OnConflict::column("workspace_id")
-                    .update_columns([
-                        "weekly_cap_mode",
-                        "weekly_cap_limit",
-                        "weekly_digest_enabled",
-                        "auto_archive_days",
-                        "repetition_wake_threshold",
-                        "last_digest_sent_at",
-                        "revision",
-                        "updated_by",
-                        "updated_at",
-                    ])
-                    .to_owned(),
-            ),
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("revision").eq(expected_revision)),
     )?;
+    if updated == 0 {
+        return Err(StoreError::Conflict(
+            "proposal_settings_changed_reload_first".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -1122,7 +1119,7 @@ pub fn update_settings(
         updated_by: actor.to_owned(),
         updated_at: now,
     };
-    save_settings_row(w, ws, &next)?;
+    save_settings_row(w, ws, before.revision, &next, now)?;
     let before_json = serde_json::to_string(&before)
         .map_err(|e| StoreError::Storage(format!("serialize proposal settings snapshot: {e}")))?;
     let summary = format!(
@@ -2625,6 +2622,7 @@ pub fn restore_proposal(
     hydrate_one(w, ws, updated, settings.repetition_wake_threshold, now)
 }
 
+/// Promote an `observing` proposal into `resting`, returning `Conflict` if it is no longer observing.
 pub fn pull_from_observing(
     w: &mut W<'_>,
     ws: &str,
@@ -2635,9 +2633,12 @@ pub fn pull_from_observing(
     let settings = get_settings(w, ws)?;
     let raw = get_raw_proposal(w, ws, id)?;
     if raw.status != ProposalStatus::Observing {
-        return hydrate_one(w, ws, raw, settings.repetition_wake_threshold, now);
+        return Err(StoreError::Conflict(format!(
+            "proposal {id} is no longer observing (status {})",
+            raw.status.as_str()
+        )));
     }
-    w.exec(
+    let updated_rows = w.exec(
         Query::update()
             .table("proposals")
             .values([
@@ -2645,8 +2646,14 @@ pub fn pull_from_observing(
                 ("updated_at", now.into()),
             ])
             .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("id").eq(id)),
+            .and_where(Expr::col("id").eq(id))
+            .and_where(Expr::col("status").eq(ProposalStatus::Observing.as_str())),
     )?;
+    if updated_rows == 0 {
+        return Err(StoreError::Conflict(format!(
+            "proposal {id} is no longer observing"
+        )));
+    }
     record_audit(
         w,
         ws,
@@ -2704,12 +2711,6 @@ pub fn merge_into(
             dst.status.as_str()
         )));
     }
-    let total_occ = dst.occurrences + src.occurrences;
-    let next_dst_status = if dst.status == ProposalStatus::Observing {
-        ProposalStatus::Resting
-    } else {
-        dst.status
-    };
     let mut tags = dst.tags.clone();
     for t in &src.tags {
         if !tags.iter().any(|x| x == t) {
@@ -2719,23 +2720,7 @@ pub fn merge_into(
     let tags_json = serde_json::to_string(&tags)
         .map_err(|e| StoreError::Storage(format!("serialize tags: {e}")))?;
 
-    w.exec(
-        Query::update()
-            .table("proposals")
-            .values([
-                ("status", next_dst_status.as_str().into()),
-                ("occurrences", total_occ.into()),
-                ("tags_json", tags_json.into()),
-                (
-                    "last_mentioned_at",
-                    std::cmp::max(dst.last_mentioned_at, src.last_mentioned_at).into(),
-                ),
-                ("updated_at", now.into()),
-            ])
-            .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("id").eq(target_id)),
-    )?;
-    w.exec(
+    let src_rows = w.exec(
         Query::update()
             .table("proposals")
             .values([
@@ -2745,8 +2730,40 @@ pub fn merge_into(
                 ("updated_at", now.into()),
             ])
             .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("id").eq(source_id)),
+            .and_where(Expr::col("id").eq(source_id))
+            .and_where(Expr::col("status").is_in([
+                ProposalStatus::Resting.as_str(),
+                ProposalStatus::Observing.as_str(),
+            ])),
     )?;
+    if src_rows == 0 {
+        return Err(StoreError::Conflict(format!(
+            "source proposal {source_id} cannot be merged concurrently"
+        )));
+    }
+    let dst_rows = w.exec(
+        Query::update()
+            .table("proposals")
+            .value("status", ProposalStatus::Resting.as_str())
+            .value("occurrences", Expr::col("occurrences").add(src.occurrences))
+            .value("tags_json", tags_json)
+            .value(
+                "last_mentioned_at",
+                std::cmp::max(dst.last_mentioned_at, src.last_mentioned_at),
+            )
+            .value("updated_at", now)
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("id").eq(target_id))
+            .and_where(Expr::col("status").is_in([
+                ProposalStatus::Resting.as_str(),
+                ProposalStatus::Observing.as_str(),
+            ])),
+    )?;
+    if dst_rows == 0 {
+        return Err(StoreError::Conflict(format!(
+            "target proposal {target_id} cannot accept merge concurrently"
+        )));
+    }
     insert_mention(
         w,
         ws,
@@ -3947,6 +3964,18 @@ pub fn undo_audit(
         .transpose()?
         .ok_or_else(|| StoreError::Rejected("audit_entry_not_undoable".into()))?;
 
+    let claimed = w.exec(
+        Query::update()
+            .table("proposal_audit_logs")
+            .values([("undone_at", Some(now).into())])
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("id").eq(audit_id))
+            .and_where(Expr::col("undone_at").is_null()),
+    )?;
+    if claimed == 0 {
+        return Err(StoreError::Conflict("audit_entry_already_undone".into()));
+    }
+
     match undo_kind {
         ProposalUndoKind::RestoreArchived => {
             let pid = proposal_id
@@ -4001,7 +4030,7 @@ pub fn undo_audit(
                 updated_at: now,
                 ..prev
             };
-            save_settings_row(w, ws, &restored)?;
+            save_settings_row(w, ws, cur.revision, &restored, now)?;
             record_audit(
                 w,
                 ws,
@@ -4028,13 +4057,6 @@ pub fn undo_audit(
         }
     }
 
-    w.exec(
-        Query::update()
-            .table("proposal_audit_logs")
-            .values([("undone_at", Some(now).into())])
-            .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("id").eq(audit_id)),
-    )?;
     get_audit_log_by_id(w, ws, audit_id)?
         .ok_or_else(|| StoreError::NotFound("audit missing after undo"))
 }

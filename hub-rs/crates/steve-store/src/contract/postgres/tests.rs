@@ -1450,10 +1450,21 @@ fn postgres_contract_proposals() -> Result<()> {
     assert_eq!(archived.len(), 1);
     assert_eq!(archived[0].id, p3);
 
+    let settings_audit_id = settings_audit.unwrap().id;
     let undone = f.write(|w| {
-        crate::proposals::undo_audit(w, "default", "owner", &settings_audit.unwrap().id, now + 12)
+        crate::proposals::undo_audit(w, "default", "owner", &settings_audit_id, now + 12)
     })?;
     assert!(undone.undone_at.is_some());
+    assert!(matches!(
+        f.write(|w| crate::proposals::undo_audit(
+            w,
+            "default",
+            "owner",
+            &settings_audit_id,
+            now + 13
+        )),
+        Err(crate::StoreError::Conflict(_))
+    ));
     let after_undo = f.read(|r| crate::proposals::get_settings(r, "default"))?;
     assert_eq!(after_undo.last_digest_sent_at, Some(now + 9));
     Ok(())

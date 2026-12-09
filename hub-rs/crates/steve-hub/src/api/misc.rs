@@ -1084,6 +1084,13 @@ pub async fn thread_offer(
         return Err(ApiError::Invalid(vec!["take".into(), "park".into()]));
     }
     let action = if req.park {
+        if req
+            .why_parked
+            .as_deref()
+            .is_some_and(|w| crate::api::proposals::validate_reason_bound(w).is_err())
+        {
+            return Err(ApiError::Invalid(vec!["why_parked".into()]));
+        }
         let offer_ids = collect_offer_ids(offer_id, &req.items)?;
         steve_core::thread::OfferAction::Park {
             offer_ids,
