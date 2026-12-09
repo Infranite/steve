@@ -384,7 +384,8 @@ impl<'a> W<'a> {
     /// Hooks run in LIFO order if the enclosing scope (`ROLLBACK TO SAVEPOINT`) or root write
     /// (`ROLLBACK` / panic unwind) aborts. When a nested scope succeeds (`RELEASE SAVEPOINT`), its
     /// hooks move to the parent scope. Hooks are discarded without running once the root
-    /// transaction commits successfully.
+    /// transaction commits successfully. Callbacks must not re-enter the same `Store::write`,
+    /// because the writer mutex is still held while root rollback hooks run.
     pub fn on_rollback(&mut self, f: impl FnOnce() + Send + 'static) {
         let staged = self.store.try_stage_on_rollback(Box::new(f));
         debug_assert!(staged, "a contract write has an active transaction");

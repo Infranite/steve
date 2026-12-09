@@ -690,7 +690,7 @@ fn entry_record_from_row(entry: &MemoryEntryRow, prose: String) -> MovedEntryRec
 }
 
 fn read_entry_prose(
-    tx: &mut W<'_>,
+    r: &mut impl Read,
     src: &SourceRow,
     parsed_cache: &mut HashMap<String, Option<crate::memory_file::ParsedMemoryFile>>,
     entry: &MemoryEntryRow,
@@ -706,7 +706,7 @@ fn read_entry_prose(
         return Ok(blk.text.clone());
     }
     if let Some((text, _, _)) =
-        Chunks(tx).disclosure(&entry.workspace_id, "memory_entry", &entry.id, 0)?
+        Chunks(r).disclosure(&entry.workspace_id, "memory_entry", &entry.id, 0)?
         && !text.trim().is_empty()
     {
         return Ok(text);
@@ -841,11 +841,21 @@ fn me_reattribution_blocked_by_sources(
     sources: &HashMap<String, SourceRow>,
 ) -> ApiResult<bool> {
     let entries = MemoryEntries(r).list_non_deleted_by_subject(ws, "party", from_party_id)?;
+    let mut parsed_caches: HashMap<
+        String,
+        HashMap<String, Option<crate::memory_file::ParsedMemoryFile>>,
+    > = HashMap::new();
     for e in entries {
         if let Some(src) = sources.get(&e.source_id)
             && matches!(src.write_mode, WriteMode::Propose | WriteMode::ReadOnly)
         {
-            return Ok(true);
+            let parsed_cache = parsed_caches.entry(src.id.clone()).or_default();
+            if !read_entry_prose(r, src, parsed_cache, &e)?
+                .trim()
+                .is_empty()
+            {
+                return Ok(true);
+            }
         }
     }
     if !sources.is_empty()
@@ -1799,10 +1809,11 @@ fn recompute_dedup_targets_after_split_tx(
             is_explicit_rule: target_row.origin_class == OriginClass::OwnerExplicit,
             promote_min_episodes: PROMOTE_MIN_EPISODES,
         });
-        let final_conf = if matches!(
-            target_row.origin_class,
-            OriginClass::OwnerFile | OriginClass::OwnerEdited
-        ) || target_row.confidence_tier == ConfidenceTier::Verified
+        let final_conf = if !target_row.has_conflict
+            && (matches!(
+                target_row.origin_class,
+                OriginClass::OwnerFile | OriginClass::OwnerEdited
+            ) || target_row.confidence_tier == ConfidenceTier::Verified)
         {
             ConfidenceTier::Verified
         } else {
@@ -2202,17 +2213,6 @@ pub fn apply_proposed_party_move(
 
     let (confirmed, live_self_proof) = match proposal.kind {
         ProposedMoveKind::Merge => {
-            let mid = proposal.merge_id.as_deref().ok_or_else(conflict)?;
-            let merge_row = ContactMerges(tx)
-                .get_strict::<steve_modules::contacts::merge::Moved>(mid)?
-                .ok_or_else(conflict)?;
-            if merge_row.workspace_id != ws
-                || merge_row.split.is_some()
-                || merge_row.from_id != proposal.from_party_id
-                || merge_row.into_id != proposal.into_party_id
-            {
-                return Err(conflict());
-            }
             let from_party = Contacts::new(tx)
                 .party(&proposal.from_party_id)?
                 .ok_or_else(conflict)?;
@@ -2222,7 +2222,34 @@ pub fn apply_proposed_party_move(
             {
                 return Err(conflict());
             }
-            let confirmed = merge_row.moved.confirmed;
+            let confirmed = if let Some(mid) = proposal.merge_id.as_deref() {
+                let merge_row = ContactMerges(tx)
+                    .get_strict::<steve_modules::contacts::merge::Moved>(mid)?
+                    .ok_or_else(conflict)?;
+                if merge_row.workspace_id != ws
+                    || merge_row.split.is_some()
+                    || merge_row.from_id != proposal.from_party_id
+                    || merge_row.into_id != proposal.into_party_id
+                {
+                    return Err(conflict());
+                }
+                merge_row.moved.confirmed
+            } else {
+                // Historical merges lacking a `merges` row may execute from `Propose` mode only
+                // for non-`me` targets when the live target is not the verified primary owner `me`.
+                if proposal.target_subject_type == "me" {
+                    return Err(conflict());
+                }
+                let owner_res = resolve_primary_owner_me(tx, ws)?;
+                if owner_res
+                    .verified_primary_me
+                    .as_ref()
+                    .is_some_and(|(p, _)| p.id == proposal.into_party_id)
+                {
+                    return Err(conflict());
+                }
+                false
+            };
             if proposal.target_subject_type == "me" {
                 let owner_res = resolve_primary_owner_me(tx, ws)?;
                 let still_primary_me = owner_res
@@ -2248,6 +2275,23 @@ pub fn apply_proposed_party_move(
         }
     };
 
+    let target = determine_target_placement(
+        tx,
+        ws,
+        &proposal.from_party_id,
+        &proposal.into_party_id,
+        confirmed,
+        live_self_proof,
+    )?;
+    if target.blocked_unconfirmed_me
+        || target.subject_type != proposal.target_subject_type
+        || target.subject_id != proposal.target_subject_id
+        || target.rel_path != proposal.target_rel_path
+        || target.reattribute != proposal.reattribute
+    {
+        return Err(conflict());
+    }
+
     let id_filter: HashSet<String> = proposal.entry_ids.into_iter().collect();
     let mut guard = FileRollbackGuard::new();
     let mut outcome = move_party_memories_tx(
@@ -2271,25 +2315,12 @@ pub fn apply_proposed_party_move(
 
     MemoryRevisions(tx).set_status(&rev.id, RevisionStatus::Applied, Some(now), None)?;
 
-    // Once the final deferred proposal for this party completes and no live entries remain on
-    // `Propose` or `ReadOnly` folder sources, relocate pending observations and tombstones too.
-    let target = determine_target_placement(
-        tx,
-        ws,
-        &proposal.from_party_id,
-        &proposal.into_party_id,
-        confirmed,
-        live_self_proof,
-    )?;
-    if !target.blocked_unconfirmed_me {
-        let still_blocked = if target.reattribute {
-            let actionable_sources = load_actionable_memory_sources(tx, ws)?;
-            me_reattribution_blocked_by_sources(
-                tx,
-                ws,
-                &proposal.from_party_id,
-                &actionable_sources,
-            )? || has_open_party_move_proposal(
+    // Once the final deferred proposal for this party completes and no live entries with prose
+    // remain on `Propose` or `ReadOnly` folder sources, relocate pending observations and tombstones.
+    let still_blocked = if target.reattribute {
+        let actionable_sources = load_actionable_memory_sources(tx, ws)?;
+        me_reattribution_blocked_by_sources(tx, ws, &proposal.from_party_id, &actionable_sources)?
+            || has_open_party_move_proposal(
                 tx,
                 ws,
                 &proposal.from_party_id,
@@ -2297,19 +2328,18 @@ pub fn apply_proposed_party_move(
                 &target.subject_id,
                 expected_reason,
             )?
-        } else {
-            false
-        };
-        if !still_blocked {
-            relocate_observations_and_tombstones_tx(
-                tx,
-                ws,
-                &proposal.from_party_id,
-                &target,
-                now,
-                &mut outcome.moved,
-            )?;
-        }
+    } else {
+        false
+    };
+    if !still_blocked {
+        relocate_observations_and_tombstones_tx(
+            tx,
+            ws,
+            &proposal.from_party_id,
+            &target,
+            now,
+            &mut outcome.moved,
+        )?;
     }
 
     if proposal.kind == ProposedMoveKind::Merge
@@ -2503,12 +2533,12 @@ fn party_has_actionable_work(
     if entries.is_empty() {
         return Ok(false);
     }
-    let mut by_src: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_src: BTreeMap<String, Vec<MemoryEntryRow>> = BTreeMap::new();
     for e in entries {
-        by_src.entry(e.source_id).or_default().push(e.id);
+        by_src.entry(e.source_id.clone()).or_default().push(e);
     }
     let mut proposed_or_dismissed: Option<Vec<ProposedPartyMove>> = None;
-    for (src_id, mut ids) in by_src {
+    for (src_id, src_entries) in by_src {
         let Some(src) = sources_cache.get(&src_id) else {
             continue;
         };
@@ -2516,8 +2546,21 @@ fn party_has_actionable_work(
         {
             continue;
         }
-        if src.write_mode == WriteMode::DirectWrite {
-            return Ok(true);
+        let mut parsed_cache = HashMap::new();
+        let mut ids = Vec::with_capacity(src_entries.len());
+        for e in src_entries {
+            if !read_entry_prose(r, src, &mut parsed_cache, &e)?
+                .trim()
+                .is_empty()
+            {
+                if src.write_mode == WriteMode::DirectWrite {
+                    return Ok(true);
+                }
+                ids.push(e.id);
+            }
+        }
+        if ids.is_empty() {
+            continue;
         }
         // `WriteMode::Propose`: actionable only if not already proposed or dismissed.
         ids.sort();

@@ -1280,6 +1280,7 @@ fn resolve_contained_memory_path(
     allow_missing_root: bool,
 ) -> ApiResult<Option<(PathBuf, PathBuf)>> {
     let rel = validate_rel_path(rel_path)?;
+    let root = root.components().as_path();
     match symlink_meta(root) {
         Ok(meta) if meta.file_type().is_symlink() => return Err(ApiError::invalid("rel_path")),
         Ok(_) => {}
@@ -1448,6 +1449,10 @@ pub(crate) fn atomic_write_file(
     if !canon_parent.starts_with(&canon_root) {
         return Err(ApiError::invalid("rel_path"));
     }
+    let file_name = full
+        .file_name()
+        .ok_or_else(|| ApiError::invalid("rel_path"))?;
+    let target_path = canon_parent.join(file_name);
     let tmp = canon_parent.join(format!(".steve.tmp.{}", uid("mf")));
     let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
@@ -1464,7 +1469,7 @@ pub(crate) fn atomic_write_file(
             "write temp memory file failed: {e}"
         )));
     }
-    if let Err(e) = std::fs::rename(&tmp, &full) {
+    if let Err(e) = std::fs::rename(&tmp, &target_path) {
         if let Err(rm_err) = remove_file_raw(&tmp)
             && rm_err.kind() != std::io::ErrorKind::NotFound
         {
@@ -1474,7 +1479,7 @@ pub(crate) fn atomic_write_file(
             "atomic rename memory file failed: {e}"
         )));
     }
-    let meta = std::fs::metadata(&full)
+    let meta = std::fs::metadata(&target_path)
         .map_err(|e| ApiError::Internal(format!("stat memory file failed: {e}")))?;
     let mtime = meta
         .modified()
@@ -3951,5 +3956,14 @@ subject_id: me
             Err(ApiError::Invalid(_))
         ));
         assert!(!dangling_target.exists());
+
+        // Symlinked root with a trailing slash must still be rejected rather than dereferenced.
+        let root_link = root_dir.path().join("root_link");
+        symlink(outside_dir.path(), &root_link).unwrap();
+        let root_link_slash = PathBuf::from(format!("{}/", root_link.display()));
+        assert!(matches!(
+            read_memory_file_at_root(&root_link_slash, "secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
     }
 }

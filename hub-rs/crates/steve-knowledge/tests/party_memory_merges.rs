@@ -2744,3 +2744,477 @@ fn cyclic_merge_chain_and_deleted_target_file_on_split_are_handled_safely() {
     );
     assert!(ctx_dir.join(format!("people/{}.md", dup.id)).exists());
 }
+
+#[test]
+fn apply_proposed_move_conflicts_when_coowner_promoted_to_primary_me() {
+    for confirmed in [true, false] {
+        let (env, kb) = setup();
+        let (viewer, _primary_me) = contacts::start(&env.modules, &caller(WS, ME)).unwrap();
+        let now = env.modules.clock.now();
+        let coowner = env
+            .store()
+            .write(|tx| {
+                UserRows(tx).insert(
+                    "usr_coowner",
+                    WS,
+                    "sub_coowner",
+                    "Secondary CoOwner",
+                    "owner",
+                    now + 10_000,
+                )?;
+                steve_store::Members::new(tx).add(WS, "usr_coowner", "owner", now + 10_000)?;
+                Contacts::new(tx).insert(
+                    WS,
+                    &NewParty {
+                        user_id: Some("usr_coowner".into()),
+                        rels: vec!["me".into()],
+                        visibility: Visibility::Workspace,
+                        ..NewParty::new("contact", "Secondary CoOwner", "usr_coowner")
+                    },
+                )
+            })
+            .unwrap();
+        let dup = create_contact(env.store(), "CoOwner Twin");
+        let e_id = write_fact(
+            &env,
+            &kb,
+            "party",
+            &dup.id,
+            &dup.name,
+            "Staged move targeting secondary co-owner before promotion",
+            "ep_r3_coowner",
+        );
+        let _ = set_default_source_write_mode(&env, &kb, WriteMode::Propose);
+        let hooks = hooks_with_memory();
+        let mg_id = env
+            .store()
+            .write(|tx| merge_tx_confirmed(tx, &hooks, &viewer, ME, &dup.id, &coowner.id))
+            .unwrap();
+        if !confirmed {
+            env.store()
+                .write(|tx| {
+                    let mut moved = ContactMerges(tx)
+                        .get_strict::<serde_json::Value>(&mg_id)?
+                        .unwrap()
+                        .moved;
+                    moved["confirmed"] = json!(false);
+                    ContactMerges(tx).update_moved(&mg_id, &moved)?;
+                    Ok::<_, StoreError>(())
+                })
+                .unwrap();
+        }
+
+        let rev = env
+            .store()
+            .read(|r| {
+                Ok::<_, StoreError>(
+                    MemoryRevisions(r)
+                        .list(WS, Some(RevisionStatus::Proposed), 10)?
+                        .remove(0),
+                )
+            })
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&rev.after_block).unwrap();
+        assert_eq!(payload["target_subject_type"], "party");
+        assert_eq!(payload["target_subject_id"], coowner.id);
+        assert_eq!(payload["reattribute"], false);
+
+        // Demote the original primary owner so `coowner` is promoted to `verified_primary_me`.
+        env.store()
+            .write(|tx| {
+                steve_store::Members::new(tx).set_role(WS, ME, "member")?;
+                assert_eq!(
+                    steve_store::Members::new(tx).owners(WS)?,
+                    vec!["usr_coowner".to_string()]
+                );
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+
+        let res = env
+            .store()
+            .write(|tx| apply_proposed_party_move(tx, WS, &rev, "usr_coowner", now + 20));
+        assert!(
+            matches!(res, Err(ApiError::Conflict(_))),
+            "expected Conflict when target co-owner promoted to primary me (confirmed={confirmed}), got {res:?}"
+        );
+        let ctx_dir = kb.folder_policy().default_context_dir(WS);
+        assert!(!ctx_dir.join("me.md").exists());
+        assert!(!ctx_dir.join(format!("people/{}.md", coowner.id)).exists());
+        env.store()
+            .read(|r| {
+                assert_eq!(
+                    MemoryRevisions(r).get(&rev.id)?.unwrap().status,
+                    RevisionStatus::Proposed
+                );
+                let row = MemoryEntries(r).get(&e_id)?.unwrap();
+                assert_eq!(row.status, EntryStatus::Active);
+                assert_eq!(row.subject_type, "party");
+                assert_eq!(row.subject_id, dup.id);
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn empty_prose_entry_skips_write_tx_in_sweep_and_unblocks_propose_reattribution() {
+    // Part A: Orphaned empty-prose entry alone must stay on the read-only sweep fast path.
+    for mode in [WriteMode::DirectWrite, WriteMode::Propose] {
+        let (env, kb) = setup();
+        let (viewer, me_party) = contacts::start(&env.modules, &caller(WS, ME)).unwrap();
+        let dup = create_contact(env.store(), "Orphan Empty Twin");
+        let now = env.modules.clock.now();
+        let e_empty = write_fact(
+            &env,
+            &kb,
+            "party",
+            &dup.id,
+            &dup.name,
+            "Ephemeral text stripped before sweep",
+            "ep_r3_only_empty",
+        );
+        let ctx_dir = kb.folder_policy().default_context_dir(WS);
+        std::fs::remove_file(ctx_dir.join(format!("people/{}.md", dup.id))).unwrap();
+        env.store()
+            .write(|tx| steve_knowledge::index::remove(tx, "memory_entry", &e_empty))
+            .unwrap();
+        let _ = set_default_source_write_mode(&env, &kb, mode);
+        let hooks = hooks_with_memory();
+        env.store()
+            .write(|tx| merge_tx_confirmed(tx, &hooks, &viewer, ME, &dup.id, &me_party.id))
+            .unwrap();
+
+        let writes_before = env.store().write_tx_count();
+        let report = reconcile_workspace_party_memories(&env.modules, WS, now + 10).unwrap();
+        assert_eq!(report.moved_entries, 0);
+        assert_eq!(report.proposed_revisions, 0);
+        assert_eq!(
+            env.store().write_tx_count(),
+            writes_before,
+            "sweep must not open a write transaction for empty-prose entries in {mode:?}"
+        );
+    }
+
+    // Part B: In `Propose` mode with `[e_valid, e_empty]`, approving `e_valid`'s proposal also
+    // relocates deferred pending observations and rejection tombstones without starvation.
+    let (env, kb) = setup();
+    let (viewer, me_party) = contacts::start(&env.modules, &caller(WS, ME)).unwrap();
+    let dup = create_contact(env.store(), "Mixed Valid Empty Twin");
+    let now = env.modules.clock.now();
+    let valid_text = "Prefers concise changelog bullet summaries";
+    let empty_text = "Orphaned bullet removed directly from disk";
+    let e_valid = write_fact(
+        &env,
+        &kb,
+        "party",
+        &dup.id,
+        &dup.name,
+        valid_text,
+        "ep_r3_valid",
+    );
+    // Place `e_empty` on a separate front-matter-scoped file and strip both the file and cached
+    // chunk so moving `e_valid` out of `people/<dup>.md` does not reconcile `e_empty` to `Deleted`;
+    // `e_empty` stays `Active` with empty prose when `me_reattribution_blocked_by_sources` runs.
+    let ctx_dir = kb.folder_policy().default_context_dir(WS);
+    let orphan_rel = "notes/orphan.md";
+    let orphan_md = format!(
+        "---\nsubject_type: party\nsubject_id: {}\n---\n\n# Orphan\n\n## Facts\n\n- {empty_text}\n",
+        dup.id
+    );
+    std::fs::create_dir_all(ctx_dir.join("notes")).unwrap();
+    std::fs::write(ctx_dir.join(orphan_rel), &orphan_md).unwrap();
+    let policy = kb.folder_policy().clone();
+    let e_empty = env
+        .store()
+        .write(|tx| {
+            let src = memory_file::ensure_default_memory_source(tx, &policy, WS, ME, now)?;
+            let doc_id = "kd_r3_orphan".to_string();
+            Documents(tx).insert_doc(
+                WS,
+                &NewDoc {
+                    id: doc_id.clone(),
+                    source_id: src.id.clone(),
+                    r#ref: orphan_rel.into(),
+                    title: "Orphan".into(),
+                    mime: "text/markdown".into(),
+                    size: orphan_md.len() as i64,
+                    mtime: Some(now),
+                    created_by: ME.into(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            let doc = Documents(tx).doc(&doc_id)?.unwrap();
+            memory_file::reconcile_memory_file(tx, &doc, &src, &orphan_md, now)?;
+            let id = MemoryEntries(tx).by_source_path(&src.id, orphan_rel)?[0]
+                .id
+                .clone();
+            steve_knowledge::index::remove(tx, "memory_entry", &id)?;
+            Ok::<_, ApiError>(id)
+        })
+        .unwrap();
+    std::fs::remove_file(ctx_dir.join(orphan_rel)).unwrap();
+    seed_pending_obs_and_tombstone(
+        &env,
+        &kb,
+        &dup,
+        "Schedules fountain pen nib tuning every October",
+        "Never store roasted coffee beans inside freezers",
+        "ep_r3_obs",
+        now,
+    );
+    let _ = set_default_source_write_mode(&env, &kb, WriteMode::Propose);
+
+    let hooks = hooks_with_memory();
+    env.store()
+        .write(|tx| merge_tx_confirmed(tx, &hooks, &viewer, ME, &dup.id, &me_party.id))
+        .unwrap();
+    let rev = env
+        .store()
+        .read(|r| {
+            let mut revs = MemoryRevisions(r).list(WS, Some(RevisionStatus::Proposed), 10)?;
+            assert_eq!(revs.len(), 1);
+            Ok::<_, StoreError>(revs.remove(0))
+        })
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&rev.after_block).unwrap();
+    assert_eq!(payload["entry_ids"], json!([e_valid]));
+
+    let writes_before_approve = env.store().write_tx_count();
+    let _ = reconcile_workspace_party_memories(&env.modules, WS, now + 5).unwrap();
+    assert_eq!(
+        env.store().write_tx_count(),
+        writes_before_approve,
+        "already-proposed valid entry alongside empty-prose orphan must stay on read-only path"
+    );
+
+    env.store()
+        .write(|tx| apply_proposed_party_move(tx, WS, &rev, ME, now + 10))
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(ctx_dir.join("me.md"))
+            .unwrap()
+            .contains(valid_text)
+    );
+    env.store()
+        .read(|r| {
+            let obs = Observations(r).list_pending_for_subject(WS, "me", "me")?;
+            assert_eq!(obs.len(), 1);
+            assert_eq!(obs[0].source_tier, SourceTrustTier::Tier1Owner);
+            assert_eq!(obs[0].origin_class, OriginClass::OwnerReattributed);
+            assert_eq!(obs[0].target_rel_path, "me.md");
+            assert_eq!(
+                MemoryEntries(r).get(&e_empty)?.unwrap().status,
+                EntryStatus::Active,
+                "e_empty must still be Active with empty prose to exercise the unblock guard"
+            );
+            assert_eq!(
+                RejectedPatterns(r).list_for_subject(WS, "me", "me")?.len(),
+                1
+            );
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    let writes_after_approve = env.store().write_tx_count();
+    let _ = reconcile_workspace_party_memories(&env.modules, WS, now + 15).unwrap();
+    assert_eq!(env.store().write_tx_count(), writes_after_approve);
+}
+
+#[test]
+fn apply_proposed_move_allows_legacy_non_me_merge_without_merge_row() {
+    let (env, kb) = setup();
+    let (_viewer, me_party) = contacts::start(&env.modules, &caller(WS, ME)).unwrap();
+    let now = env.modules.clock.now();
+    let dup = create_contact(env.store(), "Legacy Non-Me Source");
+    let bob = create_contact(env.store(), "Ordinary Target Bob");
+    let fact_text = "Historical contact note with no merges table record";
+    let e_id = write_fact(
+        &env,
+        &kb,
+        "party",
+        &dup.id,
+        &dup.name,
+        fact_text,
+        "ep_r3_legacy_bob",
+    );
+    let _ = set_default_source_write_mode(&env, &kb, WriteMode::Propose);
+
+    // Simulate a merged party row with no corresponding row in `merges`.
+    env.store()
+        .write(|tx| {
+            let mut cs = Contacts::new(tx);
+            cs.update(
+                &dup.id,
+                &PartyPatch {
+                    status: Some("merged".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            cs.set_merged_into(&dup.id, Some(&bob.id))?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    let report = reconcile_workspace_party_memories(&env.modules, WS, now + 5).unwrap();
+    assert_eq!(report.proposed_revisions, 1);
+    let rev = env
+        .store()
+        .read(|r| {
+            Ok::<_, StoreError>(
+                MemoryRevisions(r)
+                    .list(WS, Some(RevisionStatus::Proposed), 10)?
+                    .remove(0),
+            )
+        })
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&rev.after_block).unwrap();
+    assert!(payload["merge_id"].is_null());
+    assert_eq!(payload["target_subject_type"], "party");
+    assert_eq!(payload["target_subject_id"], bob.id);
+
+    env.store()
+        .write(|tx| apply_proposed_party_move(tx, WS, &rev, ME, now + 10))
+        .unwrap();
+    let ctx_dir = kb.folder_policy().default_context_dir(WS);
+    assert!(
+        std::fs::read_to_string(ctx_dir.join(format!("people/{}.md", bob.id)))
+            .unwrap()
+            .contains(fact_text)
+    );
+    env.store()
+        .read(|r| {
+            assert_eq!(
+                MemoryRevisions(r).get(&rev.id)?.unwrap().status,
+                RevisionStatus::Applied
+            );
+            let row = MemoryEntries(r).get(&e_id)?.unwrap();
+            assert_eq!(row.subject_type, "party");
+            assert_eq!(row.subject_id, bob.id);
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    // A `merge_id: null` proposal targeting `me` must still be rejected with Conflict.
+    let mut forged_me_rev = rev;
+    let forged_payload = json!({
+        "version": 1,
+        "kind": "merge",
+        "workspace_id": WS,
+        "source_id": forged_me_rev.source_id,
+        "from_party_id": dup.id,
+        "into_party_id": me_party.id,
+        "target_subject_type": "me",
+        "target_subject_id": "me",
+        "target_rel_path": "me.md",
+        "merge_id": null,
+        "reattribute": true,
+        "proof": null,
+        "entry_ids": [e_id],
+    });
+    forged_me_rev.status = RevisionStatus::Proposed;
+    forged_me_rev.after_block = forged_payload.to_string();
+    env.store()
+        .write(|tx| {
+            let created = MemoryRevisions(tx).insert(&NewMemoryRevision {
+                workspace_id: WS,
+                source_id: &forged_me_rev.source_id,
+                rel_path: "me.md",
+                entry_id: Some(&e_id),
+                op: RevisionOp::Update,
+                write_mode: WriteMode::Propose,
+                status: RevisionStatus::Proposed,
+                heading_path: "",
+                before_block: "",
+                after_block: &forged_me_rev.after_block,
+                diff_preview: "",
+                reason: &forged_me_rev.reason,
+                origin_class: OriginClass::OwnerReattributed.code(),
+                actor: ME,
+                now: now + 15,
+                applied_at: None,
+            })?;
+            Contacts::new(tx).set_merged_into(&dup.id, Some(&me_party.id))?;
+            let err = apply_proposed_party_move(tx, WS, &created, ME, now + 16);
+            assert!(matches!(err, Err(ApiError::Conflict(_))));
+            Ok::<_, ApiError>(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn split_dedup_does_not_preserve_verified_when_target_has_conflict() {
+    let (env, kb) = setup();
+    let (viewer, me_party) = contacts::start(&env.modules, &caller(WS, ME)).unwrap();
+    let dup = create_contact(env.store(), "Conflicted Dedup Twin");
+    let now = env.modules.clock.now();
+    let shared = "Run database vacuum check after Sunday archival export";
+    let tgt_id = write_fact(
+        &env,
+        &kb,
+        "me",
+        "me",
+        "Personal Context",
+        shared,
+        "ep_r3_conf_tgt",
+    );
+    let _src_id = write_fact(
+        &env,
+        &kb,
+        "party",
+        &dup.id,
+        &dup.name,
+        shared,
+        "ep_r3_conf_src",
+    );
+    let hooks = hooks_with_memory();
+    let mg_id = env
+        .store()
+        .write(|tx| merge_tx_confirmed(tx, &hooks, &viewer, ME, &dup.id, &me_party.id))
+        .unwrap();
+    env.store()
+        .write(|tx| {
+            let row = MemoryEntries(tx).get(&tgt_id)?.unwrap();
+            MemoryEntries(tx).relocate_entry(
+                &tgt_id,
+                &RelocateEntry {
+                    rel_path: &row.rel_path,
+                    doc_id: row.doc_id.as_deref(),
+                    block_anchor: &row.block_anchor,
+                    obsidian_id: row.obsidian_id.as_deref(),
+                    heading_path: &row.heading_path,
+                    line_start: row.line_start,
+                    line_end: row.line_end,
+                    subject_type: &row.subject_type,
+                    subject_id: &row.subject_id,
+                    source_tier: row.source_tier,
+                    origin_class: row.origin_class,
+                    confidence_tier: ConfidenceTier::Verified,
+                    episode_count: row.episode_count,
+                    correction_count: row.correction_count,
+                    has_conflict: true,
+                    level: row.level,
+                    visibility: &row.visibility,
+                    status: row.status,
+                    verified_at: row.verified_at,
+                    now: now + 5,
+                },
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    env.store()
+        .write(|tx| split_tx(tx, &hooks, &viewer, ME, &mg_id))
+        .unwrap();
+    env.store()
+        .read(|r| {
+            assert_eq!(
+                MemoryEntries(r).get(&tgt_id)?.unwrap().confidence_tier,
+                ConfidenceTier::Contested
+            );
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+}
