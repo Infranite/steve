@@ -16,8 +16,7 @@ import { Segmented } from "@/ui"
 type State = { s: "loading" } | { s: "ok"; v: NavUsage } | { s: "error"; msg: string }
 
 function groupLabel(t: ReturnType<typeof useT>, group: NavGroup | "account"): string {
-  if (group === "primary") return t("stats:v2.nav.groupPrimary")
-  if (group === "more") return t("stats:v2.nav.groupFooter")
+  if (group === "today") return t("stats:v2.nav.groupPrimary")
   if (group === "account") return t("stats:v2.nav.groupAccount")
   return t(`core:navGroup.${group}`)
 }

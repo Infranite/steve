@@ -4,7 +4,14 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
-import { buildItemHierarchy, type ItemHierarchyRow } from "@/items-hierarchy"
+import { RunningNowPill } from "@/running-pill"
+import {
+  buildItemHierarchy,
+  excludeFoldedDigestChildren,
+  groupHierarchyByStatus,
+  isDigestParentItem,
+  type ItemHierarchyRow,
+} from "@/items-hierarchy"
 import { laneOf } from "@/item-lanes"
 import { archive, bulk, closedSt, deleteItem, DOMAIN_CATS, getItems, isKind, itemDisplayState, itemDisplayStatus, itemOf, kindOf, kindTags, st, tag, tagCatLabel, useShellStore, type Item } from "@/store"
 import { BotName, Chips, Empty, go, Group, KindTag, openSheet, Page, SectionLabel, Segmented, StatusDot } from "@/ui"
@@ -29,7 +36,7 @@ const sortLabel = (k: ItemsSort) => tr(({ updated: "views:items.sortUpdated", du
 /** finished and dropped items shown before “显示全部”; the rest are a click away */
 const CLOSED_SHOWN = 8
 /** a filter select in the toolbar: compact, and muted until it narrows the list */
-const FILTER = (set: boolean) => cn("steve-select-soft h-7 px-2 type-callout", set ? "bg-accent font-medium! text-foreground" : "text-muted-foreground"); const openGroups = new Set<string>(), collapsedParents = new Set<string>()
+const FILTER = (set: boolean) => cn("steve-select-soft h-7 px-2 type-callout", set ? "bg-accent font-medium! text-foreground" : "text-muted-foreground"); const openGroups = new Set<string>(), collapsedParents = new Set<string>(), expandedParents = new Set<string>()
 /** the list, filtered: the stats page's drill-downs land here (“在事项页查看”) */
 export const showItems = (f: "all" | "wait" | "run", project?: string, bot?: string) => { filt = f; projF = project ?? "all"; botF = bot ?? "all"; tagF = "all"; kindF = "all"; q = ""; itemsView = "list"; go("#/items") }
 export const showTag = (id: string) => { if (isKind(tag(id))) kindF = id; else tagF = id; filt = "all"; itemsView = "list"; go("#/items") }
@@ -46,7 +53,7 @@ export function ItemsView() {
   const history = useArchived(arch)
   const pool = arch ? history.rows.map((view) => itemOf(view)) : getItems()
   /* the counts above, the 等你 / 进行中 filters, the board's columns and the running-status pill sort items one way (item-lanes.ts) */
-  const unarchived = getItems().filter((i) => !i.arch)
+  const unarchived = excludeFoldedDigestChildren(getItems().filter((i) => !i.arch))
   const open = unarchived.map((i) => laneOf(itemDisplayState(i)))
   let xs = pool.filter((i) => (arch || filt === "all" || (filt === "wait" && laneOf(itemDisplayState(i)) === "needs") || (filt === "run" && laneOf(itemDisplayState(i)) === "running") || (filt === "star" && i.star))
     && (botF === "all" || i.b === botF) && (tagF === "all" || !!i.tags?.includes(tagF)) && (kindF === "all" || (kindF === "none" ? !kindOf(i) : !!i.tags?.includes(kindF))) && (projF === "all" || (projF === "none" ? !i.project : i.project === projF)) && (!q || i.t.includes(q) || i.id.toLowerCase().includes(q.toLowerCase())))
@@ -62,10 +69,17 @@ export function ItemsView() {
   /* the project, bot, kind and plan columns only when the visible items carry them (across all groups) */
   const multiProj = new Set(xs.map((i) => i.project).filter(Boolean)).size > 1, multiBot = new Set(xs.map((i) => i.b).filter(Boolean)).size > 1
   const showKind = xs.some((i) => !!kindOf(i)), showPlan = xs.some(itemShowsPlan)
-  const toggleParent = (id: string) => { collapsedParents.has(id) ? collapsedParents.delete(id) : collapsedParents.add(id); r() }
+  const toggleParent = (item: Item) => {
+    if (isDigestParentItem(item)) {
+      expandedParents.has(item.id) ? expandedParents.delete(item.id) : expandedParents.add(item.id)
+    } else {
+      collapsedParents.has(item.id) ? collapsedParents.delete(item.id) : collapsedParents.add(item.id)
+    }
+    r()
+  }
   const rowOf = (entry: ItemHierarchyRow) => {
     const i = entry.item
-    const toggle = entry.descendantCount > 0 ? () => toggleParent(i.id) : undefined
+    const toggle = entry.descendantCount > 0 ? () => toggleParent(i) : undefined
     if (arch) {
       return <div key={i.id} className="flex items-center"><div className="min-w-0 flex-1"><ItemRow i={i} proj={multiProj} bot={multiBot} kind={showKind} plan={showPlan} depth={entry.depth} childCount={entry.descendantCount} collapsed={entry.collapsed} onToggleCollapse={toggle} nestedUnderParent={entry.nestedUnderParent} /></div>
         <Button size="xs" variant="ghost" className="shrink-0 text-muted-foreground" onClick={() => archive([i.id], false)} data-unarchive={i.id}>{t("views:items.restore")}</Button>
@@ -77,8 +91,8 @@ export function ItemsView() {
   const subText = arch ? t("views:items.subArch") : t("views:items.sub", { run: runCount, wait: waitCount })
   return (
     <Page scrollRef={scroll} virtual={itemsView === "list"} title={t("views:items.title")} sub={subText} max={1080}
-      actions={<>{itemsView === "list" && !arch && <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => { selecting = !selecting; selected.clear(); r() }} data-select-mode>{selecting ? t("views:items.selectDone") : t("views:items.select")}</Button>}<Button size="sm" onClick={() => openSheet("newItem")} data-new-item><PlusIcon />{t("views:items.newItem")}</Button></>}
-      toolbar={<span className="hidden sm:block">{seg}</span>}>
+      actions={<><span className="sm:hidden" data-items-activity-mobile><RunningNowPill className="steve-rn-head" align="end" quiet /></span>{itemsView === "list" && !arch && <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => { selecting = !selecting; selected.clear(); r() }} data-select-mode>{selecting ? t("views:items.selectDone") : t("views:items.select")}</Button>}<Button size="sm" onClick={() => openSheet("newItem")} data-new-item><PlusIcon />{t("views:items.newItem")}</Button></>}
+      toolbar={<><span className="hidden sm:inline-flex" data-items-activity><RunningNowPill align="end" /></span><span className="hidden sm:block">{seg}</span></>}>
       <AlertDialog open={!!confirmDel} onOpenChange={(o) => !o && setConfirmDel(null)}>
         <AlertDialogContent>
           <AlertDialogHeader><AlertDialogTitle>{t("views:items.deleteTitle", { id: confirmDel })}</AlertDialogTitle><AlertDialogDescription>{t("views:items.deleteDesc")}</AlertDialogDescription></AlertDialogHeader>
@@ -130,16 +144,66 @@ export function ItemsView() {
       )}
       <div key={itemsView}>
       {itemsView === "list" && (xs.length ? (arch || sortBy !== "updated"
-        ? <Group><VirtualList rows={buildItemHierarchy(xs, collapsedParents)} scroll={scroll} render={rowOf} /></Group>
-        : <div className="flex flex-col gap-8">{groups.map(([s, l]) => {
-            const g = xs.filter((i) => itemDisplayStatus(i) === s), fold = closedSt(s) && !openGroups.has(s) && g.length > CLOSED_SHOWN + 2
-            return g.length ? (
-              <section key={s} data-items-group={s}>
-                <SectionLabel className="mb-1 text-tertiary" right={fold || openGroups.has(s) ? <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => { openGroups.has(s) ? openGroups.delete(s) : openGroups.add(s); r() }} data-group-more={s}>{fold ? t("views:items.showAll", { count: g.length }) : t("views:items.collapse")}</Button> : undefined}>
-                  <span className="inline-flex items-center gap-2"><StatusDot s={s} />{l}</span><Count n={g.length} />
-                </SectionLabel>
-                <Group><VirtualList rows={buildItemHierarchy(fold ? g.slice(0, CLOSED_SHOWN) : g, collapsedParents)} scroll={scroll} render={rowOf} /></Group>
-              </section>) : null })}</div>)
+        ? <Group><VirtualList rows={buildItemHierarchy(xs, collapsedParents, expandedParents)} scroll={scroll} render={rowOf} /></Group>
+        : (() => {
+            const buckets = groupHierarchyByStatus<Item["st"]>(
+              xs,
+              collapsedParents,
+              expandedParents,
+              (root) => itemDisplayStatus(root),
+            )
+            const renderGroup = (
+              groupKey: Item["st"],
+              dotStatus: Item["st"] | "idle",
+              label: string,
+              canFold: boolean,
+            ) => {
+              const trees = buckets.get(groupKey) ?? []
+              if (!trees.length) return null
+              const fold = canFold && !openGroups.has(groupKey) && trees.length > CLOSED_SHOWN + 2
+              const visibleTrees = fold ? trees.slice(0, CLOSED_SHOWN) : trees
+              const visibleRows = visibleTrees.flat()
+              return (
+                <section key={groupKey} data-items-group={groupKey}>
+                  <SectionLabel
+                    className="mb-1 text-tertiary"
+                    right={
+                      fold || openGroups.has(groupKey) ? (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="text-muted-foreground"
+                          onClick={() => {
+                            openGroups.has(groupKey) ? openGroups.delete(groupKey) : openGroups.add(groupKey)
+                            r()
+                          }}
+                          data-group-more={groupKey}
+                        >
+                          {fold ? t("views:items.showAll", { count: trees.length }) : t("views:items.collapse")}
+                        </Button>
+                      ) : undefined
+                    }
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <StatusDot s={dotStatus} />
+                      {label}
+                    </span>
+                    <span data-items-group-count={trees.length}>
+                      <Count n={trees.length} />
+                    </span>
+                  </SectionLabel>
+                  <Group>
+                    <VirtualList rows={visibleRows} scroll={scroll} render={rowOf} />
+                  </Group>
+                </section>
+              )
+            }
+            return (
+              <div className="flex flex-col gap-8">
+                {groups.map(([s, l]) => renderGroup(s, s, l, closedSt(s)))}
+              </div>
+            )
+          })())
         : <Empty title={arch ? t("views:items.emptyArch") : getItems().length ? t("views:items.emptyFiltered") : t("views:items.emptyNone")} sub={arch ? (st.cfg.archDays === "0" ? t("views:items.archManual") : t("views:items.archAuto", { count: Number(st.cfg.archDays) })) : getItems().length ? undefined : t("views:items.emptyNoneSub")} />)}
       {arch && history.more && <Button size="sm" variant="ghost" onClick={() => void history.load()}>{t("common:action.more")}</Button>}
       {itemsView === "board" && <Suspense><ItemsBoard xs={xs} cap={CLOSED_SHOWN} /></Suspense>}

@@ -92,7 +92,6 @@ export default {
   },
   signals: {
     title: "信号",
-    sub: "邮件、IM、日程等外部信息，以及 Bot 怎么处理的",
     byOutcome: "按结果",
     bySource: "按来源",
     today: "今天",

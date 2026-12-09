@@ -16,7 +16,7 @@ use steve_node_api::testkit::{FakeNode, Scripted, build};
 use steve_node_api::*;
 use steve_store::{BusEvent, FileRef, FnPublisher, Store, StoreError};
 
-use steve_runtime::FakeClock;
+use steve_runtime::{Clock, FakeClock};
 
 #[derive(Default)]
 struct Ends(
@@ -5156,6 +5156,475 @@ async fn reconcile_halves_snapshot_page_limit_for_legacy_200_entry_node() {
             && node_checks::binding_phase_by_session(&store, &S).unwrap_or_default() == "ready"
     })
     .await;
+}
+
+#[tokio::test]
+async fn cancel_after_prompt_on_unsent_start_turn_still_delivers_both_prompts_in_order() {
+    let h = hub();
+    h.bind();
+    h.ready().await;
+    h.node.refuse(
+        "start_turn",
+        Some(Error::later(Code::Busy, "hold start_turn")),
+    );
+    h.rt.prompt(S, "one", "user", &[]).unwrap();
+    let start_op = node_checks::command_operation_id_by_method(&h.store, "start_turn").unwrap();
+    eventually_sync("refused before acceptance", || {
+        node_checks::command_lease_generation_by_method(&h.store, "start_turn").unwrap() >= 1
+    })
+    .await;
+
+    assert_eq!(h.rt.prompt(S, "two", "user", &[]).unwrap(), Planned::Busy);
+    assert!(h.rt.cancel_after_prompt(S).unwrap());
+    assert_eq!(
+        h.cmd_state(&start_op),
+        "pending",
+        "AfterPrompt must not cancel an unsent start_turn locally"
+    );
+    assert_eq!(h.commands("cancel"), 0);
+
+    h.node.refuse("start_turn", None);
+    eventually_sync("cancel sent with AfterPrompt", || h.count("cancel") == 1).await;
+    let op_id = OperationId::try_from(start_op).unwrap();
+    assert_eq!(h.node.cancel_mode(&op_id), Some(CancelMode::AfterPrompt));
+    assert_eq!(h.turn_texts(), ["one"]);
+
+    let first = h.attempts()[0].clone();
+    let mut cancelled = build::done();
+    cancelled.outcome = Outcome::Cancelled;
+    h.node.finish(&first, cancelled).await.unwrap();
+    eventually_sync("second turn starts", || h.count("start_turn") == 2).await;
+    assert_eq!(h.turn_texts(), ["one", "two"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn immediate_cancel_upgrades_pending_after_prompt_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use steve_node_api::testkit::Point;
+
+    // Part 1: unsent start_turn stays pending under AfterPrompt preserving Node send backoff, then Immediate settles it locally.
+    let h1 = clocked_hub();
+    h1.bind();
+    h1.ready().await;
+    h1.node
+        .refuse("start_turn", Some(Error::later(Code::Busy, "hold")));
+    h1.rt.prompt(S, "one", "user", &[]).unwrap();
+    let op_a = node_checks::command_operation_id_by_method(&h1.store, "start_turn").unwrap();
+    eventually_sync("refused once", || {
+        node_checks::command_lease_generation_by_method(&h1.store, "start_turn").unwrap() >= 1
+    })
+    .await;
+    let retry_before = node_checks::command_retry_at_by_operation(&h1.store, &op_a).unwrap();
+    assert!(retry_before > h1.clock().now());
+    assert!(h1.rt.cancel_after_prompt(S).unwrap());
+    assert_eq!(
+        node_checks::command_retry_at_by_operation(&h1.store, &op_a).unwrap(),
+        retry_before,
+        "AfterPrompt must preserve Node Busy send-level backoff"
+    );
+    assert_eq!(h1.cmd_state(&op_a), "pending");
+    assert!(h1.rt.cancel(S).unwrap());
+    assert_eq!(h1.cmd_state(&op_a), "rejected");
+    assert_eq!(h1.commands("cancel"), 0);
+    h1.node.refuse("start_turn", None);
+    eventually_sync("unsent turn ended", || !h1.ends().is_empty()).await;
+
+    // Part 2: Immediate arriving while AfterPrompt cancel r0 is unsettled triggers r1 once r0 finishes.
+    let h2 = hub();
+    h2.bind();
+    let exec = h2.running("two").await;
+    let op_b =
+        node_checks::attempt_operation_id_by_attempt(&h2.store, exec.attempt().as_str()).unwrap();
+    let op_b_id = OperationId::try_from(op_b).unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let gate_hook = gate.clone();
+    let held_once = AtomicBool::new(false);
+    h2.node.set_hook(move |point| {
+        if matches!(point, Point::BeforeAccept("cancel")) && !held_once.swap(true, Ordering::SeqCst)
+        {
+            let _ = entered_tx.send(());
+            let (lock, cv) = &*gate_hook;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+    });
+
+    assert!(h2.rt.cancel_after_prompt(S).unwrap());
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    // r0 is currently in BeforeAccept("cancel") so Intent::Cancel is Unsettled.
+    assert!(h2.rt.cancel(S).unwrap());
+    assert_eq!(h2.commands("cancel"), 1);
+
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    eventually_sync("upgraded Immediate cancel dispatched", || {
+        h2.commands("cancel") == 2 && h2.count("cancel") == 2
+    })
+    .await;
+    assert_eq!(h2.node.cancel_mode(&op_b_id), Some(CancelMode::Immediate));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_not_open_reopen_under_after_prompt_carries_after_prompt_to_replacement_attempt() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use steve_node_api::testkit::Point;
+
+    // 1) AfterPrompt during pre-accept SessionNotOpen reopens, starts replacement attempt,
+    //    and sends Cancel { mode: AfterPrompt } on the replacement attempt instead of dropping.
+    let h = hub();
+    h.bind();
+    h.one_turn("hello").await;
+    h.node.restart();
+    assert_eq!(h.phase(), "ready");
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let gate_hook = gate.clone();
+    let held_once = AtomicBool::new(false);
+    h.node.set_hook(move |point| {
+        if matches!(point, Point::BeforeAccept("start_turn"))
+            && !held_once.swap(true, Ordering::SeqCst)
+        {
+            let _ = entered_tx.send(());
+            let (lock, cv) = &*gate_hook;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+    });
+
+    h.rt.prompt(S, "again", "user", &[]).unwrap();
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+    assert!(h.rt.cancel_after_prompt(S).unwrap());
+
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    eventually_sync(
+        "reopened and replacement start_turn + AfterPrompt cancel sent",
+        || h.count("open_session") == 2 && h.count("start_turn") == 2 && h.count("cancel") == 1,
+    )
+    .await;
+    let turns: i64 = node_checks::attempt_distinct_turn_id_count(&h.store).unwrap();
+    assert_eq!(turns, 2, "replacement attempt must belong to the same turn");
+    assert!(h.prompt_of(2).contains("again"));
+    let op2 = node_checks::latest_command_operation_id_by_method(&h.store, "start_turn").unwrap();
+    assert_eq!(
+        h.node.cancel_mode(&OperationId::try_from(op2).unwrap()),
+        Some(CancelMode::AfterPrompt)
+    );
+    let exec2 = h.attempts()[2].clone();
+    let mut cancelled = build::done();
+    cancelled.outcome = Outcome::Cancelled;
+    cancelled.stop_reason = "cancelled".into();
+    h.node.finish(&exec2, cancelled).await.unwrap();
+    eventually_sync("cancelled end", || h.ends().len() == 2).await;
+    assert_eq!(h.ends()[1].1, "cancelled");
+
+    // 2) Negative guard: Immediate cancel under SessionNotOpen must NOT reopen; ends in "error".
+    let h_imm = hub();
+    h_imm.bind();
+    h_imm.one_turn("hello").await;
+    h_imm.node.restart();
+
+    let (entered_tx2, entered_rx2) = std::sync::mpsc::channel();
+    let gate2 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let gate2_hook = gate2.clone();
+    let held_once2 = AtomicBool::new(false);
+    h_imm.node.set_hook(move |point| {
+        if matches!(point, Point::BeforeAccept("start_turn"))
+            && !held_once2.swap(true, Ordering::SeqCst)
+        {
+            let _ = entered_tx2.send(());
+            let (lock, cv) = &*gate2_hook;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+    });
+
+    h_imm.rt.prompt(S, "again", "user", &[]).unwrap();
+    tokio::task::spawn_blocking(move || entered_rx2.recv().unwrap())
+        .await
+        .unwrap();
+    assert!(h_imm.rt.cancel(S).unwrap());
+
+    {
+        let (lock, cv) = &*gate2;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    eventually_sync("immediate refused ends error", || h_imm.ends().len() == 2).await;
+    assert_eq!(h_imm.count("open_session"), 1, "Immediate must not reopen");
+    assert_eq!(h_imm.ends()[1].1, "error");
+    assert!(!h_imm.rt.is_busy(S));
+}
+
+#[tokio::test]
+async fn gateway_retry_under_after_prompt_carries_after_prompt_to_retry_attempt() {
+    // 1) AfterPrompt arriving during gateway retry backoff expedites `start_turn` without waiting
+    //    for the retry delay, carries AfterPrompt to the retry attempt, and lets queued follow-up
+    //    work start once the cancelled retry settles.
+    let h = clocked_hub();
+    h.bind();
+    let exec1 = h.running("hello").await;
+    h.transient_failure(&exec1).await;
+    let exec2 = h.attempts()[1].clone();
+    assert!(
+        h.rt.same_turn(exec1.attempt().as_str(), exec2.attempt().as_str())
+            .unwrap()
+    );
+    let op2 =
+        node_checks::attempt_operation_id_by_attempt(&h.store, exec2.attempt().as_str()).unwrap();
+    assert!(
+        node_checks::command_retry_at_by_operation(&h.store, &op2).unwrap() > h.clock().now(),
+        "retry must be scheduled in the future before AfterPrompt arrives"
+    );
+    assert_eq!(
+        h.count("start_turn"),
+        1,
+        "retry must stay on gateway backoff before AfterPrompt arrives"
+    );
+    assert_eq!(h.rt.prompt(S, "two", "user", &[]).unwrap(), Planned::Busy);
+    assert!(h.rt.cancel_after_prompt(S).unwrap());
+    assert!(
+        node_checks::command_retry_at_by_operation(&h.store, &op2).unwrap() <= h.clock().now(),
+        "AfterPrompt must pull waiting gateway retry retry_at to now"
+    );
+
+    eventually_sync(
+        "expedited retry start_turn and AfterPrompt cancel sent",
+        || h.count("start_turn") == 2 && h.count("cancel") == 1,
+    )
+    .await;
+    assert_eq!(
+        h.node.cancel_mode(&OperationId::try_from(op2).unwrap()),
+        Some(CancelMode::AfterPrompt)
+    );
+
+    let mut cancelled = build::done();
+    cancelled.outcome = Outcome::Cancelled;
+    cancelled.stop_reason = "cancelled".into();
+    h.node.finish(&exec2, cancelled.clone()).await.unwrap();
+    eventually_sync("follow-up starts after cancelled retry", || {
+        h.count("start_turn") == 3
+    })
+    .await;
+    assert_eq!(h.attempts().len(), 3);
+    assert_eq!(h.turn_texts(), ["hello", "hello", "two"]);
+    let exec3 = h.attempts()[2].clone();
+    assert!(
+        !h.rt
+            .same_turn(exec2.attempt().as_str(), exec3.attempt().as_str())
+            .unwrap()
+    );
+    assert!(h.ends().is_empty());
+    h.node.finish(&exec3, build::done()).await.unwrap();
+    eventually_sync("follow-up turn ends", || h.ends().len() == 1).await;
+    assert_eq!(h.ends()[0].1, "end_turn");
+
+    // 2) AfterPrompt already requested before a pre-cancel `Retry::Later` failure retries with
+    //    zero backoff and carries AfterPrompt to the retry attempt without sleeping or skipping retry_at.
+    let h2 = clocked_hub();
+    h2.bind();
+    let exec2_a = h2.running("hello").await;
+    assert!(h2.rt.cancel_after_prompt(S).unwrap());
+    eventually_sync("first cancel sent", || h2.count("cancel") == 1).await;
+
+    h2.transient_failure(&exec2_a).await;
+    let exec2_b = h2.attempts()[1].clone();
+    assert!(
+        h2.rt
+            .same_turn(exec2_a.attempt().as_str(), exec2_b.attempt().as_str())
+            .unwrap()
+    );
+    let op2_b = node_checks::attempt_operation_id_by_attempt(&h2.store, exec2_b.attempt().as_str())
+        .unwrap();
+    assert!(
+        node_checks::command_retry_at_by_operation(&h2.store, &op2_b).unwrap() <= h2.clock().now(),
+        "AfterPrompt gateway retry must schedule retry_at <= now with zero backoff"
+    );
+    assert!(h2.ends().is_empty());
+
+    eventually_sync(
+        "zero-backoff retry start_turn and AfterPrompt cancel sent",
+        || h2.count("start_turn") == 2 && h2.count("cancel") == 2,
+    )
+    .await;
+    assert_eq!(
+        h2.node.cancel_mode(&OperationId::try_from(op2_b).unwrap()),
+        Some(CancelMode::AfterPrompt)
+    );
+    h2.node.finish(&exec2_b, cancelled).await.unwrap();
+    eventually_sync("cancelled end", || h2.ends().len() == 1).await;
+    assert_eq!(h2.ends()[0].1, "cancelled");
+    assert_eq!(h2.attempts().len(), 2);
+
+    // 3) Negative guard: Immediate cancel suppresses gateway retry cleanly.
+    let h_imm = clocked_hub();
+    h_imm.bind();
+    let exec_imm = h_imm.running("hello").await;
+    assert!(h_imm.rt.cancel(S).unwrap());
+    eventually_sync("immediate cancel sent", || h_imm.count("cancel") == 1).await;
+
+    let mut c = build::done();
+    c.outcome = Outcome::Failed;
+    c.stop_reason = "error".into();
+    c.transient = true;
+    c.error = Some(Error::later(Code::Unavailable, "temporary service failure"));
+    h_imm.node.finish(&exec_imm, c).await.unwrap();
+    eventually_sync("immediate ends without retry", || h_imm.ends().len() == 1).await;
+    assert_eq!(h_imm.attempts().len(), 1);
+}
+
+#[tokio::test]
+async fn immediate_stop_succeeds_after_refused_after_prompt_cancel() {
+    let h = hub();
+    h.bind();
+    let exec = h.running("one").await;
+    let start_op = node_checks::command_operation_id_by_method(&h.store, "start_turn").unwrap();
+    h.node
+        .refuse_next("cancel", Error::new(Code::Invalid, "not now"));
+    assert!(h.rt.cancel_after_prompt(S).unwrap());
+    eventually_sync("after_prompt cancel refused", || {
+        node_checks::command_count_cancel_rejected(&h.store).unwrap() == 1
+    })
+    .await;
+
+    assert!(h.rt.cancel(S).unwrap());
+    eventually_sync("immediate stop sent after refused after_prompt", || {
+        h.count("cancel") == 1
+    })
+    .await;
+    assert_eq!(h.commands("cancel"), 2);
+    assert_eq!(
+        h.node
+            .cancel_mode(&OperationId::try_from(start_op).unwrap()),
+        Some(CancelMode::Immediate)
+    );
+
+    let mut cancelled = build::done();
+    cancelled.outcome = Outcome::Cancelled;
+    cancelled.stop_reason = "cancelled".into();
+    h.node.finish(&exec, cancelled).await.unwrap();
+    eventually_sync("cancelled end", || h.ends().len() == 1).await;
+    assert_eq!(h.ends()[0].1, "cancelled");
+}
+
+#[tokio::test]
+async fn after_prompt_preserves_node_send_level_backoff() {
+    let h = clocked_hub();
+    h.bind();
+    h.ready().await;
+    h.node
+        .refuse("start_turn", Some(Error::later(Code::Exhausted, "budget")));
+    h.rt.prompt(S, "one", "user", &[]).unwrap();
+    let op = node_checks::command_operation_id_by_method(&h.store, "start_turn").unwrap();
+    eventually_sync("refused once", || {
+        node_checks::command_lease_generation_by_method(&h.store, "start_turn").unwrap() >= 1
+    })
+    .await;
+
+    let retry_at = node_checks::command_retry_at_by_operation(&h.store, &op).unwrap();
+    assert!(retry_at > h.clock().now());
+    assert!(h.rt.cancel_after_prompt(S).unwrap());
+    assert_eq!(
+        node_checks::command_retry_at_by_operation(&h.store, &op).unwrap(),
+        retry_at,
+        "AfterPrompt must not bypass Node Exhausted send-level backoff"
+    );
+
+    h.advance_to(retry_at - 1).await;
+    assert_eq!(
+        node_checks::command_lease_generation_by_method(&h.store, "start_turn").unwrap(),
+        1,
+        "start_turn must not resend before Node send-level deadline"
+    );
+
+    h.node.refuse("start_turn", None);
+    h.advance_to(retry_at).await;
+    eventually_sync(
+        "start_turn and AfterPrompt cancel sent after backoff",
+        || h.count("start_turn") == 1 && h.count("cancel") == 1,
+    )
+    .await;
+    assert_eq!(
+        h.node.cancel_mode(&OperationId::try_from(op).unwrap()),
+        Some(CancelMode::AfterPrompt)
+    );
+}
+
+#[tokio::test]
+async fn after_prompt_zero_backoff_retry_respects_retry_cap() {
+    let h = clocked_hub();
+    h.bind();
+    let mut current = h.running("hello").await;
+    assert!(h.rt.cancel_after_prompt(S).unwrap());
+    eventually_sync("initial cancel sent", || h.count("cancel") == 1).await;
+
+    for retry_idx in 0..3usize {
+        h.transient_failure(&current).await;
+        let next = h.attempts()[retry_idx + 1].clone();
+        assert!(
+            h.rt.same_turn(current.attempt().as_str(), next.attempt().as_str())
+                .unwrap()
+        );
+        let next_op =
+            node_checks::attempt_operation_id_by_attempt(&h.store, next.attempt().as_str())
+                .unwrap();
+        assert!(
+            node_checks::command_retry_at_by_operation(&h.store, &next_op).unwrap()
+                <= h.clock().now(),
+            "zero-backoff retry #{retry_idx} must schedule retry_at <= now"
+        );
+        eventually_sync("zero-backoff retry and AfterPrompt cancel sent", || {
+            h.count("start_turn") == retry_idx + 2 && h.count("cancel") == retry_idx + 2
+        })
+        .await;
+        assert_eq!(
+            h.node.cancel_mode(&OperationId::try_from(next_op).unwrap()),
+            Some(CancelMode::AfterPrompt)
+        );
+        current = next;
+    }
+
+    let mut fourth = build::done();
+    fourth.outcome = Outcome::Failed;
+    fourth.stop_reason = "error".into();
+    fourth.transient = true;
+    fourth.error = Some(Error::later(Code::Unavailable, "temporary service failure"));
+    h.node.finish(&current, fourth).await.unwrap();
+
+    eventually_sync("retry cap ends turn after 4th failure", || {
+        h.ends().len() == 1
+    })
+    .await;
+    assert_eq!(
+        h.ends()[0].1,
+        steve_core::runtime::MODEL_SERVICE_UNAVAILABLE
+    );
+    assert_eq!(h.attempts().len(), 4);
+    assert_eq!(h.count("start_turn"), 4);
+    assert!(!h.rt.is_busy(S));
 }
 
 #[path = "node_runtime/restart_matrix.rs"]

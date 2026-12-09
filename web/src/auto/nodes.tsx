@@ -29,7 +29,21 @@ const isKind = (k: string): k is Kind => Object.hasOwn(KIND, k)
 /** [label, icon, group] of a node kind, in the current language */
 export const kindOf = (k: string): [string, LucideIcon, string] => (isKind(k) ? [t(`auto:kind.${k}`), KIND[k][0], t(`auto:group.${KIND[k][1]}`)] : [k, WorkflowIcon, t("auto:group.other")])
 /* an action's key in the hub → its label key */
-const ACTION_KEY = { "item.create": "itemCreate", "item.link": "itemLink", notify: "notify", digest: "digest", ignore: "ignore", reply_as: "replyAs", send_to_space: "sendToSpace" } as const
+const ACTION_KEY = {
+  "item.create": "itemCreate",
+  "item.link": "itemLink",
+  notify: "notify",
+  digest: "digest",
+  ignore: "ignore",
+  reply_as: "replyAs",
+  send_to_space: "sendToSpace",
+  "change_request.admit": "crAdmit",
+  "change_request.start_review": "crStartReview",
+  "change_request.collect_verdict": "crCollectVerdict",
+  "change_request.merge": "crMerge",
+  "change_request.rework": "crRework",
+  "change_request.escalate": "crEscalate",
+} as const
 /** an action's label in the current language; undefined for an unknown action */
 export const actionLabel = (a: string | null | undefined) => (a && Object.hasOwn(ACTION_KEY, a) ? t(`auto:action.${ACTION_KEY[a as keyof typeof ACTION_KEY]}`) : undefined)
 const EFFECT_ACTIONS = ["reply_as", "send_to_space"]
@@ -46,7 +60,7 @@ export const palette = (): { g: string; items: PaletteItem[] }[] => {
     { g: t("auto:group.connect"), items: [["http", t("auto:kind.http"), t("auto:palette.http"), { method: "GET", url: "https://", headers: {}, body: "", effect: false }], ["flow", t("auto:kind.flow"), t("auto:palette.flow"), { flow_id: "", input: {} }]] },
     { g: t("auto:group.ai"), items: [["bot", t("auto:kind.bot"), t("auto:palette.bot"), { instruction: "", branches: [yes, no] }]] },
     { g: t("auto:group.wait"), items: [["wait", t("auto:kind.wait"), t("auto:palette.wait"), { mode: "delay", delay: "30m" }], ["approve", t("auto:kind.approve"), t("auto:palette.approve"), { question: t("auto:palette.question"), options: [t("auto:palette.continue"), t("auto:palette.stop")] }]] },
-    { g: t("auto:group.result"), items: [["action", t("auto:action.itemCreate"), t("auto:palette.itemCreate"), { action: "item.create", mode: "start" }], ["action", t("auto:action.itemLink"), t("auto:palette.itemLink"), { action: "item.link", by: "thread", fallback: "create" }], ["action", t("auto:action.notify"), t("auto:palette.notify"), { action: "notify", text: "{{event.summary}}" }], ["action", t("auto:action.digest"), t("auto:palette.digest"), { action: "digest", text: "{{event.summary}}" }], ["action", t("auto:action.ignore"), t("auto:palette.ignore"), { action: "ignore", reason: "" }]] },
+    { g: t("auto:group.result"), items: [["action", t("auto:action.itemCreate"), t("auto:palette.itemCreate"), { action: "item.create" }], ["action", t("auto:action.itemLink"), t("auto:palette.itemLink"), { action: "item.link", by: "thread", fallback: "create" }], ["action", t("auto:action.notify"), t("auto:palette.notify"), { action: "notify", text: "{{event.summary}}" }], ["action", t("auto:action.digest"), t("auto:palette.digest"), { action: "digest", text: "{{event.summary}}" }], ["action", t("auto:action.ignore"), t("auto:palette.ignore"), { action: "ignore", reason: "" }]] },
   ]
 }
 
@@ -137,7 +151,7 @@ export function Inspector({ g, n, onChange, flows, sources, step, flowId }: {
         {n.kind === "approve" && <>
           <F label={t("auto:node.question")}><Textarea className="min-h-16" value={c.question ?? ""} onChange={(e) => set((x) => { x.question = e.target.value })} /></F>
           <F label={t("auto:node.options")} hint={t("auto:node.optionsHint")}><Input  defaultValue={(c.options ?? []).join(t("auto:sep.input"))} onBlur={(e) => set((x) => { x.options = list(e.target.value) })} /></F></>}
-        {n.kind === "action" && <ActionEditor c={c} set={set} />}
+        {n.kind === "action" && <ActionEditor c={c} set={set} allowItemMode={g.nodes.some((x) => x.kind === "trigger" && x.config?.source === "time")} />}
         {n.kind !== "action" && n.kind !== "trigger" && <div className="type-footnote text-muted-foreground">{t("auto:node.data")}<span className="mr-1 font-mono">event</span>{prev.map((p) => <span key={p.id} className="mr-1 font-mono" title={p.title}>{`steps.${p.id}`}</span>)}</div>}
         {!["action", "trigger", "approve"].includes(n.kind) && <div className="flex items-center justify-between gap-2 type-footnote text-muted-foreground">{t("auto:node.onFail")}
           <Pick label={t("auto:node.onFail")} value={n.on_fail || "stop"} onChange={(v) => onChange(patchNode(g, n.id, (x) => { x.on_fail = v === "stop" ? null : v }))}
@@ -263,14 +277,14 @@ function WaitEditor({ c, set }: Ed) {
   )
 }
 
-function ActionEditor({ c, set }: Ed) {
+function ActionEditor({ c, set, allowItemMode }: Ed & { allowItemMode: boolean }) {
   const a = c.action ?? "notify"
   const t = useT()
   return (
     <div className="flex flex-col gap-2" data-action-editor>
-      <F label={t("auto:actionEd.action")}><Pick label={t("auto:actionEd.action")} value={a} options={Object.keys(ACTION_KEY).map((v) => ({ v, l: actionLabel(v) }))} onChange={(v) => set((x) => { for (const k of Object.keys(x)) delete x[k]; Object.assign(x, palette().flatMap((p) => p.items).find((i) => i[3].action === v)?.[3] ?? {}, { action: v }) })} className="w-full" /></F>
+      <F label={t("auto:actionEd.action")}><Pick label={t("auto:actionEd.action")} value={a} options={Object.keys(ACTION_KEY).filter((v) => !v.startsWith("change_request.") || v === a).map((v) => ({ v, l: actionLabel(v) }))} onChange={(v) => set((x) => { for (const k of Object.keys(x)) delete x[k]; Object.assign(x, palette().flatMap((p) => p.items).find((i) => i[3].action === v)?.[3] ?? {}, { action: v }) })} className="w-full" /></F>
       {a === "item.create" && <>
-        <F label={t("auto:actionEd.mode")}><Segmented size="sm" value={c.mode ?? "start"} onChange={(v) => set((x) => { x.mode = v })} options={[["start", t("auto:actionEd.start")], ["propose", t("auto:actionEd.propose")]] as const} /></F>
+        {allowItemMode && <F label={t("auto:actionEd.mode")}><Segmented size="sm" value={c.mode ?? "start"} onChange={(v) => set((x) => { x.mode = v })} options={[["start", t("auto:actionEd.start")], ["propose", t("auto:actionEd.propose")]] as const} /></F>}
         <F label={t("auto:node.handTo")}><Pick label={t("auto:node.handToAria")} value={c.bot || "_"} options={[{ v: "_", l: t("auto:node.sourceBot") }, ...botOptions()]} onChange={(v) => set((x) => { if (v === "_") delete x.bot; else x.bot = v })} className="w-full" /></F>
         <label className="flex items-center justify-between gap-2 type-callout">{t("auto:actionEd.autoAccept")}<Switch checked={c.accept === "auto"} onCheckedChange={(v) => set((x) => { if (v) x.accept = "auto"; else delete x.accept })} aria-label={t("auto:actionEd.autoAccept")} /></label>
       </>}

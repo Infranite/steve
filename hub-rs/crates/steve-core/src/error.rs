@@ -8,6 +8,7 @@ pub enum HandoffError {
     ReadonlySession,
     SessionNotBoundToItem,
     AutoBotSwitchForbidden,
+    MainBotDefaultOwnerOnly,
 }
 
 impl HandoffError {
@@ -17,6 +18,7 @@ impl HandoffError {
             Self::ReadonlySession => "handoff.readonly_session",
             Self::SessionNotBoundToItem => "handoff.session_not_bound_to_item",
             Self::AutoBotSwitchForbidden => "handoff.auto_bot_switch_forbidden",
+            Self::MainBotDefaultOwnerOnly => "handoff.main_bot_default_owner_only",
         }
     }
 
@@ -24,6 +26,7 @@ impl HandoffError {
         match self {
             Self::NoEligibleSession | Self::ReadonlySession | Self::SessionNotBoundToItem => 409,
             Self::AutoBotSwitchForbidden => 400,
+            Self::MainBotDefaultOwnerOnly => 403,
         }
     }
 }
@@ -44,6 +47,11 @@ pub enum CoreError {
     Msg(String),
     #[error("release.maintainer_workflow_required")]
     MaintainerWorkflowRequired,
+    #[error("delegated approval red-line blocked ({rule_code}): {reason}")]
+    DelegatedRedLineBlocked {
+        rule_code: &'static str,
+        reason: String,
+    },
     #[error("{0}")]
     Handoff(HandoffError),
     #[error("{0}")]
@@ -58,6 +66,9 @@ pub enum CoreError {
     Contract(#[from] steve_types::Error),
     #[error(transparent)]
     Store(#[from] steve_store::StoreError),
+    /// Adding an item blocking dependency would form a cycle.
+    #[error("{}", steve_i18n::t!("core.item.dep_cycle"))]
+    DepCycle,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

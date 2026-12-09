@@ -46,9 +46,18 @@ fn create_and_each_status_change_leave_one_mark() {
                     title: "x".into(),
                     goal: "g".into(),
                     bot_id: "dev".into(),
+                    project_id: None,
                     phase: status.map(|phase| phase.parse().unwrap()),
                     kind: kind.map(Into::into),
-                    ..Default::default()
+                    source: None,
+                    parent: None,
+                    requested_by: Some("usr_dev".into()),
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member {
+                            id: "usr_dev".into(),
+                        },
+                    },
                 },
             )
             .unwrap()

@@ -19,7 +19,17 @@ export const weekday = (v: number | Date) => date(v, { weekday: "short" })
 /** "11月5日" / "Nov 5" */
 export const monthDay = (v: number | Date) => date(v, { month: "short", day: "numeric" })
 /** "11-05" / "11/05": a compact date further away */
-export const monthDayShort = (v: number | Date) => { const d = at(v); return t("common:time.monthDayShort", { mm: pad(d.getMonth() + 1), dd: pad(d.getDate()) }) }
+export const monthDayShort = (v: number | Date, tz?: string | null) => {
+  const zone = tz?.trim()
+  if (zone) {
+    const parts = new Intl.DateTimeFormat("en-US", { timeZone: zone, month: "2-digit", day: "2-digit" }).formatToParts(at(v))
+    const mm = parts.find((p) => p.type === "month")?.value ?? "01"
+    const dd = parts.find((p) => p.type === "day")?.value ?? "01"
+    return t("common:time.monthDayShort", { mm, dd })
+  }
+  const d = at(v)
+  return t("common:time.monthDayShort", { mm: pad(d.getMonth() + 1), dd: pad(d.getDate()) })
+}
 /** "11月5日 14:30" / "Nov 5 14:30" */
 export const monthDayTime = (v: number | Date) => t("common:time.dateAt", { date: monthDay(v), time: hm(v) })
 /** a local calendar day "YYYY-MM-DD" (no time zone shift) as monthDay: "11月5日" */

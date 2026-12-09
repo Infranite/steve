@@ -559,20 +559,39 @@ async fn dispatch_envelope(
         InboundEvent::Typing(_ev) => Ok(InboundV2Outcome::Ignored("typing")),
         InboundEvent::StreamGap(gap) => Ok(InboundV2Outcome::StreamGapRequested(gap)),
         InboundEvent::AuthStateChanged(ev) => {
-            bound.update_auth_and_write_policy(ev.auth_state, ev.write_policy);
-            let policy_val =
-                Value::from(crate::adapters::ext_ws::write_policy_name(ev.write_policy));
-            let at = now;
-            ch.connections()
-                .update_config(ws, conn, move |c| {
-                    if c.get(crate::adapters::ext_ws::WRITE_POLICY) == Some(&policy_val) {
-                        return false;
-                    }
-                    c[crate::adapters::ext_ws::WRITE_POLICY] = policy_val;
-                    c[crate::adapters::ext_ws::WRITE_POLICY_AT] = at.into();
-                    true
-                })
+            if ev.auth_state == AuthState::Ready {
+                let policy_val =
+                    Value::from(crate::adapters::ext_ws::write_policy_name(ev.write_policy));
+                let at = now;
+                ch.connections()
+                    .update_config(ws, conn, move |c| {
+                        if c.get(crate::adapters::ext_ws::WRITE_POLICY) == Some(&policy_val) {
+                            return false;
+                        }
+                        c[crate::adapters::ext_ws::WRITE_POLICY] = policy_val;
+                        c[crate::adapters::ext_ws::WRITE_POLICY_AT] = at.into();
+                        true
+                    })
+                    .await;
+                crate::adapters::ext_ws::lift_connection_refusals_if_ready(
+                    ch,
+                    conn,
+                    ev.auth_state,
+                    ev.write_policy,
+                )
                 .await;
+                ch.wake_outbox_deferred();
+                bound.update_auth_and_write_policy(ev.auth_state, ev.write_policy);
+                ch.wake_outbox_deferred();
+            } else {
+                bound.update_auth_and_write_policy(ev.auth_state, ev.write_policy);
+                tracing::debug!(
+                    conn,
+                    auth_state = ?ev.auth_state,
+                    policy = crate::adapters::ext_ws::write_policy_name(ev.write_policy),
+                    "inbound_v2: skipping persisted write_policy update and refusal lift while auth_state is not ready"
+                );
+            }
             Ok(InboundV2Outcome::AuthStateUpdated(ev.auth_state))
         }
         InboundEvent::CapabilitiesChanged(caps) => {
@@ -858,7 +877,22 @@ pub(crate) fn message_created_to_inbound(
         });
     }
 
-    msg.mine = ev.actor_origin.is_self_manual();
+    msg.mine = if ev.actor_origin.is_self_manual() {
+        if ev.sender.id == self_principal.id {
+            true
+        } else {
+            tracing::warn!(
+                event_id = ?event_id,
+                via,
+                sender_id = %ev.sender.id.as_str(),
+                self_id = %self_principal.id.as_str(),
+                "inbound_v2: ignoring ActorOrigin::SelfManual from non-self sender"
+            );
+            false
+        }
+    } else {
+        false
+    };
     if ev.is_backfill || matches!(ev.actor_origin, ActorOrigin::System | ActorOrigin::Unknown) {
         msg = msg.backfill();
     }
@@ -902,7 +936,7 @@ fn ensure_space_row(
             bot_count,
             has_external,
             membership_verified_conn: None,
-            muted: false,
+            participation_mode: steve_types::ParticipationMode::Active,
             now,
             platform: facts.platform.as_deref(),
         },
@@ -929,13 +963,20 @@ fn has_presentation_update(
     avatar_changed || url_changed
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PresentationUpdate {
+    updated: bool,
+    avatar_changed: bool,
+}
+
 fn update_presentation_only(
     w: &mut steve_store::W<'_>,
     ws: &str,
     space_id: &str,
     meta: &SpaceMetadata,
+    kind: steve_types::SpaceEventKind,
     now: i64,
-) -> ChannelResult<bool> {
+) -> ChannelResult<PresentationUpdate> {
     let existing = space_v2::get_meta(w, space_id)?;
     let prev_avatar = existing.as_ref().and_then(|p| p.avatar_asset_id.clone());
     let prev_native_url = existing.and_then(|p| p.native_url);
@@ -944,8 +985,10 @@ fn update_presentation_only(
     let native_url = normalized_native_url(meta)
         .map(str::to_owned)
         .or_else(|| prev_native_url.clone());
-    if avatar_asset_id == prev_avatar && native_url == prev_native_url {
-        return Ok(false);
+    let avatar_changed = avatar_asset_id != prev_avatar;
+    let url_changed = native_url != prev_native_url;
+    if !avatar_changed && !url_changed {
+        return Ok(PresentationUpdate::default());
     }
     space_v2::update_presentation_meta(
         w,
@@ -953,9 +996,13 @@ fn update_presentation_only(
         space_id,
         avatar_asset_id.as_deref(),
         native_url.as_deref(),
+        kind,
         now,
     )?;
-    Ok(true)
+    Ok(PresentationUpdate {
+        updated: true,
+        avatar_changed,
+    })
 }
 
 pub(crate) enum SpaceMetaFetch {
@@ -1388,11 +1435,66 @@ pub fn member_sync_inflight_waiters(ch: &Channels, conn: &str, space_ext: &str) 
     ch.member_sync_cache().inflight_waiters(conn, space_ext)
 }
 
+#[doc(hidden)]
+pub use crate::membership::MemberSyncOutcome;
+
 /// Returns `true` while an uninvalidated member sync entry for `(conn, space_ext)` is present
 /// in `in_flight`. Exposed only for deterministic integration test synchronization.
 #[doc(hidden)]
 pub fn member_sync_is_inflight(ch: &Channels, conn: &str, space_ext: &str) -> bool {
     ch.member_sync_cache().is_inflight(conn, space_ext)
+}
+
+/// Returns `true` when `GroupAvatarBackfillCache` currently suppresses `(conn, space_ext)` via an
+/// active in-flight fetch or unexpired failure/absent cooldown. Exposed only for tests.
+#[doc(hidden)]
+pub fn group_avatar_backfill_is_suppressed(ch: &Channels, conn: &str, space_ext: &str) -> bool {
+    ch.group_avatar_backfill().is_suppressed(conn, space_ext)
+}
+
+/// Runs one member sync pass using `MemberSyncCache` ticket & `stale_check` tracking **without**
+/// selecting on the task `CancellationToken`, allowing tests to pin the race between async RPC
+/// completion (`get_space` / `list_members`) and concurrent DB-level invalidation (`is_stale()`).
+#[doc(hidden)]
+pub async fn run_member_sync_v2_uncancelled_for_test(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    bound: &BoundDriver,
+    space_ext: &str,
+    is_dm: bool,
+    call_timeout: Duration,
+) -> ChannelResult<Option<MemberSyncOutcome>> {
+    let MemberSyncTicket::Lead {
+        guard,
+        cancel: _cancel,
+    } = ch
+        .member_sync_cache()
+        .begin_or_join(conn, space_ext, is_dm, None)
+    else {
+        return Ok(None);
+    };
+    let stale_check = guard.stale_check();
+    let res = crate::membership::sync_space_members_v2_with_bound(
+        &ch.downgrade(),
+        ws,
+        conn,
+        bound,
+        space_ext,
+        "test_uncancelled",
+        call_timeout,
+        None,
+        Some(&stale_check),
+    )
+    .await;
+    match &res {
+        Ok(MemberSyncOutcome::Complete) => guard.finish(true, false),
+        Ok(MemberSyncOutcome::Unavailable | MemberSyncOutcome::Stale) | Err(_) => {
+            guard.finish(false, false);
+        }
+        Ok(MemberSyncOutcome::Incomplete) => guard.finish(false, true),
+    }
+    res.map(Some)
 }
 
 /// Invalidates cooldowns, queued re-syncs, and active in-flight member syncs for `receiving_conn`
@@ -1412,6 +1514,27 @@ pub(crate) fn invalidate_space_member_syncs(
         conns.push(receiving_conn.to_owned());
     }
     ch.member_sync_cache()
+        .clear_cooldown_for_connections(&conns, space_ext);
+    Ok(())
+}
+
+/// Invalidates group avatar backfill cooldowns, marks in-flight backfills stale, and advances
+/// invalidation revisions for `receiving_conn` and every currently active connection linked to
+/// `space_id` via `space_identities` (`left_at IS NULL`).
+///
+/// Must run inside `store.write` (lock order: `store.write -> AvatarBackfillState`).
+pub(crate) fn invalidate_space_avatar_backfills(
+    w: &mut steve_store::W<'_>,
+    ch: &Channels,
+    space_id: &str,
+    receiving_conn: &str,
+    space_ext: &str,
+) -> ChannelResult<()> {
+    let mut conns = steve_store::channel_spaces::active_connections(w, space_id)?;
+    if !conns.iter().any(|c| c == receiving_conn) {
+        conns.push(receiving_conn.to_owned());
+    }
+    ch.group_avatar_backfill()
         .clear_cooldown_for_connections(&conns, space_ext);
     Ok(())
 }
@@ -1841,13 +1964,25 @@ impl GroupAvatarBackfillCache {
     }
 
     pub(crate) fn clear_cooldown(&self, conn: &str, space_id: &str) {
-        let key = (conn.to_owned(), space_id.to_owned());
+        self.clear_cooldown_for_connections([conn], space_id);
+    }
+
+    /// Atomically clears cooldowns, flags in-flight backfills as invalidated, and bumps revisions
+    /// for all `conns` linked to `space_id` under one `state` lock acquisition.
+    pub(crate) fn clear_cooldown_for_connections<I, S>(&self, conns: I, space_id: &str)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.cooldowns.remove(&key);
-        if let Some(invalidated) = st.in_flight.get_mut(&key) {
-            *invalidated = true;
+        for conn in conns {
+            let key = (conn.as_ref().to_owned(), space_id.to_owned());
+            st.cooldowns.remove(&key);
+            if let Some(invalidated) = st.in_flight.get_mut(&key) {
+                *invalidated = true;
+            }
+            st.bump_revision(key);
         }
-        st.bump_revision(key);
     }
 }
 
@@ -2272,7 +2407,15 @@ fn apply_empty_space_metadata(
             .increment(1);
         }
     }
-    update_presentation_only(w, ws, &snap.id, meta, now)
+    Ok(update_presentation_only(
+        w,
+        ws,
+        &snap.id,
+        meta,
+        steve_types::SpaceEventKind::Data,
+        now,
+    )?
+    .updated)
 }
 
 struct AvatarBackfillSnapshot {
@@ -2825,8 +2968,17 @@ async fn handle_space_updated(
                 && has_presentation_update(meta, None, None)
             {
                 let space_id = change.space_id.clone();
-                ch.store()
-                    .write(|w| update_presentation_only(w, ws, &space_id, meta, now).map(|_| ()))?;
+                ch.store().write(|w| {
+                    update_presentation_only(
+                        w,
+                        ws,
+                        &space_id,
+                        meta,
+                        steve_types::SpaceEventKind::Data,
+                        now,
+                    )
+                    .map(|_| ())
+                })?;
             }
             return Ok(InboundV2Outcome::SpaceSynced {
                 space_id: change.space_id,
@@ -2860,9 +3012,16 @@ async fn handle_space_updated(
                     let space_id = change.space_id.clone();
                     ch.store().write(|w| {
                         crate::avatars::sync_space_v2_metadata(
-                            w, ws, &space_id, meta, false, None, now,
+                            w,
+                            ws,
+                            &space_id,
+                            meta,
+                            false,
+                            None,
+                            steve_types::SpaceEventKind::Data,
+                            now,
                         )?;
-                        ch.group_avatar_backfill().clear_cooldown(conn, ext);
+                        invalidate_space_avatar_backfills(w, ch, &space_id, conn, ext)?;
                         invalidate_space_member_syncs(w, ch, &space_id, conn, ext)?;
                         Ok::<_, crate::ChannelError>(())
                     })?;
@@ -2908,112 +3067,189 @@ async fn handle_space_updated(
     }
 
     let facts = ch.facts(ws, conn)?;
-    let (space_id, space_is_dm) = ch.store().write(|w| -> ChannelResult<(String, bool)> {
-        let system_id = facts_system(w, &facts.account_id)?;
-        let space = ensure_space_row(
-            w,
-            ws,
-            conn,
-            &facts,
-            &system_id,
-            ext,
-            ev.metadata.as_ref(),
-            now,
-        )?;
-        if matches!(ev.change, SpaceChangeKind::Unarchived) {
-            registration::set_state(w, &space.id, registration::State::Active, now)?;
-        }
-        if let Some(meta) = ev.metadata.as_ref() {
-            match ev.change {
-                SpaceChangeKind::Renamed | SpaceChangeKind::AvatarChanged => {
-                    // Presentation-only updates MUST NEVER refresh `membership_verified_conn` or
-                    // `membership_verified_at` (prevents TTL resurrection on rename/avatar change).
-                    if !meta.name.trim().is_empty() {
-                        registration::rename_only(w, &space.id, meta.name.trim(), now)?;
+    let (space_id, space_is_dm, renamed_avatar_changed) =
+        ch.store()
+            .write(|w| -> ChannelResult<(String, bool, bool)> {
+                let system_id = facts_system(w, &facts.account_id)?;
+                let space = ensure_space_row(
+                    w,
+                    ws,
+                    conn,
+                    &facts,
+                    &system_id,
+                    ext,
+                    ev.metadata.as_ref(),
+                    now,
+                )?;
+                let unarchived = matches!(ev.change, SpaceChangeKind::Unarchived)
+                    && space.status == "archived"
+                    && steve_store::channel_spaces::is_active_connection(w, &space.id, conn)?
+                    && registration::set_state(w, &space.id, registration::State::Active, now)?;
+                let mut renamed_avatar_changed = false;
+                if let Some(meta) = ev.metadata.as_ref() {
+                    match ev.change {
+                        SpaceChangeKind::Renamed | SpaceChangeKind::AvatarChanged => {
+                            // Presentation-only updates MUST NEVER refresh `membership_verified_conn` or
+                            // `membership_verified_at` (prevents TTL resurrection on rename/avatar change).
+                            let renamed = !meta.name.trim().is_empty()
+                                && registration::rename_only(w, &space.id, meta.name.trim(), now)?;
+                            // Name changes alter config-plane identity; avatar-only presentation updates
+                            // stay Data across all ingress/backfill/event paths.
+                            let event_kind = if renamed {
+                                steve_types::SpaceEventKind::Config
+                            } else {
+                                steve_types::SpaceEventKind::Data
+                            };
+                            let pres =
+                                update_presentation_only(w, ws, &space.id, meta, event_kind, now)?;
+                            if renamed && !pres.updated {
+                                registration::emit(
+                                    w,
+                                    ws,
+                                    &space.id,
+                                    steve_types::SpaceEventKind::Config,
+                                );
+                            }
+                            if ev.change == SpaceChangeKind::Renamed && pres.avatar_changed {
+                                renamed_avatar_changed = true;
+                            }
+                            // Fail-closed escalation if the update reports external members.
+                            if meta.external_boundary == ExternalBoundary::HasExternal {
+                                crate::avatars::sync_space_v2_metadata(
+                                    w,
+                                    ws,
+                                    &space.id,
+                                    meta,
+                                    false,
+                                    None,
+                                    steve_types::SpaceEventKind::Data,
+                                    now,
+                                )?;
+                                invalidate_space_member_syncs(w, ch, &space.id, conn, ext)?;
+                            }
+                        }
+                        _ => {
+                            // Metadata/boundary/unarchive updates invalidate verification until full
+                            // paginated member sync re-verifies completeness (`members_complete = false`,
+                            // `verified_conn = None`).
+                            let trimmed_name = meta.name.trim();
+                            let name_changed =
+                                !trimmed_name.is_empty() && space.name != trimmed_name;
+                            let described = if !trimmed_name.is_empty() {
+                                let next_members = meta
+                                    .member_count
+                                    .and_then(|c| i64::try_from(c).ok())
+                                    .unwrap_or(space.member_count);
+                                let next_bot_count = meta.bot_member_count.map(i64::from);
+                                let next_has_external = space.has_external
+                                    || meta.external_boundary == ExternalBoundary::HasExternal;
+                                let changed = name_changed
+                                    || (next_members > 0 && space.member_count != next_members)
+                                    || space.bot_count != next_bot_count
+                                    || space.has_external != next_has_external
+                                    || space.membership_verified_conn.is_some()
+                                    || space.membership_verified_at.is_some();
+                                if changed {
+                                    registration::describe(
+                                        w,
+                                        &space.id,
+                                        trimmed_name,
+                                        next_members,
+                                        next_bot_count,
+                                        meta.external_boundary == ExternalBoundary::HasExternal,
+                                        None,
+                                        now,
+                                    )?;
+                                }
+                                changed
+                            } else {
+                                false
+                            };
+                            let mut invalidated = meta.clone();
+                            invalidated.human_member_count = None;
+                            if invalidated.external_boundary != ExternalBoundary::HasExternal {
+                                invalidated.external_boundary = ExternalBoundary::Unknown;
+                            }
+                            let event_kind = if unarchived || name_changed {
+                                steve_types::SpaceEventKind::Config
+                            } else {
+                                steve_types::SpaceEventKind::Data
+                            };
+                            let meta_emitted = crate::avatars::sync_space_v2_metadata(
+                                w,
+                                ws,
+                                &space.id,
+                                &invalidated,
+                                false,
+                                None,
+                                event_kind,
+                                now,
+                            )?;
+                            if (unarchived || described) && !meta_emitted {
+                                registration::emit(w, ws, &space.id, event_kind);
+                            }
+                        }
                     }
-                    update_presentation_only(w, ws, &space.id, meta, now)?;
-                    // Fail-closed escalation if the update reports external members.
-                    if meta.external_boundary == ExternalBoundary::HasExternal {
-                        crate::avatars::sync_space_v2_metadata(
-                            w, ws, &space.id, meta, false, None, now,
-                        )?;
-                        invalidate_space_member_syncs(w, ch, &space.id, conn, ext)?;
+                } else if !matches!(
+                    ev.change,
+                    SpaceChangeKind::Renamed | SpaceChangeKind::AvatarChanged
+                ) {
+                    // Even when `ev.metadata` is omitted, boundary/metadata/unarchive updates MUST
+                    // invalidate verification fail-closed BEFORE attempting a follow-up member sync.
+                    let prev_meta = space_v2::get_meta(w, &space.id)?;
+                    let had_verified_state = space.membership_verified_conn.is_some()
+                        || space.membership_verified_at.is_some()
+                        || prev_meta.as_ref().is_some_and(|m| {
+                            m.members_complete
+                                || m.external_boundary != ExternalBoundary::Unknown
+                                || m.human_member_count.is_some()
+                        });
+                    if had_verified_state {
+                        registration::clear_membership_verified(w, &space.id, now)?;
+                    }
+                    if unarchived || had_verified_state {
+                        let event_kind = if unarchived {
+                            steve_types::SpaceEventKind::Config
+                        } else {
+                            steve_types::SpaceEventKind::Data
+                        };
+                        registration::emit(w, ws, &space.id, event_kind);
                     }
                 }
-                _ => {
-                    // Metadata/boundary/unarchive updates invalidate verification until full
-                    // paginated member sync re-verifies completeness (`members_complete = false`,
-                    // `verified_conn = None`).
-                    if !meta.name.trim().is_empty() {
-                        registration::describe(
-                            w,
-                            &space.id,
-                            meta.name.trim(),
-                            meta.member_count
-                                .and_then(|c| i64::try_from(c).ok())
-                                .unwrap_or(space.member_count),
-                            meta.bot_member_count.map(i64::from),
-                            meta.external_boundary == ExternalBoundary::HasExternal,
-                            None,
-                            now,
-                        )?;
-                    }
-                    let mut invalidated = meta.clone();
-                    invalidated.human_member_count = None;
-                    if invalidated.external_boundary != ExternalBoundary::HasExternal {
-                        invalidated.external_boundary = ExternalBoundary::Unknown;
-                    }
-                    crate::avatars::sync_space_v2_metadata(
-                        w,
-                        ws,
-                        &space.id,
-                        &invalidated,
-                        false,
-                        None,
-                        now,
-                    )?;
+                // Invalidate caches *inside* the SQLite write transaction (lock order:
+                // `store.write -> cache state`) so no in-flight background task can observe stale valid
+                // state after this commit.
+                if renamed_avatar_changed
+                    || matches!(
+                        ev.change,
+                        SpaceChangeKind::AvatarChanged
+                            | SpaceChangeKind::Joined
+                            | SpaceChangeKind::MetadataChanged
+                            | SpaceChangeKind::Unarchived
+                    )
+                {
+                    invalidate_space_avatar_backfills(w, ch, &space.id, conn, ext)?;
                 }
-            }
-        } else if !matches!(
-            ev.change,
-            SpaceChangeKind::Renamed | SpaceChangeKind::AvatarChanged
-        ) {
-            // Even when `ev.metadata` is omitted, boundary/metadata/unarchive updates MUST
-            // invalidate verification fail-closed BEFORE attempting a follow-up member sync.
-            registration::clear_membership_verified(w, &space.id, now)?;
-        }
-        // Invalidate caches *inside* the SQLite write transaction (lock order:
-        // `store.write -> cache state`) so no in-flight background task can observe stale valid
-        // state after this commit.
-        if matches!(
-            ev.change,
-            SpaceChangeKind::AvatarChanged
-                | SpaceChangeKind::Joined
-                | SpaceChangeKind::MetadataChanged
-                | SpaceChangeKind::Unarchived
-        ) {
-            ch.group_avatar_backfill().clear_cooldown(conn, ext);
-        }
-        if matches!(
-            ev.change,
-            SpaceChangeKind::Unarchived
-                | SpaceChangeKind::ExternalBoundaryChanged
-                | SpaceChangeKind::MetadataChanged
-        ) {
-            invalidate_space_member_syncs(w, ch, &space.id, conn, ext)?;
-        }
-        let is_dm = space.kind == "dm"
-            && ev
-                .metadata
-                .as_ref()
-                .is_none_or(|m| matches!(m.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote));
-        Ok((space.id, is_dm))
-    })?;
+                if matches!(
+                    ev.change,
+                    SpaceChangeKind::Unarchived
+                        | SpaceChangeKind::ExternalBoundaryChanged
+                        | SpaceChangeKind::MetadataChanged
+                ) {
+                    invalidate_space_member_syncs(w, ch, &space.id, conn, ext)?;
+                }
+                let is_dm = space.kind == "dm"
+                    && ev.metadata.as_ref().is_none_or(|m| {
+                        matches!(m.kind, V2SpaceKind::Direct | V2SpaceKind::SelfNote)
+                    });
+                Ok((space.id, is_dm, renamed_avatar_changed))
+            })?;
 
-    if ev
-        .metadata
-        .as_ref()
-        .is_some_and(|m| !m.name.trim().is_empty())
+    if renamed_avatar_changed
+        || ev
+            .metadata
+            .as_ref()
+            .is_some_and(|m| !m.name.trim().is_empty())
         || matches!(
             ev.change,
             SpaceChangeKind::AvatarChanged
@@ -3273,8 +3509,17 @@ async fn handle_message_created(
         && has_presentation_update(meta, None, None)
     {
         let space_id_pres = inbound.space_id.clone();
-        ch.store()
-            .write(|w| update_presentation_only(w, ws, &space_id_pres, meta, now).map(|_| ()))?;
+        ch.store().write(|w| {
+            update_presentation_only(
+                w,
+                ws,
+                &space_id_pres,
+                meta,
+                steve_types::SpaceEventKind::Data,
+                now,
+            )
+            .map(|_| ())
+        })?;
     }
 
     if !inbound.blocked
@@ -3351,7 +3596,7 @@ async fn handle_message_created(
             )
             .await;
             let t_respond = Instant::now();
-            let r = ch.respond(ws, conn, &inbound).await?;
+            let r = Box::pin(ch.respond(ws, conn, &inbound)).await?;
             timings.respond_ms = timings.respond_ms.saturating_add(elapsed_ms(t_respond));
             inbound.response = Some(r);
         }
@@ -3587,7 +3832,14 @@ async fn handle_system_notice(
             now,
         )?;
         if let Some(meta) = prefetched_meta {
-            let _ = update_presentation_only(w, ws, &space.id, meta, now)?;
+            let _ = update_presentation_only(
+                w,
+                ws,
+                &space.id,
+                meta,
+                steve_types::SpaceEventKind::Data,
+                now,
+            )?;
         }
         if let (Some(actor_ref), Some(asset_id)) =
             (notice_actor.as_ref(), notice_actor_avatar.as_deref())
@@ -4086,7 +4338,19 @@ async fn handle_membership_changed(
     let has_external = ev
         .external_boundary
         .map(|b| b == ExternalBoundary::HasExternal);
+    let finalize = crate::membership::V2MembershipMetaFinalize {
+        external_boundary: ev.external_boundary,
+        member_count: ev.member_count.and_then(|v| u32::try_from(v).ok()),
+        has_external_member: ev
+            .members
+            .iter()
+            .any(|m| m.principal.is_external || m.principal.kind == PrincipalKind::ExternalGuest),
+        now,
+    };
 
+    // Perform member row updates, fail-closed metadata invalidation (`members_complete = false`,
+    // `verified_conn = None`), and cross-connection cache invalidation in a single SQLite write
+    // transaction per event so no in-flight sync can observe the new roster with stale validity.
     let space_id = match ev.change {
         MembershipChangeKind::Added => {
             let members = ev
@@ -4111,14 +4375,13 @@ async fn handle_membership_changed(
                     }
                 })
                 .collect();
-            ch.on_space_event(
+            ch.apply_v2_membership_change(
                 ws,
                 conn,
-                SpaceEvent::MembersAdded {
-                    space_ext_id: space_ext.to_owned(),
-                    members,
-                    has_external,
-                },
+                space_ext,
+                crate::membership::V2MembershipMutation::Added(members),
+                has_external,
+                finalize,
             )
             .await?
             .map(|c| c.space_id)
@@ -4129,24 +4392,71 @@ async fn handle_membership_changed(
                 .iter()
                 .map(|m| principal_to_handle(&system_id, realm, &m.principal))
                 .collect();
-            ch.on_space_event(
+            ch.apply_v2_membership_change(
                 ws,
                 conn,
-                SpaceEvent::MembersRemoved {
-                    space_ext_id: space_ext.to_owned(),
-                    members: handles,
-                    has_external,
-                },
+                space_ext,
+                crate::membership::V2MembershipMutation::Removed(handles),
+                has_external,
+                finalize,
             )
             .await?
             .map(|c| c.space_id)
         }
         MembershipChangeKind::RoleChanged => {
-            ch.store().read(|r| -> ChannelResult<Option<String>> {
-                Ok(
-                    spaces::find_as(r, ws, conn, space_ext, facts.platform.as_deref())?
-                        .map(|s| s.id),
-                )
+            let owner_actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
+            let source_label = format!("channel:{}", facts.adapter);
+            ch.store().write(|w| -> ChannelResult<Option<String>> {
+                let Some(space) =
+                    spaces::find_as(w, ws, conn, space_ext, facts.platform.as_deref())?
+                else {
+                    return Ok(None);
+                };
+                let prev = space_v2::get_meta(w, &space.id)?;
+                crate::membership::finalize_v2_membership_meta(
+                    w,
+                    ws,
+                    &space.id,
+                    prev.as_ref(),
+                    false,
+                    &finalize,
+                )?;
+                for m in &ev.members {
+                    if is_self_bot_principal(&hello, &m.principal) {
+                        continue;
+                    }
+                    let Some(asset_id) = crate::avatars::sanitize_avatar_asset_id(
+                        m.principal.avatar_asset_id.as_ref(),
+                    ) else {
+                        continue;
+                    };
+                    let sender = principal_to_sender(&system_id, realm, &m.principal);
+                    let is_bot =
+                        m.principal.kind == PrincipalKind::Bot || map_member_role(m.role) == "bot";
+                    if let Some(id) = identify_with_aliases(
+                        w,
+                        ws,
+                        conn,
+                        &facts.created_by,
+                        &sender.handle,
+                        &sender.aliases,
+                        m.principal.display_name.as_deref(),
+                        &source_label,
+                        is_bot,
+                    ) {
+                        crate::avatars::persist_v2_account_avatar(
+                            w,
+                            ch.party_hooks(),
+                            ws,
+                            owner_actor,
+                            conn,
+                            &id.account_id,
+                            Some(&asset_id),
+                        );
+                    }
+                }
+                invalidate_space_member_syncs(w, ch, &space.id, conn, space_ext)?;
+                Ok(Some(space.id))
             })?
         }
     };
@@ -4154,79 +4464,6 @@ async fn handle_membership_changed(
     let Some(space_id) = space_id else {
         return Ok(InboundV2Outcome::Ignored("membership_unknown_space"));
     };
-
-    // Any membership change invalidates prior `members_complete`, `human_member_count`, and
-    // `membership_verified_*` fail-closed (never refreshing `verified_conn` from stale state).
-    ch.store().write(|w| -> ChannelResult<()> {
-        let prev = space_v2::get_meta(w, &space_id)?;
-        let boundary = if ev.external_boundary == Some(ExternalBoundary::HasExternal)
-            || prev
-                .as_ref()
-                .is_some_and(|p| p.external_boundary == ExternalBoundary::HasExternal)
-            || ev.members.iter().any(|m| {
-                m.principal.is_external || m.principal.kind == PrincipalKind::ExternalGuest
-            }) {
-            ExternalBoundary::HasExternal
-        } else {
-            ExternalBoundary::Unknown
-        };
-        space_v2::update_meta(
-            w,
-            ws,
-            &space_id,
-            &space_v2::SpaceV2MetaUpdate {
-                avatar_asset_id: prev.as_ref().and_then(|p| p.avatar_asset_id.as_deref()),
-                native_url: prev.as_ref().and_then(|p| p.native_url.as_deref()),
-                external_boundary: boundary,
-                members_complete: false,
-                member_count: ev.member_count.and_then(|v| u32::try_from(v).ok()),
-                human_member_count: None,
-                bot_member_count: None,
-                verified_conn: None,
-            },
-            now,
-        )?;
-        if matches!(ev.change, MembershipChangeKind::RoleChanged) {
-            let owner_actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
-            let source_label = format!("channel:{}", facts.adapter);
-            for m in &ev.members {
-                if is_self_bot_principal(&hello, &m.principal) {
-                    continue;
-                }
-                let Some(asset_id) =
-                    crate::avatars::sanitize_avatar_asset_id(m.principal.avatar_asset_id.as_ref())
-                else {
-                    continue;
-                };
-                let sender = principal_to_sender(&system_id, realm, &m.principal);
-                let is_bot =
-                    m.principal.kind == PrincipalKind::Bot || map_member_role(m.role) == "bot";
-                if let Some(id) = identify_with_aliases(
-                    w,
-                    ws,
-                    conn,
-                    &facts.created_by,
-                    &sender.handle,
-                    &sender.aliases,
-                    m.principal.display_name.as_deref(),
-                    &source_label,
-                    is_bot,
-                ) {
-                    crate::avatars::persist_v2_account_avatar(
-                        w,
-                        ch.party_hooks(),
-                        ws,
-                        owner_actor,
-                        conn,
-                        &id.account_id,
-                        Some(&asset_id),
-                    );
-                }
-            }
-        }
-        invalidate_space_member_syncs(w, ch, &space_id, conn, space_ext)?;
-        Ok(())
-    })?;
 
     ch.space_prefetch().clear_cooldown(conn, space_ext);
 
@@ -5463,5 +5700,47 @@ mod tests {
             cache.begin_or_join("c1", "sp_overflow", false, None),
             MemberSyncTicket::Lead { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn group_avatar_backfill_clear_cooldown_for_connections_batches_and_isolates() {
+        let cache = GroupAvatarBackfillCache::with_config(
+            Duration::from_secs(30),
+            Duration::from_secs(600),
+            2,
+        );
+        let rev_c1 = cache.revision("c1", "sp_shared");
+        let rev_c3 = cache.revision("c3", "sp_shared");
+        let rev_other = cache.revision("c1", "sp_other");
+
+        assert!(cache.record_absent_if_unchanged("c1", "sp_shared", rev_c1));
+        assert!(cache.record_absent_if_unchanged("c3", "sp_shared", rev_c3));
+        assert!(cache.record_absent_if_unchanged("c1", "sp_other", rev_other));
+        assert!(cache.is_suppressed("c1", "sp_shared"));
+
+        let guard_c2 = cache
+            .try_begin("c2", "sp_shared")
+            .expect("c2 acquires in-flight slot");
+
+        cache.clear_cooldown_for_connections(["c1", "c2"], "sp_shared");
+
+        assert!(!cache.is_suppressed("c1", "sp_shared"));
+        assert!(cache.has_changed_since("c1", "sp_shared", rev_c1));
+        assert!(
+            !cache.record_absent_if_unchanged("c1", "sp_shared", rev_c1),
+            "stale pre-invalidation revision must not re-arm absent cooldown"
+        );
+        assert!(!cache.is_suppressed("c1", "sp_shared"));
+
+        guard_c2.finish(AvatarBackfillOutcome::Absent);
+        assert!(
+            !cache.is_suppressed("c2", "sp_shared"),
+            "invalidated in-flight avatar backfill must not re-arm absent cooldown"
+        );
+
+        assert!(cache.is_suppressed("c3", "sp_shared"));
+        assert!(!cache.has_changed_since("c3", "sp_shared", rev_c3));
+        assert!(cache.is_suppressed("c1", "sp_other"));
+        assert!(!cache.has_changed_since("c1", "sp_other", rev_other));
     }
 }

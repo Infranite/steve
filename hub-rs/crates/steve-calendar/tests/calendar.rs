@@ -546,6 +546,7 @@ async fn cursor_changes_one_meeting_in_two_calendars_settings_and_tools() {
         bot_id: "agent".into(),
         item_id: None,
         session_id: Some("s1".into()),
+        ..Default::default()
     };
     let out: Value = serde_json::from_str(
         &tools::call(
@@ -1935,6 +1936,7 @@ async fn paused_source_keeps_19_calendars_and_events_read_only_and_resumes_immed
         bot_id: "agent".into(),
         item_id: None,
         session_id: Some("s_paused".into()),
+        ..Default::default()
     };
     let tool_ev: Value = serde_json::from_str(
         &tools::call(&h.cal, &cx, tools::GET, &json!({"event": sample_ev_id}))
@@ -2061,4 +2063,228 @@ async fn paused_source_keeps_19_calendars_and_events_read_only_and_resumes_immed
     assert_eq!(st, 200, "{resumed_agenda}");
     assert!(titles(&resumed_agenda).contains(&"Post-resume sync".to_string()));
     task.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn call_scoped_isolates_connections_and_rejects_other_people() {
+    let h = setup().await;
+    h.env.clock.set(at("2026-11-18T08:00:00+08:00"));
+    let chen = h.contact("陈默", steve_calendar::sources::DEMO_COLLEAGUE);
+
+    // Connect both cal_demo (conn_a) and cal_script (conn_b).
+    let conn_a = h.connect("cal_demo", &[("tz", "Asia/Shanghai")]).await;
+    assert!(
+        h.cal
+            .sync_connection(WS, &conn_a, false)
+            .await
+            .unwrap()
+            .source
+    );
+
+    *h.script.calendars.lock().unwrap() = vec![RemoteCalendar {
+        id: "b_priv".into(),
+        name: "B Private".into(),
+        role: Some("owner".into()),
+        ..Default::default()
+    }];
+    let t0 = at("2026-11-19T11:00:00+08:00");
+    *h.script.all.lock().unwrap() = vec![RemoteEvent {
+        id: "rev_b".into(),
+        title: Some("B Connection Event".into()),
+        start: When::at(t0),
+        end: When::at(t0 + 3_600_000),
+        ..Default::default()
+    }];
+    let conn_b = h.connect("cal_script", &[]).await;
+    assert!(
+        h.cal
+            .sync_connection(WS, &conn_b, false)
+            .await
+            .unwrap()
+            .source
+    );
+
+    let a_cals = h.calendars(&conn_a);
+    let a_mine_cal = a_cals
+        .iter()
+        .find(|c| c.role == "owner")
+        .expect("demo owner calendar");
+    let a_person_cal = a_cals
+        .iter()
+        .find(|c| c.party_id.as_deref() == Some(chen.as_str()))
+        .expect("demo colleague person calendar");
+    let a_mine_ev = h
+        .events(&a_mine_cal.id)
+        .into_iter()
+        .next()
+        .expect("demo owner event");
+    let a_person_ev = h
+        .events(&a_person_cal.id)
+        .into_iter()
+        .next()
+        .expect("demo person event");
+    let b_cal = &h.calendars(&conn_b)[0];
+    let b_ev = &h.events(&b_cal.id)[0];
+
+    let cx = McpCx {
+        ws: WS.into(),
+        user: ME.into(),
+        bot_id: "steve".into(),
+        item_id: None,
+        session_id: None,
+        ..Default::default()
+    };
+    let scope_a = tools::CalendarReadScope {
+        allowed_connections: Some(std::collections::HashSet::from([conn_a.clone()])),
+        allow_other_people: false,
+    };
+
+    // Agenda sees conn_a owner events, omits conn_b and Person events.
+    let agenda: Value = serde_json::from_str(
+        &tools::call_scoped(
+            &h.cal,
+            &cx,
+            &scope_a,
+            tools::AGENDA,
+            &json!({"from": "2026-11-18", "to": "2026-11-22"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let agenda_titles = titles(&agenda);
+    assert!(
+        agenda_titles.contains(&a_mine_ev.title.clone().unwrap()),
+        "{agenda}"
+    );
+    assert!(
+        !agenda_titles.contains(&"B Connection Event".to_string()),
+        "{agenda}"
+    );
+    assert!(
+        !agenda_titles.contains(&a_person_ev.title.clone().unwrap_or_default()),
+        "{agenda}"
+    );
+
+    // Search omits conn_b events under scope_a.
+    let search_b: Value = serde_json::from_str(
+        &tools::call_scoped(
+            &h.cal,
+            &cx,
+            &scope_a,
+            tools::SEARCH,
+            &json!({"query": "B Connection Event"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(titles(&search_b).is_empty(), "{search_b}");
+
+    // GET succeeds for conn_a owner event, refuses conn_b and Person events.
+    let got_a: Value = serde_json::from_str(
+        &tools::call_scoped(
+            &h.cal,
+            &cx,
+            &scope_a,
+            tools::GET,
+            &json!({"event": a_mine_ev.id}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(got_a["id"], a_mine_ev.id);
+    assert!(
+        tools::call_scoped(
+            &h.cal,
+            &cx,
+            &scope_a,
+            tools::GET,
+            &json!({"event": b_ev.id}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        tools::call_scoped(
+            &h.cal,
+            &cx,
+            &scope_a,
+            tools::GET,
+            &json!({"event": a_person_ev.id}),
+        )
+        .await
+        .is_err()
+    );
+
+    // FIND_TIME works for self (`[]` or `["me"]`) and rejects other people without enumerating contacts.
+    for people in [json!([]), json!(["me"])] {
+        let slots: Value = serde_json::from_str(
+            &tools::call_scoped(
+                &h.cal,
+                &cx,
+                &scope_a,
+                tools::FIND_TIME,
+                &json!({"people": people, "duration_min": 30, "from": "2026-11-19T09:00", "to": "2026-11-19"}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!slots["slots"].as_array().unwrap().is_empty(), "{slots}");
+    }
+    let err_known = tools::call_scoped(
+        &h.cal,
+        &cx,
+        &scope_a,
+        tools::FIND_TIME,
+        &json!({"people": ["陈默"], "duration_min": 30}),
+    )
+    .await
+    .unwrap_err();
+    let err_id = tools::call_scoped(
+        &h.cal,
+        &cx,
+        &scope_a,
+        tools::FIND_TIME,
+        &json!({"people": [chen], "duration_min": 30}),
+    )
+    .await
+    .unwrap_err();
+    let err_unknown = tools::call_scoped(
+        &h.cal,
+        &cx,
+        &scope_a,
+        tools::FIND_TIME,
+        &json!({"people": ["不存在的同事"], "duration_min": 30}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_known, err_unknown);
+    assert_eq!(err_id, err_unknown);
+
+    // Default unrestricted `tools::call` still sees both connections and colleague free/busy.
+    let unfiltered: Value = serde_json::from_str(
+        &tools::call(
+            &h.cal,
+            &cx,
+            tools::AGENDA,
+            &json!({"from": "2026-11-18", "to": "2026-11-22"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(titles(&unfiltered).contains(&"B Connection Event".to_string()));
+    assert!(
+        tools::call(
+            &h.cal,
+            &cx,
+            tools::FIND_TIME,
+            &json!({"people": ["陈默"], "duration_min": 30, "from": "2026-11-19T09:00", "to": "2026-11-19"}),
+        )
+        .await
+        .is_ok()
+    );
 }

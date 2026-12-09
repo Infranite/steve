@@ -1,9 +1,10 @@
 import { fixtureItem, fixtureWait, seedItems } from "./view-data"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { SidebarInset, SidebarProvider } from "../../src/components/ui/sidebar"
 import { st, useStore, type Item, type Bot, type Wait } from "../../src/store"
 import { Page } from "../../src/ui"
+import { RunningNowPill } from "../../src/running-pill"
 import { Sidebar } from "../../src/shell"
 document.documentElement.classList.toggle("dark", matchMedia("(prefers-color-scheme: dark)").matches)
 /* the running-status pill in the sidebar and, on a phone, in the page header: an item that works, one that asks, one
@@ -23,5 +24,21 @@ seedItems(new URLSearchParams(location.search).has("none") ? [item("ST-29", "已
   item("ST-10", "等前置完成后发布", { st: "block", progress: "等 ST-43 完成" }),
   item("ST-29", "已结束的旧事项", { st: "done", phase: "closed" }),
 ])
-function App() { useStore(); return <SidebarProvider><Sidebar route="items" /><SidebarInset className="relative min-w-0 overflow-hidden"><Page title="事项">正文</Page></SidebarInset></SidebarProvider> }
-createRoot(document.getElementById("root")!).render(<App />)
+function App() {
+  useStore()
+  return (
+    <SidebarProvider>
+      <Sidebar route="items" />
+      <SidebarInset className="relative min-w-0 overflow-hidden">
+        <Page
+          title="事项"
+          actions={<span className="sm:hidden" data-items-activity-mobile><RunningNowPill className="steve-rn-head" align="end" quiet /></span>}
+          toolbar={<span className="hidden sm:inline-flex" data-items-activity><RunningNowPill align="end" /></span>}
+        >
+          正文
+        </Page>
+      </SidebarInset>
+    </SidebarProvider>
+  )
+}
+void mountFixture(<App />)

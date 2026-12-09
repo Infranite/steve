@@ -32,7 +32,9 @@ pub struct SpaceSettings {
     pub duty: String,
     pub rules: Option<Value>,
     pub flow_id: Option<String>,
-    pub muted: bool,
+    pub participation_mode: steve_types::ParticipationMode,
+    pub item_intake: steve_types::ItemIntakeMode,
+    pub item_intake_set_by: Option<String>,
     pub collab: bool,
     pub memory_scope: String,
     pub disclosure: String,
@@ -40,7 +42,6 @@ pub struct SpaceSettings {
     pub configured: bool,
     pub revision: i64,
     pub attention: Option<String>,
-    pub reply_as_you: Option<String>,
     pub bot_notices: Option<String>,
     pub ai_mark: Option<bool>,
 }
@@ -52,7 +53,9 @@ pub fn settings(r: &mut impl Read, space: &str) -> Result<Option<SpaceSettings>>
                 ("s", "duty"),
                 ("s", "rules"),
                 ("s", "flow_id"),
-                ("s", "muted"),
+                ("s", "participation_mode"),
+                ("s", "item_intake"),
+                ("s", "item_intake_set_by"),
                 ("s", "collab"),
                 ("s", "memory_scope"),
                 ("s", "disclosure"),
@@ -60,7 +63,6 @@ pub fn settings(r: &mut impl Read, space: &str) -> Result<Option<SpaceSettings>>
                 ("s", "configured"),
                 ("s", "revision"),
                 ("p", "attention"),
-                ("p", "reply_as_you"),
                 ("p", "bot_notices"),
                 ("p", "ai_mark"),
             ])
@@ -73,23 +75,47 @@ pub fn settings(r: &mut impl Read, space: &str) -> Result<Option<SpaceSettings>>
             )
             .and_where(Expr::col(("s", "space_id")).eq(space)),
         |row| {
+            let pm_raw: String = row.get(3)?;
+            let participation_mode =
+                steve_types::ParticipationMode::parse(&pm_raw).ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid participation_mode: {pm_raw}"),
+                        )),
+                    )
+                })?;
+            let ii_raw: String = row.get(4)?;
+            let item_intake = steve_types::ItemIntakeMode::parse(&ii_raw).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    4,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid item_intake: {ii_raw}"),
+                    )),
+                )
+            })?;
             Ok(SpaceSettings {
                 duty: row.get(0)?,
                 rules: row.get::<Option<Json<Value>>>(1)?.map(|j| j.0),
                 flow_id: row.get(2)?,
-                muted: row.get::<i64>(3)? != 0,
-                collab: row.get::<i64>(4)? != 0,
-                memory_scope: row.get(5)?,
-                disclosure: row.get(6)?,
+                participation_mode,
+                item_intake,
+                item_intake_set_by: row.get(5)?,
+                collab: row.get::<i64>(6)? != 0,
+                memory_scope: row.get(7)?,
+                disclosure: row.get(8)?,
                 item_defaults: row
-                    .get::<Option<Json<Value>>>(7)?
+                    .get::<Option<Json<Value>>>(9)?
                     .map_or_else(|| json!({}), |j| j.0),
-                configured: row.get::<i64>(8)? != 0,
-                revision: row.get(9)?,
-                attention: row.get(10)?,
-                reply_as_you: row.get(11)?,
-                bot_notices: row.get(12)?,
-                ai_mark: row.get::<Option<i64>>(13)?.map(|v| v != 0),
+                configured: row.get::<i64>(10)? != 0,
+                revision: row.get(11)?,
+                attention: row.get(12)?,
+                bot_notices: row.get(13)?,
+                ai_mark: row.get::<Option<i64>>(14)?.map(|v| v != 0),
             })
         },
     )
@@ -123,7 +149,6 @@ pub fn visibility(r: &mut impl Read, space: &str) -> Result<Option<Visibility>> 
 
 pub enum Preference<'a> {
     Attention(&'a str),
-    ReplyAsYou(&'a str),
     BotNotices(&'a str),
     Voice(Option<&'a str>),
     AiMark(Option<bool>),
@@ -132,7 +157,6 @@ pub enum Preference<'a> {
 pub fn set(w: &mut W<'_>, ws: &str, space: &str, change: Preference<'_>, now: i64) -> Result<()> {
     let (column, value): (&str, Expr) = match change {
         Preference::Attention(value) => ("attention", value.into()),
-        Preference::ReplyAsYou(value) => ("reply_as_you", value.into()),
         Preference::BotNotices(value) => ("bot_notices", value.into()),
         Preference::Voice(value) => ("voice", value.into()),
         Preference::AiMark(value) => ("ai_mark", value.map(i64::from).into()),
@@ -154,7 +178,9 @@ pub fn set(w: &mut W<'_>, ws: &str, space: &str, change: Preference<'_>, now: i6
 pub struct Settings<'a> {
     pub duty: &'a str,
     pub rules: Option<&'a Value>,
-    pub muted: bool,
+    pub participation_mode: steve_types::ParticipationMode,
+    pub item_intake: Option<steve_types::ItemIntakeMode>,
+    pub item_intake_set_by: Option<&'a str>,
     pub collab: bool,
     pub memory_scope: &'a str,
     pub disclosure: &'a str,
@@ -163,28 +189,33 @@ pub struct Settings<'a> {
 }
 
 pub fn configure(w: &mut W<'_>, space: &str, settings: &Settings<'_>, now: i64) -> Result<()> {
-    w.exec(
-        Query::update()
-            .table("space_settings")
-            .value("duty", settings.duty)
-            .value("rules", settings.rules.map(Value::to_string))
-            .value("muted", i64::from(settings.muted))
-            .value("collab", i64::from(settings.collab))
-            .value("memory_scope", settings.memory_scope)
-            .value("disclosure", settings.disclosure)
-            .value("item_defaults", settings.item_defaults.to_string())
-            .value("configured", 1i64)
-            .value("revision", settings.revision)
-            .value("updated", now)
-            .and_where(Expr::col("space_id").eq(space)),
-    )?;
+    let mut update = Query::update();
+    update
+        .table("space_settings")
+        .value("duty", settings.duty)
+        .value("rules", settings.rules.map(Value::to_string))
+        .value("participation_mode", settings.participation_mode.code())
+        .value("collab", i64::from(settings.collab))
+        .value("memory_scope", settings.memory_scope)
+        .value("disclosure", settings.disclosure)
+        .value("item_defaults", settings.item_defaults.to_string())
+        .value("configured", 1i64)
+        .value("revision", settings.revision)
+        .value("updated", now)
+        .and_where(Expr::col("space_id").eq(space));
+    if let Some(intake) = settings.item_intake {
+        update
+            .value("item_intake", intake.code())
+            .value("item_intake_set_by", settings.item_intake_set_by);
+    }
+    w.exec(&update)?;
     Ok(())
 }
 
-pub fn set_flags(
+pub fn set_participation_mode(
     w: &mut W<'_>,
     space: &str,
-    muted: bool,
+    mode: steve_types::ParticipationMode,
     configured: bool,
     revision: i64,
     now: i64,
@@ -192,7 +223,7 @@ pub fn set_flags(
     w.exec(
         Query::update()
             .table("space_settings")
-            .value("muted", i64::from(muted))
+            .value("participation_mode", mode.code())
             .value("configured", i64::from(configured))
             .value("revision", revision)
             .value("updated", now)
@@ -201,22 +232,26 @@ pub fn set_flags(
     Ok(())
 }
 
-pub fn mute(w: &mut W<'_>, ws: &str, space: &str, now: i64) -> Result<bool> {
-    let changed = w.exec(
+pub fn set_item_intake(
+    w: &mut W<'_>,
+    space: &str,
+    mode: steve_types::ItemIntakeMode,
+    set_by: Option<&str>,
+    configured: bool,
+    revision: i64,
+    now: i64,
+) -> Result<()> {
+    w.exec(
         Query::update()
             .table("space_settings")
-            .value("muted", 1i64)
+            .value("item_intake", mode.code())
+            .value("item_intake_set_by", set_by)
+            .value("configured", i64::from(configured))
+            .value("revision", revision)
             .value("updated", now)
-            .and_where(Expr::col("space_id").eq(space))
-            .and_where(Expr::col("muted").eq(0i64)),
-    )? != 0;
-    if changed {
-        w.emit(steve_types::ChannelsEvent::Space {
-            ws: ws.into(),
-            id: space.into(),
-        });
-    }
-    Ok(changed)
+            .and_where(Expr::col("space_id").eq(space)),
+    )?;
+    Ok(())
 }
 
 pub fn clear_configured(w: &mut W<'_>, id: &str, now: i64) -> Result<()> {
@@ -246,16 +281,6 @@ pub fn set_flow(
             .and_where(Expr::col("space_id").eq(space)),
     )?;
     Ok(())
-}
-
-pub fn reply_as_you(r: &mut impl Read, space: &str) -> Result<Option<String>> {
-    r.one(
-        Query::select()
-            .column("reply_as_you")
-            .from("space_prefs")
-            .and_where(Expr::col("space_id").eq(space)),
-        |row| row.get(0),
-    )
 }
 
 pub fn attention(r: &mut impl Read, space: &str) -> Result<Option<String>> {

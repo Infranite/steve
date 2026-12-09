@@ -2,6 +2,7 @@
  * itemDisplayState) decides its column the way the items page counts and filters it (item-lanes.ts).
  * Plan counts are projected with the list. The plan text is loaded when the item is opened. */
 import { AgentInbox, type AgentTask } from "@/components/affect/agent-inbox"
+import { excludeFoldedDigestChildren } from "@/items-hierarchy"
 import { besideState, laneOf } from "@/item-lanes"
 import { stepOf } from "@/running-pill"
 import { botName, itemDisplayState, type Item } from "@/store"
@@ -12,10 +13,11 @@ import { useT } from "@/i18n"
 /** `cap`: the Done column shows this many until you ask for all of them, as the list folds its closed groups */
 export function ItemsBoard({ xs, cap }: { xs: Item[]; cap: number }) {
   const t = useT()
-  const tasks: AgentTask[] = xs.flatMap((i) => {
+  const tasks: AgentTask[] = excludeFoldedDigestChildren(xs).flatMap((i) => {
     const s = itemDisplayState(i), lane = laneOf(s)
     if (!lane) return []
     const said = t(`views:itemState.${s.kind}`)
+    const tone = s.tone
     // the line under the title: what it is on, without the state the pill beside it already says
     const desc = besideState(stepOf(i, ""), said)
     const details = (i.project || i.due || i.tags?.length) ? (
@@ -26,7 +28,7 @@ export function ItemsBoard({ xs, cap }: { xs: Item[]; cap: number }) {
     ) : undefined
     return [{
       id: i.id, code: i.id, title: i.t, description: desc && desc !== said ? desc : undefined, agent: botName(i.b), lane,
-      status: lane === "done" ? "done" : s.tone === "fail" ? "failed" : lane === "needs" ? "waiting" : "running", stateText: said, tone: s.tone, time: i.up,
+      status: lane === "done" ? "done" : s.tone === "fail" ? "failed" : lane === "needs" ? "waiting" : "running", stateText: said, tone, time: i.up,
       progress: i.planTotal ? { done: i.planDone ?? 0, total: i.planTotal } : undefined, details,
     } satisfies AgentTask]
   })

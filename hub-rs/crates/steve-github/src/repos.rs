@@ -54,22 +54,32 @@ pub struct Settings {
     pub delete_branch: bool,
     /// `supplement|signal`.
     pub ci_fail: String,
-    pub pr_review: bool,
-    /// `all|unlinked|external`.
-    pub pr_review_scope: String,
-    pub issue_triage: bool,
+    pub auto_review_merge: bool,
+    pub reviewer_bot_id: Option<String>,
     /// Optional owner-declared required/gate check names (unioned with GitHub branch rulesets /
     /// branch protection when filtering CI failure proposals).
     pub required_checks: Vec<String>,
+    /// Explicitly allow non-Steve PRs from repo maintainers to receive comment-only review.
+    pub allow_external_pr_review: bool,
 }
 
-const ENUMS: [(&str, &[&str]); 3] = [
+const ENUMS: [(&str, &[&str]); 2] = [
     ("merge_method", &["squash", "merge", "rebase"]),
     ("ci_fail", &["supplement", "signal"]),
-    ("pr_review_scope", &["all", "unlinked", "external"]),
 ];
-const BOOLS: [&str; 3] = ["delete_branch", "pr_review", "issue_triage"];
+const BOOLS: [&str; 3] = [
+    "delete_branch",
+    "auto_review_merge",
+    "allow_external_pr_review",
+];
 const REQUIRED_CHECKS_KEY: &str = "required_checks";
+const REVIEWER_BOT_ID_KEY: &str = "reviewer_bot_id";
+pub(crate) const OWNER_ONLY_SETTING_KEYS: [&str; 4] = [
+    "auto_review_merge",
+    "required_checks",
+    "reviewer_bot_id",
+    "allow_external_pr_review",
+];
 
 fn parse_required_checks(v: &Value) -> Option<Vec<String>> {
     let arr = v.as_array()?;
@@ -104,14 +114,19 @@ impl Settings {
                 .unwrap_or(d)
                 .to_string()
         };
+        let reviewer_bot_id = v[REVIEWER_BOT_ID_KEY]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Self {
             merge_method: e("merge_method", "squash"),
             delete_branch: v["delete_branch"].as_bool().unwrap_or(true),
             ci_fail: e("ci_fail", "supplement"),
-            pr_review: v["pr_review"].as_bool().unwrap_or(false),
-            pr_review_scope: e("pr_review_scope", "all"),
-            issue_triage: v["issue_triage"].as_bool().unwrap_or(false),
+            auto_review_merge: v["auto_review_merge"].as_bool().unwrap_or(false),
+            reviewer_bot_id,
             required_checks: parse_required_checks(&v[REQUIRED_CHECKS_KEY]).unwrap_or_default(),
+            allow_external_pr_review: v["allow_external_pr_review"].as_bool().unwrap_or(false),
         }
     }
 
@@ -119,9 +134,10 @@ impl Settings {
         json!({
             "merge_method": self.merge_method, "delete_branch": self.delete_branch,
             "ci_fail": self.ci_fail,
-            "pr_review": self.pr_review, "pr_review_scope": self.pr_review_scope,
-            "issue_triage": self.issue_triage,
+            "auto_review_merge": self.auto_review_merge,
+            "reviewer_bot_id": self.reviewer_bot_id,
             "required_checks": self.required_checks,
+            "allow_external_pr_review": self.allow_external_pr_review,
         })
     }
 
@@ -133,6 +149,21 @@ impl Settings {
             if k == REQUIRED_CHECKS_KEY {
                 if let Some(list) = parse_required_checks(v) {
                     out[k] = json!(list);
+                } else {
+                    bad.push(format!("settings.{k}"));
+                }
+                continue;
+            }
+            if k == REVIEWER_BOT_ID_KEY {
+                if v.is_null() {
+                    out[k] = Value::Null;
+                } else if let Some(s) = v.as_str() {
+                    let trimmed = s.trim();
+                    out[k] = if trimmed.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(trimmed)
+                    };
                 } else {
                     bad.push(format!("settings.{k}"));
                 }
@@ -239,6 +270,9 @@ pub fn pr_out(
     p: &PrRow,
 ) -> steve_store::Result<Value> {
     let rows = steve_store::github::checks_for_sha(c, &repo.id, &p.head_sha)?;
+    let pipeline = steve_store::change_requests::ChangeRequests(c)
+        .get(&p.workspace_id, &p.id)?
+        .map(|s| s.to_pipeline_view(steve_flow::change_request::MAX_REWORK_ROUNDS));
     let checks: Vec<Value> = latest_checks(&rows)
         .into_iter()
         .map(|k| json!({"name": k.name, "state": check_state(k), "url": k.url, "job_id": k.job_id}))
@@ -254,6 +288,7 @@ pub fn pr_out(
         "checks_state": p.checks_state, "checks": checks, "review_state": p.review_state,
         "mergeable": p.mergeable, "item": item, "link_source": p.link_source,
         "opened_by": p.opened_by, "updated": p.updated,
+        "pipeline": pipeline,
     }))
 }
 
@@ -785,7 +820,7 @@ impl GitHub {
                 &json!({"full_name": row.full_name, "connection": connection, "project": project, "ingest": row.ingest}),
             )
             .map_err(ApiError::from)?;
-            crate::events::emit(tx, ws, &row.id);
+            crate::events::emit_config(tx, ws, &row.id);
             Ok::<_, steve_modules::vault::VaultError>(repo_out(tx, row).map_err(ApiError::from)?)
         })
     }
@@ -913,13 +948,20 @@ impl GitHub {
         let p = RepoPatch::parse(body)?;
         let ws = who.ws.clone();
         let now = self.now();
-        self.store().write(|w| {
-            let (repo, changed) = patch_repo_tx(w, &ws, &who.me, id, &p, now)?;
+        let (out, closed_notices) = self.store().write(|w| {
+            let (repo, changed, closed_notices) = patch_repo_tx(w, &ws, &who.me, id, &p, now)?;
             if changed {
-                crate::events::emit(w, &ws, id);
+                crate::events::emit_config(w, &ws, id);
             }
-            Ok(repo_out(w, &repo).map_err(ApiError::from)?)
-        })
+            let out = repo_out(w, &repo).map_err(ApiError::from)?;
+            Ok::<_, ApiError>((out, closed_notices))
+        })?;
+        crate::ci_triage::NoticeMetric::closed_infra(
+            crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
+            closed_notices,
+        )
+        .record();
+        Ok(out)
     }
 
     /// `DELETE /github/repos/:id`: the PAT hook and its secret go too; PR and issue rows are
@@ -929,7 +971,15 @@ impl GitHub {
         let item = r.poll_state["hook_item"].as_str().map(String::from);
         self.remove_hook(&who.ws, &who.me, &r, item.as_deref())
             .await;
-        self.store().write(|tx| {
+        let closed_notices = self.store().write(|tx| {
+            let closed = crate::ci_triage::close_repo_infra_streak_notices(
+                tx,
+                &r.workspace_id,
+                &r.id,
+                crate::ci_triage::InfraNoticeCloseReason::RepoUnlinked,
+                self.now(),
+            )
+            .map_err(ApiError::from)?;
             steve_store::github::delete_repo(tx, &r.id).map_err(ApiError::from)?;
             tx.audit(
                 &who.ws,
@@ -939,9 +989,14 @@ impl GitHub {
                 &json!({"full_name": r.full_name}),
             )
             .map_err(ApiError::from)?;
-            crate::events::emit(tx, &who.ws, id);
-            Ok::<_, ApiError>(())
+            crate::events::emit_config(tx, &who.ws, id);
+            Ok::<_, ApiError>(closed)
         })?;
+        crate::ci_triage::NoticeMetric::closed_infra(
+            crate::ci_triage::InfraNoticeCloseReason::RepoUnlinked,
+            closed_notices,
+        )
+        .record();
         Ok(json!({"ok": true}))
     }
 
@@ -1020,19 +1075,16 @@ impl GitHub {
         };
         Ok(self.store().read(|c| {
             let mut rows = Vec::new();
-            for d in steve_store::github::deliveries(
-                c,
-                &who.ws,
-                q.repo.as_deref(),
-                limit,
-                q.automation.as_deref() == Some("only"),
-            )? {
-                let trace = crate::automation::delivery_trace(c, &who.ws, &d)?;
-                rows.push(
-                    json!({"id": d.delivery_id, "received": d.received, "event": d.event,
-                    "action": d.action, "status": d.status, "error": d.error, "repo_id": d.repo_id,
-                    "automation": trace}),
-                );
+            for d in steve_store::github::deliveries(c, &who.ws, q.repo.as_deref(), limit)? {
+                rows.push(json!({
+                    "id": d.delivery_id,
+                    "received": d.received,
+                    "event": d.event,
+                    "action": d.action,
+                    "status": d.status,
+                    "error": d.error,
+                    "repo_id": d.repo_id,
+                }));
             }
             Ok::<_, ApiError>(Value::Array(rows))
         })?)
@@ -1164,7 +1216,7 @@ pub fn patch_repo_tx(
     id: &str,
     p: &RepoPatch,
     now: i64,
-) -> Result<(RepoRow, bool), ApiError> {
+) -> Result<(RepoRow, bool, u64), ApiError> {
     let mut r = steve_store::github::repo_get(tx, id)?
         .filter(|r| r.workspace_id == ws)
         .ok_or_else(|| ApiError::not_found("仓库"))?;
@@ -1182,8 +1234,25 @@ pub fn patch_repo_tx(
         r.project_id = project.clone();
     }
     if let Some(m) = &p.settings {
-        r.settings = Settings::patched(&r.settings, m)?;
+        if m.keys()
+            .any(|k| OWNER_ONLY_SETTING_KEYS.contains(&k.as_str()))
+            && !steve_store::approval::release_owner(tx, ws, actor)?
+        {
+            return Err(ApiError::forbidden(
+                "only hub admin/workspace owner can update automated review settings",
+            ));
+        }
+        let next_settings = Settings::patched(&r.settings, m)?;
+        if let Some(bot_id) = next_settings[REVIEWER_BOT_ID_KEY]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            && !matches!(steve_store::BotRows(tx).local(ws, bot_id)?, Some((_, true)))
+        {
+            return Err(ApiError::Invalid(vec!["settings.reviewer_bot_id".into()]));
+        }
+        r.settings = next_settings;
     }
+    let was_enabled = r.enabled;
     if let Some(e) = p.enabled {
         if e && conn.status == "revoked" {
             return Err(ApiError::conflict(steve_i18n::t!(
@@ -1197,10 +1266,26 @@ pub fn patch_repo_tx(
     }
     let after = repo_snapshot(&r);
     let changed = after != before;
+    let mut closed_notices = 0u64;
     if changed {
         r.revision += 1;
         r.updated = now;
+        if was_enabled && !r.enabled {
+            crate::ci_triage::clear_default_branch_infra_streak(
+                &mut r.poll_state,
+                &r.default_branch,
+            );
+        }
         steve_store::github::update_repo(tx, &r)?;
+        if was_enabled && !r.enabled {
+            closed_notices = crate::ci_triage::close_repo_infra_streak_notices(
+                tx,
+                ws,
+                &r.id,
+                crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
+                now,
+            )?;
+        }
         steve_store::audit_repo::revise(
             tx, ws, "gh_repo", &r.id, r.revision, &before, &after, actor,
         )?;
@@ -1212,7 +1297,7 @@ pub fn patch_repo_tx(
             &json!({"keys": p.keys()}),
         )?;
     }
-    Ok((r, changed))
+    Ok((r, changed, closed_notices))
 }
 
 /// Query of the list endpoints.
@@ -1222,7 +1307,6 @@ pub struct ListQuery {
     pub state: Option<String>,
     pub item: Option<String>,
     pub limit: Option<String>,
-    pub automation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1250,6 +1334,7 @@ pub fn routes(gh: GitHub) -> Router<Modules> {
         )
         .route("/github/repos/{id}/sync", post(sync_now))
         .route("/github/prs", get(prs))
+        .route("/github/prs/{id}/timeline", get(pr_timeline))
         .route("/github/prs/{id}/merge", post(crate::accept::request_merge))
         .route(
             "/github/items/{id}/delivery",
@@ -1257,10 +1342,6 @@ pub fn routes(gh: GitHub) -> Router<Modules> {
         )
         .route("/github/issues", get(issues))
         .route("/github/deliveries", get(deliveries))
-        .route(
-            "/github/analysis/{id}/comment-draft",
-            post(crate::automation::comment_draft),
-        )
         .layer(Extension(gh.clone()))
         .merge(crate::link::routes(gh))
 }
@@ -1343,6 +1424,33 @@ async fn prs(
     Query(q): Query<ListQuery>,
 ) -> VaultResult<Json<Value>> {
     Ok(Json(gh.prs_out(&who, &q)?))
+}
+
+async fn pr_timeline(
+    Extension(gh): Extension<GitHub>,
+    who: Caller,
+    Path(id): Path<String>,
+) -> VaultResult<Json<steve_types::ChangeRequestTimelineResponse>> {
+    let ws = who.ws.clone();
+    let payload = gh
+        .store()
+        .read::<_, steve_store::StoreError>(|r| {
+            let Some(pr) = steve_store::github::pr_get(r, &id)?.filter(|p| p.workspace_id == ws)
+            else {
+                return Ok(None);
+            };
+            let mut repo = steve_store::change_requests::ChangeRequests(r);
+            let state = repo
+                .get(&ws, &pr.id)?
+                .map(|s| s.to_pipeline_view(steve_flow::change_request::MAX_REWORK_ROUNDS));
+            let timeline = repo.timeline(&ws, &pr.id)?;
+            Ok(Some(steve_types::ChangeRequestTimelineResponse {
+                state,
+                timeline,
+            }))
+        })?
+        .ok_or_else(|| ApiError::not_found("PR"))?;
+    Ok(Json(payload))
 }
 
 async fn issues(

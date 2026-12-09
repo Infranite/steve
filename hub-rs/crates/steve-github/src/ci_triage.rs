@@ -23,10 +23,10 @@ use steve_store::github::{CheckRow, PrRow, RepoRow};
 use steve_store::{DecisionRows, NewDecision, Read, Result as StoreResult, W};
 use steve_types::{
     CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
-    DecisionStatus,
+    DecisionStatus, GH_CI_RERUN,
 };
 
-use crate::sync::{CheckConclusion, latest_checks, row_is_failure, row_is_passing};
+use crate::sync::{CheckConclusion, latest_checks, row_is_failure};
 
 /// Cache TTL for repository-declared required status checks stored in `gh_repos.poll_state`.
 pub const REQUIRED_CHECKS_TTL_MS: i64 = 10 * 60_000;
@@ -48,18 +48,243 @@ pub const UNACQUIRED_ANNOTATION: &str = "not acquired by Runner";
 pub const ANNOTATIONS_PER_PAGE: usize = 50;
 /// Number of consecutive default-branch infrastructure failures before alerting the maintainer.
 pub const CONSECUTIVE_INFRA_ALERT_THRESHOLD: u64 = 2;
-/// `decisions.subject_type` for infrastructure rerun proposals (no repair item created).
-pub const CI_RERUN_SUBJECT: &str = "gh_ci_rerun";
 /// Number of recent settled proposals inspected when deduplicating CI cards.
 pub const CI_DEDUPE_SCAN_LIMIT: u64 = 200;
 /// Maximum characters retained in the collapsible raw-JSON details of a CI proposal card.
 pub const CI_RAW_DETAIL_MAX_CHARS: usize = 16_384;
 /// Maximum recently emitted `github.check_failed` external IDs retained per repo in `poll_state`.
 pub const MAX_EMITTED_CI_FAILURES: usize = 128;
-/// Maximum open-PR entries retained per repo in `poll_state["pr_ci_notices"]`.
-pub const MAX_PR_CI_NOTICES: usize = 128;
-/// `gh_repos.poll_state` key tracking the canonical failing check-name set last announced per PR.
-const PR_CI_NOTICES_KEY: &str = "pr_ci_notices";
+/// Maximum automatic infrastructure CI reruns permitted per `(pr_id, head_sha)` on a workspace
+/// user's pull request. Caps wasted CI compute during sustained platform outages; uses the same
+/// limit as `scripts/rerun-unacquired.py::MAX_RERUNS` for consistency and combines with live
+/// GitHub `run_attempt` counts before opening a manual decision card.
+pub const OWNER_PR_AUTO_RERUN_BUDGET: u64 = 3;
+/// Maximum open-PR entries retained per repo in `poll_state["owner_pr_auto_reruns"]` (matches
+/// `MAX_EMITTED_CI_FAILURES` and bounds `poll_state` JSON size on active repositories).
+pub const MAX_OWNER_PR_AUTO_RERUNS: usize = 128;
+/// Maximum per-failure auto-rerun execution records kept on one PR entry in `poll_state`, leaving
+/// headroom above `OWNER_PR_AUTO_RERUN_BUDGET` across concurrent workflows.
+const MAX_OWNER_PR_AUTO_RERUN_EXECS_PER_PR: usize = 16;
+/// `gh_repos.poll_state` key tracking per-commit auto-rerun budget and execution checkpoints.
+const OWNER_PR_AUTO_RERUNS_KEY: &str = "owner_pr_auto_reruns";
+/// Maximum transient `Unknown` attempts before auto-rerun stops blocking `github.after` and notifies.
+pub const OWNER_PR_AUTO_RERUN_MAX_UNKNOWN_ATTEMPTS: u32 = steve_store::outbox::MAX_ATTEMPTS as u32;
+/// Counter incremented when persisted `poll_state["owner_pr_auto_reruns"]` fails decoding.
+pub const AUTO_RERUN_STATE_PARSE_ERRORS_METRIC: &str =
+    "steve_github_ci_auto_rerun_state_parse_errors_total";
+/// Metric recording typed GitHub thread notice lifecycle events.
+pub const GITHUB_NOTICES_METRIC: &str = "steve_github_notices_total";
+
+/// Bounded `code` label values for [`GITHUB_NOTICES_METRIC`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubNoticeCode {
+    CiConsecutiveInfraAlert,
+    CiRerunDone,
+    CiAutoRerunUnknown,
+    CiAutoRerunGaveUp,
+    PrCommentNotDelivered,
+}
+
+impl GithubNoticeCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CiConsecutiveInfraAlert => "github.ci.consecutive_infra_alert",
+            Self::CiRerunDone => "github.ci.rerun_done",
+            Self::CiAutoRerunUnknown => "github.ci.auto_rerun_unknown",
+            Self::CiAutoRerunGaveUp => "github.ci.auto_rerun_gave_up",
+            Self::PrCommentNotDelivered => "github.pr.comment_not_delivered",
+        }
+    }
+}
+
+/// Bounded `action` label values for [`GITHUB_NOTICES_METRIC`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubNoticeAction {
+    Emitted,
+    Closed,
+    WriteFailed,
+}
+
+impl GithubNoticeAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Emitted => "emitted",
+            Self::Closed => "closed",
+            Self::WriteFailed => "write_failed",
+        }
+    }
+}
+
+/// Bounded `closed_by` reasons when closing `github.ci.consecutive_infra_alert` notices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfraNoticeCloseReason {
+    Recovered,
+    Reset,
+    RepoDisabled,
+    RepoUnlinked,
+}
+
+impl InfraNoticeCloseReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Recovered => "recovered",
+            Self::Reset => "reset",
+            Self::RepoDisabled => "repo_disabled",
+            Self::RepoUnlinked => "repo_unlinked",
+        }
+    }
+}
+
+/// Bounded `reason` label values for [`GITHUB_NOTICES_METRIC`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubNoticeReason {
+    None,
+    Recovered,
+    Reset,
+    RepoDisabled,
+    RepoUnlinked,
+    StorageError,
+}
+
+impl GithubNoticeReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Recovered => "recovered",
+            Self::Reset => "reset",
+            Self::RepoDisabled => "repo_disabled",
+            Self::RepoUnlinked => "repo_unlinked",
+            Self::StorageError => "storage_error",
+        }
+    }
+}
+
+impl From<InfraNoticeCloseReason> for GithubNoticeReason {
+    fn from(reason: InfraNoticeCloseReason) -> Self {
+        match reason {
+            InfraNoticeCloseReason::Recovered => Self::Recovered,
+            InfraNoticeCloseReason::Reset => Self::Reset,
+            InfraNoticeCloseReason::RepoDisabled => Self::RepoDisabled,
+            InfraNoticeCloseReason::RepoUnlinked => Self::RepoUnlinked,
+        }
+    }
+}
+
+impl From<InfraNoticeCloseReason> for steve_store::notify::NoticeCloseReason {
+    fn from(reason: InfraNoticeCloseReason) -> Self {
+        match reason {
+            InfraNoticeCloseReason::Recovered => Self::Recovered,
+            InfraNoticeCloseReason::Reset => Self::Reset,
+            InfraNoticeCloseReason::RepoDisabled => Self::RepoDisabled,
+            InfraNoticeCloseReason::RepoUnlinked => Self::RepoUnlinked,
+        }
+    }
+}
+
+/// Deferred typed notice metric entry recorded only after its store transaction commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoticeMetric {
+    pub code: GithubNoticeCode,
+    pub action: GithubNoticeAction,
+    pub reason: GithubNoticeReason,
+    pub count: u64,
+}
+
+impl NoticeMetric {
+    pub const fn emitted(code: GithubNoticeCode) -> Self {
+        Self {
+            code,
+            action: GithubNoticeAction::Emitted,
+            reason: GithubNoticeReason::None,
+            count: 1,
+        }
+    }
+
+    pub fn closed_infra(reason: InfraNoticeCloseReason, count: u64) -> Self {
+        Self::closed(
+            GithubNoticeCode::CiConsecutiveInfraAlert,
+            reason.into(),
+            count,
+        )
+    }
+
+    pub const fn closed(code: GithubNoticeCode, reason: GithubNoticeReason, count: u64) -> Self {
+        Self {
+            code,
+            action: GithubNoticeAction::Closed,
+            reason,
+            count,
+        }
+    }
+
+    pub const fn write_failed(code: GithubNoticeCode) -> Self {
+        Self {
+            code,
+            action: GithubNoticeAction::WriteFailed,
+            reason: GithubNoticeReason::StorageError,
+            count: 1,
+        }
+    }
+
+    /// Emits this metric sample when `count > 0`.
+    pub fn record(self) {
+        record_notice_metric(self.code, self.action, self.reason, self.count);
+    }
+}
+
+/// Typed notice code emitted when default-branch CI hits consecutive infrastructure failures.
+pub const CI_INFRA_STREAK_NOTICE_CODE: &str = GithubNoticeCode::CiConsecutiveInfraAlert.as_str();
+/// Typed notice code emitted when a manual CI rerun action is dispatched.
+pub const CI_RERUN_DONE_NOTICE_CODE: &str = GithubNoticeCode::CiRerunDone.as_str();
+/// Typed notice code emitted when automatic PR CI rerun outcome is unknown (`Unknown`).
+pub const CI_AUTO_RERUN_UNKNOWN_NOTICE_CODE: &str = GithubNoticeCode::CiAutoRerunUnknown.as_str();
+/// Typed notice code emitted when automatic PR CI rerun stops retrying after repeated `Unknown` outcomes.
+pub const CI_AUTO_RERUN_GAVE_UP_NOTICE_CODE: &str = GithubNoticeCode::CiAutoRerunGaveUp.as_str();
+/// Typed notice code emitted when an automatic PR review/CI comment could not be delivered.
+pub const PR_COMMENT_NOT_DELIVERED_NOTICE_CODE: &str =
+    GithubNoticeCode::PrCommentNotDelivered.as_str();
+
+/// Records typed GitHub thread-notice lifecycle telemetry at the module boundary.
+pub fn record_notice_metric(
+    code: GithubNoticeCode,
+    action: GithubNoticeAction,
+    reason: GithubNoticeReason,
+    count: u64,
+) {
+    if count > 0 {
+        metrics::counter!(
+            GITHUB_NOTICES_METRIC,
+            "code" => code.as_str(),
+            "action" => action.as_str(),
+            "reason" => reason.as_str()
+        )
+        .increment(count);
+    }
+}
+
+/// Causal key scoping an open default-branch consecutive infrastructure failure notice to `repo_id`,
+/// so recovery, code failure, disable, or unlink auto-closes it via exact key lookup.
+pub fn default_branch_infra_streak_causal_key(repo_id: &str) -> String {
+    format!("ci_infra_streak:{repo_id}")
+}
+
+/// Deterministic causal key for open automatic owner-PR CI rerun `Unknown` notices.
+pub fn auto_rerun_unknown_causal_key(pr_id: &str, external_id: &str) -> String {
+    format!("github.ci.auto_rerun_unknown:{pr_id}:{external_id}")
+}
+
+/// Closes open consecutive-infra notices for `repo_id` inside an active write transaction and
+/// returns the count closed so callers record [`NoticeMetric`] strictly after commit.
+pub fn close_repo_infra_streak_notices(
+    tx: &mut W<'_>,
+    ws: &str,
+    repo_id: &str,
+    reason: InfraNoticeCloseReason,
+    now: i64,
+) -> StoreResult<u64> {
+    let causal_key = default_branch_infra_streak_causal_key(repo_id);
+    steve_store::thread::close_open_notices_by_causal_key(tx, ws, &causal_key, reason.into(), now)
+}
 
 /// Structured GitHub check-run annotation returned by `GET /repos/{o}/{r}/check-runs/{id}/annotations`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -132,6 +357,22 @@ impl InfraReason {
             Self::TokenExpired => "token_expired",
             Self::GitHubUpstreamHttpError => "github_upstream_http_error",
             Self::JobTimeout => "job_timeout",
+        }
+    }
+
+    /// True when this failure is attributable to GitHub Actions runner/platform infrastructure rather
+    /// than a job/workflow timeout that may reflect user code or a hung test step.
+    pub const fn is_platform_attributed(self) -> bool {
+        match self {
+            Self::RunnerNotAcquired
+            | Self::RunnerLostCommunication
+            | Self::RunnerShutdown
+            | Self::ActionsServiceError
+            | Self::ArtifactServiceError
+            | Self::ActionDownloadError
+            | Self::TokenExpired
+            | Self::GitHubUpstreamHttpError => true,
+            Self::JobTimeout => false,
         }
     }
 }
@@ -323,7 +564,7 @@ fn classify_one(ev: &CheckEvidence<'_>) -> PerCheckClass {
     if ev.check.conclusion.as_deref() == Some("timed_out") || ev.is_timed_out {
         return PerCheckClass::Infrastructure(InfraReason::JobTimeout);
     }
-    // Keep legacy `#870` `INFRA_RULES` phrase matching strictly scoped to non-cancelled failures
+    // Keep the `#870` `INFRA_RULES` phrase matching strictly scoped to non-cancelled failures
     // (follow-up F1).
     if ev.check.conclusion.as_deref() != Some("cancelled")
         && let Some(reason) =
@@ -1414,6 +1655,12 @@ pub fn record_default_branch_infra_streak(
     (true, alert)
 }
 
+/// Resets `gh_repos.poll_state["default_branch_infra_streak"]` counter to 0 (e.g. when a repo is
+/// disabled or loses installation access) so re-enabling requires a fresh consecutive streak.
+pub fn clear_default_branch_infra_streak(poll_state: &mut Value, branch: &str) -> bool {
+    record_default_branch_infra_streak(poll_state, branch, "", false, true).0
+}
+
 /// Deterministic `github.check_failed` signal `external_id` for a pull request head commit.
 pub fn ci_failure_external_id_for_pr(pr_id: &str, sha: &str, fail_key: &str) -> String {
     format!("checks:{pr_id}:{sha}:failure:{fail_key}")
@@ -1464,157 +1711,70 @@ pub fn record_emitted_ci_failure(poll_state: &mut Value, external_id: &str) -> b
     true
 }
 
-/// Persisted union of failing check names already announced to the workspace channel for a PR.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct PrCiNoticeState {
-    checks: Vec<String>,
-    updated_at: i64,
-}
-
-/// Deterministic decision for posting an owned-PR CI-failure chat notice to the Steve channel.
+/// Deterministic suppression decision for a non-rerun CI failure on an owned PR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerNoticeDecision {
-    /// At least one unannounced failing check name on an open, non-draft, unassigned owned PR (`poll_state` updated).
-    Post,
     /// PR already has a resolved owner — suppress chat notice.
     SuppressedOwned,
     /// PR already has one or more explicit GitHub assignees — suppress chat notice.
     SuppressedAssigned,
     /// PR is a draft WIP — suppress chat notice.
     SuppressedDraft,
-    /// Every currently failing check name was already announced for this PR (equal or shrinking set).
-    SuppressedDuplicate,
 }
 
 impl OwnerNoticeDecision {
     /// Bounded Prometheus `outcome` label for `steve_github_ci_owner_notice_total`.
     pub const fn metric_label(self) -> &'static str {
         match self {
-            Self::Post => "posted",
             Self::SuppressedOwned => "suppressed_owned",
             Self::SuppressedAssigned => "suppressed_assigned",
             Self::SuppressedDraft => "suppressed_draft",
-            Self::SuppressedDuplicate => "suppressed_duplicate",
         }
     }
 }
 
-fn check_notice_key(c: &CheckRow) -> Option<&str> {
-    let name = c.name.trim();
-    if !name.is_empty() {
-        return Some(name);
-    }
-    let ext = c.ext_id.trim();
-    (!ext.is_empty()).then_some(ext)
+/// Bounded outcome labels recorded for `steve_github_ci_auto_rerun_total` and persisted
+/// checkpoints in `poll_state["owner_pr_auto_reruns"]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoRerunOutcome {
+    Done,
+    Reconciled,
+    Partial,
+    Failed,
+    Unknown,
+    SkippedStale,
+    BudgetExhausted,
 }
 
-fn row_clears_announced_check(c: &CheckRow, all_settled_passed: bool) -> bool {
-    if c.status != "completed" {
-        return false;
-    }
-    match CheckConclusion::parse(c.conclusion.as_deref()) {
-        Some(CheckConclusion::Success | CheckConclusion::Neutral) => true,
-        // Keep downstream `skipped` jobs from clearing an announced check during an active failure.
-        Some(CheckConclusion::Skipped) => all_settled_passed,
-        _ => false,
-    }
-}
-
-fn all_required_checks_passing(latest: &[&CheckRow], required_contexts: &BTreeSet<String>) -> bool {
-    let required_lower: BTreeSet<String> = required_contexts
-        .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if required_lower.is_empty() {
-        return false;
-    }
-    required_lower.iter().all(|req| {
-        let mut seen = false;
-        for c in latest {
-            if c.name.trim().to_ascii_lowercase() == *req {
-                seen = true;
-                if !row_is_passing(c) {
-                    return false;
-                }
-            }
-        }
-        seen
-    })
-}
-
-fn remove_empty_pr_ci_notices_root(poll_state: &mut Value) {
-    if poll_state
-        .get(PR_CI_NOTICES_KEY)
-        .and_then(Value::as_object)
-        .is_some_and(Map::is_empty)
-        && let Some(root) = poll_state.as_object_mut()
-    {
-        root.remove(PR_CI_NOTICES_KEY);
-    }
-}
-
-fn enforce_pr_ci_notices_cap(poll_state: &mut Value, keep_pr_id: Option<&str>) -> bool {
-    let Some(map) = poll_state
-        .get_mut(PR_CI_NOTICES_KEY)
-        .and_then(Value::as_object_mut)
-    else {
-        return false;
-    };
-    if map.len() <= MAX_PR_CI_NOTICES {
-        return false;
-    }
-    let excess = map.len() - MAX_PR_CI_NOTICES;
-    let mut candidates: Vec<(i64, String)> = map
-        .iter()
-        .filter(|(k, _)| keep_pr_id != Some(k.as_str()))
-        .map(|(k, v)| {
-            let ts = serde_json::from_value::<PrCiNoticeState>(v.clone())
-                .map_or(i64::MIN, |s| s.updated_at);
-            (ts, k.clone())
-        })
-        .collect();
-    candidates.sort();
-    let mut evicted = 0usize;
-    for (_, key) in candidates.into_iter().take(excess) {
-        if map.remove(&key).is_some() {
-            evicted += 1;
+impl AutoRerunOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Reconciled => "reconciled",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+            Self::SkippedStale => "skipped_stale",
+            Self::BudgetExhausted => "budget_exhausted",
         }
     }
-    if evicted > 0 {
-        tracing::debug!(
-            evicted,
-            cap = MAX_PR_CI_NOTICES,
-            "evicted oldest pr_ci_notices entries"
-        );
+
+    pub fn record_metric(self) {
+        metrics::counter!("steve_github_ci_auto_rerun_total", "outcome" => self.as_str())
+            .increment(1);
     }
-    evicted > 0
 }
 
-/// Returns the sorted, deduplicated set of failing check names for `(repo, PR)` notice dedupe.
-/// Falls back to external check IDs only when every check name is blank.
-pub fn failing_check_names_set(failing: &[&CheckRow]) -> Vec<String> {
-    let names: BTreeSet<String> = failing
-        .iter()
-        .map(|c| c.name.trim())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if !names.is_empty() {
-        return names.into_iter().collect();
-    }
-    failing
-        .iter()
-        .map(|c| c.ext_id.trim())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+/// Whether the GitHub connection currently permits repository write operations (`repo.write`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteCapability {
+    Available,
+    Disabled,
 }
 
 /// Classifies why a non-rerun CI failure chat notice on an owned (`CiFailureOwner::External`)
-/// PR is suppressed. Owned PRs never post `github.ci.external_owner_notice` to chat.
+/// PR is suppressed.
 pub fn classify_owned_pr_ci_notice_suppression(
     poll_state: &Value,
     pr: &PrRow,
@@ -1628,176 +1788,278 @@ pub fn classify_owned_pr_ci_notice_suppression(
     OwnerNoticeDecision::SuppressedOwned
 }
 
-/// Decides whether an owned-PR CI failure should post an `OwnerNotice` to the Steve channel.
-/// Posts only when `failing` introduces at least one name not already announced for `pr.id`, and
-/// persists the union in `poll_state["pr_ci_notices"][pr.id]` capped at [`MAX_PR_CI_NOTICES`].
-pub fn decide_pr_ci_owner_notice(
-    poll_state: &mut Value,
-    pr: &PrRow,
-    failing: &[&CheckRow],
-    now: i64,
-) -> (OwnerNoticeDecision, bool) {
-    if pr.draft {
-        return (OwnerNoticeDecision::SuppressedDraft, false);
+/// Deterministic action when CI checks fail on a pull request resolved to [`CiFailureOwner::External`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnedPrCiAction {
+    /// Platform-attributed infrastructure failure on a workspace user's own PR within
+    /// [`OWNER_PR_AUTO_RERUN_BUDGET`] on a writable connection: re-run failed jobs automatically.
+    AutoRerun,
+    /// Requires explicit owner confirmation via `gh_ci_rerun` decision card.
+    AskOwnerRerun,
+    /// Do not open a decision card; evaluate notice suppression rules.
+    SuppressNotice,
+}
+
+/// Typed facts used to deterministically choose [`OwnedPrCiAction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnedPrCiFacts<'a> {
+    /// True when `pr.opened_by == "me"` (authored by a workspace user's `github_user` handle).
+    pub opened_by_workspace_user: bool,
+    pub notify_owner: bool,
+    pub category: CiFailureCategory,
+    pub infra_reasons: &'a [InfraReason],
+    pub wants_rerun: bool,
+    pub write_capability: WriteCapability,
+    pub effective_reruns_used: u64,
+}
+
+/// True when the classified failure is purely platform-attributed infrastructure (`JobTimeout` and
+/// unclassified infrastructure failures still require owner confirmation).
+pub fn is_auto_rerun_eligible_failure(
+    category: CiFailureCategory,
+    infra_reasons: &[InfraReason],
+) -> bool {
+    category == CiFailureCategory::Infrastructure
+        && !infra_reasons.is_empty()
+        && infra_reasons.iter().all(|r| r.is_platform_attributed())
+}
+
+/// Determines from already-resolved typed facts whether an owned PR failure should auto-rerun,
+/// ask the owner via `gh_ci_rerun`, or suppress notice.
+pub fn decide_owned_pr_ci_action(facts: &OwnedPrCiFacts<'_>) -> OwnedPrCiAction {
+    if !facts.notify_owner || !facts.wants_rerun {
+        return OwnedPrCiAction::SuppressNotice;
     }
-    if !pr_assignees_from_poll_state(poll_state, &pr.id).is_empty() {
-        return (OwnerNoticeDecision::SuppressedAssigned, false);
+    if facts.opened_by_workspace_user
+        && is_auto_rerun_eligible_failure(facts.category, facts.infra_reasons)
+        && facts.write_capability == WriteCapability::Available
+        && facts.effective_reruns_used < OWNER_PR_AUTO_RERUN_BUDGET
+    {
+        OwnedPrCiAction::AutoRerun
+    } else {
+        OwnedPrCiAction::AskOwnerRerun
     }
-    let failing_names = failing_check_names_set(failing);
-    if failing_names.is_empty() {
-        return (OwnerNoticeDecision::SuppressedDuplicate, false);
+}
+
+/// Highest prior Actions rerun count already observed on `run_ids` (`run_attempt - 1`).
+pub fn max_prior_run_reruns(
+    run_ids: &[i64],
+    live_runs: &BTreeMap<i64, LiveRunState>,
+    webhook_run_attempts: &BTreeMap<i64, u64>,
+) -> u64 {
+    run_ids
+        .iter()
+        .filter_map(|rid| {
+            let live = live_runs.get(rid).and_then(|r| r.run_attempt).unwrap_or(0);
+            let hook = webhook_run_attempts.get(rid).copied().unwrap_or(0);
+            let max_attempt = live.max(hook);
+            (max_attempt > 0).then(|| max_attempt.saturating_sub(1))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Idempotent execution checkpoint for one reserved automatic owner-PR rerun in `poll_state`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerPrAutoRerunExec {
+    pub tried: bool,
+    #[serde(default)]
+    pub done: Vec<i64>,
+    #[serde(default)]
+    pub unknown_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_unknown_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<AutoRerunOutcome>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct OwnerPrAutoRerunState {
+    head_sha: String,
+    used: u64,
+    updated_at: i64,
+    #[serde(default)]
+    execs: BTreeMap<String, OwnerPrAutoRerunExec>,
+}
+
+type OwnerPrAutoRerunMap = BTreeMap<String, OwnerPrAutoRerunState>;
+
+fn load_owner_pr_auto_rerun_map(poll_state: &Value) -> OwnerPrAutoRerunMap {
+    let Some(root) = poll_state.get(OWNER_PR_AUTO_RERUNS_KEY) else {
+        return BTreeMap::new();
+    };
+    let Some(obj) = root.as_object() else {
+        tracing::warn!(
+            key = OWNER_PR_AUTO_RERUNS_KEY,
+            "unexpected non-object owner_pr_auto_reruns in poll_state"
+        );
+        metrics::counter!(AUTO_RERUN_STATE_PARSE_ERRORS_METRIC).increment(1);
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (pr_id, val) in obj {
+        match serde_json::from_value::<OwnerPrAutoRerunState>(val.clone()) {
+            Ok(state) => {
+                out.insert(pr_id.clone(), state);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    pr_id = %pr_id,
+                    error = %err,
+                    "failed to decode persisted owner_pr_auto_reruns entry"
+                );
+                metrics::counter!(AUTO_RERUN_STATE_PARSE_ERRORS_METRIC).increment(1);
+            }
+        }
     }
-    let mut announced: BTreeSet<String> = poll_state
-        .get(PR_CI_NOTICES_KEY)
-        .and_then(|m| m.get(&pr.id))
-        .and_then(|v| serde_json::from_value::<PrCiNoticeState>(v.clone()).ok())
-        .map(|s| s.checks.into_iter().collect())
-        .unwrap_or_default();
-    if failing_names.iter().all(|name| announced.contains(name)) {
-        return (OwnerNoticeDecision::SuppressedDuplicate, false);
+    out
+}
+
+fn store_owner_pr_auto_rerun_map(poll_state: &mut Value, map: &OwnerPrAutoRerunMap) {
+    if map.is_empty() {
+        if let Some(root) = poll_state.as_object_mut() {
+            root.remove(OWNER_PR_AUTO_RERUNS_KEY);
+        }
+        return;
     }
-    announced.extend(failing_names);
     if !poll_state.is_object() {
         *poll_state = json!({});
     }
-    if !poll_state[PR_CI_NOTICES_KEY].is_object() {
-        poll_state[PR_CI_NOTICES_KEY] = json!({});
-    }
-    poll_state[PR_CI_NOTICES_KEY][&pr.id] = serde_json::to_value(PrCiNoticeState {
-        checks: announced.into_iter().collect(),
-        updated_at: now,
-    })
-    .expect("PrCiNoticeState serializes");
-    enforce_pr_ci_notices_cap(poll_state, Some(&pr.id));
-    (OwnerNoticeDecision::Post, true)
+    poll_state[OWNER_PR_AUTO_RERUNS_KEY] =
+        serde_json::to_value(map).expect("OwnerPrAutoRerunMap serializes");
 }
 
-/// Reconciles `poll_state["pr_ci_notices"][pr_id]` against observed passing checks on `after`.
-/// Clears only check names seen passing, or the whole entry once the PR is settled green with
-/// every required check present; keeps unrelated unstarted checks across fast partial workflows.
-pub fn reconcile_pr_ci_notice_passes(
+/// Number of automatic reruns recorded in `poll_state` for `(pr_id, head_sha)`.
+pub fn owner_pr_auto_reruns_used(poll_state: &Value, pr_id: &str, head_sha: &str) -> u64 {
+    load_owner_pr_auto_rerun_map(poll_state)
+        .get(pr_id)
+        .filter(|s| s.head_sha == head_sha)
+        .map_or(0, |s| s.used)
+}
+
+/// Reserves one automatic rerun slot for `(pr_id, head_sha)` in `poll_state`, returning the
+/// updated persisted `used` count (`effective_used + 1`). Resets when `head_sha` advances.
+pub fn reserve_owner_pr_auto_rerun(
     poll_state: &mut Value,
     pr_id: &str,
-    after: &[CheckRow],
-    required_contexts: &BTreeSet<String>,
-    all_settled_passed: bool,
+    head_sha: &str,
+    effective_used: u64,
+    external_id: &str,
     now: i64,
+) -> u64 {
+    let mut map = load_owner_pr_auto_rerun_map(poll_state);
+    let mut state = map
+        .get(pr_id)
+        .filter(|s| s.head_sha == head_sha)
+        .cloned()
+        .unwrap_or_else(|| OwnerPrAutoRerunState {
+            head_sha: head_sha.to_owned(),
+            used: 0,
+            updated_at: now,
+            execs: BTreeMap::new(),
+        });
+    state.used = effective_used.saturating_add(1);
+    state.updated_at = now;
+    state
+        .execs
+        .entry(external_id.to_owned())
+        .or_insert_with(|| OwnerPrAutoRerunExec {
+            updated_at: now,
+            ..Default::default()
+        });
+    if state.execs.len() > MAX_OWNER_PR_AUTO_RERUN_EXECS_PER_PR {
+        let excess = state.execs.len() - MAX_OWNER_PR_AUTO_RERUN_EXECS_PER_PR;
+        let mut keys: Vec<(i64, String)> = state
+            .execs
+            .iter()
+            .filter(|(k, _)| k.as_str() != external_id)
+            .map(|(k, v)| (v.updated_at, k.clone()))
+            .collect();
+        keys.sort();
+        for (_, k) in keys.into_iter().take(excess) {
+            state.execs.remove(&k);
+        }
+    }
+    let used = state.used;
+    map.insert(pr_id.to_owned(), state);
+    if map.len() > MAX_OWNER_PR_AUTO_RERUNS {
+        let excess = map.len() - MAX_OWNER_PR_AUTO_RERUNS;
+        let mut candidates: Vec<(i64, String)> = map
+            .iter()
+            .filter(|(k, _)| k.as_str() != pr_id)
+            .map(|(k, v)| (v.updated_at, k.clone()))
+            .collect();
+        candidates.sort();
+        let mut evicted = 0usize;
+        for (_, key) in candidates.into_iter().take(excess) {
+            if map.remove(&key).is_some() {
+                evicted += 1;
+            }
+        }
+        if evicted > 0 {
+            tracing::debug!(
+                evicted,
+                cap = MAX_OWNER_PR_AUTO_RERUNS,
+                map = OWNER_PR_AUTO_RERUNS_KEY,
+                "evicted oldest poll_state entries"
+            );
+        }
+    }
+    store_owner_pr_auto_rerun_map(poll_state, &map);
+    used
+}
+
+/// Reads the persisted execution checkpoint for `(pr_id, external_id)`.
+pub fn read_owner_pr_auto_rerun_exec(
+    poll_state: &Value,
+    pr_id: &str,
+    external_id: &str,
+) -> Option<OwnerPrAutoRerunExec> {
+    load_owner_pr_auto_rerun_map(poll_state)
+        .get(pr_id)
+        .and_then(|s| s.execs.get(external_id).cloned())
+}
+
+/// Updates an existing `OwnerPrAutoRerunExec` checkpoint when `pr_id` still targets `head_sha`.
+pub fn update_owner_pr_auto_rerun_exec(
+    poll_state: &mut Value,
+    pr_id: &str,
+    head_sha: &str,
+    external_id: &str,
+    now: i64,
+    f: impl FnOnce(&mut OwnerPrAutoRerunExec),
 ) -> bool {
-    if poll_state
-        .get(PR_CI_NOTICES_KEY)
-        .and_then(Value::as_object)
-        .is_none_or(|m| !m.contains_key(pr_id))
-    {
-        return false;
-    }
-    let latest = latest_checks(after);
-    if all_settled_passed && all_required_checks_passing(&latest, required_contexts) {
-        return clear_pr_ci_notice(poll_state, pr_id);
-    }
-    if latest.is_empty() {
-        return false;
-    }
-    let Some(mut state) = poll_state
-        .get(PR_CI_NOTICES_KEY)
-        .and_then(|m| m.get(pr_id))
-        .and_then(|v| serde_json::from_value::<PrCiNoticeState>(v.clone()).ok())
-    else {
+    let mut map = load_owner_pr_auto_rerun_map(poll_state);
+    let Some(state) = map.get_mut(pr_id).filter(|s| s.head_sha == head_sha) else {
         return false;
     };
-    let mut key_all_passing: BTreeMap<&str, bool> = BTreeMap::new();
-    for c in &latest {
-        let Some(key) = check_notice_key(c) else {
-            continue;
-        };
-        let passed = row_clears_announced_check(c, all_settled_passed);
-        key_all_passing
-            .entry(key)
-            .and_modify(|all| *all &= passed)
-            .or_insert(passed);
-    }
-    let before_len = state.checks.len();
-    state
-        .checks
-        .retain(|name| key_all_passing.get(name.as_str()).copied() != Some(true));
-    if state.checks.len() == before_len {
-        return false;
-    }
-    if state.checks.is_empty() {
-        return clear_pr_ci_notice(poll_state, pr_id);
-    }
+    let exec = state
+        .execs
+        .entry(external_id.to_owned())
+        .or_insert_with(|| OwnerPrAutoRerunExec {
+            updated_at: now,
+            ..Default::default()
+        });
+    exec.updated_at = now;
+    f(exec);
     state.updated_at = now;
-    poll_state[PR_CI_NOTICES_KEY][pr_id] =
-        serde_json::to_value(state).expect("PrCiNoticeState serializes");
+    store_owner_pr_auto_rerun_map(poll_state, &map);
     true
 }
 
-/// Clears any persisted PR CI-failure chat notice state once checks pass or the PR closes.
-pub fn clear_pr_ci_notice(poll_state: &mut Value, pr_id: &str) -> bool {
-    let removed = poll_state
-        .get_mut(PR_CI_NOTICES_KEY)
-        .and_then(Value::as_object_mut)
-        .and_then(|m| m.remove(pr_id))
-        .is_some();
+/// Clears any persisted owner-PR auto-rerun budget state once the PR closes or merges.
+pub fn clear_pr_auto_rerun_state(poll_state: &mut Value, pr_id: &str) -> bool {
+    let raw_had_key = poll_state
+        .get(OWNER_PR_AUTO_RERUNS_KEY)
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key(pr_id));
+    let mut map = load_owner_pr_auto_rerun_map(poll_state);
+    let removed = map.remove(pr_id).is_some() || raw_had_key;
     if removed {
-        remove_empty_pr_ci_notices_root(poll_state);
+        store_owner_pr_auto_rerun_map(poll_state, &map);
     }
     removed
-}
-
-/// Removes `poll_state["pr_ci_notices"]` entries whose PR is closed, deleted, belongs to another
-/// repo, or holds malformed state, then enforces [`MAX_PR_CI_NOTICES`].
-pub fn prune_closed_pr_ci_notices(
-    c: &mut impl Read,
-    repo_id: &str,
-    poll_state: &mut Value,
-) -> StoreResult<bool> {
-    let Some(root_val) = poll_state.get(PR_CI_NOTICES_KEY) else {
-        return Ok(false);
-    };
-    let Some(map_snapshot) = root_val.as_object() else {
-        let removed = poll_state
-            .as_object_mut()
-            .and_then(|root| root.remove(PR_CI_NOTICES_KEY))
-            .is_some();
-        return Ok(removed);
-    };
-    let entries: Vec<(String, Value)> = map_snapshot
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let mut stale = Vec::new();
-    for (pr_id, val) in entries {
-        let valid_shape =
-            serde_json::from_value::<PrCiNoticeState>(val).is_ok_and(|s| !s.checks.is_empty());
-        let is_live_open = valid_shape
-            && matches!(
-                steve_store::github::pr_get(c, &pr_id)?,
-                Some(pr) if pr.repo_id == repo_id && pr.state == "open"
-            );
-        if !is_live_open {
-            stale.push(pr_id);
-        }
-    }
-    let mut dirty = false;
-    if !stale.is_empty()
-        && let Some(map) = poll_state
-            .get_mut(PR_CI_NOTICES_KEY)
-            .and_then(Value::as_object_mut)
-    {
-        for pr_id in &stale {
-            dirty |= map.remove(pr_id).is_some();
-        }
-    }
-    if dirty {
-        tracing::debug!(
-            repo_id,
-            removed = stale.len(),
-            "pruned orphaned pr_ci_notices entries"
-        );
-    }
-    dirty |= enforce_pr_ci_notices_cap(poll_state, None);
-    remove_empty_pr_ci_notices_root(poll_state);
-    Ok(dirty)
 }
 
 /// Deterministic owner of a PR whose CI checks failed (Rule ④).
@@ -1806,9 +2068,14 @@ pub fn prune_closed_pr_ci_notices(
 pub enum CiFailureOwner {
     /// PR is owned by a Steve item (`gh_prs.item_id` or active `item_delivery_refs`).
     Item { item_id: String },
-    /// PR is already owned by the workspace owner, an external implementation lane, explicit PR
-    /// assignees, or draft WIP author — never open a new proposal item.
-    External { owner: String, notify_owner: bool },
+    /// PR belongs to a workspace user (`opened_by_workspace_user`), external implementation lane,
+    /// explicit PR assignees, or draft WIP author — never open a new proposal item.
+    External {
+        owner: String,
+        notify_owner: bool,
+        /// True when `pr.opened_by == "me"` (authored by any workspace user's `github_user` handle).
+        opened_by_workspace_user: bool,
+    },
     /// No owner (default branch failure or unassigned external PR).
     None,
 }
@@ -1841,6 +2108,7 @@ pub fn resolve_pr_owner(
         return Ok(CiFailureOwner::External {
             owner,
             notify_owner: true,
+            opened_by_workspace_user: true,
         });
     }
     let assignees = pr_assignees_from_poll_state(&repo.poll_state, &pr.id);
@@ -1855,6 +2123,7 @@ pub fn resolve_pr_owner(
         return Ok(CiFailureOwner::External {
             owner: assignees.join(", "),
             notify_owner: notify,
+            opened_by_workspace_user: false,
         });
     }
     if pr.draft {
@@ -1866,6 +2135,7 @@ pub fn resolve_pr_owner(
         return Ok(CiFailureOwner::External {
             owner,
             notify_owner: false,
+            opened_by_workspace_user: false,
         });
     }
     Ok(CiFailureOwner::None)
@@ -1967,11 +2237,11 @@ pub fn merge_ci_draft_json(
             }
         }
     }
-    if let DecisionPrompt::CiFailureProposal {
+    if let Some(steve_types::CiFailureProposalData {
         category,
         suggested_action,
         ..
-    } = merged_prompt
+    }) = merged_prompt.ci_failure_data()
     {
         base.insert("category".into(), json!(category));
         base.insert("suggested_action".into(), json!(suggested_action));
@@ -1981,30 +2251,14 @@ pub fn merge_ci_draft_json(
     pretty.chars().take(CI_RAW_DETAIL_MAX_CHARS).collect()
 }
 
-/// Merges an incoming code-fix CI failure update into an already-open `"item"` proposal card
-/// matching the exact structured [`steve_types::CiFailureIdentity`] (`(repo, head_sha, sorted
-/// failed job set)`) inside the caller's write transaction, returning the merged item ID when
-/// found so callers avoid creating a duplicate card.
-pub fn merge_open_ci_item_proposal(
+/// Merges `prompt` into an open `item_proposal` decision matching `identity`.
+fn try_merge_open_ci_proposal(
     tx: &mut W<'_>,
     ws: &str,
+    open_item: &steve_store::Decision,
     prompt: &DecisionPrompt,
     draft_payload: &Value,
 ) -> StoreResult<Option<String>> {
-    let Some(identity) = prompt.ci_failure_identity() else {
-        return Ok(None);
-    };
-    let open_items = steve_store::decision_repo::recent_templated_proposals(tx, ws, "item", 0)?;
-    let Some(open_item) = open_items.into_iter().find(|d| {
-        d.status == DecisionStatus::Open
-            && d.question_template
-                .as_ref()
-                .and_then(DecisionPrompt::ci_failure_identity)
-                .as_ref()
-                == Some(&identity)
-    }) else {
-        return Ok(None);
-    };
     let merged_prompt = open_item
         .question_template
         .as_ref()
@@ -2021,12 +2275,12 @@ pub fn merge_open_ci_item_proposal(
         tracing::warn!(
             decision_id = %open_item.id,
             ws,
-            subject = "item",
+            subject = steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
             "ci failure proposal merge skipped: decision no longer open"
         );
         metrics::counter!(
             "steve_github_ci_dedupe_total",
-            "subject" => "item",
+            "subject" => steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
             "outcome" => "skipped_not_open"
         )
         .increment(1);
@@ -2034,11 +2288,48 @@ pub fn merge_open_ci_item_proposal(
     }
     metrics::counter!(
         "steve_github_ci_dedupe_total",
-        "subject" => "item",
+        "subject" => steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
         "outcome" => "merged"
     )
     .increment(1);
-    Ok(Some(open_item.item_id.unwrap_or(open_item.id)))
+    Ok(Some(
+        open_item
+            .item_id
+            .clone()
+            .unwrap_or_else(|| open_item.id.clone()),
+    ))
+}
+
+/// Merges an incoming code-fix CI failure update into an already-open `item_proposal` card
+/// keyed by [`steve_types::CiFailureIdentity`] (`(repo, head_sha, sorted failed job set)`)
+/// inside the caller's write transaction, returning the decision or item ID when found.
+pub fn merge_open_ci_item_proposal(
+    tx: &mut W<'_>,
+    ws: &str,
+    prompt: &DecisionPrompt,
+    draft_payload: &Value,
+) -> StoreResult<Option<String>> {
+    let Some(identity) = prompt.ci_failure_identity() else {
+        return Ok(None);
+    };
+    let open_items = steve_store::decision_repo::recent_templated_proposals(
+        tx,
+        ws,
+        steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
+        0,
+    )?;
+    let Some(open_item) = open_items.into_iter().find(|d| {
+        d.status == DecisionStatus::Open
+            && d.result.get("expire_reason").is_none()
+            && d.question_template
+                .as_ref()
+                .and_then(DecisionPrompt::ci_failure_identity)
+                .as_ref()
+                == Some(&identity)
+    }) else {
+        return Ok(None);
+    };
+    try_merge_open_ci_proposal(tx, ws, &open_item, prompt, draft_payload)
 }
 
 /// Opens or merges an infrastructure rerun proposal card (`subject_type = "gh_ci_rerun"`)
@@ -2060,14 +2351,14 @@ pub fn open_or_merge_ci_rerun_decision(
         return Ok(None);
     };
     let dedupe_key = identity.to_key();
-    // Cross-category dedupe: if a code-fix `item` proposal already exists for this exact
-    // `(repo, head_sha, failed_jobs)`, merge into the open item proposal (preserving higher
-    // severity) or suppress after an already-settled item proposal instead of opening a
+    // Cross-category dedupe: if a code-fix `item_proposal` already exists for this exact
+    // `(repo, head_sha, failed_jobs)`, merge into the open proposal (preserving higher
+    // severity) or suppress after an already-settled proposal instead of opening a
     // conflicting rerun card.
     let item_proposals = steve_store::decision_repo::recent_templated_proposals(
         tx,
         &repo.workspace_id,
-        "item",
+        steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
         CI_DEDUPE_SCAN_LIMIT,
     )?;
     let matching_items: Vec<_> = item_proposals
@@ -2082,42 +2373,15 @@ pub fn open_or_merge_ci_rerun_decision(
         .collect();
     if let Some(open_item) = matching_items
         .iter()
-        .find(|d| d.status == DecisionStatus::Open)
+        .find(|d| d.status == DecisionStatus::Open && d.result.get("expire_reason").is_none())
     {
-        let merged_prompt = open_item
-            .question_template
-            .as_ref()
-            .and_then(|prev| prev.merge_ci_failure(prompt))
-            .unwrap_or_else(|| prompt.clone());
-        let merged_draft = merge_ci_draft_json(&open_item.draft, draft_payload, &merged_prompt);
-        let updated = DecisionRows(tx).update_template_and_draft(
-            &open_item.id,
-            &merged_prompt,
-            &merged_draft,
-            &open_item.options,
-        )?;
-        if !updated {
-            tracing::warn!(
-                decision_id = %open_item.id,
-                ws = %repo.workspace_id,
-                subject = "item",
-                "ci failure proposal merge skipped: decision no longer open"
-            );
-            metrics::counter!(
-                "steve_github_ci_dedupe_total",
-                "subject" => "item",
-                "outcome" => "skipped_not_open"
-            )
-            .increment(1);
-            return Ok(None);
-        }
-        metrics::counter!(
-            "steve_github_ci_dedupe_total",
-            "subject" => "item",
-            "outcome" => "merged"
-        )
-        .increment(1);
-        return Ok(Some(open_item.id.clone()));
+        return try_merge_open_ci_proposal(
+            tx,
+            &repo.workspace_id,
+            open_item,
+            prompt,
+            draft_payload,
+        );
     }
     if matching_items.iter().any(|d| {
         matches!(
@@ -2127,7 +2391,7 @@ pub fn open_or_merge_ci_rerun_decision(
     }) {
         metrics::counter!(
             "steve_github_ci_dedupe_total",
-            "subject" => CI_RERUN_SUBJECT,
+            "subject" => GH_CI_RERUN,
             "outcome" => "suppressed"
         )
         .increment(1);
@@ -2137,7 +2401,7 @@ pub fn open_or_merge_ci_rerun_decision(
     let existing_rows = steve_store::decision_repo::recent_templated_proposals(
         tx,
         &repo.workspace_id,
-        CI_RERUN_SUBJECT,
+        GH_CI_RERUN,
         CI_DEDUPE_SCAN_LIMIT,
     )?;
     let matching: Vec<_> = existing_rows
@@ -2152,7 +2416,10 @@ pub fn open_or_merge_ci_rerun_decision(
         })
         .collect();
 
-    if let Some(open) = matching.iter().find(|d| d.status == DecisionStatus::Open) {
+    if let Some(open) = matching
+        .iter()
+        .find(|d| d.status == DecisionStatus::Open && d.result.get("expire_reason").is_none())
+    {
         let merged_prompt = open
             .question_template
             .as_ref()
@@ -2169,12 +2436,12 @@ pub fn open_or_merge_ci_rerun_decision(
             tracing::warn!(
                 decision_id = %open.id,
                 ws = %repo.workspace_id,
-                subject = CI_RERUN_SUBJECT,
+                subject = GH_CI_RERUN,
                 "ci failure proposal merge skipped: decision no longer open"
             );
             metrics::counter!(
                 "steve_github_ci_dedupe_total",
-                "subject" => CI_RERUN_SUBJECT,
+                "subject" => GH_CI_RERUN,
                 "outcome" => "skipped_not_open"
             )
             .increment(1);
@@ -2182,7 +2449,7 @@ pub fn open_or_merge_ci_rerun_decision(
         }
         metrics::counter!(
             "steve_github_ci_dedupe_total",
-            "subject" => CI_RERUN_SUBJECT,
+            "subject" => GH_CI_RERUN,
             "outcome" => "merged"
         )
         .increment(1);
@@ -2198,7 +2465,7 @@ pub fn open_or_merge_ci_rerun_decision(
     if suppressed {
         metrics::counter!(
             "steve_github_ci_dedupe_total",
-            "subject" => CI_RERUN_SUBJECT,
+            "subject" => GH_CI_RERUN,
             "outcome" => "suppressed"
         )
         .increment(1);
@@ -2208,7 +2475,7 @@ pub fn open_or_merge_ci_rerun_decision(
     let settled = steve_store::decision_repo::settled_count(
         tx,
         &repo.workspace_id,
-        CI_RERUN_SUBJECT,
+        GH_CI_RERUN,
         &dedupe_key,
         "propose",
     )?;
@@ -2220,7 +2487,7 @@ pub fn open_or_merge_ci_rerun_decision(
     let d = DecisionRows(tx).open(&NewDecision {
         workspace_id: repo.workspace_id.clone(),
         kind: "propose".into(),
-        subject_type: CI_RERUN_SUBJECT.into(),
+        subject_type: GH_CI_RERUN.into(),
         subject_id: dedupe_key,
         item_id: None,
         session_id: None,
@@ -2233,14 +2500,191 @@ pub fn open_or_merge_ci_rerun_decision(
             revision: format!("ci_rerun:{settled}:{fail_key}"),
         }),
         wait: None,
+        card: None,
     })?;
     metrics::counter!(
         "steve_github_ci_dedupe_total",
-        "subject" => CI_RERUN_SUBJECT,
+        "subject" => GH_CI_RERUN,
         "outcome" => "created"
     )
     .increment(1);
     Ok(Some(d.id))
+}
+
+/// Domain fact changes that invalidate an open CI failure / rerun decision card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CiCardInvalidation<'a> {
+    PrClosed {
+        repo: &'a str,
+        number: i64,
+        merged: bool,
+    },
+    PrShaSuperseded {
+        repo: &'a str,
+        number: i64,
+        stale_sha: &'a str,
+    },
+    PrChecksPassed {
+        repo: &'a str,
+        number: i64,
+        sha: &'a str,
+    },
+    BranchShaSuperseded {
+        repo: &'a str,
+        branch: &'a str,
+        stale_sha: &'a str,
+    },
+    BranchChecksPassed {
+        repo: &'a str,
+        branch: &'a str,
+        sha: &'a str,
+    },
+}
+
+impl<'a> CiCardInvalidation<'a> {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::PrClosed { merged: true, .. } => "ci_pr_merged",
+            Self::PrClosed { merged: false, .. } => "ci_pr_closed",
+            Self::PrShaSuperseded { .. } => "ci_pr_head_superseded",
+            Self::PrChecksPassed { .. } | Self::BranchChecksPassed { .. } => "ci_checks_passed",
+            Self::BranchShaSuperseded { .. } => "ci_branch_head_superseded",
+        }
+    }
+
+    fn matches_prompt(self, prompt: &DecisionPrompt) -> bool {
+        let Some(steve_types::CiFailureProposalData {
+            repo,
+            target,
+            head_sha,
+            ..
+        }) = prompt.ci_failure_data()
+        else {
+            return false;
+        };
+        let target = &target;
+        match self {
+            Self::PrClosed {
+                repo: ev_repo,
+                number: ev_number,
+                ..
+            } => {
+                repo.eq_ignore_ascii_case(ev_repo)
+                    && matches!(target, CiFailureTarget::PullRequest { number, .. } if *number == ev_number)
+            }
+            Self::PrShaSuperseded {
+                repo: ev_repo,
+                number: ev_number,
+                stale_sha,
+            } => {
+                !stale_sha.is_empty()
+                    && repo.eq_ignore_ascii_case(ev_repo)
+                    && matches!(target, CiFailureTarget::PullRequest { number, .. } if *number == ev_number)
+                    && head_sha.as_deref() == Some(stale_sha)
+            }
+            Self::PrChecksPassed {
+                repo: ev_repo,
+                number: ev_number,
+                sha,
+            } => {
+                !sha.is_empty()
+                    && repo.eq_ignore_ascii_case(ev_repo)
+                    && matches!(target, CiFailureTarget::PullRequest { number, .. } if *number == ev_number)
+                    && head_sha.as_deref() == Some(sha)
+            }
+            Self::BranchShaSuperseded {
+                repo: ev_repo,
+                branch,
+                stale_sha,
+            } => {
+                !stale_sha.is_empty()
+                    && repo.eq_ignore_ascii_case(ev_repo)
+                    && matches!(target, CiFailureTarget::Branch { name } if name == branch)
+                    && head_sha.as_deref() == Some(stale_sha)
+            }
+            Self::BranchChecksPassed {
+                repo: ev_repo,
+                branch,
+                sha,
+            } => {
+                !sha.is_empty()
+                    && repo.eq_ignore_ascii_case(ev_repo)
+                    && matches!(target, CiFailureTarget::Branch { name } if name == branch)
+                    && head_sha.as_deref() == Some(sha)
+            }
+        }
+    }
+}
+
+/// Expires open `gh_ci_rerun` and `item_proposal` CI cards immediately so stale CI decisions
+/// never linger after PR/branch updates.
+pub fn expire_stale_ci_decisions(
+    tx: &mut W<'_>,
+    ws: &str,
+    invalidation: CiCardInvalidation<'_>,
+    now: i64,
+) -> StoreResult<usize> {
+    let reason = invalidation.reason();
+    let mut expired = 0;
+    for (subject, subject_label) in [
+        (GH_CI_RERUN, GH_CI_RERUN),
+        (
+            steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
+            steve_types::ITEM_PROPOSAL_SUBJECT_TYPE,
+        ),
+    ] {
+        let open = steve_store::decision_repo::recent_templated_proposals(tx, ws, subject, 0)?;
+        for d in open {
+            if d.status != DecisionStatus::Open || d.result.get("expire_reason").is_some() {
+                continue;
+            }
+            let Some(prompt) = d.question_template.as_ref() else {
+                continue;
+            };
+            if !invalidation.matches_prompt(prompt) {
+                continue;
+            }
+            let mut meta = match d.result.clone() {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            };
+            meta.insert("expire_reason".into(), json!(reason));
+            if let Some(identity) = prompt.ci_failure_identity() {
+                meta.insert("ci_failure_identity".into(), json!(identity.to_key()));
+            }
+            let meta_value = Value::Object(meta);
+            let changed = if d.subject_type == GH_CI_RERUN || d.item_id.is_none() {
+                DecisionRows(tx).apply(
+                    &d,
+                    steve_store::decision_repo::DecisionChange::Expire,
+                    &meta_value,
+                    None,
+                )?
+            } else {
+                steve_store::wait_repo::mark_decision_due_now(tx, &d, now, &meta_value)?
+            };
+            if changed {
+                if d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
+                    && let Some(row) = steve_store::item_proposal_repo::by_decision(tx, ws, &d.id)?
+                {
+                    steve_store::item_proposal_repo::mark_status(
+                        tx,
+                        ws,
+                        &row.id,
+                        steve_store::ProposalStatus::Expired,
+                    )?;
+                }
+                metrics::counter!(
+                    "steve_decision_fact_expired_total",
+                    "subject_type" => subject_label,
+                    "reason" => reason,
+                )
+                .increment(1);
+                expired += 1;
+            }
+        }
+    }
+    Ok(expired)
 }
 
 #[cfg(test)]
@@ -2845,6 +3289,9 @@ mod tests {
                     tags: vec![],
                     requested_by: None,
                     title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()
@@ -2879,13 +3326,14 @@ mod tests {
             }
         );
 
-        // 3. opened_by == "me" (owner or external implementation lane) -> External(notify=true)
+        // 3. opened_by == "me" (workspace user's github_user) -> External(notify=true, opened_by_workspace_user=true)
         let pr_me = sample_pr(3, "me", None, false);
         assert_eq!(
             store.read(|r| resolve_pr_owner(r, &repo, &pr_me)).unwrap(),
             CiFailureOwner::External {
                 owner: "alice".into(),
-                notify_owner: true
+                notify_owner: true,
+                opened_by_workspace_user: true,
             }
         );
 
@@ -2903,7 +3351,8 @@ mod tests {
                 .unwrap(),
             CiFailureOwner::External {
                 owner: "lane-bot".into(),
-                notify_owner: false
+                notify_owner: false,
+                opened_by_workspace_user: false,
             }
         );
 
@@ -2915,7 +3364,8 @@ mod tests {
                 .unwrap(),
             CiFailureOwner::External {
                 owner: "alice".into(),
-                notify_owner: false
+                notify_owner: false,
+                opened_by_workspace_user: false,
             }
         );
 
@@ -4649,157 +5099,6 @@ mod tests {
     }
 
     #[test]
-    fn pr_ci_owner_notice_dedupes_across_order_resets_on_clear_and_suppresses_assigned_and_draft() {
-        let mut pr = sample_pr(1015, "me", None, false);
-        let mut st = json!({});
-
-        // Run 1: fails {A} -> Post and persist sorted failing check names + timestamp.
-        let a_run1 = check(
-            "PR description",
-            "10",
-            "completed",
-            Some("failure"),
-            Some(1),
-        );
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run1], 100),
-            (OwnerNoticeDecision::Post, true)
-        );
-        assert_eq!(
-            st[PR_CI_NOTICES_KEY][&pr.id],
-            json!({ "checks": ["PR description"], "updated_at": 100 })
-        );
-
-        // Run 2 (new check_run ext_id, new head SHA, same check-name set) -> SuppressedDuplicate.
-        let a_run2 = check(
-            "PR description",
-            "20",
-            "completed",
-            Some("failure"),
-            Some(2),
-        );
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run2], 200),
-            (OwnerNoticeDecision::SuppressedDuplicate, false)
-        );
-
-        // Run 3: failing set expands to {B, A} -> Post and store sorted union.
-        let b_run3 = check("rust-test", "21", "completed", Some("failure"), Some(2));
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr, &[&b_run3, &a_run2], 300),
-            (OwnerNoticeDecision::Post, true)
-        );
-        assert_eq!(
-            st[PR_CI_NOTICES_KEY][&pr.id],
-            json!({ "checks": ["PR description", "rust-test"], "updated_at": 300 })
-        );
-
-        // Run 4: same {A, B} set in opposite order -> SuppressedDuplicate.
-        let a_run4 = check(
-            "PR description",
-            "30",
-            "completed",
-            Some("failure"),
-            Some(3),
-        );
-        let b_run4 = check("rust-test", "31", "completed", Some("failure"), Some(3));
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4, &b_run4], 400),
-            (OwnerNoticeDecision::SuppressedDuplicate, false)
-        );
-
-        // Run 5 (SF1): failing set shrinks to {A} -> SuppressedDuplicate AND union remains {A, B}.
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4], 500),
-            (OwnerNoticeDecision::SuppressedDuplicate, false)
-        );
-        assert_eq!(
-            st[PR_CI_NOTICES_KEY][&pr.id]["checks"],
-            json!(["PR description", "rust-test"])
-        );
-
-        // Run 5b (SF1): new check {C} arrives alone -> Post and persist union {A, C, B}.
-        let c_run5 = check("lint", "32", "completed", Some("failure"), Some(4));
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr, &[&c_run5], 550),
-            (OwnerNoticeDecision::Post, true)
-        );
-        assert_eq!(
-            st[PR_CI_NOTICES_KEY][&pr.id],
-            json!({ "checks": ["PR description", "lint", "rust-test"], "updated_at": 550 })
-        );
-
-        // Another PR in the same repo is tracked independently.
-        let pr2 = sample_pr(1016, "me", None, false);
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr2, &[&a_run4], 600),
-            (OwnerNoticeDecision::Post, true)
-        );
-
-        // Clearing PR 1 keeps PR 2 intact; clearing both cleans up the empty object.
-        assert!(clear_pr_ci_notice(&mut st, &pr.id));
-        assert!(!clear_pr_ci_notice(&mut st, &pr.id));
-        assert!(st[PR_CI_NOTICES_KEY].get(&pr2.id).is_some());
-        assert!(clear_pr_ci_notice(&mut st, &pr2.id));
-        assert!(st.get(PR_CI_NOTICES_KEY).is_none());
-
-        // Same {A} failing after a pass/clear re-announces once.
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4], 700),
-            (OwnerNoticeDecision::Post, true)
-        );
-        assert!(clear_pr_ci_notice(&mut st, &pr.id));
-
-        // Draft WIP PR is suppressed without recording a notice entry; ready_for_review announces once.
-        pr.draft = true;
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4], 800),
-            (OwnerNoticeDecision::SuppressedDraft, false)
-        );
-        assert!(st.get(PR_CI_NOTICES_KEY).is_none());
-        pr.draft = false;
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4], 900),
-            (OwnerNoticeDecision::Post, true)
-        );
-        assert!(clear_pr_ci_notice(&mut st, &pr.id));
-
-        // Explicitly assigned PR is suppressed without recording a notice entry; unassign announces once.
-        assert!(update_pr_assignees_in_poll_state(
-            &mut st,
-            &pr.id,
-            true,
-            &["dev".into()]
-        ));
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4], 1000),
-            (OwnerNoticeDecision::SuppressedAssigned, false)
-        );
-        assert!(st.get(PR_CI_NOTICES_KEY).is_none());
-        assert!(update_pr_assignees_in_poll_state(
-            &mut st,
-            &pr.id,
-            true,
-            &[]
-        ));
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr, &[&a_run4], 1100),
-            (OwnerNoticeDecision::Post, true)
-        );
-
-        // Malformed poll_state["pr_ci_notices"] recovers cleanly.
-        let mut malformed = json!({ PR_CI_NOTICES_KEY: "corrupt" });
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut malformed, &pr, &[&a_run4], 1200),
-            (OwnerNoticeDecision::Post, true)
-        );
-        assert_eq!(
-            malformed[PR_CI_NOTICES_KEY][&pr.id],
-            json!({ "checks": ["PR description"], "updated_at": 1200 })
-        );
-    }
-
-    #[test]
     fn classify_owned_pr_ci_notice_suppression_maps_draft_assigned_and_owned() {
         let mut st = json!({});
         let mut pr = sample_pr(1010, "me", None, false);
@@ -4831,242 +5130,473 @@ mod tests {
     }
 
     #[test]
-    fn pr_ci_owner_notice_reconciles_per_check_passes_and_requires_all_declared_gate_checks() {
-        let pr = sample_pr(1017, "me", None, false);
-        let mut st = json!({});
-        let desc_fail = check("PR description", "1", "completed", Some("failure"), Some(1));
-        let rust_fail = check("rust-test", "2", "completed", Some("failure"), Some(2));
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr, &[&desc_fail, &rust_fail], 100),
-            (OwnerNoticeDecision::Post, true)
-        );
+    fn expire_stale_ci_decisions_handles_pr_and_branch_invalidations() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel::<steve_store::BusEvent>(16);
+        let store = steve_store::Store::open(dir.path().join("steve.db"), tx).unwrap();
+        store.ensure_workspace().unwrap();
+        let now = 1_700_000_000_000;
 
-        // Fast workflow passing alone clears only "PR description", NOT unstarted "rust-test",
-        // regardless of whether required checks are declared or empty.
-        let desc_ok = check("PR description", "3", "completed", Some("success"), Some(3));
-        let req_both: BTreeSet<String> = ["PR description", "CI gate"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        assert!(reconcile_pr_ci_notice_passes(
-            &mut st,
-            &pr.id,
-            &[desc_ok.clone()],
-            &req_both,
-            true,
-            200,
-        ));
-        assert_eq!(
-            st[PR_CI_NOTICES_KEY][&pr.id],
-            json!({ "checks": ["rust-test"], "updated_at": 200 })
-        );
+        let prompt_pr = |number: i64, sha: &str, category: CiFailureCategory| {
+            DecisionPrompt::CiFailureProposal {
+                repo: "Acme/Widget".into(),
+                target: CiFailureTarget::PullRequest {
+                    number,
+                    title: Some("fix".into()),
+                    branch: Some("feat".into()),
+                },
+                head_sha: Some(sha.into()),
+                url: Some("https://github.com/Acme/Widget/pull/1".into()),
+                failed: vec![CiFailedCheck {
+                    name: "build".into(),
+                    conclusion: Some("failure".into()),
+                    url: None,
+                }],
+                category,
+                suggested_action: if category == CiFailureCategory::Infrastructure {
+                    CiSuggestedAction::RerunFailedJobs
+                } else {
+                    CiSuggestedAction::FixCode
+                },
+                configured_goal: None,
+            }
+        };
+        let prompt_branch = |branch: &str, sha: &str| DecisionPrompt::CiFailureProposal {
+            repo: "acme/widget".into(),
+            target: CiFailureTarget::Branch {
+                name: branch.into(),
+            },
+            head_sha: Some(sha.into()),
+            url: None,
+            failed: vec![CiFailedCheck {
+                name: "ci".into(),
+                conclusion: Some("failure".into()),
+                url: None,
+            }],
+            category: CiFailureCategory::Infrastructure,
+            suggested_action: CiSuggestedAction::RerunFailedJobs,
+            configured_goal: None,
+        };
 
-        // Repeated fast pass with still no rows for "rust-test" does not wipe it.
-        assert!(!reconcile_pr_ci_notice_passes(
-            &mut st,
-            &pr.id,
-            &[desc_ok.clone()],
-            &BTreeSet::new(),
-            true,
-            250,
-        ));
-        assert_eq!(
-            st[PR_CI_NOTICES_KEY][&pr.id]["checks"],
-            json!(["rust-test"])
-        );
+        let (rerun_closed, item_head, rerun_passed, rerun_live, branch_superseded, branch_passed) =
+            store
+                .write::<_, steve_store::StoreError>(|w| {
+                    let open_rerun = |w: &mut W<'_>, p: DecisionPrompt, rev: &str| {
+                        let key = p.ci_failure_dedupe_key().unwrap();
+                        DecisionRows(w)
+                            .open(&NewDecision {
+                                workspace_id: "default".into(),
+                                kind: "propose".into(),
+                                subject_type: GH_CI_RERUN.into(),
+                                subject_id: key,
+                                question_template: Some(p),
+                                options: Some(vec!["yes".into(), "no".into()]),
+                                requested_by: "steve".into(),
+                                source: Some(steve_store::DecisionSource::Revision {
+                                    revision: rev.into(),
+                                }),
+                                ..Default::default()
+                            })
+                            .map(|d| d.id)
+                    };
+                    let rerun_closed = open_rerun(
+                        w,
+                        prompt_pr(10, "sha_pr10", CiFailureCategory::Infrastructure),
+                        "r1",
+                    )?;
+                    let ci_item = steve_types::CiFailureProposalData {
+                        repo: "Acme/Widget".into(),
+                        target: CiFailureTarget::PullRequest {
+                            number: 11,
+                            title: Some("fix".into()),
+                            branch: Some("feat".into()),
+                        },
+                        head_sha: Some("sha_pr11_old".into()),
+                        url: Some("https://github.com/Acme/Widget/pull/1".into()),
+                        failed: vec![CiFailedCheck {
+                            name: "build".into(),
+                            conclusion: Some("failure".into()),
+                            url: None,
+                        }],
+                        category: CiFailureCategory::CodeFailure,
+                        suggested_action: CiSuggestedAction::FixCode,
+                        configured_goal: None,
+                    };
+                    let item_source_ref = steve_types::SourceRef::GithubRepo {
+                        connection_id: "c_gh".into(),
+                        repo_id: "r1".into(),
+                        repo_full_name: "Acme/Widget".into(),
+                        event_type: "github.check_failed".into(),
+                    };
+                    let p_item =
+                        DecisionPrompt::ItemProposal(Box::new(steve_types::ItemProposalPrompt {
+                            path: steve_types::ItemIntakePath::GithubTemplate,
+                            source_ref: item_source_ref.clone(),
+                            source_label: "GitHub Acme/Widget".into(),
+                            sender_name: None,
+                            space_id: None,
+                            title: "Fix PR #11 CI".into(),
+                            summary: "build failed".into(),
+                            link_host: None,
+                            recent: vec![],
+                            total_count: 1,
+                            first_at: now,
+                            last_at: now,
+                            tier_decide: false,
+                            extra_options: vec![],
+                            ci_failure: Some(ci_item),
+                        }));
+                    let item_head_row = DecisionRows(w).open(&NewDecision {
+                        workspace_id: "default".into(),
+                        kind: "propose".into(),
+                        subject_type: steve_types::ITEM_PROPOSAL_SUBJECT_TYPE.into(),
+                        subject_id: "prp_11".into(),
+                        item_id: None,
+                        question_template: Some(p_item.clone()),
+                        options: Some(vec![
+                            steve_types::ITEM_PROPOSAL_CHOICE_CREATE.into(),
+                            steve_types::ITEM_PROPOSAL_CHOICE_DISMISS.into(),
+                        ]),
+                        requested_by: "steve".into(),
+                        source: Some(steve_store::DecisionSource::Revision {
+                            revision: "i11".into(),
+                        }),
+                        ..Default::default()
+                    })?;
+                    steve_store::item_proposal_repo::insert(
+                        w,
+                        &steve_store::NewItemProposal {
+                            id: "prp_11",
+                            workspace_id: "default",
+                            fold_key: &item_source_ref.fold_key(),
+                            scope_key: &item_source_ref.scope_key(),
+                            source_ref: &item_source_ref,
+                            path: steve_types::ItemIntakePath::GithubTemplate,
+                            decision_id: &item_head_row.id,
+                            candidate: &steve_store::StoredProposalCandidate {
+                                title: "Fix PR #11 CI".into(),
+                                goal: "Fix build".into(),
+                                bot_id: None,
+                                project_id: None,
+                                explicit_no_project: false,
+                                node: None,
+                                node_tags: vec![],
+                                placement_reason: None,
+                                placement_why: None,
+                                accept_auto: false,
+                                requester: None,
+                                deps: vec![],
+                                opening: None,
+                                files: vec![],
+                                chat_origin: None,
+                                kind: None,
+                                tags: vec![],
+                                source: ("GitHub".into(), steve_types::ItemSourceKind::Sig),
+                                title_fallback: false,
+                                links: vec![],
+                            },
+                            at: now,
+                        },
+                    )?;
+                    let item_head = item_head_row.id;
+                    let rerun_passed = open_rerun(
+                        w,
+                        prompt_pr(12, "sha_pr12", CiFailureCategory::Infrastructure),
+                        "r2",
+                    )?;
+                    let rerun_live = open_rerun(
+                        w,
+                        prompt_pr(11, "sha_pr11_new", CiFailureCategory::Infrastructure),
+                        "r3",
+                    )?;
+                    let branch_superseded =
+                        open_rerun(w, prompt_branch("main", "sha_main_old"), "r4")?;
+                    let branch_passed =
+                        open_rerun(w, prompt_branch("main", "sha_main_live"), "r5")?;
 
-        // Pending and cancelled rows never clear an announced failure.
-        let rust_pending = check("rust-test", "4", "in_progress", None, Some(4));
-        let rust_cancelled = check("rust-test", "5", "completed", Some("cancelled"), Some(5));
-        assert!(!reconcile_pr_ci_notice_passes(
-            &mut st,
-            &pr.id,
-            &[rust_pending],
-            &BTreeSet::new(),
-            false,
-            300,
-        ));
-        assert!(!reconcile_pr_ci_notice_passes(
-            &mut st,
-            &pr.id,
-            &[rust_cancelled],
-            &BTreeSet::new(),
-            false,
-            310,
-        ));
+                    expire_stale_ci_decisions(
+                        w,
+                        "default",
+                        CiCardInvalidation::PrClosed {
+                            repo: "acme/widget",
+                            number: 10,
+                            merged: true,
+                        },
+                        now,
+                    )?;
+                    expire_stale_ci_decisions(
+                        w,
+                        "default",
+                        CiCardInvalidation::PrShaSuperseded {
+                            repo: "acme/widget",
+                            number: 11,
+                            stale_sha: "sha_pr11_old",
+                        },
+                        now,
+                    )?;
+                    expire_stale_ci_decisions(
+                        w,
+                        "default",
+                        CiCardInvalidation::PrChecksPassed {
+                            repo: "acme/widget",
+                            number: 12,
+                            sha: "sha_pr12",
+                        },
+                        now,
+                    )?;
+                    expire_stale_ci_decisions(
+                        w,
+                        "default",
+                        CiCardInvalidation::BranchShaSuperseded {
+                            repo: "acme/widget",
+                            branch: "main",
+                            stale_sha: "sha_main_old",
+                        },
+                        now,
+                    )?;
+                    // Re-running invalidation on an already-marked item card is a no-op (0).
+                    assert_eq!(
+                        expire_stale_ci_decisions(
+                            w,
+                            "default",
+                            CiCardInvalidation::PrClosed {
+                                repo: "acme/widget",
+                                number: 11,
+                                merged: false,
+                            },
+                            now,
+                        )?,
+                        1
+                    );
+                    expire_stale_ci_decisions(
+                        w,
+                        "default",
+                        CiCardInvalidation::BranchChecksPassed {
+                            repo: "acme/widget",
+                            branch: "main",
+                            sha: "sha_main_live",
+                        },
+                        now,
+                    )?;
+                    // Marked-due item card must not absorb a subsequent identical failure update.
+                    assert_eq!(
+                        merge_open_ci_item_proposal(w, "default", &p_item, &json!({}))?,
+                        None
+                    );
 
-        // Same check name passing as check_run while failing as commit status stays failing.
-        let mut status_fail = check("rust-test", "6", "completed", Some("failure"), None);
-        status_fail.kind = "status".into();
-        let rust_ok = check("rust-test", "7", "completed", Some("success"), Some(6));
-        assert!(!reconcile_pr_ci_notice_passes(
-            &mut st,
-            &pr.id,
-            &[rust_ok.clone(), status_fail],
-            &BTreeSet::new(),
-            false,
-            320,
-        ));
+                    Ok((
+                        rerun_closed,
+                        item_head,
+                        rerun_passed,
+                        rerun_live,
+                        branch_superseded,
+                        branch_passed,
+                    ))
+                })
+                .unwrap();
 
-        // Downstream skipped job during a failing run (`all_settled_passed = false`) keeps state,
-        // while `skipped` on a settled passing run clears it and removes the empty root object.
-        let rust_skipped = check("rust-test", "8", "completed", Some("skipped"), Some(7));
-        assert!(!reconcile_pr_ci_notice_passes(
-            &mut st,
-            &pr.id,
-            &[rust_skipped.clone()],
-            &BTreeSet::new(),
-            false,
-            330,
-        ));
-        assert!(reconcile_pr_ci_notice_passes(
-            &mut st,
-            &pr.id,
-            &[rust_skipped],
-            &BTreeSet::new(),
-            true,
-            340,
-        ));
-        assert!(st.get(PR_CI_NOTICES_KEY).is_none());
+        store
+            .read::<_, steve_store::StoreError>(|r| {
+                let d1 = steve_store::decision_repo::get(r, &rerun_closed)?.unwrap();
+                assert_eq!(d1.status, DecisionStatus::Expired);
+                assert_eq!(d1.result["expire_reason"], "ci_pr_merged");
+                assert!(d1.result["ci_failure_identity"].is_string());
 
-        // With required checks present & green (case-insensitive), even renamed checks clear.
-        let gate_fail = check("CI gate", "9", "completed", Some("failure"), Some(8));
-        let old_job_fail = check("renamed-job", "10", "completed", Some("failure"), Some(8));
-        assert_eq!(
-            decide_pr_ci_owner_notice(&mut st, &pr, &[&gate_fail, &old_job_fail], 400),
-            (OwnerNoticeDecision::Post, true)
-        );
-        let gate_ok = check("ci gate", "11", "completed", Some("success"), Some(9));
-        assert!(reconcile_pr_ci_notice_passes(
-            &mut st,
-            &pr.id,
-            &[desc_ok, gate_ok],
-            &req_both,
-            true,
-            500,
-        ));
-        assert!(st.get(PR_CI_NOTICES_KEY).is_none());
+                let d2 = steve_store::decision_repo::get(r, &item_head)?.unwrap();
+                assert_eq!(d2.status, DecisionStatus::Expired);
+                assert_eq!(d2.result["expire_reason"], "ci_pr_head_superseded");
+                let prp2 = steve_store::item_proposal_repo::get(r, "default", "prp_11")?.unwrap();
+                assert_eq!(prp2.status, steve_store::ProposalStatus::Expired);
+
+                let d3 = steve_store::decision_repo::get(r, &rerun_passed)?.unwrap();
+                assert_eq!(d3.status, DecisionStatus::Expired);
+                assert_eq!(d3.result["expire_reason"], "ci_checks_passed");
+
+                // PR 11's rerun on live SHA was expired by the subsequent PrClosed(false) call above.
+                let d4 = steve_store::decision_repo::get(r, &rerun_live)?.unwrap();
+                assert_eq!(d4.status, DecisionStatus::Expired);
+                assert_eq!(d4.result["expire_reason"], "ci_pr_closed");
+
+                let d5 = steve_store::decision_repo::get(r, &branch_superseded)?.unwrap();
+                assert_eq!(d5.status, DecisionStatus::Expired);
+                assert_eq!(d5.result["expire_reason"], "ci_branch_head_superseded");
+
+                let d6 = steve_store::decision_repo::get(r, &branch_passed)?.unwrap();
+                assert_eq!(d6.status, DecisionStatus::Expired);
+                assert_eq!(d6.result["expire_reason"], "ci_checks_passed");
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
-    fn pr_ci_owner_notice_enforces_max_cap_and_prunes_closed_and_orphans() {
-        let (_dir, store) = temp_store();
-        store.ensure_workspace().expect("ensure default workspace");
-        let mut st = json!({});
-        let fail = check("rust-test", "1", "completed", Some("failure"), Some(1));
-
-        for i in 1..=(MAX_PR_CI_NOTICES as i64) {
-            let pr = sample_pr(i, "me", None, false);
-            assert_eq!(
-                decide_pr_ci_owner_notice(&mut st, &pr, &[&fail], 1_000 + i),
-                (OwnerNoticeDecision::Post, true)
-            );
+    fn owned_pr_ci_action_and_budget_tracking_follow_typed_rules() {
+        for reason in [
+            InfraReason::RunnerNotAcquired,
+            InfraReason::RunnerLostCommunication,
+            InfraReason::RunnerShutdown,
+            InfraReason::ActionsServiceError,
+            InfraReason::ArtifactServiceError,
+            InfraReason::ActionDownloadError,
+            InfraReason::TokenExpired,
+            InfraReason::GitHubUpstreamHttpError,
+        ] {
+            assert!(reason.is_platform_attributed(), "{reason:?}");
         }
+        assert!(!InfraReason::JobTimeout.is_platform_attributed());
+
+        let platform = [InfraReason::RunnerLostCommunication];
+        let timeout = [InfraReason::JobTimeout];
+        let mixed = [
+            InfraReason::RunnerLostCommunication,
+            InfraReason::JobTimeout,
+        ];
+        let facts = |used, reasons, cap| OwnedPrCiFacts {
+            opened_by_workspace_user: true,
+            notify_owner: true,
+            category: CiFailureCategory::Infrastructure,
+            infra_reasons: reasons,
+            wants_rerun: true,
+            write_capability: cap,
+            effective_reruns_used: used,
+        };
         assert_eq!(
-            st[PR_CI_NOTICES_KEY].as_object().map(Map::len),
-            Some(MAX_PR_CI_NOTICES)
+            decide_owned_pr_ci_action(&facts(0, &platform, WriteCapability::Available)),
+            OwnedPrCiAction::AutoRerun
+        );
+        assert_eq!(
+            decide_owned_pr_ci_action(&facts(
+                OWNER_PR_AUTO_RERUN_BUDGET - 1,
+                &platform,
+                WriteCapability::Available,
+            )),
+            OwnedPrCiAction::AutoRerun
+        );
+        assert_eq!(
+            decide_owned_pr_ci_action(&facts(
+                OWNER_PR_AUTO_RERUN_BUDGET,
+                &platform,
+                WriteCapability::Available,
+            )),
+            OwnedPrCiAction::AskOwnerRerun
+        );
+        assert_eq!(
+            decide_owned_pr_ci_action(&facts(0, &timeout, WriteCapability::Available)),
+            OwnedPrCiAction::AskOwnerRerun
+        );
+        assert_eq!(
+            decide_owned_pr_ci_action(&facts(0, &mixed, WriteCapability::Available)),
+            OwnedPrCiAction::AskOwnerRerun
+        );
+        assert_eq!(
+            decide_owned_pr_ci_action(&facts(0, &[], WriteCapability::Available)),
+            OwnedPrCiAction::AskOwnerRerun
+        );
+        assert_eq!(
+            decide_owned_pr_ci_action(&facts(0, &platform, WriteCapability::Disabled)),
+            OwnedPrCiAction::AskOwnerRerun
+        );
+        // PR opened by someone else (merely assigned to owner) still asks instead of auto-rerunning.
+        assert_eq!(
+            decide_owned_pr_ci_action(&OwnedPrCiFacts {
+                opened_by_workspace_user: false,
+                ..facts(0, &platform, WriteCapability::Available)
+            }),
+            OwnedPrCiAction::AskOwnerRerun
+        );
+        assert_eq!(
+            decide_owned_pr_ci_action(&OwnedPrCiFacts {
+                category: CiFailureCategory::CodeFailure,
+                wants_rerun: false,
+                ..facts(0, &platform, WriteCapability::Available)
+            }),
+            OwnedPrCiAction::SuppressNotice
+        );
+        assert_eq!(
+            decide_owned_pr_ci_action(&OwnedPrCiFacts {
+                opened_by_workspace_user: false,
+                notify_owner: false,
+                ..facts(0, &platform, WriteCapability::Available)
+            }),
+            OwnedPrCiAction::SuppressNotice
         );
 
-        // Inject a malformed entry alongside the capped map, then insert 5 more PRs (one reusing tie ts).
-        st[PR_CI_NOTICES_KEY]["ghp_corrupt"] = json!("not-an-object");
-        for offset in 1..=5_i64 {
-            let pr = sample_pr(MAX_PR_CI_NOTICES as i64 + offset, "me", None, false);
-            let ts = if offset == 5 { 1_001 } else { 2_000 + offset };
-            assert_eq!(
-                decide_pr_ci_owner_notice(&mut st, &pr, &[&fail], ts),
-                (OwnerNoticeDecision::Post, true)
-            );
-        }
-        let map = st[PR_CI_NOTICES_KEY].as_object().expect("notices object");
-        assert_eq!(map.len(), MAX_PR_CI_NOTICES);
-        assert!(!map.contains_key("ghp_corrupt"));
-        for evicted_id in 1..=5 {
-            assert!(
-                !map.contains_key(&format!("ghp_{evicted_id}")),
-                "oldest ghp_{evicted_id} should be evicted"
-            );
-        }
+        let mut live_runs = BTreeMap::new();
+        live_runs.insert(
+            10,
+            LiveRunState {
+                status: Some("completed".into()),
+                conclusion: Some("failure".into()),
+                run_attempt: Some(2),
+            },
+        );
+        let mut wh = BTreeMap::new();
+        wh.insert(10, 1);
+        wh.insert(11, 4);
+        assert_eq!(max_prior_run_reruns(&[10], &live_runs, &wh), 1);
+        assert_eq!(max_prior_run_reruns(&[10, 11], &live_runs, &wh), 3);
+        assert_eq!(max_prior_run_reruns(&[99], &live_runs, &wh), 0);
+
+        let mut st = json!({});
+        assert_eq!(owner_pr_auto_reruns_used(&st, "pr_1", "sha1"), 0);
+        assert_eq!(
+            reserve_owner_pr_auto_rerun(&mut st, "pr_1", "sha1", 0, "ext1", 100),
+            1
+        );
+        assert_eq!(owner_pr_auto_reruns_used(&st, "pr_1", "sha1"), 1);
+        assert_eq!(owner_pr_auto_reruns_used(&st, "pr_1", "sha2"), 0);
+        assert!(update_owner_pr_auto_rerun_exec(
+            &mut st,
+            "pr_1",
+            "sha1",
+            "ext1",
+            110,
+            |exec| {
+                exec.tried = true;
+                exec.done = vec![10];
+                exec.outcome = Some(AutoRerunOutcome::Done);
+            }
+        ));
+        let exec = read_owner_pr_auto_rerun_exec(&st, "pr_1", "ext1").expect("exec");
         assert!(
-            map.contains_key(&format!("ghp_{}", MAX_PR_CI_NOTICES + 5)),
-            "newly inserted PR must be kept even on timestamp tie"
+            exec.tried && exec.outcome == Some(AutoRerunOutcome::Done) && exec.done == vec![10]
         );
 
-        // Orphan prune against SQLite: keep live open PR of `ghr_1`, drop closed, other-repo,
-        // nonexistent, and empty-checks entries.
-        let mut open_pr = sample_pr(9001, "me", None, false);
-        open_pr.state = "open".into();
-        let mut closed_pr = sample_pr(9002, "me", None, false);
-        closed_pr.state = "closed".into();
-        let mut other_repo_pr = sample_pr(9003, "me", None, false);
-        other_repo_pr.repo_id = "ghr_other".into();
-        let repo1 = sample_repo();
-        let mut repo2 = sample_repo();
-        repo2.id = "ghr_other".into();
-        repo2.gh_id = 2;
-        repo2.name = "other".into();
-        repo2.full_name = "acme/other".into();
-        store
-            .write::<_, steve_store::StoreError>(|w| {
-                let party = w.contacts().insert(
-                    "default",
-                    &steve_store::NewParty::new("org", "Org", "usr_dev"),
-                )?;
-                let account = steve_store::Accounts(w).insert(
-                    "default",
-                    &steve_store::account_rows::NewAccount {
-                        system_id: "github".into(),
-                        family: "github".into(),
-                        party_id: party.id,
-                        kind: "app_bot".into(),
-                        handle: "steve-test[bot]".into(),
-                        handle_display: "steve-test[bot]".into(),
-                        display_name: "steve-test[bot]".into(),
-                        verified: true,
-                        confidence: 1.0,
-                        source: "connect".into(),
-                        source_label: String::new(),
-                    },
-                )?;
-                steve_store::Connections(w).insert(&steve_store::ConnRow {
-                    id: repo1.connection_id.clone(),
-                    workspace_id: "default".into(),
-                    account_id: account.id,
-                    adapter: crate::adapters::github_app::ID.into(),
-                    auth: "none".into(),
-                    granted_scopes: vec![],
-                    caps: vec![],
-                    disabled_caps: vec![],
-                    credential_item: None,
-                    status: "ok".into(),
-                    health: Default::default(),
-                    config: json!({}),
-                    last_sync: None,
-                    created_by: "usr_dev".into(),
-                    revision: 1,
-                    created: 1,
-                    updated: 1,
-                })?;
-                steve_store::github::insert_repo(w, &repo1)?;
-                steve_store::github::insert_repo(w, &repo2)?;
-                steve_store::github::upsert_pr(w, &open_pr)?;
-                steve_store::github::upsert_pr(w, &closed_pr)?;
-                steve_store::github::upsert_pr(w, &other_repo_pr)?;
-                let mut prune_st = json!({
-                    PR_CI_NOTICES_KEY: {
-                        open_pr.id.clone(): { "checks": ["rust-test"], "updated_at": 10 },
-                        closed_pr.id.clone(): { "checks": ["rust-test"], "updated_at": 10 },
-                        other_repo_pr.id.clone(): { "checks": ["rust-test"], "updated_at": 10 },
-                        "ghp_missing": { "checks": ["rust-test"], "updated_at": 10 },
-                        "ghp_empty_checks": { "checks": [], "updated_at": 10 },
-                    }
-                });
-                let changed = prune_closed_pr_ci_notices(w, "ghr_1", &mut prune_st)?;
-                assert!(changed);
-                let kept = prune_st[PR_CI_NOTICES_KEY].as_object().expect("kept map");
-                assert_eq!(kept.len(), 1);
-                assert!(kept.contains_key(&open_pr.id));
-                Ok(())
-            })
-            .expect("orphan prune");
+        // Corrupt sibling entry must warn & count without clobbering valid PR state.
+        st[OWNER_PR_AUTO_RERUNS_KEY]["pr_bad"] = json!({"used": "not-a-number"});
+        assert_eq!(owner_pr_auto_reruns_used(&st, "pr_bad", "sha1"), 0);
+        assert_eq!(owner_pr_auto_reruns_used(&st, "pr_1", "sha1"), 1);
+
+        // Head advance resets budget for the same PR and ignores updates for the old head.
+        assert_eq!(
+            reserve_owner_pr_auto_rerun(&mut st, "pr_1", "sha2", 0, "ext2", 200),
+            1
+        );
+        assert_eq!(owner_pr_auto_reruns_used(&st, "pr_1", "sha2"), 1);
+        assert!(!update_owner_pr_auto_rerun_exec(
+            &mut st,
+            "pr_1",
+            "sha1",
+            "ext1",
+            210,
+            |exec| exec.outcome = Some(AutoRerunOutcome::Failed),
+        ));
+
+        // Evicts oldest PR entries past MAX_OWNER_PR_AUTO_RERUNS while retaining the active PR.
+        for i in 0..(MAX_OWNER_PR_AUTO_RERUNS + 5) {
+            let pid = format!("pr_cap_{i}");
+            reserve_owner_pr_auto_rerun(&mut st, &pid, "sha", 0, "ext", 300 + i as i64);
+        }
+        let map = st[OWNER_PR_AUTO_RERUNS_KEY].as_object().unwrap();
+        assert_eq!(map.len(), MAX_OWNER_PR_AUTO_RERUNS);
+        assert!(map.contains_key(&format!("pr_cap_{}", MAX_OWNER_PR_AUTO_RERUNS + 4)));
+        assert!(!map.contains_key("pr_1"));
+
+        // Clearing the final entry drops the root key cleanly.
+        let keys: Vec<String> = map.keys().cloned().collect();
+        for k in keys {
+            assert!(clear_pr_auto_rerun_state(&mut st, &k));
+        }
+        assert!(st.get(OWNER_PR_AUTO_RERUNS_KEY).is_none());
     }
 }

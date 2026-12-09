@@ -62,7 +62,7 @@ use crate::disclosure::{self, MAX_REWRITES};
 use crate::flow_actions::{LateChannels, plan_in, plan_of};
 use crate::personas::{self, PersonaRow};
 use crate::respond::{self, DRAFT_OPTIONS, SUBJECT_MESSAGE};
-use crate::rules::{self, Act, ItemMode, Trigger};
+use crate::rules::{self, Act, Trigger};
 use crate::skip::{SkipAction, SkipDetail, SkipReason, SkipRecoveryResult};
 use crate::spaces::{self, Mode, SpaceRow};
 use crate::{ChannelResult, Channels, bindings, compose, fallback, send_state, write_blocks};
@@ -83,6 +83,16 @@ pub const CLAIM_STALE_MS: i64 = 10 * 60 * 1000;
 pub const UNCLAIMED_MS: i64 = 30 * 1000;
 /// A reply that could not go out within this long is not sent late by itself: you are asked.
 pub const LATE_MS: i64 = 60 * 60 * 1000;
+/// Base delay for exponential backoff on pre-dispatch local deferrals (for example `Degraded`).
+pub const DEFER_BACKOFF_BASE: Duration = QUEUE_EVERY;
+/// Ceiling for exponential backoff on pre-dispatch local deferrals.
+pub const DEFER_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+/// Exponential multiplier shared by pre-dispatch deferral and unknown resend backoff.
+pub const RETRY_BACKOFF_FACTOR: u32 = 2;
+/// Base delay for retrying `"unknown"` sends inside a provider dedupe window.
+pub const UNKNOWN_RETRY_BASE: Duration = Duration::from_secs(5);
+/// Ceiling for retrying `"unknown"` sends inside a provider dedupe window.
+pub const UNKNOWN_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 /// The choices on a message that may be out (sent, no answer, past the provider's dedupe window).
 pub const UNKNOWN_OPTIONS: [&str; 3] = ["sent", "retry", "discard"];
 /// Options of the decision after a failed send.
@@ -117,6 +127,7 @@ pub fn missing_permission(error: &str) -> bool {
         "没有开通这个权限",
         "授权里没有",
         "没有开启「",
+        "[hub_write_gate missing_cap]",
     ]
     .iter()
     .any(|m| error.contains(m))
@@ -258,7 +269,18 @@ fn set_status(
     from: &[&str],
     to: &str,
 ) -> ChannelResult<bool> {
-    let changed = delivery_repo::transition(w, id, from, to, SentAt::Clear)?;
+    set_status_for_decision(w, id, from, to, None)
+}
+
+fn set_status_for_decision(
+    w: &mut steve_store::W<'_>,
+    id: &str,
+    from: &[&str],
+    to: &str,
+    except_decision: Option<&str>,
+) -> ChannelResult<bool> {
+    let changed =
+        delivery_repo::transition_for_decision(w, id, from, to, SentAt::Clear, except_decision)?;
     if changed && from.contains(&"draft") && to != "draft" {
         basis::checking_stopped(w, id, R_DEALT_FIRST)?;
     }
@@ -380,7 +402,7 @@ fn knowledge_of(
                 level,
                 visibility,
                 text: h.text.clone(),
-                seq: Some(h.seq),
+                seq: (h.obj_type != crate::conversations::TOOL_RESULT_SOURCE_TYPE).then_some(h.seq),
             }
         })
         .collect();
@@ -792,6 +814,23 @@ fn open_approval(
         None => false,
     };
     let options = approval_options(w, &row, rewrite)?;
+    let mut card = steve_store::card_fallback::synthesize_card(
+        DecisionKind::Approve.code(),
+        SUBJECT_MESSAGE,
+        id,
+        None,
+        None,
+        &question,
+        None,
+        text,
+        &options,
+        false,
+    );
+    card.sources.push(steve_types::CardSource {
+        kind: steve_types::CardSourceKind::Chat,
+        label: "群聊会话".into(),
+        href: Some(format!("#/channels/space/{}", row.space_id)),
+    });
     let d = steve_store::DecisionRows(w).open(&NewDecision {
         workspace_id: ws.into(),
         kind: DecisionKind::Approve.code().into(),
@@ -812,6 +851,7 @@ fn open_approval(
             ),
         }),
         wait: None,
+        card: Some(card),
     })?;
     message_repo::link_decision(w, id, &d.id)?;
     if review {
@@ -866,6 +906,24 @@ fn open_fail(
             text_hash(&question)
         ),
     };
+    let opts_vec: Vec<String> = options.iter().map(|s| s.to_string()).collect();
+    let mut card = steve_store::card_fallback::synthesize_card(
+        DecisionKind::Fail.code(),
+        SUBJECT_MESSAGE,
+        &row.id,
+        None,
+        None,
+        &question,
+        None,
+        &row.text,
+        &opts_vec,
+        false,
+    );
+    card.sources.push(steve_types::CardSource {
+        kind: steve_types::CardSourceKind::Chat,
+        label: "群聊会话".into(),
+        href: Some(format!("#/channels/space/{}", row.space_id)),
+    });
     let d = steve_store::DecisionRows(w).open(&NewDecision {
         workspace_id: row.ws.clone(),
         kind: DecisionKind::Fail.code().into(),
@@ -875,11 +933,12 @@ fn open_fail(
         session_id: None,
         question,
         draft: Some(row.text.clone()),
-        options: Some(options.iter().map(|s| s.to_string()).collect()),
+        options: Some(opts_vec),
         requested_by: "steve".into(),
         question_template: None,
         source: Some(source),
         wait: None,
+        card: Some(card),
     })?;
     channel_message_repo::outbound::link_decision(w, &row.id, &d.id)?;
     Ok(d.id)
@@ -922,7 +981,10 @@ fn recovery_metadata(
         .ok_or_else(|| ApiError::not_found("决定"))?;
     let message = row.subject_id;
     let question = row.question;
-    let managed = kind == "missing_permission" && error.contains("没有开启「msg.send_as_user」");
+    let managed = kind == "missing_permission"
+        && (error.contains("没有开启「msg.send_as_user」")
+            || (error.contains("[hub_write_gate missing_cap]")
+                && error.contains("msg.send_as_user")));
     let data = json!({"recovery": {
         "kind": kind, "scope": scope, "source": if managed { "steve.connection_capability" } else { &adapter },
         "provider": adapter, "code": if managed { Some("capability_disabled") } else { code }, "rpc_code": rpc_code, "error": error,
@@ -999,6 +1061,17 @@ struct Later {
     composed: bool,
 }
 
+fn tool_knowledge_of(
+    r: &mut impl steve_store::Read,
+    message: &str,
+) -> ChannelResult<Vec<KnowledgeUse>> {
+    let v = message_repo::composer_result(r, message)?;
+    let Some(raw) = v.get("tool_knowledge") else {
+        return Ok(Vec::new());
+    };
+    Ok(serde_json::from_value(raw.clone()).unwrap_or_default())
+}
+
 /// Loads what checking the draft `message_id` again needs ([`Later`]); `None` when it has no basis.
 fn later_of(
     store: &steve_store::Store,
@@ -1027,10 +1100,25 @@ fn later_of(
             row.persona_id.as_deref(),
         )?;
         let audience = disclosure::space_audience(r, &p.space, &p.account, &p.owner_user, now)?;
-        // the same knowledge the first check had (retrieved pieces and memories), read again
+        // the same knowledge the first check had (retrieved pieces, memories, and tool outputs), read again
         let entries = b.entries.as_array().cloned().unwrap_or_default();
-        let (knowledge, complete) =
-            steve_knowledge::retrieve::knowledge_again(r, &row.ws, &entries)?;
+        let (kb_entries, tool_entries): (Vec<Value>, Vec<Value>) =
+            entries.into_iter().partition(|e| {
+                e["source_type"].as_str() != Some(crate::conversations::TOOL_RESULT_SOURCE_TYPE)
+            });
+        let (mut knowledge, mut complete) =
+            steve_knowledge::retrieve::knowledge_again(r, &row.ws, &kb_entries)?;
+        if !tool_entries.is_empty() {
+            let stored_tools = tool_knowledge_of(r, &row.id)?;
+            for te in tool_entries {
+                let id = te["source_id"].as_str().unwrap_or("");
+                if let Some(found) = stored_tools.iter().find(|k| k.source_id == id) {
+                    knowledge.push(found.clone());
+                } else {
+                    complete = false;
+                }
+            }
+        }
         let source = source_of_row(r, &row)?;
         let said = source
             .as_ref()
@@ -1680,12 +1768,21 @@ async fn send_chosen(
     let plan = plan_of(ch.store(), ws, message)?;
     let t = OutTarget::reply(&plan);
     let now = ch.now();
-    let (p, audience, said, seen) = ch.store().read(|r| -> ChannelResult<_> {
+    let Some((p, audience, said, seen)) = ch.store().read(|r| -> ChannelResult<_> {
+        if steve_store::DecisionRows(r)
+            .get(decision)?
+            .is_none_or(|card| !card.result["composed"].is_null())
+        {
+            return Ok(None);
+        }
         let p = place(r, &t.ws, &t.connection_id, &t.space_id, None)?;
         let a = disclosure::space_audience(r, &p.space, &p.account, &p.owner_user, now)?;
         let seen = seen_of(r, ws, &t.space_id, message, p.mode, now)?;
-        Ok((p, a, audience_said(r, &t)?, seen))
-    })?;
+        Ok(Some((p, a, audience_said(r, &t)?, seen)))
+    })?
+    else {
+        return Ok(());
+    };
     let cx = CheckCx {
         ws: ws.into(),
         actor: match (&p.persona, p.mode) {
@@ -1895,14 +1992,18 @@ pub fn verify(
                     .map(|s| s.rules)
                     .unwrap_or(Value::Null),
             };
-            let speaks = matches!(act, Act::Reply | Act::CreateItem(_) | Act::Handoff);
+            let speaks = matches!(act, Act::Reply | Act::CreateItem | Act::Handoff);
             let replies = speaks
                 && rules::load(&rules_v, mode)
                     .iter()
                     .any(|r| r.act.code() == act.code());
             let src =
                 channel_message_repo::ingress::external_id_in_space(r, &row.ws, &space.id, source)?;
-            !set.muted && set.flow_id.is_none() && replies && src.is_some() && src == row.reply_to
+            set.participation_mode == steve_types::ParticipationMode::Active
+                && set.flow_id.is_none()
+                && replies
+                && src.is_some()
+                && src == row.reply_to
         }
         Auth::Trigger { source } => {
             crate::arbiter::command(r, &row.ws, &space, &space.connection_id, source)?.is_some()
@@ -2000,7 +2101,15 @@ pub struct Outbox {
     /// cards it leaves open never hold up the ones after them ([`Outbox::expire_stale`]).
     expiry_cursor: Mutex<Option<(i64, String)>>,
     // Transient per-row deferrals do not change claims or authorization. A restart retries immediately.
-    deferred: steve_runtime::due::RowDeadlines,
+    deferred: Arc<steve_runtime::due::RowDeadlines>,
+    // Exponential backoff deadlines for `"unknown"` sends waiting inside their dedupe window.
+    unknown_deferred: Arc<steve_runtime::due::RowDeadlines>,
+    // Per-row attempt counters driving exponential deferral backoff.
+    defer_attempts: Arc<Mutex<std::collections::HashMap<String, u32>>>,
+    // Active queue wake handle set by `spawn_queue` so restored readiness wakes `due_loop`.
+    queue_wake: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    // Hook registered onto `Channels` so readiness recovery clears deferrals immediately.
+    wake_hook: Arc<dyn Fn() + Send + Sync>,
     #[cfg(feature = "fake")]
     before_attempt: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
 }
@@ -2018,6 +2127,19 @@ struct PreparedSend {
 struct SendBody {
     text: String,
     at: Vec<String>,
+    fresh_first_attempt: bool,
+}
+
+fn is_owner_trigger_source(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    space: &SpaceRow,
+    src_id: &str,
+) -> ChannelResult<bool> {
+    Ok(
+        crate::arbiter::command(r, ws, space, &space.connection_id, src_id)?
+            .is_some_and(|cmd| cmd.from_self),
+    )
 }
 
 struct SendAttempt<'a> {
@@ -2192,7 +2314,7 @@ fn claim_permission(
         &row.space_id,
         row.sender_account_id.as_deref(),
     )?
-    .is_some_and(|route| route.space_status != "left" && route.connection_status != "revoked");
+    .is_some_and(|route| route.space_status == "active" && route.connection_status != "revoked");
     if !live {
         fail_orphaned_message(w, &row)?;
         return Ok(Some(SendOutcome::Skipped));
@@ -2428,7 +2550,57 @@ impl SendAttempt<'_> {
         Ok(None)
     }
 
-    fn waits_for_connection(&self) -> ChannelResult<bool> {
+    async fn defer_before_send(
+        &self,
+        error: &str,
+        undo_attempt: bool,
+    ) -> ChannelResult<SendOutcome> {
+        enum DeferDecision {
+            Skipped,
+            Deferred { expiry_at: Option<i64> },
+            Expired,
+        }
+
+        let ch = self.ch;
+        let row = self.row;
+        let claim = self.claim;
+        let now = ch.now();
+        let decision = ch.store().write(|w| -> ChannelResult<DeferDecision> {
+            if !delivery_repo::has_claim(w, &row.id, claim)? {
+                return Ok(DeferDecision::Skipped);
+            }
+            let anchor = message_repo::defer_anchor(w, &row.id, row.decision_id.as_deref())?;
+            let is_notification = steve_store::notification_repo::by_output(w, &row.id)?.is_some();
+            let expiry_at = (!is_notification)
+                .then(|| anchor.map(|a| a.saturating_add(LATE_MS)))
+                .flatten();
+            if expiry_at.is_some_and(|exp| now >= exp) {
+                return Ok(DeferDecision::Expired);
+            }
+            if undo_attempt {
+                send_state::reset_unstarted_attempt(w, &row.id)?;
+            }
+            send_state::keep(w, &row.id, self.auth)?;
+            send_state::error(w, &row.id, error)?;
+            delivery_repo::release_claim(w, &row.id, claim)?;
+            Ok(DeferDecision::Deferred { expiry_at })
+        })?;
+
+        match decision {
+            DeferDecision::Skipped => Ok(SendOutcome::Skipped),
+            DeferDecision::Deferred { expiry_at } => {
+                self.outbox.defer_row_backoff(&row.id, now, expiry_at);
+                Ok(SendOutcome::Skipped)
+            }
+            DeferDecision::Expired => {
+                let r = self.outbox.failed(ch, row, self.auth, error, None, claim);
+                ch.react_answered(&row.id, false).await;
+                r
+            }
+        }
+    }
+
+    async fn waits_for_connection(&self) -> ChannelResult<Option<SendOutcome>> {
         let ch = self.ch;
         let row = self.row;
         let space = &self.prepared.space;
@@ -2443,9 +2615,20 @@ impl SendAttempt<'_> {
         if waits {
             ch.store()
                 .write(|w| delivery_repo::release_claim(w, &row.id, claim))?;
-            return Ok(true);
+            return Ok(Some(SendOutcome::Skipped));
         }
-        Ok(false)
+        if !self.again
+            && row.sent.is_none()
+            && ch.drivers().get(&space.connection_id).is_some_and(|b| {
+                b.effective_hello().auth_state == steve_channel_api::AuthState::Degraded
+            })
+        {
+            let outcome = self
+                .defer_before_send(&steve_i18n::t!("channels.ext_ws.session_degraded"), false)
+                .await?;
+            return Ok(Some(outcome));
+        }
+        Ok(None)
     }
 
     fn connection(
@@ -2501,9 +2684,16 @@ impl SendAttempt<'_> {
                 steve_store::notification_repo::postpone_delivery(w, &row.id, now + 10_000)?;
                 return Ok(None);
             }
-            Ok(Some(send_state::attempt(w, &row.id, auth, text, at, now)?))
+            let fresh_first_attempt =
+                send_state::get(w, &row.id)?.is_none_or(|s| s.first_at.is_none());
+            let (text, at) = send_state::attempt(w, &row.id, auth, text, at, now)?;
+            Ok(Some(SendBody {
+                text,
+                at,
+                fresh_first_attempt,
+            }))
         })?;
-        Ok(attempted.map(|(text, at)| SendBody { text, at }))
+        Ok(attempted)
     }
 
     async fn invoke(
@@ -2519,6 +2709,41 @@ impl SendAttempt<'_> {
         let in_thread = self.prepared.in_thread;
         let text = &body.text;
         let at = body.at.clone();
+        let needs_owner_trigger_check = mode == Mode::Own
+            && match self.auth {
+                Auth::Trigger { .. } => true,
+                Auth::Decision { .. } => row.on_behalf == "proxy",
+                _ => false,
+            };
+        let owner_command = if needs_owner_trigger_check {
+            ch.store()
+                .read(|r| -> ChannelResult<bool> {
+                    match self.auth {
+                        Auth::Trigger { source } => {
+                            is_owner_trigger_source(r, &row.ws, space, source)
+                        }
+                        Auth::Decision { .. } => {
+                            let bound = message_repo::bound_sources(r, row)?;
+                            if !bound.is_empty() {
+                                for src_id in &bound {
+                                    if !is_owner_trigger_source(r, &row.ws, space, src_id)? {
+                                        return Ok(false);
+                                    }
+                                }
+                                Ok(true)
+                            } else if let Some((src_id, _)) = source_of_row(r, row)? {
+                                is_owner_trigger_source(r, &row.ws, space, &src_id)
+                            } else {
+                                Ok(false)
+                            }
+                        }
+                        _ => Ok(false),
+                    }
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
         match (mode, self.outbox.as_user.get(adapter)) {
             (Mode::Own, Some(u)) => {
                 let to = match &row.reply_to {
@@ -2537,6 +2762,7 @@ impl SendAttempt<'_> {
                 content.uuid = Some(row.id.clone());
                 content.at = at;
                 content.space_ext_id = Some(space.external_id.clone());
+                content.owner_command = owner_command;
                 u.send(&cx, &to, &content, &SendKey(row.id.clone()))
                     .await
                     .map_err(provider_error)
@@ -2561,6 +2787,7 @@ impl SendAttempt<'_> {
                     content.uuid = Some(row.id.clone());
                     content.at = at;
                     content.space_ext_id = Some(space.external_id.clone());
+                    content.owner_command = owner_command;
                     a.send_message(&cx, &to, &content, &SendKey(row.id.clone()))
                         .await
                         .map_err(provider_error)
@@ -2611,6 +2838,7 @@ impl SendAttempt<'_> {
             tracing::info!(message = %row.id, "channel send answered after its claim was taken over");
             return Ok(SendOutcome::Skipped);
         }
+        self.outbox.clear_row_backoff(&row.id);
         ch.react_answered(&row.id, true).await;
         Ok(SendOutcome::Sent { external_id: ext })
     }
@@ -2618,7 +2846,7 @@ impl SendAttempt<'_> {
     async fn settle(
         &self,
         sent: Result<Sent, ProviderError>,
-        text: &str,
+        body: &SendBody,
     ) -> ChannelResult<SendOutcome> {
         let ch = self.ch;
         let row = self.row;
@@ -2627,7 +2855,17 @@ impl SendAttempt<'_> {
         let claim = self.claim;
         let again = self.again;
         match sent {
-            Ok(out) => self.sent(out, text).await,
+            Ok(out) => self.sent(out, &body.text).await,
+
+            // Pre-dispatch deferral (e.g., AuthState::Degraded or temporary local store error
+            // before any upstream write RPC ran): undo the unstarted attempt, stay pending with
+            // first_at = NULL, and back off until readiness recovers or LATE_MS expires.
+            Err(ProviderError::Deferred(e))
+                if !again && row.sent.is_none() && body.fresh_first_attempt =>
+            {
+                self.defer_before_send(&e, true).await
+            }
+            Err(ProviderError::Deferred(e)) => self.outbox.unknown(ch, row, &e, claim),
 
             // sent, no (readable) answer: it may be out. Not failed, not offered for a retry; the
             // queue sends it again under the same dedupe key while the provider drops repeats, or
@@ -3089,11 +3327,14 @@ pub(crate) async fn check_bot_live_turn_disclosure(
     }
     // Check space mute / flow / rules consistency with `verify` for `Auth::Rule`.
     if let Auth::Rule { .. } = &req.auth {
-        let muted_or_flow = ch.store().read(|r| -> ChannelResult<bool> {
+        let inactive_or_flow = ch.store().read(|r| -> ChannelResult<bool> {
             let set = spaces::settings(r, &req.target.space_id)?;
-            Ok(set.muted || set.flow_id.is_some())
+            Ok(
+                set.participation_mode != steve_types::ParticipationMode::Active
+                    || set.flow_id.is_some(),
+            )
         })?;
-        if muted_or_flow {
+        if inactive_or_flow {
             return Ok(LiveTurnDisclosure::HoldAsDraft);
         }
     }
@@ -3286,8 +3527,64 @@ impl DeliveryWrite<'_> {
     }
 }
 
+/// Removes an in-flight key from `busy` when the owning worker or loop iteration finishes, errors,
+/// panics, or is aborted.
+struct BusyGuard {
+    busy: Arc<Mutex<std::collections::HashSet<String>>>,
+    key: String,
+}
+
+impl BusyGuard {
+    fn new(busy: Arc<Mutex<std::collections::HashSet<String>>>, key: String) -> Self {
+        Self { busy, key }
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        lock(&self.busy).remove(&self.key);
+    }
+}
+
+/// Reads pending items while holding `busy_set` so another sweep cannot observe pre-commit database
+/// state in the window where an in-flight worker finishes committing and releases its key.
+fn claim_pending<T, E>(
+    busy_set: &Arc<Mutex<std::collections::HashSet<String>>>,
+    read_pending: impl FnOnce() -> std::result::Result<Vec<T>, E>,
+    key_of: impl Fn(&T) -> String,
+) -> std::result::Result<Vec<(BusyGuard, T)>, E> {
+    let mut busy = lock(busy_set);
+    let rows = read_pending()?;
+    let mut claimed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let key = key_of(&row);
+        if busy.insert(key.clone()) {
+            claimed.push((BusyGuard::new(busy_set.clone(), key), row));
+        }
+    }
+    Ok(claimed)
+}
+
 impl Outbox {
     pub fn new(link: OutLink) -> Self {
+        let deferred = Arc::new(steve_runtime::due::RowDeadlines::default());
+        let unknown_deferred = Arc::new(steve_runtime::due::RowDeadlines::default());
+        let defer_attempts = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let queue_wake: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>> = Arc::new(Mutex::new(None));
+        let wake_hook: Arc<dyn Fn() + Send + Sync> = {
+            let deferred = Arc::clone(&deferred);
+            let unknown_deferred = Arc::clone(&unknown_deferred);
+            let defer_attempts = Arc::clone(&defer_attempts);
+            let queue_wake = Arc::clone(&queue_wake);
+            Arc::new(move || {
+                deferred.clear();
+                unknown_deferred.clear();
+                lock(&defer_attempts).clear();
+                if let Some(notify) = lock(&queue_wake).clone() {
+                    notify.notify_one();
+                }
+            })
+        };
         Self {
             background: Mutex::new(tokio::task::JoinSet::new()),
             stopped: std::sync::atomic::AtomicBool::new(false),
@@ -3296,7 +3593,11 @@ impl Outbox {
             rewriting: Arc::default(),
             converting: Arc::default(),
             expiry_cursor: Mutex::new(None),
-            deferred: steve_runtime::due::RowDeadlines::default(),
+            deferred,
+            unknown_deferred,
+            defer_attempts,
+            queue_wake,
+            wake_hook,
             #[cfg(feature = "fake")]
             before_attempt: Mutex::new(None),
         }
@@ -3372,6 +3673,7 @@ impl Outbox {
     fn bind(&self, ch: &Channels) {
         self.link.bind_clock(ch.modules().clock.clone());
         self.bind_drivers(ch.drivers());
+        ch.register_outbox_wake(Arc::downgrade(&self.wake_hook));
     }
 
     /// [`Outbound::deliver`] with the check result (for `steve_reply_source`'s answer).
@@ -3578,8 +3880,8 @@ impl Outbox {
         if let Some(outcome) = attempt.review_retry().await? {
             return Ok(outcome);
         }
-        if attempt.waits_for_connection()? {
-            return Ok(SendOutcome::Skipped);
+        if let Some(outcome) = attempt.waits_for_connection().await? {
+            return Ok(outcome);
         }
         let cx = match attempt.connection()? {
             Ok(cx) => cx,
@@ -3599,7 +3901,7 @@ impl Outbox {
             return Ok(SendOutcome::Skipped);
         };
         let sent = attempt.invoke(&cx, &body).await;
-        attempt.settle(sent, &body.text).await
+        attempt.settle(sent, &body).await
     }
 
     /// A send without an answer: `unknown`, the try kept ([`send_state`]).
@@ -3611,7 +3913,7 @@ impl Outbox {
         claim: i64,
     ) -> ChannelResult<SendOutcome> {
         tracing::info!(message = %row.id, error, "channel message: no answer, may be out");
-        ch.store().write(|w| -> ChannelResult<()> {
+        let recorded_attempts = ch.store().write(|w| -> ChannelResult<Option<i64>> {
             if !delivery_repo::transition(
                 w,
                 &row.id,
@@ -3619,9 +3921,12 @@ impl Outbox {
                 "unknown",
                 SentAt::ClearClaim(claim),
             )? {
-                return Ok(());
+                return Ok(None);
             }
             send_state::error(w, &row.id, error)?;
+            let attempts = send_state::get(w, &row.id)?
+                .map(|s| s.attempts)
+                .unwrap_or(1);
             steve_store::audit_repo::record(
                 w,
                 &row.ws,
@@ -3631,8 +3936,13 @@ impl Outbox {
                 &json!({"space": row.space_id}),
             )?;
             channel_message_repo::emit(w, &row.ws, &row.space_id, &row.id);
-            Ok(())
+            Ok(Some(attempts))
         })?;
+        if let Some(attempts) = recorded_attempts {
+            self.deferred.remove(&row.id);
+            let attempt_idx = u32::try_from(attempts.saturating_sub(1).max(0)).unwrap_or(u32::MAX);
+            self.defer_unknown_backoff(&row.id, ch.now(), attempt_idx);
+        }
         Ok(SendOutcome::Unknown {
             error: error.into(),
         })
@@ -3731,6 +4041,9 @@ impl Outbox {
             channel_message_repo::emit(w, &row.ws, &row.space_id, &row.id);
             Ok(Some(Some(d)))
         })?;
+        if d.is_some() {
+            self.clear_row_backoff(&row.id);
+        }
         Ok(match d {
             Some(Some(decision_id)) => SendOutcome::Failed {
                 error: error.into(),
@@ -3824,6 +4137,7 @@ impl Outbox {
         // An explicit recovery pass must recheck freshly resumed connections immediately.
         // Background DueSource passes alone observe the transient per-row retry deadlines.
         self.deferred.clear();
+        self.unknown_deferred.clear();
         self.maintain(ch).await;
         let sent = match self.send_ready(ch, ch.now()).await {
             Ok(n) => n,
@@ -3886,21 +4200,22 @@ impl Outbox {
 
     fn queue_instructed_drafts(&self, ch: &Channels) {
         // “告诉它怎么回”: the composer drafts with your words, each on a task of its own
-        match ch
-            .store()
-            .read(|r| queue_repo::instructions(r, ch.now() - LATE_MS, respond::INSTRUCT))
-        {
+        match claim_pending(
+            &self.rewriting,
+            || {
+                ch.store()
+                    .read(|r| queue_repo::instructions(r, ch.now() - LATE_MS, respond::INSTRUCT))
+            },
+            |(_, d, _, _)| d.clone(),
+        ) {
             Ok(asked) => {
-                for (ws, d, m, words) in asked {
-                    if !lock(&self.rewriting).insert(d.clone()) {
-                        continue;
-                    }
-                    let (ch, busy) = (ch.clone(), self.rewriting.clone());
+                for (guard, (ws, d, m, words)) in asked {
+                    let ch = ch.clone();
                     self.spawn_background(async move {
+                        let _guard = guard;
                         if let Err(e) = compose_instructed(&ch, &ws, &d, &m, &words).await {
                             tracing::warn!(decision = d, "drafting with your words failed: {e}");
                         }
-                        lock(&busy).remove(&d);
                     });
                 }
             }
@@ -3910,28 +4225,32 @@ impl Outbox {
 
     fn queue_chosen_drafts(&self, ch: &Channels) {
         // “发这条草稿”: the card's draft is checked first, each on a task of its own
-        match ch
-            .store()
-            .read(|r| queue_repo::chosen_drafts(r, ch.now() - LATE_MS, respond::SEND_DRAFT))
-        {
+        match claim_pending(
+            &self.rewriting,
+            || {
+                ch.store()
+                    .read(|r| queue_repo::chosen_drafts(r, ch.now() - LATE_MS, respond::SEND_DRAFT))
+            },
+            |row| row.decision.clone(),
+        ) {
             Ok(chosen) => {
-                for queue_repo::Chosen {
-                    ws,
-                    decision: d,
-                    message: m,
-                    draft,
-                    by,
-                } in chosen
+                for (
+                    guard,
+                    queue_repo::Chosen {
+                        ws,
+                        decision: d,
+                        message: m,
+                        draft,
+                        by,
+                    },
+                ) in chosen
                 {
-                    if !lock(&self.rewriting).insert(d.clone()) {
-                        continue;
-                    }
-                    let (ch, busy) = (ch.clone(), self.rewriting.clone());
+                    let ch = ch.clone();
                     self.spawn_background(async move {
+                        let _guard = guard;
                         if let Err(e) = send_chosen(&ch, &ws, &d, &m, &draft, &by).await {
                             tracing::warn!(decision = d, "sending a card's draft failed: {e}");
                         }
-                        lock(&busy).remove(&d);
                     });
                 }
             }
@@ -3942,22 +4261,22 @@ impl Outbox {
     fn queue_disclosure_checks(&self, ch: &Channels) {
         // drafts on your own account whose disclosure check runs after they were written, each on a
         // task of its own
-        match ch
-            .store()
-            .read(|r| message_repo::pending_disclosure(r, basis::CHECKING, 20))
-        {
+        match claim_pending(
+            &self.rewriting,
+            || {
+                ch.store()
+                    .read(|r| message_repo::pending_disclosure(r, basis::CHECKING, 20))
+            },
+            |m| format!("check:{m}"),
+        ) {
             Ok(waiting) => {
-                for m in waiting {
-                    let key = format!("check:{m}");
-                    if !lock(&self.rewriting).insert(key.clone()) {
-                        continue;
-                    }
-                    let (ch, busy) = (ch.clone(), self.rewriting.clone());
+                for (guard, m) in waiting {
+                    let ch = ch.clone();
                     self.spawn_background(async move {
+                        let _guard = guard;
                         if let Err(e) = check_later(&ch, &m).await {
                             tracing::warn!(message = m, "checking a draft failed: {e}");
                         }
-                        lock(&busy).remove(&key);
                     });
                 }
             }
@@ -3967,24 +4286,25 @@ impl Outbox {
 
     fn queue_rewrites(&self, ch: &Channels) {
         // “改写后再看”: each on a task of its own, so a slow model does not hold up the sends
-        match ch
-            .store()
-            .read(|r| queue_repo::rewrites(r, SUBJECT_MESSAGE, REWRITE))
-        {
+        match claim_pending(
+            &self.rewriting,
+            || {
+                ch.store()
+                    .read(|r| queue_repo::rewrites(r, SUBJECT_MESSAGE, REWRITE))
+            },
+            |(m, _)| m.clone(),
+        ) {
             Ok(asked) => {
-                for (m, d) in asked {
-                    if !lock(&self.rewriting).insert(m.clone()) {
-                        continue;
-                    }
-                    let (ch, link, busy) = (ch.clone(), self.link.clone(), self.rewriting.clone());
+                for (guard, (m, d)) in asked {
+                    let (ch, link) = (ch.clone(), self.link.clone());
                     self.spawn_background(async move {
+                        let _guard = guard;
                         if let Err(e) = rewrite_draft(&ch, &link, &m, &d).await {
                             tracing::warn!(message = m, "rewriting a draft failed: {e}");
                             if let Err(e) = rewrite_failed(&ch, &m, &d) {
                                 tracing::warn!(message = m, "putting the draft back: {e}");
                             }
                         }
-                        lock(&busy).remove(&m);
                     });
                 }
             }
@@ -4010,6 +4330,59 @@ impl Outbox {
             .defer(id, now.saturating_add(QUEUE_EVERY.as_millis() as i64));
     }
 
+    fn next_defer_delay_ms(
+        &self,
+        id: &str,
+        base: Duration,
+        max: Duration,
+        attempt_override: Option<u32>,
+    ) -> i64 {
+        let attempt = match attempt_override {
+            Some(a) => a,
+            None => {
+                let mut attempts = lock(&self.defer_attempts);
+                let current = attempts.get(id).copied().unwrap_or(0);
+                attempts.insert(id.to_owned(), current.saturating_add(1));
+                current
+            }
+        };
+        let backoff = steve_runtime::policy::Backoff {
+            base,
+            max,
+            factor: RETRY_BACKOFF_FACTOR,
+            jitter: steve_runtime::policy::Jitter::None,
+            attempts: None,
+            reset_after: None,
+        };
+        backoff
+            .sample_delay(attempt)
+            .as_millis()
+            .min(i64::MAX as u128) as i64
+    }
+
+    fn defer_row_backoff(&self, id: &str, now: i64, expiry_at: Option<i64>) {
+        let delay_ms = self.next_defer_delay_ms(id, DEFER_BACKOFF_BASE, DEFER_BACKOFF_MAX, None);
+        let mut deadline = now.saturating_add(delay_ms);
+        if let Some(exp) = expiry_at {
+            // Wake right when LATE_MS elapses rather than overshooting up to DEFER_BACKOFF_MAX.
+            deadline = deadline.min(exp);
+        }
+        self.deferred.defer(id, deadline);
+    }
+
+    fn defer_unknown_backoff(&self, id: &str, now: i64, attempt: u32) {
+        let delay_ms =
+            self.next_defer_delay_ms(id, UNKNOWN_RETRY_BASE, UNKNOWN_RETRY_MAX, Some(attempt));
+        self.unknown_deferred
+            .defer(id, now.saturating_add(delay_ms));
+    }
+
+    fn clear_row_backoff(&self, id: &str) {
+        self.deferred.remove(id);
+        self.unknown_deferred.remove(id);
+        lock(&self.defer_attempts).remove(id);
+    }
+
     async fn send_ready(&self, ch: &Channels, now: i64) -> ChannelResult<usize> {
         // B3: only due messages are selected before the LIMIT, so approved ones still inside their
         // delay can't fill the batch and starve those that are due
@@ -4028,7 +4401,11 @@ impl Outbox {
     }
 
     async fn convert_due(&self, ch: &Channels) {
-        let pending = ch.store().read(|r| queue_repo::item_conversions(r));
+        let pending = claim_pending(
+            &self.converting,
+            || ch.store().read(|r| queue_repo::item_conversions(r)),
+            |(decision, _, _)| decision.clone(),
+        );
         let pending = match pending {
             Ok(p) => p,
             Err(e) => {
@@ -4036,24 +4413,26 @@ impl Outbox {
                 return;
             }
         };
-        for (decision, ws, source) in pending {
-            if !lock(&self.converting).insert(decision.clone()) {
-                continue;
-            }
+        for (_guard, (decision, ws, source)) in pending {
             let result = async {
-                let prior = ch.store().read(|r| -> ChannelResult<Option<String>> {
-                    channel_message_repo::projection::get(r, &source)?
+                let (prior, actor) = ch.store().read(|r| -> ChannelResult<_> {
+                    let prior = channel_message_repo::projection::get(r, &source)?
                         .filter(|row| row.direction == "in")
                         .map(|row| row.work_item_id)
-                        .ok_or_else(|| ApiError::not_found("消息"))
+                        .ok_or_else(|| ApiError::not_found("消息"))?;
+                    let actor = steve_store::DecisionRows(r)
+                        .get(&decision)?
+                        .and_then(|d| d.resolved_by);
+                    Ok((prior, actor))
                 })?;
                 let item = match prior {
                     Some(item) => item,
                     None => {
+                        let actor = actor.ok_or_else(|| ApiError::rule("缺少确认人"))?;
                         let mut plan = plan_of(ch.store(), &ws, &source)?;
-                        plan.act = Act::CreateItem(ItemMode::Start);
+                        plan.act = Act::CreateItem;
                         ch.responder()
-                            .to_item(ch, &plan)
+                            .to_item(ch, &plan, &actor)
                             .await?
                             .and_then(|a| a.item_id)
                             .ok_or_else(|| ApiError::rule("转事项尚未完成"))?
@@ -4077,7 +4456,6 @@ impl Outbox {
                 })
             }
             .await;
-            lock(&self.converting).remove(&decision);
             if let Err(e) = result {
                 tracing::warn!(decision, "handoff to item: {e}");
             }
@@ -4134,12 +4512,12 @@ impl Outbox {
 
     /// A direct reply that did not go out in time: `failed`, with a retry / rewrite / discard card.
     fn ask_late(&self, ch: &Channels, id: &str) -> ChannelResult<()> {
-        ch.store().write(|w| -> ChannelResult<()> {
+        let transitioned = ch.store().write(|w| -> ChannelResult<bool> {
             let Some(row) = channel_message_repo::outbound::send_row(w, id)? else {
-                return Ok(());
+                return Ok(false);
             };
             if !delivery_repo::transition(w, id, &["pending"], "failed", SentAt::Clear)? {
-                return Ok(());
+                return Ok(false);
             }
             send_state::forget(w, id)?;
             let space = steve_store::channel_spaces::rows::get(w, &row.space_id)?
@@ -4155,8 +4533,12 @@ impl Outbox {
                 &FAIL_OPTIONS,
             )?;
             channel_message_repo::emit(w, &row.ws, &row.space_id, id);
-            Ok(())
-        })
+            Ok(true)
+        })?;
+        if transitioned {
+            self.clear_row_backoff(id);
+        }
+        Ok(())
     }
 
     /// `unknown` messages: within the provider's dedupe window ([`ChannelAdapter::send_dedup`],
@@ -4182,6 +4564,8 @@ impl Outbox {
                 return 0;
             }
         };
+        self.unknown_deferred
+            .retain_live(rows.iter().map(|(id, _, _)| id.as_str()));
         let mut n = 0;
         for (m, window, first_at) in rows {
             let window = window.map(|d| d.as_millis() as i64);
@@ -4191,12 +4575,22 @@ impl Outbox {
                 _ => false,
             };
             if !resend {
+                self.clear_row_backoff(&m);
                 if let Err(e) = self.ask_unknown(ch, &m) {
                     tracing::warn!(message = m, "unknown send not asked about: {e}");
                 }
                 continue;
             }
+            if self
+                .unknown_deferred
+                .not_before(&m)
+                .is_some_and(|at| now < at)
+            {
+                continue;
+            }
             let Some(st) = st else { continue };
+            let attempt = u32::try_from(st.attempts.max(0)).unwrap_or(u32::MAX);
+            self.defer_unknown_backoff(&m, now, attempt);
             // the window is checked again where it is claimed
             match self.send_as(ch, &m, &st.auth, true).await {
                 Ok(SendOutcome::Sent { .. }) => n += 1,
@@ -4209,9 +4603,9 @@ impl Outbox {
 
     /// A message that may be out: a `fail` card with [`UNKNOWN_OPTIONS`].
     fn ask_unknown(&self, ch: &Channels, id: &str) -> ChannelResult<()> {
-        ch.store().write(|w| -> ChannelResult<()> {
+        let asked = ch.store().write(|w| -> ChannelResult<bool> {
             let Some(row) = channel_message_repo::outbound::send_row(w, id)? else {
-                return Ok(());
+                return Ok(false);
             };
             let space = steve_store::channel_spaces::rows::get(w, &row.space_id)?
                 .ok_or_else(|| ApiError::not_found("空间"))?;
@@ -4226,8 +4620,12 @@ impl Outbox {
                 &UNKNOWN_OPTIONS,
             )?;
             channel_message_repo::emit(w, &row.ws, &row.space_id, id);
-            Ok(())
-        })
+            Ok(true)
+        })?;
+        if asked {
+            self.clear_row_backoff(id);
+        }
+        Ok(())
     }
 
     /// Owns the durable send loop and the independent 2s maintenance pass.
@@ -4240,6 +4638,8 @@ impl Outbox {
         let clock = ch.modules().clock.clone();
         let weak = ch.downgrade();
         let wake = ch.store().commit_wake(QUEUE_WAKE_TABLES);
+        *lock(&self.queue_wake) = Some(wake.clone());
+        self.bind(ch);
         let ended = weak.clone().closed();
         struct Scope(Arc<Outbox>);
         impl Drop for Scope {
@@ -5150,7 +5550,14 @@ impl MessageDecisions {
                 if !cx.text.trim().is_empty() {
                     return Err(ApiError::invalid("text: use rewrite to edit and review"));
                 }
-                delivery_repo::transition(w, &row.id, &["failed"], "pending", SentAt::Clear)?;
+                delivery_repo::transition_for_decision(
+                    w,
+                    &row.id,
+                    &["failed"],
+                    "pending",
+                    SentAt::Clear,
+                    Some(&d.id),
+                )?;
                 result["hash"] = json!(text_hash(&row.text));
                 result["send_at"] = json!(now);
             }
@@ -5158,7 +5565,7 @@ impl MessageDecisions {
                 if cx.text.chars().count() > TEXT_MAX {
                     return Err(ApiError::invalid("text"));
                 }
-                set_status(w, &row.id, &["failed"], "draft")?;
+                set_status_for_decision(w, &row.id, &["failed"], "draft", Some(&d.id))?;
                 result["rewrite_mode"] = json!(if cx.text.trim().is_empty() {
                     "model"
                 } else {
@@ -5166,7 +5573,7 @@ impl MessageDecisions {
                 });
             }
             ("discard", "failed") => {
-                set_status(w, &row.id, &["failed"], DISCARDED)?;
+                set_status_for_decision(w, &row.id, &["failed"], DISCARDED, Some(&d.id))?;
                 send_state::forget(w, &row.id)?;
                 self.0.push(After::Discarded {
                     message_id: row.id.clone(),
@@ -5174,7 +5581,7 @@ impl MessageDecisions {
             }
             // may be out (no answer): you looked
             ("sent", "unknown") => {
-                set_status(w, &row.id, &["unknown"], "sent")?;
+                set_status_for_decision(w, &row.id, &["unknown"], "sent", Some(&d.id))?;
                 send_state::forget(w, &row.id)?;
             }
             ("retry", "unknown") => {
@@ -5183,12 +5590,19 @@ impl MessageDecisions {
                         "text: an uncertain send cannot be edited",
                     ));
                 }
-                delivery_repo::transition(w, &row.id, &["unknown"], "pending", SentAt::Clear)?;
+                delivery_repo::transition_for_decision(
+                    w,
+                    &row.id,
+                    &["unknown"],
+                    "pending",
+                    SentAt::Clear,
+                    Some(&d.id),
+                )?;
                 result["hash"] = json!(text_hash(&row.text));
                 result["send_at"] = json!(now);
             }
             ("discard", "unknown") => {
-                set_status(w, &row.id, &["unknown"], DISCARDED)?;
+                set_status_for_decision(w, &row.id, &["unknown"], DISCARDED, Some(&d.id))?;
                 // Keep the uncertainty evidence while discarded. An explicit undo must not turn
                 // an unanswered send into a definitely-unsent failure with a fresh retry window.
             }
@@ -6312,6 +6726,88 @@ mod permission_tests {
                 "anchor {bad} must fail closed (anchors_complete = false)"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    use super::{BusyGuard, claim_pending, lock};
+
+    #[test]
+    fn claim_pending_serializes_store_read_with_in_flight_release() {
+        const ROUNDS: usize = 250;
+        for _ in 0..ROUNDS {
+            let busy = Arc::new(Mutex::new(HashSet::new()));
+            let committed = Arc::new(AtomicBool::new(false));
+            let initial =
+                claim_pending(&busy, || Ok::<_, ()>(vec!["d1"]), |row| (*row).to_owned()).unwrap();
+            assert_eq!(initial.len(), 1);
+            let guard = initial.into_iter().next().unwrap().0;
+
+            let ready = Arc::new(Barrier::new(2));
+            let (busy2, committed2, ready2) = (busy.clone(), committed.clone(), ready.clone());
+            let sweeper = std::thread::spawn(move || {
+                ready2.wait();
+                claim_pending(
+                    &busy2,
+                    || {
+                        if committed2.load(Ordering::SeqCst) {
+                            Ok::<_, ()>(vec![])
+                        } else {
+                            Ok(vec!["d1"])
+                        }
+                    },
+                    |row| (*row).to_owned(),
+                )
+                .unwrap()
+                .len()
+            });
+
+            ready.wait();
+            committed.store(true, Ordering::SeqCst);
+            drop(guard);
+
+            assert_eq!(sweeper.join().unwrap(), 0);
+            assert!(lock(&busy).is_empty());
+        }
+    }
+
+    #[test]
+    fn claim_pending_skips_held_keys_and_busy_guard_cleans_up_on_drop_and_panic() {
+        let busy = Arc::new(Mutex::new(HashSet::new()));
+        let first =
+            claim_pending(&busy, || Ok::<_, ()>(vec!["d1"]), |row| (*row).to_owned()).unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(lock(&busy).contains("d1"));
+
+        let second = claim_pending(
+            &busy,
+            || Ok::<_, ()>(vec!["d1", "d2"]),
+            |row| (*row).to_owned(),
+        )
+        .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].1, "d2");
+        assert!(lock(&busy).contains("d2"));
+
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _panicking = second;
+            panic!("worker aborted");
+        }));
+        assert!(caught.is_err());
+        assert!(!lock(&busy).contains("d2"));
+        assert!(lock(&busy).contains("d1"));
+
+        drop(first);
+        let manual = BusyGuard::new(busy.clone(), "d3".into());
+        assert!(lock(&busy).insert("d3".into()));
+        drop(manual);
+        assert!(lock(&busy).is_empty());
     }
 }
 

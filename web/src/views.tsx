@@ -1,9 +1,11 @@
-import { PermissionPolicyPanel, SessionPermission } from "@/approval"
+import { DigestBatchCard, DigestRollupCard } from "@/digest/digest-rollup-card"
+import { SessionPermission } from "@/approval"
 import type { BotPlacementError, RAnnotation } from "@/api"
 import { useTranscript } from "@/data/transcript"
 import { useItemState, useViewKinds } from "@/data/sync"
-import { useItemDetail, useNotices, useSessionQueue, useShellStore } from "@/store"
-import { getItem, getItems, getSession, itemDisplayStatus } from "@/store"
+import { useItemDetail, useSessionQueue, useShellStore } from "@/store"
+import { getItem, getItems, getSession, isMainBotId, itemDisplayStatus } from "@/store"
+import { isWorkflowChildItem } from "@/items-hierarchy"
 import { VirtualList } from "@/components/virtual-list"
 import { itemState } from "@/item-state"
 import { clip } from "@/thread/topics"
@@ -25,11 +27,11 @@ import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { Badge } from "@/components/affect/badge-clean"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/affect/resizable-clean"
 import { draftKey, newClientId } from "@/composer-draft"
 import { copyText } from "@/lib/clipboard"
-import { GitHubMoreRow } from "@/github/index"
-import { HubMore } from "@/hub-ui"
+import { PlaceMenuItems, usePlaceHub } from "@/workspace-switcher"
 import { lazyView } from "@/lazy"
 import { ModelPicker } from "@/model-picker"
 import { EffortPicker } from "@/effort-picker"
@@ -59,16 +61,17 @@ import { homeTilde } from "@/lib/path"
 import { NativeIdLine } from "@/resume"
 import { ItemStatsRows } from "@/stats/drill"
 import { ACC, accKey, botName, closedSt, setDesignGate, accOf, active, addDep, archive, defaultHarness, deleteItem, depsOpen, doFork, handoff, hm, importSessions, it, itemThread, link, loadLocalSessions, markDone, newItem, patchItem, reassign, rmDep, runtimeName, saveGoal, setAcc, actOnItem, setTags, setKind, kindOf, kindTags, isKind, DOMAIN_CATS, st, star, startItemCycle, supp, tag, tagCatLabel, tagDesc, tagLabel, threadFollow, tm, toast, type Item, type Out, type Reply } from "@/store"
-import { BotName, closeSheet, Empty, go, Group, ItemNo, KindTag, Meta, openSheet, Page, Pill, Row, SectionLabel, Status, StatusDot, Strip, Tags, ThemeSwitch, Chevron, Panel, Section, Tile } from "@/ui"
-import { disambiguateActors, formatActorName, resolveActor } from "@/actor"
+import { BotName, closeSheet, Empty, getTheme, go, Group, ItemNo, KindTag, Meta, openSheet, Page, Pill, Row, SectionLabel, Status, StatusDot, Strip, Tags, Chevron, Panel, Section, Tile } from "@/ui"
+import { disambiguateActors, formatActorName, memberActor, resolveActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
+import { useMe } from "@/mine"
 import { Composer, type ComposerHandle } from "@/composer"
 import { ReplyBlock, SessionBlock } from "@/thread/transcript"
 import { ChoiceCards, dueLabel, ProjectChip, Select } from "@/view-shared"
 import { cn } from "cn"
 import { t as tr, useT } from "@/i18n"
 import { dayHeading, hm as clock, num } from "@/i18n/format"
-import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, CheckIcon, ChevronRightIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, GitPullRequestIcon, KeyRoundIcon, LinkIcon, ListIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MoreHorizontalIcon, PanelRightIcon, PauseIcon, PencilIcon, PlayIcon, PlugIcon, PlusIcon, RadioIcon, RotateCcwIcon, SettingsIcon, SquareTerminalIcon, StarIcon, TrashIcon, XIcon, ZapIcon, BlocksIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
+import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, CheckIcon, ChevronRightIcon, ChevronsUpDownIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, GitPullRequestIcon, LinkIcon, ListIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MoreHorizontalIcon, PanelRightIcon, PauseIcon, PencilIcon, PlayIcon, PlusIcon, RotateCcwIcon, SettingsIcon, ShieldCheckIcon, SquareTerminalIcon, StarIcon, SunMoonIcon, TrashIcon, XIcon, ZapIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 export { ChoiceCards,ItemRowExport,Select } from "@/view-shared"
 const RelationGraph = lazyView(() => import("@/graph").then((m) => ({ default: m.RelationGraph })))
@@ -81,6 +84,7 @@ const GitWorkbenchPane = lazyView(() => import("@/item-workbench/git-pane").then
 const OutputsWorkbenchPane = lazyView(() => import("@/item-workbench/outputs-pane").then((m) => ({ default: m.OutputsWorkbenchPane })))
 const EmbeddedOutputPreview = lazyView(() => import("@/item-workbench/outputs-pane").then((m) => ({ default: m.EmbeddedOutputPreview })))
 const DepsWorkbenchPane = lazyView(() => import("@/item-workbench/deps-pane").then((m) => ({ default: m.DepsWorkbenchPane })))
+import { totalItemRelations } from "@/item-workbench/relations-count"
 
 /* priority is stored as these ASCII codes; only its labels are translated (due presets: dueLabel in view-shared; acceptance modes: ACC in the store) */
 const PRI_LABEL = { high: "views:item.priHigh", medium: "views:item.priMid", low: "views:item.priLow" } as const
@@ -102,6 +106,7 @@ function Modal({ open, title, desc, children, footer, wide }: { open: boolean; t
 }
 export function HandoffDialog({ item, session }: { item: string; session?: string }) {
   const t = useT()
+  useShellStore()
   const i = getItem(item)
   const prev = (session ? getSession(session) : undefined) ?? (i ? active(i) ?? getSession(i.ss[i.ss.length - 1] ?? "") : undefined)
   const curBot = prev?.b ?? i?.b ?? "steve"
@@ -117,6 +122,8 @@ export function HandoffDialog({ item, session }: { item: string; session?: strin
   const [placementError, setPlacementError] = useState<BotPlacementError>()
   useEffect(() => setPlacementError(undefined), [mode, bot, harness, model, effort, makeDefault])
   if (!i) return null
+  const nextBotId = mode === "bot" ? bot : curBot
+  const mainBotDefaultLocked = !st.owner && isMainBotId(nextBotId)
   const activeHarness = mode === "bot" ? (st.bots[bot]?.harness ?? curHarness) : mode === "harness" ? harness : curHarness
   const canSubmit = !busy && (mode === "same" || (mode === "harness" ? !!harness : !!st.bots[bot]))
   const showDefaultCheck = mode === "harness" || (mode === "same" && (!!model || effort !== "default"))
@@ -124,10 +131,11 @@ export function HandoffDialog({ item, session }: { item: string; session?: strin
     setPlacementError(undefined)
     setBusy(true)
     const eff = effort !== "default" ? { effort } : {}
+    const allowDefault = showDefaultCheck && makeDefault && !mainBotDefaultLocked
     const choice = mode === "same"
-      ? { ...(model ? { model } : {}), ...eff, ...(showDefaultCheck && makeDefault ? { make_bot_default: true } : {}) }
+      ? { ...(model ? { model } : {}), ...eff, ...(allowDefault ? { make_bot_default: true } : {}) }
       : mode === "harness"
-        ? { harness, ...(model ? { model } : {}), ...eff, ...(makeDefault ? { make_bot_default: true } : {}) }
+        ? { harness, ...(model ? { model } : {}), ...eff, ...(allowDefault ? { make_bot_default: true } : {}) }
         : { bot, ...(model ? { model } : {}), ...eff }
     const next = await handoff({ item, session }, choice, setPlacementError)
     setBusy(false)
@@ -159,10 +167,28 @@ export function HandoffDialog({ item, session }: { item: string; session?: strin
           <ModelPicker field testId="handoff-model" harness={activeHarness} value={model} onChange={setModel} allowDefault defaultLabel={t("views:handoff.modelDefault")} /></Field>}
         {activeHarness && <Field><FieldLabel>{t("views:handoff.chooseEffort")}</FieldLabel>
           <EffortPicker wide testId="handoff-effort" label={t("views:handoff.chooseEffort")} harness={activeHarness} model={model || null} value={effort} defaultLabel={t("views:handoff.effortInherit")} onChange={setEffort} /></Field>}
-        {showDefaultCheck && <label className="flex cursor-pointer items-start gap-2.5 type-callout" data-handoff-make-default>
-          <Checkbox checked={makeDefault} onCheckedChange={(v) => setMakeDefault(!!v)} className="mt-0.5" />
-          <span className="min-w-0 flex-1"><span className="block">{t("views:handoff.makeBotDefault", { bot: st.bots[curBot]?.n ?? curBot })}</span>
-            <span className="block type-footnote text-muted-foreground">{t("views:handoff.makeBotDefaultDesc")}</span></span>
+        {showDefaultCheck && <label
+          className={cn("flex items-start gap-2.5 type-callout", mainBotDefaultLocked ? "cursor-not-allowed opacity-80" : "cursor-pointer")}
+          data-handoff-make-default
+          data-locked={mainBotDefaultLocked ? "true" : undefined}
+        >
+          <Checkbox
+            checked={makeDefault && !mainBotDefaultLocked}
+            disabled={mainBotDefaultLocked}
+            onCheckedChange={(v) => { if (!mainBotDefaultLocked) setMakeDefault(!!v) }}
+            className="mt-0.5"
+          />
+          <span className="min-w-0 flex-1">
+            <span className="block">{t("views:handoff.makeBotDefault", { bot: st.bots[nextBotId]?.n ?? nextBotId })}</span>
+            <span
+              className="block type-footnote text-muted-foreground"
+              data-handoff-make-default-note={mainBotDefaultLocked ? "owner-only" : undefined}
+            >
+              {mainBotDefaultLocked
+                ? t("views:handoff.makeBotDefaultOwnerOnly", { bot: st.bots[nextBotId]?.n ?? nextBotId })
+                : t("views:handoff.makeBotDefaultDesc")}
+            </span>
+          </span>
         </label>}
         {placementError && <BlockedPlacement blocked={placementError.blocked} />}
       </FieldGroup>
@@ -488,7 +514,7 @@ function ItemProperties({
             {dependents.length > 0 && <Prop label={t("views:item.propDependents")}><div className="flex flex-col gap-1 pt-1">{dependents.map((x) => <a key={x.id} href={"#/items/" + x.id} className="flex items-center gap-2 hover:underline"><StatusDot s={x.st} /><span className="flex min-w-0 items-baseline gap-1.5"><ItemNo id={x.id} /><span className="truncate">{x.t}</span></span></a>)}</div></Prop>}
             {i.cwd && <Prop label={t("views:item.propCwd")}><span className="block break-all pt-1 type-code text-muted-foreground" data-cwd>{homeTilde(i.cwd)}</span></Prop>}
             {i.branch && <Prop label={t("views:item.propBranch")}><span className="block break-all pt-1 type-code" data-branch>{i.branch}</span></Prop>}
-            <Prop label={t("views:item.propSource")}><span className="block pt-1">{i.parent?.item ? <a href={"#/items/" + i.parent.item} className="hover:underline">{t(i.src[1] === "script" || i.src[0] === "workflow" ? "views:item.workflowChildOf" : "views:item.forkedFrom", { id: i.parent.item })}</a> : i.src[1] === "chat" ? <a href="#/" className="hover:underline">{t("views:item.fromChat")}</a> : i.src[0]}</span>
+            <Prop label={t("views:item.propSource")}><span className="block pt-1">{i.parent?.item ? <a href={"#/items/" + i.parent.item} className="hover:underline">{t(i.src[1] === "digest_batch" ? "views:item.digestChildOf" : isWorkflowChildItem(i) ? "views:item.workflowChildOf" : "views:item.forkedFrom", { id: i.parent.item })}</a> : i.originView?.href ? <a href={i.originView.href} className="hover:underline">{i.originView.label ? `${i.originView.label} · ${i.originView.text}` : i.originView.text}</a> : i.originView?.text ? <span>{i.originView.label ? `${i.originView.label} · ${i.originView.text}` : i.originView.text}</span> : i.source === "chat" ? <a href="#/" className="hover:underline">{t("views:item.fromChat")}</a> : i.src[0]}</span>
               {itemThread(i.id) && <label className="mt-1.5 flex items-center gap-2 pl-0.5 type-footnote text-muted-foreground" data-thread-follow><Switch size="sm" checked={!itemThread(i.id)!.follow} onCheckedChange={(v) => void threadFollow(i.id, !v)} />{t("views:item.noFollow")}</label>}</Prop>
           </dl>
         </CollapsibleContent>
@@ -551,7 +577,6 @@ export function ItemView({ id }: { id: string }) {
   const i = useItemDetail(id)
   const hasDispatchTimeline = !!i?.tl.some((e) => e[0] === "dispatch")
   const { data: dispatchNodes } = useDispatchNodes(hasDispatchTimeline)
-  useNotices(i?.rel?.tone === "fail")
   const work = useItemState(id)
   useSessionQueue(i?.qs)
 
@@ -586,8 +611,8 @@ export function ItemView({ id }: { id: string }) {
   const worklogRows = useMemo<WorklogRow[]>(() => {
     if (!i) return []
     const feed = i.tl.map((e, n) => ({ e, n }))
-    /* the system's bookkeeping folds; a Bot's own account of its progress is what the page is read for and stays open */
-    const days = byDay(foldProcess(feed, (x) => (x.e[0] === "sys" || x.e[0] === "dispatch") && x.e[10] !== "progress" && !queued.byComment.has(x.n)))
+    /* the system's bookkeeping folds; a Bot's progress notes and pre-authorized action traces stay visible */
+    const days = byDay(foldProcess(feed, (x) => (x.e[0] === "sys" || x.e[0] === "dispatch") && x.e[10] !== "progress" && x.e[10] !== "preauthorized" && !queued.byComment.has(x.n)))
     const out: WorklogRow[] = []
     days.forEach(([day, gs], dayIndex) => {
       if (day) out.push({ id: `day:${day}:${dayIndex}`, kind: "day", day, first: dayIndex === 0 })
@@ -843,7 +868,14 @@ export function ItemView({ id }: { id: string }) {
   )
 
   const replies: Reply[] = i.tl.flatMap((e) => e[0] === "reply" && e[1] ? [e[1]] : [])
-  const actorCtx = { me: st.me, members: st.members, bots: st.bots, systemName: t("common:actor.kind.system"), delegatedApprovalName: t("common:actor.delegatedApproval") }
+  const actorCtx = {
+    me: st.me,
+    members: st.members,
+    bots: st.bots,
+    systemName: t("common:actor.kind.system"),
+    delegatedApprovalName: t("common:actor.delegatedApproval"),
+    preauthorizedApprovalName: t("common:actor.preauthorizedApproval"),
+  }
   const actorOf = (e: any[]) => resolveActor(
     typeof e[9] === "string" && e[9] ? e[9] : e[0] === "me" ? "me" : "system",
     actorCtx,
@@ -857,7 +889,7 @@ export function ItemView({ id }: { id: string }) {
   ])
   const shownName = (act: ReturnType<typeof actorOf>) => formatActorName(act.name, timelineDisambig.get(act.id ?? act.name), (n, extra) => t("common:actor.disambiguated", { name: n, extra }))
   const entry = ({ e, n }: { e: any[]; n: number }) => {
-    if (e[0] === "sess") return <SessionBlock key={e[1]} k={e[1]} defaultOpen={false} replies={replies} />
+    if (e[0] === "sess") return <SessionBlock key={e[1]} k={e[1]} defaultOpen={false} replies={replies} subtasks={i.sessionSubtasks?.[e[1]]} />
     if (e[0] === "reply") return <ReplyBlock key={"reply:" + e[1].s + ":" + e[1].turn} r={e[1]} />
     const actor = actorOf(e)
     const extra = timelineDisambig.get(actor.id ?? actor.name)
@@ -883,6 +915,22 @@ export function ItemView({ id }: { id: string }) {
         <span className="mt-px">{mark}</span>
         <p className="line-clamp-3 min-w-0 flex-1 break-words type-callout text-foreground/85">{!own && <span className="mr-1.5 font-medium" data-timeline-actor>{shownName(actor)}</span>}{String(e[1] ?? "")}</p>
         <span className="shrink-0 type-footnote tabular-nums text-tertiary">{when(e)}</span>
+      </div>
+    )
+    if (e[10] === "preauthorized") return (
+      <div
+        key={n}
+        className="my-1 flex items-start gap-2 rounded-lg border border-border/70 bg-muted/35 px-3 py-2"
+        data-timeline-preauthorized
+      >
+        <ShieldCheckIcon className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden />
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge tone="success" size="sm" data-timeline-actor>{shownName(actor)}</Badge>
+            <span className="type-footnote tabular-nums text-tertiary">{when(e)}</span>
+          </div>
+          <p className="min-w-0 break-words type-callout text-foreground">{String(e[1] ?? "")}</p>
+        </div>
       </div>
     )
     const sysText = e[0] === "dispatch" ? formatDispatchTimeline(String(e[1] ?? ""), t, dispatchNodes?.nodes) : String(e[1] ?? "")
@@ -957,7 +1005,7 @@ export function ItemView({ id }: { id: string }) {
     { id: "workflow", label: t("views:item.workbench.tabs.workflow"), badge: hasActiveWorkflow ? <span className="size-1.5 rounded-full bg-foreground" /> : undefined },
     { id: "git", label: t("views:item.workbench.tabs.git") },
     { id: "outputs", label: t("views:item.workbench.tabs.outputs"), badge: i.outs.length > 0 ? <span className="type-footnote tabular-nums text-tertiary" aria-hidden>{i.outs.length}</span> : undefined },
-    { id: "deps", label: t("views:item.workbench.tabs.deps"), badge: i.st === "block" ? <span className="size-1.5 rounded-full bg-attention" aria-hidden /> : undefined },
+    { id: "deps", label: t("views:item.workbench.tabs.deps"), badge: i.st === "block" ? <span className="size-1.5 rounded-full bg-attention" aria-hidden /> : totalItemRelations(i, dependents) > 0 ? <span className="type-footnote tabular-nums text-tertiary" aria-hidden>{totalItemRelations(i, dependents)}</span> : undefined },
   ]
 
   const leftPage = (
@@ -990,7 +1038,7 @@ export function ItemView({ id }: { id: string }) {
           <button type="button" className="font-mono tabular-nums hover:text-foreground" title={t("views:item.copyId")} data-copy-id onClick={async () => { const res = await copyText(i.id); if (!res.ok) { console.warn("item id copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("views:item.idCopied", { id: i.id })) }}>{i.id}</button>
           {i.parent?.item && (
             <a href={"#/items/" + i.parent.item} className="inline-flex items-center gap-1 hover:text-foreground hover:underline" data-parent-item={i.parent.item}>
-              {t(i.src[1] === "script" || i.src[0] === "workflow" ? "views:item.workflowChildOf" : "views:item.parentItem", { id: i.parent.item })}
+              {t(i.src[1] === "digest_batch" ? "views:item.digestChildOf" : isWorkflowChildItem(i) ? "views:item.workflowChildOf" : "views:item.parentItem", { id: i.parent.item })}
             </a>
           )}
           {i.star && <StarIcon className="size-3 fill-current" aria-label={t("views:item.starred")} data-starred />}
@@ -1048,6 +1096,8 @@ export function ItemView({ id }: { id: string }) {
       {showWorklog && (
         <div className="flex min-w-0 flex-col gap-5">
           {goal}
+          {i.digestRollup && <DigestRollupCard rollup={i.digestRollup} />}
+          {i.digestBatch && <DigestBatchCard batch={i.digestBatch} />}
           <MuseItemStage
             item={i}
             state={state}
@@ -1243,33 +1293,111 @@ export function ItemView({ id }: { id: string }) {
 
 /* ═════════ 设置 / Bot ═════════ */
 export const PLUGIN_ICON: Record<string, any> = { mail: MailIcon, calendar: CalendarIcon, message: MessageSquareIcon, git: GitPullRequestIcon, shield: LockIcon, list: ListIcon, zap: ZapIcon }
-/** 我: the user's own contact (称呼、时区、语言) */
-function MeRow() {
-  const t = useT()
-  return <Panel><Row icon={<ActorAvatar actorId="me" size={32} tooltip={false} />} title={st.me?.name || t("views:more.me")} sub={t("views:more.meSub")} onClick={() => go("#/contacts/me")} data-more-me><Chevron /></Row></Panel>
-}
+/** Mobile 我的 page (compare-mobile.png): profile + publications, combined Workspace/Hub switch,
+ *  the desktop sidebar's remaining groups (Work, Messages & people, Bots & automation), and quick rows
+ *  for Appearance, Permissions, and Settings pointing at the current settings routes. */
 export function MoreView() {
   useShellStore()
   const t = useT()
+  const me = useMe()
+  const { hubs, hubName, macApp, switchHub } = usePlaceHub()
+  const themePref = getTheme()
+  const hasHubUpdate = Boolean(st.update?.owner)
+  const ws = st.workspace
+  const meName = st.me?.name || me?.name || t("views:more.me")
+  const meAvatar = st.me ? <ActorAvatar actorId="me" size={32} tooltip={false} /> : <ActorAvatar actor={me ? memberActor(me, true) : { kind: "person", name: "" }} size={32} tooltip={false} />
   const groups = [
-    { key: "primary", name: "", rows: [["projects", t("views:more.projects"), t("views:more.projectsSub", { name: st.workspace?.name }), FolderIcon], ["publications", t("views:more.publications"), t("views:more.publicationsSub"), UploadIcon]] },
-    { key: "messages", name: t("core:navGroup.messages"), rows: [["feed", t("views:more.feed"), t("views:more.feedSub"), NewspaperIcon], ["channels", t("views:more.channels"), t("views:more.channelsSub"), MessagesSquareIcon], ["mail", t("views:more.mail"), t("views:more.mailSub"), MailIcon], ["contacts", t("views:more.contacts"), t("views:more.contactsSub"), ContactRoundIcon]] },
-    { key: "library", name: t("core:navGroup.library"), rows: [["knowledge", t("views:more.knowledge"), t("views:more.knowledgeSub"), BookOpenIcon], ["integrations", t("views:more.integrations"), t("views:more.integrationsSub"), PlugIcon]] },
-    { key: "automate", name: t("core:navGroup.automate"), rows: [["bots", t("views:more.bots"), t("views:more.botsSub"), BotIcon], ["sessions", t("views:more.sessions"), t("views:more.sessionsSub"), SquareTerminalIcon], ["auto", t("views:more.auto"), t("views:more.autoSub"), WorkflowIcon], ["capabilities", t("views:more.capabilities"), t("views:more.capabilitiesSub"), BlocksIcon], ["signals", t("views:more.signals"), t("views:more.signalsSub"), RadioIcon]] },
-    { key: "more", name: t("core:navGroup.more"), rows: [/* the devices page is the first row of the Hub section below */["stats", t("views:more.stats"), t("views:more.statsSub"), ChartNoAxesColumnIcon], ["accounts", t("views:more.accounts"), t("views:more.accountsSub"), KeyRoundIcon], ["vault", t("views:more.vault"), t("views:more.vaultSub"), LockIcon], ["settings", t("views:more.settings"), t("views:more.settingsSub"), SettingsIcon]] },
+    {
+      key: "work",
+      name: t("core:navGroup.work"),
+      rows: [
+        ["projects", t("views:more.projects"), t("views:more.projectsSub", { name: ws?.name }), FolderIcon],
+        ["knowledge", t("views:more.knowledge"), t("views:more.knowledgeSub"), BookOpenIcon],
+      ],
+    },
+    {
+      key: "messages",
+      name: t("core:navGroup.messages"),
+      rows: [
+        ["feed", t("views:more.feed"), t("views:more.feedSub"), NewspaperIcon],
+        ["channels", t("views:more.channels"), t("views:more.channelsSub"), MessagesSquareIcon],
+        ["mail", t("views:more.mail"), t("views:more.mailSub"), MailIcon],
+        ["contacts", t("views:more.contacts"), t("views:more.contactsSub"), ContactRoundIcon],
+      ],
+    },
+    {
+      key: "automate",
+      name: t("core:navGroup.automate"),
+      rows: [
+        ["bots", t("views:more.bots"), t("views:more.botsSub"), BotIcon],
+        ["sessions", t("views:more.sessions"), t("views:more.sessionsSub"), SquareTerminalIcon],
+        ["auto", t("views:more.auto"), t("views:more.autoSub"), WorkflowIcon],
+        ["stats", t("views:more.stats"), t("views:more.statsSub"), ChartNoAxesColumnIcon],
+      ],
+    },
   ] as const
   return (
     <Page title={t("views:more.title")} max={640}>
       <div className="flex flex-col gap-8">
-        <MeRow />
-        <Panel><Row icon={<ActorAvatar actorId="steve" size={44} />} className="py-3" title={<span className="type-headline">{st.bots.steve?.n ?? "Steve"}</span>} sub={t("views:more.steveSub")} onClick={() => go("#/bots/steve")}><Chevron /></Row></Panel>
-        {groups.map((group) => <Section key={group.key} label={group.name} data-more-group={group.key}><Panel>{group.rows.map(([h, title, s, I]) => (
-          <Row key={h} icon={<Tile I={I} />} title={title} sub={s} onClick={() => go("#/" + h)} data-more-nav={h}><Chevron /></Row>
-        ))}</Panel></Section>)}
-        <HubMore />
-        <Panel><GitHubMoreRow /></Panel>
-        <Section label={t("core:approval.title")}><PermissionPolicyPanel /></Section>
-        <Panel><Row title={t("views:more.appearance")}><ThemeSwitch labels /></Row></Panel>
+        <div className="flex flex-col gap-3">
+          <Panel>
+            <Row icon={meAvatar} title={meName} sub={t("views:more.meSub")} onClick={() => go("#/settings/profile")} data-more-me><Chevron /></Row>
+            <Row icon={<Tile I={UploadIcon} />} title={t("views:more.publications")} sub={t("views:more.publicationsSub")} onClick={() => go("#/publications")} data-more-nav="publications"><Chevron /></Row>
+          </Panel>
+          {ws && (
+            <Panel>
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <button
+                      type="button"
+                      className="flex w-full min-w-0 items-center gap-3 rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-accent"
+                      data-more-place
+                      data-ws-switch
+                    />
+                  }
+                >
+                  <span className="flex size-8 shrink-0 items-center justify-center"><ActorAvatar actorId="steve" size={26} tooltip={false} /></span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate type-body font-medium text-foreground">{ws.name}</span>
+                    <span className="block truncate type-footnote text-muted-foreground">{macApp ? t("shell:space.label") : `${t("shell:space.label")} · ${hubName}`}</span>
+                  </span>
+                  <ChevronsUpDownIcon className="size-4 shrink-0 text-tertiary" />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" className="min-w-64" data-place-menu>
+                  <PlaceMenuItems hubs={hubs} onSwitchHub={switchHub} macApp={macApp} />
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </Panel>
+          )}
+        </div>
+        {groups.map((group) => (
+          <Section key={group.key} label={group.name} data-more-group={group.key}>
+            <Panel>
+              {group.rows.map(([h, title, s, I]) => (
+                <Row key={h} icon={<Tile I={I} />} title={title} sub={s} onClick={() => go("#/" + h)} data-more-nav={h}><Chevron /></Row>
+              ))}
+            </Panel>
+          </Section>
+        ))}
+        <Panel data-more-settings-block>
+          <Row icon={<Tile I={SunMoonIcon} />} title={t("views:more.appearance")} sub={t(`core:theme.${themePref}`)} onClick={() => go("#/settings/look")} data-more-nav="settings/look"><Chevron /></Row>
+          <Row icon={<Tile I={ShieldCheckIcon} />} title={t("views:more.permissions")} sub={t("views:more.permissionsSub")} onClick={() => go("#/settings/permissions")} data-more-nav="settings/permissions"><Chevron /></Row>
+          <Row
+            icon={<Tile I={SettingsIcon} />}
+            title={
+              <span className="flex items-center gap-1.5">
+                <span>{t("views:more.settings")}</span>
+                {hasHubUpdate && <span className="size-1.5 shrink-0 rounded-full bg-blue" aria-label={t("core:sidebar.updateDotAria")} data-more-settings-dot />}
+              </span>
+            }
+            sub={t(st.owner ? "views:more.settingsSubAdmin" : "views:more.settingsSub")}
+            onClick={() => go("#/settings")}
+            data-more-nav="settings"
+          >
+            <Chevron />
+          </Row>
+        </Panel>
       </div>
     </Page>
   )

@@ -31,6 +31,7 @@ use steve_store::channel_task_bindings;
 use steve_types::{
     ThreadPlanStatus, ThreadProgressKind, ThreadSubtaskOrigin, ThreadSubtaskStatus, WorkLiveEvent,
 };
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::drivers::{BoundDriver, DriverRegistry};
@@ -42,6 +43,13 @@ use crate::outbound_v2::{
 
 /// Bounded shutdown deadline for terminalizing all open live turns before Hub exits.
 pub const LIVE_TURN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound on waiting for an in-flight `prompt_*` RPC to return its card locator before
+/// a callback that already passed space/actor validation fails closed.
+const IN_FLIGHT_RECEIPT_WAIT_MAX: Duration = Duration::from_secs(2);
+
+/// Stable `TurnEvent` activity identifier for the high-level thinking/routing phase row.
+const THINKING_PHASE_ACTIVITY_ID: &str = "phase";
 
 /// Default expiration TTL for interactive Bot approval prompts (15 minutes).
 pub const APPROVAL_PROMPT_TTL_MS: i64 = 15 * 60_000;
@@ -277,6 +285,7 @@ struct ActiveTurn {
     started_at: Instant,
     last_thought: Mutex<String>,
     last_draft_text: Mutex<String>,
+    active_phase: Mutex<Option<String>>,
     started_activities: Mutex<HashSet<String>>,
     active_unnamed_tools: Mutex<HashMap<String, String>>,
 }
@@ -348,6 +357,121 @@ impl Drop for ImCommitGuard<'_> {
     }
 }
 
+#[derive(Clone, Debug)]
+enum PromptSendState {
+    Pending,
+    Sent,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+enum CardLocator {
+    Sending {
+        send_id: u64,
+        rx: watch::Receiver<PromptSendState>,
+    },
+    Sent(MessageLocator),
+}
+
+impl CardLocator {
+    fn as_sent(&self) -> Option<&MessageLocator> {
+        match self {
+            Self::Sent(loc) => Some(loc),
+            Self::Sending { .. } => None,
+        }
+    }
+
+    fn into_sent(self) -> Option<MessageLocator> {
+        match self {
+            Self::Sent(loc) => Some(loc),
+            Self::Sending { .. } => None,
+        }
+    }
+
+    fn is_send_id(&self, id: u64) -> bool {
+        matches!(self, Self::Sending { send_id, .. } if *send_id == id)
+    }
+}
+
+trait PromptEntry {
+    type Outcome: Copy;
+    fn card_locator(&self) -> &CardLocator;
+    fn defer_outcome(&mut self, outcome: Self::Outcome);
+}
+
+fn take_ready_or_defer<P: PromptEntry>(
+    map: &mut HashMap<PromptRequestId, P>,
+    predicate: impl Fn(&P) -> bool,
+    deferred: P::Outcome,
+) -> Vec<P> {
+    let keys: Vec<PromptRequestId> = map
+        .iter()
+        .filter(|(_, p)| predicate(p))
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut ready = Vec::new();
+    for k in keys {
+        let sent = map
+            .get(&k)
+            .is_some_and(|p| p.card_locator().as_sent().is_some());
+        if sent {
+            if let Some(p) = map.remove(&k) {
+                ready.push(p);
+            }
+        } else if let Some(p) = map.get_mut(&k) {
+            p.defer_outcome(deferred);
+        }
+    }
+    ready
+}
+
+struct InFlightPromptGuard<'a, P: PromptEntry> {
+    map: &'a Mutex<HashMap<PromptRequestId, P>>,
+    request_id: PromptRequestId,
+    send_id: u64,
+    tx: Option<watch::Sender<PromptSendState>>,
+    armed: bool,
+}
+
+impl<'a, P: PromptEntry> InFlightPromptGuard<'a, P> {
+    fn new(
+        map: &'a Mutex<HashMap<PromptRequestId, P>>,
+        request_id: PromptRequestId,
+        send_id: u64,
+        tx: watch::Sender<PromptSendState>,
+    ) -> Self {
+        Self {
+            map,
+            request_id,
+            send_id,
+            tx: Some(tx),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) -> Option<watch::Sender<PromptSendState>> {
+        self.armed = false;
+        self.tx.take()
+    }
+}
+
+impl<P: PromptEntry> Drop for InFlightPromptGuard<'_, P> {
+    fn drop(&mut self) {
+        if self.armed {
+            {
+                let mut map = lock(self.map);
+                if matches!(map.get(&self.request_id), Some(p) if p.card_locator().is_send_id(self.send_id))
+                {
+                    map.remove(&self.request_id);
+                }
+            }
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(PromptSendState::Failed);
+            }
+        }
+    }
+}
+
 struct PendingApproval {
     request_id: PromptRequestId,
     decision_id: Option<String>,
@@ -356,11 +480,22 @@ struct PendingApproval {
     remote_space_id: RemoteSpaceId,
     requester_id: PrincipalId,
     owner_principal_ids: HashSet<PrincipalId>,
-    card_locator: MessageLocator,
+    card_locator: CardLocator,
     tool_name: String,
     locale: Option<String>,
     expires_at_ms: i64,
     im_committing: bool,
+    deferred_outcome: Option<ApprovalOutcome>,
+}
+
+impl PromptEntry for PendingApproval {
+    type Outcome = ApprovalOutcome;
+    fn card_locator(&self) -> &CardLocator {
+        &self.card_locator
+    }
+    fn defer_outcome(&mut self, outcome: Self::Outcome) {
+        self.deferred_outcome.get_or_insert(outcome);
+    }
 }
 
 struct PendingHumanInput {
@@ -371,10 +506,21 @@ struct PendingHumanInput {
     remote_space_id: RemoteSpaceId,
     requester_id: PrincipalId,
     owner_principal_ids: HashSet<PrincipalId>,
-    card_locator: MessageLocator,
+    card_locator: CardLocator,
     locale: Option<String>,
     expires_at_ms: i64,
     im_committing: bool,
+    deferred_outcome: Option<HumanInputOutcome>,
+}
+
+impl PromptEntry for PendingHumanInput {
+    type Outcome = HumanInputOutcome;
+    fn card_locator(&self) -> &CardLocator {
+        &self.card_locator
+    }
+    fn defer_outcome(&mut self, outcome: Self::Outcome) {
+        self.deferred_outcome.get_or_insert(outcome);
+    }
 }
 
 /// Hub-side coordinator for active Bot live turns and fail-closed interactive prompts.
@@ -383,6 +529,7 @@ pub struct LiveTurnBridge {
     turns: Mutex<HashMap<TurnId, Arc<ActiveTurn>>>,
     approvals: Mutex<HashMap<PromptRequestId, PendingApproval>>,
     inputs: Mutex<HashMap<PromptRequestId, PendingHumanInput>>,
+    next_send_id: AtomicU64,
 }
 
 impl LiveTurnBridge {
@@ -560,16 +707,18 @@ impl LiveTurnBridge {
         &self,
         decision_id: &str,
     ) -> Option<(PendingDecisionKind, String)> {
-        if let Some(p) = lock(&self.approvals)
-            .values()
-            .find(|p| p.decision_id.as_deref() == Some(decision_id) && !p.im_committing)
-        {
+        if let Some(p) = lock(&self.approvals).values().find(|p| {
+            p.decision_id.as_deref() == Some(decision_id)
+                && !p.im_committing
+                && p.deferred_outcome.is_none()
+        }) {
             return Some((PendingDecisionKind::Approval, p.connection_id.clone()));
         }
-        if let Some(p) = lock(&self.inputs)
-            .values()
-            .find(|p| p.decision_id.as_deref() == Some(decision_id) && !p.im_committing)
-        {
+        if let Some(p) = lock(&self.inputs).values().find(|p| {
+            p.decision_id.as_deref() == Some(decision_id)
+                && !p.im_committing
+                && p.deferred_outcome.is_none()
+        }) {
             return Some((PendingDecisionKind::HumanInput, p.connection_id.clone()));
         }
         None
@@ -586,7 +735,11 @@ impl LiveTurnBridge {
             PendingDecisionKind::Approval => {
                 let mut map = lock(&self.approvals);
                 match map.get_mut(request_id) {
-                    Some(p) if !p.im_committing => {
+                    Some(p)
+                        if !p.im_committing
+                            && p.deferred_outcome.is_none()
+                            && p.card_locator.as_sent().is_some() =>
+                    {
                         p.im_committing = true;
                         true
                     }
@@ -596,7 +749,11 @@ impl LiveTurnBridge {
             PendingDecisionKind::HumanInput => {
                 let mut map = lock(&self.inputs);
                 match map.get_mut(request_id) {
-                    Some(p) if !p.im_committing => {
+                    Some(p)
+                        if !p.im_committing
+                            && p.deferred_outcome.is_none()
+                            && p.card_locator.as_sent().is_some() =>
+                    {
                         p.im_committing = true;
                         true
                     }
@@ -780,14 +937,16 @@ impl LiveTurnBridge {
         let mut settled = 0usize;
         let expired_approvals: Vec<PendingApproval> = {
             let mut map = lock(&self.approvals);
-            let keys: Vec<PromptRequestId> = map
-                .iter()
-                .filter(|(_, p)| now_ms > p.expires_at_ms)
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+            take_ready_or_defer(
+                &mut map,
+                |p| now_ms > p.expires_at_ms && p.deferred_outcome.is_none(),
+                ApprovalOutcome::Cancelled,
+            )
         };
         for p in expired_approvals {
+            let Some(target) = p.card_locator.into_sent() else {
+                continue;
+            };
             if let Some(bound) = drivers.get(&p.connection_id) {
                 let hello = bound.effective_hello();
                 if check_driver_writable(WriteGatePath::LiveTurnPrompt, &hello).is_ok() {
@@ -801,7 +960,7 @@ impl LiveTurnBridge {
                             )),
                             expected_sender: hello.self_principal.id,
                             expected_mode: hello.account_mode,
-                            target: p.card_locator,
+                            target,
                             tool_name: p.tool_name,
                             outcome: ApprovalOutcome::Cancelled,
                             locale: p.locale,
@@ -813,14 +972,16 @@ impl LiveTurnBridge {
         }
         let expired_inputs: Vec<PendingHumanInput> = {
             let mut map = lock(&self.inputs);
-            let keys: Vec<PromptRequestId> = map
-                .iter()
-                .filter(|(_, p)| now_ms > p.expires_at_ms)
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+            take_ready_or_defer(
+                &mut map,
+                |p| now_ms > p.expires_at_ms && p.deferred_outcome.is_none(),
+                HumanInputOutcome::TimedOut,
+            )
         };
         for p in expired_inputs {
+            let Some(target) = p.card_locator.into_sent() else {
+                continue;
+            };
             if let Some(bound) = drivers.get(&p.connection_id) {
                 let hello = bound.effective_hello();
                 if check_driver_writable(WriteGatePath::LiveTurnPrompt, &hello).is_ok() {
@@ -834,7 +995,7 @@ impl LiveTurnBridge {
                             )),
                             expected_sender: hello.self_principal.id,
                             expected_mode: hello.account_mode,
-                            target: p.card_locator,
+                            target,
                             outcome: HumanInputOutcome::TimedOut,
                             locale: p.locale,
                         })
@@ -1021,6 +1182,7 @@ impl LiveTurnBridge {
             started_at: Instant::now(),
             last_thought: Mutex::new(String::new()),
             last_draft_text: Mutex::new(String::new()),
+            active_phase: Mutex::new(None),
             started_activities: Mutex::new(HashSet::new()),
             active_unnamed_tools: Mutex::new(HashMap::new()),
         });
@@ -1262,6 +1424,7 @@ impl LiveTurnBridge {
                 if !turn.driver_turn_unopened
                     && check_driver_writable(WriteGatePath::LiveTurnClose, &hello).is_ok()
                 {
+                    finish_open_phase_activity(bound, &turn, TurnTerminalStatus::Blocked).await;
                     let _ = bound
                         .driver()
                         .close_turn(CloseTurnReq {
@@ -1309,6 +1472,7 @@ impl LiveTurnBridge {
                 .await?;
             (rcpt, cm_id)
         } else {
+            finish_open_phase_activity(bound, &turn, params.status).await;
             let req = CloseTurnReq {
                 turn_id: turn_id.clone(),
                 idempotency_key: params.idempotency_key.clone(),
@@ -1560,24 +1724,72 @@ impl LiveTurnBridge {
             locale: params.locale.clone(),
         };
         req.validate()?;
-        let receipt = bound.driver().prompt_approval(req).await?;
+        let send_id = self.next_send_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = watch::channel(PromptSendState::Pending);
+        let request_key = params.request_id.clone();
         lock(&self.approvals).insert(
-            params.request_id.clone(),
+            request_key.clone(),
             PendingApproval {
-                request_id: params.request_id,
-                decision_id: params.decision_id,
-                turn_id: params.turn_id,
-                connection_id: params.connection_id,
-                remote_space_id: params.target.space_id,
-                requester_id: params.requester.id,
-                owner_principal_ids: params.owner_principal_ids.into_iter().collect(),
-                card_locator: receipt.locator.clone(),
-                tool_name: params.tool_name,
-                locale: params.locale,
+                request_id: params.request_id.clone(),
+                decision_id: params.decision_id.clone(),
+                turn_id: params.turn_id.clone(),
+                connection_id: params.connection_id.clone(),
+                remote_space_id: params.target.space_id.clone(),
+                requester_id: params.requester.id.clone(),
+                owner_principal_ids: params.owner_principal_ids.iter().cloned().collect(),
+                card_locator: CardLocator::Sending { send_id, rx },
+                tool_name: params.tool_name.clone(),
+                locale: params.locale.clone(),
                 expires_at_ms: now_ms.saturating_add(APPROVAL_PROMPT_TTL_MS),
                 im_committing: false,
+                deferred_outcome: None,
             },
         );
+        let mut guard = InFlightPromptGuard::new(&self.approvals, request_key.clone(), send_id, tx);
+        let receipt = bound.driver().prompt_approval(req).await?;
+        let (deferred, tx) = {
+            let mut map = lock(&self.approvals);
+            let tx = guard.disarm();
+            let deferred = match map.get_mut(&request_key) {
+                Some(p) if p.card_locator.is_send_id(send_id) => {
+                    if let Some(outcome) = p.deferred_outcome.take() {
+                        let removed = map.remove(&request_key);
+                        removed.map(|entry| (entry, outcome))
+                    } else {
+                        p.card_locator = CardLocator::Sent(receipt.locator.clone());
+                        None
+                    }
+                }
+                _ => None,
+            };
+            (deferred, tx)
+        };
+        if let Some(tx) = tx {
+            let state = if deferred.is_some() {
+                PromptSendState::Failed
+            } else {
+                PromptSendState::Sent
+            };
+            let _ = tx.send(state);
+        }
+        if let Some((entry, outcome)) = deferred {
+            let _ = bound
+                .driver()
+                .settle_approval(SettleApprovalReq {
+                    request_id: entry.request_id.clone(),
+                    idempotency_key: IdempotencyKey::new(format!(
+                        "settle-apr:{}:{outcome:?}",
+                        entry.request_id
+                    )),
+                    expected_sender: hello.self_principal.id,
+                    expected_mode: hello.account_mode,
+                    target: receipt.locator.clone(),
+                    tool_name: entry.tool_name,
+                    outcome,
+                    locale: entry.locale,
+                })
+                .await;
+        }
         Ok(receipt)
     }
 
@@ -1595,13 +1807,32 @@ impl LiveTurnBridge {
                 .iter()
                 .find(|(k, v)| {
                     !v.im_committing
+                        && v.deferred_outcome.is_none()
                         && (k.as_str() == request_or_decision_id
                             || v.decision_id.as_deref() == Some(request_or_decision_id))
                 })
                 .map(|(k, _)| k.clone());
-            key.and_then(|k| map.remove(&k))
+            match key {
+                Some(k)
+                    if map
+                        .get(&k)
+                        .is_some_and(|v| v.card_locator.as_sent().is_some()) =>
+                {
+                    map.remove(&k)
+                }
+                Some(k) => {
+                    if let Some(v) = map.get_mut(&k) {
+                        v.defer_outcome(outcome);
+                    }
+                    None
+                }
+                None => None,
+            }
         };
         let Some(p) = pending else {
+            return Ok(None);
+        };
+        let Some(target) = p.card_locator.into_sent() else {
             return Ok(None);
         };
         let hello = bound.effective_hello();
@@ -1615,7 +1846,7 @@ impl LiveTurnBridge {
                 )),
                 expected_sender: hello.self_principal.id,
                 expected_mode: hello.account_mode,
-                target: p.card_locator,
+                target,
                 tool_name: p.tool_name,
                 outcome,
                 locale: p.locale,
@@ -1673,23 +1904,70 @@ impl LiveTurnBridge {
             locale: params.locale.clone(),
         };
         req.validate()?;
-        let receipt = bound.driver().prompt_human_input(req).await?;
+        let send_id = self.next_send_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = watch::channel(PromptSendState::Pending);
+        let request_key = params.request_id.clone();
         lock(&self.inputs).insert(
-            params.request_id.clone(),
+            request_key.clone(),
             PendingHumanInput {
-                request_id: params.request_id,
-                decision_id: params.decision_id,
-                turn_id: params.turn_id,
-                connection_id: params.connection_id,
-                remote_space_id: params.target.space_id,
-                requester_id: params.requester.id,
-                owner_principal_ids: params.owner_principal_ids.into_iter().collect(),
-                card_locator: receipt.locator.clone(),
-                locale: params.locale,
+                request_id: params.request_id.clone(),
+                decision_id: params.decision_id.clone(),
+                turn_id: params.turn_id.clone(),
+                connection_id: params.connection_id.clone(),
+                remote_space_id: params.target.space_id.clone(),
+                requester_id: params.requester.id.clone(),
+                owner_principal_ids: params.owner_principal_ids.iter().cloned().collect(),
+                card_locator: CardLocator::Sending { send_id, rx },
+                locale: params.locale.clone(),
                 expires_at_ms: now_ms.saturating_add(timeout_ms),
                 im_committing: false,
+                deferred_outcome: None,
             },
         );
+        let mut guard = InFlightPromptGuard::new(&self.inputs, request_key.clone(), send_id, tx);
+        let receipt = bound.driver().prompt_human_input(req).await?;
+        let (deferred, tx) = {
+            let mut map = lock(&self.inputs);
+            let tx = guard.disarm();
+            let deferred = match map.get_mut(&request_key) {
+                Some(p) if p.card_locator.is_send_id(send_id) => {
+                    if let Some(outcome) = p.deferred_outcome.take() {
+                        let removed = map.remove(&request_key);
+                        removed.map(|entry| (entry, outcome))
+                    } else {
+                        p.card_locator = CardLocator::Sent(receipt.locator.clone());
+                        None
+                    }
+                }
+                _ => None,
+            };
+            (deferred, tx)
+        };
+        if let Some(tx) = tx {
+            let state = if deferred.is_some() {
+                PromptSendState::Failed
+            } else {
+                PromptSendState::Sent
+            };
+            let _ = tx.send(state);
+        }
+        if let Some((entry, outcome)) = deferred {
+            let _ = bound
+                .driver()
+                .settle_human_input(SettleHumanInputReq {
+                    request_id: entry.request_id.clone(),
+                    idempotency_key: IdempotencyKey::new(format!(
+                        "settle-ask:{}:{outcome:?}",
+                        entry.request_id
+                    )),
+                    expected_sender: hello.self_principal.id,
+                    expected_mode: hello.account_mode,
+                    target: receipt.locator.clone(),
+                    outcome,
+                    locale: entry.locale,
+                })
+                .await;
+        }
         Ok(receipt)
     }
 
@@ -1706,13 +1984,32 @@ impl LiveTurnBridge {
                 .iter()
                 .find(|(k, v)| {
                     !v.im_committing
+                        && v.deferred_outcome.is_none()
                         && (k.as_str() == request_or_decision_id
                             || v.decision_id.as_deref() == Some(request_or_decision_id))
                 })
                 .map(|(k, _)| k.clone());
-            key.and_then(|k| map.remove(&k))
+            match key {
+                Some(k)
+                    if map
+                        .get(&k)
+                        .is_some_and(|v| v.card_locator.as_sent().is_some()) =>
+                {
+                    map.remove(&k)
+                }
+                Some(k) => {
+                    if let Some(v) = map.get_mut(&k) {
+                        v.defer_outcome(outcome);
+                    }
+                    None
+                }
+                None => None,
+            }
         };
         let Some(p) = pending else {
+            return Ok(None);
+        };
+        let Some(target) = p.card_locator.into_sent() else {
             return Ok(None);
         };
         let hello = bound.effective_hello();
@@ -1726,7 +2023,7 @@ impl LiveTurnBridge {
                 )),
                 expected_sender: hello.self_principal.id,
                 expected_mode: hello.account_mode,
-                target: p.card_locator,
+                target,
                 outcome,
                 locale: p.locale,
             })
@@ -1924,106 +2221,141 @@ impl LiveTurnBridge {
                         decision_id: Option<String>,
                         turn_id: Option<TurnId>,
                     },
+                    WaitReceipt(watch::Receiver<PromptSendState>),
                     Expired(PendingApproval),
                     Rejected(&'static str, NoticeCode),
                 }
-                let check = {
-                    let mut map = lock(&self.approvals);
-                    match map.get(&request_id) {
-                        None => ApprovalCheck::Rejected("expired", NoticeCode::ActionExpired),
-                        Some(p) if now_ms > p.expires_at_ms => ApprovalCheck::Expired(
-                            map.remove(&request_id).expect("checked present"),
-                        ),
-                        Some(p)
-                            if p.connection_id != bound.connection_id()
-                                || p.remote_space_id != event.space_id =>
-                        {
-                            ApprovalCheck::Rejected(
-                                "space_mismatch",
-                                NoticeCode::ActionUnauthorized,
-                            )
+                loop {
+                    let check = {
+                        let mut map = lock(&self.approvals);
+                        match map.get_mut(&request_id) {
+                            None => ApprovalCheck::Rejected("expired", NoticeCode::ActionExpired),
+                            Some(p) if now_ms > p.expires_at_ms => match p.card_locator {
+                                CardLocator::Sent(_) => ApprovalCheck::Expired(
+                                    map.remove(&request_id).expect("checked present"),
+                                ),
+                                CardLocator::Sending { .. } => {
+                                    p.defer_outcome(ApprovalOutcome::Cancelled);
+                                    ApprovalCheck::Rejected("expired", NoticeCode::ActionExpired)
+                                }
+                            },
+                            Some(p) if p.deferred_outcome.is_some() => {
+                                ApprovalCheck::Rejected("expired", NoticeCode::ActionExpired)
+                            }
+                            Some(p)
+                                if p.connection_id != bound.connection_id()
+                                    || p.remote_space_id != event.space_id =>
+                            {
+                                ApprovalCheck::Rejected(
+                                    "space_mismatch",
+                                    NoticeCode::ActionUnauthorized,
+                                )
+                            }
+                            Some(p)
+                                if !actor_authorized(
+                                    &event.actor.id,
+                                    &p.requester_id,
+                                    &p.owner_principal_ids,
+                                ) =>
+                            {
+                                ApprovalCheck::Rejected(
+                                    "actor_mismatch",
+                                    NoticeCode::ActionUnauthorized,
+                                )
+                            }
+                            Some(p) if p.im_committing => {
+                                ApprovalCheck::Rejected("in_flight", NoticeCode::ActionExpired)
+                            }
+                            Some(p) => match &p.card_locator {
+                                CardLocator::Sending { rx, .. } => {
+                                    ApprovalCheck::WaitReceipt(rx.clone())
+                                }
+                                CardLocator::Sent(loc) if !locator_matches(loc, &event.target) => {
+                                    ApprovalCheck::Rejected(
+                                        "message_mismatch",
+                                        NoticeCode::ActionUnauthorized,
+                                    )
+                                }
+                                CardLocator::Sent(_) => ApprovalCheck::Valid {
+                                    request_id: p.request_id.clone(),
+                                    decision_id: p.decision_id.clone(),
+                                    turn_id: p.turn_id.clone(),
+                                },
+                            },
                         }
-                        Some(p)
-                            if !actor_authorized(
-                                &event.actor.id,
-                                &p.requester_id,
-                                &p.owner_principal_ids,
-                            ) =>
-                        {
-                            ApprovalCheck::Rejected(
-                                "actor_mismatch",
-                                NoticeCode::ActionUnauthorized,
-                            )
+                    };
+                    match check {
+                        ApprovalCheck::Valid {
+                            request_id,
+                            decision_id,
+                            turn_id,
+                        } => {
+                            break Ok(PendingInteractionCheck::ReadyApproval {
+                                request_id,
+                                decision_id,
+                                turn_id,
+                                decision,
+                            });
                         }
-                        Some(p) if !locator_matches(&p.card_locator, &event.target) => {
-                            ApprovalCheck::Rejected(
-                                "message_mismatch",
-                                NoticeCode::ActionUnauthorized,
-                            )
+                        ApprovalCheck::WaitReceipt(rx) => {
+                            if let Some(handled) = self
+                                .wait_in_flight_receipt(
+                                    bound,
+                                    event,
+                                    "approval_decide",
+                                    rx,
+                                    started,
+                                )
+                                .await?
+                            {
+                                break Ok(PendingInteractionCheck::AlreadyHandled(handled));
+                            }
                         }
-                        Some(p) if p.im_committing => {
-                            ApprovalCheck::Rejected("in_flight", NoticeCode::ActionExpired)
+                        ApprovalCheck::Expired(p) => {
+                            let hello = bound.effective_hello();
+                            if let Some(target) = p.card_locator.into_sent() {
+                                let _ = bound
+                                    .driver()
+                                    .settle_approval(SettleApprovalReq {
+                                        request_id: p.request_id.clone(),
+                                        idempotency_key: IdempotencyKey::new(format!(
+                                            "cb-expire-apr:{}",
+                                            p.request_id
+                                        )),
+                                        expected_sender: hello.self_principal.id,
+                                        expected_mode: hello.account_mode,
+                                        target,
+                                        tool_name: p.tool_name,
+                                        outcome: ApprovalOutcome::Cancelled,
+                                        locale: p.locale,
+                                    })
+                                    .await;
+                            }
+                            break Ok(PendingInteractionCheck::AlreadyHandled(
+                                self.reject_interaction(
+                                    bound,
+                                    &event.interaction_id,
+                                    "approval_decide",
+                                    "expired",
+                                    NoticeCode::ActionExpired,
+                                    started,
+                                )
+                                .await?,
+                            ));
                         }
-                        Some(p) => ApprovalCheck::Valid {
-                            request_id: p.request_id.clone(),
-                            decision_id: p.decision_id.clone(),
-                            turn_id: p.turn_id.clone(),
-                        },
-                    }
-                };
-                match check {
-                    ApprovalCheck::Valid {
-                        request_id,
-                        decision_id,
-                        turn_id,
-                    } => Ok(PendingInteractionCheck::ReadyApproval {
-                        request_id,
-                        decision_id,
-                        turn_id,
-                        decision,
-                    }),
-                    ApprovalCheck::Expired(p) => {
-                        let hello = bound.effective_hello();
-                        let _ = bound
-                            .driver()
-                            .settle_approval(SettleApprovalReq {
-                                request_id: p.request_id.clone(),
-                                idempotency_key: IdempotencyKey::new(format!(
-                                    "cb-expire-apr:{}",
-                                    p.request_id
-                                )),
-                                expected_sender: hello.self_principal.id,
-                                expected_mode: hello.account_mode,
-                                target: p.card_locator,
-                                tool_name: p.tool_name,
-                                outcome: ApprovalOutcome::Cancelled,
-                                locale: p.locale,
-                            })
-                            .await;
-                        Ok(PendingInteractionCheck::AlreadyHandled(
-                            self.reject_interaction(
-                                bound,
-                                &event.interaction_id,
-                                "approval_decide",
-                                "expired",
-                                NoticeCode::ActionExpired,
-                                started,
-                            )
-                            .await?,
-                        ))
-                    }
-                    ApprovalCheck::Rejected(reason, code) => {
-                        Ok(PendingInteractionCheck::AlreadyHandled(
-                            self.reject_interaction(
-                                bound,
-                                &event.interaction_id,
-                                "approval_decide",
-                                reason,
-                                code,
-                                started,
-                            )
-                            .await?,
-                        ))
+                        ApprovalCheck::Rejected(reason, code) => {
+                            break Ok(PendingInteractionCheck::AlreadyHandled(
+                                self.reject_interaction(
+                                    bound,
+                                    &event.interaction_id,
+                                    "approval_decide",
+                                    reason,
+                                    code,
+                                    started,
+                                )
+                                .await?,
+                            ));
+                        }
                     }
                 }
             }
@@ -2059,6 +2391,40 @@ impl LiveTurnBridge {
         }
     }
 
+    async fn wait_in_flight_receipt(
+        &self,
+        bound: &BoundDriver,
+        event: &InteractionEvent,
+        action_label: &'static str,
+        mut rx: watch::Receiver<PromptSendState>,
+        started: Instant,
+    ) -> Result<Option<HandledInteraction>, ChannelError> {
+        let deadline_ms = u64::from(event.deadline_ms.max(1));
+        let budget = IN_FLIGHT_RECEIPT_WAIT_MAX.min(Duration::from_millis(deadline_ms));
+        let waited = tokio::time::timeout(
+            budget,
+            rx.wait_for(|state| !matches!(state, PromptSendState::Pending)),
+        )
+        .await
+        .map(|res| res.map(|_| ()));
+        let (reason, code) = match waited {
+            Ok(Ok(())) => return Ok(None),
+            Ok(Err(_)) => ("expired", NoticeCode::ActionExpired),
+            Err(_) => ("in_flight", NoticeCode::ActionInProgress),
+        };
+        Ok(Some(
+            self.reject_interaction(
+                bound,
+                &event.interaction_id,
+                action_label,
+                reason,
+                code,
+                started,
+            )
+            .await?,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn validate_human_input_callback(
         &self,
@@ -2080,96 +2446,125 @@ impl LiveTurnBridge {
                 decision_id: Option<String>,
                 turn_id: Option<TurnId>,
             },
+            WaitReceipt(watch::Receiver<PromptSendState>),
             TimedOut(PendingHumanInput),
             Rejected(&'static str, NoticeCode),
         }
-        let check = {
-            let mut map = lock(&self.inputs);
-            match map.get(&request_id) {
-                None => InputCheck::Rejected("expired", NoticeCode::ActionExpired),
-                Some(p) if now_ms > p.expires_at_ms => {
-                    InputCheck::TimedOut(map.remove(&request_id).expect("checked present"))
+        loop {
+            let check = {
+                let mut map = lock(&self.inputs);
+                match map.get_mut(&request_id) {
+                    None => InputCheck::Rejected("expired", NoticeCode::ActionExpired),
+                    Some(p) if now_ms > p.expires_at_ms => match p.card_locator {
+                        CardLocator::Sent(_) => {
+                            InputCheck::TimedOut(map.remove(&request_id).expect("checked present"))
+                        }
+                        CardLocator::Sending { .. } => {
+                            p.defer_outcome(HumanInputOutcome::TimedOut);
+                            InputCheck::Rejected("timed_out", NoticeCode::ActionExpired)
+                        }
+                    },
+                    Some(p) if p.deferred_outcome.is_some() => {
+                        InputCheck::Rejected("expired", NoticeCode::ActionExpired)
+                    }
+                    Some(p)
+                        if p.connection_id != bound.connection_id()
+                            || p.remote_space_id != event.space_id =>
+                    {
+                        InputCheck::Rejected("space_mismatch", NoticeCode::ActionUnauthorized)
+                    }
+                    Some(p)
+                        if !actor_authorized(
+                            &event.actor.id,
+                            &p.requester_id,
+                            &p.owner_principal_ids,
+                        ) =>
+                    {
+                        InputCheck::Rejected("actor_mismatch", NoticeCode::ActionUnauthorized)
+                    }
+                    Some(p) if p.im_committing => {
+                        InputCheck::Rejected("in_flight", NoticeCode::ActionExpired)
+                    }
+                    Some(p) => match &p.card_locator {
+                        CardLocator::Sending { rx, .. } => InputCheck::WaitReceipt(rx.clone()),
+                        CardLocator::Sent(loc) if !locator_matches(loc, &event.target) => {
+                            InputCheck::Rejected("message_mismatch", NoticeCode::ActionUnauthorized)
+                        }
+                        CardLocator::Sent(_) => InputCheck::Valid {
+                            request_id: p.request_id.clone(),
+                            decision_id: p.decision_id.clone(),
+                            turn_id: p.turn_id.clone(),
+                        },
+                    },
                 }
-                Some(p)
-                    if p.connection_id != bound.connection_id()
-                        || p.remote_space_id != event.space_id =>
-                {
-                    InputCheck::Rejected("space_mismatch", NoticeCode::ActionUnauthorized)
+            };
+            match check {
+                InputCheck::Valid {
+                    request_id,
+                    decision_id,
+                    turn_id,
+                } => {
+                    break Ok(PendingInteractionCheck::ReadyHumanInput {
+                        request_id,
+                        decision_id,
+                        turn_id,
+                        outcome,
+                        answers,
+                    });
                 }
-                Some(p)
-                    if !actor_authorized(
-                        &event.actor.id,
-                        &p.requester_id,
-                        &p.owner_principal_ids,
-                    ) =>
-                {
-                    InputCheck::Rejected("actor_mismatch", NoticeCode::ActionUnauthorized)
+                InputCheck::WaitReceipt(rx) => {
+                    if let Some(handled) = self
+                        .wait_in_flight_receipt(bound, event, action_label, rx, started)
+                        .await?
+                    {
+                        break Ok(PendingInteractionCheck::AlreadyHandled(handled));
+                    }
                 }
-                Some(p) if !locator_matches(&p.card_locator, &event.target) => {
-                    InputCheck::Rejected("message_mismatch", NoticeCode::ActionUnauthorized)
+                InputCheck::TimedOut(p) => {
+                    let hello = bound.effective_hello();
+                    if let Some(target) = p.card_locator.into_sent() {
+                        let _ = bound
+                            .driver()
+                            .settle_human_input(SettleHumanInputReq {
+                                request_id: p.request_id.clone(),
+                                idempotency_key: IdempotencyKey::new(format!(
+                                    "cb-timeout-ask:{}",
+                                    p.request_id
+                                )),
+                                expected_sender: hello.self_principal.id,
+                                expected_mode: hello.account_mode,
+                                target,
+                                outcome: HumanInputOutcome::TimedOut,
+                                locale: p.locale,
+                            })
+                            .await;
+                    }
+                    break Ok(PendingInteractionCheck::AlreadyHandled(
+                        self.reject_interaction(
+                            bound,
+                            &event.interaction_id,
+                            action_label,
+                            "timed_out",
+                            NoticeCode::ActionExpired,
+                            started,
+                        )
+                        .await?,
+                    ));
                 }
-                Some(p) if p.im_committing => {
-                    InputCheck::Rejected("in_flight", NoticeCode::ActionExpired)
+                InputCheck::Rejected(reason, code) => {
+                    break Ok(PendingInteractionCheck::AlreadyHandled(
+                        self.reject_interaction(
+                            bound,
+                            &event.interaction_id,
+                            action_label,
+                            reason,
+                            code,
+                            started,
+                        )
+                        .await?,
+                    ));
                 }
-                Some(p) => InputCheck::Valid {
-                    request_id: p.request_id.clone(),
-                    decision_id: p.decision_id.clone(),
-                    turn_id: p.turn_id.clone(),
-                },
             }
-        };
-        match check {
-            InputCheck::Valid {
-                request_id,
-                decision_id,
-                turn_id,
-            } => Ok(PendingInteractionCheck::ReadyHumanInput {
-                request_id,
-                decision_id,
-                turn_id,
-                outcome,
-                answers,
-            }),
-            InputCheck::TimedOut(p) => {
-                let hello = bound.effective_hello();
-                let _ = bound
-                    .driver()
-                    .settle_human_input(SettleHumanInputReq {
-                        request_id: p.request_id.clone(),
-                        idempotency_key: IdempotencyKey::new(format!(
-                            "cb-timeout-ask:{}",
-                            p.request_id
-                        )),
-                        expected_sender: hello.self_principal.id,
-                        expected_mode: hello.account_mode,
-                        target: p.card_locator,
-                        outcome: HumanInputOutcome::TimedOut,
-                        locale: p.locale,
-                    })
-                    .await;
-                Ok(PendingInteractionCheck::AlreadyHandled(
-                    self.reject_interaction(
-                        bound,
-                        &event.interaction_id,
-                        action_label,
-                        "timed_out",
-                        NoticeCode::ActionExpired,
-                        started,
-                    )
-                    .await?,
-                ))
-            }
-            InputCheck::Rejected(reason, code) => Ok(PendingInteractionCheck::AlreadyHandled(
-                self.reject_interaction(
-                    bound,
-                    &event.interaction_id,
-                    action_label,
-                    reason,
-                    code,
-                    started,
-                )
-                .await?,
-            )),
         }
     }
 
@@ -2216,6 +2611,18 @@ impl LiveTurnBridge {
                 )
                 .await;
         };
+        let Some(target) = pending.card_locator.into_sent() else {
+            return self
+                .reject_interaction(
+                    bound,
+                    &event.interaction_id,
+                    "approval_decide",
+                    "expired",
+                    NoticeCode::ActionExpired,
+                    started,
+                )
+                .await;
+        };
         let outcome = match decision {
             ApprovalDecisionKind::AllowOnce => ApprovalOutcome::Approved,
             ApprovalDecisionKind::Deny => ApprovalOutcome::Denied,
@@ -2237,7 +2644,7 @@ impl LiveTurnBridge {
                 )),
                 expected_sender: hello.self_principal.id,
                 expected_mode: hello.account_mode,
-                target: pending.card_locator,
+                target,
                 tool_name: pending.tool_name,
                 outcome,
                 locale: pending.locale,
@@ -2284,6 +2691,18 @@ impl LiveTurnBridge {
                 )
                 .await;
         };
+        let Some(target) = pending.card_locator.into_sent() else {
+            return self
+                .reject_interaction(
+                    bound,
+                    &event.interaction_id,
+                    action_label,
+                    "expired",
+                    NoticeCode::ActionExpired,
+                    started,
+                )
+                .await;
+        };
         let ack_code = match outcome {
             HumanInputOutcome::Submitted => NoticeCode::ActionCompleted,
             _ => NoticeCode::ActionCancelled,
@@ -2301,7 +2720,7 @@ impl LiveTurnBridge {
                 )),
                 expected_sender: hello.self_principal.id,
                 expected_mode: hello.account_mode,
-                target: pending.card_locator,
+                target,
                 outcome,
                 locale: pending.locale,
             })
@@ -2325,14 +2744,16 @@ impl LiveTurnBridge {
         let hello = bound.effective_hello();
         let apr_to_cancel: Vec<PendingApproval> = {
             let mut map = lock(&self.approvals);
-            let keys: Vec<PromptRequestId> = map
-                .iter()
-                .filter(|(_, p)| p.turn_id.as_ref() == Some(turn_id))
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+            take_ready_or_defer(
+                &mut map,
+                |p| p.turn_id.as_ref() == Some(turn_id),
+                ApprovalOutcome::Cancelled,
+            )
         };
         for p in apr_to_cancel {
+            let Some(target) = p.card_locator.into_sent() else {
+                continue;
+            };
             let _ = bound
                 .driver()
                 .settle_approval(SettleApprovalReq {
@@ -2340,7 +2761,7 @@ impl LiveTurnBridge {
                     idempotency_key: IdempotencyKey::new(format!("cancel-apr:{}", p.request_id)),
                     expected_sender: hello.self_principal.id.clone(),
                     expected_mode: hello.account_mode,
-                    target: p.card_locator,
+                    target,
                     tool_name: p.tool_name,
                     outcome: ApprovalOutcome::Cancelled,
                     locale: p.locale,
@@ -2349,14 +2770,16 @@ impl LiveTurnBridge {
         }
         let inputs_to_cancel: Vec<PendingHumanInput> = {
             let mut map = lock(&self.inputs);
-            let keys: Vec<PromptRequestId> = map
-                .iter()
-                .filter(|(_, p)| p.turn_id.as_ref() == Some(turn_id))
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+            take_ready_or_defer(
+                &mut map,
+                |p| p.turn_id.as_ref() == Some(turn_id),
+                HumanInputOutcome::Cancelled,
+            )
         };
         for p in inputs_to_cancel {
+            let Some(target) = p.card_locator.into_sent() else {
+                continue;
+            };
             let _ = bound
                 .driver()
                 .settle_human_input(SettleHumanInputReq {
@@ -2364,7 +2787,7 @@ impl LiveTurnBridge {
                     idempotency_key: IdempotencyKey::new(format!("cancel-ask:{}", p.request_id)),
                     expected_sender: hello.self_principal.id.clone(),
                     expected_mode: hello.account_mode,
-                    target: p.card_locator,
+                    target,
                     outcome: HumanInputOutcome::Cancelled,
                     locale: p.locale,
                 })
@@ -2691,9 +3114,68 @@ fn translate_work_live_event(turn: &ActiveTurn, live: &WorkLiveEvent) -> Vec<Tur
             }
             ThreadProgressKind::Stage { .. } => {}
         },
-        WorkLiveEvent::SteveThinking { .. } | WorkLiveEvent::Event { .. } => {}
+        WorkLiveEvent::SteveThinking { on, phase, .. } => {
+            if *on {
+                if let Some(raw) = phase.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let label = phase_label(raw, turn.locale.as_deref());
+                    let mut active = lock(&turn.active_phase);
+                    if active.as_deref() == Some(label.as_str()) {
+                        return out;
+                    }
+                    let mut started = lock(&turn.started_activities);
+                    if started.insert(THINKING_PHASE_ACTIVITY_ID.to_owned()) {
+                        out.push(TurnEvent::ActivityStarted {
+                            activity_id: THINKING_PHASE_ACTIVITY_ID.to_owned(),
+                            category: ToolCategory::Other,
+                            name: phase_activity_name(turn.locale.as_deref()),
+                            detail: Some(label.clone()),
+                        });
+                    } else {
+                        out.push(TurnEvent::ActivityUpdated {
+                            activity_id: THINKING_PHASE_ACTIVITY_ID.to_owned(),
+                            detail: label.clone(),
+                        });
+                    }
+                    *active = Some(label);
+                }
+            } else if lock(&turn.active_phase).take().is_some() {
+                lock(&turn.started_activities).remove(THINKING_PHASE_ACTIVITY_ID);
+                out.push(TurnEvent::ActivityFinished {
+                    activity_id: THINKING_PHASE_ACTIVITY_ID.to_owned(),
+                    status: ActivityStatus::Succeeded,
+                    duration_ms: None,
+                    detail: None,
+                    error: None,
+                });
+            }
+        }
+        WorkLiveEvent::Event { .. } => {}
     }
     out
+}
+
+fn phase_locale(locale: Option<&str>) -> &'static str {
+    locale
+        .and_then(steve_i18n::match_tag)
+        .unwrap_or_else(steve_i18n::current)
+}
+
+fn phase_activity_name(locale: Option<&str>) -> String {
+    steve_i18n::with(phase_locale(locale), || {
+        steve_i18n::t!("channels.live_turn.phase_activity")
+    })
+}
+
+fn phase_label(phase: &str, locale: Option<&str>) -> String {
+    steve_i18n::with(phase_locale(locale), || match phase {
+        "route" | "triage" => steve_i18n::t!("channels.live_turn.phase.route"),
+        "research" => steve_i18n::t!("channels.live_turn.phase.research"),
+        "answer" => steve_i18n::t!("channels.live_turn.phase.answer"),
+        "item" => steve_i18n::t!("channels.live_turn.phase.item"),
+        "supplement" => steve_i18n::t!("channels.live_turn.phase.supplement"),
+        "config" => steve_i18n::t!("channels.live_turn.phase.config"),
+        _ => steve_i18n::t!("channels.live_turn.phase.start"),
+    })
 }
 
 fn sanitize_id_fragment(raw: &str) -> String {
@@ -2793,6 +3275,53 @@ fn persist_turn_receipt(
         }
     }
     primary_persisted
+}
+
+async fn finish_open_phase_activity(
+    bound: &BoundDriver,
+    turn: &ActiveTurn,
+    status: TurnTerminalStatus,
+) {
+    if turn.driver_turn_unopened || lock(&turn.active_phase).take().is_none() {
+        return;
+    }
+    lock(&turn.started_activities).remove(THINKING_PHASE_ACTIVITY_ID);
+    let phase_status = match status {
+        TurnTerminalStatus::Completed => ActivityStatus::Succeeded,
+        TurnTerminalStatus::Cancelled => ActivityStatus::Cancelled,
+        TurnTerminalStatus::Failed | TurnTerminalStatus::Blocked | TurnTerminalStatus::Limited => {
+            ActivityStatus::Failed
+        }
+    };
+    let seq = turn.seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let ev = TurnEvent::ActivityFinished {
+        activity_id: THINKING_PHASE_ACTIVITY_ID.to_owned(),
+        status: phase_status,
+        duration_ms: None,
+        detail: None,
+        error: None,
+    };
+    let kind_label = turn_event_label(&ev);
+    let res = bound
+        .driver()
+        .push_turn_event(TurnEventReq {
+            turn_id: turn.turn_id.clone(),
+            seq,
+            event: ev,
+        })
+        .await;
+    metrics::counter!(
+        "steve_channel_live_turn_events_total",
+        "kind" => kind_label,
+        "result" => if res.is_ok() { "ok" } else { "error" }
+    )
+    .increment(1);
+    if let Err(err) = res {
+        tracing::debug!(
+            turn_id = %turn.turn_id,
+            "best-effort close of open phase activity failed: {err}"
+        );
+    }
 }
 
 fn turn_event_label(ev: &TurnEvent) -> &'static str {

@@ -8,6 +8,9 @@ import type {
   PluginCompanionScope,
   PluginConfigField,
   PluginInstance,
+  PluginLeftover,
+  PluginLeftoverReason,
+  PluginLeftoverTarget,
   PluginState,
   PluginStore,
   PluginText,
@@ -58,23 +61,32 @@ export type UninstallImpact = {
 export type PluginDestination =
   | { kind: "integrations"; href: string }
   | { kind: "appearance"; href: "#/settings/look" }
-  | { kind: "data"; href: "#/settings/data" }
+  | { kind: "data"; href: "#/settings/retention" }
   | null
 
 export type AttentionItems = {
   downConnections: { store: PluginStore; plugin: Plugin; connection: PluginInstance }[]
   downCompanions: { store: PluginStore; plugin: Plugin; companion: CompanionSummary }[]
   failedStores: PluginStore[]
+  leftovers: PluginLeftover[]
 }
 
 export type TabIndicators = {
   installedCount: number
+  leftoversCount: number
   storeCount: number
   sourcesCount: number
   updateCount: number
   installedTroubles: number
   sourcesTroubles: number
 }
+
+export type PluginLeftoverReasonKey =
+  | "pages:plugins.leftoverReason.missingManifest"
+  | "pages:plugins.leftoverReason.unreadable"
+  | "pages:plugins.leftoverReason.temporarilyUnreadable"
+  | "pages:plugins.leftoverReason.invalidManifest"
+  | "pages:plugins.leftoverReason.invalidId"
 
 export type PluginVersionDisplay = Omit<PluginVersionSummary, "protocol"> & {
   protocol: number | null
@@ -262,7 +274,7 @@ export function isHttpUrl(raw: string | null | undefined): raw is string {
 
 /** Route an active plugin connection directly to its single-connection detail page in Integrations. */
 export function connectionDetailHref(connectionId: string | null | undefined): string {
-  return connectionId ? `#/integrations/connections/${encodeURIComponent(connectionId)}` : "#/integrations"
+  return connectionId ? `#/settings/connections/connections/${encodeURIComponent(connectionId)}` : "#/settings/connections"
 }
 
 /** Look up a plugin entry by its composite store + plugin identifier. */
@@ -284,7 +296,7 @@ export function installedProviderPlugins(view: PluginsView | null | undefined): 
   return flattenStorePlugins(view).filter(({ plugin }) => Boolean(plugin.installed) && plugin.kind === "provider")
 }
 
-/** Installed provider plugins targeting a specific platform id (e.g. from `#/integrations/:provider`). */
+/** Installed provider plugins targeting a specific platform id (e.g. from `#/settings/connections/:provider`). */
 export function providerPluginsForPlatform(
   view: PluginsView | null | undefined,
   platformId: string,
@@ -565,7 +577,51 @@ export function collectAttentionItems(view: PluginsView): AttentionItems {
       downCompanions.push({ store, plugin, companion: comp })
     }
   }
-  return { downConnections, downCompanions, failedStores }
+  return { downConnections, downCompanions, failedStores, leftovers: pluginLeftovers(view) }
+}
+
+/** Deterministically sorted unsupported pre-v2 plugin leftovers (installs before instances, then by key). */
+export function pluginLeftovers(view: PluginsView | null | undefined): PluginLeftover[] {
+  const raw = view?.leftovers
+  if (!raw || raw.length === 0) return []
+  return [...raw].sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === "install" ? -1 : 1
+    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0
+  })
+}
+
+/** Build the typed removal request payload for one leftover row. */
+export function pluginLeftoverTarget(item: PluginLeftover): PluginLeftoverTarget | null {
+  if (item.kind === "install") {
+    return item.store && item.plugin ? { kind: "install", store: item.store, plugin: item.plugin } : null
+  }
+  return item.id ? { kind: "instance", id: item.id } : null
+}
+
+/** Whether the caller may remove this leftover entry right now (fails closed on transient I/O and active entries). */
+export function canRemoveLeftover(item: PluginLeftover, owner: boolean): boolean {
+  return (
+    owner &&
+    item.reason !== "temporarily_unreadable" &&
+    item.removable === true &&
+    pluginLeftoverTarget(item) !== null
+  )
+}
+
+/** Map a structured leftover reason code to its localized explanation key. */
+export function leftoverReasonKey(reason: PluginLeftoverReason): PluginLeftoverReasonKey {
+  switch (reason) {
+    case "missing_manifest":
+      return "pages:plugins.leftoverReason.missingManifest"
+    case "unreadable":
+      return "pages:plugins.leftoverReason.unreadable"
+    case "temporarily_unreadable":
+      return "pages:plugins.leftoverReason.temporarilyUnreadable"
+    case "invalid_id":
+      return "pages:plugins.leftoverReason.invalidId"
+    default:
+      return "pages:plugins.leftoverReason.invalidManifest"
+  }
 }
 
 /** Whether an installed plugin has an actionable compatible upgrade available. */
@@ -592,10 +648,12 @@ export function countTabIndicators(view: PluginsView): TabIndicators {
   const updateCount = installed.filter((e) => hasActionableUpdate(e.plugin)).length
   return {
     installedCount: installed.length,
+    leftoversCount: attention.leftovers.length,
     storeCount: listed.length,
     sourcesCount: view.stores.length,
     updateCount,
-    installedTroubles: attention.downConnections.length + attention.downCompanions.length,
+    installedTroubles:
+      attention.downConnections.length + attention.downCompanions.length + attention.leftovers.length,
     sourcesTroubles: attention.failedStores.length,
   }
 }
@@ -684,11 +742,11 @@ export function pluginDestination(plugin: Plugin): PluginDestination {
     const platform = plugin.platform?.trim()
     return {
       kind: "integrations",
-      href: platform ? `#/integrations/${encodeURIComponent(platform)}` : "#/integrations",
+      href: platform ? `#/settings/connections/${encodeURIComponent(platform)}` : "#/settings/connections",
     }
   }
   if (plugin.kind === "theme") return { kind: "appearance", href: "#/settings/look" }
-  if (plugin.kind === "driver") return { kind: "data", href: "#/settings/data" }
+  if (plugin.kind === "driver") return { kind: "data", href: "#/settings/retention" }
   return null
 }
 

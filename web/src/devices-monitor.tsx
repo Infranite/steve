@@ -1,4 +1,4 @@
-/* Devices · Monitor (#/devices/monitor, instance owner only):
+/* Settings · Health (#/settings/health, instance owner only):
  * 1. Status overview + 15m / 1h / 24h window switch + refresh + 4 key figures
  * 2. Pinned alerts (critical first, with contextual links to Node / backup settings)
  * 3. Golden-signal trends (4 affectUI KpiCharts: http_p95, write_lock_wait_p95, hub_cpu, hub_memory)
@@ -409,9 +409,9 @@ export function MonitorTab() {
             {past.map((c) => {
               const sev = severityOf(c)
               const action = c.key.startsWith("node_") && c.subject
-                ? <Button size="xs" variant="outline" onClick={() => go("#/devices/nodes/" + encodeURIComponent(c.subject!))}>{t("devices:monitor.actionNode")}</Button>
+                ? <Button size="xs" variant="outline" onClick={() => go("#/settings/mydevices/nodes/" + encodeURIComponent(c.subject!))}>{t("devices:monitor.actionNode")}</Button>
                 : c.key === "backup_destination_space"
-                  ? <Button size="xs" variant="outline" onClick={() => go("#/settings/data")}>{t("devices:monitor.actionBackup")}</Button>
+                  ? <Button size="xs" variant="outline" onClick={() => go("#/settings/retention")}>{t("devices:monitor.actionBackup")}</Button>
                   : null
               return (
                 <div
@@ -714,7 +714,7 @@ export function MonitorTab() {
                     return (
                       <tr key={r.node} data-monitor-node-row={r.node}>
                         <td className="py-2.5 pl-5 pr-3">
-                          <a href={"#/devices/nodes/" + encodeURIComponent(r.node)} className="font-medium text-foreground hover:text-blue hover:underline">
+                          <a href={"#/settings/mydevices/nodes/" + encodeURIComponent(r.node)} className="font-medium text-foreground hover:text-blue hover:underline">
                             {nodeDisplayName(r.node)}
                           </a>
                         </td>
@@ -740,7 +740,7 @@ export function MonitorTab() {
                 return (
                   <div key={r.node} className="flex flex-col gap-2 px-5 py-3" data-monitor-node-card={r.node}>
                     <div className="flex items-center justify-between gap-2">
-                      <a href={"#/devices/nodes/" + encodeURIComponent(r.node)} className="min-w-0 truncate type-body font-medium text-foreground hover:text-blue hover:underline">
+                      <a href={"#/settings/mydevices/nodes/" + encodeURIComponent(r.node)} className="min-w-0 truncate type-body font-medium text-foreground hover:text-blue hover:underline">
                         {nodeDisplayName(r.node)}
                       </a>
                       <Badge tone={rowCrit ? "danger" : r.warnings.length > 0 ? "warning" : "success"} size="sm" dot>

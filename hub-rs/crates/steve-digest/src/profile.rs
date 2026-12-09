@@ -118,8 +118,8 @@ pub fn profile(
     if s.depth.is_some() {
         own.push("depth");
     }
-    // a muted space (只记录) is recorded, never digested, whatever its depth says
-    let depth = if info.muted || info.attention == "blocked" {
+    // Blocked spaces stay record-only in digests; participation_mode=record spaces still enter digests normally.
+    let depth = if info.attention == "blocked" {
         "record".to_string()
     } else {
         s.depth.clone().unwrap_or(d.depth)

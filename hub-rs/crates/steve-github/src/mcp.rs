@@ -25,7 +25,7 @@ use steve_store::{Item, NewDecision};
 use steve_types::{DecisionPrompt, OutboundDisclosureWarning};
 
 use crate::GitHub;
-use crate::accept::{self, ISSUE_OPEN, OPTIONS, PR_OPEN};
+use crate::accept::{self, ISSUE_OPEN, OPTIONS, PR_MERGE, PR_OPEN};
 use crate::adapters::{github_app, github_pat};
 use crate::comment::{self, BODY_MAX, Target};
 use crate::repos::check_state;
@@ -34,11 +34,13 @@ use crate::sync::latest_checks;
 use steve_store::github::CheckRow;
 use steve_store::github::PrRow;
 use steve_store::github::RepoRow;
+use steve_types::{BotActionKind, PreauthorizationVerdict, PreauthorizedActionClass};
 
 pub const STATUS: &str = "steve_github_status";
 pub const CI_LOG: &str = "steve_github_ci_log";
 pub const COMMENT: &str = "steve_github_comment";
 pub const OPEN_PR: &str = "steve_github_open_pr";
+pub const MERGE_PR: &str = "steve_github_merge_pr";
 pub const OPEN_ISSUE: &str = "steve_github_open_issue";
 
 /// The answer when the session's item has nothing to do with GitHub, verbatim.
@@ -97,14 +99,25 @@ static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
         }),
         json!({
             "name": OPEN_PR,
-            "description": "Ask the user to open a pull request from this item's branch before the item is accepted, for example to run CI or get a review.",
+            "description": "Push this item's branch and open a pull request. Public repositories run directly when workspace pre-authorization allows `public_repo_push`; otherwise requests owner approval.",
             "inputSchema": schema(
                 json!({
                     "title": {"type": "string"},
                     "body": {"type": "string"},
-                    "draft": {"type": "boolean", "description": "default true"}
+                    "draft": {"type": "boolean", "description": "default true"},
+                    "base": {"type": "string", "description": "target base branch on GitHub; defaults to the project integration branch or repository default branch"}
                 }),
                 &["title", "body"],
+            )
+        }),
+        json!({
+            "name": MERGE_PR,
+            "description": "Merge a ready pull request linked to this item (requires passing checks, clean mergeable state, and no requested changes). Configured plugin repositories run directly when workspace pre-authorization allows `plugin_repo_merge`; otherwise requests owner approval.",
+            "inputSchema": schema(
+                json!({
+                    "number": {"type": "number", "description": "Optional pull request number; defaults to this item's open pull request"}
+                }),
+                &[],
             )
         }),
         json!({
@@ -133,7 +146,10 @@ pub fn tools() -> &'static [Value] {
 
 /// Is `name` one of this module's tools?
 pub fn handles(name: &str) -> bool {
-    matches!(name, STATUS | CI_LOG | COMMENT | OPEN_PR | OPEN_ISSUE)
+    matches!(
+        name,
+        STATUS | CI_LOG | COMMENT | OPEN_PR | MERGE_PR | OPEN_ISSUE
+    )
 }
 
 /// Tools that only read (safe to auto-allow in the harness, like steve-acp's `OWN_TOOLS`). The
@@ -315,7 +331,9 @@ pub async fn call(gh: &GitHub, cx: &McpCx, name: &str, args: &Value) -> Result<T
             ("title", true, "string"),
             ("body", true, "string"),
             ("draft", false, "boolean"),
+            ("base", false, "string"),
         ],
+        MERGE_PR => &[("number", false, "number")],
         OPEN_ISSUE => &[
             ("title", true, "string"),
             ("body", true, "string"),
@@ -354,9 +372,11 @@ pub async fn call(gh: &GitHub, cx: &McpCx, name: &str, args: &Value) -> Result<T
                 .unwrap_or_default();
             open_issue(gh, cx, &l, s(args, "title"), s(args, "body"), labels).await
         }
+        MERGE_PR => merge_pr(gh, cx, &l, args.get("number")).await,
         _ => {
             let draft = args.get("draft").and_then(Value::as_bool).unwrap_or(true);
-            open_pr(gh, cx, &l, s(args, "title"), s(args, "body"), draft)
+            let base = args.get("base").and_then(Value::as_str);
+            open_pr(gh, cx, &l, s(args, "title"), s(args, "body"), draft, base).await
         }
     };
     if let Err(e) = &r {
@@ -434,9 +454,27 @@ fn status(gh: &GitHub, l: &Linked) -> Result<String, String> {
             .project_repo
             .as_ref()
             .ok_or_else(|| unlinked_message(l.unlinked_reason.as_ref()))?;
+        let integration_branch = gh
+            .store()
+            .read(|c| match l.item.project_id.as_deref() {
+                Some(pid) => Ok(steve_store::projects::project(c, ws, pid)?
+                    .and_then(|p| p.default_branch)
+                    .map(|b| b.trim().to_string())
+                    .filter(|b| !b.is_empty())),
+                None => Ok::<_, ApiError>(None),
+            })
+            .map_err(internal)?;
+        let branch_summary = match integration_branch.as_deref() {
+            Some(integration) if integration != r.default_branch => format!(
+                "integration branch {integration}, repository default branch {}",
+                r.default_branch
+            ),
+            Some(integration) => format!("integration branch {integration}"),
+            None => format!("default branch {}", r.default_branch),
+        };
         let mut s = format!(
-            "No pull request is linked to this item yet. Repository {} (default branch {}).",
-            r.full_name, r.default_branch
+            "No pull request is linked to this item yet. Repository {} ({branch_summary}).",
+            r.full_name
         );
         if let Some(b) = l.item.branch.as_deref().filter(|b| !b.is_empty()) {
             s.push_str(&format!(" This item's branch: {b}."));
@@ -694,14 +732,17 @@ async fn comment_tool(
     gh.agent_comment(&m, cx, t, body).await
 }
 
-/// `steve_github_open_pr`: a `gh_pr_open` decision; Steve pushes and opens after your yes.
-fn open_pr(
+/// `steve_github_open_pr`: pushes a non-default branch and opens a PR directly when workspace
+/// pre-authorization allows `public_repo_push` on a public repository; otherwise opens a
+/// `gh_pr_open` owner approval card.
+async fn open_pr(
     gh: &GitHub,
     cx: &McpCx,
     l: &Linked,
     title: &str,
     body: &str,
     draft: bool,
+    explicit_base: Option<&str>,
 ) -> Result<ToolOut, String> {
     let r = l
         .project_repo
@@ -714,22 +755,241 @@ fn open_pr(
     if title.trim().is_empty() || title.contains('\n') {
         return Err("Give a one-line title.".into());
     }
-    if let Some((_, p)) = l
-        .prs
-        .iter()
-        .find(|(x, p)| x.id == r.id && p.state == "open" && p.head_ref == branch)
-    {
+    let project_default_branch = gh
+        .store()
+        .read(|c| match l.item.project_id.as_deref() {
+            Some(pid) => Ok(steve_store::projects::project(c, &cx.ws, pid)?
+                .and_then(|p| p.default_branch)
+                .map(|b| b.trim().to_string())
+                .filter(|b| !b.is_empty())),
+            None => Ok::<_, ApiError>(None),
+        })
+        .map_err(internal)?;
+    const NO_SHELL_PR_BYPASS_HINT: &str = "Do not push branches or create PRs via shell (git push / gh pr create); retry steve_github_open_pr with an existing branch or ask the user.";
+    let (target_base, base_source) = match explicit_base {
+        Some(raw) => {
+            let candidate = raw.trim();
+            if let Err(err) = steve_types::validate_git_branch_name(candidate) {
+                accept::record_pr_open_error(accept::OpenPrErrorKind::InvalidBase);
+                return Err(format!(
+                    "Invalid base branch {raw:?}: {err} (error: invalid_base). Pass a bare branch name without origin/ or refs/ prefixes. {NO_SHELL_PR_BYPASS_HINT}"
+                ));
+            }
+            (
+                candidate.to_string(),
+                steve_types::PullRequestBaseSource::Explicit,
+            )
+        }
+        None => match project_default_branch.as_deref() {
+            Some(project_branch) => {
+                if let Err(err) = steve_types::validate_git_branch_name(project_branch) {
+                    accept::record_pr_open_error(accept::OpenPrErrorKind::InvalidBase);
+                    return Err(format!(
+                        "Project integration branch {project_branch:?} is invalid ({err}) (error: invalid_base). Update project settings or pass an explicit valid `base`. {NO_SHELL_PR_BYPASS_HINT}"
+                    ));
+                }
+                (
+                    project_branch.to_string(),
+                    steve_types::PullRequestBaseSource::Project,
+                )
+            }
+            None => {
+                let default_branch = r.default_branch.trim();
+                if let Err(err) = steve_types::validate_git_branch_name(default_branch) {
+                    accept::record_pr_open_error(accept::OpenPrErrorKind::InvalidBase);
+                    return Err(format!(
+                        "Linked repository default branch {default_branch:?} is invalid ({err}) (error: invalid_base). {NO_SHELL_PR_BYPASS_HINT}"
+                    ));
+                }
+                (
+                    default_branch.to_string(),
+                    steve_types::PullRequestBaseSource::RepoDefault,
+                )
+            }
+        },
+    };
+    if let Some((_, p)) = l.prs.iter().find(|(x, p)| {
+        x.id == r.id && p.state == "open" && p.head_ref == branch && p.base_ref == target_base
+    }) {
         return Err(format!(
-            "A pull request from {branch} is already open: {}",
+            "A pull request from {branch} is already open (base {target_base}): {}",
             p.url
         ));
     }
+    if base_source != steve_types::PullRequestBaseSource::RepoDefault {
+        let conn = gh.conn(&cx.ws, &r.connection_id).map_err(|e| {
+            accept::record_pr_open_error(accept::OpenPrErrorKind::RemoteCheckFailed);
+            format!(
+                "GitHub connection for {} is unavailable: {e} (error: remote_check_failed). {NO_SHELL_PR_BYPASS_HINT}",
+                r.full_name
+            )
+        })?;
+        match accept::check_remote_branch_exists(&conn, &r.full_name, &target_base).await {
+            Ok(()) => {}
+            Err(accept::CheckRemoteBranchError::NotFound) => {
+                accept::record_pr_open_error(accept::OpenPrErrorKind::UnknownBase);
+                return Err(format!(
+                    "Base branch '{target_base}' does not exist in {} on GitHub (error: unknown_base). Choose an existing branch (or update the project's integration branch setting). {NO_SHELL_PR_BYPASS_HINT}",
+                    r.full_name
+                ));
+            }
+            Err(accept::CheckRemoteBranchError::Api(err)) => {
+                accept::record_pr_open_error(accept::OpenPrErrorKind::RemoteCheckFailed);
+                return Err(format!(
+                    "Could not verify base branch '{target_base}' in {}: {err} (error: remote_check_failed). {NO_SHELL_PR_BYPASS_HINT}",
+                    r.full_name
+                ));
+            }
+        }
+    }
     let body = body.trim();
     let ws = cx.ws.clone();
+    let policy = gh
+        .store()
+        .read(|c| steve_store::approval::policy(c, &ws))
+        .map_err(internal)?;
+    // Verify live repository visibility and default branch directly from GitHub API before
+    // considering public-repo pre-authorization (fail closed to the approval card if unavailable,
+    // private, or pushing to the live default/target branch).
+    let mut effective_base = target_base.clone();
+    let public_repo = if policy.preauthorized.public_repo_push {
+        match gh.refresh_live_repo_visibility(&ws, r).await {
+            Ok((live_private, live_default_branch)) => {
+                let live_default = live_default_branch.trim();
+                if let Err(err) = steve_types::validate_git_branch_name(live_default) {
+                    tracing::warn!(
+                        repo = %r.full_name,
+                        branch = %live_default_branch,
+                        error = %err,
+                        "live repo default branch is invalid; falling back to gh_pr_open approval card"
+                    );
+                    false
+                } else {
+                    if base_source == steve_types::PullRequestBaseSource::RepoDefault {
+                        effective_base = live_default.to_string();
+                    }
+                    !live_private
+                        && branch != live_default
+                        && branch != effective_base
+                        && project_default_branch.as_deref() != Some(branch)
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    repo = %r.full_name,
+                    error = %err,
+                    "live repo visibility check failed; falling back to gh_pr_open approval card"
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+    let verdict = policy
+        .preauthorized
+        .evaluate(BotActionKind::PushBranch { public_repo });
+    if verdict == PreauthorizationVerdict::Preauthorized(PreauthorizedActionClass::PublicRepoPush) {
+        let ready = gh
+            .store()
+            .read(|c| {
+                if steve_store::item_repo::open_cycle(c, &ws, &l.item.id)?.is_none() {
+                    return Ok::<_, ApiError>(Err("The item cycle is already closed.".to_string()));
+                }
+                if steve_store::github::has_open_pr_from(c, &r.id, branch, &effective_base)? {
+                    return Ok(Err(format!(
+                        "A pull request from {branch} is already open (base {effective_base})."
+                    )));
+                }
+                if steve_store::decision_repo::open_for(c, &ws, PR_OPEN, &l.item.id)?.is_some() {
+                    return Ok(Err(
+                        "The user has not answered the earlier request to open a pull request yet."
+                            .to_string(),
+                    ));
+                }
+                Ok(Ok(()))
+            })
+            .map_err(internal)?;
+        ready?;
+        match gh
+            .preauthorized_push_and_open(
+                &ws,
+                &l.item.id,
+                l.item.cycle,
+                cx.session_id.as_deref(),
+                r,
+                branch,
+                &effective_base,
+                base_source,
+                &title,
+                body,
+                draft,
+            )
+            .await
+        {
+            Ok(pr) => {
+                let kind = if pr.draft { "draft PR" } else { "PR" };
+                return Ok(ToolOut {
+                    text: format!(
+                        "Pre-authorized (public_repo_push): pushed branch {branch} to {} and opened {kind} #{}: {}",
+                        r.full_name, pr.number, pr.url
+                    ),
+                    awaiting_approval: false,
+                });
+            }
+            Err(err) => {
+                if !err.pushed_and_traced {
+                    metrics::counter!(
+                        "steve_preauthorized_actions_total",
+                        "class" => PreauthorizedActionClass::PublicRepoPush.as_str(),
+                        "outcome" => "failed",
+                    )
+                    .increment(1);
+                }
+                return Err(format!("Failed to push branch and open PR: {}", err.fail));
+            }
+        }
+    }
     let draft_text = format!("{title}\n\n{body}");
     let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
         draft_text.as_bytes(),
     ));
+    let card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+        title: format!(
+            "提交 PR「{}」？",
+            steve_types::clip_display_chars(&title, 10)
+        ),
+        impact: format!(
+            "同意后，将在 {} 为分支 `{branch}` 公开创建拉取请求",
+            r.full_name
+        ),
+        body: format!(
+            "- **目标仓库**：`{}`\n- **源分支**：`{branch}`\n- **PR 标题**：{title}\n\n{}",
+            r.full_name, body
+        ),
+        sources: vec![steve_types::CardSource {
+            kind: steve_types::CardSourceKind::Item,
+            label: format!("事项 {}", l.item.id),
+            href: Some(format!("#/items/{}", l.item.id)),
+        }],
+        options: vec![
+            steve_types::CardOption {
+                id: "yes".into(),
+                label: "批准创建 PR".into(),
+                effect: "公开推送并在 GitHub 上打开这个拉取请求".into(),
+                recommended: true,
+            },
+            steve_types::CardOption {
+                id: "no".into(),
+                label: "暂不创建".into(),
+                effect: "先不在 GitHub 提交 PR，退回修改或补充".into(),
+                recommended: false,
+            },
+        ],
+        terms: vec![],
+        allow_free_text: true,
+        fallback_used: false,
+    });
     let mut d = NewDecision {
         workspace_id: ws.clone(),
         kind: DecisionKind::Approve.code().into(),
@@ -737,7 +997,7 @@ fn open_pr(
         subject_id: l.item.id.clone(),
         item_id: Some(l.item.id.clone()),
         session_id: cx.session_id.clone(),
-        question: accept::agent_question(&r.full_name, &title, draft),
+        question: String::new(),
         draft: Some(draft_text),
         options: Some(OPTIONS.map(String::from).to_vec()),
         requested_by: if cx.bot_id.is_empty() {
@@ -748,6 +1008,7 @@ fn open_pr(
         question_template: None,
         source: None,
         wait: None,
+        card: Some(card),
     };
     let opened = gh
         .store()
@@ -755,9 +1016,9 @@ fn open_pr(
             if steve_store::item_repo::open_cycle(tx, &ws, &l.item.id)?.is_none() {
                 return Ok(Err("The item cycle is already closed.".to_string()));
             }
-            if steve_store::github::has_open_pr_from(tx, &r.id, branch)? {
+            if steve_store::github::has_open_pr_from(tx, &r.id, branch, &effective_base)? {
                 return Ok(Err(format!(
-                    "A pull request from {branch} is already open."
+                    "A pull request from {branch} is already open (base {effective_base})."
                 )));
             }
             if steve_store::decision_repo::open_for(tx, &ws, PR_OPEN, &l.item.id)?.is_some() {
@@ -776,17 +1037,218 @@ fn open_pr(
             let (adapter, account, _) =
                 steve_store::connections::connection_label(tx, &r.connection_id)?
                     .unwrap_or_default();
-            if adapter == crate::adapters::github_pat::ID {
-                d.question.push_str(&accept::pat_note(&account));
-            }
+            let pat_login = (adapter == crate::adapters::github_pat::ID)
+                .then_some(account)
+                .filter(|login| !login.is_empty());
+            d.question_template = Some(DecisionPrompt::OpenGithubPullRequest {
+                repo: r.full_name.clone(),
+                base: effective_base.clone(),
+                base_source,
+                title: title.clone(),
+                draft,
+                pat_login,
+            });
             d.source = Some(steve_store::DecisionSource::Revision {
-                revision: format!("pr_open:{}:{branch}:{digest}:{settled}", l.item.cycle),
+                revision: format!(
+                    "pr_open:{}:{branch}:{effective_base}:{digest}:{settled}",
+                    l.item.cycle
+                ),
             });
             steve_store::DecisionRows(tx).open(&d)?;
             Ok::<_, ApiError>(Ok(()))
         })
         .map_err(internal)?;
     opened?;
+    metrics::counter!(
+        "steve_preauthorized_actions_total",
+        "class" => PreauthorizedActionClass::PublicRepoPush.as_str(),
+        "outcome" => "approval_card",
+    )
+    .increment(1);
+    Ok(ToolOut {
+        text: format!("Approval requested. {END}"),
+        awaiting_approval: true,
+    })
+}
+
+/// `steve_github_merge_pr`: merges a ready pull request belonging to this item directly when its
+/// repository is a configured plugin store repository and workspace pre-authorization allows
+/// `plugin_repo_merge`; otherwise opens a `gh_pr_merge` owner approval card.
+async fn merge_pr(
+    gh: &GitHub,
+    cx: &McpCx,
+    l: &Linked,
+    number: Option<&Value>,
+) -> Result<ToolOut, String> {
+    let ws = cx.ws.clone();
+    let requested: Option<i64> = match number {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                if i >= 1 {
+                    Some(i)
+                } else {
+                    return Err("MCP error -32602: expected positive integer at number".into());
+                }
+            } else if let Some(u) = n.as_u64() {
+                match i64::try_from(u) {
+                    Ok(i) if i >= 1 => Some(i),
+                    _ => {
+                        return Err("MCP error -32602: expected positive integer at number".into());
+                    }
+                }
+            } else {
+                return Err("MCP error -32602: expected positive integer at number".into());
+            }
+        }
+        Some(_) => {
+            return Err("MCP error -32602: expected positive integer at number".into());
+        }
+    };
+    // Strictly scope to pull requests belonging to the current item (never merge unrelated PRs).
+    let target: Option<(RepoRow, PrRow)> = match requested {
+        Some(n) => l
+            .prs
+            .iter()
+            .find(|(_, p)| p.number == n && p.item_id.as_deref() == Some(l.item.id.as_str()))
+            .map(|(r, p)| (r.clone(), p.clone())),
+        None => l
+            .prs
+            .iter()
+            .find(|(_, p)| p.state == "open" && p.item_id.as_deref() == Some(l.item.id.as_str()))
+            .map(|(r, p)| (r.clone(), p.clone())),
+    };
+    let Some((r, pr)) = target else {
+        return Err(match requested {
+            Some(n) => format!("No pull request #{n} is associated with this item."),
+            None => "This item has no open pull request to merge.".into(),
+        });
+    };
+    if !r.enabled {
+        return Err(format!(
+            "Repository {} is disabled; re-enable it before merging.",
+            r.full_name
+        ));
+    }
+    if !accept::merge_ready(&pr) {
+        return Err(format!(
+            "PR #{} ({}) is not ready to merge (must be open, non-draft, passing checks, no requested changes, and cleanly mergeable).",
+            pr.number, r.full_name
+        ));
+    }
+    let policy = gh
+        .store()
+        .read(|c| steve_store::approval::policy(c, &ws))
+        .map_err(internal)?;
+    let plugin_repo = gh.is_plugin_repo(&r.full_name);
+    let verdict = policy
+        .preauthorized
+        .evaluate(BotActionKind::MergePullRequest { plugin_repo });
+    if verdict == PreauthorizationVerdict::Preauthorized(PreauthorizedActionClass::PluginRepoMerge)
+    {
+        match gh
+            .preauthorized_merge_pr(&ws, &l.item.id, cx.session_id.as_deref(), &r, &pr)
+            .await
+        {
+            Ok(sha) => {
+                return Ok(ToolOut {
+                    text: format!(
+                        "Pre-authorized (plugin_repo_merge): merged {} PR #{} ({})",
+                        r.full_name,
+                        pr.number,
+                        sha7(&sha)
+                    ),
+                    awaiting_approval: false,
+                });
+            }
+            Err(f) => {
+                metrics::counter!(
+                    "steve_preauthorized_actions_total",
+                    "class" => PreauthorizedActionClass::PluginRepoMerge.as_str(),
+                    "outcome" => "failed",
+                )
+                .increment(1);
+                return Err(format!("Failed to merge PR #{}: {f}", pr.number));
+            }
+        }
+    }
+    let requested_by = if cx.bot_id.is_empty() {
+        "bot".to_owned()
+    } else {
+        cx.bot_id.clone()
+    };
+    let opened = gh
+        .store()
+        .write(|tx| {
+            if steve_store::item_repo::open_cycle(tx, &ws, &l.item.id)?.is_none() {
+                return Ok(Err("The item cycle is already closed.".to_string()));
+            }
+            let Some(cur_pr) =
+                steve_store::github::pr_get(tx, &pr.id)?.filter(|p| p.workspace_id == ws)
+            else {
+                return Ok(Err("Pull request no longer exists.".to_string()));
+            };
+            if cur_pr.item_id.as_deref() != Some(l.item.id.as_str()) {
+                return Ok(Err(
+                    "Pull request is no longer associated with this item.".to_string(),
+                ));
+            }
+            if cur_pr.head_sha != pr.head_sha || !accept::merge_ready(&cur_pr) {
+                return Ok(Err(steve_i18n::t!("github.pr.new_commits")));
+            }
+            if let Some(existing) = steve_store::decision_repo::open_for(tx, &ws, PR_MERGE, &pr.id)?
+            {
+                if existing.draft == cur_pr.head_sha {
+                    return Ok(Err(
+                        "The user has not answered the earlier request to merge this pull request yet."
+                            .to_string(),
+                    ));
+                }
+                steve_store::DecisionRows(tx).settle(
+                    &existing.id,
+                    &json!({"reason": "pull_request_head_changed"}),
+                    steve_store::decision_repo::DecisionChange::Expire,
+                    None,
+                )?;
+            }
+            let settled = steve_store::decision_repo::settled_count(
+                tx,
+                &ws,
+                PR_MERGE,
+                &pr.id,
+                DecisionKind::Approve.code(),
+            )?;
+            steve_store::DecisionRows(tx).open(&NewDecision {
+                workspace_id: ws.clone(),
+                kind: DecisionKind::Approve.code().into(),
+                subject_type: PR_MERGE.into(),
+                subject_id: pr.id.clone(),
+                item_id: cur_pr.item_id.clone(),
+                session_id: cx.session_id.clone(),
+                question: String::new(),
+                draft: Some(cur_pr.head_sha.clone()),
+                options: Some(OPTIONS.map(String::from).to_vec()),
+                requested_by: requested_by.clone(),
+                question_template: Some(DecisionPrompt::MergePullRequest {
+                    number: cur_pr.number,
+                    repo: r.full_name.clone(),
+                }),
+                source: Some(steve_store::DecisionSource::Revision {
+                    revision: format!("pr_merge:{}:{}:{settled}", pr.id, cur_pr.head_sha),
+                }),
+                wait: None,
+                card: None,
+            })?;
+            Ok::<_, ApiError>(Ok(()))
+        })
+        .map_err(internal)?;
+    opened?;
+    metrics::counter!(
+        "steve_preauthorized_actions_total",
+        "class" => PreauthorizedActionClass::PluginRepoMerge.as_str(),
+        "outcome" => "approval_card",
+    )
+    .increment(1);
     Ok(ToolOut {
         text: format!("Approval requested. {END}"),
         awaiting_approval: true,
@@ -988,6 +1450,7 @@ async fn open_issue(
                     revision: format!("issue_open:{}:{digest}:{settled}", l.item.cycle),
                 }),
                 wait: None,
+                card: None,
             };
             steve_store::DecisionRows(tx).open(&d)?;
             Ok::<_, ApiError>(Ok(()))
@@ -1028,11 +1491,15 @@ mod tests {
     }
 
     #[test]
-    fn all_five_tools_are_listed() {
+    fn all_six_tools_are_listed() {
         let names: Vec<&str> = tools().iter().filter_map(|t| t["name"].as_str()).collect();
-        assert_eq!(names, [STATUS, CI_LOG, COMMENT, OPEN_PR, OPEN_ISSUE]);
+        assert_eq!(
+            names,
+            [STATUS, CI_LOG, COMMENT, OPEN_PR, MERGE_PR, OPEN_ISSUE]
+        );
         assert!(names.iter().all(|n| handles(n)));
         assert!(!handles("steve_update"));
+        assert!(!READ_ONLY.contains(&MERGE_PR));
         assert!(!READ_ONLY.contains(&OPEN_ISSUE));
     }
 }

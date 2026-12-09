@@ -694,6 +694,8 @@ fn mail_threads_use_the_same_stored_message_window_contract() {
     let e = env();
     fixture::mail_thread(e.store()).unwrap();
     let mail = ConvRef::new("mail_thread", "mt1");
+    assert_eq!(mail.href(), "#/mail/t/mt1");
+    assert_eq!(mail.href(), steve_types::routes::mail_thread_href("mt1"));
     let r = window::cut_now(e.store(), WS, &mail, NOW).unwrap();
     assert_eq!(r.windows, 1);
     let p = &packets(&e)[0];

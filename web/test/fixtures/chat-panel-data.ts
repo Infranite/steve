@@ -1,7 +1,7 @@
 /* Synthetic Hub responses for the real app, not a replacement ChatView/SidePanel. */
 import type { RBot, RItemDetail, RWorkspace, Shell } from "../../src/api.ts"
-import type { ItemView, MessageView, Snapshot } from "../../src/gen/index.ts"
-import { itemView, messageView, pageResponse, snapshotViews, viewsResponse } from "./wire-views.ts"
+import type { ItemView, MessageView, SessionView, Snapshot } from "../../src/gen/index.ts"
+import { itemView, messageView, pageResponse, sessionView, snapshotViews, viewsResponse } from "./wire-views.ts"
 
 export type ChatPanelFixtureState = {
   shell: Shell
@@ -35,8 +35,15 @@ export function chatPanelState(large = false): ChatPanelFixtureState {
     bots: [bot], allBots: [{ id: bot.id, name: bot.name, workspaces: bot.workspaces }],
     projects: [], tags: [], settings: { onboard: "1" }, notifySeen: created,
   }
+  const sessions: SessionView[] = [
+    sessionView({
+      id: "sess-st2", ws: workspace.id, no: 1, item_id: "ST-2",
+      bot_id: bot.id, harness: "fixture", status: "running",
+      title: "Synthetic task 2", created, updated: created,
+    }),
+  ]
   const snapshot = snapshotViews({
-    item: items, session: [], decision: [],
+    item: items, session: sessions, decision: [],
     message: pageResponse(messages, 1, null),
   })
   return { shell, snapshot, items, messages }
@@ -69,7 +76,31 @@ export async function routeChatPanelHub(page: PageLike, state: ChatPanelFixtureS
     // would reconnect and rebuild /api/shell periodically, contaminating the panel-only timings.
     if (p === "/api/stream") return
     if (p === "/api/plugins/themes") return route.fulfill({ json: { themes: [] } })
+    if (p === "/api/calendar/sources") return route.fulfill({ json: [] })
+    if (p === "/api/calendar/events") return route.fulfill({ json: { range: { from: "2026-01-01", to: "2026-01-02", tz: "UTC", from_ms: 0, to_ms: 0 }, events: [], calendars: [] } })
+    if (p === "/api/digest/bot") return route.fulfill({ json: { schedule_id: "sched_digest", digest_state: { state: "running" } } })
+    if (p === "/api/me/attention/since") {
+      return route.fulfill({
+        json: {
+          seen_at: 0,
+          now: 0,
+          away_ms: 0,
+          show: false,
+          done_count: 0,
+          new_todos_count: 0,
+          inferred_todos_count: 0,
+          new_decisions_count: 0,
+        },
+      })
+    }
+    if (p === "/api/me/attention/seen") return route.fulfill({ json: { seen_at: 0 } })
+    if (p === "/api/digest/todos") return route.fulfill({ json: { todos: [] } })
     if (p === "/api/thread/search") return route.fulfill({ json: { messages: state.messages.filter((m) => m.text.includes(u.searchParams.get("q") || "")).reverse() } })
+    if (/^\/api\/items\/[^/]+\/git$/.test(p)) {
+      return route.fulfill({ json: { status: "no_workspace", branch: null, base: null, worktree: null, head: null, dirty: false, dirty_files: 0, merged: false, commits: [], total_commits: 0, omitted_commits: 0, files: [], total_files: 0, omitted_files: 0, total_added: 0, total_removed: 0, truncated: false } })
+    }
+    if (/^\/api\/sessions\/[^/]+\/events$/.test(p)) return route.fulfill({ json: { events: [], next: null } })
+    if (/^\/api\/sessions\/[^/]+\/queued$/.test(p)) return route.fulfill({ json: [] })
     if (p.startsWith("/api/items/")) {
       const item = state.items.find((i) => p === `/api/items/${i.id}`)
       if (item) {

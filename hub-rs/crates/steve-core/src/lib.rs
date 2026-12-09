@@ -28,6 +28,7 @@ pub mod gateway;
 pub mod git;
 pub mod harnesses;
 pub mod housekeeping;
+pub mod intake;
 pub mod kinds;
 pub mod lifecycle;
 mod marks;
@@ -40,6 +41,7 @@ pub mod outbox_work;
 pub mod placement;
 pub mod proof;
 mod quota;
+mod relations;
 pub mod release;
 pub mod repo;
 pub mod runtime;
@@ -49,6 +51,7 @@ pub mod takeover;
 pub mod thread;
 mod turn_receipts;
 mod turn_wait;
+pub mod unpushed_guard;
 pub mod upstream;
 pub mod util;
 pub mod workflow_run;
@@ -62,15 +65,17 @@ mod tests;
 
 pub use config::CoreConfig;
 pub use context_handoff::{
-    BotDefaultSnapshot, BotDefaultUpdated, HANDOFF_UNAVAILABLE_SUBJECT, HandoffOutcome,
-    HandoffReason, HandoffTarget,
+    BotDefaultSkippedReason, BotDefaultSnapshot, BotDefaultUpdated, HANDOFF_UNAVAILABLE_SUBJECT,
+    HandoffOutcome, HandoffReason, HandoffTarget,
 };
 pub use error::{CoreError, HandoffError, Result};
 pub use gateway::{ModelGateway, OneModel, SharedGateway, SingleModelGateway, Tier};
+pub use intake::{CoreItemOrigin, ItemCandidate};
 pub use node_git::DecisionGitCaller;
 pub use orchestrator::{
-    CreateItem, DecisionCommand, Forked, GoalTrustParts, ItemAction, SendNow, SupplementMode,
-    compose_fenced_goal, design_pending, split_goal_trust, supports_inline_untrusted_fences,
+    CreateItem, DecisionCommand, DigestBatchCreateRequest, DigestBatchCreated, Forked,
+    GoalTrustParts, ItemAction, SendNow, SupplementMode, WorkspaceBotMemoryMode,
+    WorkspaceBotRemoval, compose_fenced_goal, design_pending, split_goal_trust,
 };
 pub use quota::has_quota_reset;
 pub use release::{
@@ -83,11 +88,15 @@ pub use runtime::{
 };
 pub use steve_modules::outbound::{strip_decision_prompt_fences, strip_untrusted_fences};
 pub use thread::ProjectCandidate;
+pub use unpushed_guard::{BranchDeliveryGuard, UnpushedBranchSummary};
 pub use workflow_run::{
     ChildResultError, MAX_BUDGET_ALLOWANCE_DELTA, MAX_CONCURRENT_WORKFLOW_STEPS,
     MAX_STEP_CAS_RETRIES, MAX_STEP_INFRA_RETRIES, WF_RUN_SUBJECT, WfBudget, WfDecisionChoice,
     WfDeliveryBlocker, WfRunAction, WfRunSnapshot, WfToolOutput, WorkflowStepExecutor,
     validate_child_result,
+};
+pub use workspace::{
+    ClosedUnsubmittedEntry, ClosedUnsubmittedPr, ClosedUnsubmittedReason, ClosedUnsubmittedReport,
 };
 pub use worktrees::{
     CLOSED_WORKTREE_BACKFILL_KEY, WorkspaceFailure, WorktreeBackfillReport,
@@ -204,6 +213,8 @@ pub(crate) struct State {
     handoff_cards: HashMap<String, context_handoff::HandoffCardMeta>,
     /// Git facts of items on a Node, gathered off the lock (`node_git`).
     git: node_git::Slots,
+    /// Per-item `BranchUnpushed` fallback results gathered via project placement when item has no Node placement.
+    branch_unpushed: node_git::BranchUnpushedSlots,
     /// Critical sections entered so far (facts taken in one may be read again in the same one).
     tx_seq: u64,
     /// The periodic closing check is running: what it asks of a Node is no new event, so it
@@ -436,12 +447,22 @@ impl Tx<'_> {
     /// Interrupt the session's running turn right away (the turn looked at now and stopped now);
     /// false if none runs. A backend that cannot tell is logged and counts as nothing stopped.
     pub(crate) fn stop_now(&self, sid: &str) -> bool {
-        match self.rt().cancel(sid) {
-            Ok(stop) => stop == Stop::Requested,
-            Err(e) => {
-                tracing::error!(session = sid, "stopping the turn: {e}");
-                false
-            }
+        finish_stop(sid, self.rt().cancel(sid))
+    }
+
+    /// Interrupt the session's running turn after its prompt is written (used when moving on to a
+    /// follow-up message rather than hard-stopping the task).
+    pub(crate) fn stop_after_prompt(&self, sid: &str) -> bool {
+        finish_stop(sid, self.rt().cancel_after_prompt(sid))
+    }
+}
+
+fn finish_stop(sid: &str, result: Result<Stop>) -> bool {
+    match result {
+        Ok(stop) => stop == Stop::Requested,
+        Err(e) => {
+            tracing::error!(session = sid, "stopping the turn: {e}");
+            false
         }
     }
 }

@@ -1,12 +1,11 @@
 import { api } from "../../src/api"
 import { fixtureBot, fixtureItem, fixtureProject, fixtureWait, seedItems, seedSessions } from "./view-data"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { ItemRow } from "../../src/view-shared"
 import { ItemsView } from "../../src/items-list"
 import { SidebarInset, SidebarProvider } from "../../src/components/ui/sidebar"
 import { TooltipProvider } from "../../src/components/ui/tooltip"
-import { setLang } from "../../src/i18n"
 import { resetAppearance, setAppearance } from "../../src/themes"
 import { st, useStore, type Item, type Wait } from "../../src/store"
 
@@ -19,7 +18,6 @@ if (q.has("large") || q.has("sysmono")) {
     ...(q.has("large") ? { typeSizes: { body: "xl", heading: "xl", meta: "xl", code: "xl" } } : {}),
   })
 }
-if (q.has("en")) void setLang("en")
 const containerW = Number(q.get("container")) || 0
 
 const now = Date.now()
@@ -62,9 +60,9 @@ const rows = [
   item("ST-9999", "修复大字号下编号折行并对齐右侧多列信息（含高优先级与截止时间）", { st: "run", b: "rev", pri: "high", due: "今天 18:00", star: true, tags: ["t-refactor", "t-domain"], project: "p2", plan: [["重构网格", 1], ["对齐列轨", 0], ["补全测试", 0]], progress: "正在核对 4 位数编号与多列宽度对齐情况", ss: ["s9999a", "s9999b", "s9999c"], updated: tsYesterday }),
   item("ST-239", "#665 修复测试脚本残留本地进程", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "正在验证守护进程退出清理", ss: ["s239a"], updated: tsToday }),
   item("ST-240", "工作流父事项等子任务汇总", { st: "run", b: "dev", waitingSubtasks: true, tags: ["t-feat"], project: "p1", progress: "已拆出 3 个子任务", updated: tsToday }),
-  item("ST-242", "工作流子任务一", { st: "run", b: "dev", src: ["workflow", "script"], parent: { item: "ST-240" }, tags: ["t-feat"], project: "p1", progress: "正在验证子步骤", updated: tsToday }),
-  item("ST-243", "跨分组工作流子任务", { st: "pause", b: "dev", src: ["workflow", "script"], parent: { item: "ST-240" }, tags: ["t-feat"], project: "p1", progress: "已暂停等待主分支", updated: tsToday }),
-  item("ST-244", "未加载父标题子任务", { st: "run", b: "dev", src: ["workflow", "script"], parent: { item: "ST-304" }, tags: ["t-feat"], project: "p1", progress: "正在同步构建", updated: tsToday }),
+  item("ST-242", "工作流子任务一", { st: "run", b: "dev", source: "script", src: ["workflow", "script"], parent: { item: "ST-240" }, tags: ["t-feat"], project: "p1", progress: "正在验证子步骤", updated: tsToday }),
+  item("ST-243", "跨分组工作流子任务", { st: "pause", b: "dev", source: "script", src: ["workflow", "script"], parent: { item: "ST-240" }, tags: ["t-feat"], project: "p1", progress: "已暂停等待主分支", updated: tsToday }),
+  item("ST-244", "未加载父标题子任务", { st: "run", b: "dev", source: "script", src: ["workflow", "script"], parent: { item: "ST-304" }, tags: ["t-feat"], project: "p1", progress: "正在同步构建", updated: tsToday }),
   item("ST-241", "带链接与请求头命令原样展示验证", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "准备调用部署检查", ss: ["s241a"], updated: tsToday }),
   item("ST-245", "长环境变量与工作树命令摘要验证", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "准备执行验证脚本", ss: ["s245a"], updated: tsToday }),
   item("ST-246", "前置引导与 cargo test 命令摘要验证", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "准备执行后端测试", ss: ["s246a"], updated: tsToday }),
@@ -122,7 +120,7 @@ function Fixture() {
   useStore()
   return <main style={{ maxWidth: containerW || 880, margin: "auto", padding: 20 }} className="flex flex-col">{rows.map((i) => <ItemRow key={i.id} i={i} />)}</main>
 }
-createRoot(document.getElementById("root")!).render(
+void mountFixture(
   <TooltipProvider>
     {q.has("groups") ? (
       <SidebarProvider>
@@ -132,4 +130,5 @@ createRoot(document.getElementById("root")!).render(
       </SidebarProvider>
     ) : <Fixture />}
   </TooltipProvider>,
+  { lang: q.has("en") ? "en" : undefined },
 )

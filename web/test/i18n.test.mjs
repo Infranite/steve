@@ -131,7 +131,7 @@ const ALLOW = {
   "knowledge/parts.tsx": [["存为长期记忆吗？", "存为知识条目吗？", "记住这条吗？", "为什么值得保留："], "the Hub's question and reason prefixes, matched"],
   "mail/list.tsx": [["等你", "需要"], "matched in the Hub's outcome label"],
   "bot-page.tsx": [["设置", "概览", "对外身份", "能力", "系统提示词", "定时与流程", "记忆", "自己写", "自动生成"], "the Bot page's tab ids and prompt modes (manage.tsx's); every one is shown through t()"],
-  "gen/settings-schema.ts": [["简体中文", "对话", "待处理", "事项", "自动开始", "提醒我开始", "关闭", "开", "关", "天", "年", "永久"], "generated from hub-rs/crates/steve-types/src/workspace_settings.json (stored Hub setting values; labels come from i18n t())"],
+  "gen/settings-schema.ts": [["自动开始", "提醒我开始", "天", "年", "永久"], "generated from hub-rs/crates/steve-types/src/workspace_settings.json (stored Hub setting values; labels come from i18n t())"],
   "manage.tsx": [["全部", "启用", "停用", "设置", "概览", "对外身份", "能力", "系统提示词", "定时与流程", "记忆"], "filter and tab ids; every one is shown through t()"],
   "out-groups.ts": [["自查", "自测", "调试", "记录", "日志", "截图", "输出", "运行", "测试", "构建", "中间", "结果", "产物", "文件", "版本", "临时", "草稿", "过程记录", "执行记录"], "words that mark an output name as a work record (names come from Bots)"],
   "outputs.tsx": [["预览", "源码", "逐张", "连续"], "view mode ids (labels via t()); data-gallery in browser tests"],
@@ -245,16 +245,16 @@ test("every key is used: a redesign that drops a text drops its key", () => {
 test("turn stall decision prompts format duration and blocker details in zh-CN and en", async () => {
   const { decisionText } = await import("../src/i18n/decision.ts")
   assert.equal(
-    decisionText({ kind: "template", template: { code: "turn_no_progress" } }),
+    decisionText({ kind: "key", template: { code: "turn_no_progress" } }),
     "可观察的执行时间累计十五分钟仍无可核实的进展，Steve 已请求停止。",
   )
   assert.equal(
-    decisionText({ kind: "template", template: { code: "turn_no_progress", minutes: 15 } }),
+    decisionText({ kind: "key", template: { code: "turn_no_progress", minutes: 15 } }),
     "可观察的执行时间累计 15 分钟仍无可核实的进展，Steve 已请求停止。",
   )
   assert.equal(
     decisionText({
-      kind: "template",
+      kind: "key",
       template: {
         code: "turn_no_progress",
         minutes: 60,
@@ -265,12 +265,12 @@ test("turn stall decision prompts format duration and blocker details in zh-CN a
   )
   await inLang("en", () => {
     assert.equal(
-      decisionText({ kind: "template", template: { code: "turn_no_progress", minutes: 15 } }),
+      decisionText({ kind: "key", template: { code: "turn_no_progress", minutes: 15 } }),
       "There was no verified progress for 15 minutes of observable work. Steve requested a stop.",
     )
     assert.equal(
       decisionText({
-        kind: "template",
+        kind: "key",
         template: {
           code: "turn_no_progress",
           minutes: 60,
@@ -280,7 +280,7 @@ test("turn stall decision prompts format duration and blocker details in zh-CN a
       "No verified progress for 60 minutes while waiting on background task (cargo build --workspace). Steve requested a stop.",
     )
     assert.equal(
-      decisionText({ kind: "template", template: { code: "turn_repeated_failure" } }),
+      decisionText({ kind: "key", template: { code: "turn_repeated_failure" } }),
       "The same tool action failed five times. Steve requested a stop.",
     )
   })

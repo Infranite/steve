@@ -493,6 +493,7 @@ async fn cancel_ends_a_job_as_cancelled_with_its_draft() {
             Cancel {
                 target: op(target),
                 reason: "stop".into(),
+                mode: CancelMode::Immediate,
             },
         ))
         .await

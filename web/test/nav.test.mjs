@@ -1,30 +1,30 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 
-import { MOBILE_TAB_KEYS, NAV_GROUPS, SIDEBAR_FOOTER_NAV, SIDEBAR_NAV, SIDEBAR_SCROLL_GROUPS, navItemOf, navMetaOf } from "../src/nav.ts"
+import { isChatRoute, MOBILE_TAB_KEYS, NAV_GROUPS, SIDEBAR_NAV, SIDEBAR_SCROLL_GROUPS, navItemOf, navMetaOf } from "../src/nav.ts"
 import { flushNavOpens, recordNavOpen, resetNavTracker } from "../src/perf.ts"
 
-test("sidebar IA groups and item order put highest-frequency items first", () => {
-  assert.deepEqual([...NAV_GROUPS], ["primary", "schedule", "messages", "library", "automate", "more"])
-  assert.deepEqual([...SIDEBAR_SCROLL_GROUPS], ["primary", "schedule", "messages", "library", "automate"])
-  assert.deepEqual(SIDEBAR_FOOTER_NAV.map((x) => x.l), ["stats"])
+test("sidebar IA has 4 groups totaling 15 items matching the Phase 1 A1 layout", () => {
+  assert.deepEqual([...NAV_GROUPS], ["today", "work", "messages", "automate"])
+  assert.deepEqual([...SIDEBAR_SCROLL_GROUPS], ["today", "work", "messages", "automate"])
+  assert.equal(SIDEBAR_NAV.length, 15)
   const byGroup = Object.fromEntries(NAV_GROUPS.map((g) => [g, SIDEBAR_NAV.filter((x) => x.group === g).map((x) => x.l)]))
   assert.deepEqual(byGroup, {
-    primary: ["chat", "inbox", "items", "projects"],
-    schedule: ["calendar", "todos"],
+    today: ["chat", "inbox", "items", "calendar", "todos"],
+    work: ["projects", "knowledge"],
     messages: ["feed", "channels", "mail", "contacts"],
-    library: ["knowledge", "integrations"],
-    automate: ["bots", "sessions", "auto", "capabilities", "signals"],
-    more: ["stats"],
+    automate: ["bots", "sessions", "auto", "stats"],
   })
   assert.deepEqual([...MOBILE_TAB_KEYS], ["chat", "inbox", "items", "calendar", "todos"])
 })
 
-test("navItemOf maps routes and sub-routes to bounded nav keys", () => {
+test("navItemOf and isChatRoute map routes, DMs, channel threads, and legacy keys", () => {
   for (const [hash, expected] of [
     ["", "chat"],
     ["#/", "chat"],
     ["#/c/chan:123", "chat"],
+    ["#/im", "chat"],
+    ["#/im/con_1", "chat"],
     ["#/inbox", "inbox"],
     ["#/items/ST-42", "items"],
     ["#/todos?view=goals", "todos"],
@@ -34,6 +34,8 @@ test("navItemOf maps routes and sub-routes to bounded nav keys", () => {
     ["#/orgs/o_1", "contacts"],
     ["#/teams/t_1", "contacts"],
     ["#/contacts/me", "me"],
+    ["#/auto/signals", "auto"],
+    ["#/settings/connections", "settings"],
     ["#/stats/items/ST-1", "stats"],
     ["#/settings/general", "settings"],
     ["#/more", null],
@@ -41,7 +43,16 @@ test("navItemOf maps routes and sub-routes to bounded nav keys", () => {
   ]) {
     assert.equal(navItemOf(hash), expected, hash)
   }
-  assert.deepEqual(navMetaOf("inbox"), { href: "#/inbox", group: "primary" })
+  assert.equal(isChatRoute(""), true)
+  assert.equal(isChatRoute("c"), true)
+  assert.equal(isChatRoute("im"), true)
+  assert.equal(isChatRoute("im?focus=1"), true)
+  assert.equal(isChatRoute("channels"), false)
+  assert.equal(isChatRoute("inbox"), false)
+
+  assert.deepEqual(navMetaOf("inbox"), { href: "#/inbox", group: "today" })
+  assert.deepEqual(navMetaOf("projects"), { href: "#/projects", group: "work" })
+  assert.deepEqual(navMetaOf("stats"), { href: "#/stats", group: "automate" })
   assert.deepEqual(navMetaOf("settings"), { href: "#/settings", group: "account" })
   assert.equal(navMetaOf("unknown"), null)
 })

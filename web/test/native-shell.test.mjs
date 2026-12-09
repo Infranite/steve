@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { NativeShellSession, shellBridge, nativeHubChrome, shellRoute, shellDestination } from "../src/native-shell.ts"
+import { NativeShellSession, isMacNativeApp, shellBridge, nativeHubChrome, shellRoute, shellDestination } from "../src/native-shell.ts"
 
 const caps = ["shell.context", "shell.navigation.next", "shell.navigation.ack"]
 const context = (patch = {}) => ({ workspaceID: "first", workspaceName: "First", route: "#/", title: "Steve", ready: true, authenticated: true, focused: true, visible: true, ...patch })
@@ -26,17 +26,23 @@ function fixture(intent, overrides = {}, portOverrides = {}) {
 }
 const navigation = (patch = {}) => ({ id: "intent-1", hubID: "hub-a", route: "#/inbox", ...patch })
 
-test("browser/old native and iOS keep Hub chrome unless Mac explicitly replaces it", () => {
+test("browser/old native and iOS keep Hub chrome unless Mac explicitly replaces it; isMacNativeApp checks bridge + macOS", () => {
   assert.equal(shellBridge(null), null)
   assert.equal(shellBridge({ can: ["hubs.list"] }), null)
   assert.equal(nativeHubChrome({ platform: "macos", can: caps }), false)
   assert.equal(nativeHubChrome({ platform: "macos", can: [...caps, "shell.chrome.hub"] }), true)
   assert.equal(nativeHubChrome({ platform: "ios", can: [...caps, "shell.chrome.hub"] }), false)
+  assert.equal(isMacNativeApp(null), false)
+  assert.equal(isMacNativeApp({ platform: "macos", can: [] }), true)
+  assert.equal(isMacNativeApp({ platform: "macos", can: caps }), true)
+  assert.equal(isMacNativeApp({ platform: "ios", can: [...caps, "shell.chrome.hub"] }), false)
+  assert.equal(shellDestination("#/settings/mydevices"), "#/settings/mydevices")
+  assert.equal(shellDestination("#/hub/pair"), "#/")
 })
 test("route allowlist rejects scripts, external/unknown routes, traversal and code-bearing pairing links", () => {
-  for (const route of ["javascript:bad", "https://example.test", "#//settings", "#/items/%2e%2e/settings", "#/items/%5c", "#/items/%00", "#/items/%23", "#/unknown", "#/hub/delete", "#/hub/pair?code=secret", "#/pair?code=secret"]) assert.equal(shellRoute(route), null, route)
+  for (const route of ["javascript:bad", "https://example.test", "#//settings", "#/items/%2e%2e/settings", "#/items/%5c", "#/items/%00", "#/items/%23", "#/unknown", "#/devices/hub", "#/hub/delete", "#/hub/pair?code=secret", "#/pair?code=secret"]) assert.equal(shellRoute(route), null, route)
   assert.equal(shellRoute("/inbox"), "#/inbox")
-  assert.equal(shellRoute("#/devices/hub"), "#/devices/hub")
+  assert.equal(shellRoute("#/settings/devices"), "#/settings/devices")
 })
 test("context coalesces by metadata, nullable workspace and focus are preserved", async () => {
   const f = fixture(null)

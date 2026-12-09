@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 /// The parts of `STEVE_HOME` no agent reads, relative to it. A trailing `/` is a directory (all of it),
 /// a trailing `*` a name prefix.
-pub const PROTECTED: [&str; 14] = [
+pub const PROTECTED: [&str; 17] = [
     "signing/",
     "secrets/",
     "backups/",
@@ -19,6 +19,9 @@ pub const PROTECTED: [&str; 14] = [
     "data/node/secrets/",
     "data/node/push/",
     "data/node/blobs/",
+    "data/node/control/",
+    "data/node/mirrors/",
+    "data/node/staging/",
 ];
 
 /// `steve_home` with symlinks resolved when it exists (the harnesses match real paths).
@@ -26,13 +29,17 @@ pub fn canonical_path(steve_home: &Path) -> PathBuf {
     std::fs::canonicalize(steve_home).unwrap_or_else(|_| steve_home.to_path_buf())
 }
 
-/// The parts of a Node's own home (its journal, and the secrets, pushes and attachments it keeps
-/// for runs) no run reads, relative to it. For the Hub's local Node they are also in [`PROTECTED`].
-pub const NODE_PROTECTED: [&str; 6] = [
+/// The parts of a Node's own home (its journal, control files, mirrors/staging, and the secrets,
+/// pushes and attachments it keeps for runs) no run reads, relative to it. For the Hub's local Node
+/// they are also in [`PROTECTED`].
+pub const NODE_PROTECTED: [&str; 9] = [
     "node.sqlite3*",
     "secrets/",
     "push/",
     "blobs/",
+    "control/",
+    "mirrors/",
+    "staging/",
     // every principal's own harness directories and caches: a run is given back its own
     "state/",
     "cache/",
@@ -224,7 +231,10 @@ pub fn bwrap_plan(steve_home: &Path, node_home: &Path) -> BwrapPlan {
             _ => p.hidden_files.push(nh.join(e)),
         }
     }
-    p.hidden_files.retain(|f| f.is_file());
+    // Refuse symlinks planted inside writable `node_home` so bwrap never follows or fails on
+    // `--ro-bind /dev/null`.
+    p.hidden_files
+        .retain(|f| std::fs::symlink_metadata(f).is_ok_and(|m| m.is_file()));
     for v in [&mut p.hidden_dirs, &mut p.hidden_files] {
         v.sort();
         v.dedup();

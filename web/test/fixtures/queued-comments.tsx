@@ -1,5 +1,5 @@
 import { StrictMode } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { QueuedComment, queuedComments, QueueStrip } from "../../src/queue"
 import { Markdown } from "../../src/components/markdown"
@@ -17,7 +17,7 @@ const tl: TimelineRow[] = [
 ]
 const rows = [row("q1", "me", P + tl[0][1]), row("q2", "me", P + tl[3][1]), row("q3", "steve", "Steve 交代的补充"), row("q4", "me", P + "评论里找不到的")]
 const { byComment, rest } = queuedComments(tl, "s1", rows, P)
-createRoot(document.getElementById("root")!).render(<StrictMode><main style={{ maxWidth: 760, margin: "auto", padding: 20 }}>
+void mountFixture(<StrictMode><main style={{ maxWidth: 760, margin: "auto", padding: 20 }}>
   {tl.map((e, n) => {
     const q = byComment.get(n)
     return <div key={n} className="flex items-start gap-2 py-1.5" data-comment={n}>

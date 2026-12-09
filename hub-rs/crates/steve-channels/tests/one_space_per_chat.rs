@@ -825,7 +825,10 @@ async fn rejoining_disconnected_spaces_restores_default_settings_by_kind_and_mod
         .read(|r| spaces::settings(r, &dm_space))
         .expect("dm settings restored");
     assert_eq!(dm_settings.disclosure, "reasoning");
-    assert!(!dm_settings.muted);
+    assert_eq!(
+        dm_settings.participation_mode,
+        steve_types::ParticipationMode::Active
+    );
     let dm_row = h
         .env
         .store()
@@ -850,7 +853,10 @@ async fn rejoining_disconnected_spaces_restores_default_settings_by_kind_and_mod
         .read(|r| spaces::settings(r, &ext_space))
         .expect("external group settings restored");
     assert_eq!(ext_settings.disclosure, "reasoning");
-    assert!(!ext_settings.muted);
+    assert_eq!(
+        ext_settings.participation_mode,
+        steve_types::ParticipationMode::Active
+    );
     let ext_row = h
         .env
         .store()
@@ -875,7 +881,10 @@ async fn rejoining_disconnected_spaces_restores_default_settings_by_kind_and_mod
         .store()
         .read(|r| spaces::settings(r, &bot_grp_space))
         .expect("bot group settings restored");
-    assert!(bot_grp_settings.muted);
+    assert_eq!(
+        bot_grp_settings.participation_mode,
+        steve_types::ParticipationMode::Record
+    );
     assert_eq!(bot_grp_settings.disclosure, "conclusion");
     let bot_grp_row = h
         .env
@@ -906,8 +915,817 @@ async fn rejoining_disconnected_spaces_restores_default_settings_by_kind_and_mod
         .read(|r| spaces::settings(r, &dm_space))
         .expect("bot dm settings restored");
     assert_eq!(bot_dm_settings.disclosure, "reasoning");
-    assert!(
-        !bot_dm_settings.muted,
+    assert_eq!(
+        bot_dm_settings.participation_mode,
+        steve_types::ParticipationMode::Active,
         "rejoining a DM as a bot must not mute it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delayed_or_backfill_messages_after_space_left_keep_space_left() {
+    use steve_channels::SpaceEvent;
+    use steve_store::channel_spaces::{self, registration, rows};
+
+    let h = setup(1000, json!({ "platform": FakeChannel::SYSTEM }));
+    let first =
+        h.ch.on_message(
+            WS,
+            &h.mine,
+            own_copy("退群前消息", T, Some("ev_before_left")),
+        )
+        .await
+        .expect("initial message");
+    let space_id = first.space_id.clone();
+    assert!(
+        h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap()
+    );
+
+    let left =
+        h.ch.on_space_event(
+            WS,
+            &h.mine,
+            SpaceEvent::Left {
+                space_ext_id: "G1".into(),
+                archived: false,
+            },
+        )
+        .await
+        .expect("space left event")
+        .expect("space change");
+    assert_eq!(left.space_id, space_id);
+    assert_eq!(left.status, "left");
+    let row_after_left = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row after left");
+    assert_eq!(row_after_left.status, "left");
+    assert!(
+        !h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap(),
+        "SpaceEvent::Left must stamp space_identities.left_at"
+    );
+
+    // A delayed live message arriving after SpaceEvent::Left must keep both the space `left`
+    // and this connection's `space_identities.left_at` intact, emitting 0 Config Space events.
+    let space_config_events = |evs: Vec<steve_store::BusEvent>| -> usize {
+        evs.into_iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    steve_store::BusEvent::Domain(steve_types::DomainEvent::Channels(
+                        steve_types::ChannelsEvent::Space {
+                            kind: steve_types::SpaceEventKind::Config,
+                            ..
+                        }
+                    ))
+                )
+            })
+            .count()
+    };
+    let _ = h.env.take_events();
+    let delayed =
+        h.ch.on_message(
+            WS,
+            &h.mine,
+            own_copy(
+                "退群前延迟到达的消息",
+                T + 1_000,
+                Some("ev_delayed_after_left"),
+            ),
+        )
+        .await
+        .expect("delayed message after left");
+    assert_eq!(delayed.space_id, space_id);
+    assert_eq!(
+        space_config_events(h.env.take_events()),
+        0,
+        "delayed message on left space must emit 0 Config Space events"
+    );
+    let row_after_delayed = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row after delayed message");
+    assert_eq!(
+        row_after_delayed.status, "left",
+        "delayed message after SpaceEvent::Left must keep space left"
+    );
+    assert!(
+        !h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap(),
+        "delayed message must not clear space_identities.left_at"
+    );
+
+    // A backfill message arriving after SpaceEvent::Left must also keep the space & identity left.
+    let _ = h.env.take_events();
+    let backfilled =
+        h.ch.on_message(
+            WS,
+            &h.mine,
+            own_copy("退群后的回填消息", T + 500, Some("ev_backfill_after_left")).backfill(),
+        )
+        .await
+        .expect("backfill message after left");
+    assert_eq!(backfilled.space_id, space_id);
+    assert_eq!(
+        space_config_events(h.env.take_events()),
+        0,
+        "backfill message on left space must emit 0 Config Space events"
+    );
+    let row_after_backfill = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row after backfill message");
+    assert_eq!(
+        row_after_backfill.status, "left",
+        "backfill message after SpaceEvent::Left must keep space left"
+    );
+    assert!(
+        !h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap(),
+        "backfill message must not clear space_identities.left_at"
+    );
+
+    // Explicit SpaceEvent::Joined reactivates both the space and the connection's identity row.
+    let rejoined =
+        h.ch.on_space_event(
+            WS,
+            &h.mine,
+            SpaceEvent::Joined {
+                space_ext_id: "G1".into(),
+                name: Some("运维群".into()),
+                has_external: Some(false),
+            },
+        )
+        .await
+        .expect("space joined event")
+        .expect("rejoin change");
+    assert_eq!(rejoined.space_id, space_id);
+    assert_eq!(rejoined.status, "active");
+    let row_after_join = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row after rejoin");
+    assert_eq!(row_after_join.status, "active");
+    assert!(
+        h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap(),
+        "explicit SpaceEvent::Joined must clear space_identities.left_at"
+    );
+
+    // Even when `space_identities.left_at` is NULL (e.g. direct `status = "left"` row), a delayed
+    // message on an already-seen connection does not reactivate the space.
+    h.env
+        .store()
+        .write(|w| registration::set_state(w, &space_id, registration::State::Left, T + 2_000))
+        .unwrap();
+    let legacy_delayed =
+        h.ch.on_message(
+            WS,
+            &h.mine,
+            own_copy("旧态退群延迟消息", T + 2_100, Some("ev_legacy_left")),
+        )
+        .await
+        .expect("legacy left delayed message");
+    assert_eq!(legacy_delayed.space_id, space_id);
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| rows::get(r, &space_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        "left",
+        "delayed message on already-seen identity must keep legacy left space left"
+    );
+
+    // Dual-connection case: `h.bot` remains active while `h.mine` leaves; a delayed message on
+    // `h.mine` must NOT restore `h.mine` as an active identity, and explicit `Joined` restores it.
+    let bot_msg = FakeChannel::message("G1", "om_bot_join_g1", "ualice", "机器人加入");
+    let bot_seen =
+        h.ch.on_message(WS, &h.bot, bot_msg)
+            .await
+            .expect("bot sees G1");
+    assert_eq!(bot_seen.space_id, space_id);
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| rows::get(r, &space_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        "active",
+        "a newly-seeing connection must still reactivate a left space"
+    );
+    h.ch.on_space_event(
+        WS,
+        &h.mine,
+        SpaceEvent::Left {
+            space_ext_id: "G1".into(),
+            archived: false,
+        },
+    )
+    .await
+    .expect("mine leaves shared G1");
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| rows::get(r, &space_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        "active",
+        "shared space remains active via h.bot"
+    );
+    h.ch.on_message(
+        WS,
+        &h.mine,
+        own_copy("双连接退群后延迟消息", T + 3_000, Some("ev_dual_delayed")),
+    )
+    .await
+    .expect("dual delayed message");
+    assert!(
+        !h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap(),
+        "delayed message on departed identity in shared space must keep left_at set"
+    );
+    assert!(
+        h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.bot))
+            .unwrap()
+    );
+    h.ch.on_space_event(
+        WS,
+        &h.mine,
+        SpaceEvent::Joined {
+            space_ext_id: "G1".into(),
+            name: Some("运维群".into()),
+            has_external: Some(false),
+        },
+    )
+    .await
+    .expect("mine rejoins shared G1");
+    assert!(
+        h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &space_id, &h.mine))
+            .unwrap(),
+        "explicit Joined in shared space must restore active identity"
+    );
+
+    // If `h.mine` leaves and then the remaining owner (`h.bot`) disconnects leaving `via` empty,
+    // a delayed message on departed `h.mine` must NOT hijack `spaces.connection_id` (`via`).
+    h.ch.on_space_event(
+        WS,
+        &h.mine,
+        SpaceEvent::Left {
+            space_ext_id: "G1".into(),
+            archived: false,
+        },
+    )
+    .await
+    .expect("mine leaves G1 before bot disconnect");
+    seed::spaces::clear_space_connection_id(h.env.store(), &space_id).unwrap();
+    h.env
+        .store()
+        .write(|w| registration::set_state(w, &space_id, registration::State::Left, T + 3_500))
+        .unwrap();
+    let _ = h.env.take_events();
+    h.ch.on_message(
+        WS,
+        &h.mine,
+        own_copy(
+            "断开后延迟消息不应劫持 via",
+            T + 3_600,
+            Some("ev_no_hijack_via"),
+        ),
+    )
+    .await
+    .expect("delayed message after via cleared");
+    let row_no_hijack = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_no_hijack.status, "left");
+    assert!(
+        row_no_hijack.via.is_empty(),
+        "departed identity must not hijack cleared spaces.connection_id, got {:?}",
+        row_no_hijack.via
+    );
+    assert_eq!(
+        space_config_events(h.env.take_events()),
+        0,
+        "delayed message on departed identity with cleared via must emit 0 Config events"
+    );
+
+    // P1 #3: rejoining a `left` group when `space_info` succeeds (`fresh_info == true`) with
+    // `member_count = 0` must still reset stale cached membership counts to 0 (fail-closed).
+    h.fake.space(
+        "G_REJOIN_ZERO",
+        "重入清零群",
+        SpaceKind::Group,
+        false,
+        &[("ualice", "王小丽"), ("ubob", "张伟")],
+    );
+    h.fake.set_space_counts("G_REJOIN_ZERO", 5, Some(1), false);
+    let rj_init =
+        h.ch.on_message(
+            WS,
+            &h.bot,
+            FakeChannel::message("G_REJOIN_ZERO", "om_rj_1", "ualice", "初始"),
+        )
+        .await
+        .expect("init G_REJOIN_ZERO");
+    let rj_id = rj_init.space_id;
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::Left {
+            space_ext_id: "G_REJOIN_ZERO".into(),
+            archived: false,
+        },
+    )
+    .await
+    .expect("bot leaves G_REJOIN_ZERO");
+    // Simulate stale positive count present before rejoin while provider returns member_count = 0.
+    h.env
+        .store()
+        .write(|w| {
+            registration::describe(
+                w,
+                &rj_id,
+                "重入清零群",
+                5,
+                Some(1),
+                false,
+                Some(&h.bot),
+                T + 4_000,
+            )
+        })
+        .unwrap();
+    h.fake.set_space_counts("G_REJOIN_ZERO", 0, None, false);
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::Joined {
+            space_ext_id: "G_REJOIN_ZERO".into(),
+            name: Some("重入清零群".into()),
+            has_external: Some(false),
+        },
+    )
+    .await
+    .expect("bot rejoins G_REJOIN_ZERO");
+    let rj_after = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &rj_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rj_after.status, "active");
+    assert_eq!(
+        rj_after.member_count, 0,
+        "rejoining a left group with fresh member_count=0 must clear stale member_count"
+    );
+    assert_eq!(rj_after.bot_count, None);
+    assert_eq!(rj_after.membership_verified_conn, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archived_unarchived_preserves_left_at_and_blocks_delayed_unarchive_on_left() {
+    use steve_channel_api::{
+        ChannelDriver, EventId, InboundEnvelope, InboundEvent, RemoteSpaceId, SpaceChangeKind,
+        SpaceUpdatedEvent, TimestampMs,
+    };
+    use steve_channels::fake::v2::{CapabilityProfile, FakeChannelDriver};
+    use steve_channels::{SpaceEvent, inbound_v2};
+    use steve_store::channel_spaces::{self, members as member_repo, registration, rows};
+
+    let h = setup(1000, json!({ "platform": FakeChannel::SYSTEM }));
+    let (bot_b, bot_b_acc) = FakeChannel::seed_bot_connection(
+        h.env.store(),
+        &caller(WS, ME),
+        "ubot_b",
+        "测试机器人二号",
+    )
+    .expect("seed bot_b");
+
+    let driver_a = Arc::new(FakeChannelDriver::new(CapabilityProfile::DegradedScope));
+    let hello_a = driver_a.hello().await.unwrap();
+    h.ch.drivers().register(h.bot.clone(), driver_a, hello_a);
+    let bound_a = h.ch.drivers().get(&h.bot).expect("bound a");
+
+    let driver_b = Arc::new(FakeChannelDriver::new(CapabilityProfile::DegradedScope));
+    let hello_b = driver_b.hello().await.unwrap();
+    h.ch.drivers().register(bot_b.clone(), driver_b, hello_b);
+    let bound_b = h.ch.drivers().get(&bot_b).expect("bound b");
+
+    let space_config_events = |evs: Vec<steve_store::BusEvent>| -> usize {
+        evs.into_iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    steve_store::BusEvent::Domain(steve_types::DomainEvent::Channels(
+                        steve_types::ChannelsEvent::Space {
+                            kind: steve_types::SpaceEventKind::Config,
+                            ..
+                        }
+                    ))
+                )
+            })
+            .count()
+    };
+
+    let mut seq = 0i64;
+    let send_unarchived = |bound: std::sync::Arc<steve_channels::drivers::BoundDriver>,
+                           ext_id: &str,
+                           seq: &mut i64| {
+        *seq += 1;
+        let ts = TimestampMs::new(h.ch.now() + *seq);
+        let ev_id = format!("ev_unarch_{}", *seq);
+        let ext_id = ext_id.to_owned();
+        let ch = h.ch.clone();
+        async move {
+            inbound_v2::handle_envelope(
+                &ch,
+                WS,
+                &bound,
+                InboundEnvelope {
+                    event_id: EventId::new(ev_id),
+                    cursor: None,
+                    occurred_at: ts,
+                    time_precision_ms: 1,
+                    received_at: ts,
+                    payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                        space_id: RemoteSpaceId::from(ext_id),
+                        change: SpaceChangeKind::Unarchived,
+                        metadata: None,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        }
+    };
+
+    // Case A: dual-bot `Left -> Archived -> Unarchived` must never resurrect departed `bot_b`
+    // or inflate `own_active_bot_count`.
+    h.fake.space(
+        "G_ARCH",
+        "归档群",
+        SpaceKind::Group,
+        false,
+        &[("ualice", "王小丽")],
+    );
+    let init =
+        h.ch.on_message(
+            WS,
+            &h.bot,
+            FakeChannel::message("G_ARCH", "om_arch_1", "ualice", "hello"),
+        )
+        .await
+        .expect("init G_ARCH");
+    let arch_id = init.space_id;
+    h.env
+        .store()
+        .write(|w| -> steve_store::Result<()> {
+            registration::see(w, WS, &arch_id, &bot_b, Some(FakeChannel::SYSTEM), T)?;
+            member_repo::add(w, WS, &arch_id, &bot_b_acc, "bot", T)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| member_repo::own_active_bot_count(r, WS, &arch_id))
+            .unwrap(),
+        2
+    );
+
+    // `bot_b` leaves first.
+    h.ch.on_space_event(
+        WS,
+        &bot_b,
+        SpaceEvent::Left {
+            space_ext_id: "G_ARCH".into(),
+            archived: false,
+        },
+    )
+    .await
+    .expect("bot_b leaves");
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| member_repo::own_active_bot_count(r, WS, &arch_id))
+            .unwrap(),
+        1
+    );
+
+    // `h.bot` observes chat archival: status becomes `archived`, `h.bot` stays active identity,
+    // `bot_b` stays left.
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::Left {
+            space_ext_id: "G_ARCH".into(),
+            archived: true,
+        },
+    )
+    .await
+    .expect("archive G_ARCH");
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| rows::get(r, &arch_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        "archived"
+    );
+    assert!(
+        h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &arch_id, &h.bot))
+            .unwrap()
+    );
+    assert!(
+        !h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &arch_id, &bot_b))
+            .unwrap()
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| member_repo::own_active_bot_count(r, WS, &arch_id))
+            .unwrap(),
+        1
+    );
+
+    // Departed `bot_b` receiving `Unarchived` must NOT unarchive the space or clear its `left_at`.
+    let _ = h.env.take_events();
+    send_unarchived(bound_b.clone(), "G_ARCH", &mut seq).await;
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| rows::get(r, &arch_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        "archived"
+    );
+    assert!(
+        !h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &arch_id, &bot_b))
+            .unwrap()
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| member_repo::own_active_bot_count(r, WS, &arch_id))
+            .unwrap(),
+        1
+    );
+    assert_eq!(space_config_events(h.env.take_events()), 0);
+
+    // Active `h.bot` receiving `Unarchived` restores `active` while `bot_b` stays departed.
+    send_unarchived(bound_a.clone(), "G_ARCH", &mut seq).await;
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| rows::get(r, &arch_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    assert_eq!(space_config_events(h.env.take_events()), 1);
+    assert!(
+        h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &arch_id, &h.bot))
+            .unwrap()
+    );
+    assert!(
+        !h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &arch_id, &bot_b))
+            .unwrap()
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| member_repo::own_active_bot_count(r, WS, &arch_id))
+            .unwrap(),
+        1
+    );
+
+    // Case B: dual-active `Archived -> Unarchived x2`: both stay active and the 2nd emits 0 events.
+    h.ch.on_space_event(
+        WS,
+        &bot_b,
+        SpaceEvent::Joined {
+            space_ext_id: "G_ARCH".into(),
+            name: Some("归档群".into()),
+            has_external: Some(false),
+        },
+    )
+    .await
+    .expect("bot_b rejoins");
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| member_repo::own_active_bot_count(r, WS, &arch_id))
+            .unwrap(),
+        2
+    );
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::Left {
+            space_ext_id: "G_ARCH".into(),
+            archived: true,
+        },
+    )
+    .await
+    .expect("archive dual-active");
+    let _ = h.env.take_events();
+    send_unarchived(bound_a.clone(), "G_ARCH", &mut seq).await;
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| rows::get(r, &arch_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    assert_eq!(space_config_events(h.env.take_events()), 1);
+    send_unarchived(bound_b.clone(), "G_ARCH", &mut seq).await;
+    assert_eq!(
+        space_config_events(h.env.take_events()),
+        0,
+        "second Unarchived across sibling active connection must emit 0 Config events"
+    );
+    assert!(
+        h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &arch_id, &h.bot))
+            .unwrap()
+    );
+    assert!(
+        h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &arch_id, &bot_b))
+            .unwrap()
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| member_repo::own_active_bot_count(r, WS, &arch_id))
+            .unwrap(),
+        2
+    );
+
+    // Case C: delayed `Unarchived` hitting a `status == "left"` space (both with `left_at` set
+    // and with legacy `left_at IS NULL`) must keep `status == "left"` and emit 0 Config events.
+    h.fake.space(
+        "G_LEFT_UA",
+        "退群解档",
+        SpaceKind::Group,
+        false,
+        &[("ualice", "王小丽")],
+    );
+    let left_id =
+        h.ch.on_message(
+            WS,
+            &h.bot,
+            FakeChannel::message("G_LEFT_UA", "om_lua_1", "ualice", "hi"),
+        )
+        .await
+        .expect("init G_LEFT_UA")
+        .space_id;
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::Left {
+            space_ext_id: "G_LEFT_UA".into(),
+            archived: false,
+        },
+    )
+    .await
+    .expect("bot leaves G_LEFT_UA");
+    let _ = h.env.take_events();
+    send_unarchived(bound_a.clone(), "G_LEFT_UA", &mut seq).await;
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| rows::get(r, &left_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        "left"
+    );
+    assert!(
+        !h.env
+            .store()
+            .read(|r| channel_spaces::is_active_connection(r, &left_id, &h.bot))
+            .unwrap()
+    );
+    assert_eq!(space_config_events(h.env.take_events()), 0);
+
+    // Legacy `status == "left"` with `left_at IS NULL`.
+    h.env
+        .store()
+        .write(|w| -> steve_store::Result<()> {
+            registration::rejoin_identity(w, &left_id, &h.bot)?;
+            registration::set_state(w, &left_id, registration::State::Left, T + 5_000)?;
+            Ok(())
+        })
+        .unwrap();
+    let _ = h.env.take_events();
+    send_unarchived(bound_a, "G_LEFT_UA", &mut seq).await;
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| rows::get(r, &left_id))
+            .unwrap()
+            .unwrap()
+            .status,
+        "left",
+        "delayed Unarchived must never reactivate a left space even when left_at is NULL"
+    );
+    assert_eq!(space_config_events(h.env.take_events()), 0);
+
+    // Non-blocking note: `registration::see` on a departed identity whose connection was deleted
+    // (`personal_user` == None) must preserve existing `owner_user` instead of overwriting NULL.
+    let disc_space =
+        h.ch.on_message(
+            WS,
+            &h.mine,
+            own_copy("保留历史 owner_user", T + 6_000, Some("ev_keep_owner")),
+        )
+        .await
+        .expect("init personal space")
+        .space_id;
+    let old_mine = h.mine.clone();
+    h.conns
+        .disconnect(&caller(WS, ME), &old_mine)
+        .await
+        .expect("disconnect personal");
+    let sighting = h
+        .env
+        .store()
+        .write(|w| {
+            registration::see(
+                w,
+                WS,
+                &disc_space,
+                &old_mine,
+                Some(FakeChannel::SYSTEM),
+                T + 7_000,
+            )
+        })
+        .unwrap();
+    assert_eq!(sighting, registration::Sighting::Left);
+    let ids = inspect::spaces::space_identity_connection_id_ordinal_owner_user_by_space(
+        h.env.store(),
+        &disc_space,
+    )
+    .unwrap();
+    let owner_after = ids
+        .into_iter()
+        .find(|r| r[0].as_str() == Some(old_mine.as_str()))
+        .expect("old_mine identity row")[2]
+        .as_str()
+        .map(str::to_owned);
+    assert_eq!(
+        owner_after.as_deref(),
+        Some(ME),
+        "registration::see on departed deleted connection must preserve historical owner_user"
     );
 }

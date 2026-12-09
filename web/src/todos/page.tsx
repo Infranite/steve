@@ -7,9 +7,10 @@ import { getItems, getItem } from "@/store"
  *   #/todos?view=goals   目标: every goal as a card
  *   #/todos/<id>         a todo's details, or a goal's page */
 import { useEffect, useMemo, useState, type ReactNode } from "react"
-import { BotIcon, CheckIcon, CircleSlashIcon, LinkIcon, TargetIcon, UnlinkIcon, UndoIcon } from "lucide-react"
+import { BotIcon, CheckIcon, CircleSlashIcon, LinkIcon, TargetIcon, UnlinkIcon, UndoIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 import { HubError } from "@/api"
+import { inferredTodoBadgeLabel } from "@/digest/digest-rollup-card"
 import { Button } from "@/components/ui/button"
 import { DateField, TimeField } from "@/components/ui/pickers"
 import { Input } from "@/components/ui/input"
@@ -47,7 +48,7 @@ export function TodosView({ query }: { query?: string }) {
   const tab: Tab = view === "all" || view === "goals" ? view : "today"
   const { todos, gate } = useListState()
   const [autoFocus] = useState(takeQuickAdd)
-  const goals = useMemo(() => (todos ?? []).filter((x) => x.kind === "goal"), [todos])
+  const goals = useMemo(() => (todos ?? []).filter((x) => x.kind === "goal" && x.assignee !== "steve"), [todos])
   const open = goals.filter((g) => g.state === "open")
   const gs = todos ? groups(todos, tab === "all" ? "all" : "today", now) : []
   const goalColumn = (
@@ -90,7 +91,7 @@ function TodoGroup({ b, xs, now, recent }: { b: Bucket; xs: Todo[]; now: number;
 
 function GoalsTab({ todos, now }: { todos: Todo[]; now: number }) {
   const t = useT()
-  const goals = todos.filter((x) => x.kind === "goal"), open = goals.filter((g) => g.state === "open"), closed = goals.filter((g) => g.state !== "open")
+  const goals = todos.filter((x) => x.kind === "goal" && x.assignee !== "steve"), open = goals.filter((g) => g.state === "open"), closed = goals.filter((g) => g.state !== "open")
   return (
     <div className="flex flex-col gap-8">
       <QuickAdd goals={goals} kind="goal" />
@@ -138,7 +139,7 @@ function Line({ label, children, k }: { label: string; children: ReactNode; k: s
 
 function TodoDetail({ x }: { x: Todo }) {
   const t = useT(), now = useMinute(), due = useDueText(), s = useTodos()
-  const goals = (s.todos ?? []).filter((g) => g.kind === "goal" && (g.state === "open" || g.id === x.parent?.id))
+  const goals = (s.todos ?? []).filter((g) => g.kind === "goal" && g.assignee !== "steve" && (g.state === "open" || g.id === x.parent?.id))
   const save = (p: Parameters<typeof todosApi.patch>[1], done = t("common:state.saved")) => change(todosApi.patch(x.id, p), done)
   const time = x.due != null ? new Date(x.due) : null, day = x.due_date ?? (time ? dayOf(time) : null)
   const hm = time ? `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}` : null
@@ -156,6 +157,9 @@ function TodoDetail({ x }: { x: Todo }) {
         <Button size="sm" onClick={() => void complete(x, true)} data-detail-done><CheckIcon />{t("todos:action.done")}</Button>
         <Button size="sm" variant="outline" disabled={handing(x)} onClick={() => void handToBot(x)} data-detail-hand><BotIcon />{t("todos:action.hand")}</Button>
         <SnoozeMenu x={x} now={now} />
+        {x.source === "steve" && (
+          <Button size="sm" variant="ghost" className="text-muted-foreground hover:text-destructive" onClick={() => void drop(x)} data-todo-remove={x.id}><XIcon />{t("todos:action.removeInferred")}</Button>
+        )}
       </> : x.state === "handed" ? <Button size="sm" variant="outline" onClick={() => go("#/items/" + x.item_id)}><BotIcon />{t("todos:action.openItem")}</Button>
         : <Button size="sm" variant="outline" onClick={() => void complete(x, false)} data-detail-reopen><UndoIcon />{t("todos:action.reopen")}</Button>}>
       <div className="flex flex-col gap-8" data-todo-detail={x.id}>
@@ -185,9 +189,9 @@ function TodoDetail({ x }: { x: Todo }) {
         </Card>
         <Section label={t("todos:field.origin")}>
           <Panel>
-            <Row title={x.source === "you" ? t("todos:origin.you") : x.source === "steve" ? t("todos:origin.steve") : t("todos:origin.agent")} sub={t("todos:detail.created", { when: due({ due: x.created, due_date: null }, now) })} />
+            <Row title={x.source === "you" ? t("todos:origin.you") : inferredTodoBadgeLabel(t, x.inferred_kind, x.source)} sub={t("todos:detail.created", { when: due({ due: x.created, due_date: null }, now) })} />
             {x.matter && <Row title={x.matter.title ?? t("todos:row.matter")} sub={t("todos:detail.matter")} />}
-            {x.sources.map((s) => <Row key={s.conv + s.message} title={s.name ?? s.conv} sub={s.excerpt ?? undefined} onClick={s.href ? () => { location.hash = s.href! } : undefined} />)}
+            {x.sources.map((s) => <Row key={s.conv + s.message} title={s.name ?? s.conv} sub={s.excerpt ?? undefined} onClick={s.href ? () => go(s.href!) : undefined} />)}
           </Panel>
         </Section>
       </div>

@@ -15,9 +15,11 @@ pub use items::{
 };
 
 mod cube;
+#[cfg(test)]
+pub(crate) use cube::is_pending_query;
 pub use cube::{
-    DailyFilter, DailyKey, DailyRows, GatewayCalls, Measures, Setting, StatRebuilds, StatsSettings,
-    TurnFact, TurnFacts, UsageFact, UsageFacts,
+    DailyFilter, DailyKey, DailyRows, GatewayCalls, Measures, STATS_TIMEZONE_KEY, Setting,
+    StatRebuilds, StatsSettings, TurnFact, TurnFacts, UsageFact, UsageFacts,
 };
 
 mod coverage;

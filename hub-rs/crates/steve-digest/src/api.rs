@@ -40,8 +40,7 @@ pub fn routes() -> Router<Modules> {
 }
 
 fn owner(m: &Modules, who: &Caller) -> ApiResult<()> {
-    let role = m.store.read(|r| r.members().role(&who.ws, &who.me))?;
-    if role.as_deref() != Some("owner") {
+    if !m.store.read(|r| r.members().is_owner(&who.ws, &who.me))? {
         return Err(ApiError::Forbidden(steve_i18n::t!("digest.owner_only")));
     }
     Ok(())
@@ -175,6 +174,7 @@ struct List {
     packet: Option<String>,
     limit: Option<usize>,
     kind: Option<String>,
+    assignee: Option<String>,
     parent: Option<String>,
 }
 impl List {
@@ -408,11 +408,13 @@ async fn todos(
         let f = todo::Filter {
             states: p.state.clone().into_iter().collect(),
             kind: p.kind.clone(),
+            assignee: p.assignee.clone(),
             parent: p.parent.clone(),
             limit: p.limit(),
         };
+        let now = m.clock.now();
         Ok(Json(
-            json!({"todos": m.store.read(|c| todo::list_by(c, &who.ws, &who.me, &f))?}),
+            json!({"todos": m.store.read(|c| todo::list_by_at(c, &who.ws, &who.me, &f, now))?}),
         ))
     })
     .await
@@ -437,9 +439,10 @@ async fn read_todo(
 ) -> ApiResult<Json<Value>> {
     m.blocking(move |m| {
         member(m, &who)?;
+        let now = m.clock.now();
         m.store
             .read::<_, steve_store::StoreError>(|c| {
-                let Some(mut t) = todo::get_own(c, &who.ws, &who.me, &id)? else {
+                let Some(mut t) = todo::get_own_at(c, &who.ws, &who.me, &id, now)? else {
                     return Ok(None);
                 };
                 if t["kind"] == "goal" {
@@ -448,9 +451,12 @@ async fn read_todo(
                         limit: 500,
                         ..Default::default()
                     };
-                    t["children"] = json!(todo::list_by(c, &who.ws, &who.me, &f)?);
+                    t["children"] = json!(todo::list_by_at(c, &who.ws, &who.me, &f, now)?);
                     // items belong to the workspace and every member reads them: the ids are enough
                     t["items"] = json!(todo::linked_items(c, &who.ws, &id)?);
+                    if t["assignee"] == "steve" {
+                        t["goal_log"] = json!(crate::goals::goal_log(c, &who.ws, &id)?);
+                    }
                 }
                 Ok(Some(Json(t)))
             })?
@@ -478,6 +484,9 @@ struct TodoBody {
     refs: Vec<(ConvRef, String)>,
     #[serde(default)]
     parties: Vec<String>,
+    assignee: Option<steve_types::TodoAssignee>,
+    #[serde(default)]
+    waits: Vec<steve_types::StepWait>,
 }
 async fn new_todo(
     State(m): State<Modules>,
@@ -508,6 +517,8 @@ async fn new_todo(
                     writer: &who.me,
                     refs: b.refs,
                     parties: b.parties,
+                    assignee: b.assignee.unwrap_or_default(),
+                    waits: b.waits,
                     ..Default::default()
                 },
                 now,
@@ -565,6 +576,7 @@ async fn edit_todo(
 struct TodoState {
     state: String,
     item: Option<String>,
+    reason: Option<steve_types::TodoDropReason>,
 }
 async fn todo_state(
     State(m): State<Modules>,
@@ -577,6 +589,9 @@ async fn todo_state(
         if !todo::STATES.contains(&b.state.as_str()) || (b.state == "handed") != b.item.is_some() {
             return Err(ApiError::invalid("state"));
         }
+        if b.reason.is_some() && b.state != "dropped" {
+            return Err(ApiError::invalid("reason"));
+        }
         let now = m.clock.now();
         let (change, next) = m.store.write(|tx| {
             own_todo(tx, &who, &id)?;
@@ -588,12 +603,37 @@ async fn todo_state(
                 &id,
                 &b.state,
                 b.item.as_deref(),
+                b.reason,
+                "you",
                 now,
             )
         })?;
         Ok(Json(json!({"ok": true, "change": change, "next": next})))
     })
     .await
+}
+
+fn todo_inferred_source_kind(todo: &Value) -> &'static str {
+    let first = todo
+        .get("sources")
+        .and_then(|s| s.as_array())
+        .and_then(|arr| arr.first());
+    let conv = first
+        .and_then(|s| s.get("conv"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if conv.starts_with("space:") {
+        "chat"
+    } else if conv.starts_with("mail_thread:") || conv.starts_with("mail:") {
+        "mail"
+    } else if !todo["block_event"].is_null()
+        || conv.starts_with("calendar:")
+        || conv.starts_with("cal:")
+    {
+        "calendar"
+    } else {
+        "other"
+    }
 }
 
 /// Sets a todo's state (a recurring one done makes the next) and records the undoable change:
@@ -607,16 +647,70 @@ pub(crate) fn set_todo_state(
     id: &str,
     state: &str,
     item: Option<&str>,
+    reason: Option<steve_types::TodoDropReason>,
+    closed_by: &'static str,
     now: i64,
 ) -> ApiResult<(String, Option<String>)> {
     let t = todo::get(tx, ws, id)?
         .ok_or_else(|| ApiError::not_found(steve_i18n::t!("digest.noun.todo")))?;
-    let next = todo::complete(tx, ws, id, state, item, now).map_err(todo_error)?;
+    if reason == Some(steve_types::TodoDropReason::NotMine)
+        && t.get("source").and_then(|v| v.as_str()) != Some("steve")
+    {
+        return Err(ApiError::invalid("reason"));
+    }
+    let prev_state = t["state"].as_str().unwrap_or("");
+    let next = todo::complete_by(tx, ws, id, state, item, writer, now).map_err(todo_error)?;
+    if matches!(state, "done" | "dropped") {
+        let _ = steve_store::auto_outputs::mark_acted_for_target(tx, ws, "todo", id, now)?;
+    }
+    if t["state"] == "open" && state == "dropped" && t["source"] == "steve" {
+        let source_kind = t["inferred_kind"].as_str().unwrap_or("steve").to_owned();
+        metrics::counter!(
+            "steve_todo_inferred_removed_total",
+            "source_kind" => source_kind,
+        )
+        .increment(1);
+    }
     let next_updated = match &next {
         Some(n) => todo::fields(tx, ws, n)?.map(|x| x.2),
         None => None,
     };
-    let change = tx.digest_changes().record(NewChange { ws, run, writer, op: "todo_state", target: id, packet: None, before: &json!({"state": t["state"], "item": t["item_id"]}), after: &json!({"todo": id, "state": state, "item": item, "next": next, "next_updated": next_updated}), now })?;
+    let mut after = json!({
+        "todo": id,
+        "state": state,
+        "item": item,
+        "next": next,
+        "next_updated": next_updated,
+    });
+    if let Some(reason) = reason {
+        after["reason"] = json!(reason.as_str());
+    }
+    let change = tx.digest_changes().record(NewChange {
+        ws,
+        run,
+        writer,
+        op: "todo_state",
+        target: id,
+        packet: None,
+        before: &json!({"state": t["state"], "item": t["item_id"]}),
+        after: &after,
+        now,
+    })?;
+    if prev_state != state && matches!(state, "done" | "dropped") {
+        let state_label = if state == "done" { "done" } else { "dropped" };
+        metrics::counter!("steve_todo_closed_total", "by" => closed_by, "state" => state_label)
+            .increment(1);
+        if state == "dropped"
+            && reason == Some(steve_types::TodoDropReason::NotMine)
+            && t["source"].as_str() == Some("steve")
+        {
+            metrics::counter!(
+                "steve_todo_inferred_removed_total",
+                "source_kind" => todo_inferred_source_kind(&t)
+            )
+            .increment(1);
+        }
+    }
     Ok((change, next))
 }
 

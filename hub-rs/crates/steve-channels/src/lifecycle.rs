@@ -697,8 +697,9 @@ async fn supervise(inner: Arc<Inner>, id: String, mut rx: watch::Receiver<Option
                     Some(_) if superseded(&inner, &id, &c) => {
                         // the connection changed under the run (a credential replaced and the old
                         // one destroyed) before its event got here: not the connection's failure.
-                        // Follow what it is now.
+                        // Clear verified membership + in-flight member syncs before evaluating the replacement.
                         tracing::info!(conn = id, "connection runtime: run of a changed connection ended");
+                        clear_verified_for_conn(&inner, &id);
                         ConnectionRuntime { inner: inner.clone() }.evaluate(&id);
                     }
                     Some(h) => {

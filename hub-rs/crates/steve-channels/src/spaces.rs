@@ -20,17 +20,25 @@ use crate::channel::SpaceKind;
 
 /// `subject_type` of space rule-suggestion decisions (`space_decisions`).
 pub const SUBJECT_SPACE: &str = "space";
-/// Newly discovered bot groups default to silent record (`muted = true`) instead of pushing a
-/// 4-choice ask card into Inbox (#213). Users can change the rule with one click on the space page.
-pub const NEW_GROUP_DEFAULT_MUTED: bool = true;
+/// Newly discovered bot groups default to silent record (`participation_mode = record`)
+/// instead of pushing a 4-choice ask card into Inbox (#213). Users can change the rule with one
+/// click on the space page.
+pub const NEW_GROUP_DEFAULT_RECORD: bool = true;
 
-/// Whether a newly discovered space defaults to silent record (`muted = true`).
-pub fn default_new_space_muted(mode: Mode, kind: SpaceKind) -> bool {
-    NEW_GROUP_DEFAULT_MUTED && mode == Mode::Bot && kind.is_group()
+/// Capability code required for receiving channel messages (`connections.caps`).
+pub const RECEIVE_CAP: &str = "msg.receive";
+
+/// Default [`ParticipationMode`] for a newly discovered space.
+pub fn default_new_space_participation_mode(mode: Mode, kind: SpaceKind) -> ParticipationMode {
+    if NEW_GROUP_DEFAULT_RECORD && mode == Mode::Bot && kind.is_group() {
+        ParticipationMode::Record
+    } else {
+        ParticipationMode::Active
+    }
 }
 
 /// Your attention to a space (migration 019 `space_prefs.attention`): whether
-/// its messages may disturb you. Independent of Steve's role there (静默 = `muted` = role 只记录).
+/// its messages may disturb you. Independent of Steve's participation mode (`只记录` / `不处理`).
 /// Ordered from closest to farthest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -70,113 +78,7 @@ impl Attention {
     }
 }
 
-/// Whether Steve replies for you in a space where your own account speaks (migration 096
-/// `space_prefs.reply_as_you`). Checked in code before any model reads the message
-/// ([`crate::inbound`]); it changes nothing where a bot speaks. Precedence: 屏蔽 > your `/bot` >
-/// 不提醒 > this > 只记录 (`muted`) > the rules. A starred contact's message to you is still told to
-/// you under `record` (not under `off`, 不提醒 or 屏蔽; [`crate::starred`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReplyAsYou {
-    /// 起草: the rules decide; what is said as you waits for your approval (as before 096).
-    #[default]
-    Draft,
-    /// 只记录: nothing is drafted, asked or answered for you here, and no rule or flow runs on someone
-    /// else's message; a reply in an item's thread still reaches that item (and its agent reads it).
-    /// Drafts and cards still open here close when it is set; what is left only goes out if you
-    /// approved it yourself.
-    Record,
-    /// 不处理: Steve leaves the space alone on your account. Messages are stored (history, and
-    /// whether you are there, still see them); no rule, flow, item or card acts on them. Your `/bot`
-    /// still works. Open drafts and cards close as for `Record`.
-    Off,
-}
-
-impl ReplyAsYou {
-    pub const ALL: [ReplyAsYou; 3] = [Self::Draft, Self::Record, Self::Off];
-
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::Draft => "draft",
-            Self::Record => "record",
-            Self::Off => "off",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.code() == s)
-    }
-
-    /// The level as the page names it.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Draft => "替你起草",
-            Self::Record => "只记录",
-            Self::Off => "不处理",
-        }
-    }
-}
-
-/// Writes whether Steve replies for you in a space (no revision: the callers write theirs).
-pub fn write_reply_as_you(
-    w: &mut W<'_>,
-    ws: &str,
-    space: &str,
-    v: ReplyAsYou,
-    now: i64,
-) -> ChannelResult<()> {
-    Ok(prefs::set(
-        w,
-        ws,
-        space,
-        Preference::ReplyAsYou(v.code()),
-        now,
-    )?)
-}
-
-/// Whether Steve replies for you in a space (`draft` when nothing was set). Other modules read it
-/// only here.
-pub fn reply_as_you(r: &mut impl steve_store::Read, space: &str) -> ChannelResult<ReplyAsYou> {
-    let choice = prefs::reply_as_you(r, space)?;
-    Ok(choice
-        .as_deref()
-        .and_then(ReplyAsYou::parse)
-        .unwrap_or_default())
-}
-
-/// What a bot's message in a space becomes on your own account (migration 097
-/// `space_prefs.bot_notices`). A bot is never answered there (`collab` aside); this only says
-/// whether its notice reaches you as a proposed item ([`crate::decide::bot_notice`]). Decided by the
-/// message's structure and this setting, never by its words.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BotNotices {
-    /// In a private chat with the bot, a notice that carries an action link (a card button or a
-    /// clickable block that opens a page) becomes a proposed item; anything else is recorded.
-    #[default]
-    Auto,
-    /// Every message the bot sends here becomes a proposed item (your allowlist of bots whose
-    /// notices are work).
-    Item,
-    /// Recorded only.
-    Record,
-}
-
-impl BotNotices {
-    pub const ALL: [BotNotices; 3] = [Self::Auto, Self::Item, Self::Record];
-
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Item => "item",
-            Self::Record => "record",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.code() == s)
-    }
-}
+pub use steve_types::{BotNotices, ItemIntakeMode, ParticipationMode};
 
 /// Writes what a bot's message in a space becomes (no revision: the callers write theirs).
 pub fn write_bot_notices(
@@ -214,23 +116,9 @@ pub fn speaks_as_you(
     Ok(mode == Mode::Own)
 }
 
-/// [`reply_as_you`] where it applies: your own account speaks in the space ([`speaks_as_you`]);
-/// `draft` anywhere else.
-pub fn reply_as_you_here(
-    r: &mut impl steve_store::Read,
-    ws: &str,
-    space: &str,
-    conn: &str,
-) -> ChannelResult<ReplyAsYou> {
-    let v = reply_as_you(r, space)?;
-    if v == ReplyAsYou::Draft || speaks_as_you(r, ws, space, Some(conn))? {
-        return Ok(v);
-    }
-    Ok(ReplyAsYou::Draft)
-}
-
 /// Steve's role in a space, derived: what the voice identity's effective
-/// rules do, `record` when muted (静默), `observe` for an identity that is not the voice.
+/// rules do, `record` when participation is `record` or `off`, `observe` for an identity that is
+/// not the voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -592,19 +480,22 @@ pub struct NewSpace<'a> {
     pub bot_count: Option<i64>,
     pub membership_verified_conn: Option<&'a str>,
     pub has_external: bool,
-    pub muted: bool,
+    pub participation_mode: ParticipationMode,
     pub now: i64,
     /// The platform of the connection's chats (`Channels::chat_platform`).
     pub platform: Option<&'a str>,
 }
 
 /// Finds or creates the space and ensures its `space_settings` row exists (`configured=0`,
-/// `muted=n.muted`). Rejoining an abandoned historical space (whose settings were deleted and
-/// `spaces.connection_id` cleared when its prior connection disconnected) backfills
-/// `spaces.connection_id` when NULL, restores default settings, resets stale non-DM membership
-/// counts to unknown (fail-closed), and reactivates `left` spaces so inbound messages, outbound
-/// routing, and space views continue without losing history. Returns the current row and whether
-/// a new space row was created now.
+/// `participation_mode=n.participation_mode`). Rejoining an abandoned historical space (whose
+/// settings were deleted and `spaces.connection_id` cleared when its prior connection disconnected)
+/// backfills `spaces.connection_id` when NULL, restores default settings, resets stale non-DM
+/// membership counts to unknown (fail-closed), and reactivates `left` spaces only when an
+/// un-departed connection newly sees the space, re-attaches `spaces.connection_id`, or restores
+/// missing `space_settings` (`!identity_left && (newly_seen || attached || restored)`) — so
+/// delayed or backfilled messages after `SpaceEvent::Left` keep both `space_identities.left_at`
+/// and `spaces.status = "left"` intact while disconnect/reinstall recovery continues without
+/// losing history. Returns the current row and whether a new space row was created now.
 pub fn locate_or_create(
     w: &mut steve_store::W<'_>,
     n: &NewSpace,
@@ -628,8 +519,15 @@ fn locate_or_create_inner(
     emit_existing_event: bool,
 ) -> ChannelResult<(SpaceRow, bool)> {
     if let Some(s) = find_as(w, n.ws, n.connection_id, n.external_id, n.platform)? {
-        let saw = registration::see(w, n.ws, &s.id, n.connection_id, n.platform, n.now)?;
-        let attached = s.via.is_empty()
+        let sighting = registration::see(w, n.ws, &s.id, n.connection_id, n.platform, n.now)?;
+        let newly_seen = sighting == registration::Sighting::Inserted;
+        let identity_changed = matches!(
+            sighting,
+            registration::Sighting::Inserted | registration::Sighting::MetadataUpdated
+        );
+        let identity_left = sighting == registration::Sighting::Left;
+        let attached = !identity_left
+            && s.via.is_empty()
             && registration::restore_connection(
                 w,
                 n.ws,
@@ -639,16 +537,22 @@ fn locate_or_create_inner(
                 n.now,
             )?;
         let kind = SpaceKind::parse(&s.kind).unwrap_or(n.kind);
-        let muted = n.muted && kind.is_group();
+        let participation_mode = if kind.is_group() {
+            n.participation_mode
+        } else {
+            ParticipationMode::Active
+        };
         let restored = registration::ensure_settings(
             w,
             n.ws,
             &s.id,
             default_disclosure(kind, s.has_external || n.has_external),
-            muted,
+            participation_mode,
             n.now,
         )?;
-        let reactivated = s.status == "left"
+        let reactivated = !identity_left
+            && (newly_seen || attached || restored)
+            && s.status == "left"
             && registration::set_state(w, &s.id, registration::State::Active, n.now)?;
         // Rejoining an abandoned or left non-DM space invalidates pre-disconnect membership counts
         // until the active adapter refreshes them (fail-closed).
@@ -656,16 +560,19 @@ fn locate_or_create_inner(
         if reset_counts {
             registration::reset_membership(w, &s.id, n.now)?;
         }
-        if restored && muted {
+        if restored && participation_mode != ParticipationMode::Active {
             metrics::counter!("steve_channel_new_group_silent_total").increment(1);
         }
-        if emit_existing_event && (saw || attached || restored || reactivated || reset_counts) {
+        if emit_existing_event
+            && (identity_changed || attached || restored || reactivated || reset_counts)
+        {
             w.emit(steve_types::ChannelsEvent::Space {
                 ws: n.ws.into(),
                 id: s.id.clone().into(),
+                kind: steve_types::SpaceEventKind::Config,
             });
         }
-        let space = if saw || attached || reactivated || reset_counts {
+        let space = if identity_changed || attached || reactivated || reset_counts {
             steve_store::channel_spaces::rows::get(w, &s.id)?
                 .ok_or_else(|| ApiError::not_found("空间"))?
         } else {
@@ -687,12 +594,12 @@ fn locate_or_create_inner(
             membership_verified_conn: n.membership_verified_conn,
             has_external: n.has_external,
             disclosure: default_disclosure(n.kind, n.has_external),
-            muted: n.muted,
+            participation_mode: n.participation_mode,
             platform: n.platform,
             now: n.now,
         },
     )?;
-    if created && n.muted {
+    if created && n.participation_mode != ParticipationMode::Active {
         metrics::counter!("steve_channel_new_group_silent_total").increment(1);
     }
     let space = find_as(w, n.ws, n.connection_id, n.external_id, n.platform)?
@@ -711,18 +618,18 @@ pub struct SpaceSettings {
     /// `None` = follow the account.
     pub rules: Option<Value>,
     pub flow_id: Option<String>,
-    pub muted: bool,
+    pub participation_mode: ParticipationMode,
+    pub item_intake: ItemIntakeMode,
+    pub item_intake_set_by: Option<String>,
     pub collab: bool,
     pub memory_scope: String,
     pub disclosure: String,
     pub item_defaults: Value,
     pub configured: bool,
     pub revision: i64,
-    /// Your attention (019), independent of `muted` (Steve's role 只记录).
+    /// Your attention (019), independent of `participation_mode`.
     pub attention: Attention,
-    /// Whether Steve replies for you here on your own account (096).
-    pub reply_as_you: ReplyAsYou,
-    /// What a bot's message here becomes on your own account (097).
+    /// What a bot's message here becomes on your own account (`auto|item`).
     pub bot_notices: BotNotices,
     /// Per-space override of the `[AI]` prefix preference (`None` = follow account setting; 140).
     pub ai_mark: Option<bool>,
@@ -753,7 +660,9 @@ pub fn settings(r: &mut impl steve_store::Read, space: &str) -> ChannelResult<Sp
         duty: row.duty,
         rules: row.rules,
         flow_id: row.flow_id,
-        muted: row.muted,
+        participation_mode: row.participation_mode,
+        item_intake: row.item_intake,
+        item_intake_set_by: row.item_intake_set_by,
         collab: row.collab,
         memory_scope: row.memory_scope,
         disclosure: row.disclosure,
@@ -765,11 +674,6 @@ pub fn settings(r: &mut impl steve_store::Read, space: &str) -> ChannelResult<Sp
             .as_deref()
             .and_then(Attention::parse)
             .unwrap_or(Attention::Realtime),
-        reply_as_you: row
-            .reply_as_you
-            .as_deref()
-            .and_then(ReplyAsYou::parse)
-            .unwrap_or_default(),
         bot_notices: row
             .bot_notices
             .as_deref()
@@ -790,7 +694,9 @@ pub fn settings_or_defaults(
             duty: String::new(),
             rules: None,
             flow_id: None,
-            muted: false,
+            participation_mode: ParticipationMode::Active,
+            item_intake: ItemIntakeMode::Propose,
+            item_intake_set_by: None,
             collab: false,
             memory_scope: "space".into(),
             disclosure: default_disclosure(
@@ -802,7 +708,6 @@ pub fn settings_or_defaults(
             configured: true,
             revision: 0,
             attention: Attention::Realtime,
-            reply_as_you: ReplyAsYou::Draft,
             bot_notices: BotNotices::Auto,
             ai_mark: None,
         }),
@@ -834,7 +739,9 @@ pub struct SpaceOut {
     pub rules: Option<Value>,
     pub effective_rules: Value,
     pub flow_id: Option<String>,
-    pub muted: bool,
+    pub participation_mode: ParticipationMode,
+    pub item_intake: ItemIntakeMode,
+    pub item_intake_set_by: Option<String>,
     pub collab: bool,
     pub memory_scope: String,
     pub disclosure: String,
@@ -845,15 +752,13 @@ pub struct SpaceOut {
     pub last_message: Option<i64>,
     /// Your attention: `realtime|quiet|blocked` (实时 / 不提醒 / 屏蔽).
     pub attention: Attention,
-    /// Whether Steve replies for you here on your own account: `draft|record|off`.
-    pub reply_as_you: ReplyAsYou,
-    /// What a bot's message here becomes on your own account: `auto|item|record`.
+    /// What a bot's message here becomes on your own account: `auto|item`.
     pub bot_notices: BotNotices,
     /// Per-space `[AI]` mark override (`null` = follow account setting).
     pub ai_mark: Option<bool>,
     /// Effective `[AI]` mark for replies sent from this space.
     pub effective_ai_mark: bool,
-    /// Steve's role here (derived from the voice's rules and `muted`).
+    /// Steve's role here (derived from the voice's rules and `participation_mode`).
     pub role: Role,
     /// The identity that speaks for Steve here, `null` when none sees it any more.
     pub voice: Option<VoiceOut>,
@@ -911,61 +816,25 @@ fn acts(rules: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Steve's role from the voice's effective rules (`muted`, 不提醒 and 屏蔽 = 只记录; on your own
-/// account also `reply_as_you` other than `draft`).
+/// Steve's role from the voice's effective rules (`participation_mode` `record`/`off`, 不提醒 and
+/// 屏蔽 = 只记录).
 pub fn role_of(set: &SpaceSettings, rules: &Value, voice: Option<Mode>) -> Role {
     let acts = acts(rules);
     let has = |a: &str| acts.iter().any(|x| x == a);
     match voice {
         None => Role::Observe,
-        // 只记录, and under 不提醒 / 屏蔽 the rules do not apply either
-        Some(_) if set.muted || set.attention >= Attention::Quiet => Role::Record,
-        Some(Mode::Own) if set.reply_as_you != ReplyAsYou::Draft => Role::Record,
+        // 只记录 / 不处理, and under 不提醒 / 屏蔽 the rules do not apply either
+        Some(_)
+            if set.participation_mode != ParticipationMode::Active
+                || set.attention >= Attention::Quiet =>
+        {
+            Role::Record
+        }
         Some(Mode::Bot) if has("reply") => Role::Answer,
         Some(_) if has("reply") || has("draft") || has("create_item") || has("handoff") => {
             Role::Draft
         }
         Some(_) => Role::Record,
-    }
-}
-
-/// What [`SpaceOut::conflicts`] says about `reply_as_you` (`key` `reply_as_you`, and `rules` for
-/// the rules it stops): it applies only where your own account speaks, and 不提醒 / 屏蔽 already
-/// stop everything it would.
-pub fn reply_as_you_conflicts(set: &SpaceSettings, voice: Option<Mode>) -> Vec<Conflict> {
-    let c = |key, level, text: &str| Conflict {
-        key,
-        level,
-        text: text.into(),
-    };
-    match (set.reply_as_you, voice) {
-        (ReplyAsYou::Draft, _) => vec![],
-        (_, Some(Mode::Bot) | None) => vec![c(
-            "reply_as_you",
-            "conflict",
-            "这里不是你本人的账号在发言：“替你回复”的设置不生效",
-        )],
-        (_, Some(Mode::Own)) if set.attention >= Attention::Quiet => vec![c(
-            "reply_as_you",
-            "info",
-            "已设为不提醒或屏蔽：这里本来就不替你起草",
-        )],
-        (ReplyAsYou::Record, Some(Mode::Own)) => vec![
-            c(
-                "rules",
-                "conflict",
-                "只记录：这里不替你起草、回复或转给你，响应规则不生效；事项话题里的回复仍送到事项",
-            ),
-            c("flow", "conflict", "只记录：别人在这里的消息不会触发流程"),
-        ],
-        (ReplyAsYou::Off, Some(Mode::Own)) => vec![
-            c(
-                "rules",
-                "conflict",
-                "不处理：这里的消息只保存，响应规则不生效",
-            ),
-            c("flow", "conflict", "不处理：这里的消息不会触发流程"),
-        ],
     }
 }
 
@@ -984,15 +853,39 @@ pub fn conflicts(
         .iter()
         .any(|a| matches!(a.as_str(), "reply" | "draft" | "create_item"));
     match set.attention {
-        Attention::Realtime => {
-            if set.muted && set.flow_id.is_none() && speaking {
+        Attention::Realtime => match set.participation_mode {
+            ParticipationMode::Active => {}
+            ParticipationMode::Record => {
+                if speaking {
+                    out.push(c(
+                        "rules",
+                        "conflict",
+                        "只记录：回复、起草、建事项和机器人通知提案暂不生效；你的账号里星标联系人仍进待处理，事项话题里的回复仍送到事项".into(),
+                    ));
+                }
+                if set.flow_id.is_some() {
+                    out.push(c(
+                        "flow",
+                        "conflict",
+                        "只记录：这里的消息不会触发流程".into(),
+                    ));
+                }
+            }
+            ParticipationMode::Off => {
                 out.push(c(
                     "rules",
                     "conflict",
-                    "只记录：回复、起草和建事项的规则暂不生效；转给你的仍进待处理".into(),
+                    "不处理：这里的消息只保存，响应规则不生效".into(),
                 ));
+                if set.flow_id.is_some() {
+                    out.push(c(
+                        "flow",
+                        "conflict",
+                        "不处理：这里的消息不会触发流程".into(),
+                    ));
+                }
             }
-        }
+        },
         Attention::Quiet => {
             out.push(c(
                 "rules",
@@ -1037,11 +930,12 @@ pub fn conflicts(
                     "info",
                     format!("{word} 在这里仍然生效：它是你的明确指令"),
                 )),
-                Attention::Realtime if set.muted => out.push(c(
-                    "trigger",
-                    "info",
-                    format!("{word} 在这里仍然生效：它是你的明确指令"),
-                )),
+                Attention::Realtime if set.participation_mode != ParticipationMode::Active => out
+                    .push(c(
+                        "trigger",
+                        "info",
+                        format!("{word} 在这里仍然生效：它是你的明确指令"),
+                    )),
                 Attention::Realtime => {}
             }
         }
@@ -1280,7 +1174,6 @@ pub fn out(r: &mut impl steve_store::Read, s: &SpaceRow) -> ChannelResult<SpaceO
             text: "没有“以你本人身份发送”的授权：这里不替你起草或回复，只记录".into(),
         });
     }
-    conflicts.extend(reply_as_you_conflicts(&set, voice.as_ref().map(|v| v.mode)));
     let teams = steve_store::Teams(r).parties_in_space(&s.workspace_id, &s.id)?;
     let kind = SpaceKind::parse(&s.kind);
     let (counterpart, self_chat) = if kind == Some(SpaceKind::Dm) {
@@ -1323,7 +1216,9 @@ pub fn out(r: &mut impl steve_store::Read, s: &SpaceRow) -> ChannelResult<SpaceO
         effective_rules: set.rules.clone().unwrap_or(account_rules),
         rules: set.rules,
         flow_id: set.flow_id,
-        muted: set.muted,
+        participation_mode: set.participation_mode,
+        item_intake: set.item_intake,
+        item_intake_set_by: set.item_intake_set_by,
         collab: set.collab,
         memory_scope: set.memory_scope,
         disclosure: set.disclosure,
@@ -1333,7 +1228,6 @@ pub fn out(r: &mut impl steve_store::Read, s: &SpaceRow) -> ChannelResult<SpaceO
         revision: set.revision,
         last_message: s.last_message,
         attention: set.attention,
-        reply_as_you: set.reply_as_you,
         bot_notices: set.bot_notices,
         ai_mark: set.ai_mark,
         effective_ai_mark,
@@ -1362,12 +1256,13 @@ pub struct SpacePatch {
     /// Absent = unchanged; `null` = follow the account; a list = this space's own rules.
     #[serde(default, deserialize_with = "some_nullable_value")]
     pub rules: Option<Option<Value>>,
-    pub muted: Option<bool>,
-    /// `realtime|quiet|blocked` (your attention; independent of `muted`, Steve's role 只记录).
+    /// `active|record|off`: canonical participation mode for this space.
+    pub participation_mode: Option<String>,
+    /// `propose|direct`: whether inferred items require owner approval or create directly.
+    pub item_intake: Option<String>,
+    /// `realtime|quiet|blocked` (your attention; independent of `participation_mode`).
     pub attention: Option<String>,
-    /// `draft|record|off`: whether Steve replies for you here on your own account.
-    pub reply_as_you: Option<String>,
-    /// `auto|item|record`: what a bot's message here becomes on your own account.
+    /// `auto|item`: what a bot's message here becomes on your own account.
     pub bot_notices: Option<String>,
     /// Absent = unchanged; `null` = automatic; a connection id = that identity speaks here (it must
     /// see the space, else `400`).
@@ -1428,8 +1323,11 @@ impl SpacePatch {
         if let Some(a) = &self.attention {
             c.that("attention", Attention::parse(a).is_some());
         }
-        if let Some(a) = &self.reply_as_you {
-            c.that("reply_as_you", ReplyAsYou::parse(a).is_some());
+        if let Some(a) = &self.participation_mode {
+            c.that("participation_mode", ParticipationMode::parse(a).is_some());
+        }
+        if let Some(a) = &self.item_intake {
+            c.that("item_intake", ItemIntakeMode::parse(a).is_some());
         }
         if let Some(a) = &self.bot_notices {
             c.that("bot_notices", BotNotices::parse(a).is_some());
@@ -1456,6 +1354,28 @@ pub fn patch(
     viewer: &Viewer,
     id: &str,
     p: &SpacePatch,
+    now: i64,
+) -> ChannelResult<SpaceRow> {
+    patch_inner(w, viewer, id, p, None, now)
+}
+
+pub(crate) fn patch_for_decision(
+    w: &mut W<'_>,
+    viewer: &Viewer,
+    id: &str,
+    p: &SpacePatch,
+    decision_id: &str,
+    now: i64,
+) -> ChannelResult<SpaceRow> {
+    patch_inner(w, viewer, id, p, Some(decision_id), now)
+}
+
+fn patch_inner(
+    w: &mut W<'_>,
+    viewer: &Viewer,
+    id: &str,
+    p: &SpacePatch,
+    skip_space_decision: Option<&str>,
     now: i64,
 ) -> ChannelResult<SpaceRow> {
     p.check()?;
@@ -1508,14 +1428,24 @@ pub fn patch(
     if let Some(v) = &p.duty {
         after.duty = v.trim().to_string();
     }
-    if let Some(v) = p.muted {
-        after.muted = v;
+    if let Some(a) = p
+        .participation_mode
+        .as_deref()
+        .and_then(ParticipationMode::parse)
+    {
+        after.participation_mode = a;
+    }
+    if let Some(a) = p.item_intake.as_deref().and_then(ItemIntakeMode::parse) {
+        if a == ItemIntakeMode::Direct && !steve_store::approval::owner(w, ws, &viewer.user)? {
+            return Err(ApiError::forbidden(
+                "only the workspace owner can enable direct item creation",
+            ));
+        }
+        after.item_intake = a;
+        after.item_intake_set_by = (a == ItemIntakeMode::Direct).then(|| viewer.user.clone());
     }
     if let Some(a) = p.attention.as_deref().and_then(Attention::parse) {
         after.attention = a;
-    }
-    if let Some(a) = p.reply_as_you.as_deref().and_then(ReplyAsYou::parse) {
-        after.reply_as_you = a;
     }
     if let Some(a) = p.bot_notices.as_deref().and_then(BotNotices::parse) {
         after.bot_notices = a;
@@ -1540,7 +1470,9 @@ pub fn patch(
     let settings = prefs::Settings {
         duty: &after.duty,
         rules: after.rules.as_ref(),
-        muted: after.muted,
+        participation_mode: after.participation_mode,
+        item_intake: p.item_intake.is_some().then_some(after.item_intake),
+        item_intake_set_by: after.item_intake_set_by.as_deref(),
         collab: after.collab,
         memory_scope: &after.memory_scope,
         disclosure: &after.disclosure,
@@ -1554,35 +1486,42 @@ pub fn patch(
     {
         set_voice(w, ws, id, v.as_deref(), now)?;
     }
-    if after.muted && !before.muted {
-        crate::space_decisions::expire_for_space(w, ws, id, "已设为只记录")?;
-    }
-    if after.attention != before.attention {
-        write_attention(w, ws, id, after.attention, now)?;
-        if after.attention >= Attention::Quiet {
-            crate::space_decisions::expire_for_space(
-                w,
-                ws,
-                id,
-                &format!("已设为{}", after.attention.label()),
-            )?;
-        }
-    }
-    if after.reply_as_you != before.reply_as_you {
-        write_reply_as_you(w, ws, id, after.reply_as_you, now)?;
-        if after.reply_as_you != ReplyAsYou::Draft {
-            crate::space_decisions::expire_for_space(w, ws, id, "已调整替你回复设置")?;
-        }
-        // no longer replying for you here: what is still waiting to be said as you closes
-        if before.reply_as_you == ReplyAsYou::Draft && speaks_as_you(w, ws, id, None)? {
+    if before.participation_mode == ParticipationMode::Active
+        && after.participation_mode != ParticipationMode::Active
+    {
+        let reason = match after.participation_mode {
+            ParticipationMode::Record => "已设为只记录",
+            ParticipationMode::Off => "已设为不处理",
+            ParticipationMode::Active => unreachable!(),
+        };
+        crate::space_decisions::expire_for_space_except(w, ws, id, reason, skip_space_decision)?;
+        if speaks_as_you(w, ws, id, None)? {
             crate::presence::supersede(
                 w,
                 ws,
                 id,
                 crate::presence::Answering::All,
                 crate::presence::BY_SETTING,
-                after.reply_as_you.code(),
+                after.participation_mode.code(),
                 crate::presence::SupersedeCaller::Setting,
+            )?;
+        }
+        let _ = steve_store::item_proposal_repo::supersede_open_by_scope(
+            w,
+            ws,
+            &format!("space:{id}"),
+            "space_participation_changed",
+        )?;
+    }
+    if after.attention != before.attention {
+        write_attention(w, ws, id, after.attention, now)?;
+        if after.attention >= Attention::Quiet {
+            crate::space_decisions::expire_for_space_except(
+                w,
+                ws,
+                id,
+                &format!("已设为{}", after.attention.label()),
+                skip_space_decision,
             )?;
         }
     }
@@ -1595,7 +1534,7 @@ pub fn patch(
     let voice_after = prefs::chosen_voice(w, id)?;
     let snap = |x: &SpaceSettings, persona: &Option<String>, voice: &Option<String>| {
         json!({
-            "persona_id": persona, "duty": x.duty, "rules": x.rules, "muted": x.muted, "attention": x.attention.code(), "reply_as_you": x.reply_as_you.code(), "bot_notices": x.bot_notices.code(), "voice": voice, "collab": x.collab, "memory_scope": x.memory_scope,
+            "persona_id": persona, "duty": x.duty, "rules": x.rules, "participation_mode": x.participation_mode.code(), "item_intake": x.item_intake.code(), "attention": x.attention.code(), "bot_notices": x.bot_notices.code(), "voice": voice, "collab": x.collab, "memory_scope": x.memory_scope,
             "disclosure": x.disclosure, "item_defaults": item_defaults(&x.item_defaults),
         })
     };
@@ -1620,6 +1559,7 @@ pub fn patch(
     w.emit(steve_types::ChannelsEvent::Space {
         id: id.into(),
         ws: ws.as_str().into(),
+        kind: steve_types::SpaceEventKind::Config,
     });
     Ok(s)
 }
@@ -1629,9 +1569,9 @@ fn patched_fields(p: &SpacePatch) -> Vec<&'static str> {
         ("persona_id", p.persona_id.is_some()),
         ("duty", p.duty.is_some()),
         ("rules", p.rules.is_some()),
-        ("muted", p.muted.is_some()),
+        ("participation_mode", p.participation_mode.is_some()),
+        ("item_intake", p.item_intake.is_some()),
         ("attention", p.attention.is_some()),
-        ("reply_as_you", p.reply_as_you.is_some()),
         ("bot_notices", p.bot_notices.is_some()),
         ("voice", p.voice.is_some()),
         ("collab", p.collab.is_some()),

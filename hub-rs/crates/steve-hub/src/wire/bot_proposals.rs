@@ -12,7 +12,7 @@ use super::core::RoutedRuntime;
 use crate::error::ApiError;
 
 fn owns(r: &mut impl Read, ws: &str, actor: &str) -> steve_store::Result<bool> {
-    Ok(Members::new(r).role(ws, actor)?.as_deref() == Some("owner"))
+    Members::new(r).is_owner(ws, actor)
 }
 
 fn storage(error: StoreError) -> ApiError {
@@ -359,13 +359,34 @@ mod tests {
             .unwrap();
         let request = steve_core::CreateItem {
             ws: WS.into(),
-            actor: Some("u".into()),
-            title: "Release evidence".into(),
             goal: "Collect and verify release evidence".into(),
-            project: Some(None),
+            title: "Release evidence".into(),
+            bot: None,
+            team: None,
+            node: None,
+            node_tags: vec![],
             required_specialties: vec!["release evidence".into()],
+            excluded_bots: vec![],
+            project: Some(None),
+            branch: None,
+            source: None,
+            parent: None,
+            tag_ids: vec![],
+            deps: vec![],
             propose: false,
-            ..Default::default()
+            proposal_prompt: None,
+            proposal_draft: None,
+            accept_auto: false,
+            opening: None,
+            files: vec![],
+            actor: Some("u".into()),
+            requester: None,
+            placement_reason: None,
+            placement_why: None,
+            title_fallback: false,
+            origin: steve_core::CoreItemOrigin::Requested(steve_types::RequestedBy::Member {
+                id: "u".into(),
+            }),
         };
         let count = f.store.bots().list(Some(WS)).unwrap().len();
         let unassigned = f.core.create_item(request.clone()).unwrap();

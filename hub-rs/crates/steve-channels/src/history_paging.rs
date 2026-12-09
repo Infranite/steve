@@ -679,13 +679,13 @@ pub async fn older_history_fetch(
                     received_at,
                     payload: InboundEvent::MessageCreated(msg),
                 };
-                match inbound_v2::handle_envelope_with_timeout(
+                match Box::pin(inbound_v2::handle_envelope_with_timeout(
                     ch,
                     &ws,
                     &bound,
                     env,
                     OLDER_HISTORY_CALL_TIMEOUT,
-                )
+                ))
                 .await
                 {
                     Ok(InboundV2Outcome::StoredMessage {

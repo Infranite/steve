@@ -25,7 +25,9 @@ use steve_modules::accounts::{
     tenant_org_in_system,
 };
 use steve_store::connections::v2::{self as conn_v2, SaveConnectionV2Outcome};
-use steve_store::{channel_positions, channel_spaces, connections};
+use steve_store::profile::{ProfileFactKey, ProfileFactRow, ProfileFacts};
+use steve_store::{Accounts, channel_positions, channel_spaces, connections};
+use steve_types::{ProfileFactOrigin, ProfileFieldClass, ProfileFieldWriter, ProfileWorkLocation};
 use tokio_util::sync::CancellationToken;
 
 use crate::Channels;
@@ -115,14 +117,12 @@ pub async fn sync_connection_capabilities(
     Ok(())
 }
 
-async fn apply_connection_capabilities(
+async fn push_connection_capabilities(
     bound: &BoundDriver,
     connection_id: &str,
-    conn_caps: &[String],
+    allow: BTreeSet<CapabilityKey>,
     timeout: Duration,
 ) {
-    let allow = enabled_capabilities_from_connection_caps(conn_caps);
-    bound.set_enabled_capabilities(Some(allow.clone()));
     let req = ConfigureCapabilitiesReq {
         enabled_capabilities: allow.into_iter().collect(),
     };
@@ -144,6 +144,17 @@ async fn apply_connection_capabilities(
             );
         }
     }
+}
+
+async fn apply_connection_capabilities(
+    bound: &BoundDriver,
+    connection_id: &str,
+    conn_caps: &[String],
+    timeout: Duration,
+) {
+    let allow = enabled_capabilities_from_connection_caps(conn_caps);
+    bound.set_enabled_capabilities(Some(allow.clone()));
+    push_connection_capabilities(bound, connection_id, allow, timeout).await;
 }
 
 /// Stable `chan_cursors.container` key storing the `channel.v2` opaque stream `SyncCursor`.
@@ -386,6 +397,7 @@ fn sync_enterprise_handshake_org(
     ws: &str,
     connection_id: &str,
     hello: &ChannelHello,
+    now_ms: i64,
 ) -> Option<String> {
     if hello.tenant.kind != TenantKind::Enterprise {
         return None;
@@ -431,6 +443,11 @@ fn sync_enterprise_handshake_org(
             return None;
         }
     };
+    let provides_work_location = hello
+        .capabilities
+        .directory
+        .spec()
+        .is_some_and(|d| d.provides_work_location);
     enrich_owner_org_profile(
         w,
         ch,
@@ -439,10 +456,14 @@ fn sync_enterprise_handshake_org(
         &owner.account,
         &org_id,
         hello.self_org_profile.as_ref(),
+        provides_work_location,
+        None,
+        now_ms,
     );
     Some(org_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enrich_owner_org_profile(
     w: &mut steve_store::W<'_>,
     ch: &Channels,
@@ -451,6 +472,9 @@ fn enrich_owner_org_profile(
     account_id: &str,
     org_id: &str,
     profile: Option<&OrgMemberProfile>,
+    provides_work_location: bool,
+    manager_name: Option<&str>,
+    now_ms: i64,
 ) {
     let dept = profile.and_then(|p| format_dept_chain(&p.department_chain));
     let title = profile
@@ -458,6 +482,7 @@ fn enrich_owner_org_profile(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let has_title_or_dept = title.is_some() || dept.is_some();
     let e = Enrichment {
         org_id: Some(org_id.to_owned()),
         dept,
@@ -471,6 +496,172 @@ fn enrich_owner_org_profile(
             account = account_id,
             "v2 owner org enrichment failed: {err}"
         );
+    }
+
+    let is_owner_contact = Accounts(w)
+        .get(account_id)
+        .ok()
+        .flatten()
+        .and_then(|acc| w.contacts().current_party(&acc.party_id).ok().flatten())
+        .is_some_and(|party| party.status == "active" && party.kind == "contact");
+    if !is_owner_contact {
+        return;
+    }
+
+    if has_title_or_dept {
+        metrics::counter!(
+            "steve_profile_field_updates_total",
+            "class" => ProfileFieldClass::Deterministic.as_str(),
+            "writer" => ProfileFieldWriter::DirectorySync.as_str(),
+        )
+        .increment(1);
+    }
+
+    if let Some(p) = profile {
+        let dept_chain: Vec<String> = p
+            .department_chain
+            .iter()
+            .map(|d| d.name.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !dept_chain.is_empty()
+            && let Ok(value_json) = serde_json::to_string(&dept_chain)
+        {
+            match ProfileFacts(w).upsert_if_not_owner_explicit(&ProfileFactRow {
+                workspace_id: ws.to_owned(),
+                user_id: actor.to_owned(),
+                field: ProfileFactKey::DirectoryDepartmentChain,
+                origin_class: ProfileFactOrigin::DirectorySync,
+                value_json,
+                computed_at: now_ms,
+                sample_days: 0,
+                updated_at: now_ms,
+            }) {
+                Ok(true) => {
+                    metrics::counter!(
+                        "steve_profile_field_updates_total",
+                        "class" => ProfileFieldClass::Deterministic.as_str(),
+                        "writer" => ProfileFieldWriter::DirectorySync.as_str(),
+                    )
+                    .increment(1);
+                }
+                Ok(false) => {}
+                Err(err) => tracing::warn!("directory dept chain profile fact failed: {err}"),
+            }
+        }
+
+        if provides_work_location {
+            let clean_loc = p.work_location.as_ref().and_then(|loc| {
+                let converted = ProfileWorkLocation {
+                    city: loc
+                        .city
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    region: loc
+                        .region
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    country_code: loc
+                        .country_code
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    site: loc
+                        .site
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                };
+                (!converted.is_empty()).then_some(converted)
+            });
+            match clean_loc {
+                Some(loc) => {
+                    if let Ok(value_json) = serde_json::to_string(&loc) {
+                        match ProfileFacts(w).upsert_if_not_owner_explicit(&ProfileFactRow {
+                            workspace_id: ws.to_owned(),
+                            user_id: actor.to_owned(),
+                            field: ProfileFactKey::DirectoryWorkLocation,
+                            origin_class: ProfileFactOrigin::DirectorySync,
+                            value_json,
+                            computed_at: now_ms,
+                            sample_days: 0,
+                            updated_at: now_ms,
+                        }) {
+                            Ok(true) => {
+                                metrics::counter!(
+                                    "steve_profile_field_updates_total",
+                                    "class" => ProfileFieldClass::Deterministic.as_str(),
+                                    "writer" => ProfileFieldWriter::DirectorySync.as_str(),
+                                )
+                                .increment(1);
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                tracing::warn!("directory work_location fact failed: {err}")
+                            }
+                        }
+                    }
+                }
+                None => {
+                    match ProfileFacts(w).delete_if_not_owner_explicit(
+                        ws,
+                        actor,
+                        ProfileFactKey::DirectoryWorkLocation,
+                    ) {
+                        Ok(true) => {
+                            metrics::counter!(
+                                "steve_profile_field_updates_total",
+                                "class" => ProfileFieldClass::Deterministic.as_str(),
+                                "writer" => ProfileFieldWriter::DirectorySync.as_str(),
+                            )
+                            .increment(1);
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::warn!("clear directory work_location fact failed: {err}")
+                        }
+                    }
+                }
+            }
+        } else if p.work_location.is_some() {
+            tracing::warn!(
+                account = account_id,
+                "directory plugin emitted work_location without provides_work_location capability; ignoring"
+            );
+        }
+    }
+
+    if let Some(mgr) = manager_name.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(value_json) = serde_json::to_string(mgr)
+    {
+        match ProfileFacts(w).upsert_if_not_owner_explicit(&ProfileFactRow {
+            workspace_id: ws.to_owned(),
+            user_id: actor.to_owned(),
+            field: ProfileFactKey::DirectoryManager,
+            origin_class: ProfileFactOrigin::DirectorySync,
+            value_json,
+            computed_at: now_ms,
+            sample_days: 0,
+            updated_at: now_ms,
+        }) {
+            Ok(true) => {
+                metrics::counter!(
+                    "steve_profile_field_updates_total",
+                    "class" => ProfileFieldClass::Deterministic.as_str(),
+                    "writer" => ProfileFieldWriter::DirectorySync.as_str(),
+                )
+                .increment(1);
+            }
+            Ok(false) => {}
+            Err(err) => tracing::warn!("directory manager profile fact failed: {err}"),
+        }
     }
 }
 
@@ -617,10 +808,10 @@ pub async fn register_v2_driver(
     })?;
 
     let now = ch.now();
-    let (outcome, conn_caps) = ch.store().write(
-        |w| -> steve_store::Result<(SaveConnectionV2Outcome, Vec<String>)> {
+    let (outcome, conn_caps, is_ext_ws) = ch.store().write(
+        |w| -> steve_store::Result<(SaveConnectionV2Outcome, Vec<String>, bool)> {
             let Some(existing) = conn_v2::load_state(w, ws, connection_id)? else {
-                return Ok((SaveConnectionV2Outcome::NotFound, Vec::new()));
+                return Ok((SaveConnectionV2Outcome::NotFound, Vec::new(), false));
             };
             if let Some(locked) = existing.account_mode
                 && locked != hello.account_mode
@@ -631,16 +822,22 @@ pub async fn register_v2_driver(
                         attempted: hello.account_mode,
                     },
                     Vec::new(),
+                    false,
                 ));
             }
-            let conn_caps = steve_store::Connections(w)
+            let conn_row = steve_store::Connections(w)
                 .get(connection_id)?
-                .filter(|rc| rc.workspace_id == ws)
-                .map(|rc| rc.caps)
-                .unwrap_or_default();
+                .filter(|rc| rc.workspace_id == ws);
+            let is_ext_ws = conn_row.as_ref().is_some_and(|rc| {
+                matches!(
+                    rc.adapter.as_str(),
+                    crate::adapters::ext_ws::ADAPTER | crate::adapters::ext_ws::BOT_ADAPTER
+                )
+            });
+            let conn_caps = conn_row.map(|rc| rc.caps).unwrap_or_default();
             let directory_enabled = conn_caps.iter().any(|c| c == DIRECTORY_READ_CAP);
             let org_party_id = if directory_enabled {
-                sync_enterprise_handshake_org(w, ch, ws, connection_id, &hello)
+                sync_enterprise_handshake_org(w, ch, ws, connection_id, &hello, now)
             } else if hello.tenant.kind == TenantKind::Enterprise {
                 existing.org_party_id.clone()
             } else {
@@ -656,7 +853,7 @@ pub async fn register_v2_driver(
                 &hello.capabilities,
                 now,
             )?;
-            Ok((saved, conn_caps))
+            Ok((saved, conn_caps, is_ext_ws))
         },
     )?;
 
@@ -680,8 +877,52 @@ pub async fn register_v2_driver(
         }
     }
 
-    let bound = ch.drivers().register(connection_id, driver, hello);
-    apply_connection_capabilities(&bound, connection_id, &conn_caps, timeout).await;
+    let allow = enabled_capabilities_from_connection_caps(&conn_caps);
+    let bound = Arc::new(BoundDriver::new(connection_id, driver, hello));
+    bound.set_enabled_capabilities(Some(allow.clone()));
+    ch.drivers().register_bound(Arc::clone(&bound));
+
+    struct RegisterRollbackGuard<'a> {
+        drivers: &'a crate::drivers::DriverRegistry,
+        connection_id: &'a str,
+        bound: Arc<BoundDriver>,
+        armed: bool,
+    }
+    impl Drop for RegisterRollbackGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.drivers.unregister_if(self.connection_id, &self.bound);
+            }
+        }
+    }
+
+    let mut rollback = RegisterRollbackGuard {
+        drivers: ch.drivers(),
+        connection_id,
+        bound: Arc::clone(&bound),
+        armed: true,
+    };
+    push_connection_capabilities(&bound, connection_id, allow, timeout).await;
+    let effective_hello = bound.effective_hello();
+    if effective_hello.auth_state == steve_channel_api::AuthState::Ready {
+        if is_ext_ws && let Ok(cx) = ch.connections().cx_for(ws, connection_id, None) {
+            crate::adapters::ext_ws::ExtWs::remember_write_policy_if_ready(
+                &cx,
+                effective_hello.auth_state,
+                effective_hello.write_policy,
+            )
+            .await;
+        }
+        crate::adapters::ext_ws::lift_connection_refusals_if_ready(
+            ch,
+            connection_id,
+            effective_hello.auth_state,
+            effective_hello.write_policy,
+        )
+        .await;
+        ch.wake_outbox_deferred();
+    }
+    rollback.armed = false;
     Ok(bound)
 }
 
@@ -847,6 +1088,18 @@ pub async fn sync_enterprise_directory_anchor(
             &bound.hello().capabilities,
             now,
         )?;
+        let provides_work_location = bound
+            .hello()
+            .capabilities
+            .directory
+            .spec()
+            .is_some_and(|d| d.provides_work_location);
+        let manager_name = ctx
+            .manager_chain
+            .first()
+            .and_then(|m| m.principal.display_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         enrich_owner_org_profile(
             w,
             ch,
@@ -855,6 +1108,9 @@ pub async fn sync_enterprise_directory_anchor(
             &owner.account,
             &org_id,
             Some(&ctx.self_profile),
+            provides_work_location,
+            manager_name,
+            now,
         );
         let own_key = ctx
             .tenant
@@ -1029,6 +1285,37 @@ pub async fn run_v2_session_with_liveness(
     )
     .await?;
 
+    struct SessionExitGuard {
+        ch: Channels,
+        connection_id: String,
+        bound: Arc<BoundDriver>,
+        session_cancel: CancellationToken,
+    }
+    impl Drop for SessionExitGuard {
+        fn drop(&mut self) {
+            self.session_cancel.cancel();
+            let removed_self = self
+                .ch
+                .drivers()
+                .unregister_if(&self.connection_id, &self.bound)
+                .is_some();
+            self.ch
+                .member_sync_cache()
+                .invalidate_connection(&self.connection_id);
+            if removed_self {
+                self.ch.live_turns().drop_connection(&self.connection_id);
+            }
+        }
+    }
+
+    let session_cancel = cancel.child_token();
+    let _cleanup_on_exit = SessionExitGuard {
+        ch: ch.clone(),
+        connection_id: connection_id.clone(),
+        bound: Arc::clone(&bound),
+        session_cancel: session_cancel.clone(),
+    };
+
     if !cancel.is_cancelled() {
         let _ = ch
             .live_turns()
@@ -1047,16 +1334,6 @@ pub async fn run_v2_session_with_liveness(
                 .await;
     }
 
-    struct CancelOnDrop(CancellationToken);
-    impl Drop for CancelOnDrop {
-        fn drop(&mut self) {
-            self.0.cancel();
-        }
-    }
-
-    let session_cancel = cancel.child_token();
-    let _stop_gap_on_exit = CancelOnDrop(session_cancel.clone());
-
     let result = run_subscription_loop(
         &ch,
         &ws,
@@ -1067,10 +1344,7 @@ pub async fn run_v2_session_with_liveness(
         &transport_closed,
     )
     .await;
-    drop(_stop_gap_on_exit);
-    ch.drivers().unregister(&connection_id);
-    ch.member_sync_cache().invalidate_connection(&connection_id);
-    ch.live_turns().drop_connection(&connection_id);
+    drop(_cleanup_on_exit);
     result
 }
 

@@ -50,7 +50,7 @@ use steve_modules::outbound::{CheckCx, KnowledgeUse, OutboundCheck, Verdict};
 use steve_modules::testkit::{ME, OTHER, WS, caller};
 use steve_modules::vault::Vault;
 use steve_modules::vault::keystore::FileKeyStore;
-use steve_runtime::testkit::eventually;
+use steve_runtime::testkit::{EVENTUALLY, eventually};
 use steve_store::base::Level;
 use steve_store::channel_spaces::{registration, v2 as space_v2};
 use steve_store::testkit::channels::seed;
@@ -91,7 +91,9 @@ struct ScriptedDmDriver {
     get_space_calls: Mutex<HashMap<String, usize>>,
     list_members_calls: Mutex<HashMap<String, usize>>,
     list_members_completed: Mutex<HashMap<String, usize>>,
+    get_space_barriers: Mutex<HashMap<String, ListMembersBarrier>>,
     list_members_barriers: Mutex<HashMap<String, ListMembersBarrier>>,
+    configure_caps_barrier: Mutex<Option<ListMembersBarrier>>,
     active_list_members: Arc<AtomicUsize>,
     peak_list_members: AtomicUsize,
 }
@@ -105,10 +107,21 @@ impl ScriptedDmDriver {
             get_space_calls: Mutex::new(HashMap::new()),
             list_members_calls: Mutex::new(HashMap::new()),
             list_members_completed: Mutex::new(HashMap::new()),
+            get_space_barriers: Mutex::new(HashMap::new()),
             list_members_barriers: Mutex::new(HashMap::new()),
+            configure_caps_barrier: Mutex::new(None),
             active_list_members: Arc::new(AtomicUsize::new(0)),
             peak_list_members: AtomicUsize::new(0),
         }
+    }
+
+    fn set_configure_caps_barrier(
+        &self,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) {
+        *self.configure_caps_barrier.lock().unwrap() =
+            Some(ListMembersBarrier { entered, release });
     }
 
     fn set_member_page(
@@ -122,6 +135,22 @@ impl ScriptedDmDriver {
             (space_id.to_owned(), token.map(ToOwned::to_owned)),
             (page, delay),
         );
+    }
+
+    fn set_get_space_barrier(
+        &self,
+        space_id: &str,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) {
+        self.get_space_barriers
+            .lock()
+            .unwrap()
+            .insert(space_id.to_owned(), ListMembersBarrier { entered, release });
+    }
+
+    fn clear_get_space_barrier(&self, space_id: &str) {
+        self.get_space_barriers.lock().unwrap().remove(space_id);
     }
 
     fn set_list_members_barrier(
@@ -210,6 +239,11 @@ impl ChannelDriver for ScriptedDmDriver {
         &self,
         req: ConfigureCapabilitiesReq,
     ) -> Result<ChannelCapabilities, ChannelError> {
+        let barrier = self.configure_caps_barrier.lock().unwrap().take();
+        if let Some(b) = barrier {
+            b.entered.notify_one();
+            b.release.notified().await;
+        }
         self.inner.configure_capabilities(req).await
     }
     async fn subscribe(
@@ -228,8 +262,29 @@ impl ChannelDriver for ScriptedDmDriver {
             .unwrap()
             .entry(space_id.as_str().to_owned())
             .or_default() += 1;
-        if let Some(ov) = self.overrides.lock().unwrap().get(space_id.as_str()) {
-            return Ok(ov.meta.clone());
+        // Snapshot override + barrier before yielding so tests updating `set_space` during the
+        // barrier still deliver the stale in-flight `get_space` metadata when released.
+        let snapshot = self
+            .overrides
+            .lock()
+            .unwrap()
+            .get(space_id.as_str())
+            .map(|ov| ov.meta.clone());
+        let barrier = self
+            .get_space_barriers
+            .lock()
+            .unwrap()
+            .get(space_id.as_str())
+            .cloned();
+        if let Some(b) = barrier {
+            let released = b.release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            b.entered.notify_waiters();
+            released.await;
+        }
+        if let Some(meta) = snapshot {
+            return Ok(meta);
         }
         self.inner.get_space(space_id).await
     }
@@ -456,8 +511,42 @@ fn fast_timing() -> WireTiming {
     }
 }
 
+enum AudienceTestEnv {
+    Digest(TestEnv),
+    Direct(steve_modules::testkit::TestEnv),
+}
+
+impl std::ops::Deref for AudienceTestEnv {
+    type Target = steve_modules::testkit::TestEnv;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Digest(inner) => inner,
+            Self::Direct(inner) => inner,
+        }
+    }
+}
+
+impl std::ops::DerefMut for AudienceTestEnv {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Digest(inner) => inner,
+            Self::Direct(inner) => inner,
+        }
+    }
+}
+
+impl Drop for AudienceTestEnv {
+    fn drop(&mut self) {
+        if let Self::Direct(inner) = self
+            && !std::thread::panicking()
+        {
+            steve_store::testkit::digest::audit(inner.store()).unwrap();
+        }
+    }
+}
+
 struct Harness {
-    env: TestEnv,
+    env: AudienceTestEnv,
     _keys: tempfile::TempDir,
     conns: Connections,
     channels: Channels,
@@ -467,16 +556,39 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::build(false, |_| {})
+    }
+
+    fn observing(observe: impl Fn(&steve_store::BusEvent) + Send + Sync + 'static) -> Self {
+        Self::build(true, observe)
+    }
+
+    fn build(
+        with_observer: bool,
+        observe: impl Fn(&steve_store::BusEvent) + Send + Sync + 'static,
+    ) -> Self {
         let setup = FlowSetup::new(Arc::new(FakeCore::default()));
         let disclosure = Disclosure::new();
         let link = OutLink::new();
         let (reg_disclosure, reg_link) = (disclosure.clone(), link.clone());
-        let env = TestEnv::new(|r| {
-            setup.register(r);
-            connections::register(r);
-            r.outbound_check(Box::new(reg_disclosure.clone()));
-            r.decision(SUBJECT_MESSAGE, reg_link.handler());
-        });
+        let env = if with_observer {
+            AudienceTestEnv::Direct(steve_modules::testkit::TestEnv::observing(
+                |r| {
+                    setup.register(r);
+                    connections::register(r);
+                    r.outbound_check(Box::new(reg_disclosure.clone()));
+                    r.decision(SUBJECT_MESSAGE, reg_link.handler());
+                },
+                observe,
+            ))
+        } else {
+            AudienceTestEnv::Digest(TestEnv::new(|r| {
+                setup.register(r);
+                connections::register(r);
+                r.outbound_check(Box::new(reg_disclosure.clone()));
+                r.decision(SUBJECT_MESSAGE, reg_link.handler());
+            }))
+        };
         disclosure.bind(env.store().clone(), env.gateway.clone());
         link.bind_clock(env.clock.clone());
         env.store().write(|w| ensure_seeds(w, WS)).unwrap();
@@ -1505,7 +1617,7 @@ async fn omitted_counts_and_unknown_boundary_fail_closed_without_fabrication() {
                     bot_count: None,
                     has_external: false,
                     membership_verified_conn: None,
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("feishu"),
                     now,
                 },
@@ -1671,7 +1783,7 @@ async fn owner_to_own_bot_dm_is_private_without_model_calls() {
                     bot_count: None,
                     has_external: false,
                     membership_verified_conn: None,
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     now,
                     platform: Some("feishu"),
                 },
@@ -2029,7 +2141,7 @@ async fn duplicate_live_command_recovers_unverified_dm_membership() {
                         bot_count: None,
                         has_external: false,
                         membership_verified_conn: None,
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
                         now,
                         platform: Some("feishu"),
                     },
@@ -3250,10 +3362,12 @@ async fn member_sync_offloop_prevents_hol_bounds_dm_wait_and_cools_down() {
     .await;
 }
 
-fn setup_member_sync_group_driver() -> (Arc<FakeChannelDriver>, Arc<ScriptedDmDriver>) {
-    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+fn setup_member_sync_group_driver_for(
+    profile: CapabilityProfile,
+) -> (Arc<FakeChannelDriver>, Arc<ScriptedDmDriver>) {
+    let fake = Arc::new(FakeChannelDriver::new(profile));
     fake.set_platform_code("feishu");
-    let mut caps = feishu_openlark_caps(true);
+    let mut caps = profile.capabilities();
     caps.audience = CapabilityState::available(AudienceSpec {
         can_list_spaces: true,
         can_list_members: true,
@@ -3265,6 +3379,14 @@ fn setup_member_sync_group_driver() -> (Arc<FakeChannelDriver>, Arc<ScriptedDmDr
     fake.set_capabilities(caps);
     let driver = Arc::new(ScriptedDmDriver::new(fake.clone()));
     (fake, driver)
+}
+
+fn setup_member_sync_group_driver() -> (Arc<FakeChannelDriver>, Arc<ScriptedDmDriver>) {
+    setup_member_sync_group_driver_for(CapabilityProfile::DelegatedUser)
+}
+
+fn setup_member_sync_bot_group_driver() -> (Arc<FakeChannelDriver>, Arc<ScriptedDmDriver>) {
+    setup_member_sync_group_driver_for(CapabilityProfile::FullBot)
 }
 
 fn mk_test_group_meta(ext: &str, name: &str, avatar: Option<&str>) -> SpaceMetadata {
@@ -4352,7 +4474,7 @@ async fn r3_dual_connection_shared_space_leave_and_cross_conn_invalidation() {
                         bot_count: Some(0),
                         has_external: false,
                         membership_verified_conn: None,
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
                         now,
                         platform: Some("feishu"),
                     },
@@ -4988,4 +5110,2382 @@ async fn r3_lifecycle_stop_and_v2_session_exit_invalidate_inflight_member_sync()
             })
             .unwrap();
     }
+}
+
+async fn spawn_and_park_uncancelled(
+    channels: &Channels,
+    conn: &str,
+    bound: &Arc<steve_channels::drivers::BoundDriver>,
+    driver: &ScriptedDmDriver,
+    space_ext: &str,
+    is_dm: bool,
+) -> (
+    tokio::task::JoinHandle<steve_channels::ChannelResult<Option<inbound_v2::MemberSyncOutcome>>>,
+    Arc<tokio::sync::Notify>,
+) {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(space_ext, entered.clone(), release.clone());
+    let wait = entered.notified();
+    tokio::pin!(wait);
+    wait.as_mut().enable();
+    let ch = channels.clone();
+    let conn_owned = conn.to_owned();
+    let bound_cloned = Arc::clone(bound);
+    let space_owned = space_ext.to_owned();
+    let handle = tokio::spawn(async move {
+        inbound_v2::run_member_sync_v2_uncancelled_for_test(
+            &ch,
+            WS,
+            &conn_owned,
+            &bound_cloned,
+            &space_owned,
+            is_dm,
+            steve_channels::v2_session::V2_CALL_TIMEOUT,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("uncancelled sync parked in list_members");
+    driver.clear_list_members_barrier(space_ext);
+    (handle, release)
+}
+
+/// R2-4 regression: `MembershipChanged` and direct `on_space_event(MembersAdded | MembersRemoved)`
+/// apply member deltas, clear `members_complete` / `membership_verified_*`, and invalidate
+/// in-flight member syncs in ONE SQLite write transaction so no sync can prune/resurrect members
+/// in a between-transaction window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_4_membership_changed_single_txn_closes_prune_window() {
+    use steve_channels::v2_session::V2_CALL_TIMEOUT;
+    use steve_types::{BusEvent, ChannelsEvent, DomainEvent};
+
+    #[derive(Clone)]
+    struct CommitProbe {
+        target_space_id: String,
+        target_space_ext: String,
+        watched_conn: String,
+        check_handle: String,
+        channels: Channels,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct CommitSnapshot {
+        member_present: bool,
+        members_complete: bool,
+        human_member_count: Option<u32>,
+        bot_member_count: Option<u32>,
+        verified_conn: Option<String>,
+        external_boundary: ExternalBoundary,
+        inflight: bool,
+    }
+
+    let active_probe: Arc<Mutex<Option<CommitProbe>>> = Arc::new(Mutex::new(None));
+    let snapshots: Arc<Mutex<Vec<CommitSnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let probe_ref = Arc::clone(&active_probe);
+    let snaps_ref = Arc::clone(&snapshots);
+    struct ProbeResetGuard(Arc<Mutex<Option<CommitProbe>>>);
+    impl Drop for ProbeResetGuard {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let h = Harness::observing(move |ev| {
+        let BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::Space { id, .. })) = ev else {
+            return;
+        };
+        let Some(probe) = probe_ref.lock().unwrap().clone() else {
+            return;
+        };
+        if id.as_str() != probe.target_space_id {
+            return;
+        }
+        let (row, meta, members_page) = probe
+            .channels
+            .store()
+            .read(|r| -> steve_channels::ChannelResult<_> {
+                let row = steve_store::channel_spaces::rows::get(r, id.as_str())?
+                    .expect("committed space row");
+                let meta = space_v2::get_meta(r, id.as_str())?.expect("committed v2 meta");
+                let page = steve_store::channel_spaces::members::page(r, id.as_str(), 0, 50)?;
+                Ok((row, meta, page))
+            })
+            .expect("read committed WAL snapshot");
+        let inflight = inbound_v2::member_sync_is_inflight(
+            &probe.channels,
+            &probe.watched_conn,
+            &probe.target_space_ext,
+        );
+        snaps_ref.lock().unwrap().push(CommitSnapshot {
+            member_present: members_page.iter().any(|m| m.handle == probe.check_handle),
+            members_complete: meta.members_complete,
+            human_member_count: meta.human_member_count,
+            bot_member_count: meta.bot_member_count,
+            verified_conn: row.membership_verified_conn,
+            external_boundary: meta.external_boundary,
+            inflight,
+        });
+        probe.release.notify_waiters();
+    });
+    let _active_probe_guard = ProbeResetGuard(Arc::clone(&active_probe));
+
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+
+    let (_own_fake, own_driver) = setup_member_sync_group_driver();
+    let (conn_own, own_bound) = h
+        .create_registered_conn(ext_ws::ADAPTER, own_driver.clone())
+        .await;
+
+    let (_bot_fake, bot_driver) = setup_member_sync_bot_group_driver();
+    let (conn_bot, bot_bound) = h
+        .create_registered_conn(ext_ws::BOT_ADAPTER, bot_driver.clone())
+        .await;
+
+    let two_members = vec![
+        human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner),
+        human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
+    ];
+
+    let space_id_of = |conn: &str, ext: &str| {
+        h.store()
+            .read(|r| -> steve_channels::ChannelResult<String> {
+                Ok(spaces::find_as(r, WS, conn, ext, Some("feishu"))?
+                    .expect("space exists")
+                    .id)
+            })
+            .unwrap()
+    };
+    let has_member_handle = |space_id: &str, target_handle: &str| {
+        h.store()
+            .read(|r| -> steve_channels::ChannelResult<bool> {
+                Ok(
+                    steve_store::channel_spaces::members::page(r, space_id, 0, 50)?
+                        .iter()
+                        .any(|m| m.handle == target_handle),
+                )
+            })
+            .unwrap()
+    };
+
+    // 4a. `MembershipChanged(Added)` external guest closes the Txn1..Txn2 prune window.
+    let oc_gap = "oc_r2_4_gap_group_000000000001";
+    own_driver.set_space(
+        mk_test_group_meta(oc_gap, "单事务间隙群", None),
+        page(two_members.clone(), true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        env_msg(
+            "ev_r24_seed",
+            oc_gap,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "seed gap group",
+            true,
+            now - 1_000,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(
+        h.channels
+            .sync_space_members_v2(WS, &conn_own, oc_gap)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        h.eval_space(&conn_own, oc_gap).scope,
+        AudienceScope::Workspace
+    );
+    let gap_space_id = space_id_of(&conn_own, oc_gap);
+
+    let (sync_4a, release_4a) = spawn_and_park_uncancelled(
+        &h.channels,
+        &conn_own,
+        &own_bound,
+        &own_driver,
+        oc_gap,
+        false,
+    )
+    .await;
+
+    let guest_handle = "fake-realm-1:id:ou_r24_guest_1".to_owned();
+    snapshots.lock().unwrap().clear();
+    *active_probe.lock().unwrap() = Some(CommitProbe {
+        target_space_id: gap_space_id.clone(),
+        target_space_ext: oc_gap.to_owned(),
+        watched_conn: conn_own.clone(),
+        check_handle: guest_handle.clone(),
+        channels: h.channels.clone(),
+        release: release_4a,
+    });
+
+    let mut guest = PrincipalRef::human("ou_r24_guest_1", "Guest One");
+    guest.kind = PrincipalKind::ExternalGuest;
+    guest.is_external = true;
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_r24_add_guest"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 10),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 10),
+            payload: InboundEvent::MembershipChanged(MembershipEvent {
+                space_id: RemoteSpaceId::from(oc_gap),
+                change: MembershipChangeKind::Added,
+                members: vec![SpaceMember {
+                    principal: guest,
+                    role: MemberRole::Member,
+                    joined_at: Some(TimestampMs::new(now + 10)),
+                }],
+                external_boundary: Some(ExternalBoundary::HasExternal),
+                member_count: Some(3),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let res_4a = tokio::time::timeout(Duration::from_secs(5), sync_4a)
+        .await
+        .expect("4a sync joins cleanly")
+        .unwrap()
+        .unwrap();
+    assert_eq!(res_4a, Some(inbound_v2::MemberSyncOutcome::Stale));
+    {
+        let recorded = snapshots.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "4a must execute as a single SQLite write transaction: {recorded:?}"
+        );
+        let s = &recorded[0];
+        assert!(
+            s.member_present,
+            "guest row must already exist on first commit"
+        );
+        assert!(!s.members_complete);
+        assert_eq!(s.human_member_count, None);
+        assert_eq!(s.bot_member_count, None);
+        assert_eq!(s.verified_conn, None);
+        assert_eq!(s.external_boundary, ExternalBoundary::HasExternal);
+        assert!(
+            !s.inflight,
+            "sync must be invalidated inside the same commit"
+        );
+    }
+    assert!(has_member_handle(&gap_space_id, &guest_handle));
+    assert_eq!(
+        h.eval_space(&conn_own, oc_gap).scope,
+        AudienceScope::SpaceOnly
+    );
+
+    // 4b. `MembershipChanged(Added)` internal member preserves sticky `HasExternal` on that commit.
+    let (sync_4b, release_4b) = spawn_and_park_uncancelled(
+        &h.channels,
+        &conn_own,
+        &own_bound,
+        &own_driver,
+        oc_gap,
+        false,
+    )
+    .await;
+
+    let bob_handle = "fake-realm-1:id:ou_r24_bob_1".to_owned();
+    snapshots.lock().unwrap().clear();
+    *active_probe.lock().unwrap() = Some(CommitProbe {
+        target_space_id: gap_space_id.clone(),
+        target_space_ext: oc_gap.to_owned(),
+        watched_conn: conn_own.clone(),
+        check_handle: bob_handle.clone(),
+        channels: h.channels.clone(),
+        release: release_4b,
+    });
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_r24_add_bob"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 20),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 20),
+            payload: InboundEvent::MembershipChanged(MembershipEvent {
+                space_id: RemoteSpaceId::from(oc_gap),
+                change: MembershipChangeKind::Added,
+                members: vec![SpaceMember {
+                    principal: PrincipalRef::human("ou_r24_bob_1", "Bob"),
+                    role: MemberRole::Member,
+                    joined_at: Some(TimestampMs::new(now + 20)),
+                }],
+                external_boundary: None,
+                member_count: Some(4),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let res_4b = tokio::time::timeout(Duration::from_secs(5), sync_4b)
+        .await
+        .expect("4b sync joins cleanly")
+        .unwrap()
+        .unwrap();
+    assert_eq!(res_4b, Some(inbound_v2::MemberSyncOutcome::Stale));
+    {
+        let recorded = snapshots.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let s = &recorded[0];
+        assert!(s.member_present);
+        assert!(!s.members_complete);
+        assert_eq!(s.verified_conn, None);
+        assert_eq!(
+            s.external_boundary,
+            ExternalBoundary::HasExternal,
+            "sticky HasExternal must survive internal Added in single transaction"
+        );
+        assert!(!s.inflight);
+    }
+    assert!(has_member_handle(&gap_space_id, &bob_handle));
+
+    // 4c. `MembershipChanged(Removed)` closes the resurrect window in one write transaction.
+    let (sync_4c, release_4c) = spawn_and_park_uncancelled(
+        &h.channels,
+        &conn_own,
+        &own_bound,
+        &own_driver,
+        oc_gap,
+        false,
+    )
+    .await;
+
+    let ada_handle = format!("fake-realm-1:id:{DEFAULT_PEER_ID}");
+    snapshots.lock().unwrap().clear();
+    *active_probe.lock().unwrap() = Some(CommitProbe {
+        target_space_id: gap_space_id.clone(),
+        target_space_ext: oc_gap.to_owned(),
+        watched_conn: conn_own.clone(),
+        check_handle: ada_handle.clone(),
+        channels: h.channels.clone(),
+        release: release_4c,
+    });
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_r24_rem_ada"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 30),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 30),
+            payload: InboundEvent::MembershipChanged(MembershipEvent {
+                space_id: RemoteSpaceId::from(oc_gap),
+                change: MembershipChangeKind::Removed,
+                members: vec![SpaceMember {
+                    principal: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                    role: MemberRole::Member,
+                    joined_at: None,
+                }],
+                external_boundary: None,
+                member_count: Some(3),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let res_4c = tokio::time::timeout(Duration::from_secs(5), sync_4c)
+        .await
+        .expect("4c sync joins cleanly")
+        .unwrap()
+        .unwrap();
+    assert_eq!(res_4c, Some(inbound_v2::MemberSyncOutcome::Stale));
+    {
+        let recorded = snapshots.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let s = &recorded[0];
+        assert!(
+            !s.member_present,
+            "removed Ada row must be absent on commit"
+        );
+        assert!(!s.members_complete);
+        assert_eq!(s.verified_conn, None);
+        assert_eq!(s.external_boundary, ExternalBoundary::HasExternal);
+        assert!(!s.inflight);
+    }
+    assert!(!has_member_handle(&gap_space_id, &ada_handle));
+
+    // 4d. Dual-connection shared space (`conn_own` + `conn_bot`) across `MembershipChanged` and
+    //     direct `on_space_event(MembersAdded | MembersRemoved)`.
+    let oc_shared = "oc_r2_4_shared_gap_00000000002";
+    let shared_space_id = h
+        .store()
+        .write(|w| -> steve_channels::ChannelResult<String> {
+            let (sp, _) = spaces::locate_or_create(
+                w,
+                &NewSpace {
+                    ws: WS,
+                    system_id: ext_ws::SYSTEM,
+                    connection_id: &conn_own,
+                    kind: steve_channels::channel::SpaceKind::Group,
+                    external_id: oc_shared,
+                    name: "共群单事务验证",
+                    member_count: 2,
+                    bot_count: Some(1),
+                    has_external: false,
+                    membership_verified_conn: None,
+                    participation_mode: steve_types::ParticipationMode::Active,
+                    now,
+                    platform: Some("feishu"),
+                },
+            )?;
+            registration::see(w, WS, &sp.id, &conn_bot, Some("feishu"), now)?;
+            Ok(sp.id)
+        })
+        .unwrap();
+    own_driver.set_space(
+        mk_test_group_meta(oc_shared, "共群单事务验证", None),
+        page(two_members.clone(), true),
+    );
+    bot_driver.set_space(
+        mk_test_group_meta(oc_shared, "共群单事务验证", None),
+        page(two_members.clone(), true),
+    );
+    assert!(
+        h.channels
+            .sync_space_members_v2(WS, &conn_own, oc_shared)
+            .await
+            .unwrap()
+    );
+
+    // 4d-i: `MembershipChanged(Added)` arriving on `conn_bot`.
+    let (sync_4d1, release_4d1) = spawn_and_park_uncancelled(
+        &h.channels,
+        &conn_own,
+        &own_bound,
+        &own_driver,
+        oc_shared,
+        false,
+    )
+    .await;
+
+    let guest2_handle = "fake-realm-1:id:ou_r24_shared_guest2".to_owned();
+    snapshots.lock().unwrap().clear();
+    *active_probe.lock().unwrap() = Some(CommitProbe {
+        target_space_id: shared_space_id.clone(),
+        target_space_ext: oc_shared.to_owned(),
+        watched_conn: conn_own.clone(),
+        check_handle: guest2_handle.clone(),
+        channels: h.channels.clone(),
+        release: release_4d1,
+    });
+    let mut guest2 = PrincipalRef::human("ou_r24_shared_guest2", "Shared Guest2");
+    guest2.kind = PrincipalKind::ExternalGuest;
+    guest2.is_external = true;
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_r24_shared_add"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 40),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 40),
+            payload: InboundEvent::MembershipChanged(MembershipEvent {
+                space_id: RemoteSpaceId::from(oc_shared),
+                change: MembershipChangeKind::Added,
+                members: vec![SpaceMember {
+                    principal: guest2,
+                    role: MemberRole::Member,
+                    joined_at: Some(TimestampMs::new(now + 40)),
+                }],
+                external_boundary: Some(ExternalBoundary::HasExternal),
+                member_count: Some(3),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), sync_4d1)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Some(inbound_v2::MemberSyncOutcome::Stale)
+    );
+    assert_eq!(snapshots.lock().unwrap().len(), 1);
+    assert!(!snapshots.lock().unwrap()[0].inflight);
+    assert!(has_member_handle(&shared_space_id, &guest2_handle));
+
+    // 4d-ii: direct `on_space_event(MembersAdded)` & `on_space_event(MembersRemoved)` on `conn_bot`.
+    let (sync_4d2, release_4d2) = spawn_and_park_uncancelled(
+        &h.channels,
+        &conn_own,
+        &own_bound,
+        &own_driver,
+        oc_shared,
+        false,
+    )
+    .await;
+
+    let carol_handle = "fake-realm-1:id:ou_r24_carol".to_owned();
+    snapshots.lock().unwrap().clear();
+    *active_probe.lock().unwrap() = Some(CommitProbe {
+        target_space_id: shared_space_id.clone(),
+        target_space_ext: oc_shared.to_owned(),
+        watched_conn: conn_own.clone(),
+        check_handle: carol_handle.clone(),
+        channels: h.channels.clone(),
+        release: release_4d2,
+    });
+    h.channels
+        .on_space_event(
+            WS,
+            &conn_bot,
+            steve_channels::channel::SpaceEvent::MembersAdded {
+                space_ext_id: oc_shared.to_owned(),
+                members: vec![steve_channels::channel::MemberInfo {
+                    handle: steve_channels::channel::HandleRef::new(ext_ws::SYSTEM, &carol_handle),
+                    aliases: Vec::new(),
+                    name: "Carol".to_owned(),
+                    avatar_asset_id: None,
+                    role: "member".to_owned(),
+                    external: false,
+                }],
+                has_external: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), sync_4d2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Some(inbound_v2::MemberSyncOutcome::Stale)
+    );
+    assert_eq!(snapshots.lock().unwrap().len(), 1);
+    assert!(!snapshots.lock().unwrap()[0].inflight);
+    assert!(has_member_handle(&shared_space_id, &carol_handle));
+
+    let (sync_4d3, release_4d3) = spawn_and_park_uncancelled(
+        &h.channels,
+        &conn_own,
+        &own_bound,
+        &own_driver,
+        oc_shared,
+        false,
+    )
+    .await;
+
+    snapshots.lock().unwrap().clear();
+    *active_probe.lock().unwrap() = Some(CommitProbe {
+        target_space_id: shared_space_id.clone(),
+        target_space_ext: oc_shared.to_owned(),
+        watched_conn: conn_own.clone(),
+        check_handle: ada_handle.clone(),
+        channels: h.channels.clone(),
+        release: release_4d3,
+    });
+    h.channels
+        .on_space_event(
+            WS,
+            &conn_bot,
+            steve_channels::channel::SpaceEvent::MembersRemoved {
+                space_ext_id: oc_shared.to_owned(),
+                members: vec![steve_channels::channel::HandleRef::new(
+                    ext_ws::SYSTEM,
+                    &ada_handle,
+                )],
+                has_external: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), sync_4d3)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Some(inbound_v2::MemberSyncOutcome::Stale)
+    );
+    assert_eq!(snapshots.lock().unwrap().len(), 1);
+    assert!(!snapshots.lock().unwrap()[0].inflight);
+    assert!(!has_member_handle(&shared_space_id, &ada_handle));
+
+    // 4e. DM `MembershipChanged(Added)` invalidates `members_complete`, `verified_conn`, and
+    //     in-flight DM sync in the same single transaction.
+    let oc_dm_gap = "oc_r2_4_dm_gap_000000000000003";
+    own_driver.set_space(
+        dm_meta(
+            oc_dm_gap,
+            V2SpaceKind::Direct,
+            Some(2),
+            Some(2),
+            Some(0),
+            ExternalBoundary::InternalOnly,
+        ),
+        page(two_members, true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        env_msg(
+            "ev_r24_dm_seed",
+            oc_dm_gap,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "seed dm gap",
+            true,
+            now + 50,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(
+        h.channels
+            .sync_space_members_v2(WS, &conn_own, oc_dm_gap)
+            .await
+            .unwrap()
+    );
+    let dm_space_id = space_id_of(&conn_own, oc_dm_gap);
+
+    let (sync_4e, release_4e) = spawn_and_park_uncancelled(
+        &h.channels,
+        &conn_own,
+        &own_bound,
+        &own_driver,
+        oc_dm_gap,
+        true,
+    )
+    .await;
+
+    let dm_extra_handle = "fake-realm-1:id:ou_r24_dm_extra".to_owned();
+    snapshots.lock().unwrap().clear();
+    *active_probe.lock().unwrap() = Some(CommitProbe {
+        target_space_id: dm_space_id.clone(),
+        target_space_ext: oc_dm_gap.to_owned(),
+        watched_conn: conn_own.clone(),
+        check_handle: dm_extra_handle.clone(),
+        channels: h.channels.clone(),
+        release: release_4e,
+    });
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_r24_dm_add"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 60),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 60),
+            payload: InboundEvent::MembershipChanged(MembershipEvent {
+                space_id: RemoteSpaceId::from(oc_dm_gap),
+                change: MembershipChangeKind::Added,
+                members: vec![SpaceMember {
+                    principal: PrincipalRef::human("ou_r24_dm_extra", "Extra"),
+                    role: MemberRole::Member,
+                    joined_at: Some(TimestampMs::new(now + 60)),
+                }],
+                external_boundary: None,
+                member_count: Some(3),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), sync_4e)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Some(inbound_v2::MemberSyncOutcome::Stale)
+    );
+    {
+        let recorded = snapshots.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let s = &recorded[0];
+        assert!(s.member_present);
+        assert!(!s.members_complete);
+        assert_eq!(s.verified_conn, None);
+        assert!(!s.inflight);
+    }
+    assert!(has_member_handle(&dm_space_id, &dm_extra_handle));
+
+    // Break observer Arc -> Channels cycle before `Harness` drop (also guarded on panic unwind).
+    drop(_active_probe_guard);
+}
+
+/// R2-5a regression: (1) a member sync invalidated before `get_space` returns `avatar_asset_id: None`
+/// must bail out as `Stale` without stamping the 6 h absent-avatar cooldown; (2) `AvatarChanged`
+/// on a shared space invalidates every active connection's `GroupAvatarBackfillCache` revision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_5_stale_get_space_skips_absent_avatar_cooldown() {
+    use steve_channels::v2_session::V2_CALL_TIMEOUT;
+
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+
+    let (_own_fake, own_driver) = setup_member_sync_group_driver();
+    let (conn_own, own_bound) = h
+        .create_registered_conn(ext_ws::ADAPTER, own_driver.clone())
+        .await;
+    let (_bot_fake, bot_driver) = setup_member_sync_bot_group_driver();
+    let (conn_bot, bot_bound) = h
+        .create_registered_conn(ext_ws::BOT_ADAPTER, bot_driver.clone())
+        .await;
+
+    let two_members = vec![
+        human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner),
+        human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
+    ];
+
+    // 5a-1: Single connection stale at `get_space` via `CapabilitiesChanged` (does NOT bump avatar_rev).
+    let oc_stale_abs = "oc_r2_5_stale_absent_000000001";
+    own_driver.set_space(
+        mk_test_group_meta(oc_stale_abs, "失活无头像群", None),
+        page(two_members.clone(), true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        env_msg(
+            "ev_r25_5a1_seed",
+            oc_stale_abs,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "seed named group",
+            true,
+            now - 1_000,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_r25_5a1_clear"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now - 500),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now - 500),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_stale_abs),
+                change: SpaceChangeKind::AvatarChanged,
+                metadata: None,
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(!inbound_v2::group_avatar_backfill_is_suppressed(
+        &h.channels,
+        &conn_own,
+        oc_stale_abs
+    ));
+
+    let gs_entered = Arc::new(tokio::sync::Notify::new());
+    let gs_release = Arc::new(tokio::sync::Notify::new());
+    own_driver.set_get_space_barrier(oc_stale_abs, gs_entered.clone(), gs_release.clone());
+    let wait_gs = gs_entered.notified();
+    tokio::pin!(wait_gs);
+    wait_gs.as_mut().enable();
+    let list_before = own_driver.list_members_calls(oc_stale_abs);
+    let sync_5a1 = {
+        let ch = h.channels.clone();
+        let conn = conn_own.clone();
+        let bound = own_bound.clone();
+        tokio::spawn(async move {
+            inbound_v2::run_member_sync_v2_uncancelled_for_test(
+                &ch,
+                WS,
+                &conn,
+                &bound,
+                oc_stale_abs,
+                false,
+                V2_CALL_TIMEOUT,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait_gs)
+        .await
+        .expect("5a1 get_space barrier entered");
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_r25_5a1_caps"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now),
+            payload: InboundEvent::CapabilitiesChanged(
+                own_bound.effective_hello().capabilities.clone(),
+            ),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    own_driver.clear_get_space_barrier(oc_stale_abs);
+    gs_release.notify_waiters();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), sync_5a1)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Some(inbound_v2::MemberSyncOutcome::Stale)
+    );
+    assert_eq!(
+        own_driver.list_members_calls(oc_stale_abs),
+        list_before,
+        "stale get_space result must skip list_members RPCs"
+    );
+    assert!(
+        !inbound_v2::group_avatar_backfill_is_suppressed(&h.channels, &conn_own, oc_stale_abs),
+        "stale get_space(None) must never stamp 6 h absent cooldown"
+    );
+
+    own_driver.set_space(
+        mk_test_group_meta(oc_stale_abs, "失活无头像群", Some("ast_r25_recovered")),
+        page(two_members.clone(), true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        env_msg(
+            "ev_r25_5a1_backfill",
+            oc_stale_abs,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "trigger avatar backfill",
+            false,
+            now + 10,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    eventually("5a1 recovers avatar without 6 h cooldown", || async {
+        h.v2_meta(&conn_own, oc_stale_abs)
+            .and_then(|m| m.avatar_asset_id)
+            .as_deref()
+            == Some("ast_r25_recovered")
+    })
+    .await;
+
+    // 5a-2: Dual-connection shared space `AvatarChanged(None)` on `conn_bot` invalidates
+    //       in-flight `get_space(None)` revision on `conn_own`.
+    let oc_shared_av = "oc_r2_5_shared_av_000000000002";
+    h.store()
+        .write(|w| -> steve_channels::ChannelResult<()> {
+            let (sp, _) = spaces::locate_or_create(
+                w,
+                &NewSpace {
+                    ws: WS,
+                    system_id: ext_ws::SYSTEM,
+                    connection_id: &conn_own,
+                    kind: steve_channels::channel::SpaceKind::Group,
+                    external_id: oc_shared_av,
+                    name: "共群无头像校验",
+                    member_count: 2,
+                    bot_count: Some(1),
+                    has_external: false,
+                    membership_verified_conn: None,
+                    participation_mode: steve_types::ParticipationMode::Active,
+                    now,
+                    platform: Some("feishu"),
+                },
+            )?;
+            registration::see(w, WS, &sp.id, &conn_bot, Some("feishu"), now)?;
+            Ok(())
+        })
+        .unwrap();
+    own_driver.set_space(
+        mk_test_group_meta(oc_shared_av, "共群无头像校验", None),
+        page(two_members.clone(), true),
+    );
+    bot_driver.set_space(
+        mk_test_group_meta(oc_shared_av, "共群无头像校验", None),
+        page(two_members.clone(), true),
+    );
+
+    let gs2_entered = Arc::new(tokio::sync::Notify::new());
+    let gs2_release = Arc::new(tokio::sync::Notify::new());
+    own_driver.set_get_space_barrier(oc_shared_av, gs2_entered.clone(), gs2_release.clone());
+    let wait_gs2 = gs2_entered.notified();
+    tokio::pin!(wait_gs2);
+    wait_gs2.as_mut().enable();
+    let sync_5a2 = {
+        let ch = h.channels.clone();
+        let conn = conn_own.clone();
+        let bound = own_bound.clone();
+        tokio::spawn(async move {
+            inbound_v2::run_member_sync_v2_uncancelled_for_test(
+                &ch,
+                WS,
+                &conn,
+                &bound,
+                oc_shared_av,
+                false,
+                V2_CALL_TIMEOUT,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait_gs2)
+        .await
+        .expect("5a2 get_space barrier entered");
+
+    own_driver.set_space(
+        mk_test_group_meta(oc_shared_av, "共群无头像校验", Some("ast_shared_av_new")),
+        page(two_members, true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_r25_5a2_bot_av"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 20),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 20),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_shared_av),
+                change: SpaceChangeKind::AvatarChanged,
+                metadata: None,
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    own_driver.clear_get_space_barrier(oc_shared_av);
+    gs2_release.notify_waiters();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), sync_5a2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Some(inbound_v2::MemberSyncOutcome::Complete)
+    );
+    assert!(
+        !inbound_v2::group_avatar_backfill_is_suppressed(&h.channels, &conn_own, oc_shared_av),
+        "bot-received AvatarChanged(None) must keep conn_own out of 6 h absent cooldown"
+    );
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        env_msg(
+            "ev_r25_5a2_msg",
+            oc_shared_av,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "backfill shared avatar",
+            false,
+            now + 30,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    eventually("5a2 backfills shared avatar on conn_own", || async {
+        h.v2_meta(&conn_own, oc_shared_av)
+            .and_then(|m| m.avatar_asset_id)
+            .as_deref()
+            == Some("ast_shared_av_new")
+    })
+    .await;
+}
+
+/// R2-5b regression: a cold-start member sync (`initial_name.is_none()`, `initial_avatar == None`)
+/// compares `cur_avatar != initial_avatar` unconditionally so a concurrently created space row's
+/// newer `avatar_asset_id` is never rolled back to pre-pagination metadata, while still filling an
+/// absent avatar when the concurrent row has `avatar_asset_id == None`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_5_cold_start_sync_without_initial_row_preserves_concurrent_avatar() {
+    use steve_channels::v2_session::V2_CALL_TIMEOUT;
+
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let (_fake, driver) = setup_member_sync_group_driver();
+    let (conn, bound) = h
+        .create_registered_conn(ext_ws::ADAPTER, driver.clone())
+        .await;
+    let now = h.channels.now();
+    let two_members = vec![
+        human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner),
+        human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
+    ];
+
+    async fn spawn_and_park_cold_sync(
+        channels: &Channels,
+        conn: &str,
+        driver: &ScriptedDmDriver,
+        space_ext: &str,
+    ) -> (
+        tokio::task::JoinHandle<steve_channels::ChannelResult<bool>>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        driver.set_list_members_barrier(space_ext, entered.clone(), release.clone());
+        let wait = entered.notified();
+        tokio::pin!(wait);
+        wait.as_mut().enable();
+        let ch = channels.clone();
+        let c = conn.to_owned();
+        let space = space_ext.to_owned();
+        let handle = tokio::spawn(async move { ch.sync_space_members_v2(WS, &c, &space).await });
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("cold-start sync parked in list_members");
+        driver.clear_list_members_barrier(space_ext);
+        (handle, release)
+    }
+
+    // 5b-1: Concurrent space creation with `ast_cold_newer` while sync started before row existed.
+    let oc_cold_roll = "oc_r2_5_cold_roll_00000000001";
+    assert!(h.v2_meta(&conn, oc_cold_roll).is_none());
+    driver.set_space(
+        mk_test_group_meta(oc_cold_roll, "冷启动回滚群", Some("ast_cold_old")),
+        page(two_members.clone(), true),
+    );
+    let (sync_1, release_1) =
+        spawn_and_park_cold_sync(&h.channels, &conn, &driver, oc_cold_roll).await;
+
+    driver.set_space(
+        mk_test_group_meta(oc_cold_roll, "冷启动回滚群", Some("ast_cold_newer")),
+        page(two_members.clone(), true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_r25_5b1_create",
+            oc_cold_roll,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "create row with newer avatar",
+            true,
+            now,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        h.v2_meta(&conn, oc_cold_roll)
+            .and_then(|m| m.avatar_asset_id)
+            .as_deref(),
+        Some("ast_cold_newer")
+    );
+
+    release_1.notify_waiters();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), sync_1)
+            .await
+            .expect("5b-1 sync joins")
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(
+        h.v2_meta(&conn, oc_cold_roll)
+            .and_then(|m| m.avatar_asset_id)
+            .as_deref(),
+        Some("ast_cold_newer"),
+        "cold-start member sync without initial DB row must never roll back ast_cold_newer"
+    );
+    assert_eq!(
+        h.eval_space(&conn, oc_cold_roll).scope,
+        AudienceScope::Workspace
+    );
+
+    // 5b-2: Concurrent space creation with `None` avatar must still receive the fetched avatar.
+    let oc_cold_fill = "oc_r2_5_cold_fill_00000000002";
+    assert!(h.v2_meta(&conn, oc_cold_fill).is_none());
+    driver.set_space(
+        mk_test_group_meta(oc_cold_fill, "冷启动补齐群", Some("ast_cold_fetched")),
+        page(two_members.clone(), true),
+    );
+    let (sync_2, release_2) =
+        spawn_and_park_cold_sync(&h.channels, &conn, &driver, oc_cold_fill).await;
+
+    driver.set_space(
+        mk_test_group_meta(oc_cold_fill, "冷启动补齐群", None),
+        page(two_members, true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bound,
+        env_msg(
+            "ev_r25_5b2_create",
+            oc_cold_fill,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "create row without avatar",
+            true,
+            now + 10,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        h.v2_meta(&conn, oc_cold_fill)
+            .and_then(|m| m.avatar_asset_id),
+        None
+    );
+
+    release_2.notify_waiters();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), sync_2)
+            .await
+            .expect("5b-2 sync joins")
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(
+        h.v2_meta(&conn, oc_cold_fill)
+            .and_then(|m| m.avatar_asset_id)
+            .as_deref(),
+        Some("ast_cold_fetched"),
+        "cold-start member sync must still backfill avatar when concurrent row has None"
+    );
+}
+
+/// R3-N2 regression: aborting a standalone `v2_session::run_v2_session` task must unregister the
+/// driver and invalidate in-flight member syncs synchronously inside `SessionExitGuard::drop`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_n2_aborted_v2_session_drop_guard_invalidates_member_sync() {
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let (fake, driver) = setup_member_sync_group_driver();
+    let two_members = vec![
+        human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner),
+        human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
+    ];
+    let oc_abort = "oc_r3_n2_abort_guard_000000001";
+    driver.set_space(
+        mk_test_group_meta(oc_abort, "会话强杀清理群", None),
+        page(two_members, true),
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    driver.set_list_members_barrier(oc_abort, entered.clone(), release.clone());
+    let wait = entered.notified();
+    tokio::pin!(wait);
+    wait.as_mut().enable();
+
+    let (conn_sess, _) = h
+        .create_registered_conn(ext_ws::ADAPTER, driver.clone())
+        .await;
+    h.channels.drivers().unregister(&conn_sess);
+
+    let sess_cancel = tokio_util::sync::CancellationToken::new();
+    let cfg = v2_session::V2SessionConfig {
+        reconnect_base: Duration::from_millis(20),
+        reconnect_max: Duration::from_millis(80),
+        call_timeout: Duration::from_secs(5),
+        gap_page_limit: 50,
+        gap_max_pages: 3,
+        gap_max_spaces: 10,
+        ..v2_session::V2SessionConfig::default()
+    };
+    let sess_task = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_sess.clone(),
+        driver.clone(),
+        cfg,
+        sess_cancel,
+    ));
+    eventually("v2_session registers driver and subscribes", || async {
+        h.channels.drivers().get(&conn_sess).is_some() && fake.subscriber_count() > 0
+    })
+    .await;
+
+    fake.inject_message(
+        RemoteSpaceId::from(oc_abort),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("trigger before abort"),
+        None,
+        None,
+    );
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("member sync parked in list_members");
+    assert!(inbound_v2::member_sync_is_inflight(
+        &h.channels,
+        &conn_sess,
+        oc_abort
+    ));
+
+    sess_task.abort();
+    let join_err = sess_task
+        .await
+        .expect_err("aborted task must return JoinError::Cancelled");
+    assert!(join_err.is_cancelled());
+    assert!(
+        h.channels.drivers().get(&conn_sess).is_none(),
+        "SessionExitGuard::drop must unregister driver on abort"
+    );
+    assert!(
+        !inbound_v2::member_sync_is_inflight(&h.channels, &conn_sess, oc_abort),
+        "SessionExitGuard::drop must invalidate in-flight member sync on abort"
+    );
+
+    driver.clear_list_members_barrier(oc_abort);
+    release.notify_waiters();
+    eventually("aborted session sync drains", || async {
+        driver.active_list_members() == 0
+    })
+    .await;
+    assert!(
+        h.v2_meta(&conn_sess, oc_abort)
+            .is_none_or(|m| !m.members_complete),
+        "in-flight sync from aborted session must never commit members_complete"
+    );
+    assert_eq!(
+        h.eval_space(&conn_sess, oc_abort).scope,
+        AudienceScope::SpaceOnly
+    );
+}
+
+/// S1 regression: (a) a peer connection's `SpaceUpdated(Joined, metadata: None)` on a shared group
+/// must clear every active connection's absent-avatar cooldown so other connections do not wait
+/// 6 hours before backfilling; (b) `SpaceUpdated(Renamed)` only invalidates absent-avatar cooldowns
+/// when it actually introduces a new sanitized `avatar_asset_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1_shared_space_joined_without_metadata_clears_peer_avatar_cooldown() {
+    use steve_channels::v2_session::V2_CALL_TIMEOUT;
+
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+
+    let (_own_fake, own_driver) = setup_member_sync_group_driver();
+    let (conn_own, own_bound) = h
+        .create_registered_conn(ext_ws::ADAPTER, own_driver.clone())
+        .await;
+    let (_bot_fake, bot_driver) = setup_member_sync_bot_group_driver();
+    let (conn_bot, bot_bound) = h
+        .create_registered_conn(ext_ws::BOT_ADAPTER, bot_driver.clone())
+        .await;
+
+    let two_members = vec![
+        human_member(DEFAULT_OWNER_ID, "Owner", MemberRole::Owner),
+        human_member(DEFAULT_PEER_ID, "Ada", MemberRole::Member),
+    ];
+
+    // Sub-case A: `Joined` without `metadata` on `conn_bot` must clear `conn_own`'s 6 h absent
+    // avatar cooldown in the same `space_joined` SQLite write transaction.
+    let oc_s1_joined = "oc_s1_joined_shared_000000001";
+    h.store()
+        .write(|w| -> steve_channels::ChannelResult<()> {
+            let (sp, _) = spaces::locate_or_create(
+                w,
+                &NewSpace {
+                    ws: WS,
+                    system_id: ext_ws::SYSTEM,
+                    connection_id: &conn_own,
+                    kind: steve_channels::channel::SpaceKind::Group,
+                    external_id: oc_s1_joined,
+                    name: "共群加入清冷却",
+                    member_count: 2,
+                    bot_count: Some(1),
+                    has_external: false,
+                    membership_verified_conn: None,
+                    participation_mode: steve_types::ParticipationMode::Active,
+                    now,
+                    platform: Some("feishu"),
+                },
+            )?;
+            registration::see(w, WS, &sp.id, &conn_bot, Some("feishu"), now)?;
+            Ok(())
+        })
+        .unwrap();
+    own_driver.set_space(
+        mk_test_group_meta(oc_s1_joined, "共群加入清冷却", None),
+        page(two_members.clone(), true),
+    );
+    bot_driver.set_space(
+        mk_test_group_meta(oc_s1_joined, "共群加入清冷却", None),
+        page(two_members.clone(), true),
+    );
+
+    assert_eq!(
+        inbound_v2::run_member_sync_v2_uncancelled_for_test(
+            &h.channels,
+            WS,
+            &conn_own,
+            &own_bound,
+            oc_s1_joined,
+            false,
+            V2_CALL_TIMEOUT,
+        )
+        .await
+        .unwrap(),
+        Some(inbound_v2::MemberSyncOutcome::Complete)
+    );
+    assert!(
+        inbound_v2::group_avatar_backfill_is_suppressed(&h.channels, &conn_own, oc_s1_joined),
+        "conn_own must start in 6 h absent-avatar cooldown"
+    );
+
+    // Update ONLY `own_driver` so `bot_driver`'s follow-up sync inside `SpaceChangeKind::Joined`
+    // continues to observe no avatar.
+    own_driver.set_space(
+        mk_test_group_meta(oc_s1_joined, "共群加入清冷却", Some("ast_s1_joined_new")),
+        page(two_members.clone(), true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_s1_bot_joined_no_meta"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 10),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 10),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_s1_joined),
+                change: SpaceChangeKind::Joined,
+                metadata: None,
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !inbound_v2::group_avatar_backfill_is_suppressed(&h.channels, &conn_own, oc_s1_joined),
+        "bot-received Joined(metadata: None) must clear conn_own absent-avatar cooldown"
+    );
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &own_bound,
+        env_msg(
+            "ev_s1_own_msg",
+            oc_s1_joined,
+            PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+            ActorOrigin::Peer,
+            "backfill after peer joined",
+            false,
+            now + 20,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    eventually(
+        "s1 backfills shared avatar on conn_own after peer Joined",
+        || async {
+            h.v2_meta(&conn_own, oc_s1_joined)
+                .and_then(|m| m.avatar_asset_id)
+                .as_deref()
+                == Some("ast_s1_joined_new")
+        },
+    )
+    .await;
+
+    // Sub-case B: `Renamed` without a new avatar preserves cooldown; `Renamed` carrying a new
+    // sanitized `avatar_asset_id` clears peer cooldowns immediately.
+    let oc_s1_rename = "oc_s1_rename_shared_000000002";
+    h.store()
+        .write(|w| -> steve_channels::ChannelResult<()> {
+            let (sp, _) = spaces::locate_or_create(
+                w,
+                &NewSpace {
+                    ws: WS,
+                    system_id: ext_ws::SYSTEM,
+                    connection_id: &conn_own,
+                    kind: steve_channels::channel::SpaceKind::Group,
+                    external_id: oc_s1_rename,
+                    name: "共群改名校验",
+                    member_count: 2,
+                    bot_count: Some(1),
+                    has_external: false,
+                    membership_verified_conn: None,
+                    participation_mode: steve_types::ParticipationMode::Active,
+                    now,
+                    platform: Some("feishu"),
+                },
+            )?;
+            registration::see(w, WS, &sp.id, &conn_bot, Some("feishu"), now)?;
+            Ok(())
+        })
+        .unwrap();
+    own_driver.set_space(
+        mk_test_group_meta(oc_s1_rename, "共群改名校验", None),
+        page(two_members.clone(), true),
+    );
+    bot_driver.set_space(
+        mk_test_group_meta(oc_s1_rename, "共群改名校验", None),
+        page(two_members.clone(), true),
+    );
+    assert_eq!(
+        inbound_v2::run_member_sync_v2_uncancelled_for_test(
+            &h.channels,
+            WS,
+            &conn_own,
+            &own_bound,
+            oc_s1_rename,
+            false,
+            V2_CALL_TIMEOUT,
+        )
+        .await
+        .unwrap(),
+        Some(inbound_v2::MemberSyncOutcome::Complete)
+    );
+    assert!(inbound_v2::group_avatar_backfill_is_suppressed(
+        &h.channels,
+        &conn_own,
+        oc_s1_rename
+    ));
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_s1_renamed_no_avatar"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 30),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 30),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_s1_rename),
+                change: SpaceChangeKind::Renamed,
+                metadata: Some(mk_test_group_meta(oc_s1_rename, "改名无头像", None)),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(
+        inbound_v2::group_avatar_backfill_is_suppressed(&h.channels, &conn_own, oc_s1_rename),
+        "pure Renamed without avatar must preserve conn_own cooldown"
+    );
+
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_s1_renamed_with_avatar"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 40),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 40),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_s1_rename),
+                change: SpaceChangeKind::Renamed,
+                metadata: Some(mk_test_group_meta(
+                    oc_s1_rename,
+                    "改名带新头像",
+                    Some("ast_s1_renamed_new"),
+                )),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !inbound_v2::group_avatar_backfill_is_suppressed(&h.channels, &conn_own, oc_s1_rename),
+        "bot-received Renamed with new avatar_asset_id must clear conn_own absent-avatar cooldown"
+    );
+    assert_eq!(
+        h.v2_meta(&conn_own, oc_s1_rename)
+            .and_then(|m| m.avatar_asset_id)
+            .as_deref(),
+        Some("ast_s1_renamed_new")
+    );
+
+    // Sub-case C (R3 / N4): an empty-name `Renamed` carrying a new sanitized `avatar_asset_id`
+    // must clear `space_prefetch` cooldown on the receiving connection, whereas an empty-name
+    // `Renamed` without a new avatar must preserve it.
+    let oc_s1_prefetch = "oc_s1_renamed_prefetch_0000001";
+    h.store()
+        .write(|w| -> steve_channels::ChannelResult<()> {
+            let (sp, _) = spaces::locate_or_create(
+                w,
+                &NewSpace {
+                    ws: WS,
+                    system_id: ext_ws::SYSTEM,
+                    connection_id: &conn_bot,
+                    kind: steve_channels::channel::SpaceKind::Group,
+                    external_id: oc_s1_prefetch,
+                    name: "",
+                    member_count: 2,
+                    bot_count: Some(1),
+                    has_external: false,
+                    membership_verified_conn: Some(&conn_bot),
+                    participation_mode: steve_types::ParticipationMode::Active,
+                    now,
+                    platform: Some("feishu"),
+                },
+            )?;
+            let _ = sp;
+            Ok(())
+        })
+        .unwrap();
+    bot_driver.set_space(
+        mk_test_group_meta(oc_s1_prefetch, "", None),
+        page(two_members.clone(), true),
+    );
+    let peer = PrincipalRef::human(DEFAULT_PEER_ID, "Ada");
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        env_msg(
+            "ev_s1_pf_1",
+            oc_s1_prefetch,
+            peer.clone(),
+            ActorOrigin::Peer,
+            "prefetch seed",
+            false,
+            now + 50,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bot_driver.get_space_calls(oc_s1_prefetch), 1);
+
+    // Second message while cached empty-name cooldown is active must not call `get_space` again.
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        env_msg(
+            "ev_s1_pf_2",
+            oc_s1_prefetch,
+            peer.clone(),
+            ActorOrigin::Peer,
+            "prefetch suppressed",
+            false,
+            now + 60,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bot_driver.get_space_calls(oc_s1_prefetch),
+        1,
+        "unnamed space prefetch must stay suppressed during cooldown"
+    );
+
+    // Empty-name `Renamed` without a new avatar must keep `space_prefetch` cooldown intact.
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_s1_pf_renamed_no_avatar"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 65),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 65),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_s1_prefetch),
+                change: SpaceChangeKind::Renamed,
+                metadata: Some(mk_test_group_meta(oc_s1_prefetch, "", None)),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        env_msg(
+            "ev_s1_pf_3",
+            oc_s1_prefetch,
+            peer.clone(),
+            ActorOrigin::Peer,
+            "still suppressed after avatarless empty Renamed",
+            false,
+            now + 70,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bot_driver.get_space_calls(oc_s1_prefetch),
+        1,
+        "empty-name Renamed without new avatar must preserve space_prefetch cooldown"
+    );
+
+    // Empty-name `Renamed` with a new sanitized avatar must clear `space_prefetch` cooldown so the
+    // next inbound message performs a fresh `get_space` call.
+    bot_driver.set_space(
+        mk_test_group_meta(oc_s1_prefetch, "", Some("ast_s1_pf_new")),
+        page(two_members, true),
+    );
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        InboundEnvelope {
+            event_id: EventId::new("ev_s1_pf_renamed_with_avatar"),
+            cursor: None,
+            occurred_at: TimestampMs::new(now + 75),
+            time_precision_ms: 1,
+            received_at: TimestampMs::new(now + 75),
+            payload: InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: RemoteSpaceId::from(oc_s1_prefetch),
+                change: SpaceChangeKind::Renamed,
+                metadata: Some(mk_test_group_meta(
+                    oc_s1_prefetch,
+                    "",
+                    Some("ast_s1_pf_new"),
+                )),
+            }),
+        },
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    inbound_v2::handle_envelope_with_timeout(
+        &h.channels,
+        WS,
+        &bot_bound,
+        env_msg(
+            "ev_s1_pf_4",
+            oc_s1_prefetch,
+            peer,
+            ActorOrigin::Peer,
+            "refetch after empty Renamed with new avatar",
+            false,
+            now + 80,
+        ),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bot_driver.get_space_calls(oc_s1_prefetch),
+        2,
+        "empty-name Renamed with new avatar_asset_id must clear space_prefetch cooldown"
+    );
+}
+
+/// S2 regression: if an older `v2_session::run_v2_session` task unwinds and drops its
+/// `SessionExitGuard` AFTER a replacement `BoundDriver` has been registered for the same
+/// `connection_id`, `unregister_if` (`Arc::ptr_eq`) must preserve the replacement driver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s2_stale_session_exit_guard_preserves_replacement_driver() {
+    use steve_channels::v2_session::V2_CALL_TIMEOUT;
+
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let (fake_old, driver_old) = setup_member_sync_group_driver();
+    let (_fake_new, driver_new) = setup_member_sync_group_driver();
+
+    let (conn_sess, _) = h
+        .create_registered_conn(ext_ws::ADAPTER, driver_old.clone())
+        .await;
+    h.channels.drivers().unregister(&conn_sess);
+
+    let sess_cancel = tokio_util::sync::CancellationToken::new();
+    let cfg = v2_session::V2SessionConfig {
+        reconnect_base: Duration::from_millis(20),
+        reconnect_max: Duration::from_millis(80),
+        call_timeout: Duration::from_secs(5),
+        gap_page_limit: 50,
+        gap_max_pages: 3,
+        gap_max_spaces: 10,
+        ..v2_session::V2SessionConfig::default()
+    };
+    let sess_old = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_sess.clone(),
+        driver_old.clone(),
+        cfg,
+        sess_cancel,
+    ));
+    eventually("old v2_session registers driver and subscribes", || async {
+        h.channels.drivers().get(&conn_sess).is_some() && fake_old.subscriber_count() > 0
+    })
+    .await;
+    let old_bound = h.channels.drivers().get(&conn_sess).unwrap();
+
+    // Register a replacement driver for the same connection_id BEFORE the old session exits.
+    let new_bound = v2_session::register_v2_driver(
+        &h.channels,
+        WS,
+        &conn_sess,
+        driver_new.clone(),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(!Arc::ptr_eq(&old_bound, &new_bound));
+    assert!(Arc::ptr_eq(
+        &h.channels.drivers().get(&conn_sess).unwrap(),
+        &new_bound
+    ));
+
+    // Aborting the old session drops its `SessionExitGuard`; it must not evict `new_bound`.
+    sess_old.abort();
+    let join_err = sess_old
+        .await
+        .expect_err("aborted task must return JoinError::Cancelled");
+    assert!(join_err.is_cancelled());
+
+    let current = h
+        .channels
+        .drivers()
+        .get(&conn_sess)
+        .expect("old SessionExitGuard::drop must not unregister newer replacement driver");
+    assert!(
+        Arc::ptr_eq(&current, &new_bound),
+        "registry slot must retain the replacement BoundDriver instance"
+    );
+
+    assert!(
+        h.channels
+            .drivers()
+            .unregister_if(&conn_sess, &old_bound)
+            .is_none(),
+        "unregister_if with stale BoundDriver pointer must leave replacement intact"
+    );
+    assert!(
+        h.channels
+            .drivers()
+            .get(&conn_sess)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &new_bound))
+    );
+    let removed = h.channels.drivers().unregister_if(&conn_sess, &new_bound);
+    assert!(removed.is_some_and(|cur| Arc::ptr_eq(&cur, &new_bound)));
+    assert!(h.channels.drivers().get(&conn_sess).is_none());
+}
+
+fn v2_test_session_cfg() -> v2_session::V2SessionConfig {
+    v2_session::V2SessionConfig {
+        reconnect_base: Duration::from_millis(20),
+        reconnect_max: Duration::from_millis(80),
+        call_timeout: Duration::from_secs(5),
+        gap_page_limit: 50,
+        gap_max_pages: 3,
+        gap_max_spaces: 10,
+        ..v2_session::V2SessionConfig::default()
+    }
+}
+
+async fn seed_active_live_turn_and_prompts(
+    ch: &Channels,
+    bound: &steve_channels::drivers::BoundDriver,
+    conn: &str,
+    prefix: &str,
+    now: i64,
+) -> (
+    steve_channel_api::TurnId,
+    String,
+    String,
+    tokio_util::sync::CancellationToken,
+) {
+    use steve_channel_api::{
+        DEFAULT_HUMAN_INPUT_TIMEOUT_SECS, HumanInputOption, HumanInputQuestion, IdempotencyKey,
+        OutboundTarget, PromptRequestId, TurnId,
+    };
+    use steve_channels::fake::v2::DEFAULT_GROUP_SPACE;
+    use steve_channels::live_turn::{
+        BotPlacementPolicy, OpenBotTurnParams, PendingDecisionKind, SendApprovalParams,
+        SendHumanInputParams,
+    };
+
+    let turn_id = TurnId::new(format!("turn_{prefix}"));
+    let apr_dec = format!("dec_apr_{prefix}");
+    let inp_dec = format!("dec_inp_{prefix}");
+    let hub_space = format!("spc_{prefix}");
+
+    ch.live_turns()
+        .open_bot_turn(
+            bound,
+            None,
+            OpenBotTurnParams {
+                turn_id: turn_id.clone(),
+                idempotency_key: IdempotencyKey::new(format!("{prefix}-open")),
+                workspace_id: WS.to_owned(),
+                connection_id: conn.to_owned(),
+                hub_space_id: hub_space.clone(),
+                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                space_kind: V2SpaceKind::Group,
+                existing_thread_id: None,
+                trigger_locator: None,
+                trigger_message_id: None,
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                task_id: Some(format!("item_{prefix}")),
+                placement: BotPlacementPolicy::default(),
+                can_stop: true,
+                locale: Some("zh-CN".to_owned()),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    ch.live_turns()
+        .send_approval_prompt(
+            bound,
+            None,
+            SendApprovalParams {
+                request_id: PromptRequestId::new(format!("apr_{prefix}")),
+                idempotency_key: IdempotencyKey::new(format!("{prefix}-apr")),
+                decision_id: Some(apr_dec.clone()),
+                turn_id: Some(turn_id.clone()),
+                workspace_id: WS.to_owned(),
+                connection_id: conn.to_owned(),
+                hub_space_id: hub_space.clone(),
+                target: OutboundTarget::main_timeline(DEFAULT_GROUP_SPACE),
+                requester: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                tool_name: "shell.exec".to_owned(),
+                reason: "Run check".to_owned(),
+                rule_note: None,
+                locale: Some("zh-CN".to_owned()),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    ch.live_turns()
+        .send_human_input_prompt(
+            bound,
+            None,
+            SendHumanInputParams {
+                request_id: PromptRequestId::new(format!("inp_{prefix}")),
+                idempotency_key: IdempotencyKey::new(format!("{prefix}-inp")),
+                decision_id: Some(inp_dec.clone()),
+                turn_id: Some(turn_id.clone()),
+                workspace_id: WS.to_owned(),
+                connection_id: conn.to_owned(),
+                hub_space_id: hub_space,
+                target: OutboundTarget::main_timeline(DEFAULT_GROUP_SPACE),
+                requester: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                owner_principal_ids: vec![PrincipalId::new(DEFAULT_OWNER_ID)],
+                title: Some("Target".to_owned()),
+                questions: vec![HumanInputQuestion {
+                    id: "env".to_owned(),
+                    prompt: "Which env?".to_owned(),
+                    options: vec![
+                        HumanInputOption {
+                            value: "staging".to_owned(),
+                            label: "Staging".to_owned(),
+                            description: None,
+                        },
+                        HumanInputOption {
+                            value: "prod".to_owned(),
+                            label: "Production".to_owned(),
+                            description: None,
+                        },
+                    ],
+                    multi_select: false,
+                    allow_free_text: true,
+                    required: true,
+                }],
+                timeout_secs: DEFAULT_HUMAN_INPUT_TIMEOUT_SECS,
+                locale: Some("zh-CN".to_owned()),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    let cancel_tok = ch
+        .live_turns()
+        .cancel_token(&turn_id)
+        .expect("active turn cancel token");
+    assert!(ch.live_turns().active_turn_ids().contains(&turn_id));
+    assert!(!cancel_tok.is_cancelled());
+    assert_eq!(
+        ch.live_turns().pending_decision_target(&apr_dec),
+        Some((PendingDecisionKind::Approval, conn.to_owned()))
+    );
+    assert_eq!(
+        ch.live_turns().pending_decision_target(&inp_dec),
+        Some((PendingDecisionKind::HumanInput, conn.to_owned()))
+    );
+    (turn_id, apr_dec, inp_dec, cancel_tok)
+}
+
+/// M1 regression: when an older `v2_session::run_v2_session` task unwinds and drops its
+/// `SessionExitGuard` AFTER a replacement session has registered AND opened an active live turn
+/// + approval/human-input prompts, `SessionExitGuard::drop` must preserve the replacement
+/// session's live turn, cancel token, approval, and human-input state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m1_stale_session_exit_guard_preserves_replacement_live_turns() {
+    use steve_channels::live_turn::PendingDecisionKind;
+
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+    let (fake_old, driver_old) = setup_member_sync_bot_group_driver();
+    let (fake_new, driver_new) = setup_member_sync_bot_group_driver();
+
+    let (conn_bot, _) = h
+        .create_registered_conn(ext_ws::BOT_ADAPTER, driver_old.clone())
+        .await;
+    h.channels.drivers().unregister(&conn_bot);
+
+    let cancel_old = tokio_util::sync::CancellationToken::new();
+    let sess_old = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_old.clone(),
+        v2_test_session_cfg(),
+        cancel_old,
+    ));
+    eventually(
+        "old bot session registers driver and subscribes",
+        || async {
+            h.channels.drivers().get(&conn_bot).is_some() && fake_old.subscriber_count() > 0
+        },
+    )
+    .await;
+    let old_bound = h.channels.drivers().get(&conn_bot).unwrap();
+
+    let cancel_new = tokio_util::sync::CancellationToken::new();
+    let sess_new = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_new.clone(),
+        v2_test_session_cfg(),
+        cancel_new,
+    ));
+    eventually(
+        "replacement bot session supersedes driver and subscribes",
+        || async {
+            h.channels
+                .drivers()
+                .get(&conn_bot)
+                .is_some_and(|cur| !Arc::ptr_eq(&cur, &old_bound))
+                && fake_new.subscriber_count() > 0
+        },
+    )
+    .await;
+    let new_bound = h.channels.drivers().get(&conn_bot).unwrap();
+
+    let (turn_b, apr_b, inp_b, turn_cancel) =
+        seed_active_live_turn_and_prompts(&h.channels, &new_bound, &conn_bot, "m1_b", now).await;
+
+    sess_old.abort();
+    assert!(sess_old.await.unwrap_err().is_cancelled());
+
+    assert!(
+        h.channels
+            .drivers()
+            .get(&conn_bot)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &new_bound)),
+        "replacement BoundDriver must remain registered after old guard drop"
+    );
+    assert!(
+        h.channels.live_turns().active_turn_ids().contains(&turn_b),
+        "stale SessionExitGuard::drop must preserve replacement active live turn"
+    );
+    assert!(
+        !turn_cancel.is_cancelled(),
+        "stale SessionExitGuard::drop must not cancel replacement turn token"
+    );
+    assert_eq!(
+        h.channels.live_turns().pending_decision_target(&apr_b),
+        Some((PendingDecisionKind::Approval, conn_bot.clone())),
+        "stale SessionExitGuard::drop must preserve replacement approval prompt"
+    );
+    assert_eq!(
+        h.channels.live_turns().pending_decision_target(&inp_b),
+        Some((PendingDecisionKind::HumanInput, conn_bot.clone())),
+        "stale SessionExitGuard::drop must preserve replacement human-input prompt"
+    );
+
+    sess_new.abort();
+    assert!(sess_new.await.unwrap_err().is_cancelled());
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+    assert!(!h.channels.live_turns().active_turn_ids().contains(&turn_b));
+    assert!(turn_cancel.is_cancelled());
+    assert!(!h.channels.live_turns().has_pending_decision(&apr_b));
+    assert!(!h.channels.live_turns().has_pending_decision(&inp_b));
+}
+
+/// M2 regression: aborting while `register_v2_driver` is suspended in
+/// `configure_capabilities().await` must roll back `BoundDriver` cleanly (without leaving a leaked
+/// driver in `DriverRegistry`), while using `unregister_if` so a concurrent replacement driver is
+/// preserved. Also verifies `set_enabled_capabilities` takes effect before the slot becomes visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m2_abort_during_configure_capabilities_rolls_back_driver() {
+    use steve_channel_api::DirectorySpec;
+    use steve_channels::v2_session::V2_CALL_TIMEOUT;
+
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let (fake_a, driver_a) = setup_member_sync_bot_group_driver();
+    let mut caps = fake_a.hello().await.unwrap().capabilities;
+    caps.directory = CapabilityState::available(DirectorySpec {
+        supports_self_context: true,
+        supports_people_lookup: false,
+        supports_department_list: false,
+        supports_department_members: false,
+        supports_search: false,
+        provides_reporting_line: false,
+        provides_work_location: false,
+        max_page_limit: 50,
+    });
+    fake_a.set_capabilities(caps);
+    let (_fake_b, driver_b) = setup_member_sync_bot_group_driver();
+
+    let (conn_sess, _) = h
+        .create_registered_conn(ext_ws::BOT_ADAPTER, driver_a.clone())
+        .await;
+    h.channels.drivers().unregister(&conn_sess);
+    steve_store::testkit::channels::set_connection_caps(
+        h.env.store(),
+        &conn_sess,
+        &["msg.receive", "msg.send"],
+    )
+    .expect("disable directory.read cap");
+
+    // Sub-case A: single-session abort while suspended in `configure_capabilities`.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    driver_a.set_configure_caps_barrier(entered.clone(), release.clone());
+
+    let cancel_a = tokio_util::sync::CancellationToken::new();
+    let sess_a = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_sess.clone(),
+        driver_a.clone(),
+        v2_test_session_cfg(),
+        cancel_a,
+    ));
+    tokio::time::timeout(EVENTUALLY, entered.notified())
+        .await
+        .expect("entered configure_capabilities");
+
+    let pending = h
+        .channels
+        .drivers()
+        .get(&conn_sess)
+        .expect("driver registered during configure_capabilities");
+    assert!(
+        !pending.effective_hello().capabilities.directory.is_usable(),
+        "capability allowlist must be applied before registering BoundDriver"
+    );
+
+    sess_a.abort();
+    assert!(sess_a.await.unwrap_err().is_cancelled());
+    assert!(
+        h.channels.drivers().get(&conn_sess).is_none(),
+        "abort during configure_capabilities must roll back BoundDriver instead of leaking it"
+    );
+
+    // Sub-case B: replacement registered while `sess_a2` is parked in `configure_capabilities`.
+    let entered2 = Arc::new(tokio::sync::Notify::new());
+    let release2 = Arc::new(tokio::sync::Notify::new());
+    driver_a.set_configure_caps_barrier(entered2.clone(), release2.clone());
+
+    let cancel_a2 = tokio_util::sync::CancellationToken::new();
+    let sess_a2 = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_sess.clone(),
+        driver_a.clone(),
+        v2_test_session_cfg(),
+        cancel_a2,
+    ));
+    tokio::time::timeout(EVENTUALLY, entered2.notified())
+        .await
+        .expect("entered configure_capabilities for sess_a2");
+
+    let bound_b2 = v2_session::register_v2_driver(
+        &h.channels,
+        WS,
+        &conn_sess,
+        driver_b.clone(),
+        V2_CALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    sess_a2.abort();
+    assert!(sess_a2.await.unwrap_err().is_cancelled());
+    assert!(
+        h.channels
+            .drivers()
+            .get(&conn_sess)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &bound_b2)),
+        "RegisterRollbackGuard must use unregister_if and preserve newer replacement driver"
+    );
+    assert!(
+        h.channels
+            .drivers()
+            .unregister_if(&conn_sess, &bound_b2)
+            .is_some()
+    );
+}
+
+/// N5 regression: cover remaining S2 register/drop permutations together with `live_turns` state:
+/// Order 1 (`A_reg -> A_drop -> B_reg -> B_drop`), Order 3 (`A_reg -> B_reg -> B_drop -> A_drop`),
+/// and a 3-session chain (`A_reg -> B_reg -> B_drop -> C_reg -> A_drop -> C_drop`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n5_session_exit_order_matrix_and_live_turns() {
+    use steve_channels::live_turn::PendingDecisionKind;
+
+    let h = Harness::new();
+    h.seed_owner_and_peer_workspace_accounts();
+    let now = h.channels.now();
+    let (_fake_seed, driver_seed) = setup_member_sync_bot_group_driver();
+
+    let (conn_bot, _) = h
+        .create_registered_conn(ext_ws::BOT_ADAPTER, driver_seed)
+        .await;
+    h.channels.drivers().unregister(&conn_bot);
+
+    // Order 1: normal sequential graceful exit (`A_reg -> A_drop -> B_reg -> B_drop`).
+    let (fake_a1, driver_a1) = setup_member_sync_bot_group_driver();
+    let cancel_a1 = tokio_util::sync::CancellationToken::new();
+    let sess_a1 = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_a1,
+        v2_test_session_cfg(),
+        cancel_a1.clone(),
+    ));
+    eventually("order1 sess_a1 ready", || async {
+        h.channels.drivers().get(&conn_bot).is_some() && fake_a1.subscriber_count() > 0
+    })
+    .await;
+    let bound_a1 = h.channels.drivers().get(&conn_bot).unwrap();
+    let (turn_a1, apr_a1, inp_a1, tok_a1) =
+        seed_active_live_turn_and_prompts(&h.channels, &bound_a1, &conn_bot, "n5_o1_a", now).await;
+    cancel_a1.cancel();
+    sess_a1.await.unwrap().unwrap();
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+    assert!(!h.channels.live_turns().active_turn_ids().contains(&turn_a1));
+    assert!(tok_a1.is_cancelled());
+    assert!(!h.channels.live_turns().has_pending_decision(&apr_a1));
+    assert!(!h.channels.live_turns().has_pending_decision(&inp_a1));
+
+    let (fake_b1, driver_b1) = setup_member_sync_bot_group_driver();
+    let cancel_b1 = tokio_util::sync::CancellationToken::new();
+    let sess_b1 = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_b1,
+        v2_test_session_cfg(),
+        cancel_b1.clone(),
+    ));
+    eventually("order1 sess_b1 ready", || async {
+        h.channels.drivers().get(&conn_bot).is_some() && fake_b1.subscriber_count() > 0
+    })
+    .await;
+    let bound_b1 = h.channels.drivers().get(&conn_bot).unwrap();
+    let (turn_b1, apr_b1, inp_b1, tok_b1) =
+        seed_active_live_turn_and_prompts(&h.channels, &bound_b1, &conn_bot, "n5_o1_b", now).await;
+    cancel_b1.cancel();
+    sess_b1.await.unwrap().unwrap();
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+    assert!(!h.channels.live_turns().active_turn_ids().contains(&turn_b1));
+    assert!(tok_b1.is_cancelled());
+    assert!(!h.channels.live_turns().has_pending_decision(&apr_b1));
+    assert!(!h.channels.live_turns().has_pending_decision(&inp_b1));
+
+    // Order 3: overlap, replacement exits first (`A_reg -> B_reg -> B_drop -> A_drop`).
+    let (fake_a3, driver_a3) = setup_member_sync_bot_group_driver();
+    let cancel_a3 = tokio_util::sync::CancellationToken::new();
+    let sess_a3 = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_a3,
+        v2_test_session_cfg(),
+        cancel_a3,
+    ));
+    eventually("order3 sess_a3 ready", || async {
+        h.channels.drivers().get(&conn_bot).is_some() && fake_a3.subscriber_count() > 0
+    })
+    .await;
+    let bound_a3 = h.channels.drivers().get(&conn_bot).unwrap();
+
+    let (fake_b3, driver_b3) = setup_member_sync_bot_group_driver();
+    let cancel_b3 = tokio_util::sync::CancellationToken::new();
+    let sess_b3 = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_b3,
+        v2_test_session_cfg(),
+        cancel_b3.clone(),
+    ));
+    eventually("order3 sess_b3 ready", || async {
+        h.channels
+            .drivers()
+            .get(&conn_bot)
+            .is_some_and(|cur| !Arc::ptr_eq(&cur, &bound_a3))
+            && fake_b3.subscriber_count() > 0
+    })
+    .await;
+    let bound_b3 = h.channels.drivers().get(&conn_bot).unwrap();
+    let (turn_b3, apr_b3, inp_b3, tok_b3) =
+        seed_active_live_turn_and_prompts(&h.channels, &bound_b3, &conn_bot, "n5_o3_b", now).await;
+
+    cancel_b3.cancel();
+    sess_b3.await.unwrap().unwrap();
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+    assert!(!h.channels.live_turns().active_turn_ids().contains(&turn_b3));
+    assert!(tok_b3.is_cancelled());
+    assert!(!h.channels.live_turns().has_pending_decision(&apr_b3));
+    assert!(!h.channels.live_turns().has_pending_decision(&inp_b3));
+
+    sess_a3.abort();
+    assert!(sess_a3.await.unwrap_err().is_cancelled());
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+
+    // 3-session chain (`A_reg -> B_reg -> B_drop -> C_reg -> A_drop -> C_drop`).
+    let (fake_a_chain, driver_a_chain) = setup_member_sync_bot_group_driver();
+    let cancel_a_chain = tokio_util::sync::CancellationToken::new();
+    let sess_a_chain = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_a_chain,
+        v2_test_session_cfg(),
+        cancel_a_chain,
+    ));
+    eventually("chain sess_a ready", || async {
+        h.channels.drivers().get(&conn_bot).is_some() && fake_a_chain.subscriber_count() > 0
+    })
+    .await;
+    let bound_a_chain = h.channels.drivers().get(&conn_bot).unwrap();
+
+    let (fake_b_chain, driver_b_chain) = setup_member_sync_bot_group_driver();
+    let cancel_b_chain = tokio_util::sync::CancellationToken::new();
+    let sess_b_chain = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_b_chain,
+        v2_test_session_cfg(),
+        cancel_b_chain.clone(),
+    ));
+    eventually("chain sess_b ready", || async {
+        h.channels
+            .drivers()
+            .get(&conn_bot)
+            .is_some_and(|cur| !Arc::ptr_eq(&cur, &bound_a_chain))
+            && fake_b_chain.subscriber_count() > 0
+    })
+    .await;
+    cancel_b_chain.cancel();
+    sess_b_chain.await.unwrap().unwrap();
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+
+    let (fake_c_chain, driver_c_chain) = setup_member_sync_bot_group_driver();
+    let cancel_c_chain = tokio_util::sync::CancellationToken::new();
+    let sess_c_chain = tokio::spawn(v2_session::run_v2_session(
+        h.channels.clone(),
+        WS.to_owned(),
+        conn_bot.clone(),
+        driver_c_chain,
+        v2_test_session_cfg(),
+        cancel_c_chain.clone(),
+    ));
+    eventually("chain sess_c ready", || async {
+        h.channels.drivers().get(&conn_bot).is_some() && fake_c_chain.subscriber_count() > 0
+    })
+    .await;
+    let bound_c_chain = h.channels.drivers().get(&conn_bot).unwrap();
+    let (turn_c, apr_c, inp_c, tok_c) =
+        seed_active_live_turn_and_prompts(&h.channels, &bound_c_chain, &conn_bot, "n5_o3_c", now)
+            .await;
+
+    // Delayed unwind of A must preserve C's driver and live turns.
+    sess_a_chain.abort();
+    assert!(sess_a_chain.await.unwrap_err().is_cancelled());
+    assert!(
+        h.channels
+            .drivers()
+            .get(&conn_bot)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &bound_c_chain))
+    );
+    assert!(h.channels.live_turns().active_turn_ids().contains(&turn_c));
+    assert!(!tok_c.is_cancelled());
+    assert_eq!(
+        h.channels.live_turns().pending_decision_target(&apr_c),
+        Some((PendingDecisionKind::Approval, conn_bot.clone()))
+    );
+    assert_eq!(
+        h.channels.live_turns().pending_decision_target(&inp_c),
+        Some((PendingDecisionKind::HumanInput, conn_bot.clone()))
+    );
+
+    cancel_c_chain.cancel();
+    sess_c_chain.await.unwrap().unwrap();
+    assert!(h.channels.drivers().get(&conn_bot).is_none());
+    assert!(!h.channels.live_turns().active_turn_ids().contains(&turn_c));
+    assert!(tok_c.is_cancelled());
+    assert!(!h.channels.live_turns().has_pending_decision(&apr_c));
+    assert!(!h.channels.live_turns().has_pending_decision(&inp_c));
 }

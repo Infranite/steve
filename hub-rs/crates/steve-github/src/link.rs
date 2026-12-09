@@ -84,13 +84,16 @@ pub(crate) fn item_has_pr(
         .is_some())
 }
 
-/// The item an unlinked PR belongs to, by branch, else by a reference in its title or body.
+/// The item an unlinked PR belongs to, by branch (same-repo non-fork only), else by a
+/// reference in its title or body (`ref`).
 pub fn match_item(
     c: &mut impl steve_store::Read,
     repo: &RepoRow,
     pr: &PrRow,
+    is_fork: bool,
 ) -> steve_store::Result<Option<(String, &'static str)>> {
-    if let Some(project) = &repo.project_id
+    if !is_fork
+        && let Some(project) = &repo.project_id
         && !pr.head_ref.is_empty()
         && let Some(item) =
             steve_store::item_repo::item_for_branch(c, &repo.workspace_id, &pr.head_ref, project)?
@@ -191,6 +194,14 @@ impl GitHub {
         let ws = who.ws.clone();
         let now = self.now();
         let out = self.store().write(|tx| {
+            let allowed =
+                steve_store::approval::release_owner(tx, &ws, &who.me).map_err(ApiError::from)?;
+            if !allowed {
+                return Err(ApiError::forbidden(
+                    "only hub admin/workspace owner can manually link or unlink PRs",
+                )
+                .into());
+            }
             let mut pr = steve_store::github::pr_get(tx, id)
                 .map_err(ApiError::from)?
                 .filter(|p| p.workspace_id == ws)

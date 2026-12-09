@@ -1,8 +1,8 @@
 /* 连接 (connections): organized by capability domain (消息 IM, 日历, 文档与知识, 通讯录与组织架构, 邮件, 代码托管,
  * 任务/会议与审批) rather than vendor. Each account connection projects into the domains it actually serves and opens
- * the same single-connection detail page (#/integrations/connections/:id?focus=<domain>).
- * Routes: #/integrations, #/integrations/connections/:id, #/integrations/:provider. */
-import { useMemo, useState } from "react"
+ * the same single-connection detail page (#/settings/connections/connections/:id?focus=<domain>).
+ * Routes: #/settings/connections and #/settings/myconn, each with connections/:id and :provider. */
+import { useMemo, useState, type ReactNode } from "react"
 import {
   ArrowUpRightIcon,
   BotIcon,
@@ -19,7 +19,13 @@ import { Spinner } from "@/components/ui/spinner"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { SegmentedControl } from "@/components/affect/segmented-control-clean"
 import { Badge } from "@/components/affect/badge-clean"
-import { go, Page, Group, Row, SectionLabel, Meta, Empty, Notice, Disclosure } from "@/ui"
+import { go, Group, Row, SectionLabel, Meta, Empty, Notice, Disclosure } from "@/ui"
+import { cn } from "cn"
+import { Trans } from "react-i18next"
+import { SettingsFrame } from "@/settings-shell"
+import { SchemaSettingSelect, SchemaSettingSub } from "@/settings-controls"
+import { QUIET_HOURS_OFF, WORKSPACE_SETTING_DEFAULTS, WORKSPACE_SETTING_VALUES } from "@/gen/settings-schema"
+import { st, useShellStore } from "@/store"
 import { lang, t as tr, useT } from "@/i18n"
 import { hubQueryKey, useHubQuery } from "@/data/use-hub-query"
 import { qc } from "@/data/sync"
@@ -28,7 +34,6 @@ import { ConnectDialog } from "@/accounts/dialogs"
 import { pluginsApi, type PluginsView } from "@/api/plugins"
 import { CompanionConfigDialog, PluginConnectDialog } from "@/plugins-dialogs"
 import {
-  connectionDetailHref,
   filterInstalledProviderPlugins,
   findPluginEntry,
   installedProviderPlugins,
@@ -45,7 +50,6 @@ import {
   integrationsApi,
   areaLabel,
   asAdapter,
-  connectionHref,
   domainLabel,
   installationsOf,
   type DomainId,
@@ -56,11 +60,15 @@ import {
 import {
   buildConnectionsModel,
   buildProviderIdentityLayout,
+  connectionHrefWithBase,
   connectionSubline,
   filterAccountConnections,
   filterDomainSections,
+  feishuQuietAccountInsertIndex,
+  feishuQuietInsertIndex,
   providersMissingBot,
   shouldShowBrowseControls,
+  type ConnectionScope,
   type DomainSection,
 } from "@/integrations/connections-model"
 import {
@@ -81,7 +89,9 @@ export { ProviderGlyph }
 
 const join = (xs: string[]) => xs.join(tr("integrations:list.sep"))
 
-const INTEGRATIONS_EVENTS = ["connection", "account", "calendar", "channel", "space", "gh", "mail", "party"] as const
+// Subscribe strictly to config-plane events so Connections overview does not refetch during
+// background member sync, space metadata updates, messages, calendar/mail sync, or contact edits.
+const INTEGRATIONS_EVENTS = ["connection", "account_config", "channel", "persona"] as const
 const PLUGIN_EVENTS = ["connection"] as const
 const PLUGINS_QUERY_KEY = ["integrations", "plugins"] as const
 
@@ -90,12 +100,35 @@ type PluginModal =
   | { kind: "connect"; storeId: string; pluginId: string }
   | { kind: "companion"; storeId: string; pluginId: string; thenConnect: boolean }
 
-/** #/integrations, #/integrations/connections/:id(?focus=...), and #/integrations/:provider */
-export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
+/** #/settings/myconn, #/settings/connections, plus connections/:id and :provider sub-routes. */
+export function IntegrationsRoute({
+  id,
+  sub,
+  scope = "all",
+  baseHref = "#/settings/connections",
+  title: titleProp,
+  subtitle: subtitleProp,
+  wsScope,
+  paneId = "connections",
+  repoExtra,
+  footerSlot,
+}: {
+  id?: string
+  sub?: string
+  scope?: ConnectionScope
+  baseHref?: string
+  title?: string
+  subtitle?: ReactNode
+  wsScope?: string | null
+  paneId?: string
+  repoExtra?: ReactNode
+  footerSlot?: ReactNode
+}) {
   const t = useT()
+  const pageTitle = titleProp ?? t("integrations:page.title")
   const isConnectionDetail = id === "connections" && Boolean(sub)
   const needsPlugins = !isConnectionDetail
-  const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: INTEGRATIONS_EVENTS })
+  const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: INTEGRATIONS_EVENTS, refetchOnVisible: true })
   const P = useHubQuery(PLUGINS_QUERY_KEY, () => pluginsApi.list(), {
     events: PLUGIN_EVENTS,
     enabled: needsPlugins,
@@ -103,10 +136,15 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
   })
   const [leave, setLeave] = useState<LiftedDisconnect | null>(null)
   const [pluginModal, setPluginModal] = useState<PluginModal | null>(null)
-  const back: [string, string] | undefined = id ? ["#/integrations", t("integrations:page.title")] : undefined
+  const back: [string, string] | undefined = id ? [baseHref, pageTitle] : undefined
   const pluginsView = P.data ?? null
   const pluginOwner = Boolean(pluginsView?.owner)
   const modalEntry = pluginModal ? findPluginEntry(pluginsView, pluginModal.storeId, pluginModal.pluginId) : null
+  const wrap = (children: ReactNode, titleOverride = pageTitle, wideOverride = true) => (
+    <SettingsFrame title={titleOverride} sub={id ? undefined : subtitleProp} wsScope={id ? undefined : wsScope} back={back} wide={wideOverride} paneId={paneId}>
+      {children}
+    </SettingsFrame>
+  )
 
   const openPluginConnect = (entry: PluginEntry) =>
     setPluginModal({ kind: "connect", storeId: entry.store.id, pluginId: entry.plugin.id })
@@ -138,7 +176,7 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
         onConnected={async (connectionId) => {
           setPluginModal(null)
           await Promise.all([L.reload(), P.reload()])
-          go(connectionDetailHref(connectionId))
+          go(connectionHrefWithBase(baseHref, connectionId))
         }}
       />
     ) : pluginModal?.kind === "companion" && modalEntry?.plugin.installed?.companion ? (
@@ -170,9 +208,7 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
   if (L.loading) {
     return (
       <>
-        <Page title={t("integrations:page.title")} back={back}>
-          <div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div>
-        </Page>
+        {wrap(<div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div>)}
         {disconnectModal}
         {pluginModalNode}
       </>
@@ -181,7 +217,7 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
   if (L.error || !L.data) {
     return (
       <>
-        <Page title={t("integrations:page.title")} back={back}><Empty title={L.error?.message ?? ""} /></Page>
+        {wrap(<Empty title={L.error?.message ?? ""} />)}
         {disconnectModal}
         {pluginModalNode}
       </>
@@ -193,6 +229,14 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
         <ConnectionsOverview
           x={L.data}
           plugins={pluginsView}
+          scope={scope}
+          baseHref={baseHref}
+          title={pageTitle}
+          sub={subtitleProp}
+          wsScope={wsScope}
+          paneId={paneId}
+          repoExtra={repoExtra}
+          footerSlot={footerSlot}
           onConnectPlugin={openPluginConnect}
           onConfigureCompanion={(e) => openPluginCompanion(e, true)}
         />
@@ -213,7 +257,9 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
           focus={focus}
           x={L.data}
           reload={() => void L.reload()}
-          onDisconnect={(req) => setLeave({ req, afterDone: () => go("#/integrations") })}
+          back={[baseHref, pageTitle]}
+          paneId={paneId}
+          onDisconnect={(req) => setLeave({ req, afterDone: () => go(baseHref) })}
         />
         {disconnectModal}
         {pluginModalNode}
@@ -238,20 +284,17 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
           x={L.data}
           plugins={platformPlugins}
           pluginOwner={pluginOwner}
+          baseHref={baseHref}
+          backLabel={pageTitle}
+          paneId={paneId}
           onConnectPlugin={openPluginConnect}
           onConfigureCompanion={(e) => openPluginCompanion(e, true)}
           onDisconnect={(req) => setLeave({ req })}
         />
       ) : P.loading ? (
-        <Page title={t("integrations:page.title")} back={back} max={720}>
-          <div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div>
-        </Page>
+        wrap(<div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div>, pageTitle, false)
       ) : platformPlugins.length > 0 ? (
-        <Page
-          title={resolvePluginText(platformPlugins[0].plugin.platform_name, lang()) || providerId}
-          back={back}
-          max={720}
-        >
+        wrap(
           <div className="flex flex-col gap-6" data-provider-page={providerId}>
             <InstalledPluginsSection
               entries={platformPlugins}
@@ -262,16 +305,14 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
               onConnect={openPluginConnect}
               onConfigureCompanion={(e) => openPluginCompanion(e, true)}
             />
-          </div>
-        </Page>
+          </div>,
+          resolvePluginText(platformPlugins[0].plugin.platform_name, lang()) || providerId,
+          false,
+        )
       ) : P.error ? (
-        <Page title={t("integrations:page.title")} back={back}>
-          <Empty title={P.error.message} />
-        </Page>
+        wrap(<Empty title={P.error.message} />)
       ) : (
-        <Page title={t("integrations:page.title")} back={back}>
-          <Empty title={t("integrations:page.notFound")} sub={t("integrations:page.notFoundSub")} />
-        </Page>
+        wrap(<Empty title={t("integrations:page.notFound")} sub={t("integrations:page.notFoundSub")} />)
       )}
       {disconnectModal}
       {pluginModalNode}
@@ -284,17 +325,34 @@ export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
 function ConnectionsOverview({
   x,
   plugins,
+  scope,
+  baseHref,
+  title,
+  sub,
+  wsScope,
+  paneId,
+  repoExtra,
+  footerSlot,
   onConnectPlugin,
   onConfigureCompanion,
 }: {
   x: Integrations
   plugins: PluginsView | null
+  scope: ConnectionScope
+  baseHref: string
+  title: string
+  sub?: ReactNode
+  wsScope?: string | null
+  paneId: string
+  repoExtra?: ReactNode
+  footerSlot?: ReactNode
   onConnectPlugin: (entry: PluginEntry) => void
   onConfigureCompanion: (entry: PluginEntry) => void
 }) {
   const t = useT()
-  const model = useMemo(() => buildConnectionsModel(x), [x])
-  const installedProviders = useMemo(() => installedProviderPlugins(plugins), [plugins])
+  const model = useMemo(() => buildConnectionsModel(x, scope), [x, scope])
+  const installedProviders = useMemo(() => (scope === "mine" ? [] : installedProviderPlugins(plugins)), [plugins, scope])
+  const detailHref = (cid: string, focus?: DomainId) => connectionHrefWithBase(baseHref, cid, focus)
   const [view, setView] = useState<"domain" | "account">("domain")
   const [query, setQuery] = useState("")
   const [domainFilter, setDomainFilter] = useState<DomainId | "all">("all")
@@ -333,36 +391,35 @@ function ConnectionsOverview({
 
   const openConnect = (sec: DomainSection) => {
     if (sec.connectableProviders.length === 1) {
-      go("#/integrations/" + encodeURIComponent(sec.connectableProviders[0].id))
+      go(`${baseHref}/${encodeURIComponent(sec.connectableProviders[0].id)}`)
       return
     }
     if (sec.connectableProviders.length > 1) setPicker(sec)
   }
 
-  return (
-    <Page
-      title={t("integrations:page.title")}
-      sub={model.all.length === 0 ? <span data-none-connected>{t("integrations:page.noneSub")}</span> : undefined}
-      toolbar={
-        model.all.length > 0 ? (
-          <SegmentedControl
-            variant="tray"
-            size="sm"
-            value={view}
-            onChange={(v) => setView(v as "domain" | "account")}
-            aria-label={t("integrations:page.title")}
-            data={{ "data-connections-view-toggle": "" }}
-            options={[
-              { value: "domain", label: t("integrations:view.byDomain"), data: { "data-view-opt": "domain" } },
-              { value: "account", label: t("integrations:view.byAccount"), data: { "data-view-opt": "account" } },
-            ]}
-          />
-        ) : undefined
-      }
-    >
-      {picker && <ConnectPickerDialog section={picker} onClose={() => setPicker(null)} />}
+  const subNode = sub ?? (model.all.length === 0 ? <span data-none-connected>{t("integrations:page.noneSub")}</span> : undefined)
+  const toolbarNode = model.all.length > 0 ? (
+    <SegmentedControl
+      variant="tray"
+      size="sm"
+      value={view}
+      onChange={(v) => setView(v as "domain" | "account")}
+      aria-label={title}
+      data={{ "data-connections-view-toggle": "" }}
+      options={[
+        { value: "domain", label: t("integrations:view.byDomain"), data: { "data-view-opt": "domain" } },
+        { value: "account", label: t("integrations:view.byAccount"), data: { "data-view-opt": "account" } },
+      ]}
+    />
+  ) : undefined
+  const repoInActive = filteredDomains.active.some((s) => s.id === "repo")
+  const imInActive = filteredDomains.active.some((s) => s.id === "im")
 
-      <div className="flex flex-col gap-6" data-integrations data-connections={model.all.length} data-connections-view={view}>
+  const overviewBody = (
+    <>
+      {picker && <ConnectPickerDialog section={picker} baseHref={baseHref} onClose={() => setPicker(null)} />}
+
+      <div className="flex flex-col gap-8" data-integrations data-connections-scope={scope} data-connections={model.all.length} data-connections-view={view}>
         {model.attention.length > 0 && (
           <Notice tone="attention" data-integrations-attention>
             <ul className="flex flex-col gap-1">
@@ -372,7 +429,7 @@ function ConnectionsOverview({
                 return (
                   <li key={r.connection.id}>
                     <a
-                      href={connectionHref(r.connection.id)}
+                      href={detailHref(r.connection.id)}
                       className="hover:underline"
                       data-attention-connection={r.connection.id}
                     >
@@ -450,9 +507,11 @@ function ConnectionsOverview({
         {view === "domain" ? (
           <>
             {filteredDomains.active.map((sec) => {
-              const missingBots = !onlyAttention && !query.trim()
+              const missingBots = scope !== "mine" && !onlyAttention && !query.trim()
                 ? providersMissingBot(sec.connectableProviders, sec.id)
                 : []
+              const showQuietRow = scope === "mine" && sec.id === "im" && !onlyAttention && !query.trim()
+              const quietIdx = showQuietRow ? feishuQuietInsertIndex(sec.entries) : -1
               return (
                 <section key={sec.id} data-domain-section={sec.id}>
                   <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
@@ -471,10 +530,10 @@ function ConnectionsOverview({
                     )}
                   </div>
                   <Group>
-                    {sec.entries.map(({ resolved, linked, attention }) => {
+                    {sec.entries.flatMap(({ resolved, linked, attention }, idx) => {
                       const c = resolved.connection
                       const name = c.name || c.handle
-                      return (
+                      const row = (
                         <Row
                           key={c.id}
                           controls
@@ -487,7 +546,7 @@ function ConnectionsOverview({
                             </span>
                           }
                           sub={connectionSubline(resolved)}
-                          onClick={() => go(connectionHref(c.id, sec.id))}
+                          onClick={() => go(detailHref(c.id, sec.id))}
                           data-connection-row={c.id}
                           data-connection-domain={sec.id}
                         >
@@ -507,9 +566,13 @@ function ConnectionsOverview({
                           </div>
                         </Row>
                       )
+                      return idx === quietIdx
+                        ? [row, <FeishuPullQuietRow key="feishu-pull-quiet" indented />]
+                        : [row]
                     })}
+                    {showQuietRow && quietIdx < 0 && <FeishuPullQuietRow key="feishu-pull-quiet" />}
                     {missingBots.map((provider) => {
-                      const href = `#/integrations/${encodeURIComponent(provider.id)}`
+                      const href = `${baseHref}/${encodeURIComponent(provider.id)}`
                       return (
                         <Row
                           key={`add-bot-${provider.id}`}
@@ -536,9 +599,26 @@ function ConnectionsOverview({
                       )
                     })}
                   </Group>
+                  {sec.id === "repo" && repoExtra}
                 </section>
               )
             })}
+            {!repoInActive && !hasFilter && repoExtra}
+            {scope === "mine" && !imInActive && !hasFilter && (
+              <section data-domain-section="im" data-feishu-quiet-section>
+                <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+                  <SectionLabel className="mb-0">
+                    <span className="inline-flex items-center gap-1.5">
+                      <DomainGlyph domain="im" className="size-3.5" />
+                      <span>{domainLabel("im")}</span>
+                    </span>
+                  </SectionLabel>
+                </div>
+                <Group>
+                  <FeishuPullQuietRow />
+                </Group>
+              </section>
+            )}
 
             {visiblePlugins.length > 0 && (
               <InstalledPluginsSection
@@ -588,11 +668,18 @@ function ConnectionsOverview({
               </section>
             )}
           </>
-        ) : (
+        ) : (() => {
+          const showAccountQuietRow =
+            scope === "mine" &&
+            !onlyAttention &&
+            !query.trim() &&
+            (domainFilter === "all" || domainFilter === "im")
+          const accountQuietIdx = showAccountQuietRow ? feishuQuietAccountInsertIndex(filteredAccounts) : -1
+          return (
           <section data-account-list>
             {filteredAccounts.length > 0 ? (
               <Group>
-                {filteredAccounts.map((resolved) => {
+                {filteredAccounts.flatMap((resolved, idx) => {
                   const c = resolved.connection
                   const name = c.name || c.handle
                   const linkedParts = (c.linked ?? [])
@@ -602,7 +689,7 @@ function ConnectionsOverview({
                     connectionSubline(resolved),
                     resolved.domains.map((d) => domainLabel(d)).join(" · "),
                   ].filter(Boolean).join(" · ")
-                  return (
+                  const row = (
                     <Row
                       key={c.id}
                       icon={<DomainGlyph domain={resolved.domains[0] ?? "im"} />}
@@ -614,7 +701,7 @@ function ConnectionsOverview({
                         </span>
                       }
                       sub={meta}
-                      onClick={() => go(connectionHref(c.id))}
+                      onClick={() => go(detailHref(c.id))}
                       data-account-row={c.id}
                     >
                       <div className="flex items-center gap-2">
@@ -625,7 +712,15 @@ function ConnectionsOverview({
                       </div>
                     </Row>
                   )
+                  return idx === accountQuietIdx
+                    ? [row, <FeishuPullQuietRow key="feishu-pull-quiet" indented />]
+                    : [row]
                 })}
+                {showAccountQuietRow && accountQuietIdx < 0 && <FeishuPullQuietRow key="feishu-pull-quiet" />}
+              </Group>
+            ) : showAccountQuietRow ? (
+              <Group data-feishu-quiet-section>
+                <FeishuPullQuietRow />
               </Group>
             ) : visiblePlugins.length === 0 ? (
               <Empty
@@ -647,13 +742,63 @@ function ConnectionsOverview({
               </div>
             )}
           </section>
-        )}
+          )
+        })()}
+        {footerSlot}
       </div>
-    </Page>
+    </>
+  )
+  return (
+    <SettingsFrame title={title} sub={subNode} wsScope={wsScope} toolbar={toolbarNode} wide paneId={paneId}>
+      {overviewBody}
+    </SettingsFrame>
   )
 }
 
-function ConnectPickerDialog({ section, onClose }: { section: DomainSection; onClose: () => void }) {
+function FeishuPullQuietRow({ indented = false }: { indented?: boolean }) {
+  useShellStore()
+  const t = useT()
+  const values = WORKSPACE_SETTING_VALUES.quiet as readonly string[]
+  const raw = st.settings?.quiet
+  const quietVal = raw && values.includes(raw) ? raw : WORKSPACE_SETTING_DEFAULTS.quiet
+  const opts: [string, string][] = WORKSPACE_SETTING_VALUES.quiet.map((v) => [
+    v,
+    v === QUIET_HOURS_OFF ? t("manage:connections.pullQuietOff") : v,
+  ])
+  return (
+    <Row
+      className={cn("max-sm:flex-col max-sm:items-stretch max-sm:gap-2", indented && "pl-9.5!")}
+      title={t("manage:connections.pullQuietTitle")}
+      sub={
+        <SchemaSettingSub
+          settingKey="quiet"
+          alwaysShowHint
+          editableHintText={t("manage:connections.pullQuietScope")}
+          lockedHintText={t("manage:connections.pullQuietScopeOwnerOnly")}
+          lockedDataAttr="data-pull-quiet-owner-only"
+          description={
+            <Trans
+              t={t}
+              i18nKey="manage:connections.pullQuietSub"
+              components={{ a: <a href="#/settings/notify" className="steve-link" /> }}
+            />
+          }
+        />
+      }
+      data-row="pull-quiet"
+    >
+      <SchemaSettingSelect
+        settingKey="quiet"
+        testId="settings-feishu-quiet"
+        label={t("manage:connections.pullQuietTitle")}
+        value={quietVal}
+        options={opts}
+      />
+    </Row>
+  )
+}
+
+function ConnectPickerDialog({ section, baseHref = "#/settings/connections", onClose }: { section: DomainSection; baseHref?: string; onClose: () => void }) {
   const t = useT()
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -668,7 +813,7 @@ function ConnectPickerDialog({ section, onClose }: { section: DomainSection; onC
                 key={p.id}
                 icon={<ProviderGlyph id={p.id} />}
                 title={p.name}
-                onClick={() => { onClose(); go("#/integrations/" + p.id) }}
+                onClick={() => { onClose(); go(`${baseHref}/${encodeURIComponent(p.id)}`) }}
                 data-pick-provider={p.id}
               >
                 <ChevronRightIcon className="size-4 text-tertiary" aria-hidden />
@@ -815,12 +960,15 @@ function InstalledPluginsSection({
   )
 }
 
-/* ═════════ provider setup & management page (#/integrations/:provider) ═════════ */
+/* ═════════ provider setup & management page (#/settings/connections/:provider) ═════════ */
 function ProviderView({
   p,
   x,
   plugins,
   pluginOwner,
+  baseHref = "#/settings/connections",
+  backLabel,
+  paneId = "connections",
   onConnectPlugin,
   onConfigureCompanion,
   onDisconnect,
@@ -829,6 +977,9 @@ function ProviderView({
   x: Integrations
   plugins: PluginEntry[]
   pluginOwner: boolean
+  baseHref?: string
+  backLabel?: string
+  paneId?: string
   onConnectPlugin: (entry: PluginEntry) => void
   onConfigureCompanion: (entry: PluginEntry) => void
   onDisconnect: (req: DisconnectRequest) => void
@@ -838,8 +989,8 @@ function ProviderView({
   const insts = installationsOf(x, p.id)
   const C = useHubQuery(
     ["integrations", "channels", p.id, p.connections.length],
-    () => (p.connections.some((c) => c.capabilities.some((a) => a.area === "channel" && a.state !== "planned")) ? channelsApi.accounts() : Promise.resolve([])),
-    { events: ["connection", "space", "channel"] },
+    () => (p.connections.some((c) => c.capabilities.some((a) => a.area === "channel" && a.state !== "planned")) ? channelsApi.accounts(x) : Promise.resolve([])),
+    { events: ["connection", "channel", "persona"], refetchOnVisible: true },
   )
   const chans = C.data ?? null
   const botIds = botAdapterIds(p.adapters)
@@ -853,20 +1004,15 @@ function ProviderView({
   const guide = p.id === "feishu"
     ? <FeishuGuide adapters={p.adapters} bots={bots} selfDone={p.connections.some((c) => selfIds.includes(c.adapter))} callbackUrls={x.callback_urls} bare={layout.split || insts.length > 0} />
     : <WaysIn p={p} onConnect={setDlg} bare={layout.split || insts.length > 0} />
-  return (
-    <Page
-      title={p.name}
-      back={["#/integrations", t("integrations:page.title")]}
-      max={720}
-      sub={
-        insts.length > 0 ? (
-          <Meta>
-            <span>{t(p.id === "feishu" ? "integrations:page.connectedApps" : "integrations:page.connectedN", { count: insts.length })}</span>
-          </Meta>
-        ) : undefined
-      }
-    >
-      {dlg && <ConnectDialog adapter={asAdapter(dlg, p.id)} onClose={() => setDlg(null)} done={() => go("#/integrations/" + p.id)} />}
+  const back: [string, string] = [baseHref, backLabel ?? t("integrations:page.title")]
+  const subNode = insts.length > 0 ? (
+    <Meta>
+      <span>{t(p.id === "feishu" ? "integrations:page.connectedApps" : "integrations:page.connectedN", { count: insts.length })}</span>
+    </Meta>
+  ) : undefined
+  const body = (
+    <>
+      {dlg && <ConnectDialog adapter={asAdapter(dlg, p.id)} onClose={() => setDlg(null)} done={() => go(`${baseHref}/${encodeURIComponent(p.id)}`)} />}
       <div className="flex flex-col gap-8" data-provider-page={p.id}>
         {C.error && <p role="alert" className="type-callout text-destructive">{C.error.message}</p>}
         {layout.split ? (
@@ -974,7 +1120,10 @@ function ProviderView({
           </>
         )}
       </div>
-    </Page>
+    </>
+  )
+  return (
+    <SettingsFrame title={p.name} back={back} sub={subNode} paneId={paneId}>{body}</SettingsFrame>
   )
 }
 
@@ -1020,7 +1169,7 @@ function WaysIn({ p, onConnect, bare }: { p: IProvider; onConnect: (a: IAdapter)
             data-way={a.id}
           >
             {a.auth === "managed" ? (
-              <Button size="sm" variant="outline" onClick={() => go("#/github")} data-way-go={a.id}>{t("integrations:page.goCreate")}</Button>
+              <Button size="sm" variant="outline" onClick={() => go("#/settings/connections/github")} data-way-go={a.id}>{t("integrations:page.goCreate")}</Button>
             ) : (
               <Button size="sm" variant="outline" onClick={() => onConnect(a)} data-way-go={a.id}><PlusIcon />{t("integrations:page.connect")}</Button>
             )}
@@ -1033,7 +1182,7 @@ function WaysIn({ p, onConnect, bare }: { p: IProvider; onConnect: (a: IAdapter)
 
 function Leftovers({ p }: { p: IProvider }) {
   const t = useT()
-  const L = useHubQuery(["integrations", "leftovers"], () => cleanupApi.leftovers(), { events: ["connection", "space"] })
+  const L = useHubQuery(["integrations", "leftovers"], () => cleanupApi.leftovers(), { events: ["connection", "space_cleanup"] })
   const [pick, setPick] = useState<Leftover | null>(null)
   if (L.error) {
     return (

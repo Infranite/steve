@@ -62,7 +62,16 @@ impl Fixture {
                     title: title.into(),
                     goal: format!("goal: {title}"),
                     bot_id: format!("bot_{ws}"),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()
@@ -206,8 +215,18 @@ fn bot_membership_grants_only_the_current_items_workspace_even_with_a_different_
                         .id,
                 ],
                 title: "shared bot management".into(),
+                goal: String::new(),
                 bot_id: "bot_other".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -461,4 +480,72 @@ fn tool_arguments_cannot_override_session_scope_or_write_unrecognized_state() {
     ] {
         assert!(validate_args(DEPENDENCIES, &args).is_err(), "{args}");
     }
+}
+
+#[test]
+fn scope_denies_stale_cycle_sessions_and_ignores_them_as_current() {
+    let f = Fixture::new();
+    let item = f.item("default", "cycle scoped item");
+    let s1 = f.session(&item);
+    assert!(scope(&f.store, &s1).is_ok());
+
+    // Advance item to cycle 2 while leaving `s1` non-ended at cycle 1.
+    f.store
+        .write(|w| {
+            steve_store::lifecycle_write_in(
+                w,
+                &item.id,
+                &steve_store::LifecycleWrite {
+                    phase: steve_types::ItemPhase::Active,
+                    cycle: 2,
+                    delivery_revision: 0,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    assert!(
+        scope(&f.store, &s1).is_err(),
+        "cycle-1 session must be denied once item is in cycle 2"
+    );
+
+    // Create live cycle-2 session -> allowed.
+    let s2 = f.session(&item);
+    assert_eq!(s2.cycle, 2);
+    assert!(scope(&f.store, &s2).is_ok());
+
+    // A leftover higher-cycle or undone (cycle=0) non-ended session with higher `no`
+    // must itself be denied AND must not shadow `s2`.
+    let s_undone = f
+        .store
+        .sessions()
+        .create(&NewSession {
+            workspace_id: item.workspace_id.clone(),
+            item_id: Some(item.id.clone()),
+            cycle: 3,
+            bot_id: item.bot_id.clone(),
+            harness: "test-adapter".into(),
+            cwd: f._dir.path().to_string_lossy().into_owned(),
+            token: steve_store::uid("test_token"),
+            title: "stale-c3".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(scope(&f.store, &s_undone).is_err());
+    assert!(
+        scope(&f.store, &s2).is_ok(),
+        "stale cycle-3 session must not shadow current cycle-2 session"
+    );
+    f.store
+        .sessions()
+        .patch(
+            &s_undone.id,
+            &steve_store::SessionPatch {
+                cycle: Some(steve_store::UNDONE_SESSION_CYCLE),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(scope(&f.store, &s_undone).is_err());
+    assert!(scope(&f.store, &s2).is_ok());
 }

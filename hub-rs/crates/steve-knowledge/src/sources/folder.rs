@@ -1112,8 +1112,7 @@ pub fn owner_only() -> String {
 
 /// Is `user` the owner of `ws`?
 pub fn is_owner_in(c: &mut impl StorageRead, ws: &str, user: &str) -> ApiResult<bool> {
-    let role = Members::new(c).role(ws, user)?;
-    Ok(role.as_deref() == Some("owner"))
+    Ok(Members::new(c).is_owner(ws, user)?)
 }
 
 /// `PATCH /kb/sources/:id`.

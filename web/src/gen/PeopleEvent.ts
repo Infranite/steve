@@ -4,4 +4,4 @@ import type { AccountId } from "./AccountId";
 import type { PartyId } from "./PartyId";
 import type { WorkspaceId } from "./WorkspaceId";
 
-export type PeopleEvent = { "type": "party", id: PartyId, ws: WorkspaceId, } | { "type": "account", id: AccountId, ws: WorkspaceId, };
+export type PeopleEvent = { "type": "party", id: PartyId, ws: WorkspaceId, } | { "type": "account", id: AccountId, ws: WorkspaceId, } | { "type": "account_config", id: AccountId, ws: WorkspaceId, } | { "type": "steward", object_type: string, id: string, ws: WorkspaceId, };

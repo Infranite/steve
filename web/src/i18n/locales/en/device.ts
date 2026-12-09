@@ -19,7 +19,7 @@ export default {
       "draining": "Waiting for running work to finish",
       "switching": "Switching",
       "succeeded": "Upgraded",
-      "failed": "Failed, nothing switched",
+      "failed": "Failed · not switched",
       "rolled_back": "Rolled back",
       "abandoned": "Given up",
       "unknown": "Outcome unknown"

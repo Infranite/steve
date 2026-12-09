@@ -56,6 +56,7 @@ fn bindings_match() {
         SignalStats,
         FlowSignalCounts,
         BlockedSignalGroup,
+        ConnectorRunStatus,
         FlowId,
         FlowRunId,
         SpaceId,
@@ -64,6 +65,8 @@ fn bindings_match() {
         CalendarId,
         ApprovalMode,
         ApprovalPolicy,
+        PreauthorizedActionClass,
+        RoutinePreauthorizations,
         DelegatedApprovalCategory,
         DelegatedApprovalCategories,
         DelegatedApprovalPolicy,
@@ -113,6 +116,7 @@ fn bindings_match() {
         ProjectNodeBindingsResponse,
         PruneProjectNodeBindingsResponse,
         UpsertProjectNodeBindingRequest,
+        ProposeProjectNodeBindingRequest,
         Param,
         Params,
         Reason,
@@ -148,9 +152,20 @@ fn bindings_match() {
         WorkEvent,
         ConfigEvent,
         DevicesEvent,
+        devices::AdminNodeAction,
+        devices::AdminNodeLifecycle,
+        devices::AdminNodeOwnerKind,
+        devices::AdminNodePauseReason,
+        devices::AdminNodeView,
+        devices::AdminNodesResponse,
         devices::LocalNodeUpdating,
         devices::NodeLinkMode,
         devices::NodeProtocolOlder,
+        devices::NodeUpgradeTransferPath,
+        devices::NodeUpgradeStep,
+        devices::NodeUpgradeFailureCode,
+        devices::NodeUpgradeTransientError,
+        devices::NodeUpgradeFailure,
         devices::NodeOffline,
         devices::NodeOfflineReason,
         devices::HarnessDegradedReason,
@@ -171,11 +186,25 @@ fn bindings_match() {
         devices::NodeHarnessDetectedView,
         devices::NodeHarnessComponentView,
         devices::NodeHarnessSetupView,
+        devices::HarnessTakeoverState,
+        devices::HarnessOverrideState,
+        devices::HarnessOverrideAction,
+        devices::HarnessServingBot,
         devices::NodeHarnessView,
         devices::NodeHarnessReportView,
         devices::NodeHarnessesResponse,
         devices::NodeHarnessRefreshResponse,
         devices::InstallNodeHarnessResponse,
+        devices::SetNodeHarnessState,
+        devices::NodeBotEligibilityReason,
+        devices::NodeBotEligibilityAction,
+        devices::NodeBotEligibility,
+        devices::NodeDispatchEligibilityView,
+        devices::SetNodeBotBinding,
+        devices::MaintenanceLogCategory,
+        devices::MaintenanceLogOutcome,
+        devices::NodeMaintenanceLogEntry,
+        devices::NodeMaintenanceLogResponse,
         devices::FileAccessReport,
         devices::FileAccessStatus,
         devices::ProtectedAccess,
@@ -217,6 +246,7 @@ fn bindings_match() {
         devices::NodePolicyState,
         devices::CreateNodePolicyRequest,
         ChannelsEvent,
+        SpaceEventKind,
         PeopleEvent,
         AvatarRef,
         MemberIdentity,
@@ -243,9 +273,27 @@ fn bindings_match() {
         ThreadLiveThought,
         ThreadLiveSnapshot,
         ViewKind,
+        CardSourceKind,
+        CardSource,
+        CardOption,
+        CardTerm,
+        DecisionCard,
         DecisionView,
         DecisionStatus,
         DecisionPrompt,
+        PullRequestBaseSource,
+        ParticipationMode,
+        ItemIntakeMode,
+        MergePartyCard,
+        MergeProposalReason,
+        PartyMergePrompt,
+        BotNotices,
+        ItemIntakePath,
+        SourceRef,
+        SourceDecisionOption,
+        ItemProposalSample,
+        ItemProposalPrompt,
+        CiFailureProposalData,
         CiFailureTarget,
         CiFailedCheck,
         CiFailureCategory,
@@ -255,6 +303,10 @@ fn bindings_match() {
         StallBlockerKind,
         WfBudgetScope,
         Said,
+        ItemSourceKind,
+        ReleaseOutcome,
+        ReleaseTargetKind,
+        ItemReleaseStatus,
         ItemView,
         MessageView,
         ItemParent,
@@ -292,6 +344,12 @@ fn bindings_match() {
         ItemWorkflowPauseReason,
         ItemWorkflowCallStatus,
         ItemWorkflowAttemptStatus,
+        SessionSubtaskOrigin,
+        SessionSubtaskStatus,
+        SessionSubtaskMoney,
+        SessionSubtaskUsage,
+        SessionSubtaskSummary,
+        ItemWorkflowChildSession,
         ItemWorkflowReviewGateFailure,
         ItemWorkflowReviewGate,
         ItemWorkflowCall,
@@ -305,6 +363,101 @@ fn bindings_match() {
         ItemGitDiffFile,
         ItemGitResponse,
         ItemGitFileDiffResponse,
+        DigestState,
+        AttentionSeenResponse,
+        AttentionSinceResponse,
+        TodoDropReason,
+        TodoAssignee,
+        StepWait,
+        StepWaitRow,
+        StepState,
+        TurnCause,
+        GoalStepPreview,
+        GoalSummary,
+        GoalLogEntry,
+        ProducerKind,
+        AudienceKind,
+        AskKind,
+        AutoOutputSeverity,
+        InferredTodoKind,
+        AutoOutput,
+        ItemOriginView,
+        DigestInputConv,
+        DigestRollupProgress,
+        DigestRollupNeedsOwner,
+        DigestRollupExposure,
+        DigestRollupRecorded,
+        DigestRollupChild,
+        DigestRollupAuditChange,
+        DigestRollup,
+        DigestBatchSummary,
+        // private owner profile (#1208)
+        ProfileFieldClass,
+        ProfileFieldWriter,
+        ProfileFactOrigin,
+        DayWindow,
+        WeeklyWindows,
+        LangShare,
+        ProfileFact,
+        ProfileWorkLocation,
+        ProfileSourceKind,
+        ProfileLineSection,
+        ProfileOnlineHoursStatus,
+        ProfileFocusKind,
+        ProfileResultKind,
+        ProfileSynthesisRefreshStatus,
+        ProfileTextField,
+        ProfileDeptChainField,
+        ProfileLocationField,
+        ProfileTimezoneField,
+        ProfileOnlineHoursView,
+        ProfileLanguagesView,
+        ProfileEvidenceItem,
+        ProfileRevisionItem,
+        ProfileSynthesizedLine,
+        ProfileFocusItem,
+        ProfileArtifactRef,
+        ProfileRecentResultItem,
+        ProfileRecentResultsView,
+        ProfileDataSourceView,
+        PrivateProfileView,
+        ProfileTextPatch,
+        ProfileDeptChainPatch,
+        ProfileLocationPatch,
+        ProfileOnlineHoursPatch,
+        ProfileLanguagesPatch,
+        PatchProfileFieldsRequest,
+        CreateProfileLineRequest,
+        PatchProfileLineRequest,
+        UpdateProfileSourceExclusionRequest,
+        RefreshProfileRequest,
+        RefreshProfileResponse,
+        ItemRelationKind,
+        ItemRelationDirection,
+        ItemRelation,
+        ItemRelationInput,
+        OfferRelation,
+        ThreadRef,
+        ThreadRouteRefSource,
+        ThreadRouteDelivery,
+        ThreadCycleReopenState,
+        ThreadCycleReopen,
+        ThreadCancelledChoice,
+        ThreadCancelledRoute,
+        ThreadSupplementSummary,
+        ThreadRouteAction,
+        ThreadRouteActionResponse,
+        ChangeRequestStage,
+        ReviewSeverity,
+        PriorItemStatus,
+        PriorItemCheck,
+        ReviewFinding,
+        ReviewVerdict,
+        PreMergeCheckRule,
+        PreMergeCheckResult,
+        ChangeRequestTimelineEntry,
+        ChangeRequestPipelineView,
+        ChangeRequestTimelineResponse,
     );
     let index = files
         .keys()
@@ -315,8 +468,9 @@ fn bindings_match() {
         .collect::<String>();
     files.insert("reasons.ts".into(), reasons_binding(ALL_REASONS));
     files.insert("settings-schema.ts".into(), settings_schema_binding());
+    files.insert("card-constants.ts".into(), card_constants_binding());
     let index = format!(
-        "{HEADER}{index}export {{ REASONS }} from \"./reasons\";\nexport type {{ KnownReason }} from \"./reasons\";\nexport {{\n  WORKSPACE_SETTINGS_SCHEMA,\n  WORKSPACE_SETTING_DEFAULTS,\n  WORKSPACE_SETTING_VALUES,\n}} from \"./settings-schema\";\nexport type {{\n  WorkspaceSettingCategory,\n  WorkspaceSettingKey,\n  WorkspaceSettingValue,\n}} from \"./settings-schema\";\n"
+        "{HEADER}{index}export {{ REASONS }} from \"./reasons\";\nexport type {{ KnownReason }} from \"./reasons\";\nexport {{\n  WORKSPACE_SETTINGS_SCHEMA,\n  WORKSPACE_SETTING_DEFAULTS,\n  WORKSPACE_SETTING_VALUES,\n}} from \"./settings-schema\";\nexport type {{\n  WorkspaceSettingCategory,\n  WorkspaceSettingKey,\n  WorkspaceSettingValue,\n}} from \"./settings-schema\";\nexport {{\n  CARD_TITLE_MAX_CHARS,\n  CARD_IMPACT_MAX_CHARS,\n  CARD_BODY_FOLD_CHARS,\n  CARD_BODY_FOLD_LINES,\n  CARD_BODY_PARAGRAPH_MAX_CHARS,\n  CARD_BODY_MAX_CHARS,\n  CARD_OPTION_LABEL_MAX_CHARS,\n  CARD_OPTION_EFFECT_MAX_CHARS,\n  CARD_REWRITE_MAX_ATTEMPTS,\n}} from \"./card-constants\";\n"
     );
     files.insert("index.ts".into(), index);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/src/gen");
@@ -386,13 +540,13 @@ fn reasons_binding(all: &[&[ReasonSet]]) -> String {
 
 fn settings_schema_binding() -> String {
     let schema = crate::settings::schema();
-    // Web renders all labels via i18n (`t()`), so the generated TS binding carries only
-    // categories, keys, allowed stored values, defaults, and `live` flags.
+    // Web renders all labels via i18n (`t()`), so the generated TS binding carries categories,
+    // keys, allowed stored values, defaults, `live` flags, storage scope, editor role, and the `quiet` off code.
     let mut categories = String::from("{\n");
     for (cat, specs) in [
         ("general", &schema.general),
         ("items", &schema.items),
-        ("notify", &schema.notify),
+        ("myconn", &schema.myconn),
         ("look", &schema.look),
         ("data", &schema.data),
     ] {
@@ -402,8 +556,10 @@ fn settings_schema_binding() -> String {
             let vals = serde_json::to_string(&spec.values).unwrap();
             let def = serde_json::to_string(&spec.def).unwrap();
             let live = spec.live;
+            let scope = serde_json::to_string(&spec.scope).unwrap();
+            let editor = serde_json::to_string(&spec.editor).unwrap();
             categories.push_str(&format!(
-                "    {{ key: {key}, values: {vals}, def: {def}, live: {live} }},\n"
+                "    {{ key: {key}, values: {vals}, def: {def}, live: {live}, scope: {scope}, editor: {editor} }},\n"
             ));
         }
         categories.push_str("  ],\n");
@@ -420,13 +576,29 @@ fn settings_schema_binding() -> String {
     }
     defaults.push_str("} as const");
     values.push_str("} as const");
+    let quiet_off = serde_json::to_string(crate::settings::QUIET_HOURS_OFF).unwrap();
     format!(
         "{HEADER}export const WORKSPACE_SETTINGS_SCHEMA = {categories}\n\n\
+export const QUIET_HOURS_OFF = {quiet_off} as const\n\n\
 export const WORKSPACE_SETTING_DEFAULTS = {defaults}\n\n\
 export const WORKSPACE_SETTING_VALUES = {values}\n\n\
 export type WorkspaceSettingCategory = keyof typeof WORKSPACE_SETTINGS_SCHEMA\n\
 export type WorkspaceSettingKey = keyof typeof WORKSPACE_SETTING_DEFAULTS\n\
 export type WorkspaceSettingValue<K extends WorkspaceSettingKey> = (typeof WORKSPACE_SETTING_VALUES)[K][number]\n"
+    )
+}
+
+fn card_constants_binding() -> String {
+    format!(
+        "{HEADER}export const CARD_TITLE_MAX_CHARS = {CARD_TITLE_MAX_CHARS} as const;\n\
+export const CARD_IMPACT_MAX_CHARS = {CARD_IMPACT_MAX_CHARS} as const;\n\
+export const CARD_BODY_FOLD_CHARS = {CARD_BODY_FOLD_CHARS} as const;\n\
+export const CARD_BODY_FOLD_LINES = {CARD_BODY_FOLD_LINES} as const;\n\
+export const CARD_BODY_PARAGRAPH_MAX_CHARS = {CARD_BODY_PARAGRAPH_MAX_CHARS} as const;\n\
+export const CARD_BODY_MAX_CHARS = {CARD_BODY_MAX_CHARS} as const;\n\
+export const CARD_OPTION_LABEL_MAX_CHARS = {CARD_OPTION_LABEL_MAX_CHARS} as const;\n\
+export const CARD_OPTION_EFFECT_MAX_CHARS = {CARD_OPTION_EFFECT_MAX_CHARS} as const;\n\
+export const CARD_REWRITE_MAX_ATTEMPTS = {CARD_REWRITE_MAX_ATTEMPTS} as const;\n"
     )
 }
 

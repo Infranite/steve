@@ -167,7 +167,7 @@ fn postgres_contract() -> Result<()> {
         attempt: Some("a"),
     };
     let seen = f.seen.clone();
-    let (seq, decision) = f.write(|w| {
+    let (seq, decision, expected_card) = f.write(|w| {
         assert_eq!(w.streams().open(k, Some("s"))?.applied, 0);
         w.streams().applied(k, source.seq)?;
         w.streams().applied(k, 1)?;
@@ -201,12 +201,28 @@ fn postgres_contract() -> Result<()> {
             w.events().add("s", "user", json!({}), Some(source), 3)?,
             None
         );
+        let expected_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+            title: "确认执行测试操作？".into(),
+            impact: "确认后将记录测试结果".into(),
+            body: "- **范围**：Postgres contract 往返校验".into(),
+            sources: vec![],
+            options: vec![steve_types::CardOption {
+                id: "yes".into(),
+                label: "确认".into(),
+                effect: "完成测试确认".into(),
+                recommended: true,
+            }],
+            terms: vec![],
+            allow_free_text: false,
+            fallback_used: false,
+        });
         let decision = DecisionRows(w).open(&NewDecision {
             workspace_id: "w".into(),
             kind: "confirm".into(),
             subject_type: "test".into(),
             subject_id: "subject".into(),
             options: Some(vec!["yes".into()]),
+            card: Some(expected_card.clone()),
             ..Default::default()
         })?;
         assert!(DecisionRows(w).settle(
@@ -245,7 +261,7 @@ fn postgres_contract() -> Result<()> {
             "test",
         )?;
         assert!(seen.lock().unwrap().is_empty());
-        Ok((seq, decision.id))
+        Ok((seq, decision.id, expected_card))
     })?;
     assert_eq!(seen.lock().unwrap().len(), 4);
     f.read(|r| {
@@ -281,10 +297,9 @@ fn postgres_contract() -> Result<()> {
         assert_eq!(r.events().latest_input_seq("s")?, Some(seq));
         assert!(r.transcript().exists("w", "s")?);
         assert_eq!(r.transcript().marks("s", 1)?.marks, [seq]);
-        assert_eq!(
-            DecisionRows(r).get(&decision)?.unwrap().result,
-            json!({"choice":"yes"})
-        );
+        let stored_decision = DecisionRows(r).get(&decision)?.unwrap();
+        assert_eq!(stored_decision.result, json!({"choice":"yes"}));
+        assert_eq!(stored_decision.card.as_ref(), Some(&expected_card));
         assert_eq!(
             policy::active(r, "c", "chat", 5)?.as_deref(),
             Some("read-only")
@@ -388,6 +403,10 @@ fn domain_round_trips(f: &mut Fixture) -> Result<()> {
         Ok(())
     })?;
     workflow_ledger_round_trip(f)?;
+    stat_rebuilds_and_foreign_bot_round_trip(f)?;
+    profile_round_trip(f)?;
+    goals_round_trip(f)?;
+    preauth_and_plugin_install_effects_round_trip(f)?;
     Ok(())
 }
 
@@ -708,5 +727,544 @@ fn postgres_contract_backup_policy() -> Result<()> {
     };
     f.write(|w| set_daily(w, updated, "owner"))?;
     assert_eq!(f.read(|r| daily(r))?, updated);
+    Ok(())
+}
+
+const FOREIGN_BOT_AND_ADAPTER_SEED_SQL: &str = "
+    INSERT INTO parties (id, workspace_id, type, contact_kind) VALUES
+        ('p-human', 'w', 'person', NULL),
+        ('p-sender', 'w', 'person', NULL),
+        ('p-own-ok', 'w', 'person', NULL),
+        ('p-own-err', 'w', 'person', NULL),
+        ('p-ext-kind', 'w', 'person', NULL),
+        ('p-ext-contact', 'w', 'person', 'bot'),
+        ('p-ext-type', 'w', 'bot', NULL);
+    INSERT INTO accounts (id, workspace_id, party_id, kind) VALUES
+        ('a-human', 'w', 'p-human', 'personal'),
+        ('a-sender-bot', 'w', 'p-sender', 'app_bot'),
+        ('a-own-ok-bot', 'w', 'p-own-ok', 'app_bot'),
+        ('a-own-err-bot', 'w', 'p-own-err', 'bot'),
+        ('a-ext-kind', 'w', 'p-ext-kind', 'app_bot'),
+        ('a-ext-contact', 'w', 'p-ext-contact', 'other'),
+        ('a-ext-type', 'w', 'p-ext-type', 'other');
+    INSERT INTO connections (id, workspace_id, account_id, status, adapter) VALUES
+        ('conn-ok', 'w', 'a-own-ok-bot', 'ok', NULL),
+        ('conn-err', 'w', 'a-own-err-bot', 'error', NULL),
+        ('conn-gh-ok', 'w', NULL, 'ok', 'github'),
+        ('conn-mail-revoked', 'w', NULL, 'revoked', 'gmail');
+    INSERT INTO space_members (workspace_id, space_id, account_id, role, joined) VALUES
+        ('w', 'sp-clean', 'a-human', 'member', 1),
+        ('w', 'sp-clean', 'a-sender-bot', 'bot', 2),
+        ('w', 'sp-clean', 'a-own-ok-bot', 'bot', 3),
+        ('w', 'sp-err-conn', 'a-sender-bot', 'bot', 1),
+        ('w', 'sp-err-conn', 'a-own-err-bot', 'bot', 2),
+        ('w', 'sp-ext-kind', 'a-ext-kind', 'bot', 1),
+        ('w', 'sp-ext-contact', 'a-ext-contact', 'member', 1),
+        ('w', 'sp-ext-type', 'a-ext-type', 'member', 1);
+";
+
+fn stat_rebuilds_and_foreign_bot_round_trip(f: &mut Fixture) -> Result<()> {
+    use crate::channel_spaces::members;
+    use crate::statistics::StatRebuilds;
+
+    f.read(|r| {
+        assert!(!StatRebuilds(r).is_pending("w")?);
+        assert!(StatRebuilds(r).pending()?.is_empty());
+        Ok(())
+    })?;
+    f.write(|w| StatRebuilds(w).flag("w", "tz_change", 100))?;
+    f.write(|w| StatRebuilds(w).flag("w", "tz_change_2", 200))?;
+    f.read(|r| {
+        assert!(StatRebuilds(r).is_pending("w")?);
+        assert_eq!(StatRebuilds(r).pending()?, vec!["w".to_string()]);
+        Ok(())
+    })?;
+    f.write(|w| StatRebuilds(w).clear("w"))?;
+    f.read(|r| {
+        assert!(!StatRebuilds(r).is_pending("w")?);
+        assert!(StatRebuilds(r).pending()?.is_empty());
+        Ok(())
+    })?;
+
+    f.write(|w| w.db().batch(FOREIGN_BOT_AND_ADAPTER_SEED_SQL))?;
+    f.read(|r| {
+        assert!(!members::has_foreign_bot(
+            r,
+            "w",
+            "sp-clean",
+            "a-sender-bot"
+        )?);
+        // Same members queried against another workspace do not match w's healthy connection.
+        assert!(members::has_foreign_bot(
+            r,
+            "w-other",
+            "sp-clean",
+            "a-sender-bot"
+        )?);
+        assert!(members::has_foreign_bot(
+            r,
+            "w",
+            "sp-err-conn",
+            "a-sender-bot"
+        )?);
+        assert!(members::has_foreign_bot(
+            r,
+            "w",
+            "sp-ext-kind",
+            "a-sender-bot"
+        )?);
+        assert!(members::has_foreign_bot(
+            r,
+            "w",
+            "sp-ext-contact",
+            "a-sender-bot"
+        )?);
+        assert!(members::has_foreign_bot(
+            r,
+            "w",
+            "sp-ext-type",
+            "a-sender-bot"
+        )?);
+        let mut conns = super::super::connections::Connections::new(r);
+        assert!(!conns.has_active_adapter("w", &[])?);
+        assert!(conns.has_active_adapter("w", &["github"])?);
+        assert!(!conns.has_active_adapter("w", &["gmail"])?);
+        assert!(conns.has_active_adapter("w", &["gmail", "github"])?);
+        assert!(!conns.has_active_adapter("w-other", &["github"])?);
+        Ok(())
+    })
+}
+
+#[test]
+fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
+    use super::super::backend::Dialect;
+    use crate::statistics::StatRebuilds;
+
+    let (pending_sql, pending_values) =
+        Dialect::Postgres.render(&crate::statistics::is_pending_query("w"))?;
+    assert!(
+        pending_sql.contains(r#"SELECT 1 FROM "stat_rebuild_pending""#),
+        "expected literal 1 in StatRebuilds::is_pending SQL: {pending_sql}"
+    );
+    assert!(
+        !pending_sql.contains("SELECT $"),
+        "StatRebuilds::is_pending must not bind SELECT parameter on PG: {pending_sql}"
+    );
+    assert_eq!(pending_values.0.len(), 1);
+    assert!(matches!(pending_values.0[0], sea_query::Value::String(_)));
+    for value in &pending_values.0 {
+        super::Param::try_from(value)?;
+    }
+
+    let (bot_sql, bot_values) = Dialect::Postgres.render(
+        &crate::channel_spaces::members::has_foreign_bot_query("w", "sp", "a-sender"),
+    )?;
+    assert!(
+        bot_sql.contains(r#"EXISTS(SELECT 1 FROM "connections""#),
+        "expected literal 1 inside EXISTS subquery in has_foreign_bot SQL: {bot_sql}"
+    );
+    assert!(
+        !bot_sql.contains("SELECT $"),
+        "has_foreign_bot must not bind SELECT parameter on PG: {bot_sql}"
+    );
+    assert_eq!(bot_values.0.len(), 9);
+    assert_eq!(bot_values.0[8], sea_query::Value::BigInt(Some(1)));
+    for value in &bot_values.0 {
+        super::Param::try_from(value)?;
+    }
+
+    let (adapter_sql, adapter_values) = Dialect::Postgres.render(
+        &super::super::connections::has_active_adapter_query("w", &["github", "gmail"]),
+    )?;
+    assert!(
+        adapter_sql.contains(r#"SELECT 1 FROM "connections""#),
+        "expected literal 1 in Connections::has_active_adapter SQL: {adapter_sql}"
+    );
+    assert!(
+        !adapter_sql.contains("SELECT $"),
+        "Connections::has_active_adapter must not bind SELECT parameter on PG: {adapter_sql}"
+    );
+    assert_eq!(adapter_values.0.len(), 5);
+    assert_eq!(adapter_values.0[4], sea_query::Value::BigInt(Some(1)));
+    for value in &adapter_values.0 {
+        super::Param::try_from(value)?;
+    }
+
+    let dir = tempfile::tempdir().map_err(|e| StoreError::Storage(e.to_string()))?;
+    let store = Store::open(dir.path().join("store.sqlite3"), FnPublisher(|_| {}))?;
+    store.write(|w| Workspaces(w).insert("w", "Workspace", 1))?;
+    assert!(!store.read(|r| StatRebuilds(r).is_pending("w"))?);
+    store.write(|w| StatRebuilds(w).flag("w", "tz_change", 10))?;
+    assert!(store.read(|r| StatRebuilds(r).is_pending("w"))?);
+    store.write(|w| StatRebuilds(w).clear("w"))?;
+    assert!(!store.read(|r| StatRebuilds(r).is_pending("w"))?);
+
+    let check_conn =
+        Connection::open_in_memory().map_err(|e| StoreError::Storage(e.to_string()))?;
+    check_conn
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    let schema_001 =
+        include_str!("001.sql").replace("BIGINT GENERATED BY DEFAULT AS IDENTITY", "INTEGER");
+    check_conn
+        .execute_batch(&schema_001)
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    check_conn
+        .execute_batch(
+            "INSERT INTO workspaces (id, name, created) VALUES ('w', 'Workspace', 1);
+             INSERT INTO connections (id, workspace_id) VALUES ('c', 'w');",
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    check_conn
+        .execute_batch(FOREIGN_BOT_AND_ADAPTER_SEED_SQL)
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    for (table, expected) in [
+        ("parties", 7_i64),
+        ("accounts", 7_i64),
+        ("connections", 5_i64),
+        ("space_members", 8_i64),
+    ] {
+        let count: i64 = check_conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
+        assert_eq!(count, expected, "unexpected row count in {table}");
+    }
+    let ext_type_row: (String, String, Option<String>) = check_conn
+        .query_row(
+            "SELECT workspace_id, type, contact_kind FROM parties WHERE id = 'p-ext-type'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    assert_eq!(ext_type_row, ("w".to_string(), "bot".to_string(), None));
+
+    // Verify Postgres 001.sql `profile_facts` and `profile_source_exclusions` conflict/constraint paths.
+    check_conn
+        .execute(
+            "INSERT INTO profile_facts (workspace_id, user_id, field, origin_class, value_json, computed_at, sample_days, updated_at)
+             VALUES ('w', 'u1', 'online_hours', 'computed', '{\"total_active_days\":5}', 1000, 5, 1000)",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    check_conn
+        .execute(
+            "INSERT INTO profile_facts (workspace_id, user_id, field, origin_class, value_json, computed_at, sample_days, updated_at)
+             VALUES ('w', 'u1', 'online_hours', 'owner_explicit', '{\"total_active_days\":0}', 2000, 0, 2000)
+             ON CONFLICT (workspace_id, user_id, field) DO UPDATE SET
+               origin_class = excluded.origin_class,
+               value_json = excluded.value_json,
+               computed_at = excluded.computed_at,
+               sample_days = excluded.sample_days,
+               updated_at = excluded.updated_at",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    let (oh_origin, oh_updated): (String, i64) = check_conn
+        .query_row(
+            "SELECT origin_class, updated_at FROM profile_facts WHERE workspace_id = 'w' AND user_id = 'u1' AND field = 'online_hours'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    assert_eq!(oh_origin, "owner_explicit");
+    assert_eq!(oh_updated, 2000);
+    check_conn
+        .execute(
+            "INSERT INTO profile_source_exclusions (workspace_id, user_id, source_kind, source_id, created_at)
+             VALUES ('w', 'u1', 'channel_space', 'sp_1', 1000)
+             ON CONFLICT (workspace_id, user_id, source_kind, source_id) DO NOTHING",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    check_conn
+        .execute(
+            "INSERT INTO profile_source_exclusions (workspace_id, user_id, source_kind, source_id, created_at)
+             VALUES ('w', 'u1', 'channel_space', 'sp_1', 2000)
+             ON CONFLICT (workspace_id, user_id, source_kind, source_id) DO NOTHING",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    let excl_count: i64 = check_conn
+        .query_row(
+            "SELECT COUNT(*) FROM profile_source_exclusions WHERE workspace_id = 'w' AND user_id = 'u1'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    assert_eq!(excl_count, 1);
+    Ok(())
+}
+
+fn profile_round_trip(f: &mut Fixture) -> Result<()> {
+    use steve_types::{ProfileFactOrigin, ProfileSourceKind};
+
+    use crate::profile::{ProfileFactKey, ProfileFactRow, ProfileFacts, ProfileSourceExclusions};
+
+    let at = 4_000_000_300_i64;
+    f.write(|w| {
+        ProfileFacts(w).upsert(&ProfileFactRow {
+            workspace_id: "w".into(),
+            user_id: "user".into(),
+            field: ProfileFactKey::OnlineHours,
+            origin_class: ProfileFactOrigin::Computed,
+            value_json: "{\"total_active_days\":12}".into(),
+            computed_at: at,
+            sample_days: 12,
+            updated_at: at,
+        })?;
+        // Repeat upsert updates existing row cleanly on conflict.
+        let changed = ProfileFacts(w).upsert_if_not_owner_explicit(&ProfileFactRow {
+            workspace_id: "w".into(),
+            user_id: "user".into(),
+            field: ProfileFactKey::OnlineHours,
+            origin_class: ProfileFactOrigin::Computed,
+            value_json: "{\"total_active_days\":14}".into(),
+            computed_at: at + 1000,
+            sample_days: 14,
+            updated_at: at + 1000,
+        })?;
+        assert!(changed);
+
+        ProfileSourceExclusions(w).set_excluded(
+            "w",
+            "user",
+            ProfileSourceKind::ChannelSpace,
+            "sp_1",
+            true,
+            at,
+        )?;
+        // Repeat exclusion hits ON CONFLICT DO NOTHING without failing.
+        ProfileSourceExclusions(w).set_excluded(
+            "w",
+            "user",
+            ProfileSourceKind::ChannelSpace,
+            "sp_1",
+            true,
+            at + 1000,
+        )?;
+        ProfileSourceExclusions(w).set_excluded(
+            "w",
+            "user",
+            ProfileSourceKind::SteveChat,
+            crate::profile::STEVE_CHAT_SOURCE_ID,
+            true,
+            at + 1000,
+        )?;
+        Ok(())
+    })?;
+
+    f.read(|r| {
+        let row = ProfileFacts(r)
+            .get("w", "user", ProfileFactKey::OnlineHours)?
+            .expect("online_hours row");
+        assert_eq!(row.sample_days, 14);
+        assert_eq!(row.computed_at, at + 1000);
+        let listed = ProfileFacts(r).list_for_user("w", "user")?;
+        assert_eq!(listed.len(), 1);
+        let excl = ProfileSourceExclusions(r).list_for_user("w", "user")?;
+        assert_eq!(
+            excl,
+            vec![
+                (ProfileSourceKind::ChannelSpace, "sp_1".into()),
+                (
+                    ProfileSourceKind::SteveChat,
+                    crate::profile::STEVE_CHAT_SOURCE_ID.into()
+                ),
+            ]
+        );
+        Ok(())
+    })?;
+
+    f.write(|w| {
+        assert!(ProfileFacts(w).delete("w", "user", ProfileFactKey::OnlineHours)?);
+        ProfileSourceExclusions(w).set_excluded(
+            "w",
+            "user",
+            ProfileSourceKind::ChannelSpace,
+            "sp_1",
+            false,
+            at + 2000,
+        )?;
+        Ok(())
+    })?;
+
+    f.read(|r| {
+        assert!(
+            ProfileFacts(r)
+                .get("w", "user", ProfileFactKey::OnlineHours)?
+                .is_none()
+        );
+        let excl = ProfileSourceExclusions(r).list_for_user("w", "user")?;
+        assert_eq!(
+            excl,
+            vec![(
+                ProfileSourceKind::SteveChat,
+                crate::profile::STEVE_CHAT_SOURCE_ID.into()
+            )]
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn goals_round_trip(f: &mut Fixture) -> Result<()> {
+    use crate::digest::{TodoFields, TodoInput, Todos};
+    use crate::goals::{
+        GoalPendingTicks, GoalProposals, NewGoalProposal, maybe_emit_decision_watch,
+    };
+
+    let at = 4_000_000_400_i64;
+    let (goal_id, step_id, prop_id, dec_id) = f.write(|w| {
+        let goal_id = Todos(w).insert(TodoInput {
+            ws: "w",
+            owner: "user",
+            fields: &TodoFields {
+                text: "PG Goal".into(),
+                kind: "goal".into(),
+                assignee: "steve".into(),
+                ..Default::default()
+            },
+            source: "you",
+            writer: "user",
+            packet: None,
+            inferred_kind: None,
+            now: at,
+        })?;
+        let step_id = Todos(w).insert(TodoInput {
+            ws: "w",
+            owner: "user",
+            fields: &TodoFields {
+                text: "PG Step".into(),
+                kind: "todo".into(),
+                assignee: "steve".into(),
+                parent: Some(goal_id.clone()),
+                ..Default::default()
+            },
+            source: "agent",
+            writer: "steve",
+            packet: None,
+            inferred_kind: None,
+            now: at + 1,
+        })?;
+        let prop_id = GoalProposals(w).insert(&NewGoalProposal {
+            ws: "w",
+            owner: "user",
+            text: "Proposed PG Goal",
+            target_date: Some("2026-12-20"),
+            matter_id: None,
+            reason: Some("Detected repeat work"),
+            now: at + 2,
+        })?;
+        let (dec, _) = DecisionRows(w).open_in(&NewDecision {
+            workspace_id: "w".into(),
+            kind: "propose".into(),
+            subject_type: steve_types::GOAL_PROPOSAL_SUBJECT_TYPE.into(),
+            subject_id: prop_id.clone(),
+            question: "Create goal?".into(),
+            options: Some(vec!["accept".into(), "dismiss".into()]),
+            requested_by: "steve".into(),
+            ..Default::default()
+        })?;
+        GoalProposals(w).set_decision(&prop_id, &dec.id, at + 3)?;
+        assert!(Todos(w).add_wait(&step_id, "decision", &dec.id, at + 4)?);
+        assert!(maybe_emit_decision_watch(w, "w", &dec.id, None, true)?);
+        assert!(!GoalPendingTicks(w).upsert_coalesced(
+            "w",
+            &goal_id,
+            "user",
+            "step_ready",
+            at + 5,
+            60_000,
+        )?);
+        assert!(GoalPendingTicks(w).upsert_coalesced(
+            "w",
+            &goal_id,
+            "user",
+            "decision_opened",
+            at + 10,
+            60_000,
+        )?);
+        Ok((goal_id, step_id, prop_id, dec.id))
+    })?;
+
+    f.read(|r| {
+        let gp = GoalProposals(r)
+            .by_decision(&dec_id)?
+            .expect("proposal by decision");
+        assert_eq!(gp.id, prop_id);
+        assert_eq!(gp.state, "open");
+        assert_eq!(Todos(r).waits(&step_id)?.len(), 1);
+        let due = GoalPendingTicks(r).due(at + 65_000, 10)?;
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].goal_id, goal_id);
+        assert_eq!(due[0].triggers, vec!["step_ready", "decision_opened"]);
+        Ok(())
+    })?;
+
+    f.write(|w| {
+        GoalProposals(w).mark_accepted(&prop_id, &goal_id, at + 20)?;
+        GoalProposals(w).reopen(&prop_id, at + 21)?;
+        GoalProposals(w).mark_rejected(&prop_id, at + 22)?;
+        assert!(GoalPendingTicks(w).take("w", &goal_id)?.is_some());
+        assert!(GoalPendingTicks(w).get("w", &goal_id)?.is_none());
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn preauth_and_plugin_install_effects_round_trip(f: &mut Fixture) -> Result<()> {
+    use crate::{approval, plugin_install_effects as fx};
+
+    let at = 4_000_000_500_i64;
+    let dec_id = f.write(|w| {
+        w.db().batch(
+            "INSERT INTO approval_policies (workspace_id, mode, revision, actor)
+             VALUES ('w', 'ask', 1, 'usr_owner');",
+        )?;
+        let (dec, _) = DecisionRows(w).open_in(&NewDecision {
+            workspace_id: "w".into(),
+            kind: "approve".into(),
+            subject_type: "plugin_install".into(),
+            subject_id: "plug_pg".into(),
+            question: "Install plugin?".into(),
+            options: Some(vec!["yes".into(), "no".into()]),
+            requested_by: "steve".into(),
+            ..Default::default()
+        })?;
+        fx::enqueue(w, &dec.id, "w", "yes", at)?;
+        // Idempotent duplicate enqueue is ignored.
+        fx::enqueue(w, &dec.id, "w", "yes", at + 1)?;
+        Ok(dec.id)
+    })?;
+
+    f.read(|r| {
+        let pol = approval::policy(r, "w")?;
+        assert_eq!(pol.revision, 1);
+        assert!(pol.preauthorized.public_repo_push);
+        assert!(pol.preauthorized.plugin_repo_merge);
+        assert!(pol.preauthorized.plugin_install);
+        assert_eq!(fx::pending_ids(r, 10)?, vec![dec_id.clone()]);
+        Ok(())
+    })?;
+
+    f.write(|w| {
+        assert_eq!(fx::claim(w, &dec_id, at + 2)?, Some(1));
+        assert_eq!(fx::claim(w, &dec_id, at + 3)?, None);
+        assert_eq!(fx::recover_interrupted_running(w, at + 4)?, 1);
+        assert_eq!(fx::claim(w, &dec_id, at + 5)?, Some(2));
+        fx::mark_done(w, &dec_id, at + 6)?;
+        assert_eq!(fx::mark_failed_if_pending(w, &dec_id, "late", at + 7)?, 0);
+        Ok(())
+    })?;
+
+    f.read(|r| {
+        assert_eq!(
+            fx::get_status(r, &dec_id)?,
+            Some((fx::STATE_DONE.into(), 2, None))
+        );
+        Ok(())
+    })?;
     Ok(())
 }

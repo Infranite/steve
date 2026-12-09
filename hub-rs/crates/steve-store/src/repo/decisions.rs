@@ -9,6 +9,54 @@ use super::{all, one, to_json};
 use crate::{Decision, Message, Result, Store, now, uid};
 use crate::{DecisionRows, truthy};
 
+const UNTYPED_MESSAGE_REJECTIONS_METRIC: &str = "steve_store_untyped_message_rejections_total";
+
+/// Bounded write operation label for untyped Steve main-thread guard metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MessageWriteOp {
+    Insert,
+    Patch,
+}
+
+impl MessageWriteOp {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Patch => "patch",
+        }
+    }
+}
+
+/// Rejects untyped Steve-authored rows in the main thread (`space = 'steve'`, `item_id IS NULL`)
+/// whose `meta` is missing or not a non-empty JSON object.
+pub(crate) fn validate_message_meta(
+    space: &str,
+    author: &str,
+    item_id: Option<&str>,
+    meta: &Value,
+    op: MessageWriteOp,
+) -> Result<()> {
+    if space == crate::notify::MAIN_SPACE
+        && author == "steve"
+        && item_id.is_none()
+        && !matches!(meta, Value::Object(map) if !map.is_empty())
+    {
+        metrics::counter!(UNTYPED_MESSAGE_REJECTIONS_METRIC, "op" => op.as_str()).increment(1);
+        return Err(crate::StoreError::UntypedSteveMessage);
+    }
+    Ok(())
+}
+
+/// Validates an insert into `messages` against [`validate_message_meta`].
+pub(crate) fn validate_message_insert(
+    space: &str,
+    author: &str,
+    item_id: Option<&str>,
+    meta: &Value,
+) -> Result<()> {
+    validate_message_meta(space, author, item_id, meta, MessageWriteOp::Insert)
+}
+
 /// One row in `messages`; the caller publishes its event. Returns the id.
 pub(crate) fn message_insert(
     c: &Connection,
@@ -30,7 +78,7 @@ pub(crate) fn message_insert(
         item_id,
         meta,
         space,
-    );
+    )?;
     crate::contract::exec_on(&mut db, &statement)?;
     Ok(id)
 }
@@ -45,7 +93,8 @@ pub(crate) fn message_statement(
     item_id: Option<&str>,
     meta: &Value,
     space: &str,
-) -> sea_query::InsertStatement {
+) -> Result<sea_query::InsertStatement> {
+    validate_message_insert(space, author, item_id, meta)?;
     use sea_query::{Expr, ExprTrait, Func, Query};
     let last = Query::select()
         .expr(Expr::from(Func::max(Expr::col("created"))).add(Expr::cust("1")))
@@ -58,7 +107,7 @@ pub(crate) fn message_statement(
         Expr::val(now()),
         Func::coalesce([Expr::from(last), Expr::cust("0")]).into(),
     );
-    Query::insert()
+    Ok(Query::insert()
         .into_table("messages")
         .columns([
             "id",
@@ -80,7 +129,7 @@ pub(crate) fn message_statement(
             truthy(meta).then(|| meta.to_string()).into(),
             next,
         ])
-        .take()
+        .take())
 }
 
 /// Add a message and publish it with the rest of the write.
@@ -94,7 +143,7 @@ pub fn append_message(
     space: &str,
 ) -> Result<String> {
     let id = uid("msg");
-    let stmt = message_statement(w.dialect(), &id, ws, author, text, item_id, meta, space);
+    let stmt = message_statement(w.dialect(), &id, ws, author, text, item_id, meta, space)?;
     w.exec(&stmt)?;
     w.emit(steve_types::DomainEvent::from(
         steve_types::WorkEvent::Message {
@@ -186,6 +235,10 @@ pub struct NewDecision {
     /// bounded contract from the workspace's named wait settings.
     #[serde(default)]
     pub wait: Option<steve_types::WaitContract>,
+    /// Optional pre-validated structured owner card payload; [`crate::DecisionRows::open_in`]
+    /// enforces validation and synthesizes a deterministic structured card when omitted or invalid.
+    #[serde(default)]
+    pub card: Option<steve_types::DecisionCard>,
 }
 
 pub struct Decisions<'a>(&'a Store);
@@ -408,24 +461,40 @@ impl Messages<'_> {
 
     pub fn patch_meta(&self, id: &str, meta: &Value) -> Result<()> {
         self.0.write_conn(|w| {
+            let Some((ws, space, author, item_id)) = crate::repo::one(
+                w.c,
+                "SELECT workspace_id, space, author, item_id FROM messages WHERE id = ?",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )?
+            else {
+                return Ok(());
+            };
+            validate_message_meta(
+                &space,
+                &author,
+                item_id.as_deref(),
+                meta,
+                MessageWriteOp::Patch,
+            )?;
             w.c.run(
                 "UPDATE messages SET meta = ? WHERE id = ?",
                 params![to_json(meta)?, id],
             )?;
-            if let Some((ws, space)) = crate::repo::one(
-                w.c,
-                "SELECT workspace_id, space FROM messages WHERE id = ?",
-                [id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )? {
-                w.publish(steve_types::DomainEvent::from(
-                    steve_types::WorkEvent::Message {
-                        space: space.into(),
-                        ws: ws.into(),
-                        id: id.into(),
-                    },
-                ));
-            }
+            w.publish(steve_types::DomainEvent::from(
+                steve_types::WorkEvent::Message {
+                    space: space.into(),
+                    ws: ws.into(),
+                    id: id.into(),
+                },
+            ));
             Ok(())
         })
     }
@@ -433,24 +502,40 @@ impl Messages<'_> {
     /// Rewrites a message's text and meta (thread flow-back merging a reply into the one before).
     pub fn patch_text_meta(&self, id: &str, text: &str, meta: &Value) -> Result<()> {
         self.0.write_conn(|w| {
+            let Some((ws, space, author, item_id)) = crate::repo::one(
+                w.c,
+                "SELECT workspace_id, space, author, item_id FROM messages WHERE id = ?",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )?
+            else {
+                return Ok(());
+            };
+            validate_message_meta(
+                &space,
+                &author,
+                item_id.as_deref(),
+                meta,
+                MessageWriteOp::Patch,
+            )?;
             w.c.run(
                 "UPDATE messages SET text = ?, meta = ? WHERE id = ?",
                 params![text, to_json(meta)?, id],
             )?;
-            if let Some((ws, space)) = crate::repo::one(
-                w.c,
-                "SELECT workspace_id, space FROM messages WHERE id = ?",
-                [id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )? {
-                w.publish(steve_types::DomainEvent::from(
-                    steve_types::WorkEvent::Message {
-                        space: space.into(),
-                        ws: ws.into(),
-                        id: id.into(),
-                    },
-                ));
-            }
+            w.publish(steve_types::DomainEvent::from(
+                steve_types::WorkEvent::Message {
+                    space: space.into(),
+                    ws: ws.into(),
+                    id: id.into(),
+                },
+            ));
             Ok(())
         })
     }

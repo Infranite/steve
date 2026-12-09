@@ -2,7 +2,7 @@ import { Fragment, Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect
 import { cn } from "cn"
 import { clockDur } from "@/i18n/format"
 import { t, useT } from "@/i18n"
-import type { SessionWaiting } from "@/gen"
+import type { SessionSubtaskSummary, SessionWaiting } from "@/gen"
 import {
   ArrowUpRightIcon, ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, CircleSlashIcon, CornerDownRightIcon, FileDiffIcon,
   FileTextIcon, GitForkIcon, InboxIcon, InfoIcon, SquareTerminalIcon, TerminalIcon,
@@ -15,6 +15,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Spinner } from "@/components/ui/spinner"
 import { CodeBlock } from "@/components/ui/code-block"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { SessionSubtasks } from "@/components/session-subtasks"
 import { Markdown } from "@/components/markdown"
 import { PermissionRecord } from "@/components/permission"
 import { getSession, permissionDecision, botName, type Reply, useDeviceInventory } from "@/store"
@@ -22,6 +23,7 @@ import { useDecisionView, useSessionOpenDecisions, useSettledVersion } from "@/d
 import { decisionText } from "@/i18n/decision"
 import { permissionCommand } from "@/permission-question"
 import { Brief } from "@/thread/brief"
+import { unwrapSteveTool } from "@/data/steve-tool-display"
 import { doing, faultedTextOf, isFailedStopReason, stepView } from "@/thread/live-activity"
 import { toolShort } from "@/thread/tools"
 import { Files } from "@/attach"
@@ -31,7 +33,7 @@ import { Notice, Segmented, Status, StatusDot, go, openSheet } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 
 import { getTranscript, loadOlderTranscript, useTranscript, useTranscriptSelector } from "@/data/transcript"
-import { isActiveSubtaskStatus, partitionWork, segmentsOf, subtaskOf, subtaskTimes, toolDurationMs, toolFileDiffs, workSummaryOf, type AutoModeClassifierWarning, type Seg, type WorkStatKey } from "@/data/transcript-model"
+import { isActiveSubtaskStatus, mergeSessionBlockSubtasks, partitionWork, segmentsOf, sessionSubtasksEqual, sessionSubtasksOf, subtaskOf, subtaskTimes, toolDurationMs, toolFileDiffs, workSummaryOf, type AutoModeClassifierWarning, type Seg, type WorkStatKey } from "@/data/transcript-model"
 import { SubtaskList, type SubtaskEntry } from "@/components/subtask-list"
 import { recordTranscriptOpen } from "@/perf"
 import { VirtualList } from "@/components/virtual-list"
@@ -130,7 +132,9 @@ function stepItem(e: any[], j: number, evs: any[], ts: number[], t1: number | un
     const at = ts[j] || 0, next = j + 1 < evs.length ? ts[j + 1] : t1
     return { t: "think", key, text: String(e[1] ?? ""), live: live && j === evs.length - 1, t0: at || undefined, ms: at && next ? next - at : undefined }
   }
-  const v = stepView(e), tool = String(e[9] ?? ""), shortTool = toolShort(tool), state = e[5] === 1 ? "run" : e[8] === 1 ? "fail" : "done"
+  const v = stepView(e), rawTool = String(e[9] ?? "")
+  const u = e[1] === "steve" ? unwrapSteveTool(rawTool, e[14]) : { tool: toolShort(rawTool), args: e[14] }
+  const shortTool = u.tool, state = e[5] === 1 ? "run" : e[8] === 1 ? "fail" : "done"
   const [verb, group, chip]: [[string, string], string | undefined, Chip | undefined] =
     e[1] === "read" ? [[t("core:trail.live.read"), v.verb], "read", { label: v.subj, title: v.full, mono: true, icon: FileTextIcon }]
     : e[1] === "edit" ? [[t("core:trail.live.edit"), v.verb], "edit", { label: v.subj, title: v.full, mono: true, icon: v.I }]
@@ -149,8 +153,8 @@ function stepItem(e: any[], j: number, evs: any[], ts: number[], t1: number | un
    * and what came back, its time from adapter duration_ms or the update that settled it ([13]) */
   const out = String(e[4] ?? "").trim().replace(/^```[a-z]*\n?/, "").replace(/\n?```$/, "").trim(), t0 = ts[j] || undefined
   const observedMs = toolDurationMs(e) ?? (e[13] && t0 && e[13] > t0 ? e[13] - t0 : undefined)
-  const card = { name: toolShort(tool || String(e[2] ?? "")), icon: <v.I strokeWidth={1.5} aria-hidden />,
-    args: e[1] === "steve" ? e[14] ?? (e[10] || undefined) : e[1] === "run" ? v.raw ?? (e[11] != null ? String(e[11]) : v.subj) : e[11] ?? (e[3] && e[3] !== "Steve" ? e[3] : undefined),
+  const card = { name: shortTool || toolShort(String(e[2] ?? "")), icon: <v.I strokeWidth={1.5} aria-hidden />,
+    args: e[1] === "steve" ? u.args ?? (e[10] || undefined) : e[1] === "run" ? v.raw ?? (e[11] != null ? String(e[11]) : v.subj) : e[11] ?? (e[3] && e[3] !== "Steve" ? e[3] : undefined),
     result: state === "fail" ? undefined : plan ? (j === lastPlan ? undefined : plan.map(([x, d]) => (d ? "✓ " : "○ ") + x).join("\n")) : out || undefined,
     resultView: plan && j !== lastPlan ? <SubSteps steps={plan} live={false} /> : e[1] === "edit" && out ? <Detail text={out} /> : undefined,
     error: state === "fail" ? out || undefined : undefined, t0, ms: observedMs }
@@ -609,11 +613,19 @@ export function RunBar({ k, className, idleFallback }: { k: string; className?: 
 const expanded = new Set<string>(), collapsedLive = new Set<string>()
 /** a reply as one line of plain text: the Markdown marks of its first lines dropped */
 const plainLine = (md: string) => md.replace(/```[\s\S]*?```/g, " ").replace(/[`*_>#|]/g, "").replace(/\s+/g, " ").trim()
-export function SessionBlock({ k, defaultOpen, replies }: { k: string; defaultOpen?: boolean; /** comments' replies the feed shows on their own */ replies?: Reply[] }) {
+export function SessionBlock({ k, defaultOpen, replies, subtasks }: { k: string; defaultOpen?: boolean; /** comments' replies the feed shows on their own */ replies?: Reply[]; /** persisted session-layer subagents / background tasks from GET /api/items/{id} */ subtasks?: SessionSubtaskSummary[] }) {
   const t = useT()
   const [, f] = useState(0)
   const s = getSession(k)
   const live = s?.st === "run" || s?.st === "wait"
+  const liveSubtasks = useTranscriptSelector(live ? k : null, sessionSubtasksOf, sessionSubtasksEqual)
+  const fallbackSubtasks = subtasks ?? []
+  const cachedSubtasks = !live ? sessionSubtasksOf(getTranscript(k)) : []
+  const shownSubtasks = mergeSessionBlockSubtasks(
+    fallbackSubtasks,
+    live ? liveSubtasks : cachedSubtasks,
+    live,
+  )
   const open = expanded.has(k) ? true : collapsedLive.has(k) ? false : (defaultOpen ?? live)
   const toggle = () => { if (open) { expanded.delete(k); collapsedLive.add(k) } else { expanded.add(k); collapsedLive.delete(k) } f((x) => x + 1) }
   const devices = useDeviceInventory(open && !!s?.node)
@@ -632,6 +644,11 @@ export function SessionBlock({ k, defaultOpen, replies }: { k: string; defaultOp
         </button>
         <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon-xs" onClick={() => go("#/sessions/" + k)} data-enter-session={k} aria-label={t("core:session.enter")} className="text-muted-foreground" />}><ArrowUpRightIcon /></TooltipTrigger><TooltipContent>{t("core:session.enter")}</TooltipContent></Tooltip>
       </div>
+      {shownSubtasks.length > 0 && (
+        <div className="mb-1.5 ml-2.5 mt-0.5 border-l pl-4.5" data-session-block-subtasks={k}>
+          <SessionSubtasks subtasks={shownSubtasks} live={live} nested />
+        </div>
+      )}
       <CollapsibleContent>
         <div className="mb-2 ml-2.5 mt-1 border-l pl-4.5">{open && <Transcript k={k} skip={skip} />}</div>
       </CollapsibleContent>

@@ -573,7 +573,7 @@ try {
     assert.equal(await page.locator("[data-nav-next]").count(), 0)
     await shot(page, `calendar-none-${width}-light`)
     await page.locator("[data-calendar-connect]").click()
-    await page.waitForURL(/#\/integrations\/ics$/)
+    await page.waitForFunction(() => location.hash === "#/settings/connections/ics")
     await page.close()
   }
   {
@@ -614,7 +614,7 @@ try {
     assert.equal(await banner.getAttribute("data-cal-paused-scope"), "all")
     assert.match(await banner.innerText(), /已暂停/)
     assert.match(await banner.innerText(), /09:52/)
-    assert.equal(await page.locator("[data-cal-paused-action]").getAttribute("href"), "#/integrations/connections/con_plugin_cal?focus=calendar")
+    assert.equal(await page.locator("[data-cal-paused-action]").getAttribute("href"), "#/settings/connections/connections/con_plugin_cal?focus=calendar")
     assert.equal(await page.locator("[data-cal-fresh-paused]").innerText(), "已暂停 · 只读")
     assert.equal(await page.locator("[data-cal-source]").count(), 19)
     assert.equal(await page.locator('[data-cal-source][data-cal-source-paused="true"][data-cal-source-readonly="true"]').count(), 19)

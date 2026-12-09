@@ -103,7 +103,7 @@ pub fn delivery_summary(c: &mut impl Read, item: &str) -> Result<Option<String>>
     )
 }
 
-pub(crate) const COLUMNS: [&str; 24] = [
+pub(crate) const COLUMNS: [&str; 25] = [
     "id",
     "workspace_id",
     "kind",
@@ -128,6 +128,7 @@ pub(crate) const COLUMNS: [&str; 24] = [
     "wait_deadline",
     "wait_on_timeout",
     "resolved_by",
+    "card",
 ];
 pub(crate) fn decode(r: &Row<'_>) -> Result<Decision> {
     let wait = crate::wait_repo::decode_contract(r.get(19)?, r.get(20)?, r.get(21)?, r.get(22)?)?;
@@ -161,6 +162,11 @@ pub(crate) fn decode(r: &Row<'_>) -> Result<Decision> {
             .map(|value| value.0),
         resolved_by: r.get(23)?,
         wait,
+        card: r
+            .get::<Option<Json<steve_types::DecisionCard>>>(24)
+            .ok()
+            .flatten()
+            .map(|value| value.0),
     })
 }
 
@@ -263,6 +269,7 @@ impl DecisionRows<'_, W<'_>> {
                 .and_where(Expr::col("status").eq("open")),
         )?;
         if updated != 0 {
+            self.resync_card(id)?;
             let d = crate::repo::must(self.get(id)?)?;
             emit(self.0, &d);
         }
@@ -281,6 +288,8 @@ impl DecisionRows<'_, W<'_>> {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let card = crate::card_fallback::ensure_valid_card(d);
+        let card_json = serde_json::to_string(&card)?;
         let started = std::time::Instant::now();
         let id = uid("dec");
         let created = now();
@@ -310,6 +319,7 @@ impl DecisionRows<'_, W<'_>> {
                 "wait_started_at",
                 "wait_deadline",
                 "wait_on_timeout",
+                "card",
             ])
             .values_panic([
                 id.as_str().into(),
@@ -331,6 +341,7 @@ impl DecisionRows<'_, W<'_>> {
                 wait.started_at.0.into(),
                 wait.deadline.0.into(),
                 wait.on_timeout.as_str().into(),
+                card_json.into(),
             ]);
         if source.is_some() {
             insert.on_conflict(
@@ -363,13 +374,20 @@ impl DecisionRows<'_, W<'_>> {
         }
         let d = crate::repo::must(self.get(&id)?)?;
         emit(self.0, &d);
+        crate::goals::maybe_emit_decision_watch(
+            self.0,
+            &d.workspace_id,
+            &d.id,
+            d.item_id.as_deref(),
+            true,
+        )?;
         self.0
             .diagnostic(crate::diagnostics::decision_event(&d, "created", None));
         record_transition("created", started.elapsed().as_secs_f64());
         Ok((d, true))
     }
 
-    /// Updates the structured prompt template and options of an open decision in place.
+    /// Updates the structured prompt template, options, and card payload of an open decision in place.
     pub fn update_template(
         &mut self,
         id: &str,
@@ -386,14 +404,15 @@ impl DecisionRows<'_, W<'_>> {
                 .and_where(Expr::col("status").eq("open")),
         )?;
         if updated != 0 {
+            self.resync_card(id)?;
             let d = crate::repo::must(self.get(id)?)?;
             emit(self.0, &d);
         }
         Ok(updated != 0)
     }
 
-    /// Updates the structured prompt template, draft, and options of an open decision in place,
-    /// incrementing its revision so live clients observe the merged card update.
+    /// Updates the structured prompt template, draft, options, and card of an open decision in
+    /// place, incrementing its revision so live clients observe the merged card update.
     pub fn update_template_and_draft(
         &mut self,
         id: &str,
@@ -413,12 +432,37 @@ impl DecisionRows<'_, W<'_>> {
                 .and_where(Expr::col("status").eq("open")),
         )?;
         if updated != 0 {
+            self.resync_card(id)?;
             let d = crate::repo::must(self.get(id)?)?;
             emit(self.0, &d);
         }
         Ok(updated != 0)
     }
 
+    fn resync_card(&mut self, id: &str) -> Result<()> {
+        let Some(cur) = self.get(id)? else {
+            return Ok(());
+        };
+        let card = crate::card_fallback::synthesize_card(
+            &cur.kind,
+            &cur.subject_type,
+            &cur.subject_id,
+            cur.item_id.as_deref(),
+            cur.session_id.as_deref(),
+            &cur.question,
+            cur.question_template.as_ref(),
+            &cur.draft,
+            &cur.options,
+            false,
+        );
+        self.0.exec(
+            Query::update()
+                .table("decisions")
+                .value("card", serde_json::to_string(&card)?)
+                .and_where(Expr::col("id").eq(id)),
+        )?;
+        Ok(())
+    }
     /// Writes the card shown to the user in the same transaction as the checked draft.
     pub fn edit_card(
         &mut self,
@@ -427,7 +471,7 @@ impl DecisionRows<'_, W<'_>> {
         draft: Option<&str>,
         options: Option<&[String]>,
     ) -> Result<()> {
-        self.update_card(id, question.map(Expr::val), draft, options)
+        self.update_card_fields(id, question.map(Expr::val), draft, options)
     }
 
     /// Replaces a rendered annotation after the caller has settled its disclosure check.
@@ -444,10 +488,10 @@ impl DecisionRows<'_, W<'_>> {
             Expr::val(pending),
             Expr::val(settled),
         ]);
-        self.update_card(id, Some(question.into()), draft, options)
+        self.update_card_fields(id, Some(question.into()), draft, options)
     }
 
-    fn update_card(
+    fn update_card_fields(
         &mut self,
         id: &str,
         question: Option<Expr>,
@@ -466,6 +510,7 @@ impl DecisionRows<'_, W<'_>> {
             update.value("options", serde_json::to_string(options)?);
         }
         self.0.exec(&update)?;
+        self.resync_card(id)?;
         Ok(())
     }
 
@@ -553,6 +598,13 @@ impl DecisionRows<'_, W<'_>> {
                 Some(decision.status.as_str()),
             ));
             emit(self.0, &d);
+            crate::goals::maybe_emit_decision_watch(
+                self.0,
+                &d.workspace_id,
+                &d.id,
+                d.item_id.as_deref(),
+                reopening,
+            )?;
             record_transition(operation, started.elapsed().as_secs_f64());
         }
         Ok(n > 0)
@@ -710,6 +762,19 @@ pub fn open_for(
             .and_where(Expr::col("status").eq("open"))
             .order_by("created", Order::Asc)
             .limit(1),
+        decode,
+    )
+}
+
+pub fn open_for_type(c: &mut impl Read, ws: &str, kind: &str) -> Result<Vec<Decision>> {
+    c.all(
+        Query::select()
+            .columns(COLUMNS)
+            .from("decisions")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("subject_type").eq(kind))
+            .and_where(Expr::col("status").eq("open"))
+            .order_by("created", Order::Asc),
         decode,
     )
 }
@@ -887,6 +952,25 @@ pub fn open_item_decisions(c: &mut impl Read, item: &str) -> Result<Vec<Decision
             .columns(COLUMNS)
             .from("decisions")
             .and_where(Expr::col("item_id").eq(item))
+            .and_where(Expr::col("status").eq("open")),
+        decode,
+    )
+}
+
+/// Every open decision matching `(subject_type, subject_id, kind)`.
+pub fn open_by_subject_kind(
+    c: &mut impl Read,
+    subject_type: &str,
+    subject_id: &str,
+    kind: &str,
+) -> Result<Vec<Decision>> {
+    c.all(
+        Query::select()
+            .columns(COLUMNS)
+            .from("decisions")
+            .and_where(Expr::col("subject_type").eq(subject_type))
+            .and_where(Expr::col("subject_id").eq(subject_id))
+            .and_where(Expr::col("kind").eq(kind))
             .and_where(Expr::col("status").eq("open")),
         decode,
     )

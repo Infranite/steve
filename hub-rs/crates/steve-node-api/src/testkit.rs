@@ -66,6 +66,7 @@ struct Accepted {
     /// The session a session control (open, configure, release) is for.
     session: Option<SessionId>,
     cancel_requested: bool,
+    cancel_mode: Option<CancelMode>,
 }
 
 struct Stream {
@@ -174,6 +175,16 @@ struct State {
     /// What the next execs print, in order (then: exit 0, no output).
     exec_answers: std::collections::VecDeque<ExecResult>,
     history: Vec<(HistoryEntry, HistoryLocation)>,
+    /// Optional custom responder for [`WorkspaceExecutor::check_repo_access`].
+    repo_access: Option<
+        Arc<dyn Fn(CheckRepoAccessRequest) -> ApiResult<CheckRepoAccessResponse> + Send + Sync>,
+    >,
+    /// Recorded paths passed to [`WorkspaceExecutor::register_root`], in order.
+    registered_roots: Vec<String>,
+    /// Recorded paths passed to [`WorkspaceExecutor::unregister_root`], in order.
+    unregistered_roots: Vec<String>,
+    /// Optional canonical target overrides returned by [`WorkspaceExecutor::register_root`].
+    register_root_canonical: HashMap<String, String>,
 }
 
 /// What the inbox makes of a command before it is decided.
@@ -343,6 +354,36 @@ impl FakeNode {
         self.st().features = features;
     }
 
+    /// Install a deterministic handler for [`WorkspaceExecutor::check_repo_access`].
+    pub fn set_repo_access_handler<F>(&self, f: F)
+    where
+        F: Fn(CheckRepoAccessRequest) -> ApiResult<CheckRepoAccessResponse> + Send + Sync + 'static,
+    {
+        self.st().repo_access = Some(Arc::new(f));
+    }
+
+    /// Clear any custom [`WorkspaceExecutor::check_repo_access`] handler.
+    pub fn clear_repo_access_handler(&self) {
+        self.st().repo_access = None;
+    }
+
+    /// Paths registered via [`WorkspaceExecutor::register_root`], in order.
+    pub fn registered_roots(&self) -> Vec<String> {
+        self.st().registered_roots.clone()
+    }
+
+    /// Paths unregistered via [`WorkspaceExecutor::unregister_root`], in order.
+    pub fn unregistered_roots(&self) -> Vec<String> {
+        self.st().unregistered_roots.clone()
+    }
+
+    /// Configure a custom canonical path returned when registering `requested_path`.
+    pub fn set_register_root_canonical(&self, requested_path: &str, canonical_path: &str) {
+        self.st()
+            .register_root_canonical
+            .insert(requested_path.to_owned(), canonical_path.to_owned());
+    }
+
     /// Whether the minimal upgrade probe says this Node can switch its release.
     pub fn set_upgradable(&self, upgradable: bool) {
         self.st().upgradable = upgradable;
@@ -362,6 +403,11 @@ impl FakeNode {
     /// error. Without it a switch succeeds.
     pub fn set_upgrade_outcome(&self, phase: &str, error: Option<&str>) {
         self.st().upgrade_outcome = Some((phase.into(), error.map(Into::into)));
+    }
+
+    /// Inserts or replaces a recorded [`NodeUpgradeState`] returned by [`Discovery::upgrade_status`].
+    pub fn set_upgrade_state(&self, state: NodeUpgradeState) {
+        self.st().upgrades.insert(state.operation.clone(), state);
     }
 
     /// The upgrades staged so far, in order.
@@ -547,6 +593,10 @@ impl FakeNode {
         self.st().inbox.get(op).is_some_and(|a| a.cancel_requested)
     }
 
+    pub fn cancel_mode(&self, op: &OperationId) -> Option<CancelMode> {
+        self.st().inbox.get(op).and_then(|a| a.cancel_mode)
+    }
+
     /// Batches the Hub failed to take (they stay for replay).
     pub fn delivery_failures(&self) -> u64 {
         self.st().delivery_failures
@@ -713,6 +763,7 @@ impl FakeNode {
                 workspace: d.workspace,
                 session: d.session,
                 cancel_requested: false,
+                cancel_mode: None,
             },
         );
         st.log.push((method, c.id.clone()));
@@ -1574,6 +1625,7 @@ impl ExecutionControl for FakeNode {
             };
             if !a.receipt.state.is_finished() {
                 a.cancel_requested = true;
+                a.cancel_mode = Some(CancelMode::merge(a.cancel_mode, c.body.mode));
             }
             Ok(Decided::done(OperationResult::Unit))
         })
@@ -1888,7 +1940,7 @@ impl WorkspaceExecutor for FakeNode {
             let root = match &c.body.kind {
                 PrepareKind::Existing { dir } => Some(dir.root.clone()),
                 PrepareKind::Worktree { repository, .. } => Some(repository.root.clone()),
-                PrepareKind::Scratch => None,
+                PrepareKind::Scratch | PrepareKind::RemoteGit { .. } => None,
             };
             if let Some(r) = &root
                 && !st.roots.is_empty()
@@ -1913,7 +1965,8 @@ impl WorkspaceExecutor for FakeNode {
                 }
                 None => {
                     let branch = match &c.body.kind {
-                        PrepareKind::Worktree { branch, .. } => Some(branch.clone()),
+                        PrepareKind::Worktree { branch, .. }
+                        | PrepareKind::RemoteGit { branch, .. } => Some(branch.clone()),
                         _ => None,
                     };
                     let incarnation = Self::next(st);
@@ -2267,6 +2320,73 @@ impl WorkspaceExecutor for FakeNode {
             issues: if last { s.issues.clone() } else { vec![] },
         })
     }
+    async fn browse_dir(&self, q: BrowseDirRequest) -> ApiResult<BrowseDirResponse> {
+        Ok(BrowseDirResponse {
+            path: q.path,
+            parent: None,
+            exists: true,
+            denied: false,
+            git: false,
+            dirs: vec![],
+            more: false,
+        })
+    }
+    async fn describe_dir(&self, q: DescribeDirRequest) -> ApiResult<DescribeDirResponse> {
+        Ok(DescribeDirResponse {
+            resolved_path: q.path,
+            exists: true,
+            is_dir: true,
+            git: false,
+            files: vec![],
+            readmes: vec![],
+        })
+    }
+    async fn register_root(&self, q: RegisterRootRequest) -> ApiResult<RegisterRootResponse> {
+        let canonical_path = {
+            let mut st = self.st();
+            let canonical = st
+                .register_root_canonical
+                .get(&q.path)
+                .cloned()
+                .unwrap_or_else(|| q.path.clone());
+            if host_root_id(&canonical).is_none() {
+                return Err(Error::new(Code::Invalid, "path must be absolute"));
+            }
+            st.registered_roots.push(canonical.clone());
+            canonical
+        };
+        let root_id = host_root_id(&canonical_path)
+            .ok_or_else(|| Error::new(Code::Invalid, "path must be absolute"))?;
+        Ok(RegisterRootResponse {
+            root: RootInfo {
+                id: root_id,
+                display: q.display,
+                access: RootAccess::ReadWrite,
+            },
+            canonical_path,
+        })
+    }
+    async fn unregister_root(&self, q: UnregisterRootRequest) -> ApiResult<UnregisterRootResponse> {
+        self.st().unregistered_roots.push(q.path);
+        Ok(UnregisterRootResponse { removed: true })
+    }
+    async fn check_repo_access(
+        &self,
+        q: CheckRepoAccessRequest,
+    ) -> ApiResult<CheckRepoAccessResponse> {
+        let handler = self.st().repo_access.clone();
+        if let Some(f) = handler {
+            return f(q);
+        }
+        match q.target {
+            RepoAccessTarget::Directory { path, require_git } => {
+                Ok(CheckRepoAccessResponse::verified_dir(path, require_git))
+            }
+            RepoAccessTarget::RemoteGit { branch, .. } => {
+                Ok(CheckRepoAccessResponse::verified_remote(branch))
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -2391,6 +2511,7 @@ impl Discovery for FakeNode {
             version: u.build.version.clone(),
             previous: st.build.as_ref().map(|b| b.version.clone()),
             error: None,
+            failure: None,
             updated: Timestamp(st.now),
         };
         st.upgrades.insert(u.operation.clone(), state.clone());

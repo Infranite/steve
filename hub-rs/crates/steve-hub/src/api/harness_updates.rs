@@ -1,9 +1,10 @@
 //! Owner-only component maintenance, routed to the named Node. Persist intent before sending;
 //! receipt polling never resubmits work, including after a link or Hub restart.
-//! Automatic upgrades follow Hub-owned, owner-only per-Node / per-harness settings (default off)
-//! and write finished outcomes into workspace notifications/timeline.
+//! Automatic upgrades follow Hub-owned, owner-only per-Node / per-harness settings
+//! (default on for managed available harnesses) and write finished outcomes into workspace
+//! notifications/timeline.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,13 +13,14 @@ use axum::{
     extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
-use steve_node_api::{self as na, Discovery as _};
+use steve_node_api as na;
 use steve_store::{Read, Store, StoreError, UserRows, W, WS, WorkspaceSettings, node_directory};
 use steve_types::devices::{
     ComponentUpdateState, DevicesEvent, HarnessAutoUpgradePolicy, HarnessComponentUpdateView,
     HarnessUpdateReportView, HarnessUpdateView, HarnessUpdatesResponse, HarnessUpgradeError,
-    HarnessUpgradeReceipt, HarnessUpgradeReceiptState, HarnessUpgradeTrigger, NodeReason,
-    SetHarnessAutoUpgrade, UpgradeHarnessResponse,
+    HarnessUpgradeReceipt, HarnessUpgradeReceiptState, HarnessUpgradeTrigger,
+    MaintenanceLogCategory, MaintenanceLogOutcome, NodeReason, SetHarnessAutoUpgrade,
+    UpgradeHarnessResponse,
 };
 
 use super::{AppState, Ctx};
@@ -280,7 +282,7 @@ fn report_view(report: &na::HarnessUpdateReport) -> HarnessUpdateReportView {
 }
 
 fn authorized(db: &mut impl Read, me: &str, node: &str, write: bool) -> Result<bool, StoreError> {
-    if UserRows(db).first_owner()?.as_deref() != Some(me) {
+    if !crate::api::is_hub_admin_in_db(db, me)? {
         return Ok(false);
     }
     if node == "local" {
@@ -425,7 +427,7 @@ async fn persist_receipt(
                     s.auto_failed.insert(harness_s.clone(), vers);
                 }
                 if let Some(ref info) = finished_notice {
-                    record_finished_notice_in(tx, &node_s, info);
+                    record_finished_notice_in(tx, &node_s, &harness_s, info);
                 }
                 save(tx, &node_s, &s)?;
                 Ok(finished_notice)
@@ -458,7 +460,12 @@ fn record_finished_metric(info: &FinishedNotice) {
     .increment(1);
 }
 
-fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotice) {
+fn record_finished_notice_in(
+    tx: &mut W<'_>,
+    node_id: &str,
+    harness_id: &str,
+    info: &FinishedNotice,
+) {
     let node_name = if node_id == "local" {
         "local".to_string()
     } else {
@@ -468,9 +475,24 @@ fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotic
             .map(|n| n.name)
             .unwrap_or_else(|| node_id.to_string())
     };
-    let (level, code, text, params) = match (info.trigger, info.outcome) {
+    let cause = steve_store::notify::NoticeCause::HarnessUpgrade {
+        node_id,
+        harness_id,
+    };
+    if info.outcome == na::Outcome::Succeeded
+        && let Err(e) = steve_store::notify::close_cause_in(
+            tx,
+            WS,
+            cause,
+            steve_store::notify::NoticeCloseReason::Recovered,
+            steve_store::now(),
+        )
+    {
+        tracing::warn!("harness upgrade failure notice recovery close failed: {e}");
+    }
+    let (class, code, text, params) = match (info.trigger, info.outcome) {
         (HarnessUpgradeTrigger::Auto, na::Outcome::Succeeded) => (
-            "success",
+            steve_store::notify::NoticeClass::success(None),
             "hub.node.harness_auto_upgraded",
             format!(
                 "{} on “{node_name}” auto-upgraded to {}.",
@@ -483,7 +505,7 @@ fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotic
             }),
         ),
         (HarnessUpgradeTrigger::Auto, _) => (
-            "fail",
+            steve_store::notify::NoticeClass::itemless_fail(cause),
             "hub.node.harness_auto_upgrade_failed",
             format!(
                 "{} auto-upgrade on “{node_name}” failed: {}",
@@ -496,7 +518,7 @@ fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotic
             }),
         ),
         (HarnessUpgradeTrigger::Manual, na::Outcome::Succeeded) => (
-            "success",
+            steve_store::notify::NoticeClass::success(None),
             "hub.node.harness_upgraded",
             format!(
                 "{} on “{node_name}” upgraded to {}.",
@@ -509,7 +531,7 @@ fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotic
             }),
         ),
         (HarnessUpgradeTrigger::Manual, _) => (
-            "fail",
+            steve_store::notify::NoticeClass::itemless_fail(cause),
             "hub.node.harness_upgrade_failed",
             format!(
                 "{} upgrade on “{node_name}” failed: {}",
@@ -522,10 +544,39 @@ fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotic
             }),
         ),
     };
-    if let Err(e) = steve_store::notify::notify_in_with_code(
-        tx, WS, "system", level, &text, code, &params, None,
-    ) {
+    if let Err(e) =
+        steve_store::notify::post_coded_in(tx, WS, "system", class, &text, code, &params)
+    {
         tracing::warn!("harness upgrade notice failed: {e}");
+    }
+    if let Err(e) = steve_store::nodes::append_maintenance_log(
+        tx,
+        steve_store::nodes::NewMaintenanceLog {
+            at: crate::nodes::now(),
+            node_id,
+            actor: match info.trigger {
+                HarnessUpgradeTrigger::Auto => "system",
+                HarnessUpgradeTrigger::Manual => "owner",
+            },
+            category: MaintenanceLogCategory::Upgrade.as_str(),
+            action: match info.trigger {
+                HarnessUpgradeTrigger::Auto => "auto_upgrade",
+                HarnessUpgradeTrigger::Manual => "manual_upgrade",
+            },
+            target: Some(harness_id),
+            outcome: match info.outcome {
+                na::Outcome::Succeeded => MaintenanceLogOutcome::Succeeded.as_str(),
+                _ => MaintenanceLogOutcome::Failed.as_str(),
+            },
+            summary: &text,
+            detail: (info.outcome != na::Outcome::Succeeded).then_some(info.error.as_str()),
+        },
+    ) {
+        tracing::warn!(
+            node_id,
+            harness_id,
+            "harness upgrade maintenance log write failed: {e}"
+        );
     }
 }
 
@@ -675,6 +726,7 @@ pub async fn get(
         runs,
         retryable_unknown,
         auto_upgrade: saved.auto_upgrade,
+        auto_failed: saved.auto_failed,
         error,
         code,
     }))
@@ -1009,18 +1061,22 @@ pub async fn set_auto_upgrade(
     Ok(Json(policy))
 }
 
-/// Pure, deterministic auto-upgrade decision over one Node's report, policy, and run history.
+/// Pure, deterministic auto-upgrade decision over one Node's report, policy, managed status, and run history.
 pub fn select_auto_upgrades(
     report: &na::HarnessUpdateReport,
     policy: &HarnessAutoUpgradePolicy,
     runs: &BTreeMap<String, na::Receipt>,
     auto_failed: &BTreeMap<String, BTreeMap<String, String>>,
+    managed_available: &BTreeSet<String>,
 ) -> Vec<AutoUpgradeCandidate> {
     if report.checking {
         return Vec::new();
     }
     let mut out = Vec::new();
     for h in &report.harnesses {
+        if !managed_available.contains(&h.harness) {
+            continue;
+        }
         if !policy.effective(&h.harness) {
             continue;
         }
@@ -1053,6 +1109,9 @@ pub fn select_auto_upgrades(
     out
 }
 
+/// Dynamic lookup of harnesses referenced by workspace model roles.
+pub type ReferencedHarnesses = Arc<dyn Fn(&str) -> BTreeSet<String> + Send + Sync>;
+
 /// Periodic Hub background task: evaluates Nodes that have auto-upgrade enabled (Node-level or
 /// per-harness) and triggers idle upgrades through the exact same durable operation path.
 pub fn auto_upgrade_task(
@@ -1060,6 +1119,7 @@ pub fn auto_upgrade_task(
     local: Option<Arc<dyn na::Node>>,
     svc: Option<Arc<NodeService>>,
     bus: Bus,
+    referenced_harnesses: ReferencedHarnesses,
 ) -> steve_runtime::Task {
     steve_runtime::every(
         "nodes.harness_auto_upgrade",
@@ -1071,8 +1131,10 @@ pub fn auto_upgrade_task(
             let local = local.clone();
             let svc = svc.clone();
             let bus = bus.clone();
+            let roles = referenced_harnesses(WS);
             async move {
-                run_auto_upgrade_pass(&store, local.as_ref(), svc.as_ref(), Some(&bus)).await;
+                run_auto_upgrade_pass(&store, local.as_ref(), svc.as_ref(), Some(&bus), &roles)
+                    .await;
             }
         },
     )
@@ -1084,6 +1146,7 @@ pub async fn run_auto_upgrade_pass(
     local: Option<&Arc<dyn na::Node>>,
     svc: Option<&Arc<NodeService>>,
     bus: Option<&Bus>,
+    local_role_harnesses: &BTreeSet<String>,
 ) {
     let store_c = store.clone();
     let owner_and_nodes = tokio::task::spawn_blocking(move || {
@@ -1108,19 +1171,18 @@ pub async fn run_auto_upgrade_pass(
     }
     if let Some(svc) = svc {
         for row in rows.into_iter().filter(|n| !n.local && n.state == "active") {
-            if svc.registry.current(&row.node_id).is_some()
+            let snap = svc.fleet.link_snapshot(&row.node_id);
+            if snap.linked()
+                && !snap.upgrade_only()
                 && let Ok(nid) = na::NodeId::new(row.node_id.clone())
             {
-                let remote = svc.fleet.remote(&nid);
-                if !remote.is_upgrade_only() {
-                    targets.push((row.node_id, remote));
-                }
+                targets.push((row.node_id, svc.fleet.remote(&nid)));
             }
         }
     }
 
     for (node_id, node) in targets {
-        auto_upgrade_one_node(store, &owner, &node_id, &node, bus).await;
+        auto_upgrade_one_node(store, &owner, &node_id, &node, bus, local_role_harnesses).await;
     }
 }
 
@@ -1130,6 +1192,7 @@ async fn auto_upgrade_one_node(
     node_id: &str,
     node: &Arc<dyn na::Node>,
     bus: Option<&Bus>,
+    local_role_harnesses: &BTreeSet<String>,
 ) {
     let (s, n) = (store.clone(), node_id.to_string());
     let Ok(Ok(mut saved)) = tokio::task::spawn_blocking(move || s.read(|db| load(db, &n))).await
@@ -1141,6 +1204,11 @@ async fn auto_upgrade_one_node(
     if !any_auto_enabled {
         return;
     }
+    let model_role_harnesses = if node_id == "local" {
+        local_role_harnesses.clone()
+    } else {
+        BTreeSet::new()
+    };
     let Ok(Ok(report)) = tokio::time::timeout(NODE_RPC_TIMEOUT, node.harness_updates(false)).await
     else {
         return;
@@ -1170,13 +1238,47 @@ async fn auto_upgrade_one_node(
             publish_node_changed(bus, store, node_id).await;
         }
     }
+    // Reload `saved` after reconciliation/reprobe so freshly recorded `auto_failed` entries,
+    // finished run receipts, and refreshed reports govern this same pass.
+    let (s, n) = (store.clone(), node_id.to_string());
+    let Ok(Ok(reloaded)) = tokio::task::spawn_blocking(move || s.read(|db| load(db, &n))).await
+    else {
+        return;
+    };
+    saved = reloaded;
+    let caps = tokio::time::timeout(NODE_RPC_TIMEOUT, node.probe(false))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let managed_available = {
+        let s = store.clone();
+        let nid = node_id.to_string();
+        let roles = model_role_harnesses;
+        let probe_harnesses = caps.map(|c| c.harnesses);
+        tokio::task::spawn_blocking(move || {
+            super::node_harnesses::managed_available_harnesses(
+                &s,
+                &nid,
+                &roles,
+                probe_harnesses.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or_default()
+    };
     let receipts: BTreeMap<String, na::Receipt> = saved
         .runs
         .iter()
         .map(|(h, r)| (h.clone(), r.receipt.clone()))
         .collect();
-    let candidates =
-        select_auto_upgrades(&report, &saved.auto_upgrade, &receipts, &saved.auto_failed);
+    let effective_report = saved.report.as_ref().unwrap_or(&report);
+    let candidates = select_auto_upgrades(
+        effective_report,
+        &saved.auto_upgrade,
+        &receipts,
+        &saved.auto_failed,
+        &managed_available,
+    );
     for cand in candidates {
         let now = crate::nodes::now();
         let Ok(op_id) = na::OperationId::new(format!("hup_auto_{}", uuid::Uuid::new_v4().simple()))
@@ -1282,25 +1384,25 @@ mod tests {
     }
 
     #[test]
-    fn auto_upgrade_policy_defaults_off_and_per_harness_overrides_node_level() {
+    fn auto_upgrade_policy_defaults_on_and_per_harness_overrides_node_level() {
         let mut p = HarnessAutoUpgradePolicy::default();
-        assert!(!p.enabled);
-        assert!(!p.effective("alpha"));
-
-        // Per-harness ON overrides Node OFF.
-        p.set_harness_mode("alpha".into(), HarnessAutoUpgradeMode::On);
+        assert!(p.enabled);
         assert!(p.effective("alpha"));
-        assert!(!p.effective("beta"));
 
-        // Node ON applies to beta; explicit OFF on alpha overrides Node ON.
-        p.enabled = true;
+        // Per-harness OFF overrides Node ON.
         p.set_harness_mode("alpha".into(), HarnessAutoUpgradeMode::Off);
         assert!(!p.effective("alpha"));
         assert!(p.effective("beta"));
 
+        // Node OFF with explicit ON overrides Node OFF.
+        p.enabled = false;
+        p.set_harness_mode("alpha".into(), HarnessAutoUpgradeMode::On);
+        assert!(p.effective("alpha"));
+        assert!(!p.effective("beta"));
+
         // Inherit clears the per-harness override.
         p.set_harness_mode("alpha".into(), HarnessAutoUpgradeMode::Inherit);
-        assert!(p.effective("alpha"));
+        assert!(!p.effective("alpha"));
         assert!(p.harnesses.is_empty());
     }
 
@@ -1375,9 +1477,28 @@ mod tests {
             false,
         );
 
-        // Default policy OFF selects nothing.
-        let off = HarnessAutoUpgradePolicy::default();
-        assert!(select_auto_upgrades(&rep, &off, &BTreeMap::new(), &BTreeMap::new()).is_empty());
+        let mut managed_avail = BTreeSet::from([
+            "idle_ready".into(),
+            "busy_sessions".into(),
+            "self_check_only".into(),
+            "explicit_off".into(),
+        ]);
+
+        // Policy OFF selects nothing.
+        let off = HarnessAutoUpgradePolicy {
+            enabled: false,
+            harnesses: BTreeMap::new(),
+        };
+        assert!(
+            select_auto_upgrades(
+                &rep,
+                &off,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &managed_avail
+            )
+            .is_empty()
+        );
 
         // Node ON, explicit_off overridden OFF -> only idle_ready qualifies.
         let mut on = HarnessAutoUpgradePolicy {
@@ -1385,7 +1506,13 @@ mod tests {
             harnesses: BTreeMap::new(),
         };
         on.set_harness_mode("explicit_off".into(), HarnessAutoUpgradeMode::Off);
-        let picked = select_auto_upgrades(&rep, &on, &BTreeMap::new(), &BTreeMap::new());
+        let picked = select_auto_upgrades(
+            &rep,
+            &on,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &managed_avail,
+        );
         assert_eq!(
             picked,
             vec![AutoUpgradeCandidate {
@@ -1394,17 +1521,40 @@ mod tests {
             }]
         );
 
+        // Unmanaged/unavailable tools never auto-upgrade even with policy ON.
+        managed_avail.remove("idle_ready");
+        assert!(
+            select_auto_upgrades(
+                &rep,
+                &on,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &managed_avail
+            )
+            .is_empty()
+        );
+        managed_avail.insert("idle_ready".into());
+
         // Failed auto-upgrade for exact same version set does not retry in a loop.
         let failed = BTreeMap::from([(
             "idle_ready".into(),
             BTreeMap::from([("cli".into(), "2.0.0".into())]),
         )]);
-        assert!(select_auto_upgrades(&rep, &on, &BTreeMap::new(), &failed).is_empty());
+        assert!(
+            select_auto_upgrades(&rep, &on, &BTreeMap::new(), &failed, &managed_avail).is_empty()
+        );
 
         // Checking in progress suppresses auto-upgrades.
         let checking = report(rep.harnesses.clone(), true);
         assert!(
-            select_auto_upgrades(&checking, &on, &BTreeMap::new(), &BTreeMap::new()).is_empty()
+            select_auto_upgrades(
+                &checking,
+                &on,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &managed_avail
+            )
+            .is_empty()
         );
 
         // In-flight or unknown receipt suppresses auto-upgrades.
@@ -1417,7 +1567,9 @@ mod tests {
                 },
             },
         )]);
-        assert!(select_auto_upgrades(&rep, &on, &runs, &BTreeMap::new()).is_empty());
+        assert!(
+            select_auto_upgrades(&rep, &on, &runs, &BTreeMap::new(), &managed_avail).is_empty()
+        );
     }
 
     /// Frozen on-disk schema of `Saved` in `settings` (`harness.updates.<node>`).
@@ -1557,5 +1709,73 @@ mod tests {
             }
             other => panic!("expected typed contract error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn harness_upgrade_success_closes_prior_failure_as_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+
+        let failed_claude = FinishedNotice {
+            trigger: HarnessUpgradeTrigger::Auto,
+            outcome: na::Outcome::Failed,
+            harness_name: "Claude Code".into(),
+            versions: "1.2.0".into(),
+            error: "network timeout".into(),
+        };
+        let failed_codex = FinishedNotice {
+            trigger: HarnessUpgradeTrigger::Manual,
+            outcome: na::Outcome::Failed,
+            harness_name: "Codex".into(),
+            versions: "0.5.0".into(),
+            error: "checksum mismatch".into(),
+        };
+        let succeeded_claude = FinishedNotice {
+            trigger: HarnessUpgradeTrigger::Manual,
+            outcome: na::Outcome::Succeeded,
+            harness_name: "Claude Code".into(),
+            versions: "1.2.0".into(),
+            error: String::new(),
+        };
+
+        store
+            .write::<_, steve_store::StoreError>(|tx| {
+                record_finished_notice_in(tx, "local", "claude-code", &failed_claude);
+                record_finished_notice_in(tx, "local", "codex", &failed_codex);
+                Ok(())
+            })
+            .unwrap();
+
+        store
+            .write::<_, steve_store::StoreError>(|tx| {
+                record_finished_notice_in(tx, "local", "claude-code", &succeeded_claude);
+                Ok(())
+            })
+            .unwrap();
+
+        let notices = store
+            .read(|r| steve_store::thread::list_notices(r, WS, 20))
+            .unwrap();
+        let claude_fail = notices
+            .iter()
+            .find(|n| n.code.as_deref() == Some("hub.node.harness_auto_upgrade_failed"))
+            .expect("claude auto failure notice");
+        assert!(claude_fail.closed_at.is_some());
+        assert_eq!(claude_fail.closed_by.as_deref(), Some("recovered"));
+
+        let claude_ok = notices
+            .iter()
+            .find(|n| n.code.as_deref() == Some("hub.node.harness_upgraded"))
+            .expect("claude manual success notice");
+        assert_eq!(claude_ok.level, "success");
+        assert_eq!(claude_ok.closed_at, None);
+
+        let codex_fail = notices
+            .iter()
+            .find(|n| n.code.as_deref() == Some("hub.node.harness_upgrade_failed"))
+            .expect("other harness failure remains open");
+        assert_eq!(codex_fail.closed_at, None);
     }
 }

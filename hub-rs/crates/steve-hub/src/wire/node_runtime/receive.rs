@@ -60,10 +60,12 @@ impl NodeRuntime {
         let mut tools_missing = 0u64;
         let mut classifier_warn = 0u64;
         let mut classifier_error = 0u64;
+        let mut cancel_upgrades = 0u64;
         let (ack, applied) = self.write(|w| {
             tools_missing = 0;
             classifier_warn = 0;
             classifier_error = 0;
+            cancel_upgrades = 0;
             let mut durable = vec![];
             let mut applied = false;
             for (stream, epoch, evs) in &streams {
@@ -86,7 +88,10 @@ impl NodeRuntime {
                     }
                     let mark = self.staged_mark();
                     match w.scope(|w| self.apply_one(w, e, received)) {
-                        Ok(()) => {
+                        Ok(upgraded) => {
+                            if upgraded {
+                                cancel_upgrades += 1;
+                            }
                             applied = true;
                             at = seq;
                             match &e.body {
@@ -147,6 +152,10 @@ impl NodeRuntime {
                 "severity" => "error",
             )
             .increment(classifier_error);
+        }
+        if cancel_upgrades > 0 {
+            metrics::counter!("steve_hub_node_cancel_upgrade_dispatched_total")
+                .increment(cancel_upgrades);
         }
         self.meters.commits.increment(1);
         self.meters.events.record(batch.events.len() as f64);

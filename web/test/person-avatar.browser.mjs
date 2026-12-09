@@ -79,6 +79,20 @@ const ITEM_VIEW = {
   detail_stamp: 1,
 }
 
+const settledCard = (title) => ({
+  title,
+  impact: "选择后将按你的决定继续推进当前事项",
+  body: "",
+  sources: [{ kind: "item", label: "事项 ST-42", href: "#/items/ST-42" }],
+  options: [
+    { id: "yes", label: "批准执行", effect: "立即执行当前操作", recommended: true },
+    { id: "no", label: "暂不执行", effect: "保持现状并等待后续处理", recommended: false },
+  ],
+  terms: [],
+  allow_free_text: false,
+  fallback_used: false,
+})
+
 /** @type {import("../src/gen/DecisionView").DecisionView[]} */
 const SETTLED_DECISIONS = [
   {
@@ -90,6 +104,7 @@ const SETTLED_DECISIONS = [
     item_id: "ST-42",
     session_id: null,
     question: { kind: "raw", text: "合并 PR #526 到 main 分支？" },
+    card: settledCard("合并 PR #526 到 main 分支？"),
     draft: "",
     options: ["yes", "no"],
     status: "resolved",
@@ -113,6 +128,7 @@ const SETTLED_DECISIONS = [
     item_id: "ST-42",
     session_id: null,
     question: { kind: "raw", text: "允许更新设计令牌并重新截图？" },
+    card: settledCard("允许更新设计令牌并重新截图？"),
     draft: "",
     options: ["yes", "no"],
     status: "resolved",
@@ -136,6 +152,7 @@ const SETTLED_DECISIONS = [
     item_id: "ST-42",
     session_id: null,
     question: { kind: "raw", text: "运行静态类型检查与单测？" },
+    card: settledCard("运行静态类型检查与单测？"),
     draft: "",
     options: ["yes", "no"],
     status: "resolved",
@@ -159,6 +176,7 @@ const SETTLED_DECISIONS = [
     item_id: "ST-42",
     session_id: null,
     question: { kind: "raw", text: "是否跳过旧版迁移测试？" },
+    card: settledCard("是否跳过旧版迁移测试？"),
     draft: "",
     options: ["yes", "no"],
     status: "expired",
@@ -437,8 +455,8 @@ async function runTheme(theme) {
 
   if (shots) await page.screenshot({ path: `${shots}/inbox-done-${theme}.png` })
 
-  // 4. Account login handle appears only in account/client settings (#/devices/clients)
-  await page.goto(`${base}/#/devices/clients`)
+  // 4. Account login handle appears only in account/client settings (#/settings/mydevices)
+  await page.goto(`${base}/#/settings/mydevices`)
   await page.locator('[data-client-current="cli_now"]').waitFor()
   assert.match(await page.locator('[data-client-current="cli_now"]').innerText(), /登录账号\s+lin\.zx/)
   assert.equal(await page.locator('[data-client="cli_other"] [data-actor-id="ct_zhou_alpha"]').count(), 1)

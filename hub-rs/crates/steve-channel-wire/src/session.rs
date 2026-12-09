@@ -147,7 +147,8 @@ enum InFrame {
     BinaryFrame,
 }
 
-type PendingMap = HashMap<u64, oneshot::Sender<Result<Box<RawValue>, ChannelError>>>;
+type PendingResult = Result<Box<RawValue>, ChannelError>;
+type PendingMap = HashMap<u64, oneshot::Sender<PendingResult>>;
 
 enum ActiveSubState {
     Pending(mpsc::Sender<InboundBatch>),
@@ -690,23 +691,49 @@ async fn send_rpc_raw<P: Serialize, R: for<'de> Deserialize<'de>>(
         meters.record_call(method, "closed", started.elapsed().as_secs_f64());
         return Err(connection_closed_error());
     }
-    let outcome = tokio::select! {
-        biased;
-        res = rx => match res {
-            Ok(Ok(raw)) => serde_json::from_str::<R>(raw.get())
-                .map_err(|_| ChannelError::invalid_field("result", "decode_failed")),
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err(connection_closed_error()),
-        },
-        _ = tokio::time::sleep(timeout) => Err(timeout_error(ErrorScope::Operation)),
-        _ = closed.cancelled() => Err(connection_closed_error()),
-    };
+    let outcome = wait_rpc_response_with(rx, tokio::time::sleep(timeout), closed).await;
     let result_label = match &outcome {
         Ok(_) => "ok",
         Err(e) => e.code.as_code(),
     };
     meters.record_call(method, result_label, started.elapsed().as_secs_f64());
     outcome
+}
+
+fn decode_rpc_result<R: for<'de> Deserialize<'de>>(res: PendingResult) -> Result<R, ChannelError> {
+    match res {
+        Ok(raw) => serde_json::from_str::<R>(raw.get())
+            .map_err(|_| ChannelError::invalid_field("result", "decode_failed")),
+        Err(err) => Err(err),
+    }
+}
+
+async fn wait_rpc_response_with<
+    R: for<'de> Deserialize<'de>,
+    T: std::future::Future<Output = ()>,
+>(
+    mut rx: oneshot::Receiver<PendingResult>,
+    timeout: T,
+    closed: &CancellationToken,
+) -> Result<R, ChannelError> {
+    // An answer delivered before close or timeout wins, even if the reader task sends on `tx` and
+    // cancels `closed` between polling `rx` and polling later arms in the same `select!` poll.
+    tokio::select! {
+        biased;
+        res = &mut rx => match res {
+            Ok(r) => decode_rpc_result(r),
+            Err(_) => Err(connection_closed_error()),
+        },
+        _ = timeout => match rx.try_recv() {
+            Ok(r) => decode_rpc_result(r),
+            Err(oneshot::error::TryRecvError::Closed) => Err(connection_closed_error()),
+            Err(oneshot::error::TryRecvError::Empty) => Err(timeout_error(ErrorScope::Operation)),
+        },
+        _ = closed.cancelled() => match rx.try_recv() {
+            Ok(r) => decode_rpc_result(r),
+            Err(_) => Err(connection_closed_error()),
+        },
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1572,6 +1599,7 @@ mod tests {
                     parent_id: None,
                 }],
                 title: Some("Engineer".to_owned()),
+                work_location: None,
                 manager_id: None,
                 active: true,
             },
@@ -1600,5 +1628,127 @@ mod tests {
             validate_directory_self_context(&ctx, &hello).is_err(),
             "duplicate manager in chain must be rejected"
         );
+    }
+
+    /// Runs a closure inside `select!` after `rx` has polled `Pending` and before `closed` is polled.
+    struct MidPoll<F>(Option<F>);
+
+    impl<F: FnOnce() -> std::task::Poll<()> + Unpin> std::future::Future for MidPoll<F> {
+        type Output = ();
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            match self.0.take() {
+                Some(f) => f(),
+                None => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn response_delivered_before_close_wins_mid_poll() {
+        let (tx, rx) = oneshot::channel();
+        let closed = CancellationToken::new();
+        let timeout = MidPoll(Some(|| {
+            let _ = tx.send(Err(ChannelError {
+                code: ChannelErrorCode::UnsupportedVersion,
+                retry: RetryDirective::Never,
+                scope: ErrorScope::Connection,
+                detail: steve_channel_api::ErrorDetail::UnsupportedVersion {
+                    supported: vec![CHANNEL_PROTOCOL_VERSION],
+                },
+                platform_raw_code: None,
+            }));
+            closed.cancel();
+            std::task::Poll::Pending
+        }));
+        let res: Result<serde_json::Value, ChannelError> =
+            wait_rpc_response_with(rx, timeout, &closed).await;
+        assert!(
+            matches!(
+                res,
+                Err(ChannelError {
+                    code: ChannelErrorCode::UnsupportedVersion,
+                    detail: steve_channel_api::ErrorDetail::UnsupportedVersion { ref supported },
+                    ..
+                }) if supported == &vec![CHANNEL_PROTOCOL_VERSION]
+            ),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn response_delivered_before_timeout_wins_mid_poll() {
+        let (tx, rx) = oneshot::channel();
+        let closed = CancellationToken::new();
+        let timeout = MidPoll(Some(|| {
+            let raw = RawValue::from_string(r#"{"ok":true}"#.to_owned()).expect("valid json");
+            let _ = tx.send(Ok(raw));
+            std::task::Poll::Ready(())
+        }));
+        let res: Result<serde_json::Value, ChannelError> =
+            wait_rpc_response_with(rx, timeout, &closed).await;
+        assert_eq!(res, Ok(serde_json::json!({ "ok": true })));
+    }
+
+    #[tokio::test]
+    async fn malformed_response_delivered_before_close_returns_decode_failed() {
+        let (tx, rx) = oneshot::channel();
+        let closed = CancellationToken::new();
+        let timeout = MidPoll(Some(|| {
+            let raw = RawValue::from_string(r#""wrong-shape""#.to_owned()).expect("valid json");
+            let _ = tx.send(Ok(raw));
+            closed.cancel();
+            std::task::Poll::Pending
+        }));
+        let res: Result<u64, ChannelError> = wait_rpc_response_with(rx, timeout, &closed).await;
+        assert!(
+            matches!(
+                res,
+                Err(ChannelError {
+                    code: ChannelErrorCode::InvalidRequest,
+                    ..
+                })
+            ),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_without_response_returns_closed_error() {
+        let (_tx, rx) = oneshot::channel();
+        let closed = CancellationToken::new();
+        let timeout = MidPoll(Some(|| {
+            closed.cancel();
+            std::task::Poll::Pending
+        }));
+        let res: Result<serde_json::Value, ChannelError> =
+            wait_rpc_response_with(rx, timeout, &closed).await;
+        assert_eq!(res, Err(connection_closed_error()));
+    }
+
+    #[tokio::test]
+    async fn timeout_without_response_or_close_returns_timeout() {
+        let (_tx, rx) = oneshot::channel();
+        let closed = CancellationToken::new();
+        let timeout = MidPoll(Some(|| std::task::Poll::Ready(())));
+        let res: Result<serde_json::Value, ChannelError> =
+            wait_rpc_response_with(rx, timeout, &closed).await;
+        assert_eq!(res, Err(timeout_error(ErrorScope::Operation)));
+    }
+
+    #[tokio::test]
+    async fn dropped_sender_before_timeout_returns_closed_error() {
+        let (tx, rx) = oneshot::channel();
+        let closed = CancellationToken::new();
+        let timeout = MidPoll(Some(|| {
+            drop(tx);
+            std::task::Poll::Ready(())
+        }));
+        let res: Result<serde_json::Value, ChannelError> =
+            wait_rpc_response_with(rx, timeout, &closed).await;
+        assert_eq!(res, Err(connection_closed_error()));
     }
 }

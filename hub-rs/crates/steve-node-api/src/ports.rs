@@ -122,11 +122,28 @@ pub trait WorkspaceExecutor: Send + Sync {
             "host directory browsing unsupported",
         ))
     }
-    /// Inspect a directory on the colocated Node (existence, git status, top-level files, READMEs).
+    /// Inspect a directory on the Node (existence, git status, top-level files, READMEs).
     async fn describe_dir(&self, _q: DescribeDirRequest) -> ApiResult<DescribeDirResponse> {
         Err(Error::new(
             Code::Unsupported,
             "host directory inspection unsupported",
+        ))
+    }
+    /// Register an allowed project directory in the Node's protected `control/project-roots.json`.
+    async fn register_root(&self, _q: RegisterRootRequest) -> ApiResult<RegisterRootResponse> {
+        Err(Error::new(
+            Code::Unsupported,
+            "host root registration unsupported",
+        ))
+    }
+    /// Remove a previously registered project directory from `control/project-roots.json`.
+    async fn unregister_root(
+        &self,
+        _q: UnregisterRootRequest,
+    ) -> ApiResult<UnregisterRootResponse> {
+        Err(Error::new(
+            Code::Unsupported,
+            "host root unregistration unsupported",
         ))
     }
     /// Canonicalize and check whether a path is a directory on the colocated Node.
@@ -193,6 +210,17 @@ pub trait WorkspaceExecutor: Send + Sync {
         Err(Error::new(
             Code::Unsupported,
             "node-hosted stdio MCP unsupported",
+        ))
+    }
+    /// Deterministically verify whether this Node can access a project directory or Git remote.
+    /// Capability-gated behind [`crate::FEATURE_REPO_ACCESS_CHECK`].
+    async fn check_repo_access(
+        &self,
+        _q: CheckRepoAccessRequest,
+    ) -> ApiResult<CheckRepoAccessResponse> {
+        Err(Error::new(
+            Code::Unsupported,
+            "repository access verification unsupported",
         ))
     }
 }

@@ -395,17 +395,26 @@ impl Tx<'_> {
         let item = self.item(id)?;
         let (automatic, session) =
             self.dependency_resume_policy(&item, id, wait.resume.as_str())?;
-        let text = format!(
+        let (_, supp, files) = if automatic {
+            self.collect_deferred_supplements(&item)?
+        } else {
+            (false, None, Vec::new())
+        };
+        let mut text = format!(
             "Hub 已核对前置事项都已完成：\n{}\n等待原因：{}\n请先回读本事项及其交付记录，再继续未完成工作；不要重复已经完成的外部操作。前置状态由 Hub 管理，无需为核对进度读取其他事项或请求扩大读取范围。",
             self.dependency_summary(id)?,
             wait.reason
         );
+        if let Some(supp) = supp {
+            text.push('\n');
+            text.push_str(&supp);
+        }
         let sid = session.as_ref().map(|s| s.id.as_str()).unwrap_or("");
         let changed = self
             .db()
             .store()
             .dependency_waits()
-            .ready(id, automatic, sid, &text)?;
+            .ready(id, automatic, sid, &text, &files)?;
         if changed {
             self.diagnostic_item(
                 &item,

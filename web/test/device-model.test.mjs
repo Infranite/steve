@@ -15,7 +15,7 @@ const run = (phase, extra = {}) => ({ operation_id: "op", version: "0.2.112", fr
 
 test("the Hub's own Node comes first, joined to its device row only by node_id; duplicates and the Hub row are dropped", () => {
   const devices = [hubDevice, { ...hubDevice, id: "old", roles: ["执行节点"], name: "Build box duplicate", node_id: "build" }]
-  const nodes = [node("build", { upgrade: { build: { version: "0.2.109", commit: "abc", target: "x" }, policy: "notify", can: true, reason: "outdated" } }), node("build"), node(LOCAL_NODE, { local: true, name: "hub · local" })]
+  const nodes = [node("build", { node_version: "0.2.109", upgrade: { build: { version: "0.2.109", commit: "abc", target: "x" }, policy: "notify", can: true, reason: "outdated" } }), node("build"), node(LOCAL_NODE, { local: true, name: "hub · local" })]
   const vs = nodeViews(devices, nodes, "0.2.112")
   assert.deepEqual(vs.map((v) => v.id), [LOCAL_NODE, "build"])
   assert.equal(vs[0].name, "Studio Mac", "the local Node is named by its device")
@@ -54,7 +54,7 @@ test("one status per Node, the first that holds in the fixed order", () => {
 test("a failed upgrade stops showing once it no longer describes the Node", () => {
   const failed = (extra = {}) => ({ node: { upgrade: { policy: "notify", can: true, reason: "outdated", latest: run("rolled_back", extra) } } })
   assert.equal(nodeStatus(view({ version: "0.2.109", ...failed() }), "0.2.112").kind, "rolledBack", "still on the version it fell back to, aiming at the Hub's release")
-  assert.equal(nodeStatus(view({ version: "0.2.109", ...failed({ phase: "failed" }) }), "0.2.112").kind, "rolledBack")
+  assert.equal(nodeStatus(view({ version: "0.2.109", ...failed({ phase: "failed" }) }), "0.2.112").kind, "upgradeFailed", "pre-switch failed stops do not say rolledBack")
   assert.equal(nodeStatus(view({ version: "0.2.109", ...failed() })).kind, "rolledBack", "a development Hub without a version does not retire it")
   const reinstalled = view({ version: "0.2.113", node: { upgrade: { policy: "notify", can: false, reason: "current", latest: run("rolled_back", { version: "0.2.112", from_version: "0.2.111" }) } } })
   assert.equal(nodeStatus(reinstalled, "0.2.113").kind, "online", "reinstalled by hand past the failed target: no stale failure")
@@ -177,8 +177,11 @@ test("the version card: one state per Node, and only a rollback claims a failed 
   assert.deepEqual(upgradeCard(up({ latest: run("switching") }, { linked: false })).steps, ["done", "done", "done", "active", "todo"], "a switch shows even while the link is down")
   assert.deepEqual(upgradeCard(up({ reason: "unknown" }, { linked: false, version: "0.2.110" })), { kind: "offline", last: "0.2.110" })
   const back = upgradeCard(up({ reason: "outdated", can: true, latest: run("rolled_back", { error: "no link" }) }, { version: "0.2.109" }), "0.2.112")
-  assert.equal(back.kind, "failed"); assert.deepEqual(back.steps, ["done", "done", "done", "bad", "back"])
-  assert.equal(upgradeCard(up({ reason: "outdated", can: true, latest: run("failed") }, { version: "0.2.109" }), "0.2.112").steps, null)
+  assert.equal(back.kind, "failed"); assert.equal(back.rolledBack, true); assert.deepEqual(back.steps, ["done", "done", "done", "bad", "back"])
+  const preSwitch = upgradeCard(up({ reason: "outdated", can: true, latest: run("failed") }, { version: "0.2.109" }), "0.2.112")
+  assert.equal(preSwitch.kind, "failed"); assert.equal(preSwitch.rolledBack, false); assert.equal(preSwitch.steps, null)
+  const stagingStop = upgradeCard(up({ reason: "outdated", can: true, latest: run("failed", { failure: { step: "staging", code: "stage_stall", switched: false } }) }, { version: "0.2.109" }), "0.2.112")
+  assert.equal(stagingStop.kind, "failed"); assert.equal(stagingStop.rolledBack, false); assert.deepEqual(stagingStop.steps, ["done", "bad", "todo", "todo", "todo"])
   assert.deepEqual(upgradeCard(up({ reason: "outdated", can: true }, { version: "0.2.109" }), "0.2.112"), { kind: "outdated", from: "0.2.109", to: "0.2.112" })
   assert.deepEqual(upgradeCard(up({ reason: "manual" }, { version: "0.2.109" }), "0.2.112"), { kind: "manual", from: "0.2.109", to: "0.2.112", behind: true })
   assert.equal(upgradeCard(up({ reason: "manual" }), "0.2.112").behind, false)
@@ -191,6 +194,8 @@ test("a card leads with at most two lines, what went wrong first", () => {
   assert.deepEqual(nodeAlerts(view(), "0.2.112"), [], "nothing to say: nothing shown")
   assert.deepEqual(nodeAlerts(up({ latest: run("rolled_back") }), "0.2.112").map((a) => [a.tone, a.kind]), [["bad", "rolledBack"]], "the failure says it all")
   assert.match(nodeAlerts(up({ latest: run("rolled_back") }), "0.2.112")[0].text, /升级到 0\.2\.112 没有成功，已自动回到 0\.2\.109/)
+  assert.deepEqual(nodeAlerts(up({ latest: run("failed", { failure: { step: "staging", code: "stage_stall", switched: false } }) }), "0.2.112").map((a) => [a.tone, a.kind]), [["bad", "upgradeFailed"]])
+  assert.match(nodeAlerts(up({ latest: run("failed", { failure: { step: "staging", code: "stage_stall", switched: false } }) }), "0.2.112")[0].text, /下载 0\.2\.112 升级包未完成，没有切换，仍在 0\.2\.109/)
   assert.deepEqual(nodeAlerts(up({ reason: "manual", can: false }), "0.2.112").map((a) => a.kind), ["manual"])
   assert.match(nodeAlerts(up({ reason: "manual", can: false }), "0.2.112")[0].text, /steve node update/)
   const off = nodeAlerts(view({ linked: false, linkError: { at: NOW - 3 * 3_600_000, error: "connection refused: 7701" } }), "", NOW)
@@ -273,4 +278,58 @@ test("local Node draining surfaces live status, upgradeCard and long-wait alert"
   const [vSwitch] = nodeViews([hubDevice], [], "0.19.0", switchingDrain)
   assert.equal(localDrainLongWait(switchingDrain, NOW), false)
   assert.deepEqual(nodeStatus(vSwitch, "0.19.0"), { kind: "upgrading", tone: "info", phase: "switching", version: "0.19.0" })
+})
+
+test("remote nodeViews trusts only current-generation node_version and hides version when upgrade is stale", () => {
+  const switching = node("n-switch", {
+    linked: true,
+    node_version: null,
+    upgrade: {
+      build: { version: "0.28.0", commit: "abc", target: "x" },
+      checked_at: NOW - 5_000,
+      stale: true,
+      policy: "notify",
+      can: false,
+      reason: "unknown",
+    },
+  })
+  const omitted = node("n-omitted", {
+    linked: true,
+    upgrade: {
+      build: { version: "0.28.0", commit: "abc", target: "x" },
+      stale: false,
+      policy: "notify",
+      can: false,
+      reason: "unknown",
+    },
+  })
+  const staleSameGen = node("n-stale-same", {
+    linked: true,
+    node_version: "0.29.0",
+    upgrade: {
+      build: { version: "0.29.0", commit: "def", target: "x" },
+      stale: true,
+      policy: "notify",
+      can: true,
+      reason: "outdated",
+    },
+  })
+  const fresh = node("n-fresh", {
+    linked: true,
+    node_version: "0.29.0",
+    upgrade: {
+      build: { version: "0.29.0", commit: "def", target: "x" },
+      stale: false,
+      policy: "notify",
+      can: true,
+      reason: "outdated",
+    },
+  })
+  const vs = nodeViews([], [switching, omitted, staleSameGen, fresh], "0.30.0")
+  assert.equal(vs[0].version, null, "generation-switch window must not show prior-generation build version")
+  assert.equal(upgradeCard(vs[0], "0.30.0").kind, "unknown")
+  assert.equal(nodeStatus(vs[0], "0.30.0").kind, "online")
+  assert.equal(vs[1].version, null, "missing node_version must not copy upgrade.build.version")
+  assert.equal(vs[2].version, null, "stale upgrade report must hide version")
+  assert.equal(vs[3].version, "0.29.0", "fresh current-generation node_version is preserved")
 })

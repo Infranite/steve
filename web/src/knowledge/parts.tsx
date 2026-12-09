@@ -9,7 +9,9 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Textarea } from "@/components/ui/textarea"
 import { StatusDot, SectionLabel, go } from "@/ui"
 import { kb, levelLabel, LEVEL_DOT, type Cite, type Use } from "@/api/knowledge"
+import type { DecisionCard } from "@/gen"
 import { t, useT } from "@/i18n"
+import { StructuredCardBody, cardOptionById } from "@/thread/structured-card"
 
 /** `[n]` marks in an answer become links to their snippet; marks without a cite stay text */
 export function linkCites(text: string, cites?: Cite[]) {
@@ -81,22 +83,24 @@ const WHY = /^(为什么值得保留：|Why keep it: )/
 /** the body of a confirm/mem decision: what it would become and why it is worth keeping, where it came from,
  *  the words it was based on, what it replaces, and the wording you can fix before confirming (sent as the
  *  decision's text) */
-export function MemConfirm({ q, draft, busy, act }: { q: string; draft?: string; busy: boolean; act: (c: string, t?: string) => void }) {
+export function MemConfirm({ q, draft, card, busy, act }: { q: string; draft?: string; card?: DecisionCard; busy: boolean; act: (c: string, t?: string) => void }) {
   const orig = q.replace(ASK, "")
   const [txt, setTxt] = useState(orig), [edit, setEdit] = useState(false)
   const lines = (draft ?? "").split("\n").filter(Boolean)
   const t = useT()
   const tx = txt.trim()
+  const noOpt = cardOptionById(card, "no"), yesOpt = cardOptionById(card, "yes")
   return <>
     <CardContent className="flex flex-col gap-2 pb-4" data-mem-confirm>
       {edit ? <Textarea autoFocus aria-label={t("knowledge:parts.wordingAria")} className="min-h-16 rounded-lg" value={txt} onChange={(e) => setTxt(e.target.value)} data-mem-text />
         : <div className="type-body">{tx || orig}</div>}
       {lines.length > 0 && <div className="flex flex-col gap-0.5 type-footnote text-muted-foreground">{lines.map((l, n) => <div key={n} className={cn("break-words", WHY.test(l) && "text-foreground/80")}>{l}</div>)}</div>}
+      <StructuredCardBody card={card} hideBody showOptionEffects />
     </CardContent>
     <CardFooter className="flex-wrap justify-end gap-2 border-t px-3 py-2.5!">
       {!edit && <Button variant="ghost" className="mr-auto text-muted-foreground" onClick={() => setEdit(true)} data-mem-edit>{t("knowledge:parts.reword")}</Button>}
-      <Button variant="outline" disabled={busy} onClick={() => act("no")} data-mem-no>{t("knowledge:parts.no")}</Button>
-      <Button disabled={busy || !tx} onClick={() => act("yes", tx !== orig ? tx : undefined)} data-mem-yes>{t("common:action.save")}</Button>
+      <Button variant="outline" title={noOpt?.effect} disabled={busy} onClick={() => act("no")} data-mem-no>{noOpt?.label ?? t("knowledge:parts.no")}</Button>
+      <Button title={yesOpt?.effect} disabled={busy || !tx} onClick={() => act("yes", tx !== orig ? tx : undefined)} data-mem-yes>{yesOpt?.label ?? t("common:action.save")}</Button>
     </CardFooter>
   </>
 }

@@ -1,8 +1,8 @@
 /* 设置 · 外观 with the real store: per-text-kind font sizes live per device in localStorage["steve-appearance"]
- * (web/src/themes), and reduced motion goes to the Hub (the browser test answers /api/settings and /api/shell)
- * and comes back through the state refresh, which puts it on <html>. ?theme=dark switches to dark. */
+ * (web/src/themes), and reduced motion lives per device in localStorage["steve-look"] (web/src/lib/motion).
+ * ?theme=dark switches to dark. */
 import { StrictMode } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { applyStoredLook } from "../../src/lib/motion"
 import { TooltipProvider } from "../../src/components/ui/tooltip"
@@ -25,4 +25,4 @@ function Fixture() {
     <SettingsView />
   </main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<StrictMode><TooltipProvider delay={0}><Fixture /></TooltipProvider></StrictMode>)
+void mountFixture(<StrictMode><TooltipProvider delay={0}><Fixture /></TooltipProvider></StrictMode>)

@@ -21,7 +21,7 @@ pub struct ToolService {
 }
 
 /// Tools the agent only reads with (they change nothing).
-const READ_ONLY: &[&str] = &[
+pub(super) const READ_ONLY: &[&str] = &[
     super::diagnostics::TOOL,
     "steve_items_search",
     "steve_item_read",
@@ -110,6 +110,198 @@ const SEARCH_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
 pub fn builtin_catalog() -> Vec<ToolDescriptor> {
     super::tool_families::catalog(raw_builtin_catalog())
+}
+
+/// Read-only built-in tools that strictly require an active item or session (`cx.item_id` or
+/// `cx.session_id`). Item-less `/a` research runs omit them instead of fabricating fake sessions.
+const SESSION_ONLY_READ_TOOLS: &[&str] = &[
+    "steve_event_get",
+    steve_digest::tools::READ,
+    steve_digest::tools::REPORT,
+    "steve_matters",
+    steve_digest::tools::MATTERS,
+    steve_digest::tools::MATTER,
+    "steve_github_read",
+    "steve_github_status",
+    "steve_github_ci_log",
+    "steve_mail_read",
+    "steve_mail_thread",
+    "steve_mail_attachment",
+];
+
+/// Read-only discovery registry for owner `/a` command research runs (excludes write, `as_you`,
+/// session/item-only, A2A, and library MCP tools; gates `steve_calendar_*` and `steve_secret_list`).
+pub(super) async fn research_registry(
+    x: &Extra,
+    scope: &steve_channels::conversations::CommandToolScope,
+) -> Registry {
+    let descriptors: Vec<ToolDescriptor> = super::tool_families::catalog(raw_builtin_catalog())
+        .into_iter()
+        .filter(|t| t.read_only)
+        .filter(|t| !SESSION_ONLY_READ_TOOLS.contains(&t.name.as_str()))
+        .filter(|t| t.name != super::diagnostics::TOOL)
+        .filter(|t| scope.has_cal_read || !steve_calendar::tools::handles(&t.name))
+        .filter(|t| scope.owner_only || t.name != "steve_secret_list")
+        .collect();
+    let mut entries = tool_registry::steve_entries(descriptors);
+    let caller = steve_modules::Caller {
+        ws: scope.ws.clone(),
+        me: scope.user_id.clone(),
+    };
+    match x.tools.channels.connector_tools(&caller).await {
+        Ok(tools) => entries.extend(
+            tools
+                .into_iter()
+                .filter(|t| t.operation.read_only() && !t.operation.as_you())
+                .map(tool_registry::connector_entry),
+        ),
+        Err(e) => tracing::warn!(space = %scope.space_id, "research connector catalog: {e}"),
+    }
+    Registry {
+        entries,
+        listed: vec![],
+        unreachable: vec![],
+    }
+}
+
+/// Re-authorizes a cached Node ledger `steve_tool_call` built-in target for an `/a` run.
+pub(super) fn authorize_cached_research_builtin(
+    name: &str,
+    args: &Value,
+    scope: &steve_channels::conversations::CommandToolScope,
+    is_main: bool,
+    was_owner_marked: bool,
+    is_own_reader: bool,
+) -> bool {
+    if super::tool_families::canonical(name) != name || SESSION_ONLY_READ_TOOLS.contains(&name) {
+        return false;
+    }
+    let raw = raw_builtin_catalog();
+    let Ok(resolved) = super::tool_families::resolve(name, args, &raw) else {
+        return false;
+    };
+    let target = resolved.as_ref().map(|(n, _)| *n).unwrap_or(name);
+    if !READ_ONLY.contains(&target) || SESSION_ONLY_READ_TOOLS.contains(&target) {
+        return false;
+    }
+    if target == "steve_secret_list" && !scope.owner_only {
+        return false;
+    }
+    if target == super::diagnostics::TOOL || steve_calendar::tools::handles(target) {
+        return false;
+    }
+    if matches!(
+        target,
+        super::research_mcp::SESSIONS_LIST
+            | super::research_mcp::BOTS_LIST
+            | super::research_mcp::NODES_LIST
+    ) {
+        return is_own_reader;
+    }
+    if !is_main
+        && matches!(
+            target,
+            steve_knowledge::tools::SEARCH
+                | steve_knowledge::tools::READ
+                | steve_knowledge::steward::LIST
+        )
+    {
+        return is_own_reader && scope.owner_only;
+    }
+    if !is_main
+        && matches!(
+            target,
+            super::research_mcp::ITEMS_SEARCH | super::research_mcp::ITEM_READ
+        )
+    {
+        return !was_owner_marked || is_own_reader;
+    }
+    true
+}
+
+/// Runs one read-only built-in tool for an owner `/a` research turn through `steve_tool_call`.
+pub(super) async fn call_research_builtin(
+    x: &Extra,
+    run: &steve_store::ThreadTask,
+    scope: &steve_channels::conversations::CommandToolScope,
+    name: &str,
+    args: Value,
+    owner: &str,
+) -> Result<String, String> {
+    if super::tool_families::canonical(name) != name || SESSION_ONLY_READ_TOOLS.contains(&name) {
+        return Err(super::research_mcp::REFUSED.into());
+    }
+    let raw = raw_builtin_catalog();
+    let resolved = super::tool_families::resolve(name, &args, &raw)?;
+    let (target, forwarded) = resolved
+        .as_ref()
+        .map(|(n, a)| (*n, a.clone()))
+        .unwrap_or((name, args.clone()));
+    if !READ_ONLY.contains(&target) || SESSION_ONLY_READ_TOOLS.contains(&target) {
+        return Err(super::research_mcp::REFUSED.into());
+    }
+    if target == "steve_secret_list" && !scope.owner_only {
+        return Err(super::research_mcp::REFUSED.into());
+    }
+    if target == super::diagnostics::TOOL {
+        return Err(format!("Call {target} directly instead of through {CALL}."));
+    }
+    if steve_calendar::tools::handles(target) {
+        return Err(if scope.has_cal_read {
+            format!("Call {target} directly instead of through {CALL}.")
+        } else {
+            super::research_mcp::REFUSED.into()
+        });
+    }
+    if let Some(t) = raw.iter().find(|t| t.name == target) {
+        check_args(target, &t.input_schema, &forwarded)?;
+    }
+    if matches!(
+        target,
+        super::research_mcp::ITEMS_SEARCH
+            | super::research_mcp::ITEM_READ
+            | super::research_mcp::SESSIONS_LIST
+            | steve_knowledge::tools::SEARCH
+            | steve_knowledge::tools::READ
+            | steve_channels::im_mcp::READ
+    ) {
+        return super::research_mcp::call_builtin_direct(x, run, scope, target, &forwarded, owner)
+            .await;
+    }
+    let cx = steve_modules::contacts::mcp::McpCx {
+        ws: scope.ws.clone(),
+        user: scope.user_id.clone(),
+        bot_id: "steve".into(),
+        item_id: None,
+        session_id: None,
+        ..Default::default()
+    };
+    match target {
+        steve_knowledge::steward::LIST => {
+            let mem_cx = steve_modules::contacts::mcp::McpCx {
+                user: if scope.owner_only {
+                    scope.user_id.clone()
+                } else {
+                    String::new()
+                },
+                ..cx
+            };
+            steve_knowledge::tools::call(&x.modules, &x.kb, &mem_cx, target, &forwarded).await
+        }
+        steve_digest::todo_tools::LIST => {
+            steve_digest::todo_tools::call(&x.modules, &cx, target, &forwarded).await
+        }
+        "steve_contacts_find" | "steve_whois" | "steve_person_holdings" => {
+            steve_modules::contacts::mcp::call(&x.modules, &x.ports, &cx, target, &forwarded).await
+        }
+        "steve_secret_list" => {
+            let ucx = steve_modules::vault::UseCx::from(&cx);
+            steve_modules::vault::mcp::call(&x.tools.uses, &ucx, target, &forwarded)
+                .await
+                .map(|o| o.text)
+        }
+        _ => Err(super::research_mcp::REFUSED.into()),
+    }
 }
 
 /// Every operation's own contract, as the families dispatch to them.
@@ -669,6 +861,7 @@ fn session_github_tools(
     Ok(&[
         "steve_github_read",
         steve_github::mcp::OPEN_PR,
+        steve_github::mcp::MERGE_PR,
         steve_github::mcp::OPEN_ISSUE,
     ])
 }

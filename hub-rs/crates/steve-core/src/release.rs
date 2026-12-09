@@ -581,15 +581,14 @@ impl Tx<'_> {
         let ws = self.item(item_id)?.workspace_id;
         let text = format!("The release was approved but did not go out: {reason}; {then}");
         let params = json!({ "reason": reason, "then": then });
-        steve_store::notify::notify_with_code(
+        steve_store::notify::post_coded(
             self.db().store(),
             &ws,
             "release",
-            "fail",
+            steve_store::notify::NoticeClass::item_fail(item_id),
             &text,
             "hub.notice.not_released_then",
             &params,
-            Some(item_id),
         )?;
         Ok(())
     }
@@ -960,14 +959,17 @@ impl Tx<'_> {
             .as_ref()
             .map(|i| i.workspace_id.clone())
             .unwrap_or_else(|| WS.into());
-        steve_store::notify::notify(
-            self.db().store(),
-            &ws,
-            "release",
-            if ok { "success" } else { "fail" },
-            &text,
-            item.as_ref().map(|i| i.id.as_str()),
-        )?;
+        let item_id = item.as_ref().map(|i| i.id.as_str());
+        let class = match (ok, item_id) {
+            (true, id) => steve_store::notify::NoticeClass::success(id),
+            (false, Some(id)) => steve_store::notify::NoticeClass::item_fail(id),
+            (false, None) => steve_store::notify::NoticeClass::itemless_fail(
+                steve_store::notify::NoticeCause::UnlinkedRollback {
+                    version: s("version"),
+                },
+            ),
+        };
+        steve_store::notify::post(self.db().store(), &ws, "release", class, &text)?;
         Ok(())
     }
 
@@ -1140,15 +1142,17 @@ impl Tx<'_> {
                 .as_ref()
                 .map(|i| i.workspace_id.clone())
                 .unwrap_or_else(|| WS.into());
-            let level = if ok { "success" } else { "fail" };
-            steve_store::notify::notify(
-                self.db().store(),
-                &ws,
-                "release",
-                level,
-                &text,
-                item.as_ref().map(|i| i.id.as_str()),
-            )?;
+            let item_id = item.as_ref().map(|i| i.id.as_str());
+            let class = match (ok, item_id) {
+                (true, id) => steve_store::notify::NoticeClass::success(id),
+                (false, Some(id)) => steve_store::notify::NoticeClass::item_fail(id),
+                (false, None) => steve_store::notify::NoticeClass::itemless_fail(
+                    steve_store::notify::NoticeCause::UnlinkedRelease {
+                        version: version.as_deref().unwrap_or(""),
+                    },
+                ),
+            };
+            steve_store::notify::post(self.db().store(), &ws, "release", class, &text)?;
         }
         /* only now the file says it was reported: a crash before this reports it again, harmlessly */
         if let Some(o) = r.as_object_mut() {
@@ -1216,13 +1220,12 @@ impl Tx<'_> {
             if current {
                 self.fail(item, crate::marks::fail_reason::RELEASE, &why)?;
             }
-            steve_store::notify::notify_in(
+            steve_store::notify::post_in(
                 w,
                 &i.workspace_id,
                 "release",
-                "fail",
+                steve_store::notify::NoticeClass::item_fail(item),
                 &why,
-                Some(item),
             )?;
             Ok(())
         })
@@ -1241,15 +1244,14 @@ impl Tx<'_> {
         let store = self.db().store().clone();
         store.write(|w| {
             self.record_release_outcome(approval, item, "not_released", json!({"reason": reason}))?;
-            steve_store::notify::notify_in_with_code(
+            steve_store::notify::post_coded_in(
                 w,
                 &i.workspace_id,
                 "release",
-                "fail",
+                steve_store::notify::NoticeClass::item_fail(item),
                 &text,
                 "hub.notice.not_released",
                 &params,
-                Some(item),
             )?;
             if current {
                 self.fail(
@@ -1289,13 +1291,12 @@ impl Tx<'_> {
             if current {
                 self.fail(item, crate::marks::fail_reason::RELEASE, &why)?;
             }
-            steve_store::notify::notify_in(
+            steve_store::notify::post_in(
                 w,
                 &i.workspace_id,
                 "release",
-                "fail",
+                steve_store::notify::NoticeClass::item_fail(item),
                 &why,
-                Some(item),
             )?;
             Ok(())
         })
@@ -1323,13 +1324,12 @@ impl Tx<'_> {
                     }),
                 )?;
             }
-            steve_store::notify::notify_in(
+            steve_store::notify::post_in(
                 w,
                 &i.workspace_id,
                 "release",
-                "fail",
+                steve_store::notify::NoticeClass::item_fail(item),
                 &reason,
-                Some(item),
             )?;
             Ok(())
         })
@@ -1606,6 +1606,19 @@ impl Tx<'_> {
         let source = source.unwrap_or_else(|| steve_store::DecisionSource::Revision {
             revision: format!("release_unknown:{}:{}", i.cycle, crate::util::sha(text)),
         });
+        let opts = vec!["release_live".into(), "release_retry".into(), "look".into()];
+        let release_card = steve_store::card_fallback::synthesize_card(
+            "fail",
+            "item",
+            item_id,
+            Some(item_id),
+            None,
+            "线上发布状态不明，请核实？",
+            None,
+            &format!("- **情况说明**：{text}\n- 请确认线上版本是否已经生效，避免重复发布"),
+            &opts,
+            false,
+        );
         self.db().decision_create(crate::repo::NewDecision {
             workspace_id: i.workspace_id.clone(),
             kind: "fail".into(),
@@ -1613,13 +1626,10 @@ impl Tx<'_> {
             subject_id: item_id.into(),
             item_id: Some(item_id.into()),
             question: format!("{text}。请核对线上版本：已经上线，还是需要重新发布？"),
-            options: Some(vec![
-                "release_live".into(),
-                "release_retry".into(),
-                "look".into(),
-            ]),
+            options: Some(opts),
             requested_by: "steve".into(),
             source: Some(source),
+            card: Some(release_card),
             ..Default::default()
         })?;
         Ok(())

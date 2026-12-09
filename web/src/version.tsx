@@ -1,8 +1,8 @@
 import { HubError, Unauthenticated } from "@/api"
 import { HubHealthSection } from "@/health-settings"
 import { useEffect, useRef, useState, type ReactNode } from "react"
-import { formatBuildVersion, formatBuildVersionTitle, isPreOnlineBuild, readableVersion, PRE_ONLINE_CHANNEL, updates, updateActive, updateKey, repairKey, sameReleaseVersion, checkStale, committedFailure, operationTitle, restoredVersion, showUpgradeDrain, summarizeDrainRequests, type BuildMeta, type UpdateBackup, type UpdateCheck, type UpdateState, type UpdateOperation } from "@/updates"
-import { downloadPercent, enableOneClick, installLabel, serviceCommands, stageIndex, stageLabel, upgradeGuide, upgradeStages, verifyUpgrade, type Health, type Install } from "@/upgrade-guide"
+import { formatBuildVersion, formatBuildVersionTitle, isPreOnlineBuild, PRE_ONLINE_CHANNEL, updates, updateActive, updateKey, repairKey, sameReleaseVersion, checkStale, committedFailure, operationTitle, restoredVersion, showUpgradeDrain, summarizeDrainRequests, type BuildMeta, type UpdateBackup, type UpdateCheck, type UpdateState, type UpdateOperation } from "@/updates"
+import { downloadPercent, installLabel, serviceCommands, stageIndex, stageLabel, upgradeGuide, upgradeStages, verifyUpgrade, type Health, type Install } from "@/upgrade-guide"
 import { CheckIcon, CircleAlertIcon, CopyIcon, RefreshCwIcon, ServerIcon } from "lucide-react"
 import { Markdown } from "@/components/markdown"
 import { SteveLogo } from "@/components/steve-logo"
@@ -11,6 +11,7 @@ import { CodeBlock } from "@/components/ui/code-block"
 import { Spinner } from "@/components/ui/spinner"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { Row, go, Panel, Section, Card, Notice, Note, Chevron, Tile, LIFT, EASE } from "@/ui"
+import { ScopeHint } from "@/settings-shell"
 import { ChevronRightIcon } from "lucide-react"
 import { cn } from "cn"
 import { LOADED_WEB_VERSION, st, toast, useStore } from "@/store"
@@ -21,13 +22,12 @@ import { clockDur, date, num } from "@/i18n/format"
 function VersionValue({ v, label, build }: { v: string; label: string; build?: BuildMeta }) {
   const t = useT()
   if (!v) return <span className="type-callout text-muted-foreground">{t("pages:version.fetching")}</span>
-  const r = readableVersion(v)
-  const display = r.when ? undefined : formatBuildVersion(r.raw, build)
-  const titleValue = formatBuildVersionTitle(r.raw, build)
+  const display = formatBuildVersion(v, build)
+  const titleValue = formatBuildVersionTitle(v, build)
   const copyValue = titleValue
   return <span className="flex min-w-0 items-center gap-1">
     <span className="type-callout tabular-nums text-muted-foreground" title={titleValue} data-version-value data-build-channel={isPreOnlineBuild(build) ? PRE_ONLINE_CHANNEL : undefined}>
-      {r.when ? <>{r.when}<span className="mx-1.5 text-tertiary">·</span><span className="type-code">{formatBuildVersion(r.commit!, build)}</span></> : <span className="type-code">{display}</span>}
+      <span className="type-code">{display}</span>
     </span>
     <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon-xs" aria-label={t("pages:version.copyAria", { label })} className="text-muted-foreground" onClick={async () => { const res = await copyText(copyValue); if (!res.ok) { console.warn("version copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("pages:version.copiedValue", { value: copyValue })) }} />}><CopyIcon /></TooltipTrigger><TooltipContent>{t("pages:version.copyFull")}</TooltipContent></Tooltip>
   </span>
@@ -182,8 +182,27 @@ export function UpgradeSettings() {
   return <Section data-upgrade-settings label={t("pages:upgrade.section")}>
     {state && !canExecute && <UpgradeUnavailable state={state} manual={manual} />}
     <Panel className="anim-in">
-      <Row title="GitHub Release" sub={state?.repository ?? t("pages:upgrade.reading")}>
-        <Button size="sm" variant="outline" disabled={!state || !owner || busy || active || !!connection} onClick={() => void action("check")} data-upgrade-check><RefreshCwIcon />{busy ? t("pages:upgrade.wait") : t("pages:upgrade.check")}</Button>
+      <Row
+        title="GitHub Release"
+        sub={
+          <span className="flex flex-col gap-1">
+            <span>{state?.repository ?? t("pages:upgrade.reading")}</span>
+            {state && !owner && (
+              <ScopeHint kind="hub" data-upgrade-check-owner-only>{t("pages:upgrade.checkHubAdminOnly")}</ScopeHint>
+            )}
+          </span>
+        }
+      >
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!state || !owner || busy || active || !!connection}
+          onClick={() => void action("check")}
+          title={state && !owner ? t("pages:upgrade.checkHubAdminOnly") : undefined}
+          data-upgrade-check
+        >
+          <RefreshCwIcon />{busy ? t("pages:upgrade.wait") : t("pages:upgrade.check")}
+        </Button>
       </Row>
       {state && check && <div className="flex flex-col gap-2 px-3 py-3 type-callout" data-upgrade-check-status={check.status} data-upgrade-check-kind={check.error_kind ?? undefined}>
         <div className="flex items-start gap-3">
@@ -234,7 +253,7 @@ export function UpgradeSettings() {
         </Fold>
       </div>}
       {state && <div data-upgrade-services>
-        <Row icon={<Tile I={ServerIcon} />} title={t("pages:upgrade.services.title")} sub={t("pages:upgrade.services.devices")} onClick={() => go("#/devices")}><Chevron /></Row>
+        <Row icon={<Tile I={ServerIcon} />} title={t("pages:upgrade.services.title")} sub={t("pages:upgrade.services.devices")} onClick={() => go("#/settings/mydevices")}><Chevron /></Row>
         {owner && install?.home && ["managed", "local_release"].includes(install.kind) && <div className="px-3 pb-3 type-callout">
           <Fold label={t("pages:upgrade.services.terminal")} quiet>
             <p className="text-muted-foreground">{t("pages:upgrade.services.note")}</p>
@@ -245,7 +264,7 @@ export function UpgradeSettings() {
     </Panel>
     {connection && <p role="status" className="mt-2 px-1 type-footnote text-muted-foreground" data-upgrade-connection>{connection}</p>}
     {state && canExecute && <Note data-upgrade-capability data-install-kind={install?.kind}>{install?.kind === "local_release" ? t("pages:upgrade.local") : t("pages:upgrade.managed")}</Note>}
-    {state && !canExecute && manual && install && ((check?.status === "available" && check.version) || install.kind === "legacy_macos_service") && <ManualGuide install={install} version={check?.status === "available" ? (check.version ?? "") : ""} repository={state.repository} onVerify={check?.status === "available" && check.version ? () => setVerifying(check.version) : undefined} />}
+    {state && !canExecute && manual && install && check?.status === "available" && check.version && <ManualGuide install={install} version={check.version} onVerify={() => setVerifying(check.version)} />}
     {verifying && <UpgradeVerify target={verifying} onClose={() => setVerifying(null)} />}
     {error && <p className="mt-2 px-1 type-footnote text-destructive" role="alert">{error}</p>}
   </Section>
@@ -267,15 +286,12 @@ function UpgradeUnavailable({ state, manual }: { state: UpdateState; manual: boo
   const install = state.install, check = state.check
   const kind = install?.kind ?? (state.capability.managed ? "managed" : undefined)
   const next = !manual ? null
-    : install?.kind === "legacy_macos_service" ? t("pages:upgrade.unavailable.nextLegacyMacos")
     : check?.status === "available" ? t("pages:upgrade.unavailable.nextAvailable")
     : check ? t("pages:upgrade.unavailable.nextLater") : t("pages:upgrade.unavailable.nextUnchecked")
-  const enable = manual && install ? enableOneClick(install.kind) : undefined
   return <Notice className="mb-3" data-upgrade-capability data-upgrade-unavailable data-install-kind={kind}>
     <p className="font-medium">{kind ? t("pages:upgrade.unavailable.titleKind", { kind: installLabel(kind) }) : t("pages:upgrade.unavailable.title")}</p>
     {state.capability.reason && <p className="mt-0.5 text-muted-foreground" data-upgrade-reason>{state.capability.reason}</p>}
     {next && <p className="mt-0.5 text-muted-foreground">{next}</p>}
-    {enable && <p className="mt-0.5 type-footnote text-muted-foreground" data-upgrade-enable>{enable}</p>}
   </Notice>
 }
 
@@ -285,12 +301,12 @@ function Command({ command }: { command: string }) {
 }
 
 /** Installations Steve does not switch itself: this machine's commands, what is backed up, how to recover. */
-function ManualGuide({ install, version, repository, onVerify }: { install: Install; version: string; repository?: string; onVerify?: () => void }) {
+function ManualGuide({ install, version, onVerify }: { install: Install; version: string; onVerify?: () => void }) {
   const t = useT()
-  const g = upgradeGuide(install, version, repository)
+  const g = upgradeGuide(install, version)
   return <Card className="mt-3 space-y-4 type-callout" data-upgrade-guide={install.kind}>
     <div>
-      <p className="font-medium">{version ? t("pages:upgrade.guideTitle", { version: version.replace(/^v/, ""), label: g.label }) : t("pages:upgrade.guideTitleLegacyMacos", { label: g.label })}</p>
+      <p className="font-medium">{t("pages:upgrade.guideTitle", { version: version.replace(/^v/, ""), label: g.label })}</p>
       <p className="mt-1 text-muted-foreground">{g.summary}</p>
     </div>
     <ol className="space-y-3">
@@ -423,7 +439,7 @@ function UpgradeWaiting({ drain, active = true }: { drain: NonNullable<UpdateOpe
       {drain.acp > 0 && <li>{t("pages:upgrade.drain.adapters", { count: drain.acp })}</li>}
       {!drain.blockers?.length && !drain.node && !running && !drain.acp && !drain.source_release_busy && <li>{t("pages:upgrade.drain.confirming")}</li>}
     </ul>}
-    {drain.node > 0 && <a href="#/devices" className="inline-block underline underline-offset-4">{t("pages:upgrade.drain.devices")}</a>}
+    {drain.node > 0 && <a href="#/settings/mydevices" className="inline-block underline underline-offset-4">{t("pages:upgrade.drain.devices")}</a>}
     <p className="text-muted-foreground">{t(active ? "pages:upgrade.drain.note" : "pages:upgrade.drain.timedOutNote")}</p>
   </div>
 }

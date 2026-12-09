@@ -204,7 +204,7 @@ impl NodeRuntime {
                 }
             }
         }
-        self.attempt_in(tx, session, &turn, 0, prompt)?;
+        self.attempt_in(tx, session, &turn, 0, prompt, None)?;
         Ok(Planned::Created)
     }
 
@@ -227,7 +227,8 @@ impl NodeRuntime {
         }
     }
 
-    /// A new attempt of `turn` with its own frozen request and its `start_turn` command.
+    /// A new attempt of `turn` with its own frozen request and its `start_turn` command,
+    /// carrying `cancel_mode` forward when replacing an in-progress attempt during reopen/retry.
     pub(super) fn attempt_in(
         &self,
         tx: &mut W<'_>,
@@ -235,6 +236,7 @@ impl NodeRuntime {
         turn: &str,
         ordinal: i64,
         prompt: Vec<Part>,
+        cancel_mode: Option<CancelMode>,
     ) -> Result<(), StoreError> {
         let open = self.open_of(session)?;
         let attempt = uid("a");
@@ -287,6 +289,7 @@ impl NodeRuntime {
                 execution: &serde_json::to_value(&exec).map_err(conflict)?,
                 spec: &serde_json::to_value(&spec).map_err(conflict)?,
                 digest: &digest,
+                cancel_mode,
             },
             at,
         )?;
@@ -348,11 +351,22 @@ impl NodeRuntime {
     }
 
     /// Asks the Node to cancel the attempt running now ([`Self::cancel_attempt`] of it). The
-    /// lifecycle's cancels (an item cancelled, done or paused, a steer) come here: they never
-    /// retire a control, that is the user's [`Self::user_stop`] only.
+    /// lifecycle's immediate cancels (an item cancelled, done or paused) come here (steer and
+    /// follow-up interrupts use [`Self::cancel_after_prompt`]): they never retire a control,
+    /// that is the user's [`Self::user_stop`] only.
     pub fn cancel(&self, session: &str) -> Result<bool, StoreError> {
+        self.cancel_with_mode(session, CancelMode::Immediate)
+    }
+
+    /// Asks the Node to cancel the attempt running now, ensuring its opening/turn prompt is written
+    /// before sending `session/cancel`.
+    pub fn cancel_after_prompt(&self, session: &str) -> Result<bool, StoreError> {
+        self.cancel_with_mode(session, CancelMode::AfterPrompt)
+    }
+
+    fn cancel_with_mode(&self, session: &str, mode: CancelMode) -> Result<bool, StoreError> {
         match self.active_attempt(session)? {
-            Some(a) => self.cancel_attempt(session, &a),
+            Some(a) => self.cancel_attempt_with_mode(session, &a, mode),
             None => {
                 self.running()?;
                 Ok(false)
@@ -364,7 +378,7 @@ impl NodeRuntime {
     /// unknown and holds the session is retired by one explicit `recover` ([`recover`]).
     pub fn user_stop(&self, session: &str) -> Result<bool, StoreError> {
         let attempt = self.active_attempt(session)?;
-        self.cancel_as(session, attempt.as_deref(), true)
+        self.cancel_as(session, attempt.as_deref(), true, CancelMode::Immediate)
     }
 
     /// Asks the Node to cancel the turn `attempt` belongs to, only while that turn is still the
@@ -374,19 +388,36 @@ impl NodeRuntime {
     /// command goes out. `true`: the turn ran, the cancel is on its way; `false`: that turn is over
     /// (another one may run now), and nothing is queued.
     pub fn cancel_attempt(&self, session: &str, attempt: &str) -> Result<bool, StoreError> {
-        self.cancel_as(session, Some(attempt), false)
+        self.cancel_attempt_with_mode(session, attempt, CancelMode::Immediate)
     }
 
-    /// [`Self::cancel_attempt`]; `stop`: the user asked, a recover may be planned (also with no
-    /// attempt to stop).
+    /// [`Self::cancel_attempt`] with an explicit [`CancelMode`].
+    pub fn cancel_attempt_with_mode(
+        &self,
+        session: &str,
+        attempt: &str,
+        mode: CancelMode,
+    ) -> Result<bool, StoreError> {
+        self.cancel_as(session, Some(attempt), false, mode)
+    }
+
+    /// [`Self::cancel_attempt_with_mode`]; `stop`: the user asked, a recover may be planned (also
+    /// with no attempt to stop).
     fn cancel_as(
         &self,
         session: &str,
         attempt: Option<&str>,
         stop: bool,
+        mode: CancelMode,
     ) -> Result<bool, StoreError> {
+        struct CancelOutcome {
+            active: bool,
+            counted: Option<CancelMode>,
+        }
+
         self.running()?;
-        let r = self.write(|tx| {
+        let CancelOutcome { active, counted } = self.write(|tx| {
+            let now = self.clock.now();
             let row = match attempt {
                 Some(attempt) => self
                     .store
@@ -398,27 +429,54 @@ impl NodeRuntime {
                 operation: target,
                 revision: rev,
                 state,
+                cancel_mode: existing,
             }) = row
             else {
                 if !stop {
-                    return Ok(false);
+                    return Ok(CancelOutcome {
+                        active: false,
+                        counted: None,
+                    });
                 }
-                return Ok(self.recover_in(tx, session, None)?.unwrap_or(false));
+                return Ok(CancelOutcome {
+                    active: self.recover_in(tx, session, None)?.unwrap_or(false),
+                    counted: None,
+                });
             };
-            node_write::cancel_attempt_in(tx, &attempt, rev, self.clock.now())?;
+            let effective = CancelMode::merge(existing, mode);
+            let changed =
+                node_write::cancel_attempt_with_mode_in(tx, &attempt, rev, effective, now)?;
+            let counted = (changed && existing != Some(effective)).then_some(effective);
             let start = self.store.read(|r| dispatch::start_state(r, &target))?;
             match start {
-                // every send of it so far was refused before acceptance (or none was made): it
-                // provably never ran, so it is settled here and nothing is sent
+                // Every send of it so far was refused before acceptance (or none was made):
+                // Immediate proves it never ran and settles it here; AfterPrompt keeps the
+                // start_turn queued so the prompt goes out before the cancel, expediting any
+                // waiting retry backoff to `now`.
                 Some((st, false)) if st == "pending" => {
-                    return self.cancel_unsent_in(tx, session, &attempt, &target);
+                    if effective.is_immediate() {
+                        return Ok(CancelOutcome {
+                            active: self.cancel_unsent_in(tx, session, &attempt, &target)?,
+                            counted,
+                        });
+                    }
+                    dispatch::expedite_start_turn(tx, &target, now)?;
+                    return Ok(CancelOutcome {
+                        active: true,
+                        counted,
+                    });
                 }
                 // it may be on its way or at the Node: a cancel now could reach the Node first and
                 // be refused for a target it does not know yet. The cancel goes once the Node is
                 // known to hold it (receipt_in); a send refused before acceptance settles it here
                 // (send_one) unless an earlier send was uncertain; a refusal ends it anyway. Once it started on the Node (its stream
                 // said so), the Node holds it and the cancel goes now
-                Some((st, true)) if st == "pending" && state == "planned" => return Ok(true),
+                Some((st, true)) if st == "pending" && state == "planned" => {
+                    return Ok(CancelOutcome {
+                        active: true,
+                        counted,
+                    });
+                }
                 _ => {}
             }
             // an abandon of it the Node cannot tell the end of is retired first (its slot freed)
@@ -426,7 +484,7 @@ impl NodeRuntime {
                 && state == "unknown"
                 && let Some(r) = self.recover_in(tx, session, Some(&attempt))?
             {
-                return Ok(r);
+                return Ok(CancelOutcome { active: r, counted });
             }
             // what nobody can tell is running is given up, once the Node proves it stopped
             let method = if state == "unknown" {
@@ -434,32 +492,57 @@ impl NodeRuntime {
             } else {
                 "cancel"
             };
-            self.stop_command_in(tx, &attempt, &target, method)?;
-            Ok(true)
+            self.stop_command_mode_in(tx, &attempt, &target, method, effective)?;
+            Ok(CancelOutcome {
+                active: true,
+                counted,
+            })
         })?;
-        if r {
+        if let Some(mode) = counted {
+            metrics::counter!(
+                "steve_hub_node_cancel_requested_total",
+                "mode" => mode.metric_label()
+            )
+            .increment(1);
+        }
+        if active {
             self.wake_send.notify_one();
             // a turn settled here is told from the upkeep worker, never under the caller's lock
             self.wake_upkeep.notify_one();
         }
-        Ok(r)
+        Ok(active)
     }
 
-    /// Queues a stop of `attempt` (whose `start_turn` is `target`): one at a time; after one that
-    /// failed or was refused, a new one (a new intent of the user, never the old one sent again).
+    /// Queues a stop of `attempt` (whose `start_turn` is `target`): one at a time; at most one
+    /// `AfterPrompt` cancel per attempt; at most one `Immediate` cancel per attempt (upgrading once
+    /// after a settled `AfterPrompt` cancel, whether succeeded or failed/refused; preserving a
+    /// refused `Immediate` cancel).
     pub(super) fn stop_command_in(
         &self,
         tx: &mut W<'_>,
         attempt: &str,
         target: &str,
         method: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
+        self.stop_command_mode_in(tx, attempt, target, method, CancelMode::Immediate)
+    }
+
+    /// [`Self::stop_command_in`] with an explicit [`CancelMode`] when `method == "cancel"`.
+    pub(super) fn stop_command_mode_in(
+        &self,
+        tx: &mut W<'_>,
+        attempt: &str,
+        target: &str,
+        method: &str,
+        mode: CancelMode,
+    ) -> Result<bool, StoreError> {
         self.stop_command_as_in(
             tx,
             attempt,
             target,
             method,
             "the Hub gives up an attempt nobody can tell the end of",
+            mode,
         )
     }
 
@@ -472,24 +555,46 @@ impl NodeRuntime {
         target: &str,
         method: &str,
         why: &str,
-    ) -> Result<(), StoreError> {
-        // one retired by a recover is over too, even before its own end came
-        let (n, live) = self
-            .store
-            .read(|r| dispatch::stop_commands(r, method, attempt))?;
-        if live {
-            return Ok(());
-        }
-        if n != 0 {
-            return Ok(());
-        }
+        mode: CancelMode,
+    ) -> Result<bool, StoreError> {
         let subject = idv(attempt.to_string())?;
-        let intent = if method == "abandon" {
-            Intent::Abandon(subject)
+        let (intent, advance) = if method == "abandon" {
+            let (n, live) = self
+                .store
+                .read(|r| dispatch::stop_commands(r, method, attempt))?;
+            if live || n != 0 {
+                return Ok(false);
+            }
+            (Intent::Abandon(subject), Advance::NewInput)
         } else {
-            Intent::Cancel(subject)
+            let summary = self
+                .store
+                .read(|r| dispatch::cancel_command_summary(r, attempt))?;
+            if mode.is_after_prompt() && summary.total > 0 {
+                return Ok(false);
+            }
+            if mode.is_immediate() && summary.immediate {
+                return Ok(false);
+            }
+            let intent = Intent::Cancel(subject);
+            let advance = if mode.is_immediate() && summary.total > 0 {
+                match rt::intent_head_in(tx, &intent)? {
+                    Some(rt::IntentHead {
+                        state: rt::IntentState::Succeeded,
+                        ..
+                    }) => Advance::NewInput,
+                    Some(rt::IntentHead {
+                        state: rt::IntentState::Failed,
+                        ..
+                    }) => Advance::ExplicitRetry,
+                    _ => return Ok(false),
+                }
+            } else {
+                Advance::NewInput
+            };
+            (intent, advance)
         };
-        let key = next_revision(tx, intent, Advance::NewInput)?;
+        let key = next_revision(tx, intent, advance)?;
         let op = key.op().to_string();
         let target = idv(target.to_string())?;
         let (req, digest) = if method == "abandon" {
@@ -506,6 +611,7 @@ impl NodeRuntime {
                 Cancel {
                     target,
                     reason: "the Hub cancels the turn".into(),
+                    mode,
                 },
             )?
         };
@@ -524,7 +630,7 @@ impl NodeRuntime {
             self.clock.now(),
         )?;
         self.wake_send.notify_one();
-        Ok(())
+        Ok(true)
     }
 
     /// [`Self::cancel`] of an attempt whose `start_turn` never left the Hub: the command is
@@ -752,14 +858,28 @@ fn file_part(tx: &mut W<'_>, f: &FileRef) -> Result<Option<Part>, StoreError> {
     }))
 }
 
-/// The attempt (and its session) of a `start_turn` the user stopped, while it is not over.
+/// Typed identity and [`CancelMode`] for a cancelled in-flight `start_turn` attempt.
+pub(super) struct CancelledStart {
+    pub attempt: String,
+    pub session: String,
+    pub mode: CancelMode,
+}
+
+/// The attempt (and its session and requested [`CancelMode`]) of a `start_turn` the user
+/// stopped, while it is not over.
 pub(super) fn cancelled_start_in(
     tx: &mut W<'_>,
     op: &str,
-) -> Result<Option<(String, String)>, StoreError> {
+) -> Result<Option<CancelledStart>, StoreError> {
     Ok(node_turns::started_by(tx, op)?
-        .filter(|a| a.cancelled && a.state != "finished")
-        .map(|a| (a.id, a.session)))
+        .filter(|a| a.state != "finished")
+        .and_then(|a| {
+            a.cancel_mode.map(|mode| CancelledStart {
+                attempt: a.id,
+                session: a.session,
+                mode,
+            })
+        }))
 }
 
 /// Manual pause gates new logical turns on the local coordinator. Capacity belongs to

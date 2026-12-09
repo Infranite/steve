@@ -135,7 +135,7 @@ pub struct UpdateComponent {
 /// Whether built-in harness `id` runs through a separate ACP wrapper around an independent CLI
 /// executable (so `agentInfo.version` is the adapter version rather than the CLI version).
 pub fn has_separate_cli(id: &str) -> bool {
-    matches!(id, "claude-code" | "codex")
+    steve_harness_spec::has_separate_adapter_component(id)
 }
 
 /// Official self-update subcommand verified for a harness CLI.
@@ -1386,7 +1386,12 @@ impl crate::AcpConfig {
             && crate::managed::command(&self.steve_home, id).as_ref() == self.adapters.get(id)
     }
 
-    pub(crate) fn launch_args(&self, id: &str, mode: Option<PermissionMode>) -> Vec<OsString> {
+    pub(crate) fn launch_args(
+        &self,
+        id: &str,
+        mode: Option<PermissionMode>,
+        tools_off: bool,
+    ) -> Vec<OsString> {
         let spec = self.adapter_spec(id);
         let mut args: Vec<OsString> = match spec.properties.launch_extra {
             LaunchExtra::None => vec![],
@@ -1407,6 +1412,9 @@ impl crate::AcpConfig {
             if let Some(extra) = spec.properties.mode_args.get(key) {
                 args.extend(extra.iter().map(OsString::from));
             }
+        }
+        if tools_off {
+            args.extend(spec.properties.tools_off_args.iter().map(OsString::from));
         }
         args
     }
@@ -2302,6 +2310,49 @@ rl.on("line", (line) => {{
             ),
             None
         );
+    }
+
+    #[test]
+    fn adapter_command_for_call_appends_tools_off_args_only_when_tools_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry: AdapterEntry = serde_json::from_value(json!({
+            "command": "/bin/echo",
+            "args": ["acp"],
+            "properties": {
+                "mode_args": {"plan": ["--plan"]},
+                "tools_off_args": ["--no-tools"]
+            }
+        }))
+        .unwrap();
+        let (adapters, declared) = split_entries([("custom".into(), entry)]);
+        let mut c = cfg(dir.path());
+        c.adapters = adapters;
+        c.declared = declared;
+
+        let (_, with_tools_off) = c
+            .adapter_command_for_call("custom", Some(PermissionMode::Plan), true)
+            .unwrap();
+        assert_eq!(
+            with_tools_off,
+            vec![
+                OsString::from("acp"),
+                OsString::from("--plan"),
+                OsString::from("--no-tools")
+            ]
+        );
+
+        let (_, without_tools_off) = c
+            .adapter_command_for_call("custom", Some(PermissionMode::Plan), false)
+            .unwrap();
+        assert_eq!(
+            without_tools_off,
+            vec![OsString::from("acp"), OsString::from("--plan")]
+        );
+
+        let (_, by_mode) = c
+            .adapter_command_for_mode("custom", Some(PermissionMode::Plan))
+            .unwrap();
+        assert_eq!(by_mode, without_tools_off);
     }
 
     #[test]

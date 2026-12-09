@@ -283,7 +283,11 @@ export const ItemRow = memo(function ItemRow({
     >
       {depth > 0 && <span aria-hidden data-item-guide className="pointer-events-none absolute inset-y-1 w-px bg-border/80" />}
       <span className="col-start-1 row-start-1 flex h-[calc(22px*var(--type-scale))] items-center justify-center" data-row-indicator>
-        {pick ? <Checkbox checked={on} aria-label={t("shell:item.select", { id: i.id })} data-pick={i.id} /> : <StatusDot s={displayStatus === "run" && !activelyRunning ? "prop" : displayStatus} />}
+        {pick ? (
+          <Checkbox checked={on} aria-label={t("shell:item.select", { id: i.id })} data-pick={i.id} />
+        ) : (
+          <StatusDot s={displayStatus === "run" && !activelyRunning ? "prop" : displayStatus} />
+        )}
       </span>
       <ItemNo id={i.id} className="col-start-2 row-start-1 inline-flex h-[calc(22px*var(--type-scale))] min-w-[7.5ch] items-center" />
       <div className="col-start-3 row-start-1 flex min-h-[calc(22px*var(--type-scale))] min-w-0 items-center gap-2">

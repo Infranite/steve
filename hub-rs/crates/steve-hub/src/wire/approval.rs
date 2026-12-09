@@ -195,18 +195,27 @@ mod tests {
                 cwd: String::new(),
                 title: label.into(),
                 token: format!("tok_{label}"),
+                ..Default::default()
             })
             .unwrap()
             .id
     }
 
     fn set_policy(store: &Store, owner: &str, mode: ApprovalMode) {
-        let rev = store
+        let cur = store
             .read(|r| steve_store::approval::policy(r, "default"))
-            .unwrap()
-            .revision;
+            .unwrap();
         store
-            .write(|w| steve_store::approval::set(w, "default", owner, rev, mode))
+            .write(|w| {
+                steve_store::approval::set(
+                    w,
+                    "default",
+                    owner,
+                    cur.revision,
+                    mode,
+                    cur.preauthorized,
+                )
+            })
             .unwrap();
     }
 

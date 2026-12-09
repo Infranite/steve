@@ -43,8 +43,15 @@ try {
   for (const mode of ["browser", "older", "ios", "mac-web", "modern"]) {
     const f = await open(mode)
     try {
-      assert.equal(await f.page.locator("[data-hub-switch]").count(), mode === "modern" ? 0 : 1, mode)
+      const isMac = mode === "older" || mode === "mac-web" || mode === "modern"
+      assert.equal(await f.page.locator("[data-hub-switch]").count(), 0, `${mode}: standalone Hub row removed`)
       assert.equal(await f.page.locator("[data-ws-switch]").count(), 1)
+      assert.equal(await f.page.locator("[data-settings-kbd]").count(), isMac ? 0 : 1, `${mode}: ⌘, hint hidden in Mac app`)
+      await f.page.locator("[data-ws-switch]").click()
+      await f.page.locator("[data-place-menu]").waitFor()
+      assert.equal(await f.page.locator("[data-place-hub-group]").count(), isMac ? 0 : 1, `${mode}: Hub group hidden in Mac app regardless of shell.chrome.hub`)
+      await f.page.keyboard.press("Escape")
+      await f.page.locator("[data-place-menu]").waitFor({ state: "detached" })
       assert.ok(await f.page.locator('[data-nav="items"]').count())
       if (mode === "ios" || mode === "mac-web") assert.equal(Object.hasOwn(await f.page.evaluate(() => window.__contexts.at(-1)), "appearance"), false, mode)
       if (mode === "browser" || mode === "older") {
@@ -54,7 +61,7 @@ try {
       }
     } finally { await f.close() }
   }
-  check("browser, older native and iOS preserve full Web Hub navigation; only opted-in Mac hides duplicate global Hub switcher")
+  check("browser and iOS keep Hub group in Place menu and ⌘, hint; all macOS native bridge modes hide both without requiring shell.chrome.hub")
   const f = await open()
   try {
     const page = f.page
@@ -152,9 +159,11 @@ try {
     await page.keyboard.press("Escape")
     await page.locator("[data-add-device]").waitFor({ state: "detached" })
     check("Hub add and pair intents acknowledge actual rendered dialogs despite canonical #/ route")
-    assert.equal((await navigate(page, "clients", "#/devices/clients")).ok, true)
-    assert.equal(await page.evaluate(() => location.hash), "#/devices/clients")
-    check("the canonical clients route acknowledges navigation")
+    assert.equal((await navigate(page, "devices", "#/settings/mydevices")).ok, true)
+    assert.equal(await page.evaluate(() => location.hash), "#/settings/mydevices")
+    assert.equal((await navigate(page, "hub-settings", "#/settings/devices")).ok, true)
+    assert.equal(await page.evaluate(() => location.hash), "#/settings/devices")
+    check("Mac menu device routes land on their #/settings/* pages and acknowledge navigation")
     assert.equal((await navigate(page, "other-space", "#/items", { workspaceID: "other" })).ok, true)
     const last = await page.evaluate(() => window.__contexts.at(-1))
     assert.equal(last.workspaceID, "other")

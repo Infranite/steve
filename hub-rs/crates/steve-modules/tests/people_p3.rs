@@ -70,6 +70,7 @@ fn cx(user: &str) -> McpCx {
         bot_id: "bot_dev".into(),
         item_id: Some("ST-1".into()),
         session_id: Some("ses_1".into()),
+        ..Default::default()
     }
 }
 

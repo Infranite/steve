@@ -25,6 +25,7 @@ export default {
     rules: "Flows",
     schedules: "Schedules",
     sources: "Event sources",
+    signals: "Signals",
   },
   pulse: {
     signals_one: "{{count}} signal today",
@@ -332,6 +333,12 @@ export default {
     ignore: "Ignore",
     replyAs: "Reply",
     sendToSpace: "Send to group",
+    crAdmit: "Admit change request",
+    crStartReview: "Start PR review",
+    crCollectVerdict: "Collect PR review verdict",
+    crMerge: "Merge change request",
+    crRework: "Dispatch PR rework",
+    crEscalate: "Escalate change request",
   },
   palette: {
     filter: "Check fields and branch",

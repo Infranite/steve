@@ -626,7 +626,16 @@ async fn w34_thread_replay_core_submit_06_cross_ws_item_target_rejected() {
                 title: "异空间事项".into(),
                 goal: "秘密目标".into(),
                 bot_id: "dev".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -641,6 +650,7 @@ async fn w34_thread_replay_core_submit_06_cross_ws_item_target_rejected() {
         SayTo {
             item: Some(foreign_item.clone()),
             reply_to: None,
+            ..Default::default()
         },
     );
     if let Ok(mid) = &res {
@@ -667,7 +677,13 @@ async fn w34_thread_replay_core_submit_07_cross_ws_reply_to_rejected() {
     let ws2 = second_ws(&k);
     let foreign_msg = k
         .db()
-        .message_add(&ws2, "steve", "外部工作区消息", None, None)
+        .message_add(
+            &ws2,
+            "steve",
+            "外部工作区消息",
+            None,
+            Some(&json!({"origin": "msg_foreign_q"})),
+        )
         .unwrap();
     set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.9}), "ok");
     let res = k.core.say_to(
@@ -679,6 +695,7 @@ async fn w34_thread_replay_core_submit_07_cross_ws_reply_to_rejected() {
         SayTo {
             item: None,
             reply_to: Some(foreign_msg),
+            ..Default::default()
         },
     );
     if let Ok(mid) = &res {
@@ -719,6 +736,7 @@ async fn w34_thread_replay_core_submit_08_cross_space_reply_to_rejected() {
         SayTo {
             item: None,
             reply_to: Some(guest_msg),
+            ..Default::default()
         },
     );
     if let Ok(mid) = &res {
@@ -779,7 +797,7 @@ async fn w34_thread_replay_core_submit_10_a2ui_double_submit_idempotent() {
             "steve",
             "请确认：\n```a2ui\n{\"surfaceId\":\"surf1\"}\n```",
             None,
-            None,
+            Some(&json!({"origin": "msg_a2ui_q"})),
         )
         .unwrap();
     let act = A2uiAction {
@@ -825,6 +843,7 @@ async fn w34_thread_replay_core_submit_10_a2ui_double_submit_idempotent() {
 async fn hold_main_turn(k: &Kit) -> (Arc<FakeResearch>, String) {
     let fr = FakeResearch::new(vec![Step::Text("第一条结果"), Step::Gate]);
     k.core.set_researcher(fr.clone());
+    set_scripted_gateway(k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let first = k.core.say(WS, "第一条为什么慢？", &[]).unwrap();
     wait_until("first research running", || {
         !fr.seen.lock().unwrap().is_empty()
@@ -1030,6 +1049,7 @@ async fn w34_thread_replay_core_queued_07_withdraw_after_claim_rejected() {
 async fn w34_thread_replay_core_queued_08_edit_guest_space_rejected() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.95}), "ok");
     let host = ReplayHost::new();
     let gate = AnswerGate::new();
     *host.block_answer.lock().unwrap() = Some(gate.clone());
@@ -1069,6 +1089,7 @@ async fn w34_thread_replay_core_queued_08_edit_guest_space_rejected() {
 async fn w34_thread_replay_core_queued_09_withdraw_guest_space_rejected() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.95}), "ok");
     let host = ReplayHost::new();
     let gate = AnswerGate::new();
     *host.block_answer.lock().unwrap() = Some(gate.clone());
@@ -1222,6 +1243,7 @@ fn seed_queued_task(
                     conv_json,
                     to_item: None,
                     to_reply_to: None,
+                    refs_json: None,
                     files_json: None,
                     mentions_json: None,
                     reply_to_message_id: None,
@@ -1259,6 +1281,7 @@ fn seed_claimed_task(
                     conv_json,
                     to_item: None,
                     to_reply_to: None,
+                    refs_json: None,
                     files_json: None,
                     mentions_json: None,
                     reply_to_message_id: None,
@@ -1378,6 +1401,7 @@ async fn w34_thread_replay_core_claim_03_double_thread_ready_two_cores_interrupt
 async fn w34_thread_replay_core_claim_04_stale_worker_commits_after_recover_restart() {
     let mut report = Report::default();
     let k = replay_kit(false);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let r1 = ScriptedResearcher::new(RunEnd::Done, "旧worker迟到答案");
     k.core.set_researcher(r1.clone());
     let mid = k.core.say(WS, "旧worker测试为什么？", &[]).unwrap();
@@ -1817,13 +1841,12 @@ async fn w34_thread_replay_core_acl_05_guest_non_owner_item_stays_proposal() {
         .unwrap();
     settle_replies(&k, WS, "chan:sp_prop", &mid, 1).await;
     let items = k.db().items(WS).unwrap();
-    let is_propose = items.len() == 1
-        && items[0].phase == crate::cycle::READY
-        && k.db()
-            .decisions_open(WS)
-            .unwrap()
-            .iter()
-            .any(|d| d.item_id.as_deref() == Some(items[0].id.as_str()) && d.kind == "propose");
+    let is_propose = items.is_empty()
+        && k.db().decisions_open(WS).unwrap().iter().any(|d| {
+            d.item_id.is_none()
+                && d.kind == "propose"
+                && d.subject_type == steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
+        });
     let not_started = k.rt.st().prompts.is_empty();
     report.case(
         "core.acl.05_guest_non_owner_item_stays_proposal",
@@ -1921,8 +1944,10 @@ async fn w34_thread_replay_core_acl_07_guest_owner_only_full_requires_owner() {
             "看看电脑",
             &json!({"chan": {"owner_only": true}}),
             Some(&member),
+            true,
         )
-        .unwrap();
+        .unwrap()
+        .message_id;
     settle_replies(&k, WS, "chan:sp_own", &m_mem, 1).await;
     let m_own = k
         .core
@@ -1932,8 +1957,10 @@ async fn w34_thread_replay_core_acl_07_guest_owner_only_full_requires_owner() {
             "再看看电脑",
             &json!({"chan": {"owner_only": true}}),
             Some(&owner),
+            true,
         )
-        .unwrap();
+        .unwrap()
+        .message_id;
     settle_replies(&k, WS, "chan:sp_own", &m_own, 1).await;
     let seen = fr.seen.lock().unwrap();
     let mem_full = seen.iter().find(|r| r.mid == m_mem).unwrap().full;
@@ -2162,6 +2189,7 @@ async fn w34_thread_replay_core_cancel_02_stop_twice_during_routing_single_recei
 async fn w34_thread_replay_core_cancel_03_stop_during_queued_inline_zero_execution() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let fr = FakeResearch::new(vec![Step::Text("结果"), Step::Gate]);
     k.core.set_researcher(fr.clone());
     let m1 = k.core.say(WS, "问题1为什么？", &[]).unwrap();
@@ -2222,6 +2250,7 @@ async fn w34_thread_replay_core_cancel_03_stop_during_queued_inline_zero_executi
 async fn w34_thread_replay_core_cancel_04_stop_run_twice_idempotent() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let fr = FakeResearch::new(vec![Step::Text("结果"), Step::Gate]);
     k.core.set_researcher(fr.clone());
     let m1 = k.core.say(WS, "问题1为什么？", &[]).unwrap();
@@ -2308,6 +2337,7 @@ async fn w34_thread_replay_core_cancel_05_stop_during_answer_no_late_draft() {
 async fn w34_thread_replay_core_cancel_06_stop_during_research_drops_late_done() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let r = Arc::new(ScriptedResearcher {
         entered: Arc::new(Notify::new()),
         release: Arc::new(Notify::new()),
@@ -2352,6 +2382,7 @@ async fn w34_thread_replay_core_cancel_06_stop_during_research_drops_late_done()
 async fn w34_thread_replay_core_cancel_07_stop_during_research_drops_late_offer() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let r = Arc::new(ScriptedResearcher {
         entered: Arc::new(Notify::new()),
         release: Arc::new(Notify::new()),
@@ -2453,6 +2484,7 @@ async fn w34_thread_replay_core_cancel_08_stop_during_guest_research_marks_ineli
 async fn w34_thread_replay_core_cancel_09_stop_during_guest_answer_cancels_promptly() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.95}), "ok");
     let host = ReplayHost::new();
     let gate = AnswerGate::new();
     *host.block_answer.lock().unwrap() = Some(gate.clone());
@@ -2504,6 +2536,7 @@ async fn w34_thread_replay_core_cancel_09_stop_during_guest_answer_cancels_promp
 async fn w34_thread_replay_core_cancel_10_stop_during_research_commits_single_stopped_receipt() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let fr = FakeResearch::new(vec![Step::Text("一半"), Step::Gate]);
     k.core.set_researcher(fr.clone());
     let mid = k.core.say(WS, "为什么卡？", &[]).unwrap();
@@ -2675,6 +2708,7 @@ async fn w34_thread_replay_core_stream_01_answer_error_after_partial_draft_expli
 async fn w34_thread_replay_core_stream_02_research_failed_with_partial_text_marks_error() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let r = Arc::new(ScriptedResearcher {
         entered: Arc::new(Notify::new()),
         release: Arc::new(Notify::new()),
@@ -2713,6 +2747,7 @@ async fn w34_thread_replay_core_stream_02_research_failed_with_partial_text_mark
 async fn w34_thread_replay_core_stream_03_research_failed_empty_text_explicit_error() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let r = Arc::new(ScriptedResearcher {
         entered: Arc::new(Notify::new()),
         release: Arc::new(Notify::new()),
@@ -2749,6 +2784,7 @@ async fn w34_thread_replay_core_stream_03_research_failed_empty_text_explicit_er
 async fn w34_thread_replay_core_stream_04_research_budget_exhausted_partial_and_offer() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let r = ScriptedResearcher::new(RunEnd::Budget, "读了一部分");
     k.core.set_researcher(r.clone());
     let mid = k.core.say(WS, "为什么超预算？", &[]).unwrap();
@@ -2773,6 +2809,7 @@ async fn w34_thread_replay_core_stream_04_research_budget_exhausted_partial_and_
 async fn w34_thread_replay_core_stream_05_research_violated_tool_check_explicit_stop() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let r = ScriptedResearcher::new(RunEnd::Violated, "");
     k.core.set_researcher(r.clone());
     let mid = k.core.say(WS, "为什么工具被拦？", &[]).unwrap();
@@ -3036,6 +3073,7 @@ async fn w34_thread_replay_core_restart_05_crash_during_queued_main_run_single_r
     let mut report = Report::default();
     let main_conv = serde_json::to_string(&Conv::main()).unwrap();
     let k = replay_kit(false);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let fr = FakeResearch::new(vec![Step::Text("正常补答")]);
     let mid = k
         .db()
@@ -3146,6 +3184,7 @@ async fn w34_thread_replay_core_restart_06_crash_after_reply_receipt_before_run_
 async fn w34_thread_replay_core_restart_07_committed_done_double_restart_zero_recompute() {
     let mut report = Report::default();
     let k = replay_kit(false);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let user = k
         .db()
         .store()
@@ -3354,6 +3393,7 @@ async fn w34_thread_replay_core_restart_11_mismatched_core_queue_mid_fails_close
 async fn w34_thread_replay_core_restart_12_restart_preserves_attention_read_watermark() {
     let mut report = Report::default();
     let k = replay_kit(false);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let user = k
         .db()
         .store()
@@ -3405,6 +3445,7 @@ async fn w34_thread_replay_core_restart_12_restart_preserves_attention_read_wate
 async fn w34_thread_replay_core_restart_13_duplicate_resumed_reply_adds_zero_extra_unread() {
     let mut report = Report::default();
     let k = replay_kit(false);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let user = k
         .db()
         .store()
@@ -3451,9 +3492,32 @@ async fn w34_thread_replay_core_restart_14_boot_postback_no_unsolicited_message(
             ws: WS.into(),
             goal: "问题事项".into(),
             title: "问题".into(),
-            source: Some(("对话".into(), "chat".into())),
+            bot: None,
+            team: None,
+            node: None,
+            node_tags: Vec::new(),
+            required_specialties: Vec::new(),
+            excluded_bots: Vec::new(),
+            project: None,
+            branch: None,
+            source: Some(("对话".into(), steve_types::ItemSourceKind::Chat)),
+            parent: None,
+            tag_ids: Vec::new(),
+            deps: Vec::new(),
             propose: true,
-            ..Default::default()
+            proposal_prompt: None,
+            proposal_draft: None,
+            accept_auto: false,
+            opening: None,
+            files: Vec::new(),
+            actor: None,
+            requester: None,
+            placement_reason: None,
+            placement_why: None,
+            title_fallback: false,
+            origin: crate::CoreItemOrigin::Requested(steve_types::RequestedBy::Member {
+                id: "me".into(),
+            }),
         })
         .unwrap()
         .id;
@@ -3530,6 +3594,7 @@ async fn w34_thread_replay_core_spaces_01_guest_space_not_blocked_by_main_slow_r
 async fn w34_thread_replay_core_spaces_02_two_guest_spaces_run_concurrently() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.95}), "ok");
     let host = ReplayHost::new();
     let gate = AnswerGate::new();
     *host.block_answer.lock().unwrap() = Some(gate.clone());
@@ -3654,6 +3719,7 @@ async fn w34_thread_replay_core_spaces_05_same_space_ahead_does_not_overtake_hea
 async fn w34_thread_replay_core_spaces_06_main_busy_does_not_block_guest_space() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let fr = FakeResearch::new(vec![Step::Text("ok"), Step::Gate]);
     k.core.set_researcher(fr.clone());
     let host = ReplayHost::new();
@@ -3906,6 +3972,7 @@ async fn w34_thread_replay_core_routing_02_explicit_item_target_zero_router_call
             SayTo {
                 item: Some(item.clone()),
                 reply_to: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3943,6 +4010,7 @@ async fn w34_thread_replay_core_routing_03_explicit_item_progress_direct_readbac
             SayTo {
                 item: Some(item),
                 reply_to: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3982,6 +4050,7 @@ async fn w34_thread_replay_core_routing_04_reply_to_item_message_zero_router_cal
             SayTo {
                 item: None,
                 reply_to: Some(announce),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4002,21 +4071,25 @@ async fn w34_thread_replay_core_routing_04_reply_to_item_message_zero_router_cal
     report.finish(1);
 }
 
-// 05: Plain question -> 0 router calls, 1 single generation
+// 05: Plain question routes through router without text regex shortcut, 1 single generation
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w34_thread_replay_core_routing_05_plain_question_zero_router_single_generation() {
+async fn w34_thread_replay_core_routing_05_plain_question_routed_single_generation() {
     let mut report = Report::default();
     let k = replay_kit(true);
     let fr = FakeResearch::new(vec![Step::Text("按时间加权。")]);
     k.core.set_researcher(fr.clone());
-    set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.9}), "直接回答");
+    set_scripted_gateway(
+        &k,
+        json!({"kind": "research", "confidence": 0.9}),
+        "直接回答",
+    );
     let mid = k.core.say(WS, "检索是怎么打分的？", &[]).unwrap();
     let replies = settle_replies(&k, WS, MAIN, &mid, 1).await;
     wait_idle_main(&k, WS).await;
     report.case(
-        "core.routing.05_plain_question_zero_router_single_generation",
+        "core.routing.05_plain_question_routed_single_generation",
         &[
-            ("explicit_route_zero_router_calls", router_calls(&k) == 0),
+            ("plain_question_routed_once", router_calls(&k) == 1),
             (
                 "obvious_answer_single_generation",
                 fr.seen.lock().unwrap().len() == 1 && answer_calls(&k) == 0,
@@ -4028,11 +4101,12 @@ async fn w34_thread_replay_core_routing_05_plain_question_zero_router_single_gen
     report.finish(1);
 }
 
-// 06: Guest short plain question -> 0 router calls, 1 single generation
+// 06: Guest short plain question routes through router without text regex shortcut, 1 single generation
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w34_thread_replay_core_routing_06_guest_short_plain_question_zero_router_single_gen() {
+async fn w34_thread_replay_core_routing_06_guest_short_plain_question_routed_single_gen() {
     let mut report = Report::default();
     let k = replay_kit(true);
+    set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.9}), "ok");
     let host = ReplayHost::new();
     k.core.set_conv_host(host.clone());
     let conv = Conv {
@@ -4049,9 +4123,9 @@ async fn w34_thread_replay_core_routing_06_guest_short_plain_question_zero_route
         .unwrap();
     let replies = settle_replies(&k, WS, "chan:sp_pq", &mid, 1).await;
     report.case(
-        "core.routing.06_guest_short_plain_question_zero_router_single_gen",
+        "core.routing.06_guest_short_plain_question_routed_single_gen",
         &[
-            ("explicit_route_zero_router_calls", router_calls(&k) == 0),
+            ("plain_question_routed_once", router_calls(&k) == 1),
             (
                 "obvious_answer_single_generation",
                 host.answered.lock().unwrap().len() == 1,
@@ -4097,9 +4171,9 @@ async fn w34_thread_replay_core_routing_07_explicit_at_bot_zero_router_calls() {
     report.finish(1);
 }
 
-// 08: Explicit item creation phrase ("帮我建个事项：...") must make 0 router model calls!
+// 08: Explicit item creation phrase ("帮我建个事项：...") routes through model -> 1 item
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w34_thread_replay_core_routing_08_explicit_item_phrase_zero_router_calls() {
+async fn w34_thread_replay_core_routing_08_explicit_item_phrase_routed_single_item() {
     let mut report = Report::default();
     let k = replay_kit(true);
     set_scripted_gateway(
@@ -4115,9 +4189,9 @@ async fn w34_thread_replay_core_routing_08_explicit_item_phrase_zero_router_call
     wait_idle_main(&k, WS).await;
     let items = k.db().items(WS).unwrap();
     report.case(
-        "core.routing.08_explicit_item_phrase_zero_router_calls",
+        "core.routing.08_explicit_item_phrase_routed_single_item",
         &[
-            ("explicit_route_zero_router_calls", router_calls(&k) == 0),
+            ("explicit_item_phrase_routed_once", router_calls(&k) == 1),
             ("le1_dispatch_per_intent", items.len() == 1),
             ("le1_final_reply_per_intent", replies.len() == 1),
         ],

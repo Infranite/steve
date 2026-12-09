@@ -51,6 +51,25 @@ use steve_types::{
     ThreadSubtaskStatus, WorkLiveEvent, WorkspaceId,
 };
 
+fn test_new_item(title: &str, goal: &str, phase: Option<ItemPhase>) -> NewItem {
+    NewItem {
+        title: title.to_owned(),
+        goal: goal.to_owned(),
+        bot_id: String::new(),
+        project_id: None,
+        kind: None,
+        phase,
+        source: None,
+        parent: None,
+        tags: Vec::new(),
+        requested_by: None,
+        title_fallback: false,
+        origin: steve_types::ItemOrigin::Requested {
+            by: steve_types::RequestedBy::Member { id: "me".into() },
+        },
+    }
+}
+
 fn seed_store_with_space(
     now_ms: i64,
     trigger_external_id: &str,
@@ -100,7 +119,7 @@ fn seed_store_with_space(
                     membership_verified_conn: Some(&conn_id),
                     has_external: false,
                     disclosure: "private",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("example"),
                     now: now_ms,
                 },
@@ -129,6 +148,7 @@ fn seed_store_with_space(
                     bot_member_count: Some(1),
                     verified_conn: Some(&conn_id),
                 },
+                steve_types::SpaceEventKind::Data,
                 now_ms,
             )?;
             let empty = serde_json::json!([]);
@@ -1131,13 +1151,7 @@ async fn durable_proactive_outbox_enforces_binding_lock_rate_limit_retries_and_i
     // Seed an item + active Bot live_turn binding.
     let item = store
         .items()
-        .create(
-            &ws,
-            &NewItem {
-                title: "Fix release pipeline".to_owned(),
-                ..NewItem::default()
-            },
-        )
+        .create(&ws, &test_new_item("Fix release pipeline", "", None))
         .unwrap()
         .expect("create item");
     let item_id = item.id.clone();
@@ -1243,6 +1257,7 @@ async fn durable_proactive_outbox_enforces_binding_lock_rate_limit_retries_and_i
             requested_by: "steve".to_owned(),
             source: None,
             wait: None,
+            card: None,
         })
         .unwrap();
     store
@@ -1416,12 +1431,11 @@ async fn r2_s6_origin_mismatch_isolation_and_reconnect_orphan_recovery() {
         .items()
         .create(
             &ws,
-            &NewItem {
-                title: "Orphan Recovery Item".into(),
-                goal: "Verify reconnect closes orphaned card".into(),
-                phase: Some(ItemPhase::Active),
-                ..NewItem::default()
-            },
+            &test_new_item(
+                "Orphan Recovery Item",
+                "Verify reconnect closes orphaned card",
+                Some(ItemPhase::Active),
+            ),
         )
         .unwrap()
         .unwrap();
@@ -1552,12 +1566,7 @@ async fn cancelled_bot_item_closes_turn_without_leaking_owner_reason_or_outbox()
         .items()
         .create(
             &ws,
-            &NewItem {
-                title: "排查A".to_owned(),
-                goal: "排查A".to_owned(),
-                phase: Some(ItemPhase::Active),
-                ..NewItem::default()
-            },
+            &test_new_item("排查A", "排查A", Some(ItemPhase::Active)),
         )
         .unwrap()
         .unwrap();
@@ -1623,12 +1632,7 @@ async fn cancelled_bot_item_closes_turn_without_leaking_owner_reason_or_outbox()
         .items()
         .create(
             &ws,
-            &NewItem {
-                title: "排查B".to_owned(),
-                goal: "排查B".to_owned(),
-                phase: Some(ItemPhase::Active),
-                ..NewItem::default()
-            },
+            &test_new_item("排查B", "排查B", Some(ItemPhase::Active)),
         )
         .unwrap()
         .unwrap();
@@ -1763,7 +1767,7 @@ async fn proactive_outbox_deliver_one_omits_bot_requester_mention() {
                     membership_verified_conn: Some(&conn_id),
                     has_external: false,
                     disclosure: "internal",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("example"),
                     now,
                 },

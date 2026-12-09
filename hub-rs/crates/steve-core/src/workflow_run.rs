@@ -3237,13 +3237,25 @@ impl Tx<'_> {
             required_specialties: options.specialties.clone().unwrap_or_default(),
             excluded_bots,
             project: project_opt,
-            source: Some(("workflow".into(), "script".into())),
+            branch: None,
+            source: Some(("workflow".into(), steve_types::ItemSourceKind::Script)),
             parent: Some(parent_ref(&parent.id)),
             tag_ids,
+            deps: Vec::new(),
+            propose: false,
+            proposal_prompt: None,
+            proposal_draft: None,
+            accept_auto: false,
             opening: Some(opening),
+            files: Vec::new(),
             actor: Some("steve".into()),
             requester: parent_requester,
-            ..Default::default()
+            placement_reason: None,
+            placement_why: None,
+            title_fallback: false,
+            origin: crate::intake::CoreItemOrigin::Derived {
+                parent: run.parent_item_id.clone(),
+            },
         };
 
         let mut dispatch_rev = run.run_revision;
@@ -3518,6 +3530,18 @@ impl Tx<'_> {
             let source = DecisionSource::Revision {
                 revision: format!("{reason_code}:{}", run.run_revision),
             };
+            let card = steve_store::card_fallback::synthesize_card(
+                kind,
+                WF_RUN_SUBJECT,
+                &run.id,
+                Some(&run.parent_item_id),
+                parent_session.as_deref(),
+                "",
+                Some(&template),
+                &draft,
+                &option_strings,
+                false,
+            );
             let (dec, _) = DecisionRows(w).open_in(&NewDecision {
                 workspace_id: run.workspace_id.clone(),
                 kind: kind.into(),
@@ -3532,6 +3556,7 @@ impl Tx<'_> {
                 question_template: Some(template),
                 source: Some(source),
                 wait: None,
+                card: Some(card),
             })?;
             Ok((dec.id, run))
         })?;

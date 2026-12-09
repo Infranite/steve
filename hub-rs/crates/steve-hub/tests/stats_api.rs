@@ -21,9 +21,15 @@ struct Env {
     http: reqwest::Client,
     cookie: String,
     db: std::path::PathBuf,
+    projection: Option<Arc<steve_hub::projection::Projection>>,
 }
 
 impl Env {
+    async fn reconcile(&self) {
+        if let Some(projection) = &self.projection {
+            projection.reconcile().await.expect("reconcile projection");
+        }
+    }
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
         self.call_lang(method, path, body, None).await
     }
@@ -83,7 +89,16 @@ async fn live_accounting_is_the_same_on_session_item_and_summary_http_apis() {
                 title: "live accounting".into(),
                 goal: "g".into(),
                 bot_id: "steve".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -101,6 +116,7 @@ async fn live_accounting_is_the_same_on_session_item_and_summary_http_apis() {
             cwd: ".".into(),
             title: "stats".into(),
             token: "test".into(),
+            ..Default::default()
         })
         .unwrap()
         .id;
@@ -241,6 +257,7 @@ async fn start_with(extra: &[(&str, String)]) -> Env {
     for job in w.jobs {
         job.start(&st.jobs);
     }
+    let projection = st.projection.clone();
     let app = steve_hub::app::app(st, w.auth, w.mcp, w.module_routes, w.root_routes);
     tokio::spawn(async move {
         let _ = axum::serve(
@@ -273,6 +290,7 @@ async fn start_with(extra: &[(&str, String)]) -> Env {
         http,
         cookie,
         db: cfg.db_path(),
+        projection,
     }
 }
 
@@ -643,11 +661,21 @@ async fn stats_routes() {
     assert_eq!(v["custom"], json!(false));
     let (audits, versions) = fixtures::price_history(&e.db).unwrap();
     assert_eq!((audits, versions), (2, vec![1, 2]));
-    // Legacy PUT /api/stats/tz is removed; stats day cuts follow the workspace owner's timezone.
+    // Legacy PUT /api/stats/tz is removed; stats day cuts follow workspace `stats.timezone`.
     let (s, _) = e
         .call("PUT", "/api/stats/tz", Some(json!({"tz": "Asia/Shanghai"})))
         .await;
     assert_eq!(s, 404);
+    let hub_tz = steve_runtime::tz::Zone::system().name().to_string();
+    let (s, initial_prices) = e.call("GET", "/api/stats/prices", None).await;
+    assert_eq!(s, 200, "{initial_prices}");
+    assert_eq!(initial_prices["tz"], hub_tz);
+    assert_eq!(initial_prices["tz_explicit"], json!(null));
+    assert_eq!(initial_prices["tz_source"], "hub");
+    assert_eq!(initial_prices["can_edit_tz"], true);
+    assert!(initial_prices.get("tz_follows_me").is_none());
+
+    // Owner changing personal /api/me/timezone must NOT alter workspace stats timezone.
     let (s, _) = e
         .call(
             "PUT",
@@ -666,11 +694,14 @@ async fn stats_routes() {
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["effective"], "Asia/Shanghai");
     assert_eq!(v["source"], "user");
-    let (_, prices_after) = e.call("GET", "/api/stats/prices", None).await;
-    assert_eq!(prices_after["tz"], "Asia/Shanghai");
-    assert_eq!(prices_after["tz_follows_me"], true);
+    let (_, prices_after_me_tz) = e.call("GET", "/api/stats/prices", None).await;
+    assert_eq!(prices_after_me_tz["tz"], hub_tz);
+    assert_eq!(prices_after_me_tz["tz_explicit"], json!(null));
+    assert_eq!(prices_after_me_tz["tz_source"], "hub");
+    assert_eq!(prices_after_me_tz["can_edit_tz"], true);
+    assert!(prices_after_me_tz.get("tz_follows_me").is_none());
 
-    // Non-owner member sees the workspace owner's tz, with `tz_follows_me: false`.
+    // Non-owner member sees workspace stats timezone with `can_edit_tz: false` and cannot edit it.
     let member_token = "tok_stats_non_owner";
     let store_ro = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
     steve_store::testkit::hub::api::seed_member_session(
@@ -691,8 +722,19 @@ async fn stats_routes() {
         .expect("member prices");
     assert_eq!(member_resp.status().as_u16(), 200);
     let member_prices: Value = member_resp.json().await.expect("member prices json");
-    assert_eq!(member_prices["tz"], "Asia/Shanghai");
-    assert_eq!(member_prices["tz_follows_me"], false);
+    assert_eq!(member_prices["tz"], hub_tz);
+    assert_eq!(member_prices["can_edit_tz"], false);
+    assert!(member_prices.get("tz_follows_me").is_none());
+
+    let member_tz_put = e
+        .http
+        .put(format!("{}/api/stats/timezone", e.base))
+        .header("cookie", format!("steve_session={member_token}"))
+        .json(&json!({"timezone": "Europe/Berlin"}))
+        .send()
+        .await
+        .expect("member stats timezone put");
+    assert_eq!(member_tz_put.status().as_u16(), 403);
 
     let (s, _) = e.call("POST", "/api/stats/rebuild", None).await;
     assert_eq!(s, 202);
@@ -1112,4 +1154,437 @@ async fn custom_price_table_notes_store_codes_and_project_by_request_language() 
     assert_eq!(s, 200, "{zh_custom}");
     assert_eq!(zh_custom["prices"][0]["note"], zh_official_note);
     assert_eq!(zh_custom["prices"][1]["note"], zh_combined);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_timezone_permissions_recut_and_new_workspace_inheritance() {
+    let e = start().await;
+    let hub_tz = steve_runtime::tz::Zone::system().name().to_string();
+
+    // Seed usage at 2026-11-01T20:00:00Z (`1_793_563_200_000`), which is 2026-11-01 in UTC
+    // and 2026-11-02 in Asia/Shanghai.
+    fixtures::seed_usage_summary(&e.db, "2026-11-01", 1_793_563_200_000).unwrap();
+
+    // Invalid timezone names are rejected cleanly with 400.
+    for bad in ["Mars/Base", "system", "+08:00", ""] {
+        let (s, v) = e
+            .call(
+                "PUT",
+                "/api/stats/timezone",
+                Some(json!({ "timezone": bad })),
+            )
+            .await;
+        assert_eq!(s, 400, "invalid timezone {bad:?} must fail: {v}");
+    }
+
+    // Owner sets workspace stats timezone to UTC and waits for rebuild completion.
+    let (s, v) = e
+        .call(
+            "PUT",
+            "/api/stats/timezone",
+            Some(json!({ "timezone": "UTC" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["explicit"], "UTC");
+    assert_eq!(v["effective"], "UTC");
+    assert_eq!(v["source"], "workspace");
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+    for _ in 0..100 {
+        let pending = store
+            .read(|r| steve_store::statistics::StatRebuilds(r).is_pending(steve_store::WS))
+            .unwrap();
+        if !pending {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_, nov1_utc) = e
+        .call(
+            "GET",
+            "/api/stats/summary?range=custom&from=2026-11-01&to=2026-11-01",
+            None,
+        )
+        .await;
+    assert_eq!(nov1_utc["usage"]["total"], json!(4_000_110), "{nov1_utc}");
+
+    // Owner changing personal /api/me/timezone must NOT trigger stats rebuild or alter stats tz.
+    let (s, me_tz) = e
+        .call(
+            "PUT",
+            "/api/me/timezone",
+            Some(json!({ "timezone": "Asia/Shanghai" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{me_tz}");
+    let (_, ws_tz) = e.call("GET", "/api/stats/timezone", None).await;
+    assert_eq!(ws_tz["explicit"], "UTC");
+    assert_eq!(ws_tz["effective"], "UTC");
+    assert_eq!(ws_tz["source"], "workspace");
+    assert!(
+        !store
+            .read(|r| steve_store::statistics::StatRebuilds(r).is_pending(steve_store::WS))
+            .unwrap()
+    );
+    let (_, nov1_still_utc) = e
+        .call(
+            "GET",
+            "/api/stats/summary?range=custom&from=2026-11-01&to=2026-11-01",
+            None,
+        )
+        .await;
+    assert_eq!(
+        nov1_still_utc["usage"]["total"],
+        json!(4_000_110),
+        "{nov1_still_utc}"
+    );
+
+    // Non-owner member cannot change workspace stats timezone (403, no pending rebuild).
+    let member_token = "tok_stats_tz_member";
+    steve_store::testkit::hub::api::seed_member_session(
+        &store,
+        "sub_stats_tz_member",
+        "Member",
+        &[steve_store::WS],
+        member_token,
+    )
+    .unwrap();
+    let member_put = e
+        .http
+        .put(format!("{}/api/stats/timezone", e.base))
+        .header("cookie", format!("steve_session={member_token}"))
+        .json(&json!({ "timezone": "Asia/Shanghai" }))
+        .send()
+        .await
+        .expect("member stats timezone put");
+    assert_eq!(member_put.status().as_u16(), 403);
+    assert!(
+        !store
+            .read(|r| steve_store::statistics::StatRebuilds(r).is_pending(steve_store::WS))
+            .unwrap()
+    );
+    let (_, ws_tz_after_denied) = e.call("GET", "/api/stats/timezone", None).await;
+    assert_eq!(ws_tz_after_denied["explicit"], "UTC");
+
+    // Workspace owner updates workspace stats timezone to Asia/Shanghai -> rebuild recuts 20:00Z into 2026-11-02.
+    let (s, shanghai) = e
+        .call(
+            "PUT",
+            "/api/stats/timezone",
+            Some(json!({ "timezone": "Asia/Shanghai" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{shanghai}");
+    assert_eq!(shanghai["explicit"], "Asia/Shanghai");
+    assert_eq!(shanghai["effective"], "Asia/Shanghai");
+    assert_eq!(shanghai["source"], "workspace");
+    assert_eq!(shanghai["rebuilding"], true);
+    for _ in 0..100 {
+        let pending = store
+            .read(|r| steve_store::statistics::StatRebuilds(r).is_pending(steve_store::WS))
+            .unwrap();
+        if !pending {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !store
+            .read(|r| steve_store::statistics::StatRebuilds(r).is_pending(steve_store::WS))
+            .unwrap(),
+        "background rebuild must clear stat_rebuild_pending"
+    );
+    let (_, nov1_sh) = e
+        .call(
+            "GET",
+            "/api/stats/summary?range=custom&from=2026-11-01&to=2026-11-01",
+            None,
+        )
+        .await;
+    let (_, nov2_sh) = e
+        .call(
+            "GET",
+            "/api/stats/summary?range=custom&from=2026-11-02&to=2026-11-02",
+            None,
+        )
+        .await;
+    assert_eq!(nov1_sh["usage"]["total"], json!(0), "{nov1_sh}");
+    assert_eq!(nov2_sh["usage"]["total"], json!(4_000_110), "{nov2_sh}");
+    let (audits, versions) = fixtures::timezone_history(&e.db, steve_store::WS).unwrap();
+    assert_eq!((audits, versions), (2, vec![1, 2]));
+
+    // Resetting workspace stats timezone to null reverts to Hub machine timezone.
+    let (s, reset) = e
+        .call(
+            "PUT",
+            "/api/stats/timezone",
+            Some(json!({ "timezone": null })),
+        )
+        .await;
+    assert_eq!(s, 200, "{reset}");
+    assert_eq!(reset["explicit"], json!(null));
+    assert_eq!(reset["effective"], hub_tz);
+    assert_eq!(reset["source"], "hub");
+
+    // Creating a new workspace initializes stats.timezone from creator's personal timezone
+    // and remains independent of subsequent personal timezone changes.
+    let (s, _) = e
+        .call(
+            "PUT",
+            "/api/me/timezone",
+            Some(json!({ "timezone": "America/New_York" })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (s, created) = e
+        .call(
+            "POST",
+            "/api/workspaces",
+            Some(json!({ "name": "Timezone Inherit", "item_prefix": "TI" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{created}");
+    let new_ws = created["id"]
+        .as_str()
+        .expect("new workspace id")
+        .to_string();
+    let new_tz_resp = e
+        .http
+        .get(format!("{}/api/stats/timezone", e.base))
+        .header("cookie", &e.cookie)
+        .header("x-steve-ws", &new_ws)
+        .send()
+        .await
+        .expect("new workspace stats timezone");
+    assert_eq!(new_tz_resp.status().as_u16(), 200);
+    let new_tz: Value = new_tz_resp.json().await.unwrap();
+    assert_eq!(new_tz["explicit"], "America/New_York");
+    assert_eq!(new_tz["effective"], "America/New_York");
+    assert_eq!(new_tz["source"], "workspace");
+    assert_eq!(new_tz["can_edit"], true);
+
+    let (s, _) = e
+        .call(
+            "PUT",
+            "/api/me/timezone",
+            Some(json!({ "timezone": "Europe/London" })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let after_me_change: Value = e
+        .http
+        .get(format!("{}/api/stats/timezone", e.base))
+        .header("cookie", &e.cookie)
+        .header("x-steve-ws", &new_ws)
+        .send()
+        .await
+        .expect("new workspace stats timezone after owner change")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_me_change["explicit"], "America/New_York");
+    assert_eq!(after_me_change["effective"], "America/New_York");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prices_sync_requires_instance_admin() {
+    let mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (url, seen) = catalog_server(mode).await;
+    let e = start_with(&[("STEVE_PRICE_CATALOG_URL", url)]).await;
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+
+    let member_token = "tok_member_prices_sync";
+    steve_store::testkit::hub::api::seed_member_session(
+        &store,
+        "sub_member_prices_sync",
+        "MemberPricesSync",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let ws_owner_token = "tok_ws_owner_prices_sync";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &store,
+        "usr_ws_owner_prices_sync",
+        "sub_ws_owner_prices_sync",
+        "WsOwnerPricesSync",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+    drop(store);
+
+    let call_sync = |cookie: &str, lang: Option<&str>| {
+        let http = e.http.clone();
+        let endpoint = format!("{}/api/stats/prices/sync", e.base);
+        let cookie = cookie.to_string();
+        let lang = lang.map(str::to_string);
+        async move {
+            let mut req = http
+                .post(endpoint)
+                .header("cookie", cookie)
+                .json(&json!({}));
+            if let Some(l) = lang {
+                req = req.header("accept-language", l);
+            }
+            let r = req.send().await.expect("request");
+            let status = r.status().as_u16();
+            let text = r.text().await.unwrap_or_default();
+            (
+                status,
+                serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)),
+            )
+        }
+    };
+
+    for cookie in [&member_cookie, &ws_owner_cookie] {
+        let (s, body) = call_sync(cookie, None).await;
+        assert_eq!(
+            (s, body["error"].as_str()),
+            (403, Some("仅实例管理员可以手动同步价格表")),
+            "expected instance-admin 403 for prices/sync: {body}"
+        );
+    }
+    let (s, en_body) = call_sync(&member_cookie, Some("en")).await;
+    assert_eq!(
+        (s, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only the instance admin can sync the price catalog")
+        ),
+        "expected localized en 403 error: {en_body}"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+
+    let (s, body) = e
+        .call("POST", "/api/stats/prices/sync", Some(json!({})))
+        .await;
+    assert_eq!(
+        (s, &body["models"], &body["changed"]),
+        (200, &json!(2), &json!(2)),
+        "{body}"
+    );
+    assert!(!seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prices_put_requires_workspace_owner() {
+    let e = start().await;
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+
+    let member_token = "tok_member_prices_put";
+    steve_store::testkit::hub::api::seed_member_session(
+        &store,
+        "sub_member_prices_put",
+        "MemberPricesPut",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let admin_member_token = "tok_admin_member_prices_put";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &store,
+        "usr_admin_member_prices_put",
+        "sub_admin_member_prices_put",
+        "AdminMemberPricesPut",
+        "owner",
+        "default",
+        "member",
+        admin_member_token,
+    )
+    .unwrap();
+    let admin_member_cookie = format!("steve_session={admin_member_token}");
+
+    let ws_owner_token = "tok_ws_owner_prices_put";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &store,
+        "usr_ws_owner_prices_put",
+        "sub_ws_owner_prices_put",
+        "WsOwnerPricesPut",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+    drop(store);
+
+    let put_as = |cookie: &str, body: Value, lang: Option<&str>| {
+        let http = e.http.clone();
+        let endpoint = format!("{}/api/stats/prices", e.base);
+        let cookie = cookie.to_string();
+        let lang = lang.map(str::to_string);
+        async move {
+            let mut req = http.put(endpoint).header("cookie", cookie).json(&body);
+            if let Some(l) = lang {
+                req = req.header("accept-language", l);
+            }
+            let r = req.send().await.expect("request");
+            let status = r.status().as_u16();
+            let text = r.text().await.unwrap_or_default();
+            (
+                status,
+                serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)),
+            )
+        }
+    };
+
+    // 1. Plain member and non-ws-owner instance admin are refused before validation/write.
+    for payload in [
+        prices(8.0),
+        json!({"prices": [{"match": "a", "input": -1, "output": 1, "cache_read": 0, "cache_write": 0}]}),
+        json!({"prices": null}),
+    ] {
+        for cookie in [&member_cookie, &admin_member_cookie] {
+            let (s, body) = put_as(cookie, payload.clone(), None).await;
+            assert_eq!(
+                (s, body["error"].as_str()),
+                (403, Some("只有工作空间主人可以修改自定义价格表")),
+                "expected 403 for {payload}: {body}"
+            );
+        }
+    }
+    let (s, en_body) = put_as(&member_cookie, prices(8.0), Some("en")).await;
+    assert_eq!(
+        (s, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only this workspace's owner can update custom pricing")
+        ),
+        "expected en 403 error: {en_body}"
+    );
+    assert_eq!(fixtures::price_history(&e.db).unwrap().0, 0);
+
+    // 2. Workspace owner (even with users.role = member) can save custom prices.
+    let (s, saved) = put_as(&ws_owner_cookie, prices(8.0), None).await;
+    assert_eq!(s, 200, "workspace owner prices save: {saved}");
+    let (_, cur) = e.call("GET", "/api/stats/prices", None).await;
+    assert_eq!(cur["custom"], json!(true));
+    assert_eq!(cur["prices"][0]["input"], json!(8.0));
+
+    // 3. Non-ws-owners cannot overwrite or reset custom prices either.
+    for payload in [prices(2.0), json!({"prices": null})] {
+        for cookie in [&member_cookie, &admin_member_cookie] {
+            let (s, body) = put_as(cookie, payload.clone(), None).await;
+            assert_eq!(s, 403, "expected 403 on overwrite/reset {payload}: {body}");
+        }
+    }
+    let (_, still) = e.call("GET", "/api/stats/prices", None).await;
+    assert_eq!(still["custom"], json!(true));
+    assert_eq!(still["prices"][0]["input"], json!(8.0));
+
+    // 4. Workspace owner can reset back to defaults.
+    let (s, reset_out) = put_as(&ws_owner_cookie, json!({"prices": null}), None).await;
+    assert_eq!(s, 200, "workspace owner prices reset: {reset_out}");
+    let (_, after_reset) = e.call("GET", "/api/stats/prices", None).await;
+    assert_eq!(after_reset["custom"], json!(false));
+    assert_eq!(fixtures::price_history(&e.db).unwrap().0, 2);
 }

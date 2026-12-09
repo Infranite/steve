@@ -293,6 +293,16 @@ impl Workspaces {
         self.local.as_ref().map(|l| l.node.node())
     }
 
+    /// Underlying store handle for workspace-scoped services.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Remote Node fleet handle, when enabled.
+    pub fn fleet(&self) -> Option<&Arc<NodeFleet>> {
+        self.fleet.as_ref()
+    }
+
     /// The local Node's roots as the Hub configures them now (what [`Workspaces::refresh_roots`]
     /// gives it). [`PlacementError::LocalOff`] without a local Node.
     pub fn local_roots(&self) -> Result<Vec<HostRoot>, PlacementError> {
@@ -498,13 +508,20 @@ fn hub_dir(path: &str) -> Option<At> {
     }))
 }
 
-/// A directory on a remote device, as `<root id>/<rel>` (its owner names its roots; an absolute
-/// path means nothing there).
+/// A directory on a remote device: either a registered absolute directory path (resolved via
+/// deterministic [`host_root_id`]) or a `<root id>/<rel>` reference.
 fn remote_dir(path: &str) -> Option<At> {
-    if path.starts_with('/') {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
         return None;
     }
-    let (root, rel) = path.split_once('/').unwrap_or((path, ""));
+    if trimmed.starts_with('/') {
+        return Some(At::Root(RootPath {
+            root: host_root_id(trimmed)?,
+            rel: RelPath::new("").ok()?,
+        }));
+    }
+    let (root, rel) = trimmed.split_once('/').unwrap_or((trimmed, ""));
     Some(At::Root(RootPath {
         root: RootId::new(root).ok()?,
         rel: RelPath::new(rel).ok()?,
@@ -561,7 +578,13 @@ fn item_in(c: &mut impl Read, id: &str) -> Result<Found, StoreError> {
         return Ok(Found::Nowhere);
     }
     if let Some(cwd) = item.cwd.filter(|p| !p.is_empty()) {
-        return Ok(dir_on(HUB_DEVICE.into(), &cwd));
+        let local_project_dir = match item.project.as_deref() {
+            None => true,
+            Some(pid) => steve_store::projects::active_local_directory_path(c, pid)?.is_some(),
+        };
+        if local_project_dir {
+            return Ok(dir_on(HUB_DEVICE.into(), &cwd));
+        }
     }
     match item.project {
         Some(p) => project_in(c, &p),

@@ -117,7 +117,11 @@ async fn draft_skipped(
 pub struct CoreThread(pub steve_core::Core);
 
 impl steve_channels::conversations::Thread for CoreThread {
-    fn say(&self, ws: &str, turn: steve_channels::conversations::Turn) -> Result<String, String> {
+    fn say(
+        &self,
+        ws: &str,
+        turn: steve_channels::conversations::Turn,
+    ) -> Result<steve_channels::conversations::SayReceipt, String> {
         let conv = steve_core::thread::Conv {
             space: turn.space,
             research: turn.research,
@@ -126,9 +130,22 @@ impl steve_channels::conversations::Thread for CoreThread {
             start: turn.start,
             hands_on: turn.hands_on,
         };
-        self.0
-            .say_in_as(ws, conv, &turn.text, &turn.meta, turn.user.as_deref())
-            .map_err(|e| e.to_string())
+        let receipt = self
+            .0
+            .say_in_as(
+                ws,
+                conv,
+                &turn.text,
+                &turn.meta,
+                turn.user.as_deref(),
+                turn.dedup_in_flight,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(steve_channels::conversations::SayReceipt {
+            message_id: receipt.message_id,
+            duplicate: receipt.duplicate,
+            in_flight_duplicate: receipt.in_flight_duplicate,
+        })
     }
 
     fn stop_space(&self, ws: &str, space: &str) -> Result<bool, String> {
@@ -247,6 +264,67 @@ impl steve_core::thread::ConvHost for ChanConvHost {
             .upgrade()
             .map(|ch| ch.conv_research_context(ws, space, origin))
             .unwrap_or_default()
+    }
+
+    fn space_only_research(&self, ws: &str, _space: &str, origin: &str) -> bool {
+        self.0
+            .upgrade()
+            .and_then(|ch| ch.conv_is_space_only_research(ws, origin).ok())
+            .unwrap_or(true)
+    }
+
+    fn skip_workspace_context(&self, ws: &str, _space: &str, origin: &str) -> bool {
+        self.0
+            .upgrade()
+            .and_then(|ch| ch.conv_skip_workspace_context(ws, origin).ok())
+            .unwrap_or(true)
+    }
+
+    fn command_tool_steps(
+        &self,
+        ws: &str,
+        _space: &str,
+        origin: &str,
+        run_id: &str,
+    ) -> Vec<steve_core::thread::GuestStep> {
+        let Some(ch) = self.0.upgrade() else {
+            return Vec::new();
+        };
+        let Ok(audit) = ch.conv_command_tool_audit(ws, origin, run_id) else {
+            return Vec::new();
+        };
+        audit
+            .into_iter()
+            .filter(|entry| {
+                entry.via_registry || matches!(entry.boundary.as_str(), "external" | "unknown")
+            })
+            .map(|entry| {
+                let kind = if entry.source == "search" {
+                    steve_core::thread::GuestStepKind::Search
+                } else {
+                    steve_core::thread::GuestStepKind::Read
+                };
+                let brief = format!(
+                    "boundary={} source={} outcome={}",
+                    entry.boundary, entry.source, entry.outcome
+                );
+                steve_core::thread::GuestStep {
+                    name: entry.tool.clone(),
+                    kind,
+                    brief: brief.clone(),
+                    description: brief,
+                    ok: entry.outcome == "ok",
+                    error: None,
+                    ms: entry.ms.max(0),
+                    result: Some(steve_core::thread::GuestStepResult::CommandTool {
+                        tool: entry.tool,
+                        source: entry.source,
+                        boundary: entry.boundary,
+                        outcome: entry.outcome,
+                    }),
+                }
+            })
+            .collect()
     }
 
     async fn research_answer(

@@ -12,7 +12,7 @@ const NOW = new Date(2026, 10, 18, 10, 0)
 const at = (d, h = 0, m = 0) => new Date(2026, 10, d, h, m).getTime()
 const ws = { id: "ws_1", name: "Sample space", description: "", item_prefix: "ST", sort: 0, created: 0 }
 const itemState = (status) => status === "done" ? { kind: "closed", outcome: "finished", by: "owner" } : status === "prop" ? { kind: "ready" } : { kind: "active" }
-const itemView = (no, title, status) => ({ id: "ST-" + no, ws: "ws_1", no, title, state: itemState(status), cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], priority: "medium", star: false, archived: false, design_gate: false, source: "", created: 0, updated: 0, goals: 1, tags: [], deps: [], plan_done: 0, plan_total: 0, op_blockers: [], detail_stamp: 0, active_operations: 0, has_branch: false })
+const itemView = (no, title, status) => ({ id: "ST-" + no, ws: "ws_1", no, title, state: itemState(status), cycle: 1, revision: 1, delivery_revision: 0, delivery: [], waits: [], priority: "medium", star: false, archived: false, design_gate: false, source: "chat", created: 0, updated: 0, goals: 1, tags: [], deps: [], plan_done: 0, plan_total: 0, op_blockers: [], detail_stamp: 0, active_operations: 0, has_branch: false })
 const item = (no, title, status) => ({ id: "ST-" + no, workspace_id: "ws_1", no, title, status, stage: "", bot_id: null, project_id: null, cwd: null, branch: null, plan: [], now: "", accept_mode: null, priority: "medium", archived: false, star: false, due: null, snooze: null, source: ["", ""], parent: null, created: 0, updated: 0, goal: title, goals: 1, tags: [], deps: [], sessionIds: [], open: [], queued: 0, live: false })
 const itemViews = [itemView(402, "Coordinator skeleton", "done"), itemView(427, "Node heartbeat and reconnect", "run"), itemView(433, "Sort the November receipts", "run"), itemView(440, "Load test for 100 Nodes", "prop")]
 const state = { version: "fixture", web_version: "fixture", owner: false, workspace: ws, workspaces: [ws], items: [item(402, "Coordinator skeleton", "done"), item(427, "Node heartbeat and reconnect", "run"), item(433, "Sort the November receipts", "run"), item(440, "Load test for 100 Nodes", "prop")], decisions: [], recent: [], bots: [], allBots: [], projects: [], tags: [], tagUses: {}, thread: [], settings: { theme: "light" }, sessions: [], devices: [], runtimes: [], notifications: [], notifySeen: 0 }
@@ -117,7 +117,7 @@ try {
     await page.locator('[data-todo-group="overdue"]').waitFor()
     assert.deepEqual(await page.locator("[data-todo-group]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-todo-group"))), ["overdue", "today", "week", "none", "handed"])
     if (width === 1440) {
-      assert.deepEqual(await page.locator('[data-sidebar-nav] [data-sidebar="group"]').first().locator("[data-nav]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-nav"))), ["chat", "inbox", "items", "projects"])
+      assert.deepEqual(await page.locator('[data-sidebar-nav] [data-sidebar="group"]').first().locator("[data-nav]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-nav"))), ["chat", "inbox", "items", "calendar", "todos"])
       assert.equal(await page.locator('[data-nav-count="todos"]').innerText(), "3", "overdue and due today, in gray")
       assert.equal(await page.locator('[data-nav="todos"]').getAttribute("aria-current"), "page")
     } else {
@@ -208,7 +208,7 @@ try {
     await page.getByText("No calendar connected yet").waitFor()
     assert.equal(await page.locator("[data-calendar-connect]").innerText(), "Connect a calendar")
     await page.locator("[data-calendar-connect]").click()
-    await page.waitForURL(/#\/integrations\/ics$/)
+    await page.waitForFunction(() => location.hash === "#/settings/connections/ics")
     await page.close()
   }
   assert.deepEqual(errors, [])

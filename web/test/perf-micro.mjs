@@ -55,7 +55,10 @@ const r2 = (n) => Math.round(n * 100) / 100
 
 // 1. Transcript incremental append benchmark (2,000 events in 500 frames of 4 events)
 function benchTranscript() {
+  const std = loadTs("web/src/data/steve-tool-display.ts")
   const tm = loadTs("web/src/data/transcript-model.ts", {
+    "./steve-tool-display": std,
+    "./steve-tool-display.ts": std,
     "../i18n": { __esModule: true, default: { language: "en", getResource: () => undefined, t: (k) => k }, t: (k) => k },
   })
   const baseTs = 1700000000000

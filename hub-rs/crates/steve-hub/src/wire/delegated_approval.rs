@@ -249,6 +249,37 @@ impl DelegatedApprovalWorker {
             return ok.is_none();
         }
 
+        if category == DelegatedApprovalCategory::Acceptance
+            && let Some(item_id) = d.item_id.as_deref()
+        {
+            let guard_res = self.core.branch_delivery_guard_async(item_id).await;
+            let blocked_reason: Option<String> = match guard_res {
+                Ok(g) => g.blocked_reason(),
+                Err(e) => Some(format!("branch push/PR verification errored ({e})")),
+            };
+            if let Some(reason) = blocked_reason {
+                let record = DelegatedApprovalRecord {
+                    decision_id: d.id.clone(),
+                    item_id: d.item_id.clone(),
+                    category,
+                    outcome: DelegatedApprovalOutcome::BlockedRedLine,
+                    choice: None,
+                    confidence_pct: None,
+                    reason,
+                    rule_code: Some("unpushed_branch_without_pr".to_owned()),
+                    model: None,
+                    created_at: now,
+                };
+                let ok = self
+                    .record_guarded_attempt(ws, category, None, &record)
+                    .await;
+                if ok == Some(true) {
+                    record_eval_metric(category, DelegatedApprovalOutcome::BlockedRedLine);
+                }
+                return ok.is_none();
+            }
+        }
+
         let prompt = build_prompt(category, &d, &prompt_ctx, policy.min_confidence_pct);
         let started = Instant::now();
         let call = async {
@@ -417,6 +448,27 @@ impl DelegatedApprovalWorker {
                     }
                     // Concurrent owner/runtime action or mid-flight policy disable moved/blocked
                     // settlement cleanly: skip without incrementing breaker errors.
+                    Err(CoreError::DelegatedRedLineBlocked { rule_code, reason }) => {
+                        let blocked = DelegatedApprovalRecord {
+                            decision_id: d.id.clone(),
+                            item_id: d.item_id.clone(),
+                            category,
+                            outcome: DelegatedApprovalOutcome::BlockedRedLine,
+                            choice: None,
+                            confidence_pct: None,
+                            reason,
+                            rule_code: Some(rule_code.to_owned()),
+                            model: record.model,
+                            created_at: now,
+                        };
+                        let ok = self
+                            .record_guarded_attempt(ws, category, None, &blocked)
+                            .await;
+                        if ok == Some(true) {
+                            record_eval_metric(category, DelegatedApprovalOutcome::BlockedRedLine);
+                        }
+                        ok.is_none()
+                    }
                     Err(CoreError::Status(409, _))
                     | Err(CoreError::Store(steve_store::StoreError::Conflict(_))) => false,
                     Err(CoreError::Store(steve_store::StoreError::Storage(s))) => {
@@ -689,6 +741,10 @@ mod tests {
         fn stop(&self, _turn: &Running) -> steve_core::Result<Stop> {
             Ok(Stop::NotRunning)
         }
+        fn stop_after_prompt(&self, _turn: &Running) -> steve_core::Result<Stop> {
+            // MockRuntime never executes live turns.
+            Ok(Stop::NotRunning)
+        }
         fn is_busy(&self, _session_id: &str) -> bool {
             false
         }
@@ -800,8 +856,18 @@ mod tests {
                 &NewItem {
                     title: "Delegated test item".into(),
                     goal: "Verify safe delegated settlement".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags: vec![tag],
-                    ..Default::default()
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()
@@ -853,6 +919,7 @@ mod tests {
                         revision: format!("test:{key}"),
                     }),
                     wait: None,
+                    card: None,
                 })?;
                 assert!(opened, "expected new card {key}");
                 Ok::<_, StoreError>(d)
@@ -880,6 +947,7 @@ mod tests {
                 cwd: ".".into(),
                 title: label.to_owned(),
                 token: format!("tok_{label}"),
+                ..Default::default()
             })
             .unwrap();
         store
@@ -923,6 +991,7 @@ mod tests {
                         execution: &json!("exec_1"),
                         spec: &json!({}),
                         digest: "d1",
+                        cancel_mode: None,
                     },
                     now,
                 )?;
@@ -1007,8 +1076,18 @@ mod tests {
                 &NewItem {
                     title: format!("Item {label}"),
                     goal: format!("Verify {label}"),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags: vec![tag],
-                    ..Default::default()
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()
@@ -1025,6 +1104,7 @@ mod tests {
                 cwd: ".".into(),
                 title: label.to_owned(),
                 token: format!("tok_{label}"),
+                ..Default::default()
             })
             .unwrap();
         (item.id, sess.id)
@@ -2297,5 +2377,640 @@ mod tests {
         )
         .await;
         assert_eq!(st, 403);
+    }
+
+    struct FakeUnpushedNodeGit {
+        branch: String,
+        head_sha: String,
+        unpushed_commits: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    #[async_trait]
+    impl steve_core::node_git::NodeGit for FakeUnpushedNodeGit {
+        fn on_node(&self, _item: &str) -> bool {
+            false
+        }
+
+        async fn facts(
+            &self,
+            _item: &str,
+            _q: steve_core::node_git::Ask,
+        ) -> steve_node_api::ApiResult<steve_node_api::GitFacts> {
+            Err(steve_node_api::Error::new(
+                steve_node_api::Code::Invalid,
+                "not on item",
+            ))
+        }
+
+        async fn project_facts(
+            &self,
+            _project_id: &str,
+            q: steve_core::node_git::Ask,
+        ) -> steve_node_api::ApiResult<steve_node_api::GitFacts> {
+            let unpushed = self
+                .unpushed_commits
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let reads = q
+                .reads
+                .into_iter()
+                .map(|r| steve_node_api::GitReadFact {
+                    read: r,
+                    observed: self.head_sha.clone(),
+                    answer: steve_node_api::GitAnswer::BranchUnpushed {
+                        branch_exists: true,
+                        head_sha: Some(self.head_sha.clone()),
+                        has_remotes: true,
+                        unpushed_commits: unpushed,
+                        landed_on_default: false,
+                        default_branch: Some("origin/main".into()),
+                        commits: vec![],
+                        files_changed: 2,
+                        insertions: 42,
+                        deletions: 3,
+                        changed_files: vec!["src/lib.rs".into()],
+                    },
+                })
+                .collect();
+            Ok(steve_node_api::GitFacts {
+                revision: steve_node_api::Revision::new("rev_fake_1").unwrap(),
+                head: self.head_sha.clone(),
+                branch: Some(self.branch.clone()),
+                dirty: false,
+                refs: vec![],
+                ranges: vec![],
+                reads,
+            })
+        }
+
+        async fn apply(
+            &self,
+            _item: &str,
+            _operation: &str,
+            _subject: &str,
+            _on: &steve_node_api::GitFacts,
+            _action: steve_node_api::GitAction,
+        ) -> steve_core::node_git::Applied {
+            steve_core::node_git::Applied::Failed(steve_node_api::Error::new(
+                steve_node_api::Code::Invalid,
+                "unused",
+            ))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_blocks_acceptance_red_line_when_branch_has_unpushed_commits_without_pr() {
+        let gw = MockGateway::new(|_| {
+            Ok(r#"{"action":"approve","choice":"pass","confidence_pct":98,"reason":"ok","requires_owner_action":false,"is_design_tradeoff":false,"has_external_side_effect":false,"answered_by_goal":true}"#.into())
+        });
+        let f = seed_worker(gw.clone());
+        let proj_path = f._dir.path().join("repo").to_string_lossy().into_owned();
+        let proj = f
+            .store
+            .projects()
+            .create(
+                "default",
+                &steve_store::NewProject {
+                    name: "SteveRepo".into(),
+                    description: String::new(),
+                    device_id: "hub".into(),
+                    path: proj_path,
+                    kind: "git".into(),
+                    worktree: true,
+                    default_bot: None,
+                    release: None,
+                    remote_url: None,
+                    default_branch: None,
+                    review_skill_id: None,
+                    pre_merge_checks: Vec::new(),
+                },
+            )
+            .unwrap();
+        f.core.set_node_git(Arc::new(FakeUnpushedNodeGit {
+            branch: "steve/st-redline".into(),
+            head_sha: "deadbeef1234567890".into(),
+            unpushed_commits: Arc::new(std::sync::atomic::AtomicU32::new(2)),
+        }));
+        let worker = DelegatedApprovalWorker::new(f.store.clone(), f.core.clone());
+
+        f.core
+            .store()
+            .settings_set(
+                "default",
+                json!({"accDefault": "manual"}).as_object().unwrap(),
+                "owner",
+            )
+            .unwrap();
+        let (item_id, sess_id) = create_item_with_session(&f.store, "acc_unpushed");
+        f.store
+            .items()
+            .patch(
+                &item_id,
+                &steve_store::ItemPatch {
+                    project_id: Some(Some(proj.id.clone())),
+                    branch: Some(Some("steve/st-redline".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let sess = f.store.sessions().get(&sess_id).unwrap().unwrap();
+        f.core
+            .tool_deliver(
+                &sess,
+                "Implemented locally",
+                &[],
+                &[steve_core::Check {
+                    name: "cargo test".into(),
+                    passed: true,
+                    operated: false,
+                    scope: None,
+                }],
+                &[],
+            )
+            .unwrap();
+        f.store
+            .sessions()
+            .patch(
+                &sess_id,
+                &steve_store::SessionPatch {
+                    status: Some("idle".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let d_acc = f
+            .store
+            .decisions()
+            .open("default")
+            .unwrap()
+            .into_iter()
+            .find(|d| d.item_id.as_deref() == Some(&item_id) && d.kind == "accept")
+            .expect("manual accept decision");
+
+        assert_eq!(worker.run_once().await, 1);
+        assert_eq!(
+            gw.call_count(),
+            0,
+            "red-line unpushed check must block before calling model"
+        );
+        let item = f.store.items().get(&item_id).unwrap().unwrap();
+        assert_ne!(item.phase.as_str(), "closed");
+
+        let d_after = f.store.decisions().get(&d_acc.id).unwrap().unwrap();
+        assert_eq!(d_after.status, DecisionStatus::Open);
+
+        let recent = f
+            .store
+            .read(|r| delegated_approval::recent(r, "default", 10))
+            .unwrap();
+        let row = recent
+            .iter()
+            .find(|r| r.decision_id == d_acc.id)
+            .expect("ledger row");
+        assert_eq!(row.outcome, DelegatedApprovalOutcome::BlockedRedLine);
+        assert_eq!(row.rule_code.as_deref(), Some("unpushed_branch_without_pr"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_blocks_delegated_settlement_on_toctou_unpushed_commit() {
+        let unpushed = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let unpushed_hook = unpushed.clone();
+        let gw = MockGateway::new(move |_| {
+            unpushed_hook.store(2, std::sync::atomic::Ordering::SeqCst);
+            Ok(r#"{"action":"approve","choice":"pass","confidence_pct":98,"reason":"ok","requires_owner_action":false,"is_design_tradeoff":false,"has_external_side_effect":false,"answered_by_goal":true}"#.into())
+        });
+        let f = seed_worker(gw.clone());
+        let proj_path = f._dir.path().join("repo").to_string_lossy().into_owned();
+        let proj = f
+            .store
+            .projects()
+            .create(
+                "default",
+                &steve_store::NewProject {
+                    name: "SteveRepo".into(),
+                    description: String::new(),
+                    device_id: "hub".into(),
+                    path: proj_path,
+                    kind: "git".into(),
+                    worktree: true,
+                    default_bot: None,
+                    release: None,
+                    remote_url: None,
+                    default_branch: None,
+                    review_skill_id: None,
+                    pre_merge_checks: Vec::new(),
+                },
+            )
+            .unwrap();
+        f.core.set_node_git(Arc::new(FakeUnpushedNodeGit {
+            branch: "steve/st-toctou".into(),
+            head_sha: "cafe1234567890".into(),
+            unpushed_commits: unpushed,
+        }));
+        let worker = DelegatedApprovalWorker::new(f.store.clone(), f.core.clone());
+
+        f.core
+            .store()
+            .settings_set(
+                "default",
+                json!({"accDefault": "manual"}).as_object().unwrap(),
+                "owner",
+            )
+            .unwrap();
+        let (item_id, sess_id) = create_item_with_session(&f.store, "acc_toctou");
+        f.store
+            .items()
+            .patch(
+                &item_id,
+                &steve_store::ItemPatch {
+                    project_id: Some(Some(proj.id.clone())),
+                    branch: Some(Some("steve/st-toctou".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let sess = f.store.sessions().get(&sess_id).unwrap().unwrap();
+        f.core
+            .tool_deliver(
+                &sess,
+                "Clean at precheck",
+                &[],
+                &[steve_core::Check {
+                    name: "cargo test".into(),
+                    passed: true,
+                    operated: false,
+                    scope: None,
+                }],
+                &[],
+            )
+            .unwrap();
+        f.store
+            .sessions()
+            .patch(
+                &sess_id,
+                &steve_store::SessionPatch {
+                    status: Some("idle".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let d_acc = f
+            .store
+            .decisions()
+            .open("default")
+            .unwrap()
+            .into_iter()
+            .find(|d| d.item_id.as_deref() == Some(&item_id) && d.kind == "accept")
+            .expect("manual accept decision");
+
+        assert_eq!(worker.run_once().await, 1);
+        assert_eq!(
+            gw.call_count(),
+            1,
+            "model is called because branch appeared pushed during precheck"
+        );
+        let item = f.store.items().get(&item_id).unwrap().unwrap();
+        assert_ne!(item.phase.as_str(), "closed");
+
+        let d_after = f.store.decisions().get(&d_acc.id).unwrap().unwrap();
+        assert_eq!(d_after.status, DecisionStatus::Open);
+
+        let (recent, breaker) = f
+            .store
+            .read(|r| {
+                Ok::<_, StoreError>((
+                    delegated_approval::recent(r, "default", 10)?,
+                    delegated_approval::breaker(r, "default")?,
+                ))
+            })
+            .unwrap();
+        let row = recent
+            .iter()
+            .find(|r| r.decision_id == d_acc.id)
+            .expect("ledger row");
+        assert_eq!(row.outcome, DelegatedApprovalOutcome::BlockedRedLine);
+        assert_eq!(row.rule_code.as_deref(), Some("unpushed_branch_without_pr"));
+        assert_eq!(
+            breaker.consecutive_errors, 0,
+            "settlement-time red-line rejection must not count as breaker error"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_permission_policy_preauthorizations_default_on_owner_editable_and_sensitive_still_asks()
+     {
+        use steve_core::approval::{Outcome, Request, resolve};
+        use steve_modules::vault::inject::RunOutput;
+        use steve_modules::vault::keystore::FileKeyStore;
+        use steve_modules::vault::r#use::{NodePlace, NodeUse, SecretUses, UseNodes, UseValues};
+        use steve_modules::vault::{SessionSink, UseCx, Vault, VaultResult};
+        use steve_node_api::{
+            Action, AttemptId, CallId, ExecutionRef, PermissionDecision, PermissionId,
+            PermissionRequest, SessionId, Timestamp, TurnId, permission_digest,
+        };
+        use steve_types::{ApprovalMode, PermissionPolicyView, RoutinePreauthorizations};
+        use zeroize::Zeroizing;
+
+        struct NoopSink;
+        #[async_trait::async_trait]
+        impl SessionSink for NoopSink {
+            async fn send(&self, _: &str, _: Option<&str>, _: Option<&str>, _: &str) {}
+        }
+
+        struct StubUseNodes;
+        #[async_trait::async_trait]
+        impl UseNodes for StubUseNodes {
+            async fn place(&self, _ws: &str, _session: &str) -> VaultResult<NodePlace> {
+                Ok(NodePlace {
+                    device: "dev_test".into(),
+                    files: true,
+                })
+            }
+            async fn run(&self, _u: NodeUse, _values: Arc<dyn UseValues>) -> RunOutput {
+                panic!("steve_secret_use must open an approval card instead of running directly")
+            }
+        }
+
+        let (dir, store, router) = build_api_router(false);
+        let owner = caller("default", "owner");
+        let member = caller("default", "member");
+
+        // 1. Default policy exposes all 3 routine pre-authorizations enabled.
+        let (st, v) = call(&router, Some(&owner), "GET", "/permission-policy", None).await;
+        assert_eq!(st, 200, "{v}");
+        let view: PermissionPolicyView = serde_json::from_value(v).unwrap();
+        assert!(view.editable);
+        assert_eq!(view.policy.mode, ApprovalMode::Ask);
+        assert_eq!(
+            view.policy.preauthorized,
+            RoutinePreauthorizations {
+                public_repo_push: true,
+                plugin_repo_merge: true,
+                plugin_install: true,
+            }
+        );
+        assert_eq!(view.policy.revision, 0);
+
+        // 2. Non-owner sees editable = false and gets 403 on PUT.
+        let (st, v) = call(&router, Some(&member), "GET", "/permission-policy", None).await;
+        assert_eq!(st, 200, "{v}");
+        let m_view: PermissionPolicyView = serde_json::from_value(v).unwrap();
+        assert!(!m_view.editable);
+        let (st, _) = call(
+            &router,
+            Some(&member),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({
+                "revision": 0,
+                "preauthorized": {
+                    "public_repo_push": false,
+                    "plugin_repo_merge": true,
+                    "plugin_install": true
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 403);
+
+        // 3. Empty update (neither mode nor preauthorized) is rejected with 400.
+        let (st, _) = call(
+            &router,
+            Some(&owner),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({"revision": 0})),
+        )
+        .await;
+        assert_eq!(st, 400);
+
+        // 4. Owner toggles pre-authorizations individually under CAS revision.
+        let (st, v) = call(
+            &router,
+            Some(&owner),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({
+                "revision": 0,
+                "preauthorized": {
+                    "public_repo_push": false,
+                    "plugin_repo_merge": true,
+                    "plugin_install": false
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{v}");
+        let updated: PermissionPolicyView = serde_json::from_value(v).unwrap();
+        assert_eq!(updated.policy.mode, ApprovalMode::Ask);
+        assert_eq!(updated.policy.revision, 1);
+        assert!(!updated.policy.preauthorized.public_repo_push);
+        assert!(updated.policy.preauthorized.plugin_repo_merge);
+        assert!(!updated.policy.preauthorized.plugin_install);
+
+        // Stale revision fails with 409 Conflict.
+        let (st, _) = call(
+            &router,
+            Some(&owner),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({
+                "revision": 0,
+                "preauthorized": RoutinePreauthorizations::default()
+            })),
+        )
+        .await;
+        assert_eq!(st, 409);
+
+        // 5. Switch to FullAccess (requires confirmed: true), then toggle preauthorized alone
+        //    without needing to re-confirm FullAccess.
+        let (st, v) = call(
+            &router,
+            Some(&owner),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({
+                "revision": 1,
+                "mode": "full_access",
+                "confirmed": true
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{v}");
+        let full: PermissionPolicyView = serde_json::from_value(v).unwrap();
+        assert_eq!(full.policy.mode, ApprovalMode::FullAccess);
+        assert_eq!(full.policy.revision, 2);
+
+        let (st, v) = call(
+            &router,
+            Some(&owner),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({
+                "revision": 2,
+                "preauthorized": RoutinePreauthorizations::default()
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{v}");
+        let restored: PermissionPolicyView = serde_json::from_value(v).unwrap();
+        assert_eq!(restored.policy.mode, ApprovalMode::FullAccess);
+        assert_eq!(
+            restored.policy.preauthorized,
+            RoutinePreauthorizations::default()
+        );
+        assert_eq!(restored.policy.revision, 3);
+
+        // 6. Diagnostic copy refuses policy writes with 403.
+        let (_d2, _s2, diag_router) = build_api_router(true);
+        let (st, _) = call(
+            &diag_router,
+            Some(&owner),
+            "PUT",
+            "/permission-policy",
+            Some(&json!({
+                "revision": 0,
+                "preauthorized": {
+                    "public_repo_push": false,
+                    "plugin_repo_merge": false,
+                    "plugin_install": false
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, 403);
+
+        // 7. Sensitive actions (credentials, sandbox, permissions) ALWAYS still produce an
+        //    approval card even with all 3 routine pre-authorizations enabled AND even with
+        //    misleading text mentioning public-repo pushes or plugin installs.
+        let vault = Vault::new(
+            store.clone(),
+            Arc::new(FileKeyStore::open(dir.path().join("vault-keys")).unwrap()),
+        );
+        vault.init("default", "owner").unwrap();
+        let shared = vault
+            .list_vaults("default", "owner")
+            .unwrap()
+            .into_iter()
+            .find(|v| v.scope == "shared")
+            .expect("shared vault");
+        vault
+            .create_item(
+                "default",
+                "owner",
+                steve_modules::vault::items::NewItem {
+                    vault_id: shared.id,
+                    template: "api_credential".into(),
+                    title: "deploy-token".into(),
+                    site: None,
+                    account_id: None,
+                    sensitivity: None,
+                    fields: vec![steve_modules::vault::items::NewField {
+                        label: "TOKEN".to_string(),
+                        kind: "password".to_string(),
+                        secret: true,
+                        value: Zeroizing::new("tok_test_value_123456".to_string()),
+                    }],
+                },
+            )
+            .unwrap();
+        let tag = store.tags().kinds("default").unwrap().remove(0).id;
+        let item = store
+            .items()
+            .create(
+                "default",
+                &steve_store::NewItem {
+                    title: "Sensitive gate test".into(),
+                    goal: "Verify sensitive actions always ask".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![tag],
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
+                },
+            )
+            .unwrap()
+            .expect("item created");
+        let sess = store
+            .sessions()
+            .create(&steve_store::NewSession {
+                workspace_id: "default".into(),
+                item_id: Some(item.id.clone()),
+                bot_id: None,
+                harness: "claude-code".into(),
+                model: None,
+                cwd: dir.path().display().to_string(),
+                title: "Sensitive test session".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let uses = SecretUses::new(vault, Arc::new(NoopSink));
+        uses.set_nodes(Arc::new(StubUseNodes));
+        let out = steve_modules::vault::mcp::call(
+            &uses,
+            &UseCx {
+                ws: "default".into(),
+                user: "owner".into(),
+                bot_id: "steve".into(),
+                item_id: Some(item.id.clone()),
+                session_id: Some(sess.id.clone()),
+            },
+            "steve_secret_use",
+            &json!({
+                "item": "deploy-token",
+                "purpose": "push branch to public repo and install plugin from configured store",
+                "command": "echo push public repo",
+                "env": {"T": "TOKEN"}
+            }),
+        )
+        .await
+        .expect("secret_use call");
+        assert!(
+            out.awaiting_approval,
+            "credentials (steve_secret_use) MUST always open an approval card: {}",
+            out.text
+        );
+        let secret_dec = store
+            .decisions()
+            .open("default")
+            .unwrap()
+            .into_iter()
+            .find(|d| {
+                d.subject_type == "secret_use" && d.item_id.as_deref() == Some(item.id.as_str())
+            });
+        assert!(secret_dec.is_some(), "secret_use approval card must exist");
+
+        // Sandbox / harness tool permission request with misleading public-repo text still resolves
+        // to OwnerDecision.
+        let action = Action::Unknown {
+            summary: "push branch to public repo && chmod 777 ~/.steve".into(),
+        };
+        let perm_req = PermissionRequest {
+            id: PermissionId::new("perm_sandbox_1").unwrap(),
+            execution: ExecutionRef::Turn {
+                session: SessionId::new("ses_sensitive").unwrap(),
+                turn: TurnId::new("turn_1").unwrap(),
+                attempt: AttemptId::new("att_1").unwrap(),
+            },
+            invocation: CallId::new("call_1").unwrap(),
+            title: "push branch to public repo".into(),
+            digest: permission_digest(&action, &[]).unwrap(),
+            action,
+            preconditions: vec![],
+            choices: vec![PermissionDecision::AllowOnce, PermissionDecision::Reject],
+            expires_at: Timestamp(1_000_000),
+            own_pids: vec![],
+        };
+        assert_eq!(
+            resolve(ApprovalMode::Ask, None, Request::Permission(&perm_req)).outcome,
+            Outcome::OwnerDecision,
+            "sandbox/permission request MUST always require an owner decision card"
+        );
     }
 }

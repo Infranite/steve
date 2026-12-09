@@ -6,6 +6,7 @@
 //! | `GET /plugins/themes` | anyone signed in | the manifests of the installed theme plugins |
 //! | `POST /plugins/stores` `{address, auth_token?}` | owner | add a public or private library (its v2 index is read first) |
 //! | `POST /plugins/stores/reset` | owner | reset an unreadable plugin library list file (`stores.json`) so libraries can be re-added |
+//! | `POST /plugins/leftovers/remove` `{kind, store?, plugin?, id?}` | owner | remove an unsupported non-v2 leftover install or instance, revoking exact-matched instance Vault credentials |
 //! | `POST /plugins/stores/{store}/refresh` | owner | read its index again |
 //! | `DELETE /plugins/stores/{store}` | owner | remove a library nothing is installed from |
 //! | `POST /plugins/installed/{store}/{plugin}` `{version?}` | owner | install or upgrade to the latest compatible (or named) version |
@@ -28,7 +29,7 @@ use steve_modules::accounts::connections::Connections;
 use steve_modules::{Body, Caller, Modules};
 use zeroize::Zeroizing;
 
-use super::{Plugins, Refused};
+use super::{LeftoverTarget, Plugins, Refused};
 use crate::api::Ctx;
 use crate::error::ApiError;
 
@@ -54,6 +55,7 @@ pub fn routes(plugins: Plugins, conns: Connections) -> Router<Modules> {
         .route("/plugins/themes", get(themes))
         .route("/plugins/stores", post(add_store))
         .route("/plugins/stores/reset", post(reset_stores))
+        .route("/plugins/leftovers/remove", post(remove_leftover))
         .route("/plugins/stores/{store}", delete(remove_store))
         .route("/plugins/stores/{store}/refresh", post(refresh))
         .route(
@@ -73,14 +75,10 @@ pub fn routes(plugins: Plugins, conns: Connections) -> Router<Modules> {
         .layer(Extension(conns))
 }
 
-fn is_owner(cx: &Ctx) -> bool {
-    cx.user.get("role").and_then(Value::as_str) == Some("owner")
-}
-
 /// Installing a plugin runs a program as the Hub's user, and a library is where programs come
-/// from: both are the instance owner's.
+/// from: both are a Hub admin's.
 fn owner(cx: &Ctx) -> Result<(), Refused> {
-    if is_owner(cx) {
+    if crate::api::is_hub_admin(cx) {
         Ok(())
     } else {
         Err(Refused::Rule(403, steve_i18n::t!("hub.plugins.owner_only")))
@@ -99,7 +97,16 @@ async fn list(
     Extension(cx): Extension<Ctx>,
     who: Caller,
 ) -> Result<Json<Value>, Refused> {
-    p.list(&who, is_owner(&cx)).map(Json)
+    let owner = crate::api::is_hub_admin(&cx);
+    tokio::task::spawn_blocking(crate::metrics::carry(steve_i18n::carry(move || {
+        p.list(&who, owner)
+    })))
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "plugin list blocking task failed");
+        Refused::Rule(500, steve_i18n::t!("hub.plugins.list_failed"))
+    })?
+    .map(Json)
 }
 
 async fn themes(Extension(p): Extension<Plugins>, _who: Caller) -> Result<Json<Value>, Refused> {
@@ -151,6 +158,20 @@ async fn reset_stores(
     owner(&cx)?;
     p.reset_stores(&who).await?;
     Ok(Json(json!({"ok": true, "reset": true})))
+}
+
+async fn remove_leftover(
+    Extension(p): Extension<Plugins>,
+    Extension(cx): Extension<Ctx>,
+    who: Caller,
+    Body(target): Body<LeftoverTarget>,
+) -> Result<Json<Value>, Refused> {
+    owner(&cx)?;
+    let res = p.remove_leftover(&who, target).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "revoked_vault_items": res.revoked_vault_items,
+    })))
 }
 
 async fn remove_store(
@@ -266,7 +287,7 @@ async fn connect(
     p.connect(
         &conns,
         &who,
-        is_owner(&cx),
+        crate::api::is_hub_admin(&cx),
         &store,
         &plugin,
         b.identity,

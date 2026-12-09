@@ -4,7 +4,7 @@
  * Plugins are Hub-scoped software (providers, storage/infra drivers, themes) managed by the
  * instance owner: installing, upgrading, rolling back, configuring shared bundled companion
  * daemons, and managing public/private plugin libraries. Connecting accounts and toggling
- * capabilities belong strictly to 连接 (#/integrations), never here.
+ * capabilities belong strictly to 连接 (#/settings/connections), never here.
  *
  * Data: GET /plugins & /plugins/themes (hub-rs steve-hub plugins/api.rs); accountsApi.accounts
  * only resolves names and links for the caller's existing connections. */
@@ -66,6 +66,7 @@ import {
   pluginsApi,
   type Plugin,
   type PluginConfigField,
+  type PluginLeftover,
   type PluginState,
   type PluginStore,
   type PluginText,
@@ -88,6 +89,7 @@ import {
   canSwitchVersion,
   canUpgradePlugin,
   capabilityRiskTone,
+  canRemoveLeftover,
   collectAttentionItems,
   connectionDetailHref,
   countTabIndicators,
@@ -98,10 +100,13 @@ import {
   isHttpUrl,
   isSharedCompanionUnconfigured,
   latestChangelog,
+  leftoverReasonKey,
   orderedStores,
   pluginDestination,
   pluginEntryKey,
   pluginHealth,
+  pluginLeftoverTarget,
+  pluginLeftovers,
   previousVersionAction,
   resolvePluginText,
   storeInstalledCount,
@@ -192,6 +197,7 @@ function healthBadgeSpec(health: PluginHealthKind): {
 type ModalState =
   | { kind: "uninstall"; storeId: string; pluginId: string }
   | { kind: "companion"; storeId: string; pluginId: string }
+  | { kind: "leftover"; item: PluginLeftover }
 
 export function PluginsSettingsPane() {
   const t = useT()
@@ -251,20 +257,25 @@ export function PluginsSettingsPane() {
   }
 
   const { v, mine } = L.data
+  const leftovers = pluginLeftovers(v)
   if (v.stores_error) {
-    return <InvalidStoresRecovery v={v} reload={L.reload} />
+    return <InvalidStoresRecovery v={v} leftovers={leftovers} reload={L.reload} />
   }
   const all = flattenStorePlugins(v)
   const installed = all.filter((e) => Boolean(e.plugin.installed))
   const attention = collectAttentionItems(v)
   const counts = countTabIndicators(v)
   const hasAttention =
-    attention.downConnections.length > 0 || attention.downCompanions.length > 0 || attention.failedStores.length > 0
+    attention.downConnections.length > 0 ||
+    attention.downCompanions.length > 0 ||
+    attention.failedStores.length > 0 ||
+    leftovers.length > 0
 
   const findEntry = (ref: { storeId: string; pluginId: string } | null): PluginEntry | null =>
     ref ? all.find((e) => e.store.id === ref.storeId && e.plugin.id === ref.pluginId) ?? null : null
   const detailEntry = findEntry(detailRef)
-  const modalEntry = modal ? findEntry({ storeId: modal.storeId, pluginId: modal.pluginId }) : null
+  const modalEntry =
+    modal && modal.kind !== "leftover" ? findEntry({ storeId: modal.storeId, pluginId: modal.pluginId }) : null
 
   const refreshAllStores = async () => {
     if (refreshingAll) return
@@ -333,7 +344,7 @@ export function PluginsSettingsPane() {
             const acct = accountOf(mine, connection.connection)
             const href = connection.connection
               ? connectionDetailHref(connection.connection)
-              : pluginDestination(plugin)?.href ?? "#/integrations"
+              : pluginDestination(plugin)?.href ?? "#/settings/connections"
             return (
               <Notice
                 key={connection.instance}
@@ -404,6 +415,30 @@ export function PluginsSettingsPane() {
               </Notice>
             )
           })}
+          {leftovers.length > 0 && (
+            <Notice
+              tone="attention"
+              data-plugins-leftovers-notice
+              action={
+                tab !== "installed" ? (
+                  <Button size="xs" variant="ghost" onClick={() => setTab("installed")}>
+                    {t("pages:plugins.viewLeftovers")}
+                  </Button>
+                ) : undefined
+              }
+            >
+              {t(
+                v.owner
+                  ? tab === "installed"
+                    ? "pages:plugins.leftoversNoticeOwnerInTab"
+                    : "pages:plugins.leftoversNoticeOwner"
+                  : "pages:plugins.leftoversNoticeOther",
+                {
+                  count: leftovers.length,
+                },
+              )}
+            </Notice>
+          )}
         </div>
       )}
 
@@ -437,12 +472,14 @@ export function PluginsSettingsPane() {
         <InstalledTab
           v={v}
           installed={installed}
+          leftovers={leftovers}
           mine={mine}
           changed={changed}
           onBrowseStore={() => setTab("store")}
           onOpenDetail={(e) => setDetailRef({ storeId: e.store.id, pluginId: e.plugin.id })}
           onRequestUninstall={(e) => setModal({ kind: "uninstall", storeId: e.store.id, pluginId: e.plugin.id })}
           onRequestCompanion={(e) => setModal({ kind: "companion", storeId: e.store.id, pluginId: e.plugin.id })}
+          onRequestRemoveLeftover={(item) => setModal({ kind: "leftover", item })}
         />
       )}
 
@@ -500,6 +537,17 @@ export function PluginsSettingsPane() {
           }}
         />
       )}
+
+      {modal?.kind === "leftover" && v.owner && (
+        <RemoveLeftoverDialog
+          item={modal.item}
+          onClose={() => setModal(null)}
+          onDone={async () => {
+            setModal(null)
+            await reload()
+          }}
+        />
+      )}
     </div>
   )
 }
@@ -509,28 +557,39 @@ export function PluginsSettingsPane() {
 function InstalledTab({
   v,
   installed,
+  leftovers,
   mine,
   changed,
   onBrowseStore,
   onOpenDetail,
   onRequestUninstall,
   onRequestCompanion,
+  onRequestRemoveLeftover,
 }: {
   v: PluginsView
   installed: PluginEntry[]
+  leftovers: PluginLeftover[]
   mine: RAccount[]
   changed: () => Promise<void>
   onBrowseStore: () => void
   onOpenDetail: (e: PluginEntry) => void
   onRequestUninstall: (e: PluginEntry) => void
   onRequestCompanion: (e: PluginEntry) => void
+  onRequestRemoveLeftover: (item: PluginLeftover) => void
 }) {
   const t = useT()
   const groups = useMemo(() => groupInstalledByKind(installed), [installed])
 
   if (!installed.length) {
     return (
-      <div data-plugins-installed>
+      <div className="flex flex-col gap-7" data-plugins-installed>
+        {leftovers.length > 0 && (
+          <LeftoversSection
+            leftovers={leftovers}
+            owner={v.owner}
+            onRequestRemove={onRequestRemoveLeftover}
+          />
+        )}
         <EmptyState
           icon={<PlugIcon />}
           title={t("pages:plugins.emptyInstalledTitle")}
@@ -570,7 +629,174 @@ function InstalledTab({
           </div>
         </Section>
       ))}
+      {leftovers.length > 0 && (
+        <LeftoversSection
+          leftovers={leftovers}
+          owner={v.owner}
+          onRequestRemove={onRequestRemoveLeftover}
+        />
+      )}
     </div>
+  )
+}
+
+function LeftoversSection({
+  leftovers,
+  owner,
+  onRequestRemove,
+}: {
+  leftovers: PluginLeftover[]
+  owner: boolean
+  onRequestRemove: (item: PluginLeftover) => void
+}) {
+  const t = useT()
+  return (
+    <Section
+      label={`${t("pages:plugins.leftoversSection")} · ${leftovers.length}`}
+      note={t(owner ? "pages:plugins.leftoversNoteOwner" : "pages:plugins.leftoversNoteOther")}
+      data-plugins-leftovers
+    >
+      <Panel>
+        {leftovers.map((item) => {
+          const canRemove = canRemoveLeftover(item, owner)
+          const isTempUnreadable = item.reason === "temporarily_unreadable"
+          const isInUse = !isTempUnreadable && item.removable === false
+          return (
+            <div
+              key={`${item.kind}:${item.key}`}
+              data-plugin-leftover={item.key}
+              data-leftover-kind={item.kind}
+              data-leftover-reason={item.reason}
+              data-leftover-removable={canRemove ? "true" : "false"}
+            >
+              <Row
+                title={
+                  <span className="inline-flex flex-wrap items-center gap-1.5">
+                    <span className="break-all font-mono">{item.key}</span>
+                    <Badge variant="secondary" size="sm">
+                      {t(
+                        item.kind === "install"
+                          ? "pages:plugins.leftoverKindInstall"
+                          : "pages:plugins.leftoverKindInstance",
+                      )}
+                    </Badge>
+                    <Badge tone={isInUse ? "info" : "warning"} size="sm">
+                      {t(
+                        isTempUnreadable
+                          ? "pages:plugins.leftoverTemporarilyUnreadable"
+                          : isInUse
+                            ? "pages:plugins.leftoverInUse"
+                            : "pages:plugins.leftoverNotStarted",
+                      )}
+                    </Badge>
+                  </span>
+                }
+                sub={
+                  <span className="type-footnote text-muted-foreground">
+                    {t(leftoverReasonKey(item.reason))}
+                  </span>
+                }
+              >
+                {canRemove && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="shrink-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    onClick={() => onRequestRemove(item)}
+                    data-leftover-remove={item.key}
+                  >
+                    <TrashIcon className="size-3.5" aria-hidden />
+                    {t("common:action.delete")}
+                  </Button>
+                )}
+              </Row>
+            </div>
+          )
+        })}
+      </Panel>
+    </Section>
+  )
+}
+
+function RemoveLeftoverDialog({
+  item,
+  onClose,
+  onDone,
+}: {
+  item: PluginLeftover
+  onClose: () => void
+  onDone: () => Promise<void>
+}) {
+  const t = useT()
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState("")
+  const target = pluginLeftoverTarget(item)
+
+  if (!target) return null
+
+  const confirm = async () => {
+    setBusy(true)
+    setErr("")
+    try {
+      const res = await pluginsApi.removeLeftover(target)
+      toast(
+        res.revoked_vault_items > 0
+          ? t("pages:plugins.leftoverRemovedWithVault", {
+              key: item.key,
+              count: res.revoked_vault_items,
+            })
+          : t("pages:plugins.leftoverRemoved", { key: item.key }),
+      )
+      await onDone()
+    } catch (e) {
+      if (e instanceof Unauthenticated) report(e)
+      else setErr((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <AlertDialog open onOpenChange={(o) => !o && !busy && onClose()}>
+      <AlertDialogContent className="sm:max-w-md" data-leftover-remove-dialog={item.key}>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t("pages:plugins.leftoverRemoveTitle", { key: item.key })}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {t(
+              item.kind === "install"
+                ? "pages:plugins.leftoverRemoveSubInstall"
+                : "pages:plugins.leftoverRemoveSubInstance",
+            )}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+
+        {err && (
+          <pre
+            className="max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-destructive/10 px-3 py-2 font-sans type-footnote text-destructive"
+            role="alert"
+            data-leftover-remove-error
+          >
+            {err}
+          </pre>
+        )}
+
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy}>{t("common:action.cancel")}</AlertDialogCancel>
+          <AlertDialogAction
+            variant="destructive"
+            disabled={busy}
+            onClick={(ev) => {
+              ev.preventDefault()
+              void confirm()
+            }}
+            data-leftover-remove-confirm
+          >
+            {busy && <Spinner className="size-3.5" />}
+            {t("common:action.delete")}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   )
 }
 
@@ -866,7 +1092,7 @@ function CompanionRow({
 
 function ProviderConnections({ p, mine }: { p: Plugin; mine: RAccount[] }) {
   const t = useT()
-  const destHref = pluginDestination(p)?.href ?? "#/integrations"
+  const destHref = pluginDestination(p)?.href ?? "#/settings/connections"
   if (!p.connections.length) {
     return (
       <IntegrationRow
@@ -1408,10 +1634,19 @@ function UnreadStore({ s, owner, reload }: { s: PluginStore; owner: boolean; rel
   )
 }
 
-function InvalidStoresRecovery({ v, reload }: { v: PluginsView; reload: () => Promise<void> }) {
+function InvalidStoresRecovery({
+  v,
+  leftovers,
+  reload,
+}: {
+  v: PluginsView
+  leftovers: PluginLeftover[]
+  reload: () => Promise<void>
+}) {
   const t = useT()
   const [busy, act] = useBusy()
   const [confirmOpen, setConfirmOpen] = useState(false)
+  const [removingLeftover, setRemovingLeftover] = useState<PluginLeftover | null>(null)
 
   const reset = async () => {
     const done = await act(() => pluginsApi.resetStores(), t("pages:plugins.storesResetDone"))
@@ -1422,7 +1657,11 @@ function InvalidStoresRecovery({ v, reload }: { v: PluginsView; reload: () => Pr
   }
 
   return (
-    <div data-plugins-stores-invalid={v.stores_error?.code ?? "invalid_store_list"} data-plugins-owner={v.owner}>
+    <div
+      className="flex flex-col gap-6"
+      data-plugins-stores-invalid={v.stores_error?.code ?? "invalid_store_list"}
+      data-plugins-owner={v.owner}
+    >
       <Empty
         compact
         className="bg-muted/50"
@@ -1478,6 +1717,25 @@ function InvalidStoresRecovery({ v, reload }: { v: PluginsView; reload: () => Pr
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
+      )}
+
+      {leftovers.length > 0 && (
+        <LeftoversSection
+          leftovers={leftovers}
+          owner={v.owner}
+          onRequestRemove={setRemovingLeftover}
+        />
+      )}
+
+      {v.owner && removingLeftover && (
+        <RemoveLeftoverDialog
+          item={removingLeftover}
+          onClose={() => setRemovingLeftover(null)}
+          onDone={async () => {
+            setRemovingLeftover(null)
+            await reload()
+          }}
+        />
       )}
     </div>
   )
@@ -1749,7 +2007,7 @@ function AddStore({ reload }: { reload: () => Promise<void> }) {
                 tone="attention"
                 data-plugin-add-no-vault
                 action={
-                  <Button size="xs" variant="outline" onClick={() => go("#/vault")} data-go-enable-vault>
+                  <Button size="xs" variant="outline" onClick={() => go("#/settings/vault")} data-go-enable-vault>
                     {t("accounts:connect.enableVault")}
                   </Button>
                 }
@@ -2423,7 +2681,7 @@ function UninstallDialog({
                   variant="ghost"
                   onClick={() => {
                     onClose()
-                    go(pluginDestination(p)?.href ?? "#/integrations")
+                    go(pluginDestination(p)?.href ?? "#/settings/connections")
                   }}
                 >
                   {t("pages:plugins.toIntegrations")}

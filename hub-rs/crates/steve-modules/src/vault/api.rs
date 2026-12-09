@@ -11,9 +11,10 @@ use serde::Deserialize;
 use serde_json::json;
 use zeroize::Zeroizing;
 
-use super::error::VaultResult;
+use super::error::{VaultError, VaultResult};
 use super::service::Vault;
-use crate::{Body, Caller};
+use crate::{ApiError, Body, Caller};
+use steve_store::Members;
 
 /// The V1 routes, with the vault as their state. Merge under `/api` after `require_user`.
 pub fn routes<S: Clone + Send + Sync + 'static>(vault: Vault) -> Router<S> {
@@ -50,13 +51,36 @@ fn code_body(code: &str, extra: &[(&str, serde_json::Value)]) -> String {
     s
 }
 
+fn require_workspace_owner(v: &Vault, who: &Caller) -> VaultResult<()> {
+    if !v
+        .store()
+        .read(|r| Members::new(r).is_owner(&who.ws, &who.me))?
+    {
+        metrics::counter!(
+            "steve_security_refusals_total",
+            "boundary" => "vault_master_key",
+            "reason" => "workspace_owner_required"
+        )
+        .increment(1);
+        return Err(VaultError::Api(ApiError::Forbidden(steve_i18n::t!(
+            "modules.vault.owner_only"
+        ))));
+    }
+    Ok(())
+}
+
 async fn status(State(v): State<Vault>, who: Caller) -> VaultResult<Response> {
     let s = v.blocking(move |v| v.status(&who.ws)).await?;
     Ok(Json(s).into_response())
 }
 
 async fn init(State(v): State<Vault>, who: Caller) -> VaultResult<Response> {
-    let code = v.blocking(move |v| v.init(&who.ws, &who.me)).await?;
+    let code = v
+        .blocking(move |v| {
+            require_workspace_owner(v, &who)?;
+            v.init(&who.ws, &who.me)
+        })
+        .await?;
     Ok(no_store(StatusCode::OK, code_body(code.expose(), &[])))
 }
 
@@ -72,7 +96,10 @@ async fn recover(
     Body(b): Body<RecoverIn>,
 ) -> VaultResult<Response> {
     let version = v
-        .blocking(move |v| v.recover(&who.ws, &b.code, &who.me))
+        .blocking(move |v| {
+            require_workspace_owner(v, &who)?;
+            v.recover(&who.ws, &b.code, &who.me)
+        })
         .await?;
     Ok(no_store(
         StatusCode::OK,
@@ -81,7 +108,12 @@ async fn recover(
 }
 
 async fn rotate(State(v): State<Vault>, who: Caller) -> VaultResult<Response> {
-    let r = v.rotate(&who.ws, &who.me).await?;
+    let r = v
+        .blocking(move |v| {
+            require_workspace_owner(v, &who)?;
+            v.rotate_now(&who.ws, &who.me)
+        })
+        .await?;
     Ok(no_store(
         StatusCode::OK,
         code_body(

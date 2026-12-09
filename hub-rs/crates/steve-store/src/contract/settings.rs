@@ -1,4 +1,4 @@
-use sea_query::{Expr, ExprTrait, Order, Query};
+use sea_query::{Expr, ExprTrait, OnConflict, Order, Query};
 
 use crate::{Read, Result, W};
 
@@ -26,6 +26,40 @@ impl<'a, C: Read> Settings<'a, C> {
             )?
             .flatten();
         Ok(value.and_then(|v| serde_json::from_str(&v).ok()))
+    }
+}
+
+impl Settings<'_, W<'_>> {
+    /// Upserts workspace `settings` keys and appends the `revisions` row inside the caller's
+    /// active write transaction. The caller emits `ConfigEvent::Settings` once per commit.
+    pub fn set_in_tx(
+        &mut self,
+        ws: &str,
+        values: &serde_json::Map<String, serde_json::Value>,
+        author: &str,
+        now: i64,
+    ) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        for (key, value) in values {
+            let encoded = serde_json::to_string(value)?;
+            self.0.exec(
+                Query::insert()
+                    .into_table("settings")
+                    .columns(["workspace_id", "key", "value", "updated"])
+                    .values_panic([ws.into(), key.as_str().into(), encoded.into(), now.into()])
+                    .on_conflict(
+                        OnConflict::columns(["workspace_id", "key"])
+                            .update_columns(["value", "updated"])
+                            .to_owned(),
+                    ),
+            )?;
+        }
+        let rev =
+            crate::contract::audit::revision_statement(ws, "settings", ws, 0, values, author)?;
+        self.0.exec(&rev)?;
+        Ok(())
     }
 }
 
@@ -57,7 +91,7 @@ pub fn workspace_owner(r: &mut impl Read, ws: &str) -> Result<Option<String>> {
             .column("user_id")
             .from("workspace_members")
             .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("role").eq("owner"))
+            .and_where(Expr::col("role").eq(crate::WORKSPACE_OWNER_ROLE))
             .order_by("created", Order::Asc)
             .limit(1),
         |row| row.get(0),

@@ -541,6 +541,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )?;
             let m = steve_store::channel_message_repo::projection::get(w, &msg1_id)?.unwrap();

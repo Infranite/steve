@@ -223,7 +223,10 @@ async fn group_mention_over_the_long_connection() {
         .store()
         .read(|db| steve_channels::spaces::settings(db, &space))
         .unwrap();
-    assert!(set.muted);
+    assert_eq!(
+        set.participation_mode,
+        steve_types::ParticipationMode::Record
+    );
     // the group's members (owner, Alice, Bob) and the bot
     assert_eq!(
         inspect::spaces::member_count(h.env.store(), &space).unwrap(),

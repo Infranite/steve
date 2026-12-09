@@ -37,6 +37,25 @@ use steve_store::channel_task_bindings::{self as bindings_repo, TaskStage};
 use steve_store::{LifecycleWrite, NewItem, Store, StoreError, lifecycle_write_in};
 use steve_types::ItemPhase;
 
+fn test_new_item(title: &str, goal: &str, phase: Option<ItemPhase>) -> NewItem {
+    NewItem {
+        title: title.to_owned(),
+        goal: goal.to_owned(),
+        bot_id: String::new(),
+        project_id: None,
+        kind: None,
+        phase,
+        source: None,
+        parent: None,
+        tags: Vec::new(),
+        requested_by: None,
+        title_fallback: false,
+        origin: steve_types::ItemOrigin::Requested {
+            by: steve_types::RequestedBy::Member { id: "me".into() },
+        },
+    }
+}
+
 fn seed_delegated_space(
     now_ms: i64,
     trigger_external_id: &str,
@@ -66,7 +85,7 @@ fn seed_delegated_space(
                     membership_verified_conn: None,
                     has_external: false,
                     disclosure: "internal",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("example"),
                     now: now_ms,
                 },
@@ -537,13 +556,7 @@ async fn acceptance_4_cooldown_dedup_and_single_delivery_terminal_guard() {
     );
     let item = store
         .items()
-        .create(
-            &ws,
-            &NewItem {
-                title: "Release tracking".to_owned(),
-                ..NewItem::default()
-            },
-        )
+        .create(&ws, &test_new_item("Release tracking", "", None))
         .unwrap()
         .expect("create item");
     let item_id = item.id;
@@ -693,6 +706,7 @@ async fn acceptance_4_cooldown_dedup_and_single_delivery_terminal_guard() {
             requested_by: "steve".to_owned(),
             source: None,
             wait: None,
+            card: None,
         })
         .unwrap();
     store
@@ -1097,12 +1111,7 @@ async fn cancelled_bound_item_deactivates_silently_without_relaying_owner_reason
         .items()
         .create(
             &ws,
-            &NewItem {
-                title: "排查服务状态".to_owned(),
-                goal: "排查服务状态".to_owned(),
-                phase: Some(ItemPhase::Active),
-                ..NewItem::default()
-            },
+            &test_new_item("排查服务状态", "排查服务状态", Some(ItemPhase::Active)),
         )
         .unwrap()
         .unwrap()
@@ -1214,12 +1223,7 @@ async fn completed_bound_item_ignores_internal_closed_reason_without_accept_deci
         .items()
         .create(
             &ws,
-            &NewItem {
-                title: "修复报警脚本".to_owned(),
-                goal: "修复报警脚本".to_owned(),
-                phase: Some(ItemPhase::Active),
-                ..NewItem::default()
-            },
+            &test_new_item("修复报警脚本", "修复报警脚本", Some(ItemPhase::Active)),
         )
         .unwrap()
         .unwrap()
@@ -1311,12 +1315,11 @@ async fn legacy_bot_binding_never_mentions_bot_and_suppresses_item_events() {
         .items()
         .create(
             &ws,
-            &NewItem {
-                title: "Direct append bot check".to_owned(),
-                goal: "Direct append bot check".to_owned(),
-                phase: Some(ItemPhase::Active),
-                ..NewItem::default()
-            },
+            &test_new_item(
+                "Direct append bot check",
+                "Direct append bot check",
+                Some(ItemPhase::Active),
+            ),
         )
         .unwrap()
         .unwrap()
@@ -1325,12 +1328,7 @@ async fn legacy_bot_binding_never_mentions_bot_and_suppresses_item_events() {
         .items()
         .create(
             &ws,
-            &NewItem {
-                title: "Legacy cancel".to_owned(),
-                goal: "Legacy cancel".to_owned(),
-                phase: Some(ItemPhase::Active),
-                ..NewItem::default()
-            },
+            &test_new_item("Legacy cancel", "Legacy cancel", Some(ItemPhase::Active)),
         )
         .unwrap()
         .unwrap()
@@ -1339,12 +1337,11 @@ async fn legacy_bot_binding_never_mentions_bot_and_suppresses_item_events() {
         .items()
         .create(
             &ws,
-            &NewItem {
-                title: "Legacy complete".to_owned(),
-                goal: "Legacy complete".to_owned(),
-                phase: Some(ItemPhase::Active),
-                ..NewItem::default()
-            },
+            &test_new_item(
+                "Legacy complete",
+                "Legacy complete",
+                Some(ItemPhase::Active),
+            ),
         )
         .unwrap()
         .unwrap()

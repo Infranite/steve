@@ -17,6 +17,20 @@ const MIN: i64 = 60_000;
 const HOUR: i64 = 60 * MIN;
 const DAY: i64 = 24 * HOUR;
 
+fn assert_no_steve_main_messages(store: &steve_store::Store, ws: &str) {
+    let msgs: Vec<_> = store
+        .messages()
+        .list(ws, steve_store::thread::MAIN_SPACE, 200)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.author == "steve")
+        .collect();
+    assert!(
+        msgs.is_empty(),
+        "expected no Steve main-thread messages in {ws}, found: {msgs:?}"
+    );
+}
+
 /// 2026-11-02 08:00 in Asia/Taipei (a Monday).
 fn monday_8am() -> i64 {
     Utc.with_ymd_and_hms(2026, 11, 2, 0, 0, 0)
@@ -1042,8 +1056,7 @@ async fn report_publishes_to_feed_without_chat_and_takes_digest() {
     e.env.clock.set(monday_8am() + 30 * MIN);
     let ids = claim_due(&e.flow).unwrap();
     drive_all(&e, &ids).await;
-    let posts = e.core.posts();
-    assert!(posts.is_empty());
+    assert_no_steve_main_messages(e.env.store(), WS);
     let run = &runs_of(&e, &id)[0];
     let result = e
         .env
@@ -1106,7 +1119,7 @@ async fn report_retries_once_after_ten_minutes() {
     assert_eq!(drive(&e.flow, &ids[0]).await.unwrap(), RunStatus::Failed);
     let r = &runs_of(&e, &id)[0];
     assert_eq!(r.error.as_deref(), Some("写汇报失败：timeout"));
-    assert!(e.core.posts().is_empty());
+    assert_no_steve_main_messages(e.env.store(), WS);
     // nothing was taken
     assert_eq!(
         e.env
@@ -1412,6 +1425,9 @@ async fn report_retry_recovers_canonical_result_before_model_or_digest_and_nodes
         dry_run: false,
         sender: Value::Null,
         effects: Effects::default(),
+        pending_links: Vec::new(),
+        source_ref_override: None,
+        path_override: None,
     };
     Report
         .run(
@@ -1438,7 +1454,7 @@ async fn report_retry_recovers_canonical_result_before_model_or_digest_and_nodes
         action::run(&e.flow, &run, &json!({"action":"report"})).await,
         ActionOutcome::Fail { .. }
     ));
-    assert!(e.core.posts().is_empty());
+    assert_no_steve_main_messages(e.env.store(), WS);
     assert_eq!(s["id"], run.flow_id);
 }
 
@@ -1496,7 +1512,7 @@ async fn report_publication_and_digest_acknowledgement_roll_back_together() {
             .unwrap()
             .is_empty()
     );
-    assert!(e.core.posts().is_empty());
+    assert_no_steve_main_messages(e.env.store(), WS);
 }
 
 /// A brief schedule as steve-digest turns it on (the API does not make one).
@@ -1807,7 +1823,7 @@ async fn report_skips_model_when_nothing_changed_and_runs_only_on_changes() {
             title: "修复告警",
             bot: "steve",
             project: None,
-            source: &json!({"kind": "chat"}),
+            source: ("对话", steve_types::ItemSourceKind::Chat),
             requester: Some(ME),
             tag_ids: &[],
             propose: false,

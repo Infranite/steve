@@ -1,6 +1,6 @@
 //! “今天” per hour (ST-43): the hours of a day add up to the day, the drill-down of an hour lists exactly the
 //! items its bar counts, hours not yet come are empty rather than 0, and the edges of the day stay on their
-//! side of midnight. The workspace's `stats.tz` is Asia/Shanghai (UTC+8), so local midnight is 16:00 UTC.
+//! side of midnight. The workspace's `stats.timezone` is Asia/Shanghai (UTC+8), so local midnight is 16:00 UTC.
 
 use std::collections::BTreeMap;
 

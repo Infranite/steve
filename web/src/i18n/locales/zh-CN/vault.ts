@@ -1,7 +1,6 @@
 /* zh-CN strings for the "vault" namespace: the source text, byte-identical to the UI. Conventions: web/src/i18n/index.ts */
 export default {
   title: "保险箱",
-  backAccounts: "账号",
   /* the template ids' names until the API's names load */
   tpl: {
     login: "登录",
@@ -15,6 +14,7 @@ export default {
   scope: {
     all: "全部",
     personal: "个人",
+    personalOnly: "只给自己用",
     shared: "共享",
   },
   row: {
@@ -41,19 +41,17 @@ export default {
     title: "启用保险箱",
     body: "密码、令牌、银行卡、证件放在这里。每个条目单独加密，主密钥放在这台 Hub 的系统钥匙串（或密钥环）里，数据库和备份里只有密文。Bot 拿不到原值，只能申请使用，由 Steve 在执行时注入；你查看原值要本机验证。",
     note: "启用时会生成一个恢复码，只显示一次，请准备好抄下或打印。",
+    ownerOnly: "只有工作空间主人能启用保险箱",
   },
-  keychainBanner: "保险箱暂时打不开：{{state}}",
-  recoverWithCode: "用恢复码恢复",
   home: {
-    sub: "密码、令牌、银行卡、证件。值加密保存，Bot 拿不到原值，只能申请使用，由 Steve 在执行时注入",
-    settings: "设置",
+    entriesLabel: "条目 · {{n}}",
+    entriesNote: "值加密保存。Bot 拿不到原值，只能申请使用，由 Steve 在执行时注入；你查看原值要本机验证（在 我的 · 我的设备 登记）。",
     newItem: "新建条目",
     noMatch: "没有符合的条目",
     noItems: "还没有条目",
     noItemsSub: "用右上角的“新建条目”保存第一个密码或令牌。",
     noItemsLockedSub: "保险箱打开后才能新建条目。",
     recentUses: "最近使用",
-    noUses: "还没有使用记录",
     rules: "规则",
     ruleBotTitle: "Bot 使用条目",
     ruleBotSub: "默认每次都要你批准；普通和敏感的条目可以授权给某个 Bot 在某个项目目录或网站上使用，最长 24 小时",
@@ -133,9 +131,10 @@ export default {
   },
   settings: {
     cat: "保险箱",
-    catSub: "通行密钥、恢复码、主密钥",
+    catSub: "条目（可以只给自己用）；主密钥、恢复码、轮换",
     notEnabled: "保险箱还没有启用",
     notEnabledSub: "启用后可以登记通行密钥、管理恢复码",
+    notEnabledOwnerOnly: "请联系工作空间主人启用保险箱",
     goEnable: "去启用",
     deletePasskeyTitle: "删除通行密钥“{{name}}”？",
     deletePasskeyBody: "删除后这台设备上不能再用它查看原值，要重新登记。",
@@ -158,6 +157,7 @@ export default {
     recoverPlaceholder: "换机器或钥匙串丢了时填写",
     recover: "恢复",
     recoverNote: "恢复码和保险箱的主密钥对得上才会写回钥匙串。",
+    ownerOnly: "只有工作空间主人能轮换或恢复主密钥",
   },
   passkey: {
     registered: "已登记通行密钥",

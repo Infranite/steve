@@ -437,6 +437,51 @@ fn validate_surface_field(h: &Harness, key: &str, value: &Value) -> Result<(), S
     Ok(())
 }
 
+/// Field names on a Bot that configure its execution surface/model and require instance admin
+/// for the shared main Bot (`steve`).
+pub const MAIN_BOT_MODEL_FIELDS: &[&str] =
+    &["harness", "model", "reasoning_effort", "fallback_surfaces"];
+
+/// Returns `true` when a serialized Bot object marks the shared main Bot (`steve`).
+pub fn is_main_bot_obj(bot: &Map<String, Value>) -> bool {
+    bot.get("main").and_then(Value::as_bool) == Some(true)
+        || bot.get("main").and_then(Value::as_i64) == Some(1)
+}
+
+/// Returns `true` when a Bot patch/change payload touches any model or runtime field.
+pub fn touches_main_bot_model(patch: &Map<String, Value>) -> bool {
+    MAIN_BOT_MODEL_FIELDS
+        .iter()
+        .any(|field| patch.contains_key(*field))
+}
+
+/// Fail-closed check that `actor` holds instance-wide admin (`users.role = 'owner'`).
+pub fn is_instance_admin(c: &mut impl steve_store::Read, actor: &str) -> steve_store::Result<bool> {
+    steve_store::UserRows(c).is_hub_admin(actor)
+}
+
+/// Fail-closed check that `actor` is an owner of workspace `ws` (`workspace_members.role = 'owner'`).
+pub fn is_workspace_owner(
+    c: &mut impl steve_store::Read,
+    ws: &str,
+    actor: &str,
+) -> steve_store::Result<bool> {
+    steve_store::Members::new(c).is_owner(ws, actor)
+}
+
+/// Returns `true` when `map` touches any setting marked `editor = "workspace_owner"` in `schema`.
+pub fn touches_workspace_owner_setting_in(
+    schema: &steve_types::settings::WorkspaceSettingsSchema,
+    map: &Map<String, Value>,
+) -> bool {
+    map.keys().any(|k| schema.requires_workspace_owner(k))
+}
+
+/// Returns `true` when `map` touches any setting marked `editor = "workspace_owner"` in the embedded settings schema.
+pub fn touches_workspace_owner_setting(map: &Map<String, Value>) -> bool {
+    touches_workspace_owner_setting_in(steve_types::settings::schema(), map)
+}
+
 /// Validates a bot's `perm_mode` against its target harness, and when switching harnesses without
 /// specifying a new `perm_mode`, resets an incompatible carried-over mode to the target harness's
 /// default. Returns `Err("perm_mode")` when an explicitly provided `perm_mode` is not offered.
@@ -702,10 +747,36 @@ impl Models {
         if self.named() {
             return None;
         }
-        let h = self.harness(&self.steve().runs_on)?;
+        let primary = self.harness(&self.steve().runs_on);
+        if let Some(c) = primary
+            .as_ref()
+            .filter(|h| h.tools_off_enforced && h.offers_mode(steve_node_api::PermissionMode::Plan))
+            .and_then(Self::fast_choice)
+        {
+            return Some(c);
+        }
+        if let Some(c) = self
+            .harnesses()
+            .into_iter()
+            .filter(|h| {
+                h.ready == Some(true)
+                    && h.tools_off_enforced
+                    && h.offers_mode(steve_node_api::PermissionMode::Plan)
+            })
+            .find_map(|h| Self::fast_choice(&h))
+        {
+            return Some(c);
+        }
+        primary
+            .as_ref()
+            .filter(|h| h.offers_mode(steve_node_api::PermissionMode::Plan))
+            .and_then(Self::fast_choice)
+    }
+
+    fn fast_choice(h: &Harness) -> Option<Choice> {
         Some(Choice {
             models: vec![h.fast_model()?],
-            harness: h.id,
+            harness: h.id.clone(),
             effort: None,
         })
     }
@@ -767,7 +838,7 @@ impl Models {
             (!c.models.is_empty()).then_some(c)
         };
         if let Some(p) = purpose_of(purpose)
-            && let Some(c) = without(self.recommended(p))
+            && let Some(c) = without(self.recommended(p)).filter(|c| c.harness.eq(&choice.harness))
         {
             return c;
         }
@@ -930,6 +1001,28 @@ impl Models {
         set.or_else(|| self.defaults.agent.get(harness).cloned())
     }
 
+    /// Harnesses referenced by workspace model roles (including Steve's primary/lightweight roles).
+    pub fn referenced_harnesses(&self, ws: &str) -> std::collections::BTreeSet<String> {
+        let mut set = std::collections::BTreeSet::new();
+        let st = self.steve();
+        if !st.runs_on.is_empty() {
+            set.insert(st.runs_on);
+        }
+        for p in &PURPOSES {
+            if let Some(c) = self.custom(ws, p.key)
+                && !c.harness.is_empty()
+            {
+                set.insert(c.harness);
+            }
+        }
+        if let Some(c) = self.lightweight(ws)
+            && !c.harness.is_empty()
+        {
+            set.insert(c.harness);
+        }
+        set
+    }
+
     /// What each purpose ran on recently (gateway and research calls since `since`): per purpose the
     /// last call and the calls per harness and model, busiest first. `intent` counts as `route`.
     pub fn recent(&self, ws: &str, since: i64) -> BTreeMap<String, Value> {
@@ -1048,6 +1141,7 @@ impl Models {
                 json!({
                     "id": h.id, "name": h.name, "builtin": h.builtin, "ready": h.ready,
                     "modes": h.modes,
+                    "tools_off_enforced": h.tools_off_enforced,
                     "judgments": h.offers_mode(steve_node_api::PermissionMode::Plan),
                     "efforts": canonical_efforts_shown(),
                     "effort_mode": h.effort_mode,
@@ -1178,6 +1272,25 @@ impl Models {
             &json!({"before": before, "after": values}),
             ws,
         )
+    }
+
+    /// Atomically verifies `actor` owns `ws` inside the same [`Store::write`] transaction that
+    /// writes `values` and records the audit entry. Returns `Ok(false)` without mutating state
+    /// when `actor` is not an owner of `ws`.
+    pub fn write_if_workspace_owner(
+        &self,
+        ws: &str,
+        values: &Map<String, Value>,
+        actor: &str,
+        action: &str,
+    ) -> steve_store::Result<bool> {
+        self.store.write(|w| {
+            if !is_workspace_owner(w, ws, actor)? {
+                return Ok(false);
+            }
+            self.write(ws, values, actor, action)?;
+            Ok(true)
+        })
     }
 }
 
@@ -1939,5 +2052,286 @@ mod tests {
                 Some(ReasoningEffort::High)
             )
         );
+    }
+
+    #[test]
+    fn write_if_workspace_owner_guards_and_writes_in_one_tx() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member_models",
+                "default",
+                "sub_member_models",
+                "Member",
+                "member",
+                1,
+            )?;
+            steve_store::Members::new(w).add("default", "usr_member_models", "member", 1)?;
+            steve_store::UserRows(w).insert(
+                "usr_owner_models",
+                "default",
+                "sub_owner_models",
+                "Owner",
+                "member",
+                2,
+            )?;
+            steve_store::Members::new(w).add("default", "usr_owner_models", "owner", 2)?;
+            Ok(())
+        })
+        .unwrap();
+        let m = Models::new(s.clone(), Defaults::default());
+        probed(&m, CLAUDE_CODE, &["claude-opus-5-5", "claude-haiku-5-5"]);
+        let values = validate(
+            &json!({"purposes": {"route": {"harness": CLAUDE_CODE, "models": ["claude-haiku-5-5"]}}}),
+            &m.harnesses(),
+        )
+        .unwrap();
+
+        assert!(
+            !m.write_if_workspace_owner("default", &values, "usr_member_models", "settings.models")
+                .unwrap()
+        );
+        assert_eq!(
+            s.settings()
+                .get("default", "models.route", Value::Null)
+                .unwrap(),
+            Value::Null
+        );
+        assert!(
+            m.write_if_workspace_owner("default", &values, "usr_owner_models", "settings.models")
+                .unwrap()
+        );
+        assert_eq!(
+            s.settings()
+                .get("default", "models.route", Value::Null)
+                .unwrap(),
+            json!({"harness": CLAUDE_CODE, "models": ["claude-haiku-5-5"]})
+        );
+    }
+
+    #[test]
+    fn touches_workspace_owner_setting_reads_schema_editor_without_allowlist() {
+        let mut schema = steve_types::settings::schema().clone();
+        schema.items.push(steve_types::settings::SettingSpec {
+            key: "customGuard".into(),
+            label: "Custom guard".into(),
+            values: vec!["off".into(), "on".into()],
+            def: "off".into(),
+            live: true,
+            scope: steve_types::settings::SettingScope::Workspace,
+            editor: steve_types::settings::SettingEditor::WorkspaceOwner,
+            labels: None,
+        });
+        let custom_patch: Map<String, Value> =
+            serde_json::from_value(json!({ "customGuard": "on" })).unwrap();
+        let member_patch: Map<String, Value> =
+            serde_json::from_value(json!({ "archDays": "7" })).unwrap();
+        assert!(touches_workspace_owner_setting_in(&schema, &custom_patch));
+        assert!(!touches_workspace_owner_setting(&custom_patch));
+        assert!(!touches_workspace_owner_setting_in(&schema, &member_patch));
+    }
+
+    #[test]
+    fn recommended_route_prefers_ready_tools_off_enforced_harness_and_exposes_flag() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        steve_bot(&s, "antigravity", Some("gemini-pro"));
+        let m = Models::new(s, Defaults::default());
+        m.set_harnesses(Arc::new(|| {
+            let mut list = crate::harnesses::builtin();
+            for h in &mut list {
+                match h.id.as_str() {
+                    "antigravity" => {
+                        h.ready = Some(true);
+                        h.models = ["gemini-pro", "gemini-flash"]
+                            .into_iter()
+                            .map(|id| HarnessModel {
+                                id: id.into(),
+                                name: None,
+                                description: None,
+                                efforts: None,
+                            })
+                            .collect();
+                    }
+                    CLAUDE_CODE => {
+                        h.ready = Some(true);
+                        h.models = ["claude-opus-5-5", "claude-haiku-5-5"]
+                            .into_iter()
+                            .map(|id| HarnessModel {
+                                id: id.into(),
+                                name: None,
+                                description: None,
+                                efforts: None,
+                            })
+                            .collect();
+                    }
+                    _ => {}
+                }
+            }
+            list
+        }));
+
+        let rec = m
+            .recommended(purpose_of("route").unwrap())
+            .expect("route recommendation");
+        assert_eq!(rec.harness, CLAUDE_CODE);
+        assert_eq!(rec.models, vec!["claude-haiku-5-5"]);
+
+        let view = m.view("default");
+        let harnesses = view["harnesses"].as_array().unwrap();
+        let claude = harnesses.iter().find(|h| h["id"] == CLAUDE_CODE).unwrap();
+        let agy = harnesses.iter().find(|h| h["id"] == "antigravity").unwrap();
+        assert_eq!(claude["tools_off_enforced"], json!(true));
+        assert_eq!(agy["tools_off_enforced"], json!(false));
+    }
+
+    #[test]
+    fn for_call_excluding_never_crosses_to_unconfigured_recommended_harness() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        steve_bot(&s, "antigravity", Some("gemini-pro"));
+        let m = Models::new(s, Defaults::default());
+        m.set_harnesses(Arc::new(|| {
+            let mut list = crate::harnesses::builtin();
+            for h in &mut list {
+                match h.id.as_str() {
+                    "antigravity" => {
+                        h.ready = Some(true);
+                        h.modes = Some(vec![steve_node_api::PermissionMode::Plan]);
+                        h.models = ["gemini-pro", "gemini-flash"]
+                            .into_iter()
+                            .map(|id| HarnessModel {
+                                id: id.into(),
+                                name: None,
+                                description: None,
+                                efforts: None,
+                            })
+                            .collect();
+                    }
+                    CLAUDE_CODE => {
+                        h.ready = Some(true);
+                        h.modes = Some(vec![steve_node_api::PermissionMode::Plan]);
+                        h.models = ["claude-opus-5-5", "claude-haiku-5-5"]
+                            .into_iter()
+                            .map(|id| HarnessModel {
+                                id: id.into(),
+                                name: None,
+                                description: None,
+                                efforts: None,
+                            })
+                            .collect();
+                    }
+                    _ => {}
+                }
+            }
+            list
+        }));
+
+        // UI recommendation still points to ready tools_off_enforced claude-code with Plan mode.
+        assert_eq!(
+            m.recommended(purpose_of("route").unwrap()).unwrap().harness,
+            CLAUDE_CODE
+        );
+
+        // Runtime disclosure exclusion stays on antigravity instead of silently crossing providers.
+        let disc = m.for_call_excluding("default", "disclosure", Tier::Fast, Some("gemini-pro"));
+        assert_eq!(disc.harness, "antigravity");
+        assert_eq!(disc.models, vec!["gemini-flash"]);
+
+        // Single-model pinned route retry stays on antigravity (picks antigravity alternate or retains pinned).
+        m.apply(
+            "default",
+            &json!({"purposes": {"route": {"harness": "antigravity", "models": ["gemini-pro"]}}}),
+            "u1",
+        )
+        .unwrap();
+        let route_alt = m.for_call_excluding("default", "route", Tier::Fast, Some("gemini-pro"));
+        assert_eq!(route_alt.harness, "antigravity");
+        assert_eq!(route_alt.models, vec!["gemini-flash"]);
+
+        // Even when antigravity has no alternate model at all, do not fail over to unconfigured claude-code.
+        m.set_harnesses(Arc::new(|| {
+            let mut list = crate::harnesses::builtin();
+            for h in &mut list {
+                match h.id.as_str() {
+                    "antigravity" => {
+                        h.ready = Some(true);
+                        h.modes = Some(vec![steve_node_api::PermissionMode::Plan]);
+                        h.models = vec![HarnessModel {
+                            id: "gemini-pro".into(),
+                            name: None,
+                            description: None,
+                            efforts: None,
+                        }];
+                    }
+                    CLAUDE_CODE => {
+                        h.ready = Some(true);
+                        h.modes = Some(vec![steve_node_api::PermissionMode::Plan]);
+                        h.models = vec![HarnessModel {
+                            id: "claude-haiku-5-5".into(),
+                            name: None,
+                            description: None,
+                            efforts: None,
+                        }];
+                    }
+                    _ => {}
+                }
+            }
+            list
+        }));
+        let route_single = m.for_call_excluding("default", "route", Tier::Fast, Some("gemini-pro"));
+        assert_eq!(route_single.harness, "antigravity");
+        assert_eq!(route_single.models, vec!["gemini-pro"]);
+        let disc_single =
+            m.for_call_excluding("default", "disclosure", Tier::Fast, Some("gemini-pro"));
+        assert_eq!(disc_single.harness, "antigravity");
+        assert_eq!(disc_single.models, vec!["gemini-pro"]);
+    }
+
+    #[test]
+    fn recommended_skips_tools_off_enforced_harness_without_plan_mode() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        steve_bot(&s, "antigravity", Some("gemini-pro"));
+        let m = Models::new(s, Defaults::default());
+        m.set_harnesses(Arc::new(|| {
+            let mut list = crate::harnesses::builtin();
+            for h in &mut list {
+                match h.id.as_str() {
+                    "antigravity" => {
+                        h.ready = Some(true);
+                        h.modes = Some(vec![steve_node_api::PermissionMode::Plan]);
+                        h.models = ["gemini-pro", "gemini-flash"]
+                            .into_iter()
+                            .map(|id| HarnessModel {
+                                id: id.into(),
+                                name: None,
+                                description: None,
+                                efforts: None,
+                            })
+                            .collect();
+                    }
+                    CLAUDE_CODE => {
+                        h.ready = Some(true);
+                        h.modes = Some(vec![steve_node_api::PermissionMode::FullAccess]);
+                        h.models = vec![HarnessModel {
+                            id: "claude-haiku-5-5".into(),
+                            name: None,
+                            description: None,
+                            efforts: None,
+                        }];
+                    }
+                    _ => {}
+                }
+            }
+            list
+        }));
+
+        let rec = m
+            .recommended(purpose_of("route").unwrap())
+            .expect("falls back to primary harness offering Plan");
+        assert_eq!(rec.harness, "antigravity");
+        assert_eq!(rec.models, vec!["gemini-flash"]);
     }
 }

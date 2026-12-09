@@ -276,6 +276,14 @@ pub fn is_npm_managed(id: &str) -> bool {
 pub fn components(id: &str) -> &'static [Component] {
     builtin(id).map(|b| b.components.as_slice()).unwrap_or(&[])
 }
+/// True when `id` runs through a separate ACP wrapper whose `agentInfo.version` reflects the
+/// wrapper package rather than the underlying harness CLI binary.
+pub fn has_separate_adapter_component(id: &str) -> bool {
+    builtin(id).is_some_and(|b| {
+        b.components.iter().any(|c| c.id == "adapter")
+            && (!b.detect_bins.is_empty() || b.components.len() > 1)
+    })
+}
 /// Default selection is data in the catalog; preserve tuple-field access for current callers.
 pub static DEFAULT_ADAPTER: LazyLock<(&'static str, &'static str)> = LazyLock::new(|| {
     let b = builtins()

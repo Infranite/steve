@@ -533,7 +533,7 @@ impl Declare<'_> {
 }
 
 /// Domain event and read capabilities granted to a compile-time extension.
-/// Vault events (`"vault"`) are intentionally excluded and always forbidden at the plugin boundary.
+/// Vault events (`"vault"`, `"vault_config"`) are intentionally excluded and always forbidden at the plugin boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EventCapability {
     Channels,
@@ -552,23 +552,25 @@ pub enum EventCapability {
 
 impl EventCapability {
     /// Maps a `steve_types::WIRE_TYPES` tag to its required capability.
-    /// Returns `Err(EventTypeRefusal::VaultForbidden)` for `"vault"` and
+    /// Returns `Err(EventTypeRefusal::VaultForbidden)` for `"vault"` / `"vault_config"` and
     /// `Err(EventTypeRefusal::Unknown)` for any unrecognized or internal-only tag.
     fn for_wire_type(ty: &str) -> Result<Self, EventTypeRefusal> {
         match ty {
-            "vault" => Err(EventTypeRefusal::VaultForbidden),
-            "space" | "chan_message" | "channel" | "persona" | "connection" => Ok(Self::Channels),
+            "vault" | "vault_config" => Err(EventTypeRefusal::VaultForbidden),
+            "space" | "space_cleanup" | "chan_message" | "channel" | "persona" | "connection" => {
+                Ok(Self::Channels)
+            }
             "item" | "decision" | "session" | "event" | "message" | "steve.thinking"
             | "steve.draft" | "steve.tool" | "steve.progress" | "workflow.run" => Ok(Self::Work),
             "bot" | "project" | "tag" | "workspace" | "settings" | "mm" | "changeset" => {
                 Ok(Self::Config)
             }
-            "party" | "account" => Ok(Self::People),
+            "party" | "account" | "account_config" | "steward" => Ok(Self::People),
             "signal" | "flow" | "run" | "digest" => Ok(Self::Automation),
             "kb" => Ok(Self::Knowledge),
             "calendar" => Ok(Self::Calendar),
-            "mail" => Ok(Self::Mail),
-            "gh" => Ok(Self::Github),
+            "mail" | "mail_config" => Ok(Self::Mail),
+            "gh" | "gh_config" => Ok(Self::Github),
             "device" | "node" | "client" | "release.hold" | "local_node.updating" => {
                 Ok(Self::Devices)
             }
@@ -1308,14 +1310,6 @@ pub async fn run(asm: Assembly) -> anyhow::Result<()> {
     // Install the in-memory recorder only after `startup_gate` commits so any gate or vault-probe
     // failure persists its observation to `.backup-observations/` before the candidate exits.
     crate::metrics::install_with_backup(cfg.home.clone(), cfg.db_path());
-    // After commit (post-startup_gate), migrate any legacy shell-wrapper Hub service definition
-    // (Linux systemd unit or macOS LaunchAgent plist) to launch `steve-hub` directly.
-    if std::env::var("STEVE_MANAGED").as_deref() == Ok("1")
-        && let Ok(current) = std::fs::canonicalize(cfg.home.join("current"))
-        && let Err(e) = steve_install::service::sync_hub_service_definition(&cfg.home, &current)
-    {
-        tracing::warn!("sync hub service definition after upgrade: {e:#}");
-    }
     let caches = Arc::new(steve_runtime::cache::Caches::new(cfg.cache));
     let bus = Bus::new(caches);
     let w =
@@ -1477,6 +1471,7 @@ mod tests {
                 on: true,
                 ws: "a".into(),
                 space: None,
+                mid: None,
                 phase: None,
                 started_at: None,
                 at: None,
@@ -1611,7 +1606,7 @@ mod tests {
     fn every_wire_type_maps_to_a_capability_or_explicit_vault_refusal() {
         for ty in steve_types::WIRE_TYPES {
             let mapped = EventCapability::for_wire_type(ty);
-            if ty == "vault" {
+            if matches!(ty, "vault" | "vault_config") {
                 assert_eq!(mapped, Err(EventTypeRefusal::VaultForbidden));
             } else {
                 assert!(mapped.is_ok(), "unmapped wire type: {ty}");
@@ -1644,6 +1639,12 @@ mod tests {
         let mut sub = metrics::with_local_recorder(&recorder, || {
             assert_eq!(
                 tap.tap(&["vault"]).err(),
+                Some(ExtensionBoundaryError::VaultEventForbidden {
+                    extension: "ext.demo".into()
+                })
+            );
+            assert_eq!(
+                tap.tap(&["vault_config"]).err(),
                 Some(ExtensionBoundaryError::VaultEventForbidden {
                     extension: "ext.demo".into()
                 })
@@ -1716,19 +1717,19 @@ mod tests {
             ));
         });
         let text = handle.render();
-        for reason in [
-            "vault_forbidden",
-            "unknown_event_type",
-            "capability_denied",
-            "workspace_denied",
-            "hub_scope_denied",
+        for (reason, expected) in [
+            ("vault_forbidden", " 2"),
+            ("unknown_event_type", " 1"),
+            ("capability_denied", " 1"),
+            ("workspace_denied", " 1"),
+            ("hub_scope_denied", " 1"),
         ] {
             assert!(
                 text.lines()
                     .any(|line| line.starts_with("steve_security_refusals_total{")
                         && line.contains("boundary=\"extension_bus\"")
                         && line.contains(&format!("reason=\"{reason}\""))
-                        && line.ends_with(" 1")),
+                        && line.ends_with(expected)),
                 "missing {reason} in:\n{text}"
             );
         }

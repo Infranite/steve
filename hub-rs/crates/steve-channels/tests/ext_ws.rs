@@ -1240,7 +1240,7 @@ async fn inbound_v2_empty_space_backfill_cas_timeout_failures_and_metrics() {
                         bot_count: None,
                         has_external: false,
                         membership_verified_conn: None,
-                        muted: false,
+                        participation_mode: steve_types::ParticipationMode::Active,
                         now,
                         platform: Some("feishu"),
                     },
@@ -2695,6 +2695,7 @@ struct OutboxTestEnv {
     _keys: tempfile::TempDir,
     conns: Connections,
     channels: Channels,
+    self_ext: Arc<ExtWs>,
     outbox: Arc<Outbox>,
     tx: Option<tokio::sync::mpsc::Sender<Notification>>,
 }
@@ -2807,6 +2808,7 @@ impl OutboxTestEnv {
             _keys: keys,
             conns,
             channels,
+            self_ext,
             outbox,
             tx,
         }
@@ -3234,4 +3236,2425 @@ async fn ext_ws_hook_handshake_ready_does_not_overwrite_concurrent_reauth() {
         "reauth decision must remain open after stale handshake Health::Ok"
     );
     assert!(drivers.get(&conn).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ext_ws_e2e_local_write_gate_reasons_owner_command_under_reply_off_and_external_block() {
+    use steve_modules::accounts::connections::BlockScope;
+    use steve_store::channel_spaces::preferences::{self as space_prefs, Preference};
+    use steve_store::channel_spaces::registration;
+    use steve_store::testkit::channels as tk_ch;
+
+    let _metric_guard = metric_test_lock().await;
+    let counts = ensure_metric_recorder();
+
+    let h = OutboxTestEnv::with_stub(None);
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let server = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, fake.clone())
+        .await
+        .expect("start ws server");
+
+    let mut fields = BTreeMap::new();
+    fields.insert(ext_ws::URL.to_string(), Zeroizing::new(server.ws_url()));
+    fields.insert(
+        ext_ws::TOKEN.to_string(),
+        Zeroizing::new(DEFAULT_TEST_WS_TOKEN.to_string()),
+    );
+    let conn = h
+        .conns
+        .create(&caller(WS, ME), ext_ws::ADAPTER, &fields, json!({}))
+        .await
+        .expect("create ws connection")
+        .id;
+    h.flush_events().await;
+    eventually("e2e ws driver registered and subscribed", || async {
+        h.channels.drivers().get(&conn).is_some() && fake.subscriber_count() > 0
+    })
+    .await;
+
+    h.env
+        .gateway
+        .script(CHECK_HEAD, r#"{"verdict":"pass","spans":[]}"#);
+    h.env
+        .gateway
+        .script("你是一道隐私关卡", r#"{"verdict":"safe","why":"公开询问"}"#);
+    h.env.gateway.script(
+        H_SAFETY,
+        r#"{"text":"已完成查询。","needs_approval":false,"why":"按指令"}"#,
+    );
+    seed::connections::set_channel_trigger(
+        h.env.store(),
+        &json!({"on":true,"words":["/a"],"where":["*"],"who":["*"],"reply":"thread","mark":true})
+            .to_string(),
+        &conn,
+    )
+    .expect("set /a trigger");
+
+    // Seed sibling space on the same connection so we can distinguish target/local refusals
+    // from connection-wide 24h `chan_write_blocks` writes.
+    fake.upsert_space(
+        SpaceMetadata {
+            space_id: RemoteSpaceId::new("oc_sibling_e2e"),
+            kind: V2SpaceKind::Group,
+            name: "Sibling Group".into(),
+            topic: None,
+            avatar_url: None,
+            avatar_asset_id: None,
+            member_count: Some(2),
+            human_member_count: Some(2),
+            bot_member_count: Some(0),
+            external_boundary: ExternalBoundary::InternalOnly,
+            shared_space_key: None,
+            archived: false,
+            native_url: None,
+        },
+        Vec::new(),
+        false,
+    );
+    fake.inject_message(
+        RemoteSpaceId::from("oc_sibling_e2e"),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("sibling baseline"),
+        None,
+        None,
+    );
+    let peer_loc = fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("normal message"),
+        None,
+        None,
+    );
+    let peer_ext_id = peer_loc.platform_id.as_ref().unwrap().as_str().to_owned();
+
+    let space_ids_slot = Arc::new(Mutex::new(None::<(String, String, String)>));
+    eventually("group and sibling spaces persisted", || {
+        let store = h.env.store();
+        let peer_ext_id = peer_ext_id.clone();
+        let conn_id = conn.clone();
+        let slot = space_ids_slot.clone();
+        async move {
+            let out = store.read(|r| -> steve_channels::ChannelResult<_> {
+                let g = spaces::find_as(r, WS, &conn_id, DEFAULT_GROUP_SPACE, None)?;
+                let sib = spaces::find_as(r, WS, &conn_id, "oc_sibling_e2e", None)?;
+                let pm = match g.as_ref() {
+                    Some(space) => steve_store::channel_message_repo::ingress::by_external(
+                        r,
+                        &space.id,
+                        &peer_ext_id,
+                    )?,
+                    None => None,
+                };
+                Ok((g.map(|s| s.id), sib.map(|s| s.id), pm))
+            });
+            match out {
+                Ok((Some(g), Some(sib), Some(pm))) => {
+                    *slot.lock().unwrap() = Some((g, sib, pm));
+                    true
+                }
+                _ => false,
+            }
+        }
+    })
+    .await;
+    let (group_space_id, sibling_space_id, peer_msg_id) =
+        space_ids_slot.lock().unwrap().clone().unwrap();
+
+    let store = h.env.store();
+    let who = caller(WS, ME);
+    let now = h.channels.now();
+
+    let assert_no_conn_block = |label: &str| {
+        let sib_block = store
+            .read(|r| steve_channels::write_blocks::active(r, &conn, &sibling_space_id, now + 1000))
+            .unwrap();
+        assert_eq!(
+            sib_block, None,
+            "{label}: local refusal must NEVER write connection-wide chan_write_blocks"
+        );
+    };
+
+    // 1. Under `participation_mode = off`:
+    //    (a) Automated/non-trigger Outbox send fails with `space_off` (NOT `-32006`),
+    //        increments `steve_channel_v2_write_gate_total`, and writes no `chan_write_blocks`.
+    store
+        .write(|w| {
+            space_prefs::set_participation_mode(
+                w,
+                &group_space_id,
+                steve_types::ParticipationMode::Off,
+                true,
+                1,
+                now + 1,
+            )
+        })
+        .unwrap();
+
+    let before_off = metric_count(
+        counts,
+        "steve_channel_v2_write_gate_total",
+        &[("path", "send_intent"), ("result", "space_off")],
+    );
+    let d_off = h
+        .outbox
+        .submit(
+            &h.channels,
+            &who,
+            DeliveryIntent {
+                key: "k_hwg_off_auto".into(),
+                identity: PipelineIdentity::AsYou,
+                content: PipelineContent {
+                    markdown: "auto reply while off".into(),
+                    ..Default::default()
+                },
+                source_message_id: Some(peer_msg_id.clone()),
+                space_id: None,
+                party_id: None,
+                reason: "reply".into(),
+                urgency: "normal".into(),
+            },
+        )
+        .await
+        .expect("submit outbox under off");
+    let checking = || {
+        inspect::messages::message_count_by_draft(store).unwrap()[0]
+            .as_i64()
+            .unwrap()
+    };
+    eventually("draft check finishes", || async {
+        if checking() == 0 {
+            return true;
+        }
+        h.outbox.send_due(&h.channels).await;
+        checking() == 0
+    })
+    .await;
+    steve_modules::decisions::dispatch(
+        &h.env.modules,
+        &who,
+        d_off.decision_id.as_deref().unwrap(),
+        "yes",
+        "",
+    )
+    .expect("approve draft")
+    .expect("decision");
+    h.env.clock.advance(11_000);
+    assert_eq!(h.outbox.send_due(&h.channels).await, 0);
+    let err_off = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == d_off.message_id)
+        .and_then(|r| r.decision)
+        .expect("fail decision for space_off")
+        .question;
+    assert!(
+        err_off.contains("[hub_write_gate space_off]"),
+        "expected space_off tag in delivery_error, got: {err_off}"
+    );
+    assert!(!err_off.contains("只读：渠道服务不允许发送"));
+    assert!(!err_off.contains("-32006"));
+    assert_eq!(
+        metric_count(
+            counts,
+            "steve_channel_v2_write_gate_total",
+            &[("path", "send_intent"), ("result", "space_off")],
+        ) - before_off,
+        1
+    );
+    assert_no_conn_block("space_off");
+
+    //    (b) Owner `/a` (`Auth::Trigger`) succeeds under `participation_mode = off`.
+    fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+        ActorOrigin::SelfManual,
+        MessageContent::plain("/a 帮我总结一下"),
+        None,
+        None,
+    );
+    eventually(
+        "owner /a reply sent while participation_mode=off",
+        || async { fake.sent_messages().len() == 1 },
+    )
+    .await;
+
+    //    (c) Retrying a failed owner `/a` (`Auth::Decision` with `on_behalf = "proxy"`) ALSO
+    //        succeeds while `participation_mode = off`.
+    fake.fail_next_send_with(ChannelError::simple(
+        ChannelErrorCode::UnsupportedContent,
+        RetryDirective::Never,
+        ErrorScope::Operation,
+    ));
+    let retry_cmd_loc = fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+        ActorOrigin::SelfManual,
+        MessageContent::plain("/a 再试一次这个指令"),
+        None,
+        None,
+    );
+    let _ = retry_cmd_loc;
+    let failed_slot = Arc::new(Mutex::new(None::<(String, String)>));
+    eventually("failed owner /a enters failed + decision", || {
+        let slot = failed_slot.clone();
+        let off_id = d_off.message_id.clone();
+        async move {
+            let rows = tk_ch::outbound(store).unwrap();
+            let found = rows
+                .into_iter()
+                .find(|r| r.id != off_id && r.status == "failed" && r.decision.is_some());
+            if let Some(r) = found {
+                *slot.lock().unwrap() = Some((r.id, r.decision.unwrap().id));
+                true
+            } else {
+                false
+            }
+        }
+    })
+    .await;
+    let (failed_cmd_id, failed_cmd_did) = failed_slot.lock().unwrap().clone().unwrap();
+    steve_modules::decisions::dispatch(&h.env.modules, &who, &failed_cmd_did, "retry", "")
+        .expect("retry decision")
+        .expect("decision");
+    assert_eq!(h.outbox.send_due(&h.channels).await, 1);
+    assert_eq!(fake.sent_messages().len(), 2);
+    let retried_status = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == failed_cmd_id)
+        .expect("retried outbound row")
+        .status;
+    assert_eq!(retried_status, "sent");
+
+    //    (d) Peer `/a` under `participation_mode = off` is NOT an owner command -> blocked locally with
+    //        `space_off` and writes no `chan_write_blocks`.
+    let before_peer_off = metric_count(
+        counts,
+        "steve_channel_v2_write_gate_total",
+        &[("path", "send_intent"), ("result", "space_off")],
+    );
+    fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("/a 请帮我回一下"),
+        None,
+        None,
+    );
+    eventually("peer /a refused by space_off", || async {
+        metric_count(
+            counts,
+            "steve_channel_v2_write_gate_total",
+            &[("path", "send_intent"), ("result", "space_off")],
+        ) > before_peer_off
+    })
+    .await;
+    assert_eq!(fake.sent_messages().len(), 2);
+    assert_no_conn_block("peer /a space_off");
+
+    // Restore `participation_mode = active` for the remaining local refusal checks.
+    store
+        .write(|w| {
+            space_prefs::set_participation_mode(
+                w,
+                &group_space_id,
+                steve_types::ParticipationMode::Active,
+                true,
+                2,
+                now + 2,
+            )
+        })
+        .unwrap();
+
+    // 2. Local refusals via `ExtWs` `ActAsUser::send` & `Outbox`:
+    //    `disclosure_blocked`, target-only `write_blocked`, and `space_attention_blocked`.
+    let cx = h.conns.cx(WS, &conn).unwrap();
+    let act_target = ActTarget::Space {
+        ext_id: DEFAULT_GROUP_SPACE.into(),
+    };
+    let assert_local_rejected = |err: AdapterError, expected_tag: &str| {
+        let msg = err.to_string();
+        assert!(
+            matches!(err, AdapterError::Provider(ProviderError::Rejected(_))),
+            "local refusal {expected_tag} must map to Rejected (never Blocked), got: {err:?}"
+        );
+        assert!(
+            msg.contains(expected_tag),
+            "expected {expected_tag} in error message, got: {msg}"
+        );
+        assert!(
+            !msg.contains("只读：渠道服务不允许发送"),
+            "must not fake zh-CN channel read-only: {msg}"
+        );
+        assert!(!msg.contains("-32006"), "must not contain -32006: {msg}");
+    };
+
+    //    (a) disclosure_blocked (also exercised end-to-end via Outbox approve -> send_due!)
+    let d_disc = h
+        .outbox
+        .submit(
+            &h.channels,
+            &who,
+            DeliveryIntent {
+                key: "k_hwg_disc".into(),
+                identity: PipelineIdentity::AsYou,
+                content: PipelineContent {
+                    markdown: "Follow up on ConfidentialProjectAlpha today".into(),
+                    ..Default::default()
+                },
+                source_message_id: Some(peer_msg_id.clone()),
+                space_id: None,
+                party_id: None,
+                reason: "reply".into(),
+                urgency: "normal".into(),
+            },
+        )
+        .await
+        .expect("submit outbox before secret space exists");
+    eventually("disclosure draft check finishes", || async {
+        if checking() == 0 {
+            return true;
+        }
+        h.outbox.send_due(&h.channels).await;
+        checking() == 0
+    })
+    .await;
+    steve_modules::decisions::dispatch(
+        &h.env.modules,
+        &who,
+        d_disc.decision_id.as_deref().unwrap(),
+        "yes",
+        "",
+    )
+    .expect("approve disc draft")
+    .expect("decision");
+    store
+        .write(|w| {
+            registration::create(
+                w,
+                &registration::Space {
+                    ws: WS,
+                    system: ext_ws::SYSTEM,
+                    connection: &conn,
+                    kind: "group",
+                    external: "oc_secret_e2e",
+                    name: "ConfidentialProjectAlpha",
+                    member_count: 2,
+                    bot_count: None,
+                    membership_verified_conn: None,
+                    has_external: false,
+                    disclosure: "internal",
+                    participation_mode: steve_types::ParticipationMode::Active,
+                    platform: Some("feishu"),
+                    now: now + 3,
+                },
+            )
+        })
+        .unwrap();
+    h.env.clock.advance(11_000);
+    let before_disc = metric_count(
+        counts,
+        "steve_channel_v2_write_gate_total",
+        &[("path", "send_intent"), ("result", "disclosure_blocked")],
+    );
+    assert_eq!(h.outbox.send_due(&h.channels).await, 0);
+    let disc_delivery_err = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == d_disc.message_id)
+        .and_then(|r| r.decision)
+        .expect("fail decision for disclosure_blocked")
+        .question;
+    assert!(disc_delivery_err.contains("[hub_write_gate disclosure_blocked]"));
+    assert!(!disc_delivery_err.contains("只读：渠道服务不允许发送"));
+    assert!(!disc_delivery_err.contains("-32006"));
+    assert_eq!(
+        metric_count(
+            counts,
+            "steve_channel_v2_write_gate_total",
+            &[("path", "send_intent"), ("result", "disclosure_blocked")],
+        ) - before_disc,
+        1
+    );
+    assert_no_conn_block("disclosure_blocked");
+
+    //    (b) target-only `write_blocked` does NOT expand to connection-wide block on sibling space
+    store
+        .write(|w| {
+            steve_channels::write_blocks::record(
+                w,
+                WS,
+                &conn,
+                &group_space_id,
+                BlockScope::Target,
+                "target only cached reason",
+                now + 4,
+            )
+        })
+        .unwrap();
+    let before_wb = metric_count(
+        counts,
+        "steve_channel_v2_write_gate_total",
+        &[("path", "send_intent"), ("result", "write_blocked")],
+    );
+    let wb_err = ActAsUser::send(
+        &*h.self_ext,
+        &cx,
+        &act_target,
+        &OutContent::text("normal ping"),
+        &SendKey("k_act_wb".into()),
+    )
+    .await
+    .unwrap_err();
+    assert_local_rejected(wb_err, "[hub_write_gate write_blocked]");
+    assert_eq!(
+        metric_count(
+            counts,
+            "steve_channel_v2_write_gate_total",
+            &[("path", "send_intent"), ("result", "write_blocked")],
+        ) - before_wb,
+        1
+    );
+    assert_no_conn_block("target write_blocked");
+    store
+        .write(|w| steve_channels::write_blocks::lift_connection(w, &conn, true))
+        .unwrap();
+
+    //    (c) `space_attention_blocked` refuses with `[hub_write_gate space_attention_blocked]`
+    //        and writes no `chan_write_blocks`.
+    store
+        .write(|w| {
+            space_prefs::set(
+                w,
+                WS,
+                &group_space_id,
+                Preference::Attention("blocked"),
+                now + 5,
+            )
+        })
+        .unwrap();
+    let before_attn = metric_count(
+        counts,
+        "steve_channel_v2_write_gate_total",
+        &[
+            ("path", "send_intent"),
+            ("result", "space_attention_blocked"),
+        ],
+    );
+    let attn_err = ActAsUser::send(
+        &*h.self_ext,
+        &cx,
+        &act_target,
+        &OutContent::text("normal ping"),
+        &SendKey("k_act_attn".into()),
+    )
+    .await
+    .unwrap_err();
+    assert_local_rejected(attn_err, "[hub_write_gate space_attention_blocked]");
+    assert_eq!(
+        metric_count(
+            counts,
+            "steve_channel_v2_write_gate_total",
+            &[
+                ("path", "send_intent"),
+                ("result", "space_attention_blocked")
+            ],
+        ) - before_attn,
+        1
+    );
+    assert_no_conn_block("space_attention_blocked");
+    store
+        .write(|w| {
+            space_prefs::set(
+                w,
+                WS,
+                &group_space_id,
+                Preference::Attention("realtime"),
+                now + 6,
+            )
+        })
+        .unwrap();
+
+    // 3. Genuine external plugin `-32006` (`WriteForbidden`) from `FakeChannelDriver`:
+    //    MUST still map to `ProviderError::Blocked(BlockScope::Connection, ... -32006)`,
+    //    persist `connections.config["write_policy"] = "forbidden"`, and write connection-wide
+    //    24h `chan_write_blocks` (visible on the sibling space).
+    fake.fail_next_send_with(ChannelError::write_forbidden());
+    let ext_err = ActAsUser::send(
+        &*h.self_ext,
+        &cx,
+        &act_target,
+        &OutContent::text("hello external read-only"),
+        &SendKey("k_act_ext_readonly".into()),
+    )
+    .await
+    .unwrap_err();
+    match &ext_err {
+        AdapterError::Provider(ProviderError::Blocked(BlockScope::Connection, msg)) => {
+            assert!(
+                msg.contains("write_forbidden (-32006)"),
+                "expected external -32006 marker, got: {msg}"
+            );
+        }
+        other => panic!("expected Connection Blocked for genuine -32006, got: {other:?}"),
+    }
+    let conn_row = store
+        .read(|r| steve_store::Connections(r).get(&conn))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        conn_row.config.get("write_policy").and_then(|v| v.as_str()),
+        Some("forbidden")
+    );
+
+    // And when driven through Outbox (`fake.fail_next_send_with(ChannelError::write_forbidden())`
+    // while `config["write_policy"]` was not yet latched), Outbox records connection-wide 24h
+    // `chan_write_blocks` onto the sibling space as well!
+    store
+        .write(|w| {
+            let mut row = steve_store::Connections(w).get(&conn)?.unwrap();
+            row.config.as_object_mut().unwrap().remove("write_policy");
+            steve_store::Connections(w).update(&row, now + 7)
+        })
+        .unwrap();
+    let d_ext = h
+        .outbox
+        .submit(
+            &h.channels,
+            &who,
+            DeliveryIntent {
+                key: "k_hwg_ext_ro".into(),
+                identity: PipelineIdentity::AsYou,
+                content: PipelineContent {
+                    markdown: "trigger genuine -32006 in outbox".into(),
+                    ..Default::default()
+                },
+                source_message_id: Some(peer_msg_id),
+                space_id: None,
+                party_id: None,
+                reason: "reply".into(),
+                urgency: "normal".into(),
+            },
+        )
+        .await
+        .expect("submit ext ro outbox");
+    eventually("ext ro draft check finishes", || async {
+        if checking() == 0 {
+            return true;
+        }
+        h.outbox.send_due(&h.channels).await;
+        checking() == 0
+    })
+    .await;
+    steve_modules::decisions::dispatch(
+        &h.env.modules,
+        &who,
+        d_ext.decision_id.as_deref().unwrap(),
+        "yes",
+        "",
+    )
+    .expect("approve ext ro draft")
+    .expect("decision");
+    h.env.clock.advance(11_000);
+    fake.fail_next_send_with(ChannelError::write_forbidden());
+    assert_eq!(h.outbox.send_due(&h.channels).await, 0);
+
+    let ext_delivery_err = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == d_ext.message_id)
+        .and_then(|r| r.decision)
+        .expect("fail decision for external -32006")
+        .question;
+    assert!(ext_delivery_err.contains("[ext_ws write_forbidden (-32006)]"));
+    let sib_block = store
+        .read(|r| steve_channels::write_blocks::active(r, &conn, &sibling_space_id, now + 1000))
+        .unwrap();
+    assert!(
+        sib_block
+            .as_deref()
+            .is_some_and(|s| s.contains("write_forbidden (-32006)")),
+        "genuine external -32006 must write connection-wide 24h chan_write_blocks visible on sibling space, got: {sib_block:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ext_ws_reconnect_with_degraded_restricted_preserves_forbidden_policy_and_blocks_until_ready()
+ {
+    use steve_modules::accounts::connections::BlockScope;
+
+    let h = Harness::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("reconnect-add1.sock");
+
+    // 1. Connect initially healthy, then transition to genuine read-only (`Ready` + `Forbidden`)
+    //    and record a 24h `EVERY_CHAT` (`BlockScope::Connection`) write block.
+    let fake1 = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let srv1 = UnixChannelServer::bind(&sock, fake1.clone()).expect("bind srv1");
+    let conn = h.connect_unix(ext_ws::ADAPTER, &sock, json!({})).await;
+    eventually("srv1 connected and subscribed", || async {
+        h.channels.drivers().get(&conn).is_some() && fake1.subscriber_count() > 0
+    })
+    .await;
+
+    fake1.set_auth_and_write_policy(
+        AuthState::Ready,
+        WritePolicy::Forbidden,
+        Some("read_only".into()),
+    );
+    eventually(
+        "write_policy=forbidden persisted on initial session",
+        || async {
+            h.env
+                .store()
+                .read(|r| steve_store::Connections(r).get(&conn))
+                .ok()
+                .flatten()
+                .and_then(|row| row.config.get("write_policy").cloned())
+                == Some(json!("forbidden"))
+        },
+    )
+    .await;
+
+    let now = h.channels.now();
+    h.env
+        .store()
+        .write(|w| {
+            steve_channels::write_blocks::record(
+                w,
+                WS,
+                &conn,
+                "spc_any_chat",
+                BlockScope::Connection,
+                "external -32006 write_forbidden",
+                now,
+            )
+        })
+        .unwrap();
+
+    // 2. Simulate disconnect + offline reconnect with cached identity (`Degraded` + `Restricted`):
+    //    pause cleanly so srv1 closes, swap listener to srv2 preconfigured with (Degraded, Restricted),
+    //    then resume -> ExtWsHook::once runs on the degraded cached handshake.
+    let who = caller(WS, ME);
+    h.conns.patch(&who, &conn, Some(true), None).unwrap();
+    h.flush_events().await;
+    eventually("feed stopped cleanly on pause", || async {
+        h.channels.drivers().get(&conn).is_none()
+    })
+    .await;
+    drop(srv1);
+
+    let fake2 = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake2.set_auth_and_write_policy(
+        AuthState::Degraded,
+        WritePolicy::Restricted,
+        Some("gateway_disconnected".into()),
+    );
+    let srv2 = UnixChannelServer::bind(&sock, fake2.clone()).expect("bind srv2");
+    h.conns.patch(&who, &conn, Some(false), None).unwrap();
+    h.flush_events().await;
+
+    eventually(
+        "srv2 reconnected with Degraded + Restricted hello",
+        || async {
+            h.channels
+                .drivers()
+                .get(&conn)
+                .is_some_and(|b| b.effective_hello().auth_state == AuthState::Degraded)
+                && fake2.subscriber_count() > 0
+        },
+    )
+    .await;
+
+    // Live health check (`provider.rs:1333`) and fresh ephemeral health check (`provider.rs:1361`)
+    // under Degraded + Restricted must also leave persisted write_policy & chan_write_blocks intact.
+    let cx = h.conns.cx(WS, &conn).unwrap();
+    let _ = h.self_ext.health(&cx).await;
+    let cold_ext = ExtWs::with_timing(fast_timing());
+    let _ = cold_ext.health(&cx).await;
+
+    let (policy_after_degraded, block_after_degraded) = h
+        .env
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<_> {
+            let row = steve_store::Connections(r).get(&conn)?.expect("conn row");
+            let policy = row
+                .config
+                .get("write_policy")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            let active = steve_channels::write_blocks::active(r, &conn, "spc_sibling", now + 10)?;
+            Ok((policy, active))
+        })
+        .unwrap();
+    assert_eq!(
+        policy_after_degraded.as_deref(),
+        Some("forbidden"),
+        "offline Degraded + Restricted reconnect/health must NOT overwrite forbidden write_policy"
+    );
+    assert!(
+        block_after_degraded.is_some(),
+        "offline Degraded + Restricted reconnect must NOT lift EVERY_CHAT 24h block"
+    );
+
+    // 3. Recovery via live `AuthStateChanged(Ready, Allowed)` updates write_policy="allowed"
+    //    and lifts the connection-wide block (`inbound_v2.rs`).
+    fake2.set_auth_and_write_policy(AuthState::Ready, WritePolicy::Allowed, None);
+    eventually(
+        "live Ready + Allowed updates write_policy=allowed and lifts EVERY_CHAT block",
+        || async {
+            h.env
+                .store()
+                .read(|r| -> steve_channels::ChannelResult<bool> {
+                    let row = steve_store::Connections(r).get(&conn)?.expect("conn row");
+                    let pol_ok =
+                        row.config.get("write_policy").and_then(|v| v.as_str()) == Some("allowed");
+                    let block_none =
+                        steve_channels::write_blocks::active(r, &conn, "spc_sibling", now + 10)?
+                            .is_none();
+                    Ok(pol_ok && block_none)
+                })
+                .unwrap_or(false)
+        },
+    )
+    .await;
+
+    // 4. Also verify fresh handshake `ExtWsHook::once` (`feed.rs`) with `(Ready, Allowed)` lifts
+    //    an active `EVERY_CHAT` block and updates persisted `write_policy`.
+    h.conns.patch(&who, &conn, Some(true), None).unwrap();
+    h.flush_events().await;
+    eventually("feed stopped cleanly before srv3", || async {
+        h.channels.drivers().get(&conn).is_none()
+    })
+    .await;
+    drop(srv2);
+
+    h.env
+        .store()
+        .write(|w| {
+            let mut row = steve_store::Connections(w).get(&conn)?.expect("conn row");
+            row.config["write_policy"] = json!("forbidden");
+            steve_store::Connections(w).update(&row, now + 20)?;
+            steve_channels::write_blocks::record(
+                w,
+                WS,
+                &conn,
+                "spc_any_chat",
+                BlockScope::Connection,
+                "external -32006 write_forbidden",
+                now + 20,
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    let fake3 = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake3.set_auth_and_write_policy(AuthState::Ready, WritePolicy::Allowed, None);
+    let _srv3 = UnixChannelServer::bind(&sock, fake3.clone()).expect("bind srv3");
+    h.conns.patch(&who, &conn, Some(false), None).unwrap();
+    h.flush_events().await;
+    eventually(
+        "handshake Ready + Allowed lifts EVERY_CHAT block and updates write_policy=allowed",
+        || async {
+            h.env
+                .store()
+                .read(|r| -> steve_channels::ChannelResult<bool> {
+                    let row = steve_store::Connections(r).get(&conn)?.expect("conn row");
+                    let pol_ok =
+                        row.config.get("write_policy").and_then(|v| v.as_str()) == Some("allowed");
+                    let block_none =
+                        steve_channels::write_blocks::active(r, &conn, "spc_sibling", now + 25)?
+                            .is_none();
+                    Ok(pol_ok && block_none)
+                })
+                .unwrap_or(false)
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ext_ws_e2e_degraded_defers_without_unknown_backoff_and_recovers_or_expires() {
+    use steve_channels::outbound::{FAIL_OPTIONS, LATE_MS, QueueDue};
+    use steve_modules::accounts::connections::BlockScope;
+    use steve_runtime::due::DueSource;
+    use steve_store::channel_spaces::preferences as space_prefs;
+    use steve_store::testkit::channels as tk_ch;
+
+    let h = OutboxTestEnv::with_stub(None);
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let server = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, fake.clone())
+        .await
+        .expect("start ws server");
+
+    let mut fields = BTreeMap::new();
+    fields.insert(ext_ws::URL.to_string(), Zeroizing::new(server.ws_url()));
+    fields.insert(
+        ext_ws::TOKEN.to_string(),
+        Zeroizing::new(DEFAULT_TEST_WS_TOKEN.to_string()),
+    );
+    let conn = h
+        .conns
+        .create(&caller(WS, ME), ext_ws::ADAPTER, &fields, json!({}))
+        .await
+        .expect("create ws connection")
+        .id;
+    h.flush_events().await;
+    eventually("degraded e2e driver ready", || async {
+        h.channels.drivers().get(&conn).is_some() && fake.subscriber_count() > 0
+    })
+    .await;
+
+    h.env
+        .gateway
+        .script(CHECK_HEAD, r#"{"verdict":"pass","spans":[]}"#);
+
+    fake.upsert_space(
+        SpaceMetadata {
+            space_id: RemoteSpaceId::new("oc_sibling_deg"),
+            kind: V2SpaceKind::Group,
+            name: "Sibling Group".into(),
+            topic: None,
+            avatar_url: None,
+            avatar_asset_id: None,
+            member_count: Some(2),
+            human_member_count: Some(2),
+            bot_member_count: Some(0),
+            external_boundary: ExternalBoundary::InternalOnly,
+            shared_space_key: None,
+            archived: false,
+            native_url: None,
+        },
+        Vec::new(),
+        false,
+    );
+    fake.inject_message(
+        RemoteSpaceId::from("oc_sibling_deg"),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("sibling ping"),
+        None,
+        None,
+    );
+    let peer_loc = fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("main ping"),
+        None,
+        None,
+    );
+    let peer_ext = peer_loc.platform_id.as_ref().unwrap().as_str().to_owned();
+
+    let ids_slot = Arc::new(Mutex::new(None::<(String, String, String)>));
+    eventually("spaces and peer message persisted", || {
+        let store = h.env.store();
+        let peer_ext = peer_ext.clone();
+        let conn_id = conn.clone();
+        let slot = ids_slot.clone();
+        async move {
+            let res = store.read(|r| -> steve_channels::ChannelResult<_> {
+                let g = spaces::find_as(r, WS, &conn_id, DEFAULT_GROUP_SPACE, None)?;
+                let sib = spaces::find_as(r, WS, &conn_id, "oc_sibling_deg", None)?;
+                let pm = match g.as_ref() {
+                    Some(s) => steve_store::channel_message_repo::ingress::by_external(
+                        r, &s.id, &peer_ext,
+                    )?,
+                    None => None,
+                };
+                Ok((g.map(|s| s.id), sib.map(|s| s.id), pm))
+            });
+            if let Ok((Some(g), Some(sib), Some(pm))) = res {
+                *slot.lock().unwrap() = Some((g, sib, pm));
+                true
+            } else {
+                false
+            }
+        }
+    })
+    .await;
+    let (group_space_id, sibling_space_id, peer_msg_id) = ids_slot.lock().unwrap().clone().unwrap();
+
+    let store = h.env.store();
+    let who = caller(WS, ME);
+    let due = QueueDue {
+        channels: h.channels.downgrade(),
+        outbox: h.outbox.clone(),
+    };
+    let approve_and_make_due = |key: &str, text: &str| {
+        let store = store.clone();
+        let outbox = h.outbox.clone();
+        let channels = h.channels.clone();
+        let modules = h.env.modules.clone();
+        let who = who.clone();
+        let peer_msg_id = peer_msg_id.clone();
+        let key = key.to_string();
+        let text = text.to_string();
+        async move {
+            let d = outbox
+                .submit(
+                    &channels,
+                    &who,
+                    DeliveryIntent {
+                        key,
+                        identity: PipelineIdentity::AsYou,
+                        content: PipelineContent {
+                            markdown: text,
+                            ..Default::default()
+                        },
+                        source_message_id: Some(peer_msg_id),
+                        space_id: None,
+                        party_id: None,
+                        reason: "reply".into(),
+                        urgency: "normal".into(),
+                    },
+                )
+                .await
+                .expect("submit outbox");
+            eventually("draft check settles", || async {
+                let pending = tk_ch::inspect::messages::message_count_by_draft(&store).unwrap()[0]
+                    .as_i64()
+                    .unwrap();
+                if pending == 0 {
+                    return true;
+                }
+                outbox.send_due(&channels).await;
+                false
+            })
+            .await;
+            steve_modules::decisions::dispatch(
+                &modules,
+                &who,
+                d.decision_id.as_deref().unwrap(),
+                "yes",
+                "",
+            )
+            .expect("approve draft")
+            .expect("decision");
+            d.message_id
+        }
+    };
+
+    // 1. Sustained Degraded: keeps status = "pending", first_at = NULL, exponentially backs off
+    //    (2s -> 4s -> 8s instead of hammering every 2s), and after LATE_MS fails with FAIL_OPTIONS.
+    let m1 = approve_and_make_due("k_deg_sustain", "msg during degraded outage").await;
+    fake.set_auth_and_write_policy(
+        AuthState::Degraded,
+        WritePolicy::Allowed,
+        Some("reconnecting".into()),
+    );
+    eventually("driver sees Degraded", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Degraded)
+    })
+    .await;
+
+    let t_send_at = h.env.clock.advance(11_000);
+    due.run_due(t_send_at).await.expect("run_due #1");
+
+    let row1 = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == m1)
+        .unwrap();
+    assert_eq!(
+        row1.status, "pending",
+        "pre-dispatch Degraded must stay pending, never unknown"
+    );
+    let ss1 = store
+        .read(|r| steve_channels::send_state::get(r, &m1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ss1.first_at, None,
+        "pre-dispatch Degraded must not set first_at"
+    );
+    assert_eq!(ss1.attempts, 0);
+    assert!(fake.sent_messages().is_empty());
+
+    let next1 = due.next_due().await.unwrap().expect("deferred next_due #1");
+    assert_eq!(next1, t_send_at + 2_000);
+
+    let t_half = h.env.clock.advance(1_500);
+    due.run_due(t_half).await.unwrap();
+    assert_eq!(due.next_due().await.unwrap(), Some(next1));
+
+    let t2 = h.env.clock.advance(500);
+    due.run_due(t2).await.unwrap();
+    let next2 = due.next_due().await.unwrap().expect("deferred next_due #2");
+    assert!(
+        next2 >= t2 + 4_000,
+        "exponential backoff #2 must be >=4s, got {}",
+        next2 - t2
+    );
+
+    // 2s later tick is skipped cleanly without retrying!
+    let t_skip = h.env.clock.advance(2_000);
+    due.run_due(t_skip).await.unwrap();
+    assert_eq!(due.next_due().await.unwrap(), Some(next2));
+
+    let t3 = h.env.clock.advance(2_000);
+    due.run_due(t3).await.unwrap();
+    let next3 = due.next_due().await.unwrap().expect("deferred next_due #3");
+    assert!(
+        next3 >= t3 + 8_000,
+        "exponential backoff #3 must be >=8s, got {}",
+        next3 - t3
+    );
+
+    // Reaching LATE_MS (1h) transitions pending -> failed with FAIL_OPTIONS (not UNKNOWN_OPTIONS).
+    let target_late = t_send_at + LATE_MS + 1;
+    let t_late = h.env.clock.advance(target_late - t3);
+    due.run_due(t_late).await.unwrap();
+    let failed1 = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == m1)
+        .unwrap();
+    assert_eq!(failed1.status, "failed");
+    let dec1 = failed1.decision.expect("late defer fail decision card");
+    assert_eq!(
+        dec1.options.iter().map(String::as_str).collect::<Vec<_>>(),
+        FAIL_OPTIONS
+    );
+    assert!(
+        !dec1.question.contains("可能已经发出"),
+        "must not claim possibly sent: {}",
+        dec1.question
+    );
+    assert!(
+        store
+            .read(|r| steve_channels::write_blocks::active(r, &conn, &sibling_space_id, t_late))
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Degraded -> recovers to Ready while ParticipationMode::Off: fails immediately (NOT unknown).
+    fake.set_auth_and_write_policy(AuthState::Ready, WritePolicy::Allowed, None);
+    eventually("driver ready for m2 setup", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+    })
+    .await;
+    let m2 = approve_and_make_due("k_deg_rec_local", "msg recovers into space_off").await;
+    fake.set_auth_and_write_policy(
+        AuthState::Degraded,
+        WritePolicy::Allowed,
+        Some("reconnecting".into()),
+    );
+    eventually("driver Degraded for m2", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Degraded)
+    })
+    .await;
+    let t_m2 = h.env.clock.advance(11_000);
+    due.run_due(t_m2).await.unwrap();
+    assert_eq!(
+        tk_ch::outbound(store)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == m2)
+            .unwrap()
+            .status,
+        "pending"
+    );
+
+    store
+        .write(|w| {
+            space_prefs::set_participation_mode(
+                w,
+                &group_space_id,
+                steve_types::ParticipationMode::Off,
+                true,
+                3,
+                t_m2 + 1,
+            )
+        })
+        .unwrap();
+    fake.set_auth_and_write_policy(AuthState::Ready, WritePolicy::Allowed, None);
+    eventually("driver Ready for m2", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+    })
+    .await;
+    due.run_due(h.channels.now()).await.unwrap();
+    let res2 = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == m2)
+        .unwrap();
+    assert_eq!(
+        res2.status, "failed",
+        "recovered local refusal must become failed, not unknown"
+    );
+    assert!(
+        res2.decision
+            .as_ref()
+            .is_some_and(|d| d.question.contains("[hub_write_gate space_off]")),
+        "expected space_off card: {:?}",
+        res2.decision
+    );
+    assert!(
+        store
+            .read(|r| steve_channels::write_blocks::active(
+                r,
+                &conn,
+                &sibling_space_id,
+                h.channels.now()
+            ))
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Degraded -> recovers to Ready -> upstream -32006 WriteForbidden:
+    //    becomes failed AND records 24h connection write block (NOT swallowed into unknown).
+    store
+        .write(|w| {
+            space_prefs::set_participation_mode(
+                w,
+                &group_space_id,
+                steve_types::ParticipationMode::Active,
+                true,
+                4,
+                h.channels.now() + 1,
+            )
+        })
+        .unwrap();
+    let m3 = approve_and_make_due("k_deg_rec_ext32006", "msg recovers into -32006").await;
+    fake.set_auth_and_write_policy(
+        AuthState::Degraded,
+        WritePolicy::Allowed,
+        Some("reconnecting".into()),
+    );
+    eventually("driver Degraded for m3", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Degraded)
+    })
+    .await;
+    let t_m3 = h.env.clock.advance(11_000);
+    due.run_due(t_m3).await.unwrap();
+    assert_eq!(
+        tk_ch::outbound(store)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == m3)
+            .unwrap()
+            .status,
+        "pending"
+    );
+
+    fake.fail_next_send_with(ChannelError::write_forbidden());
+    fake.set_auth_and_write_policy(AuthState::Ready, WritePolicy::Allowed, None);
+    eventually("driver Ready for m3", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+    })
+    .await;
+    due.run_due(h.channels.now()).await.unwrap();
+    let res3 = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == m3)
+        .unwrap();
+    assert_eq!(
+        res3.status, "failed",
+        "recovered -32006 must fail cleanly, not loop as unknown"
+    );
+    let q3 = res3.decision.expect("-32006 decision card").question;
+    assert!(
+        q3.contains("[ext_ws write_forbidden (-32006)]"),
+        "expected -32006 card: {q3}"
+    );
+    let block = store
+        .read(|r| {
+            steve_channels::write_blocks::active(r, &conn, &sibling_space_id, h.channels.now())
+        })
+        .unwrap();
+    assert!(
+        block
+            .as_deref()
+            .is_some_and(|s| s.contains("write_forbidden (-32006)")),
+        "recovered -32006 must record connection write_blocks: {block:?}"
+    );
+    let _ = BlockScope::Connection;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ext_ws_e2e_settle_unknown_applies_backoff_during_dedup_window() {
+    use steve_channels::outbound::QueueDue;
+    use steve_runtime::due::DueSource;
+    use steve_store::testkit::channels as tk_ch;
+
+    let h = OutboxTestEnv::with_stub(None);
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let server = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, fake.clone())
+        .await
+        .expect("start ws server");
+    let mut fields = BTreeMap::new();
+    fields.insert(ext_ws::URL.to_string(), Zeroizing::new(server.ws_url()));
+    fields.insert(
+        ext_ws::TOKEN.to_string(),
+        Zeroizing::new(DEFAULT_TEST_WS_TOKEN.to_string()),
+    );
+    let conn = h
+        .conns
+        .create(&caller(WS, ME), ext_ws::ADAPTER, &fields, json!({}))
+        .await
+        .expect("create ws connection")
+        .id;
+    h.flush_events().await;
+    eventually("driver ready for unknown backoff test", || async {
+        h.channels.drivers().get(&conn).is_some() && fake.subscriber_count() > 0
+    })
+    .await;
+
+    h.env
+        .gateway
+        .script(CHECK_HEAD, r#"{"verdict":"pass","spans":[]}"#);
+    let peer_loc = fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("ping"),
+        None,
+        None,
+    );
+    let peer_ext = peer_loc.platform_id.as_ref().unwrap().as_str().to_owned();
+    let peer_slot = Arc::new(Mutex::new(None::<String>));
+    eventually("peer msg stored", || {
+        let store = h.env.store();
+        let peer_ext = peer_ext.clone();
+        let conn_id = conn.clone();
+        let slot = peer_slot.clone();
+        async move {
+            let pm = store
+                .read(|r| -> steve_channels::ChannelResult<_> {
+                    let Some(g) = spaces::find_as(r, WS, &conn_id, DEFAULT_GROUP_SPACE, None)?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(steve_store::channel_message_repo::ingress::by_external(
+                        r, &g.id, &peer_ext,
+                    )?)
+                })
+                .ok()
+                .flatten();
+            if let Some(id) = pm {
+                *slot.lock().unwrap() = Some(id);
+                true
+            } else {
+                false
+            }
+        }
+    })
+    .await;
+    let peer_msg_id = peer_slot.lock().unwrap().clone().unwrap();
+    let store = h.env.store();
+    let who = caller(WS, ME);
+
+    let d = h
+        .outbox
+        .submit(
+            &h.channels,
+            &who,
+            DeliveryIntent {
+                key: "k_unk_backoff".into(),
+                identity: PipelineIdentity::AsYou,
+                content: PipelineContent {
+                    markdown: "hello post-dispatch timeout".into(),
+                    ..Default::default()
+                },
+                source_message_id: Some(peer_msg_id),
+                space_id: None,
+                party_id: None,
+                reason: "reply".into(),
+                urgency: "normal".into(),
+            },
+        )
+        .await
+        .expect("submit outbox");
+    eventually("draft check settles", || async {
+        let pending = tk_ch::inspect::messages::message_count_by_draft(store).unwrap()[0]
+            .as_i64()
+            .unwrap();
+        if pending == 0 {
+            return true;
+        }
+        h.outbox.send_due(&h.channels).await;
+        false
+    })
+    .await;
+    steve_modules::decisions::dispatch(
+        &h.env.modules,
+        &who,
+        d.decision_id.as_deref().unwrap(),
+        "yes",
+        "",
+    )
+    .expect("approve draft")
+    .expect("decision");
+    let now_unk = h.env.clock.advance(11_000);
+    fake.fail_next_send_with(ChannelError::simple(
+        ChannelErrorCode::NetworkTimeout,
+        RetryDirective::Backoff,
+        ErrorScope::Operation,
+    ));
+    let due = QueueDue {
+        channels: h.channels.downgrade(),
+        outbox: h.outbox.clone(),
+    };
+    due.run_due(now_unk)
+        .await
+        .expect("run_due triggers timeout");
+    let ss0 = store
+        .read(|r| steve_channels::send_state::get(r, &d.message_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ss0.attempts, 1);
+    assert!(ss0.first_at.is_some());
+
+    // Start background maintenance queue: must NOT retry every 2s inside the unknown backoff window.
+    let q = h.outbox.clone().spawn_queue(&h.channels);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        store
+            .read(|r| steve_channels::send_state::get(r, &d.message_id))
+            .unwrap()
+            .unwrap()
+            .attempts,
+        1
+    );
+
+    // At +2s and +4s, attempts must still be 1 (initial unknown backoff >= 5s).
+    h.env.clock.advance(2_000);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        store
+            .read(|r| steve_channels::send_state::get(r, &d.message_id))
+            .unwrap()
+            .unwrap()
+            .attempts,
+        1,
+        "settle_unknown must back off past 2s tick"
+    );
+
+    h.env.clock.advance(2_000);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        store
+            .read(|r| steve_channels::send_state::get(r, &d.message_id))
+            .unwrap()
+            .unwrap()
+            .attempts,
+        1,
+        "settle_unknown must back off past 4s tick"
+    );
+
+    // Advance past 5s backoff -> retry succeeds cleanly!
+    h.env.clock.advance(2_000);
+    eventually("unknown message recovers after backoff", || async {
+        tk_ch::outbound(store)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == d.message_id)
+            .is_some_and(|r| r.status == "sent")
+    })
+    .await;
+    q.stop();
+    q.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ext_ws_e2e_reply_style_message_retry_approve_and_fail_closed_mixed_sources() {
+    use steve_store::channel_spaces::preferences as space_prefs;
+    use steve_store::testkit::channels as tk_ch;
+
+    let h = OutboxTestEnv::with_stub(None);
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let server = WsChannelServer::start(DEFAULT_TEST_WS_TOKEN, fake.clone())
+        .await
+        .expect("start ws server");
+    let mut fields = BTreeMap::new();
+    fields.insert(ext_ws::URL.to_string(), Zeroizing::new(server.ws_url()));
+    fields.insert(
+        ext_ws::TOKEN.to_string(),
+        Zeroizing::new(DEFAULT_TEST_WS_TOKEN.to_string()),
+    );
+    let conn = h
+        .conns
+        .create(&caller(WS, ME), ext_ws::ADAPTER, &fields, json!({}))
+        .await
+        .expect("create ws connection")
+        .id;
+    h.flush_events().await;
+    eventually("driver ready for reply=message test", || async {
+        h.channels.drivers().get(&conn).is_some() && fake.subscriber_count() > 0
+    })
+    .await;
+
+    h.env
+        .gateway
+        .script(CHECK_HEAD, r#"{"verdict":"pass","spans":[]}"#);
+    h.env
+        .gateway
+        .script("你是一道隐私关卡", r#"{"verdict":"safe","why":"公开询问"}"#);
+    h.env.gateway.script(
+        H_SAFETY,
+        r#"{"text":"已完成查询。","needs_approval":false,"why":"按指令"}"#,
+    );
+    seed::connections::set_channel_trigger(
+        h.env.store(),
+        &json!({"on":true,"words":["/a"],"where":["*"],"who":["*"],"reply":"message","mark":true})
+            .to_string(),
+        &conn,
+    )
+    .expect("set reply=message /a trigger");
+
+    let peer_loc = fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("peer msg"),
+        None,
+        None,
+    );
+    let peer_ext = peer_loc.platform_id.as_ref().unwrap().as_str().to_owned();
+    let slot = Arc::new(Mutex::new(None::<(String, String)>));
+    eventually("group and peer msg stored", || {
+        let store = h.env.store();
+        let peer_ext = peer_ext.clone();
+        let conn_id = conn.clone();
+        let slot = slot.clone();
+        async move {
+            let out = store.read(|r| -> steve_channels::ChannelResult<_> {
+                let g = spaces::find_as(r, WS, &conn_id, DEFAULT_GROUP_SPACE, None)?;
+                let pm = match g.as_ref() {
+                    Some(s) => steve_store::channel_message_repo::ingress::by_external(
+                        r, &s.id, &peer_ext,
+                    )?,
+                    None => None,
+                };
+                Ok((g.map(|s| s.id), pm))
+            });
+            if let Ok((Some(g), Some(pm))) = out {
+                *slot.lock().unwrap() = Some((g, pm));
+                true
+            } else {
+                false
+            }
+        }
+    })
+    .await;
+    let (group_space_id, peer_msg_id) = slot.lock().unwrap().clone().unwrap();
+    let store = h.env.store();
+    let who = caller(WS, ME);
+    let now = h.channels.now();
+
+    store
+        .write(|w| {
+            space_prefs::set_participation_mode(
+                w,
+                &group_space_id,
+                steve_types::ParticipationMode::Off,
+                true,
+                1,
+                now + 1,
+            )
+        })
+        .unwrap();
+
+    // 1. `reply = "message"` clears `row.reply_to`: retry (`fail/retry`) of failed owner `/a` MUST pass!
+    fake.fail_next_send_with(ChannelError::simple(
+        ChannelErrorCode::UnsupportedContent,
+        RetryDirective::Never,
+        ErrorScope::Operation,
+    ));
+    fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+        ActorOrigin::SelfManual,
+        MessageContent::plain("/a 重试发送"),
+        None,
+        None,
+    );
+    let failed_slot = Arc::new(Mutex::new(None::<(String, String)>));
+    eventually("failed owner /a with reply=message enters failed", || {
+        let slot = failed_slot.clone();
+        async move {
+            let found = tk_ch::outbound(store)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.status == "failed" && r.decision.is_some());
+            if let Some(r) = found {
+                *slot.lock().unwrap() = Some((r.id, r.decision.unwrap().id));
+                true
+            } else {
+                false
+            }
+        }
+    })
+    .await;
+    let (m_retry, d_retry) = failed_slot.lock().unwrap().clone().unwrap();
+    let row_retry = store
+        .read(|r| steve_store::channel_message_repo::outbound::send_row(r, &m_retry))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_retry.reply_to, None, "reply=message clears reply_to");
+    assert_eq!(row_retry.on_behalf, "proxy");
+
+    steve_modules::decisions::dispatch(&h.env.modules, &who, &d_retry, "retry", "")
+        .expect("retry dispatch")
+        .expect("decision");
+    h.env.clock.advance(11_000);
+    assert_eq!(h.outbox.send_due(&h.channels).await, 1);
+    assert_eq!(fake.sent_messages().len(), 1);
+
+    // 2. `approve/yes` on owner `/a` draft (`needs_approval = true`) under `reply = "message"` MUST pass!
+    h.env.gateway.unscript(H_SAFETY);
+    h.env.gateway.script(
+        H_SAFETY,
+        r#"{"text":"草稿待审批。","needs_approval":true,"why":"需要确认"}"#,
+    );
+    fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+        ActorOrigin::SelfManual,
+        MessageContent::plain("/a 写个草稿"),
+        None,
+        None,
+    );
+    let draft_slot = Arc::new(Mutex::new(None::<(String, String)>));
+    eventually("draft owner /a under reply=message created", || {
+        let slot = draft_slot.clone();
+        let outbox = h.outbox.clone();
+        let channels = h.channels.clone();
+        async move {
+            let found = tk_ch::outbound(store)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.status == "draft" && r.decision.is_some());
+            if let Some(r) = found {
+                *slot.lock().unwrap() = Some((r.id, r.decision.unwrap().id));
+                true
+            } else {
+                outbox.send_due(&channels).await;
+                false
+            }
+        }
+    })
+    .await;
+    let (m_approve, d_approve) = draft_slot.lock().unwrap().clone().unwrap();
+    steve_modules::decisions::dispatch(&h.env.modules, &who, &d_approve, "yes", "")
+        .expect("approve draft")
+        .expect("decision");
+    h.env.clock.advance(11_000);
+    assert_eq!(h.outbox.send_due(&h.channels).await, 1);
+    assert_eq!(fake.sent_messages().len(), 2);
+    assert_eq!(
+        tk_ch::outbound(store)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == m_approve)
+            .unwrap()
+            .status,
+        "sent"
+    );
+
+    // 3. Multi-source bound row containing ANY non-owner source MUST fail closed as `space_off`.
+    fake.inject_message(
+        RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"),
+        ActorOrigin::SelfManual,
+        MessageContent::plain("/a 混入他人源"),
+        None,
+        None,
+    );
+    let mixed_slot = Arc::new(Mutex::new(None::<(String, String)>));
+    eventually("mixed-source owner /a draft created", || {
+        let slot = mixed_slot.clone();
+        let outbox = h.outbox.clone();
+        let channels = h.channels.clone();
+        async move {
+            let found = tk_ch::outbound(store)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.status == "draft" && r.decision.is_some());
+            if let Some(r) = found {
+                *slot.lock().unwrap() = Some((r.id, r.decision.unwrap().id));
+                true
+            } else {
+                outbox.send_due(&channels).await;
+                false
+            }
+        }
+    })
+    .await;
+    let (m_mixed, d_mixed) = mixed_slot.lock().unwrap().clone().unwrap();
+    store
+        .write(|w| {
+            steve_store::channel_message_repo::incoming_reactions::record_reply_source(
+                w,
+                &m_mixed,
+                &peer_msg_id,
+            )
+        })
+        .unwrap();
+    steve_modules::decisions::dispatch(&h.env.modules, &who, &d_mixed, "yes", "")
+        .expect("approve mixed draft")
+        .expect("decision");
+    h.env.clock.advance(11_000);
+    assert_eq!(h.outbox.send_due(&h.channels).await, 0);
+    let mixed_err = tk_ch::outbound(store)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == m_mixed)
+        .and_then(|r| r.decision)
+        .expect("fail card for mixed sources")
+        .question;
+    assert!(
+        mixed_err.contains("[hub_write_gate space_off]"),
+        "mixed source must fail closed as space_off, got: {mixed_err}"
+    );
+    assert_eq!(fake.sent_messages().len(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ext_ws_reconnect_reclaims_post_connect_contact_and_attaches_unclaimed_keys() {
+    use steve_channel_api::{IdentityKey, IdentityKeyKind};
+    use steve_modules::accounts::{Hints, identify};
+    use steve_store::testkit::modules::connections_pairing as acc_fixture;
+
+    let h = Harness::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_self = tmp.path().join("reclaim-self.sock");
+    let sock_bot = tmp.path().join("reclaim-bot.sock");
+
+    // 1. Initial DelegatedUser connect WITHOUT cross_app_keys: only `fake-realm-1:id:ou_owner_1`
+    //    is bound to 我.
+    let fake1 = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake1.set_self_principal(PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"));
+    let srv1 = UnixChannelServer::bind(&sock_self, fake1.clone()).expect("bind srv1");
+    let conn = h.connect_unix(ext_ws::ADAPTER, &sock_self, json!({})).await;
+    eventually("srv1 connected", || async {
+        h.channels.drivers().get(&conn).is_some() && fake1.subscriber_count() > 0
+    })
+    .await;
+
+    // 2. Also connect a bot (`ext_ws.bot`) initially without cross_app_keys.
+    let fake_bot1 = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    fake_bot1.set_self_principal(PrincipalRef::bot(DEFAULT_BOT_ID, "Steve Bot"));
+    let srv_bot1 = UnixChannelServer::bind(&sock_bot, fake_bot1.clone()).expect("bind srv_bot1");
+    let bot_conn = h
+        .connect_unix(ext_ws::BOT_ADAPTER, &sock_bot, json!({}))
+        .await;
+    eventually("bot srv1 connected", || async {
+        h.channels.drivers().get(&bot_conn).is_some() && fake_bot1.subscriber_count() > 0
+    })
+    .await;
+
+    // 3. Pause both cleanly so servers swap cleanly while offline.
+    let who = caller(WS, ME);
+    h.conns.patch(&who, &conn, Some(true), None).unwrap();
+    h.conns.patch(&who, &bot_conn, Some(true), None).unwrap();
+    h.flush_events().await;
+    eventually("both feeds paused", || async {
+        h.channels.drivers().get(&conn).is_none() && h.channels.drivers().get(&bot_conn).is_none()
+    })
+    .await;
+    drop(srv1);
+    drop(srv_bot1);
+
+    // 4. After initial connect, contacts holding `{realm}:stable:{union}` are seen (e.g. via
+    //    inbound messages or peer sync); `mail` key `owner_reclaim@example.com` stays unclaimed.
+    let (seen_union, seen_bot_union) = h
+        .env
+        .store()
+        .write(|tx| {
+            let u = identify(
+                tx,
+                WS,
+                ME,
+                ext_ws::SYSTEM,
+                "fake-realm-1:stable:on_owner_reclaim",
+                &Hints::default(),
+            )?
+            .party_id;
+            let b = identify(
+                tx,
+                WS,
+                ME,
+                ext_ws::SYSTEM,
+                "fake-realm-1:stable:on_bot_reclaim",
+                &Hints::default(),
+            )?
+            .party_id;
+            Ok::<_, steve_modules::ApiError>((u, b))
+        })
+        .unwrap();
+
+    // 5. Reconnect with Ready hello now carrying `UnionId` + `Email` on `self_principal`.
+    let fake2 = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake2.set_self_principal(
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner")
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::UnionId,
+                "on_owner_reclaim",
+            ))
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::Email,
+                "Owner_Reclaim@example.com",
+            )),
+    );
+    let _srv2 = UnixChannelServer::bind(&sock_self, fake2.clone()).expect("bind srv2");
+
+    let fake_bot2 = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    fake_bot2.set_self_principal(
+        PrincipalRef::bot(DEFAULT_BOT_ID, "Steve Bot")
+            .with_cross_app_key(IdentityKey::new(IdentityKeyKind::UnionId, "on_bot_reclaim")),
+    );
+    let _srv_bot2 = UnixChannelServer::bind(&sock_bot, fake_bot2.clone()).expect("bind srv_bot2");
+
+    h.conns.patch(&who, &conn, Some(false), None).unwrap();
+    h.conns.patch(&who, &bot_conn, Some(false), None).unwrap();
+    h.flush_events().await;
+    eventually("reconnected drivers ready", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+            && fake2.subscriber_count() > 0
+            && h.channels
+                .drivers()
+                .get(&bot_conn)
+                .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+            && fake_bot2.subscriber_count() > 0
+    })
+    .await;
+
+    let me_id = acc_fixture::owner_contact(h.env.store(), ME)
+        .unwrap()
+        .as_str()
+        .expect("me")
+        .to_string();
+
+    // Wait briefly / verify reclaim happened during ExtWsHook::once().
+    eventually("self union contact merged into 我", || async {
+        acc_fixture::party_status(h.env.store(), &seen_union).ok() == Some(json!("merged"))
+    })
+    .await;
+    assert_eq!(
+        acc_fixture::merged_into(h.env.store(), &seen_union).unwrap(),
+        json!(me_id)
+    );
+
+    let mail_party = h
+        .env
+        .store()
+        .read(|r| {
+            let acc = steve_store::Accounts(r)
+                .by_handle(WS, "email", "owner_reclaim@example.com")?
+                .expect("mail handle attached to 我");
+            let row = steve_store::Accounts(r)
+                .get(&acc)?
+                .expect("mail account row");
+            Ok::<_, steve_store::StoreError>(row.party_id)
+        })
+        .unwrap();
+    assert_eq!(mail_party, me_id);
+
+    // Bot reconnect must NEVER claim or merge into 我.
+    assert_eq!(
+        acc_fixture::party_status(h.env.store(), &seen_bot_union).unwrap(),
+        json!("active")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ext_ws_reconnect_degraded_skips_reclaim_confirmed_proposes_once_and_unproven_me_refuses() {
+    use steve_channel_api::{IdentityKey, IdentityKeyKind};
+    use steve_modules::accounts::{Hints, identify};
+    use steve_store::testkit::modules::connections_pairing as acc_fixture;
+
+    let h = Harness::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("reclaim-edge.sock");
+    let who = caller(WS, ME);
+
+    // 1. Initial DelegatedUser connect without cross_app_keys.
+    let fake1 = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake1.set_self_principal(PrincipalRef::human(DEFAULT_OWNER_ID, "Owner"));
+    let srv1 = UnixChannelServer::bind(&sock, fake1.clone()).expect("bind srv1");
+    let conn = h.connect_unix(ext_ws::ADAPTER, &sock, json!({})).await;
+    eventually("srv1 connected", || async {
+        h.channels.drivers().get(&conn).is_some() && fake1.subscriber_count() > 0
+    })
+    .await;
+
+    h.conns.patch(&who, &conn, Some(true), None).unwrap();
+    h.flush_events().await;
+    eventually("paused", || async {
+        h.channels.drivers().get(&conn).is_none()
+    })
+    .await;
+    drop(srv1);
+
+    let me_id = acc_fixture::owner_contact(h.env.store(), ME)
+        .unwrap()
+        .as_str()
+        .expect("me")
+        .to_string();
+
+    // Seed an unconfirmed contact (`on_degraded`) AND a manually confirmed contact (`on_manual`).
+    let (seen_unconf, seen_manual) = h
+        .env
+        .store()
+        .write(|tx| {
+            let u = identify(
+                tx,
+                WS,
+                ME,
+                ext_ws::SYSTEM,
+                "fake-realm-1:stable:on_degraded",
+                &Hints::default(),
+            )?
+            .party_id;
+            let m = identify(
+                tx,
+                WS,
+                ME,
+                ext_ws::SYSTEM,
+                "fake-realm-1:stable:on_manual",
+                &Hints::default(),
+            )?
+            .party_id;
+            Ok::<_, steve_modules::ApiError>((u, m))
+        })
+        .unwrap();
+    acc_fixture::confirm_contact(h.env.store(), &seen_manual).expect("confirm manual");
+
+    // 2. Reconnect with `AuthState::Degraded`: must NOT reclaim or propose yet.
+    let fake2 = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake2.set_self_principal(
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner")
+            .with_cross_app_key(IdentityKey::new(IdentityKeyKind::UnionId, "on_degraded"))
+            .with_cross_app_key(IdentityKey::new(IdentityKeyKind::UnionId, "on_manual")),
+    );
+    fake2.set_auth_and_write_policy(
+        AuthState::Degraded,
+        WritePolicy::Restricted,
+        Some("gateway_disconnected".into()),
+    );
+    let srv2 = UnixChannelServer::bind(&sock, fake2.clone()).expect("bind srv2");
+    h.conns.patch(&who, &conn, Some(false), None).unwrap();
+    h.flush_events().await;
+    eventually("degraded srv2 connected", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Degraded)
+            && fake2.subscriber_count() > 0
+    })
+    .await;
+    assert_eq!(
+        acc_fixture::party_status(h.env.store(), &seen_unconf).unwrap(),
+        json!("active"),
+        "Degraded handshake must not auto-merge into 我"
+    );
+    assert!(
+        acc_fixture::open_merge_proposals(h.env.store(), &seen_manual, &me_id)
+            .unwrap()
+            .is_empty(),
+        "Degraded handshake must not open merge proposal"
+    );
+
+    // 3. Reconnect with `AuthState::Ready`: `seen_unconf` merges, `seen_manual` opens one proposal.
+    h.conns.patch(&who, &conn, Some(true), None).unwrap();
+    h.flush_events().await;
+    eventually("paused before ready", || async {
+        h.channels.drivers().get(&conn).is_none()
+    })
+    .await;
+    drop(srv2);
+
+    let fake3 = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake3.set_self_principal(
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner")
+            .with_cross_app_key(IdentityKey::new(IdentityKeyKind::UnionId, "on_degraded"))
+            .with_cross_app_key(IdentityKey::new(IdentityKeyKind::UnionId, "on_manual")),
+    );
+    let srv3 = UnixChannelServer::bind(&sock, fake3.clone()).expect("bind srv3");
+    h.conns.patch(&who, &conn, Some(false), None).unwrap();
+    h.flush_events().await;
+    eventually("ready srv3 reclaimed unconfirmed", || async {
+        acc_fixture::party_status(h.env.store(), &seen_unconf).ok() == Some(json!("merged"))
+            && acc_fixture::open_merge_proposals(h.env.store(), &seen_manual, &me_id)
+                .ok()
+                .is_some_and(|v| v.len() == 1)
+    })
+    .await;
+    assert_eq!(
+        acc_fixture::party_status(h.env.store(), &seen_manual).unwrap(),
+        json!("active")
+    );
+
+    // 4. Reconnect again: no duplicate open proposal; and if me loses `"me"` rel (`129.sql` shape),
+    //    newly discovered contacts & email aliases are NOT reclaimed or attached.
+    h.conns.patch(&who, &conn, Some(true), None).unwrap();
+    h.flush_events().await;
+    eventually("paused before unproven check", || async {
+        h.channels.drivers().get(&conn).is_none()
+    })
+    .await;
+    drop(srv3);
+
+    acc_fixture::strip_me_proof(h.env.store(), &me_id).expect("strip me proof");
+    let seen_unproven = h
+        .env
+        .store()
+        .write(|tx| {
+            identify(
+                tx,
+                WS,
+                ME,
+                ext_ws::SYSTEM,
+                "fake-realm-1:stable:on_unproven",
+                &Hints::default(),
+            )
+            .map(|x| x.party_id)
+        })
+        .unwrap();
+
+    let fake4 = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake4.set_self_principal(
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner")
+            .with_cross_app_key(IdentityKey::new(IdentityKeyKind::UnionId, "on_manual"))
+            .with_cross_app_key(IdentityKey::new(IdentityKeyKind::UnionId, "on_unproven"))
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::Email,
+                "unproven_ws@example.com",
+            )),
+    );
+    let _srv4 = UnixChannelServer::bind(&sock, fake4.clone()).expect("bind srv4");
+    h.conns.patch(&who, &conn, Some(false), None).unwrap();
+    h.flush_events().await;
+    eventually("srv4 ready", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+            && fake4.subscriber_count() > 0
+    })
+    .await;
+
+    assert_eq!(
+        acc_fixture::open_merge_proposals(h.env.store(), &seen_manual, &me_id)
+            .unwrap()
+            .len(),
+        1,
+        "confirmed proposal count must remain 1"
+    );
+    assert_eq!(
+        acc_fixture::party_status(h.env.store(), &seen_unproven).unwrap(),
+        json!("active"),
+        "unproven me party must not reclaim contacts"
+    );
+    let email_acc = h
+        .env
+        .store()
+        .read(|r| steve_store::Accounts(r).by_handle(WS, "email", "unproven_ws@example.com"))
+        .unwrap();
+    assert_eq!(
+        email_acc, None,
+        "unproven me party must not attach unclaimed mail alias"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ext_ws_reconnect_two_connections_sequential_reclaim_converges() {
+    // Store writes are serialized by the write mutex + `BEGIN IMMEDIATE`; SQL idempotency is
+    // covered deterministically in `steve-store` (`merge_proposals::tests`, `account_rows::tests`).
+    // Here we verify two independent `ext_ws` connections reconnecting sequentially converge on
+    // a single merge, one open proposal, and single handle ownership on `me`.
+    use steve_channel_api::{IdentityKey, IdentityKeyKind};
+    use steve_modules::accounts::{Hints, identify};
+    use steve_store::testkit::modules::connections_pairing as acc_fixture;
+
+    let h = Harness::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let sock1 = tmp.path().join("conc-self-1.sock");
+    let sock2 = tmp.path().join("conc-self-2.sock");
+    let who = caller(WS, ME);
+
+    // 1. Connect two DelegatedUser `ext_ws` connections with distinct primary IDs on the same realm.
+    let fake1_init = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake1_init.set_self_principal(PrincipalRef::human(DEFAULT_OWNER_ID, "Owner One"));
+    let srv1_init = UnixChannelServer::bind(&sock1, fake1_init.clone()).expect("bind srv1 init");
+    let conn1 = h.connect_unix(ext_ws::ADAPTER, &sock1, json!({})).await;
+    eventually("srv1 init ready", || async {
+        h.channels.drivers().get(&conn1).is_some() && fake1_init.subscriber_count() > 0
+    })
+    .await;
+
+    let fake2_init = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake2_init.set_self_principal(PrincipalRef::human("u_owner_2", "Owner Two"));
+    let srv2_init = UnixChannelServer::bind(&sock2, fake2_init.clone()).expect("bind srv2 init");
+    let conn2 = h.connect_unix(ext_ws::ADAPTER, &sock2, json!({})).await;
+    eventually("srv2 init ready", || async {
+        h.channels.drivers().get(&conn2).is_some() && fake2_init.subscriber_count() > 0
+    })
+    .await;
+
+    // 2. Pause both cleanly so we can swap servers declaring overlapping post-connect keys.
+    h.conns.patch(&who, &conn1, Some(true), None).unwrap();
+    h.conns.patch(&who, &conn2, Some(true), None).unwrap();
+    h.flush_events().await;
+    eventually("both feeds paused", || async {
+        h.channels.drivers().get(&conn1).is_none() && h.channels.drivers().get(&conn2).is_none()
+    })
+    .await;
+    drop(srv1_init);
+    drop(srv2_init);
+
+    let me_id = acc_fixture::owner_contact(h.env.store(), ME)
+        .unwrap()
+        .as_str()
+        .expect("me")
+        .to_string();
+
+    let (claimable, confirmed) = h
+        .env
+        .store()
+        .write(|tx| {
+            let c = identify(
+                tx,
+                WS,
+                ME,
+                ext_ws::SYSTEM,
+                "fake-realm-1:stable:on_ext_conc_claim",
+                &Hints::default(),
+            )?
+            .party_id;
+            let m = identify(
+                tx,
+                WS,
+                ME,
+                ext_ws::SYSTEM,
+                "fake-realm-1:stable:on_ext_conc_conf",
+                &Hints::default(),
+            )?
+            .party_id;
+            Ok::<_, steve_modules::ApiError>((c, m))
+        })
+        .unwrap();
+    acc_fixture::confirm_contact(h.env.store(), &confirmed).expect("confirm manual");
+
+    let fake1_next = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake1_next.set_self_principal(
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner One")
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::UnionId,
+                "on_ext_conc_claim",
+            ))
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::UnionId,
+                "on_ext_conc_conf",
+            ))
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::Email,
+                "ext_conc@example.com",
+            )),
+    );
+    let _srv1_next = UnixChannelServer::bind(&sock1, fake1_next.clone()).expect("bind srv1 next");
+
+    let fake2_next = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake2_next.set_self_principal(
+        PrincipalRef::human("u_owner_2", "Owner Two")
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::UnionId,
+                "on_ext_conc_claim",
+            ))
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::UnionId,
+                "on_ext_conc_conf",
+            ))
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::Email,
+                "ext_conc@example.com",
+            ))
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::Email,
+                "ext_conc_2@example.com",
+            )),
+    );
+    let _srv2_next = UnixChannelServer::bind(&sock2, fake2_next.clone()).expect("bind srv2 next");
+
+    // 3. Resume conn1 first and wait until its reclaim has completed, then resume conn2.
+    h.conns.patch(&who, &conn1, Some(false), None).unwrap();
+    h.flush_events().await;
+    eventually("conn1 ready and reclaim converged", || async {
+        h.channels
+            .drivers()
+            .get(&conn1)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+            && fake1_next.subscriber_count() > 0
+            && acc_fixture::party_status(h.env.store(), &claimable).ok() == Some(json!("merged"))
+            && acc_fixture::open_merge_proposals(h.env.store(), &confirmed, &me_id)
+                .ok()
+                .is_some_and(|v| v.len() == 1)
+            && h.env
+                .store()
+                .read(|r| steve_store::Accounts(r).by_handle(WS, "email", "ext_conc@example.com"))
+                .ok()
+                .flatten()
+                .is_some()
+    })
+    .await;
+
+    h.conns.patch(&who, &conn2, Some(false), None).unwrap();
+    h.flush_events().await;
+    eventually("conn2 ready and reclaimed its own key", || async {
+        h.channels
+            .drivers()
+            .get(&conn2)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+            && fake2_next.subscriber_count() > 0
+            && h.env
+                .store()
+                .read(|r| steve_store::Accounts(r).by_handle(WS, "email", "ext_conc_2@example.com"))
+                .ok()
+                .flatten()
+                .is_some()
+    })
+    .await;
+
+    assert_eq!(
+        acc_fixture::merge_count(h.env.store(), &claimable, &me_id).unwrap(),
+        1
+    );
+    assert_eq!(
+        acc_fixture::merged_into(h.env.store(), &claimable).unwrap(),
+        json!(me_id)
+    );
+    assert_eq!(
+        acc_fixture::party_status(h.env.store(), &confirmed).unwrap(),
+        json!("active")
+    );
+    assert_eq!(
+        acc_fixture::open_merge_proposals(h.env.store(), &confirmed, &me_id)
+            .unwrap()
+            .len(),
+        1
+    );
+    // Primary key guarantees <= 1 handle row; assert it is present and owned by `me_id`.
+    assert_eq!(
+        acc_fixture::handle_row_count(h.env.store(), WS, "email", "ext_conc@example.com").unwrap(),
+        1
+    );
+    let email_acc = h
+        .env
+        .store()
+        .read(|r| steve_store::Accounts(r).by_handle(WS, "email", "ext_conc@example.com"))
+        .unwrap()
+        .expect("email acc");
+    assert_eq!(
+        acc_fixture::party_for_account(h.env.store(), &email_acc).unwrap(),
+        json!(me_id)
+    );
+    let email_acc_2 = h
+        .env
+        .store()
+        .read(|r| steve_store::Accounts(r).by_handle(WS, "email", "ext_conc_2@example.com"))
+        .unwrap()
+        .expect("conn2 email acc");
+    assert_eq!(
+        acc_fixture::party_for_account(h.env.store(), &email_acc_2).unwrap(),
+        json!(me_id)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ext_ws_reconnect_skips_contact_previously_split_from_me() {
+    use steve_channel_api::{IdentityKey, IdentityKeyKind};
+    use steve_modules::accounts::{Hints, identify, ports};
+    use steve_modules::contacts::merge::split_tx;
+    use steve_store::base::Viewer;
+    use steve_store::testkit::modules::connections_pairing as acc_fixture;
+    use steve_store::{Accounts, ContactMerges};
+
+    let h = Harness::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("split-skip.sock");
+    let who = caller(WS, ME);
+
+    let fake_init = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake_init.set_self_principal(PrincipalRef::human(DEFAULT_OWNER_ID, "Owner One"));
+    let srv_init = UnixChannelServer::bind(&sock, fake_init.clone()).expect("bind srv init");
+    let conn = h.connect_unix(ext_ws::ADAPTER, &sock, json!({})).await;
+    eventually("ext_ws init ready", || async {
+        h.channels.drivers().get(&conn).is_some() && fake_init.subscriber_count() > 0
+    })
+    .await;
+
+    h.conns.patch(&who, &conn, Some(true), None).unwrap();
+    h.flush_events().await;
+    eventually("ext_ws paused for split setup", || async {
+        h.channels.drivers().get(&conn).is_none()
+    })
+    .await;
+    drop(srv_init);
+
+    let me_id = acc_fixture::owner_contact(h.env.store(), ME)
+        .unwrap()
+        .as_str()
+        .expect("me")
+        .to_string();
+    let split_contact = h
+        .env
+        .store()
+        .write(|tx| {
+            Ok::<_, steve_modules::ApiError>(
+                identify(
+                    tx,
+                    WS,
+                    ME,
+                    ext_ws::SYSTEM,
+                    "fake-realm-1:stable:on_ext_split_claim",
+                    &Hints::default(),
+                )?
+                .party_id,
+            )
+        })
+        .unwrap();
+    let split_acc = h
+        .env
+        .store()
+        .read(|r| {
+            Accounts(r).by_handle(WS, ext_ws::SYSTEM, "fake-realm-1:stable:on_ext_split_claim")
+        })
+        .unwrap()
+        .expect("split contact account");
+
+    // 1. Reconnect claims the unconfirmed contact into `me`.
+    let fake_mid = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake_mid.set_self_principal(
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner One").with_cross_app_key(IdentityKey::new(
+            IdentityKeyKind::UnionId,
+            "on_ext_split_claim",
+        )),
+    );
+    let srv_mid = UnixChannelServer::bind(&sock, fake_mid.clone()).expect("bind srv mid");
+    h.conns.patch(&who, &conn, Some(false), None).unwrap();
+    h.flush_events().await;
+    eventually("ext_ws claimed contact on reconnect", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+            && fake_mid.subscriber_count() > 0
+            && acc_fixture::party_status(h.env.store(), &split_contact).ok()
+                == Some(json!("merged"))
+    })
+    .await;
+
+    // 2. Pause and split the merge back to its original contact.
+    h.conns.patch(&who, &conn, Some(true), None).unwrap();
+    h.flush_events().await;
+    eventually("ext_ws paused for split", || async {
+        h.channels.drivers().get(&conn).is_none()
+    })
+    .await;
+    drop(srv_mid);
+
+    let mg_id = h
+        .env
+        .store()
+        .read(|r| ContactMerges(r).of_contact(WS, &me_id))
+        .unwrap()
+        .into_iter()
+        .find(|(_, _, _, split)| split.is_none())
+        .map(|(id, _, _, _)| id)
+        .expect("merge id into me");
+    let hook_ports = ports();
+    h.env
+        .store()
+        .write(|tx| split_tx(tx, &hook_ports.hooks, &Viewer::bare(WS, ME), ME, &mg_id))
+        .expect("split merge");
+    assert_eq!(
+        (
+            acc_fixture::party_status(h.env.store(), &split_contact).unwrap(),
+            acc_fixture::merged_into(h.env.store(), &split_contact).unwrap(),
+            acc_fixture::party_for_account(h.env.store(), &split_acc).unwrap(),
+        ),
+        (json!("active"), Value::Null, json!(split_contact))
+    );
+
+    // 3. Reconnect again with the same key plus a marker email proving reclaim_self ran.
+    let fake_after = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    fake_after.set_self_principal(
+        PrincipalRef::human(DEFAULT_OWNER_ID, "Owner One")
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::UnionId,
+                "on_ext_split_claim",
+            ))
+            .with_cross_app_key(IdentityKey::new(
+                IdentityKeyKind::Email,
+                "ext_split_marker@example.com",
+            )),
+    );
+    let _srv_after = UnixChannelServer::bind(&sock, fake_after.clone()).expect("bind srv after");
+    h.conns.patch(&who, &conn, Some(false), None).unwrap();
+    h.flush_events().await;
+    eventually("ext_ws reconnected and processed marker key", || async {
+        h.channels
+            .drivers()
+            .get(&conn)
+            .is_some_and(|b| b.effective_hello().auth_state == AuthState::Ready)
+            && fake_after.subscriber_count() > 0
+            && h.env
+                .store()
+                .read(|r| Accounts(r).by_handle(WS, "email", "ext_split_marker@example.com"))
+                .ok()
+                .flatten()
+                .is_some()
+    })
+    .await;
+
+    assert_eq!(
+        acc_fixture::party_status(h.env.store(), &split_contact).unwrap(),
+        json!("active")
+    );
+    assert_eq!(
+        acc_fixture::merged_into(h.env.store(), &split_contact).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        acc_fixture::merge_count(h.env.store(), &split_contact, &me_id).unwrap(),
+        1
+    );
+    assert!(
+        acc_fixture::open_merge_proposals(h.env.store(), &split_contact, &me_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        acc_fixture::party_for_account(h.env.store(), &split_acc).unwrap(),
+        json!(split_contact)
+    );
 }

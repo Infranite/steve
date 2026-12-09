@@ -635,10 +635,10 @@ pub fn me_contact(m: &Modules, who: &Caller) -> ApiResult<Contact> {
     get_contact(m, who, "me")
 }
 
-fn check_rels(ck: &mut Check, rels: &[String], is_me: bool) {
+fn check_rels(ck: &mut Check, rels: &[String], keep_me: bool) {
     ck.list("rels", rels, 5, 20);
     let has_me = rels.iter().any(|r| r == "me");
-    ck.that("rels", has_me == is_me);
+    ck.that("rels", has_me == keep_me);
 }
 
 pub(crate) fn dedup(xs: Vec<String>) -> Vec<String> {
@@ -739,7 +739,8 @@ pub fn patch_contact(m: &Modules, who: &Caller, id: &str, b: ContactPatch) -> Ap
             ck.list("aliases", a, 10, 80);
         }
         if let Some(r) = &rels {
-            check_rels(&mut ck, r, p.is_me());
+            let keep_me = Contacts::new(tx).me_rel_locked(&who.ws, &p)?;
+            check_rels(&mut ck, r, keep_me);
         }
         ck.opt_len("note", b.note.as_deref(), 0, 2000);
         if let Some(k) = &b.kind {
@@ -976,7 +977,7 @@ pub fn delete_contact(m: &Modules, ports: &Ports, who: &Caller, id: &str) -> Api
         let attrs = Attributes(tx).delete_party_values(&who.ws, &p.id)?;
         let mems = super::memory::delete_only_about(tx, &who.ws, &p.id)?;
         let teams = Teams(tx).remove_memberships(&who.ws, &p.id)?;
-        steve_store::Stewards(tx).forget_party(&who.ws, &p.id)?;
+        super::stewards::forget_party(tx, &who.ws, &p.id)?;
         for h in &ports.hooks {
             h.on_delete(tx, &who.ws, &p.id)?;
         }

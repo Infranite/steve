@@ -195,7 +195,16 @@ async fn promoting_a_message_from_another_workspace_is_refused() {
             .to_string(),
         "这条消息不能转成事项"
     );
-    let plain = k.db().message_add(WS, "steve", "x", None, None).unwrap();
+    let plain = k
+        .db()
+        .message_add(
+            WS,
+            "steve",
+            "x",
+            None,
+            Some(&json!({"notice": {"kind": "system", "level": "info", "ref": "ntc_test"}})),
+        )
+        .unwrap();
     assert!(k.core.promote(WS, &plain, None).await.is_err());
 }
 
@@ -410,4 +419,219 @@ fn no_resume_where_the_working_directory_is_gone() {
         k.open_fails(&i),
         vec!["Hub 重启时这个会话正在运行，这一回合被中断了"]
     );
+}
+
+#[test]
+fn expiring_or_dismissing_propose_item_cancels_item_cycle_and_handles_edges() {
+    let k = Kit::new();
+
+    // 1. Expiring a due propose/item card cancels its proposed item and preserves expire_reason.
+    let i_exp = k.item("pause", "提案", None);
+    let d_exp = k.decision(&i_exp, None, "propose", "item", &["yes", "no"]);
+    let exp_row = k.db().decision(&d_exp).unwrap().unwrap();
+    let now = steve_store::now();
+    k.db()
+        .store()
+        .write(|w| {
+            steve_store::wait_repo::mark_decision_due_now(
+                w,
+                &exp_row,
+                now,
+                &serde_json::json!({ "expire_reason": "ci_pr_closed" }),
+            )
+        })
+        .unwrap();
+    assert!(k.core.expire_decision(&d_exp, now).unwrap());
+    let settled_exp = k.db().decision(&d_exp).unwrap().unwrap();
+    assert_eq!(settled_exp.status, steve_types::DecisionStatus::Expired);
+    assert_eq!(settled_exp.result["expire_reason"], "ci_pr_closed");
+    assert_eq!(k.item_label(&i_exp), "drop");
+    assert_eq!(
+        k.timeline_texts(&i_exp),
+        vec!["事项已取消：提议依据已失效".to_string()],
+        "expiry must leave a single timeline entry when cancelling an unstarted item"
+    );
+
+    // 2. Dismissing a propose/item card cancels the item cycle (not left paused) with no undo.
+    let i_dis = k.item("pause", "提案2", None);
+    let d_dis = k.decision(&i_dis, None, "propose", "item", &["yes", "no"]);
+    let dis_row = k.core.dismiss_decision(&d_dis, "owner_1").unwrap();
+    assert_eq!(dis_row.status, steve_types::DecisionStatus::Dismissed);
+    assert_eq!(dis_row.resolved_by.as_deref(), Some("owner_1"));
+    assert_eq!(dis_row.result["item_cancelled"], true);
+    assert!(dis_row.undo.is_none());
+    assert_eq!(k.item_label(&i_dis), "drop");
+    assert!(k.core.undo_decision(&d_dis, "owner_1").is_err());
+
+    // 3. TOCTOU: non-due or already-resolved decisions return Ok(false) without cancelling item.
+    let i_keep = k.item("pause", "提案3", None);
+    let d_keep = k.decision(&i_keep, None, "propose", "item", &["yes", "no"]);
+    assert!(!k.core.expire_decision(&d_keep, 0).unwrap());
+    assert_eq!(k.item_label(&i_keep), "pause");
+    k.core.resolve(&d_keep, "yes", "", "owner_1").ok();
+    assert!(!k.core.expire_decision(&d_keep, i64::MAX).unwrap());
+
+    // 4. Already-closed item: expiring an overdue propose/item still expires the card cleanly.
+    let i_closed = k.item("drop", "已关闭", None);
+    let d_closed = k.decision(&i_closed, None, "propose", "item", &["yes", "no"]);
+    let closed_row = k.db().decision(&d_closed).unwrap().unwrap();
+    k.db()
+        .store()
+        .write(|w| {
+            steve_store::wait_repo::mark_decision_due_now(
+                w,
+                &closed_row,
+                now,
+                &serde_json::json!({}),
+            )
+        })
+        .unwrap();
+    assert!(k.core.expire_decision(&d_closed, now).unwrap());
+    assert_eq!(
+        k.db().decision(&d_closed).unwrap().unwrap().status,
+        steve_types::DecisionStatus::Expired
+    );
+}
+
+#[test]
+fn propose_card_supersedes_on_start_and_never_cancels_started_or_closing_items() {
+    let k = Kit::new();
+    let now = steve_store::now();
+
+    // 1. READY item + open propose card -> supplement starts work -> propose is superseded immediately
+    //    and subsequent expiry is a no-op with item still active.
+    let i_ready = k.item("prop", "ready提案", None);
+    let d_ready = k.decision(&i_ready, None, "propose", "item", &["yes", "no"]);
+    k.core
+        .supplement(&i_ready, "直接开始", crate::SupplementMode::Auto, &[], "me")
+        .unwrap();
+    assert_eq!(k.phase(&i_ready), "active");
+    let sup = k.db().decision(&d_ready).unwrap().unwrap();
+    assert_eq!(sup.status, steve_types::DecisionStatus::Expired);
+    assert_eq!(sup.result["superseded"], "你直接开始了");
+    assert!(
+        !k.core
+            .expire_decision(&d_ready, now + 8 * 86_400_000)
+            .unwrap()
+    );
+    assert_eq!(k.phase(&i_ready), "active");
+
+    // 2. PAUSED unstarted item + open propose card -> supplement resumes item into active ->
+    //    expiring that propose card later settles ONLY the card, keeping the item active.
+    let i_started = k.item("pause", "开工后不取消", None);
+    let d_started = k.decision(&i_started, None, "propose", "item", &["yes", "no"]);
+    k.core
+        .supplement(
+            &i_started,
+            "开始处理",
+            crate::SupplementMode::Auto,
+            &[],
+            "me",
+        )
+        .unwrap();
+    assert_eq!(k.phase(&i_started), "active");
+    let started_row = k.db().decision(&d_started).unwrap().unwrap();
+    k.db()
+        .store()
+        .write(|w| {
+            steve_store::wait_repo::mark_decision_due_now(
+                w,
+                &started_row,
+                now,
+                &serde_json::json!({ "expire_reason": "ci_pr_closed" }),
+            )
+        })
+        .unwrap();
+    assert!(k.core.expire_decision(&d_started, now).unwrap());
+    let settled_started = k.db().decision(&d_started).unwrap().unwrap();
+    assert_eq!(settled_started.status, steve_types::DecisionStatus::Expired);
+    assert_eq!(settled_started.result["expire_reason"], "ci_pr_closed");
+    assert_eq!(k.phase(&i_started), "active");
+
+    //    Dismissing an open propose card on an active item settles card-only and does not cancel.
+    let i_act_dis = k.item("run", "已开工不撤", None);
+    let d_act_dis = k.decision(&i_act_dis, None, "propose", "item", &["yes", "no"]);
+    let before_tl = k.timeline_texts(&i_act_dis);
+    let act_dis_row = k.core.dismiss_decision(&d_act_dis, "owner_1").unwrap();
+    assert_eq!(act_dis_row.status, steve_types::DecisionStatus::Dismissed);
+    assert!(act_dis_row.result.get("item_cancelled").is_none());
+    assert_eq!(k.phase(&i_act_dis), "active");
+    assert_eq!(k.timeline_texts(&i_act_dis), before_tl);
+
+    // 3. PAUSED item WITH a session in the current cycle -> both expire and dismiss keep it paused.
+    let i_sess_exp = k.item("pause", "暂停但有会话-过期", None);
+    k.session(&i_sess_exp, "ended");
+    let d_sess_exp = k.decision(&i_sess_exp, None, "propose", "item", &["yes", "no"]);
+    let sess_exp_row = k.db().decision(&d_sess_exp).unwrap().unwrap();
+    k.db()
+        .store()
+        .write(|w| {
+            steve_store::wait_repo::mark_decision_due_now(
+                w,
+                &sess_exp_row,
+                now,
+                &serde_json::json!({}),
+            )
+        })
+        .unwrap();
+    assert!(k.core.expire_decision(&d_sess_exp, now).unwrap());
+    assert_eq!(
+        k.db().decision(&d_sess_exp).unwrap().unwrap().status,
+        steve_types::DecisionStatus::Expired
+    );
+    assert_eq!(k.item_label(&i_sess_exp), "pause");
+
+    let i_sess_dis = k.item("pause", "暂停但有会话-撤回", None);
+    k.session(&i_sess_dis, "ended");
+    let d_sess_dis = k.decision(&i_sess_dis, None, "propose", "item", &["yes", "no"]);
+    let sess_dis_row = k.core.dismiss_decision(&d_sess_dis, "owner_1").unwrap();
+    assert_eq!(sess_dis_row.status, steve_types::DecisionStatus::Dismissed);
+    assert!(sess_dis_row.result.get("item_cancelled").is_none());
+    assert_eq!(k.item_label(&i_sess_dis), "pause");
+
+    // 4. Cycle-2 PAUSED item whose only session belongs strictly to cycle 1 -> expiry cancels cycle 2.
+    let prev = k.delivered(false);
+    k.db()
+        .session_patch(&prev.session, patch![status: "ended"])
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    k.finish(&prev.id).unwrap();
+    let c2 = k.new_cycle(&prev.id).unwrap();
+    assert_eq!(c2.cycle, 2);
+    k.core.tx().pause_item(&prev.id).unwrap();
+    let c2_paused = k.db().item(&prev.id).unwrap().unwrap();
+    assert_eq!(c2_paused.cycle, 2);
+    assert_eq!(c2_paused.phase, steve_types::ItemPhase::Paused);
+    let d_c2 = k.decision(&prev.id, None, "propose", "item", &["yes", "no"]);
+    let d_c2_row = k.db().decision(&d_c2).unwrap().unwrap();
+    k.db()
+        .store()
+        .write(|w| {
+            steve_store::wait_repo::mark_decision_due_now(w, &d_c2_row, now, &serde_json::json!({}))
+        })
+        .unwrap();
+    assert!(k.core.expire_decision(&d_c2, now).unwrap());
+    assert_eq!(k.item_label(&prev.id), "drop");
+
+    // 5. CLOSING Complete item + open propose card + accept card -> expiring propose leaves closing
+    //    Complete and accept card untouched.
+    let closing = k.delivered(false);
+    assert_eq!(k.phase(&closing.id), "closing");
+    let d_closing_propose = k.decision(&closing.id, None, "propose", "item", &["yes", "no"]);
+    let closing_row = k.db().decision(&d_closing_propose).unwrap().unwrap();
+    k.db()
+        .store()
+        .write(|w| {
+            steve_store::wait_repo::mark_decision_due_now(
+                w,
+                &closing_row,
+                now,
+                &serde_json::json!({}),
+            )
+        })
+        .unwrap();
+    assert!(k.core.expire_decision(&d_closing_propose, now).unwrap());
+    assert_eq!(k.phase(&closing.id), "closing");
+    let accept_card = k.db().decision(&closing.decision).unwrap().unwrap();
+    assert_eq!(accept_card.status, steve_types::DecisionStatus::Open);
 }

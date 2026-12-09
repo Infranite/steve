@@ -99,6 +99,7 @@ pub struct ResearchRequest {
     pub ui: bool,
     pub full: bool,
     pub brief: String,
+    pub turn_cause: steve_types::TurnCause,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1042,7 +1043,12 @@ impl Core {
         let history = self.history_before(ws, mid)?;
         let earlier = self.earlier_files(ws, space, mid, files, None)?;
         let cf = self.chat_files(files, &earlier);
-        self.phase_in(ws, (space != super::MAIN).then_some(space), "answer");
+        self.phase_in(
+            ws,
+            (space != super::MAIN).then_some(space),
+            Some(mid),
+            "answer",
+        );
         let a0 = now();
         let cx = self.chat_context(ws, task.user_id.as_deref(), text);
         let extra = cx.as_ref().map(|(_, c)| c.text.as_str()).unwrap_or("");
@@ -1197,6 +1203,12 @@ impl Core {
         let ws = &task.workspace_id;
         let space = &task.space;
         let mid = &task.origin_message_id;
+        self.phase_in(
+            ws,
+            (space != super::MAIN).then_some(space),
+            Some(mid),
+            "answer",
+        );
         let a0 = now();
         // Race host.answer against stop so guest cancellation unblocks promptly.
         let r = tokio::select! {
@@ -1337,6 +1349,143 @@ impl Core {
         Ok(())
     }
 
+    /// Executes a silent `TurnCause::GoalTick` planning turn without posting any chat message.
+    pub(super) async fn execute_goal_tick(
+        &self,
+        task: &ThreadTask,
+        lease: &str,
+        stop: &Stop,
+        _t0: i64,
+    ) -> Result<()> {
+        struct SilentSink;
+        impl ResearchSink for SilentSink {
+            fn text(&self, _: &str) {}
+            fn tool(&self, _: &ToolSeen) {}
+        }
+
+        let started_instant = std::time::Instant::now();
+        let db = self.store();
+        let ws = &task.workspace_id;
+        let run = task.id.clone();
+        let payload: Value = task
+            .route_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(|| json!({}));
+        let goal_id = payload["goal_id"].as_str().unwrap_or_default();
+        let triggers = payload["triggers"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+
+        let (mut turns, mut answer_model, mut harness_used, mut session_used) =
+            (0_i64, None, None, None);
+
+        if let Some(researcher) = self.0.thread.researcher.get().cloned() {
+            let token = crate::util::token();
+            let token_ok = db.store().write(|w| {
+                thread::set_task_token(
+                    w,
+                    &run,
+                    lease,
+                    task.generation,
+                    Some(&crate::util::sha(&token)),
+                )
+            })?;
+            if !token_ok {
+                return Ok(());
+            }
+
+            let readable: Vec<Project> = db
+                .projects(ws)?
+                .into_iter()
+                .filter(|p| !p.archived && matches!(p.kind.as_str(), "git" | "dir"))
+                .collect();
+            let question = format!(
+                "Silent GoalTick planning turn for goal `{goal_id}` (triggers: [{triggers}]). \
+                 Inspect goal `{goal_id}` and its steps with `steve_todo_list`, update/add steps (`steve_todo_add` / `steve_todo_update`), \
+                 or delegate concrete work with `steve_item_create`. \
+                 Do NOT create new goals directly — if a new goal is discovered, calling `steve_todo_add(kind=\"goal\")` will propose it for owner approval."
+            );
+            let req = ResearchRequest {
+                run: run.clone(),
+                ws: ws.clone(),
+                mid: task.origin_message_id.clone(),
+                user: task.user_id.clone(),
+                question,
+                history: vec![],
+                main: db.main_bot()?,
+                context: format!("goal_tick: {goal_id} triggers: {triggers}"),
+                project: None,
+                readable,
+                files: vec![],
+                earlier_files: vec![],
+                resume: None,
+                stop: stop.flag(),
+                mcp: Some(crate::McpEndpoint {
+                    url: format!("http://127.0.0.1:{}/mcp", self.config().port),
+                    token,
+                }),
+                models: self.models().for_purpose(ws, "research"),
+                ui: false,
+                full: true,
+                brief: String::new(),
+                turn_cause: steve_types::TurnCause::GoalTick,
+            };
+            let out = researcher.research(req, &SilentSink).await;
+            let _ = db
+                .store()
+                .write(|w| thread::set_task_token(w, &run, lease, task.generation, None));
+            turns = out.turns;
+            answer_model = out.model;
+            harness_used = out
+                .session
+                .as_ref()
+                .map(|_| self.models().for_purpose(ws, "research").harness);
+            session_used = out.session;
+        }
+
+        metrics::histogram!("steve_goal_plan_turn_seconds")
+            .record(started_instant.elapsed().as_secs_f64());
+
+        let meta = json!({
+            "turn_cause": steve_types::TurnCause::GoalTick.as_str(),
+            "goal_id": goal_id,
+            "triggers": triggers,
+            "turns": turns,
+            "answer_model": answer_model,
+            "harness": harness_used,
+            "harness_session": session_used,
+        });
+        let route = RouteInfo {
+            kind: "goal_tick".into(),
+            model_kind: "research".into(),
+            guard: Some("goal_tick".into()),
+            ..Default::default()
+        };
+        self.commit_simple(
+            task,
+            lease,
+            false,
+            "answered",
+            None,
+            None,
+            meta,
+            &route,
+            None,
+            None,
+            steve_store::ReceiptDispatch::NoDispatch,
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn research_now(
         &self,
@@ -1369,9 +1518,18 @@ impl Core {
             return Ok(());
         }
         lock(&self.0.thread.running_phase).insert((ws.clone(), space.clone()), "research");
-        self.phase_in(ws, (space != super::MAIN).then_some(space), "research");
+        self.phase_in(
+            ws,
+            (space != super::MAIN).then_some(space),
+            Some(mid),
+            "research",
+        );
 
-        let own = own_reader(db, space, mid)?;
+        let space_only = space != super::MAIN
+            && self
+                .conv_host()
+                .is_some_and(|h| h.space_only_research(ws, space, mid));
+        let own = !space_only && own_reader(db, space, mid)?;
         let projects: Vec<Project> = if own {
             db.projects(ws)?
                 .into_iter()
@@ -1392,7 +1550,16 @@ impl Core {
                 })
             })
             .cloned();
-        let cx = self.chat_context(ws, task.user_id.as_deref().filter(|_| own), text);
+        let skip_workspace_context = space_only
+            || (space != super::MAIN
+                && self
+                    .conv_host()
+                    .is_some_and(|h| h.skip_workspace_context(ws, space, mid)));
+        let cx = if skip_workspace_context {
+            None
+        } else {
+            self.chat_context(ws, task.user_id.as_deref().filter(|_| own), text)
+        };
         let guest_frame = match (space != super::MAIN, self.conv_host()) {
             (true, Some(h)) => h.research_context(ws, space, mid),
             _ => String::new(),
@@ -1415,9 +1582,16 @@ impl Core {
             format!("{context}\n\n{named}")
         };
         let models = self.models().for_purpose(ws, "research");
-        let resume = self
-            .resume_for(ws, space, mid)?
-            .filter(|res| res.harness.eq(&models.harness));
+        // Channel spaces (`chan:*`) track outbound disclosure per turn on `meta.chan_tool_uses`
+        // and may change audience membership or Tier C policy between turns; never resume or
+        // persist a harness session across channel turns.
+        let allow_resume = space == super::MAIN;
+        let resume = if allow_resume {
+            self.resume_for(ws, space, mid)?
+                .filter(|res| res.harness.eq(&models.harness))
+        } else {
+            None
+        };
         let earlier = self.earlier_files(ws, space, mid, files, resume.as_ref())?;
         let full = own && asked_by_owner(db, task.user_id.as_deref());
         let req = ResearchRequest {
@@ -1446,6 +1620,11 @@ impl Core {
                 super::onboard::BRIEF.trim().to_string()
             } else {
                 String::new()
+            },
+            turn_cause: if task.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+                steve_types::TurnCause::GoalTick
+            } else {
+                steve_types::TurnCause::UserMessage
             },
         };
         let harness = models.harness.clone();
@@ -1526,6 +1705,14 @@ impl Core {
         }
         let first = (*lock(&sink.first_text)).or(out.first_text_ms);
         drop(sink);
+        if space != super::MAIN
+            && let Some(host) = self.conv_host()
+        {
+            push_guest_steps(
+                &mut lock(&steps),
+                &host.command_tool_steps(ws, space, mid, &run),
+            );
+        }
         {
             let mut s = lock(&steps);
             let mut research = json!({
@@ -1630,6 +1817,7 @@ impl Core {
             meta["research_result"] = json!(raw);
         }
 
+        let keep_session = allow_resume.then_some(out.session.as_deref()).flatten();
         let committed = self.commit_inline_reply(
             task,
             lease,
@@ -1639,8 +1827,8 @@ impl Core {
             meta.clone(),
             &info,
             out.model.as_deref(),
-            out.session.as_ref().map(|_| harness.as_str()),
-            out.session.as_deref(),
+            keep_session.map(|_| harness.as_str()),
+            keep_session,
             tools,
             out.turns,
             first,
@@ -1775,7 +1963,10 @@ fn mentioned_items(
 pub(crate) fn asked_by_owner(db: &crate::repo::Db, user: Option<&str>) -> bool {
     let users = db.store().users();
     match user {
-        Some(id) => matches!(users.get(id), Ok(Some(u)) if u.role == "owner"),
+        Some(id) => matches!(
+            users.get(id),
+            Ok(Some(u)) if steve_store::is_hub_admin_role(Some(u.role.as_str()))
+        ),
         None => matches!(users.count(), Ok(n) if n <= 1),
     }
 }

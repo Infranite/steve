@@ -2,7 +2,6 @@
 export default {
   page: {
     title: "能力",
-    sub: "MCP 服务器、技能和远程 Agent 在这里定义一次，再到每个 Bot 的「能力」里选用。",
     tab_mcp: "MCP 服务器",
     tab_skills: "技能",
     tab_a2a: "A2A",
@@ -273,6 +272,7 @@ export default {
     debug: "读取事项的诊断快照和事件记录（只读）",
     upgrade: "检查 Steve 的新版本，申请升级，由你批准",
     devices: "查看能干活的设备，指定接下来用哪台",
+    projectBindPropose: "提议把项目绑定到设备节点，待主人确认",
     replySource: "把进展或结果回复到事项来源的对话里",
     eventGet: "读取事项来源的原始邮件、消息或告警",
     imRead: "读一个群聊或私聊某段时间的消息（只读）",
@@ -286,8 +286,10 @@ export default {
     secretList: "列出可以申请使用的保险箱凭据（看不到值）",
     secretUse: "用保险箱里的凭据运行命令，通常先经你批准",
     githubComment: "在 PR 或 Issue 上发评论，先经你批准",
-    githubOpenPr: "请你从事项的分支开一个 PR",
+    githubOpenPr: "从事项分支推送并开 PR（公开仓可按预授权直通）",
+    githubMergePr: "合并事项关联的就绪 PR（插件仓可按预授权直通）",
     githubOpenIssue: "请你在关联仓库开一个 GitHub Issue",
+    pluginInstall: "从已配置插件库安装或升级插件（可按预授权直通）",
     mailDraft: "起草邮件回复，由你决定是否发送",
     onboardProfile: "初次见面时保存你的资料",
     onboardModels: "初次见面时为各项用途选模型",

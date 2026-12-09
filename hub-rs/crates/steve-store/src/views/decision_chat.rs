@@ -94,12 +94,12 @@ pub(super) fn join_source(q: &mut SelectStatement) {
 /// A user can speak or react in any provider space of the chat (via either `other.connection_id`
 /// or `space_identities`). Match the workspace owner, their merged contacts and any personal
 /// (`mode = 'self'`) account on that space.
-macro_rules! decision_mine_cte {
-    () => {
+fn decision_mine_cte() -> String {
+    format!(
         "WITH RECURSIVE mine(id) AS (
       SELECT p.id FROM parties p JOIN workspace_members wm ON wm.user_id = p.user_id
         WHERE p.workspace_id = decisions.workspace_id AND wm.workspace_id = decisions.workspace_id
-          AND wm.role = 'owner'
+          AND wm.role = '{}'
       UNION SELECT a.party_id FROM connections c JOIN accounts a ON a.id = c.account_id
         JOIN channel_settings cs ON cs.connection_id = c.id AND cs.mode = 'self'
         WHERE c.id = other.connection_id
@@ -109,27 +109,28 @@ macro_rules! decision_mine_cte {
         WHERE si.space_id = other.id
       UNION SELECT p.id FROM parties p JOIN mine ON p.merged_into = mine.id
         WHERE p.merged_into IS NOT NULL
-    )"
-    };
+    )",
+        crate::WORKSPACE_OWNER_ROLE
+    )
 }
 
-const OWNER_WORDS: &str = concat!(
-    "EXISTS (
-    ",
-    decision_mine_cte!(),
-    "
+static OWNER_WORDS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "EXISTS (
+    {}
     SELECT 1 FROM mine
       WHERE id = reply.sender_party_id
          OR id = (SELECT party_id FROM accounts WHERE id = reply.sender_account_id)
-)"
-);
+)",
+        decision_mine_cte()
+    )
+});
 
 /// Owner accounts across the workspace and personal channel spaces of the same chat.
-const OWNER_REACTED: &str = concat!(
-    "EXISTS (
-    ",
-    decision_mine_cte!(),
-    ",
+static OWNER_REACTED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "EXISTS (
+    {},
     owner_accounts(id) AS (
       SELECT a.id FROM accounts a
        WHERE a.workspace_id = decisions.workspace_id
@@ -166,8 +167,10 @@ const OWNER_REACTED: &str = concat!(
          SELECT 1 FROM chan_reactions cr
           WHERE cr.message_id = target.id AND cr.as_user = 1 AND cr.emoji = r.emoji
        )
-)"
-);
+)",
+        decision_mine_cte()
+    )
+});
 
 /// Maximum DM burst window (10 messages × 60 s gap) checked for owner reactions.
 const DM_REACTION_BURST_SPAN_MS: i64 = 600_000;
@@ -215,7 +218,7 @@ pub(super) fn replied(c: &mut impl Read, ids: &[&str]) -> Result<HashSet<String>
             ),
         )
         .and_where(Expr::cust("decisions.id").is_in(ids.iter().copied()))
-        .and_where(Expr::cust(OWNER_WORDS));
+        .and_where(Expr::cust(&*OWNER_WORDS));
         c.all(&q, |r| {
             let text: String = r.get(1)?;
             if !looks_automated(&text) {
@@ -275,7 +278,7 @@ pub(super) fn replied(c: &mut impl Read, ids: &[&str]) -> Result<HashSet<String>
             )),
         )
         .and_where(Expr::cust("decisions.id").is_in(ids.iter().copied()))
-        .and_where(Expr::cust(OWNER_REACTED));
+        .and_where(Expr::cust(&*OWNER_REACTED));
         c.all(&rq, |r| {
             replied.insert(r.get(0)?);
             Ok(())

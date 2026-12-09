@@ -8,7 +8,8 @@
 //!
 //! Unknown/revoked Nodes and bad signatures receive the same denied error. A store failure is
 //! internal (retry), not an authorization verdict. Signed reports carry a bounded diagnostic
-//! instead of linking, receive an empty noted acknowledgement, and close.
+//! instead of linking: recorded reports receive an empty noted acknowledgement and close, while
+//! discarded reports close without `noted` so the Node retries on a later attempt.
 
 use std::time::Duration;
 
@@ -82,6 +83,17 @@ pub struct Admitted {
     pub generation: u64,
 }
 
+/// Outcome of [`Admission::reported`] once a signed [`Report`] has been verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportOutcome {
+    /// The Hub recorded the failure report; reply with `noted` before closing.
+    Recorded,
+    /// The Hub discarded the report (for example, the Node still has a live link or the attempt
+    /// predates the latest watermark); close without `noted` so the Node retries on a later dial
+    /// cycle if it is still unable to link.
+    Discarded,
+}
+
 #[async_trait]
 pub trait Admission: Send + Sync {
     /// The public key of a Node that may connect now (active or paused); `Ok(None)` for anything
@@ -102,8 +114,11 @@ pub trait Admission: Send + Sync {
         Ok(())
     }
     /// A Node whose key may connect said why it could not link ([`Report`], its signature checked,
-    /// `error` at most [`REPORT_MAX`] bytes).
-    async fn reported(&self, _node: &NodeId, _error: &str) {}
+    /// `error` at most [`REPORT_MAX`] bytes). Returns [`ReportOutcome::Recorded`] only when the
+    /// failure was stored.
+    async fn reported(&self, _node: &NodeId, _error: &str) -> ReportOutcome {
+        ReportOutcome::Recorded
+    }
 }
 
 async fn send_ctl(sink: &mut FrameSink, m: &str, p: Value) -> Result<(), Refused> {
@@ -348,8 +363,9 @@ pub async fn accept_protocols(
     r
 }
 
-/// A [`Report`] in place of a hello: noted when its signature holds, answered `noted`, closed. The
-/// refusal to return: [`REPORTED`] once noted (the link ends there), else why it was not.
+/// A [`Report`] in place of a hello: noted when its signature holds and recorded by `admission`,
+/// or closed without `noted` when `admission` discards it. The refusal to return: [`REPORTED`]
+/// (the link ends there), else why verification failed.
 async fn take_report(
     sink: &mut FrameSink,
     admission: &dyn Admission,
@@ -379,18 +395,31 @@ async fn take_report(
     if !ok {
         return denied();
     }
-    admission.reported(&node, &report.error).await;
-    let _ = send_ctl(
-        sink,
-        upgrade::NOTED,
-        serde_json::to_value(upgrade::Noted {}).unwrap(),
-    )
-    .await;
-    let _ = sink
-        .send(Frame::Close(upgrade::close::GOODBYE, REPORTED.into()))
-        .await;
-    let _ = sink.close().await;
-    refused(REPORTED, report.error)
+    match admission.reported(&node, &report.error).await {
+        ReportOutcome::Recorded => {
+            let _ = send_ctl(
+                sink,
+                upgrade::NOTED,
+                serde_json::to_value(upgrade::Noted {}).unwrap(),
+            )
+            .await;
+            let _ = sink
+                .send(Frame::Close(upgrade::close::GOODBYE, REPORTED.into()))
+                .await;
+            let _ = sink.close().await;
+            refused(REPORTED, report.error)
+        }
+        ReportOutcome::Discarded => {
+            let _ = sink
+                .send(Frame::Close(
+                    crate::close::FENCED,
+                    "report discarded".into(),
+                ))
+                .await;
+            let _ = sink.close().await;
+            refused(REPORTED, "report discarded")
+        }
+    }
 }
 
 fn check_challenge(challenge: &Challenge, hub_id: Option<&str>) -> Result<(), Refused> {

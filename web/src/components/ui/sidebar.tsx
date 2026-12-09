@@ -23,13 +23,28 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 import { PanelLeftIcon } from "lucide-react"
+import { isEditableKeyboardTarget } from "@/lib/keyboard"
 
 const SIDEBAR_COOKIE_NAME = "sidebar_state"
+const EPHEMERAL_SIDEBAR_SCOPE = "__ephemeral__"
 const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7
 const SIDEBAR_WIDTH = "16rem"
 const SIDEBAR_WIDTH_MOBILE = "18rem"
 const SIDEBAR_WIDTH_ICON = "3rem"
 const SIDEBAR_KEYBOARD_SHORTCUT = "b"
+
+function readSidebarCookie(cookieName = SIDEBAR_COOKIE_NAME): boolean | undefined {
+  if (typeof document === "undefined" || !document.cookie) return undefined
+  for (const part of document.cookie.split(";")) {
+    const eq = part.indexOf("=")
+    if (eq === -1) continue
+    if (part.slice(0, eq).trim() !== cookieName) continue
+    const val = part.slice(eq + 1).trim()
+    if (val === "true") return true
+    if (val === "false") return false
+  }
+  return undefined
+}
 
 type SidebarContextProps = {
   state: "expanded" | "collapsed"
@@ -54,6 +69,7 @@ function useSidebar() {
 
 function SidebarProvider({
   defaultOpen = true,
+  cookieName = SIDEBAR_COOKIE_NAME,
   open: openProp,
   onOpenChange: setOpenProp,
   className,
@@ -62,46 +78,78 @@ function SidebarProvider({
   ...props
 }: React.ComponentProps<"div"> & {
   defaultOpen?: boolean
+  cookieName?: string | null
   open?: boolean
   onOpenChange?: (open: boolean) => void
 }) {
   const isMobile = useIsMobile()
   const [openMobile, setOpenMobile] = React.useState(false)
 
-  // This is the internal state of the sidebar.
-  // We use openProp and setOpenProp for control from outside the component.
-  const [_open, _setOpen] = React.useState(defaultOpen)
-  const open = openProp ?? _open
+  // Persistent routes store open state per cookie scope (sidebar_state); ephemeral routes (cookieName = null,
+  // i.e. Chat) stay in memory only for the current visit so reload or leaving and re-entering resets to defaultOpen.
+  const scopeKey = cookieName ?? EPHEMERAL_SIDEBAR_SCOPE
+  const [prevScopeKey, setPrevScopeKey] = React.useState(scopeKey)
+  const [ephemeralOpen, setEphemeralOpen] = React.useState(defaultOpen)
+  const [openByCookie, setOpenByCookie] = React.useState<Record<string, boolean>>(() =>
+    cookieName ? { [cookieName]: readSidebarCookie(cookieName) ?? defaultOpen } : {},
+  )
+  if (scopeKey !== prevScopeKey) {
+    setPrevScopeKey(scopeKey)
+    if (cookieName === null) {
+      setEphemeralOpen(defaultOpen)
+    }
+  }
+  const storedOpen =
+    cookieName === null
+      ? ephemeralOpen
+      : Object.prototype.hasOwnProperty.call(openByCookie, cookieName)
+        ? openByCookie[cookieName]
+        : (readSidebarCookie(cookieName) ?? defaultOpen)
+  const lockedOpen = openProp !== undefined && !setOpenProp
+  const open = openProp ?? storedOpen
   const setOpen = React.useCallback(
     (value: boolean | ((value: boolean) => boolean)) => {
+      if (lockedOpen) return
       const openState = typeof value === "function" ? value(open) : value
       if (setOpenProp) {
         setOpenProp(openState)
+      } else if (cookieName === null) {
+        setEphemeralOpen(openState)
+        return
       } else {
-        _setOpen(openState)
+        setOpenByCookie((prev) => ({ ...prev, [cookieName]: openState }))
       }
 
-      // This sets the cookie to keep the sidebar state.
-      document.cookie = `${SIDEBAR_COOKIE_NAME}=${openState}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}`
+      if (cookieName) {
+        document.cookie = `${cookieName}=${openState}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}; SameSite=Lax`
+      }
     },
-    [setOpenProp, open]
+    [lockedOpen, setOpenProp, open, cookieName]
   )
 
   // Helper to toggle the sidebar.
   const toggleSidebar = React.useCallback(() => {
-    return isMobile ? setOpenMobile((open) => !open) : setOpen((open) => !open)
-  }, [isMobile, setOpen, setOpenMobile])
+    if (isMobile) return setOpenMobile((open) => !open)
+    if (lockedOpen) return
+    return setOpen((open) => !open)
+  }, [isMobile, lockedOpen, setOpen, setOpenMobile])
 
-  // Adds a keyboard shortcut to toggle the sidebar.
+  // Adds a keyboard shortcut to toggle the sidebar (ignored while typing in editable controls).
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (
-        event.key === SIDEBAR_KEYBOARD_SHORTCUT &&
-        (event.metaKey || event.ctrlKey)
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey ||
+        event.shiftKey ||
+        !(event.metaKey || event.ctrlKey) ||
+        event.key.toLowerCase() !== SIDEBAR_KEYBOARD_SHORTCUT ||
+        isEditableKeyboardTarget(event.target)
       ) {
-        event.preventDefault()
-        toggleSidebar()
+        return
       }
+      event.preventDefault()
+      toggleSidebar()
     }
 
     window.addEventListener("keydown", handleKeyDown)
@@ -701,6 +749,7 @@ function SidebarMenuSubButton({
 }
 
 export {
+  SIDEBAR_COOKIE_NAME,
   Sidebar,
   SidebarContent,
   SidebarFooter,

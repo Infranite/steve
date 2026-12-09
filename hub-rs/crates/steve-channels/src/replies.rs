@@ -17,15 +17,18 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use steve_flow::ports::ItemRequest;
+use serde_json::json;
+use steve_flow::ports::{ItemCandidateRequest, ItemRequest};
+use steve_store::PendingLinkSpec;
+use steve_types::{IntakeOutcome, ItemIntakePath, ItemProposalSample, RequestedBy, SourceRef};
 
 use crate::compose::{self, ComposeOpts, Composer};
 use crate::conversations::sender_is_owner;
 use crate::deliver::{Auth, Delivered, DraftOnly, OutRequest, OutTarget, Outbound, Purpose};
 use crate::respond::{Acted, DirectReplySteps, Plan, Responder};
-use crate::rules::{Act, ItemMode};
+use crate::rules::Act;
 use crate::spaces::{self, Mode};
-use crate::{ChannelResult, Channels, bindings, messages, personas, write_blocks};
+use crate::{ChannelResult, Channels, bindings, messages, write_blocks};
 
 /// Context lines put into an item's goal.
 pub const ITEM_CONTEXT: usize = 10;
@@ -401,41 +404,81 @@ impl Replies {
         &self,
         ch: &Channels,
         plan: &Plan,
-        mode: ItemMode,
         acknowledge: bool,
     ) -> ChannelResult<Option<Acted>> {
         let Some(flow) = ch.flow() else {
             return Ok(None);
         };
         let ws = plan.ws.clone();
-        let (req, owner) = prepare_item_request(ch, plan, &ws, mode)?;
-        let item = match flow.core.create_item(req).await {
-            Ok(id) => id,
+        if plan.mode == Mode::Own
+            && plan.trigger.is_none()
+            && let Some(reason) = ch
+                .store()
+                .read(|r| -> ChannelResult<Option<&'static str>> {
+                    let set = spaces::settings(r, &plan.space_id)?;
+                    if set.item_intake != steve_types::ItemIntakeMode::Propose {
+                        return Ok(None);
+                    }
+                    crate::presence::owner_handled_proposal_source(
+                        r,
+                        &ws,
+                        &plan.message_id,
+                        ch.now(),
+                    )
+                })?
+        {
+            return Ok(Some(acted(
+                &Delivered::skipped(crate::skip::SkipDetail::simple(
+                    crate::skip::SkipReason::HandoffAckSuppressed,
+                    reason,
+                )),
+                None,
+                Some(if reason == crate::presence::REASON_REACTED {
+                    crate::presence::LABEL_REACTED.into()
+                } else {
+                    crate::presence::LABEL_REPLIED.into()
+                }),
+            )));
+        }
+        let (req, sender_is_bot) = prepare_item_candidate(ch, plan, &ws)?;
+        let outcome = match flow.core.submit_item_candidate(req).await {
+            Ok(outcome) => outcome,
             Err(e) => {
-                tracing::warn!(space = plan.space_id, "channel item not created: {e}");
+                tracing::warn!(space = plan.space_id, "channel item intake failed: {e}");
                 return Ok(None);
+            }
+        };
+        let item = match outcome {
+            IntakeOutcome::Created { item_id } => item_id,
+            IntakeOutcome::Proposed { decision_id } | IntakeOutcome::Folded { decision_id } => {
+                metrics::counter!(
+                    "steve_channel_task_bind_total",
+                    "outcome" => "skipped",
+                    "reason" => "propose"
+                )
+                .increment(1);
+                return Ok(Some(Acted {
+                    label: "待你决定是否建事项".into(),
+                    decision_id: Some(decision_id),
+                    ..Acted::default()
+                }));
+            }
+            IntakeOutcome::Muted | IntakeOutcome::RateLimited => {
+                return Ok(Some(acted(
+                    &Delivered::skipped(crate::skip::SkipDetail::simple(
+                        crate::skip::SkipReason::HandoffAckSuppressed,
+                        "",
+                    )),
+                    None,
+                    Some("只记录，未建事项".into()),
+                )));
             }
         };
         ch.store()
             .write(|w| crate::conversations::link_channel_item(w, &ws, plan, &item))?;
-        let sender_is_bot = ch
-            .store()
-            .read(|r| {
-                crate::membership::is_bot_sender(
-                    r,
-                    plan.sender_account_id.as_deref(),
-                    plan.sender_party_id.as_deref(),
-                )
-            })
-            .unwrap_or(false);
-        // Proposed items (`ItemMode::Propose`), no-ack item conversions (`!acknowledge`), and
-        // bot-authored messages (e.g. G0 `decide::bot_notice`) are never bound to channel task
-        // reporting (`ThreadAppend` / `LiveTurn`). Policy: proposed items are also NOT
-        // auto-bound later when approved—human approvals surface completion via
-        // `Outbox::on_item_finished`, while bot-requester items stay silent for their whole life.
         let should_ack = acknowledge && !sender_is_bot;
-        let should_bind = should_ack && mode == ItemMode::Start;
-        if should_bind {
+        if should_ack {
+            ch.react_ack(&plan.message_id).await;
             let ta_started = ch.bind_channel_task_for_item(&ws, plan, &item, None).await;
             if let Some(crate::thread_append::ThreadAppendOutcome::Sent {
                 first_message_id, ..
@@ -454,10 +497,8 @@ impl Replies {
         } else {
             let skip_reason = if sender_is_bot {
                 "bot_requester"
-            } else if !acknowledge {
-                "no_ack"
             } else {
-                "propose"
+                "no_ack"
             };
             metrics::counter!(
                 "steve_channel_task_bind_total",
@@ -476,10 +517,7 @@ impl Replies {
                 Some(format!("已转事项 {item}，没有发送回复")),
             )));
         }
-        let text = match mode {
-            ItemMode::Start => item_ack(&item),
-            ItemMode::Propose => propose_ack(&owner),
-        };
+        let text = item_ack(&item);
         let d = self
             .outbound
             .deliver(
@@ -512,11 +550,47 @@ impl Replies {
                 ))
             }
         };
-        let label = match mode {
-            ItemMode::Start => format!("建了事项 {item}"),
-            ItemMode::Propose => format!("提了方案 {item}"),
+        Ok(Some(acted(
+            &d,
+            Some(item.clone()),
+            Some(format!("建了事项 {item}")),
+        )))
+    }
+
+    async fn create_item_explicit(
+        &self,
+        ch: &Channels,
+        plan: &Plan,
+        actor: &str,
+    ) -> ChannelResult<Option<Acted>> {
+        let Some(flow) = ch.flow() else {
+            return Ok(None);
         };
-        Ok(Some(acted(&d, Some(item), Some(label))))
+        let ws = plan.ws.clone();
+        let req = prepare_explicit_item_request(ch, plan, &ws, actor)?;
+        let item = match flow.core.create_item(req).await {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(space = plan.space_id, "channel item not created: {e}");
+                return Ok(None);
+            }
+        };
+        ch.store()
+            .write(|w| crate::conversations::link_channel_item(w, &ws, plan, &item))?;
+        metrics::counter!(
+            "steve_channel_task_bind_total",
+            "outcome" => "skipped",
+            "reason" => "no_ack"
+        )
+        .increment(1);
+        Ok(Some(acted(
+            &Delivered::skipped(crate::skip::SkipDetail::simple(
+                crate::skip::SkipReason::HandoffAckSuppressed,
+                "",
+            )),
+            Some(item.clone()),
+            Some(format!("已转事项 {item}，没有发送回复")),
+        )))
     }
 }
 
@@ -756,13 +830,18 @@ impl Responder for Replies {
         }
         match plan.act {
             Act::Reply | Act::Draft => self.reply(ch, plan).await,
-            Act::CreateItem(m) => self.create_item(ch, plan, m, true).await,
+            Act::CreateItem => self.create_item(ch, plan, true).await,
             Act::Record | Act::Handoff => Ok(None),
         }
     }
 
-    async fn to_item(&self, ch: &Channels, plan: &Plan) -> ChannelResult<Option<Acted>> {
-        self.create_item(ch, plan, ItemMode::Start, false).await
+    async fn to_item(
+        &self,
+        ch: &Channels,
+        plan: &Plan,
+        actor: &str,
+    ) -> ChannelResult<Option<Acted>> {
+        self.create_item_explicit(ch, plan, actor).await
     }
 
     async fn acknowledge(&self, ch: &Channels, plan: &Plan, text: &str) -> ChannelResult<bool> {
@@ -821,12 +900,11 @@ fn starred_reply(ch: &Channels, plan: &Plan, r: &compose::Reply) -> ChannelResul
     Ok(None)
 }
 
-fn prepare_item_request(
+fn prepare_item_candidate(
     ch: &Channels,
     plan: &Plan,
     ws: &str,
-    mode: ItemMode,
-) -> ChannelResult<(ItemRequest, String)> {
+) -> ChannelResult<(ItemCandidateRequest, bool)> {
     ch.store().read(|r| -> ChannelResult<_> {
         let space = steve_store::channel_spaces::rows::get_in_workspace(r, ws, &plan.space_id)?
             .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
@@ -842,10 +920,118 @@ fn prepare_item_request(
             .map(str::to_owned)
             .or(persona_bot);
         let context = messages::context_before(r, &space.id, &plan.message_id, ITEM_CONTEXT)?;
-        let from_owner = sender_is_owner(r, &ws, plan.sender_party_id.as_deref())?;
+        let from_owner = sender_is_owner(r, ws, plan.sender_party_id.as_deref())?;
         let goal = item_goal(&plan.text, &context, from_owner);
-        let proposal_draft =
-            (mode == ItemMode::Propose).then(|| item_goal_display(&plan.text, &context));
+        let summary = item_goal_display(&plan.text, &context);
+        let space_name = spaces::display_title(r, &space)?;
+        let adapter = spaces::provider_system(r, ws, &space.system_id, &space.connection_id)?;
+        let title = {
+            let flat = plan.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if flat.is_empty() {
+                format!("来自「{space_name}」的消息")
+            } else {
+                flat.chars().take(TITLE_MAX).collect()
+            }
+        };
+        let sender_is_bot = crate::membership::is_bot_sender(
+            r,
+            plan.sender_account_id.as_deref(),
+            plan.sender_party_id.as_deref(),
+        )?;
+        let media = steve_store::channel_message_repo::media::get(r, &plan.message_id)?;
+        let sample_url = media
+            .as_ref()
+            .and_then(|m| crate::decide::action_link(&m.attachments));
+        let link_host = sample_url
+            .as_deref()
+            .and_then(crate::decide::extract_link_host);
+        let sample_at = ch.now();
+        let sender_name = (!plan.sender_name.trim().is_empty()).then(|| plan.sender_name.clone());
+        let mut links = vec![PendingLinkSpec {
+            predicate: "from".into(),
+            object_kind: "chan_message".into(),
+            object_id: plan.message_id.clone(),
+            props: json!({}),
+            source: LINK_SOURCE.into(),
+            confidence: 1.0,
+        }];
+        if let Some(party) = &plan.sender_party_id {
+            links.push(PendingLinkSpec {
+                predicate: "raised_by".into(),
+                object_kind: "party".into(),
+                object_id: party.clone(),
+                props: json!({}),
+                source: LINK_SOURCE.into(),
+                confidence: 1.0,
+            });
+        }
+        let req = ItemCandidateRequest {
+            ws: ws.to_string(),
+            title: title.clone(),
+            goal,
+            bot,
+            node_tag: None,
+            project: d["project_id"].as_str().map(String::from),
+            tag_ids: compose::str_list(&d["tags"]),
+            source: (space_name.clone(), steve_types::ItemSourceKind::Chan),
+            accept_auto: false,
+            run_id: String::new(),
+            title_fallback: false,
+            path: ItemIntakePath::ChannelRule,
+            source_ref: SourceRef::ChannelSpace {
+                connection_id: plan.connection_id.clone(),
+                adapter,
+                space_id: plan.space_id.clone(),
+                thread_id: plan.thread_key.clone(),
+                sender_id: plan
+                    .sender_party_id
+                    .clone()
+                    .or_else(|| plan.sender_account_id.clone()),
+            },
+            source_label: space_name,
+            sender_name: sender_name.clone(),
+            space_id: Some(plan.space_id.clone()),
+            summary,
+            link_host,
+            sample: Some(ItemProposalSample {
+                id: plan.message_id.clone(),
+                summary: title,
+                sender_name,
+                url: sample_url,
+                at: sample_at,
+            }),
+            fold_key_override: None,
+            ci_failure: None,
+            links,
+            tier_decide: Some(!sender_is_bot),
+        };
+        Ok((req, sender_is_bot))
+    })
+}
+
+fn prepare_explicit_item_request(
+    ch: &Channels,
+    plan: &Plan,
+    ws: &str,
+    actor: &str,
+) -> ChannelResult<ItemRequest> {
+    ch.store().read(|r| -> ChannelResult<_> {
+        let space = steve_store::channel_spaces::rows::get_in_workspace(r, ws, &plan.space_id)?
+            .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
+        let set = spaces::settings(r, &space.id)?;
+        let d = &set.item_defaults;
+        let persona_bot = match plan.mode {
+            Mode::Bot => bindings::effective(r, &space)?.map(|e| e.persona.bot_id),
+            Mode::Own => None,
+        };
+        let bot = d["bot_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or(persona_bot);
+        let context = messages::context_before(r, &space.id, &plan.message_id, ITEM_CONTEXT)?;
+        let from_owner = sender_is_owner(r, ws, plan.sender_party_id.as_deref())?;
+        let goal = item_goal(&plan.text, &context, from_owner);
         let space_name = spaces::display_title(r, &space)?;
         let title = {
             let flat = plan.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -855,23 +1041,26 @@ fn prepare_item_request(
                 flat.chars().take(TITLE_MAX).collect()
             }
         };
-        let req = ItemRequest {
+        Ok(ItemRequest {
             requester: None,
+            requested_by: RequestedBy::Member {
+                id: actor.to_string(),
+            },
             ws: ws.to_string(),
             title,
             goal,
             bot,
             node_tag: None,
             project: d["project_id"].as_str().map(String::from),
+            branch: None,
             tag_ids: compose::str_list(&d["tags"]),
-            source: (space_name, LINK_SOURCE.into()),
-            propose: mode == ItemMode::Propose,
+            source: (space_name, steve_types::ItemSourceKind::Chan),
+            propose: false,
             proposal_prompt: None,
-            proposal_draft,
+            proposal_draft: None,
             accept_auto: false,
             run_id: String::new(),
-        };
-        Ok((req, personas::owner_name_for_space(r, &ws, &space.id)?))
+        })
     })
 }
 

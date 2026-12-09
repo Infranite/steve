@@ -9,6 +9,7 @@ use crate::gateway::{
     MAX_NODE_TAGS_PER_ITEM, MAX_OFFER_GROUP_CHARS, MAX_OFFER_KEY_CHARS, MAX_OFFER_RATIONALE_CHARS,
     MAX_OFFERS_PER_REPLY, Offer,
 };
+use crate::intake::{CoreItemOrigin, ItemCandidate};
 use crate::orchestrator::{CreateItem, normalize_node_tags};
 use crate::repo::{BotExt, FileRef, Item, Message};
 use crate::util::{js_head, js_len, now};
@@ -17,10 +18,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::LazyLock;
-use steve_store::{DispatchClaim, ReceiptDispatch, thread};
+use steve_store::{DispatchClaim, PendingChatOrigin, ReceiptDispatch, thread};
 use steve_types::{
-    OfferState, OfferWarning, PlacementBlocked, PlacementBlocker, PlacementReason,
-    PlacementRejection, ThreadOffer,
+    IntakeOutcome, ItemIntakePath, ItemProposalSample, OfferState, OfferWarning, PlacementBlocked,
+    PlacementBlocker, PlacementReason, PlacementRejection, RequestedBy, SourceRef, ThreadOffer,
 };
 
 fn record_dispatch_invalid_choice(source: &'static str, reason: PlacementRejection) {
@@ -294,6 +295,15 @@ fn hm(t: i64, zone: steve_runtime::tz::Zone) -> String {
     zone.local(t)
         .map(|d| d.format("%H:%M").to_string())
         .unwrap_or_default()
+}
+
+pub(crate) enum ThreadItemOutcome {
+    Item {
+        item: Item,
+        already: bool,
+        dispatch_ref_id: String,
+    },
+    Deferred(IntakeOutcome),
 }
 
 impl Core {
@@ -724,6 +734,66 @@ impl Core {
                     Err(e) => return Err(e),
                 }
             };
+            let mut relations: Vec<steve_types::OfferRelation> = Vec::new();
+            for rel in &o.relations {
+                let trimmed = rel.item.trim();
+                let sibling = key_to_id.get(trimmed).or_else(|| {
+                    key_to_id
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+                        .map(|(_, v)| v)
+                });
+                let (resolved_target, is_sibling, is_valid) = if let Some(sib) = sibling {
+                    if sib == &own_id {
+                        (String::new(), true, false)
+                    } else {
+                        (sib.clone(), true, true)
+                    }
+                } else {
+                    let norm = trimmed.trim_start_matches('#').to_uppercase();
+                    let ok = !norm.is_empty()
+                        && self
+                            .store()
+                            .item(&norm)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|i| i.workspace_id == ws && i.kind == "task");
+                    (norm, false, ok)
+                };
+                if is_valid
+                    && !relations
+                        .iter()
+                        .any(|existing| existing.item_id.as_str() == resolved_target)
+                {
+                    let mut eff_kind = rel.kind;
+                    if eff_kind == steve_types::ItemRelationKind::Blocks {
+                        if is_sibling {
+                            let same_group = own_group.as_ref().is_some_and(|grp| {
+                                id_to_group.get(resolved_target.as_str()).copied()
+                                    == Some(grp.as_str())
+                            });
+                            if same_group || is_dep_reachable(&resolved_target, &own_id, &dag_edges)
+                            {
+                                eff_kind = steve_types::ItemRelationKind::Relates;
+                            } else if !deps.contains(&resolved_target) {
+                                deps.push(resolved_target.clone());
+                                dag_edges
+                                    .entry(own_id.clone())
+                                    .or_default()
+                                    .push(resolved_target.clone());
+                            }
+                        } else if !deps.contains(&resolved_target) {
+                            deps.push(resolved_target.clone());
+                        }
+                    }
+                    relations.push(steve_types::OfferRelation {
+                        item_id: resolved_target.into(),
+                        kind: eff_kind,
+                        reason: (!rel.why.trim().is_empty()).then(|| rel.why.trim().to_string()),
+                        source: rel.source.clone(),
+                    });
+                }
+            }
             out.push(ThreadOffer {
                 id: own_id,
                 title: o.title.clone(),
@@ -734,6 +804,7 @@ impl Core {
                 node,
                 node_tags,
                 deps,
+                relations,
                 group: own_group,
                 recommended: own_recommended,
                 rationale: own_rationale,
@@ -929,13 +1000,164 @@ impl Core {
         Ok(Some((opening, files)))
     }
 
-    /// Claim an origin-and-slot-scoped `create_item` dispatch slot and create (or return existing)
-    /// item. Returns `(item, already_existed, dispatch_ref_id)`.
+    /// Outcome of admitting a conversation item candidate (`Item` if created immediately, or
+    /// `Deferred` if routed through the inferred proposal/record gate).
     pub(crate) fn thread_item_once(&self, n: ThreadItem<'_>) -> Result<(Item, bool, String)> {
         self.thread_item_once_slot(n)
     }
 
+    pub(crate) fn thread_item_intake(&self, n: ThreadItem<'_>) -> Result<ThreadItemOutcome> {
+        if n.start {
+            let (item, already, dispatch_ref_id) = self.thread_item_once_slot(n)?;
+            return Ok(ThreadItemOutcome::Item {
+                item,
+                already,
+                dispatch_ref_id,
+            });
+        }
+
+        let conv_space = self.conv_of(n.origin);
+        let raw_space_id = conv_space
+            .strip_prefix("chan:")
+            .unwrap_or(&conv_space)
+            .to_owned();
+        let space_row = if raw_space_id.is_empty() {
+            None
+        } else {
+            self.store().store().read(|r| {
+                steve_store::channel_spaces::rows::get_in_workspace(r, n.ws, &raw_space_id)
+            })?
+        };
+        let msg_row = self.store().message(n.origin)?;
+        let sender_id = msg_row
+            .as_ref()
+            .and_then(|m| {
+                m.meta["chan"]["party"]
+                    .as_str()
+                    .or_else(|| m.meta["chan"]["sender"].as_str())
+                    .or((!m.author.is_empty()).then_some(m.author.as_str()))
+            })
+            .map(str::to_owned);
+        let sender_name = msg_row
+            .as_ref()
+            .and_then(|m| {
+                m.meta["chan"]["sender_name"]
+                    .as_str()
+                    .or((!m.author.is_empty()).then_some(m.author.as_str()))
+            })
+            .map(str::to_owned);
+
+        let connection_id = space_row
+            .as_ref()
+            .map(|s| s.connection_id.clone())
+            .unwrap_or_default();
+        let adapter = space_row
+            .as_ref()
+            .map(|s| s.system_id.clone())
+            .unwrap_or_else(|| "channel".into());
+        let source_label = space_row
+            .as_ref()
+            .filter(|s| !s.name.trim().is_empty())
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "对话里的提议".into());
+
+        let opening = Some(self.opening_for(n.ws, n.origin, &n.goal, n.answer)?);
+        let clean_summary = {
+            let stripped = steve_modules::outbound::strip_untrusted_fences(&n.goal);
+            if stripped.trim().is_empty() {
+                steve_modules::outbound::strip_untrusted_fences(&n.title)
+            } else {
+                stripped
+            }
+        };
+        let clean_sample_summary = steve_modules::outbound::strip_untrusted_fences(&n.title);
+        let at = msg_row.as_ref().map_or_else(now, |m| m.created);
+        let announce_space = if conv_space.is_empty() {
+            super::MAIN.to_owned()
+        } else {
+            conv_space
+        };
+        let candidate = ItemCandidate {
+            ws: n.ws.into(),
+            title: n.title.clone(),
+            goal: n.goal,
+            bot: n.bot,
+            node: n.node,
+            node_tags: n.node_tags,
+            required_specialties: Vec::new(),
+            excluded_bots: Vec::new(),
+            project: n.project,
+            tag_ids: n.tags,
+            deps: n.deps,
+            source: (
+                "对话里别人的提议".into(),
+                steve_types::ItemSourceKind::ChatProposal,
+            ),
+            accept_auto: false,
+            opening,
+            files: n.files,
+            requester: n.by,
+            placement_reason: n.placement_reason,
+            placement_why: n.placement_why,
+            title_fallback: n.title_fallback,
+            path: ItemIntakePath::ChatProposal,
+            source_ref: SourceRef::ChannelSpace {
+                connection_id,
+                adapter,
+                space_id: raw_space_id.clone(),
+                thread_id: None,
+                sender_id,
+            },
+            source_label,
+            sender_name: sender_name.clone(),
+            space_id: (!raw_space_id.is_empty()).then_some(raw_space_id),
+            summary: clean_summary,
+            link_host: None,
+            sample: Some(ItemProposalSample {
+                id: n.origin.to_owned(),
+                summary: clean_sample_summary,
+                sender_name,
+                url: None,
+                at,
+            }),
+            fold_key_override: None,
+            ci_failure: None,
+            links: Vec::new(),
+            tier_decide: Some(true),
+            chat_origin: Some(PendingChatOrigin {
+                origin_message_id: n.origin.to_owned(),
+                space: announce_space,
+                dispatch_slot: n.dispatch_slot.to_owned(),
+                from_question: n.from_question,
+                announce_text: "好，已按你的确认开始做。".into(),
+            }),
+        };
+
+        let outcome = self.submit_item_candidate(candidate)?;
+        if let IntakeOutcome::Created { ref item_id } = outcome
+            && let Some(item) = self.store().item(item_id)?
+        {
+            let disp = self.store().store().read(|r| {
+                thread::dispatch_by_origin_slot(r, n.ws, n.origin, "create_item", n.dispatch_slot)
+            })?;
+            return Ok(ThreadItemOutcome::Item {
+                item,
+                already: false,
+                dispatch_ref_id: disp.map(|d| d.id).unwrap_or_default(),
+            });
+        }
+        Ok(ThreadItemOutcome::Deferred(outcome))
+    }
+
+    /// Claim an origin-and-slot-scoped `create_item` dispatch slot and create (or return existing)
+    /// item. Returns `(item, already_existed, dispatch_ref_id)`.
     pub(crate) fn thread_item_once_slot(&self, n: ThreadItem<'_>) -> Result<(Item, bool, String)> {
+        if !n.start {
+            return Err(CoreError::Status(
+                400,
+                "non-owner chat proposals must pass through thread_item_intake".into(),
+            ));
+        }
         let claim = self.store().store().write(|w| {
             thread::claim_dispatch_slot(
                 w,
@@ -983,29 +1205,42 @@ impl Core {
             }
             DispatchClaim::Claimed(disp) => {
                 let opening = Some(self.opening_for(n.ws, n.origin, &n.goal, n.answer)?);
+                let actor_id = n.by.clone().unwrap_or_else(|| "owner".into());
                 match self.tx().create_chat_item(CreateItem {
                     ws: n.ws.into(),
                     goal: n.goal,
                     title: n.title,
                     title_fallback: n.title_fallback,
                     bot: n.bot,
+                    team: None,
                     node: n.node,
                     node_tags: n.node_tags,
+                    required_specialties: Vec::new(),
+                    excluded_bots: Vec::new(),
                     placement_reason: n.placement_reason,
                     placement_why: n.placement_why,
                     project: n.project,
+                    branch: None,
                     source: Some(if n.start {
-                        ("对话".into(), "chat".into())
+                        ("对话".into(), steve_types::ItemSourceKind::Chat)
                     } else {
-                        ("对话里别人的提议".into(), "chat_proposal".into())
+                        (
+                            "对话里别人的提议".into(),
+                            steve_types::ItemSourceKind::ChatProposal,
+                        )
                     }),
+                    parent: None,
                     tag_ids: n.tags,
                     deps: n.deps,
                     opening,
                     files: n.files,
-                    propose: !n.start,
+                    propose: false,
+                    proposal_prompt: None,
+                    proposal_draft: None,
+                    accept_auto: false,
+                    actor: n.by.clone(),
                     requester: n.by,
-                    ..Default::default()
+                    origin: CoreItemOrigin::Requested(RequestedBy::Member { id: actor_id }),
                 }) {
                     Ok(item) => {
                         self.store().store().write(|w| {
@@ -1192,6 +1427,7 @@ impl Core {
                 Some(&item.id),
                 &json!({
                     "origin": origin,
+                    "reply_to": msg_id,
                     "card_only": true,
                 }),
             )?;
@@ -1357,6 +1593,7 @@ impl Core {
                 })?;
             }
             record_offer_action("dismiss", "auto");
+            super::record_route_override("offer_dismiss");
             return Ok(Handled {
                 message_id: msg_id.into(),
                 item: None,
@@ -1754,7 +1991,7 @@ impl Core {
         let mut created_disp_ids: Vec<String> = Vec::with_capacity(plans.len());
         let mut first_new_disp: Option<(String, String)> = None;
 
-        for plan in plans {
+        for plan in &plans {
             let mut deps = Vec::new();
             for dep in &offers[plan.offer_idx].deps {
                 if let Some(created_sib) = created_id_by_offer.get(dep) {
@@ -1766,6 +2003,18 @@ impl Core {
                 }
                 // Intentional: if a sibling prerequisite was dismissed by the user, waive that
                 // sibling edge so the remaining dependent card can still be dispatched alone.
+            }
+            for rel in &offers[plan.offer_idx].relations {
+                if rel.kind == steve_types::ItemRelationKind::Blocks {
+                    let raw = rel.item_id.as_str();
+                    if let Some(created_sib) = created_id_by_offer.get(raw) {
+                        if !deps.contains(created_sib) {
+                            deps.push(created_sib.clone());
+                        }
+                    } else if !sibling_ids.contains(raw) && !deps.iter().any(|d| d == raw) {
+                        deps.push(raw.to_owned());
+                    }
+                }
             }
             // Single offers use the default origin slot (`""`) so stale duplicate offer
             // messages for the same origin cannot create a second item; multi-offer batches and
@@ -1781,17 +2030,17 @@ impl Core {
             let title = offers[plan.offer_idx].title.clone();
             let title_fallback = offers[plan.offer_idx].title_fallback;
             let goal = offers[plan.offer_idx].goal.clone();
-            let created = match self.thread_item_once_slot(ThreadItem {
+            let created = match self.thread_item_intake(ThreadItem {
                 ws,
                 origin: &origin,
                 title,
                 title_fallback,
                 goal,
-                bot: plan.chosen_bot,
+                bot: plan.chosen_bot.clone(),
                 node: plan.chosen_node.clone(),
                 node_tags: plan.chosen_node_tags.clone(),
                 placement_reason: plan.chosen_reason,
-                placement_why: plan.chosen_why,
+                placement_why: plan.chosen_why.clone(),
                 project: plan.chosen_project_req.clone(),
                 tags: plan.tags.clone(),
                 deps,
@@ -1802,7 +2051,23 @@ impl Core {
                 by: by.map(String::from),
                 dispatch_slot: &slot,
             }) {
-                Ok(res) => res,
+                Ok(ThreadItemOutcome::Item {
+                    item,
+                    already,
+                    dispatch_ref_id,
+                }) => (item, already, dispatch_ref_id),
+                Ok(ThreadItemOutcome::Deferred(_)) => {
+                    if newly_created_items.is_empty() {
+                        return Ok(Handled {
+                            message_id: msg_id.into(),
+                            item: None,
+                            items: vec![],
+                            already: false,
+                            dispatch_ref_id: None,
+                        });
+                    }
+                    continue;
+                }
                 Err(err) => {
                     if !newly_created_items.is_empty() {
                         if !is_flowback_host && let Some((item0, disp0)) = &first_new_disp {
@@ -1843,13 +2108,13 @@ impl Core {
             target.item = Some(item.id.clone());
             target.project = item.project_id.clone();
             target.project_needed = false;
-            target.tags = plan.tags;
+            target.tags = plan.tags.clone();
             target.bot = item.bot_id.clone();
             target.node = initial
                 .as_ref()
                 .map(|p| p.node.to_string())
-                .or(plan.chosen_node);
-            target.node_tags = plan.chosen_node_tags;
+                .or_else(|| plan.chosen_node.clone());
+            target.node_tags = plan.chosen_node_tags.clone();
             target.reason = initial.as_ref().map(|p| p.explanation.reason);
             target.why = initial.as_ref().and_then(|p| p.explanation.why.clone());
             target.rejected = None;
@@ -1884,6 +2149,35 @@ impl Core {
 
             created_items.push(item);
             created_disp_ids.push(disp_id);
+        }
+
+        // Apply typed relations (including sibling-key targets across the batch) now that every
+        // newly taken offer in `plans` has a concrete item ID in `created_id_by_offer`.
+        for (plan, item) in plans.iter().zip(created_items.iter()) {
+            let rels: Vec<(String, steve_types::ItemRelationKind, String, String)> = offers
+                [plan.offer_idx]
+                .relations
+                .iter()
+                .filter_map(|rel| {
+                    let raw = rel.item_id.as_str();
+                    let resolved = if let Some(sib_item) = created_id_by_offer.get(raw) {
+                        sib_item.clone()
+                    } else if sibling_ids.contains(raw) {
+                        return None;
+                    } else {
+                        raw.to_owned()
+                    };
+                    Some((
+                        resolved,
+                        rel.kind,
+                        rel.reason.clone().unwrap_or_default(),
+                        rel.source.clone().unwrap_or_else(|| "model".to_string()),
+                    ))
+                })
+                .collect();
+            if !rels.is_empty() {
+                self.apply_item_relations(ws, &item.id, &rels, by.unwrap_or("me"));
+            }
         }
 
         let first_item = created_items.first().cloned();

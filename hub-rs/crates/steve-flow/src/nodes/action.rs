@@ -10,12 +10,14 @@ use steve_store::base::ObjRef;
 use steve_store::base::links::{Links, NewLink};
 
 use crate::exec::REPORT_TIMEOUT;
-use crate::ports::ItemRequest;
+use crate::ports::{DigestBatchRequest, ItemCandidateRequest, ItemRequest};
 use crate::runs::RunRow;
 use crate::schedules::{self, Schedule};
 use crate::{FlowCx, FlowResult};
 use steve_modules::Tier;
-use steve_modules::outbound::quote_untrusted;
+use steve_modules::outbound::{quote_untrusted, strip_untrusted_fences};
+use steve_store::PendingLinkSpec;
+use steve_types::{IntakeOutcome, ItemIntakePath, ItemProposalSample, SourceRef};
 
 /// Maximum changed items included in a single scheduled report prompt.
 pub const REPORT_CHANGED_ITEMS_LIMIT: u64 = 30;
@@ -118,23 +120,75 @@ async fn item_create(cx: &FlowCx, run: &RunRow, cfg: &Value) -> FlowResult<Actio
     if let Err(why) = schedules::can_run(cx.core.as_ref(), cx.store(), &ws, &spec) {
         return Ok(fail(why));
     }
+    let tag_ids: Vec<String> = cfg["tags"]
+        .as_array()
+        .map(|t| {
+            t.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let project = cfg["project"].as_str().map(String::from);
+    let is_bound_digest = cx
+        .store()
+        .read(|r| steve_store::digest::packets_on(r).schedule(&ws))?
+        .as_deref()
+        == Some(run.flow_id.as_str());
+    if is_bound_digest {
+        let local_day = schedules::local(at, tz, "%Y-%m-%d");
+        let mm_dd = schedules::local(at, tz, "%m-%d");
+        let now = cx.now();
+        let created = match cx
+            .core
+            .create_digest_batch(DigestBatchRequest {
+                ws: ws.clone(),
+                flow_id: run.flow_id.clone(),
+                flow_run_id: run.id.clone(),
+                schedule_name: s.name.clone(),
+                local_day,
+                mm_dd,
+                what: what.to_owned(),
+                planned,
+                last,
+                bot,
+                project,
+                tag_ids,
+                requester,
+                propose,
+                accept_auto: cfg["accept"] == "auto",
+                now,
+            })
+            .await
+        {
+            Ok(created) => created,
+            Err(e) => return Ok(fail(format!("建立整理批次事项失败：{e}"))),
+        };
+        return Ok(ActionOutcome::Done {
+            output: json!({
+                "item_id": created.child_item_id,
+                "parent_item_id": created.parent_item_id,
+                "batch_no": created.batch_no,
+            }),
+            outcome: "item",
+            label: format!("建立第 {} 批 {}", created.batch_no, created.child_item_id),
+            item_id: Some(created.child_item_id),
+            cost: 0.0,
+        });
+    }
     let req = ItemRequest {
         requester,
+        requested_by: steve_types::RequestedBy::Schedule {
+            flow_id: run.flow_id.clone(),
+        },
         ws: ws.clone(),
         title: format!("{} · {}", s.name, schedules::local(at, tz, "%m-%d")),
         goal: format!("{what}\n\n（定时任务「{}」，{planned}{last}）", s.name),
         bot: Some(bot),
         node_tag: None,
-        project: cfg["project"].as_str().map(String::from),
-        tag_ids: cfg["tags"]
-            .as_array()
-            .map(|t| {
-                t.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        source: ("定时".into(), "sched".into()),
+        project,
+        branch: None,
+        tag_ids,
+        source: ("定时".into(), steve_types::ItemSourceKind::Sched),
         propose,
         proposal_prompt: None,
         proposal_draft: None,
@@ -403,6 +457,14 @@ impl Default for Actions {
         a.add(Arc::new(Digest));
         a.add(Arc::new(Ignore));
         a.add(Arc::new(Report));
+        a.add(Arc::new(crate::change_request::actions::AdmitAction));
+        a.add(Arc::new(crate::change_request::actions::StartReviewAction));
+        a.add(Arc::new(
+            crate::change_request::actions::CollectVerdictAction,
+        ));
+        a.add(Arc::new(crate::change_request::actions::MergeAction));
+        a.add(Arc::new(crate::change_request::actions::ReworkAction));
+        a.add(Arc::new(crate::change_request::actions::EscalateAction));
         a
     }
 }
@@ -435,8 +497,8 @@ const NOTIFY_MAX: usize = 500;
 fn item_rules() -> Vec<Rule> {
     vec![
         Rule::new(
-            &["flow.node.item_mode"],
-            format!("mode 只能是 {}（不填是 start）", one_of(&ITEM_MODES)),
+            &["flow.node.item_mode", "flow.node.item_mode_removed"],
+            "事件触发流程的 item.create / item.link 不支持 mode；仅定时计划（trigger.source = \"time\"）允许 mode 为 start 或 propose",
         ),
         Rule::new(
             &["flow.node.item_accept"],
@@ -464,7 +526,7 @@ pub fn builtin_rules(name: &str) -> Vec<Rule> {
             Rule::new(
                 &["flow.node.link_fallback"],
                 format!(
-                    "fallback 只能是 {}（不填是 none），create 时 mode、accept 等同 item.create 的规则",
+                    "fallback 只能是 {}（不填是 none），create 时 accept 等同 item.create 的规则",
                     one_of(&LINK_FALLBACKS)
                 ),
             ),
@@ -622,9 +684,13 @@ fn is_schedule(cx: &RunCx<'_>) -> bool {
     schedule_of(cx.flow, &cx.run).ok().flatten().is_some()
 }
 
-fn check_mode(cfg: &Value) -> Result<(), String> {
-    if !ITEM_MODES.contains(&opt_str(cfg, "mode")?.unwrap_or("start")) {
-        return Err(steve_i18n::t!("flow.node.item_mode"));
+fn check_item_cfg(cfg: &Value, allow_mode: bool) -> Result<(), String> {
+    if allow_mode {
+        if !ITEM_MODES.contains(&opt_str(cfg, "mode")?.unwrap_or("start")) {
+            return Err(steve_i18n::t!("flow.node.item_mode"));
+        }
+    } else if cfg.get("mode").is_some_and(|v| !v.is_null()) {
+        return Err(steve_i18n::t!("flow.node.item_mode_removed"));
     }
     if !ITEM_ACCEPTS.contains(&opt_str(cfg, "accept")?.unwrap_or("inherit")) {
         return Err(steve_i18n::t!("flow.node.item_accept"));
@@ -679,17 +745,14 @@ fn event_display_text(ev: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// Builds a typed [`steve_types::DecisionPrompt::CiFailureProposal`] and clean pretty-printed raw
-/// JSON details (for the card's collapsible drawer, without model-only untrusted fences) when `ev`
-/// is a structured `github.check_failed` event. When the flow configured an explicit `goal`, it is
-/// attached as `configured_goal` so the owner sees the exact instruction that will run on approval.
-fn ci_failure_proposal(
+/// Builds a typed [`steve_types::CiFailureProposalData`] and clean pretty-printed raw JSON
+/// details when `ev` is a structured `github.check_failed` event.
+fn ci_failure_data(
     ev: &Value,
     configured_goal: Option<&str>,
-) -> Option<(steve_types::DecisionPrompt, String)> {
-    use steve_modules::outbound::{strip_decision_prompt_fences, strip_untrusted_fences};
+) -> Option<(steve_types::CiFailureProposalData, String)> {
     use steve_types::{
-        CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
+        CiFailedCheck, CiFailureCategory, CiFailureProposalData, CiFailureTarget, CiSuggestedAction,
     };
 
     if ev["source"].as_str() != Some("github") || ev["type"].as_str() != Some("github.check_failed")
@@ -697,12 +760,12 @@ fn ci_failure_proposal(
         return None;
     }
     let p = &ev["payload"];
-    let repo = non_empty_str(&p["repo"])?;
-    let head_ref = non_empty_str(&p["head_ref"]);
+    let repo = strip_untrusted_fences(&non_empty_str(&p["repo"])?);
+    let head_ref = non_empty_str(&p["head_ref"]).map(|s| strip_untrusted_fences(&s));
     let target = match p["number"].as_i64() {
         Some(number) => CiFailureTarget::PullRequest {
             number,
-            title: non_empty_str(&p["title"]),
+            title: non_empty_str(&p["title"]).map(|s| strip_untrusted_fences(&s)),
             branch: head_ref,
         },
         None => CiFailureTarget::Branch { name: head_ref? },
@@ -712,11 +775,12 @@ fn ci_failure_proposal(
         .map(|arr| {
             arr.iter()
                 .filter_map(|item| {
-                    let name = non_empty_str(&item["name"])?;
+                    let name = strip_untrusted_fences(&non_empty_str(&item["name"])?);
                     Some(CiFailedCheck {
                         name,
-                        conclusion: non_empty_str(&item["conclusion"]),
-                        url: non_empty_str(&item["url"]),
+                        conclusion: non_empty_str(&item["conclusion"])
+                            .map(|s| strip_untrusted_fences(&s)),
+                        url: non_empty_str(&item["url"]).map(|s| strip_untrusted_fences(&s)),
                     })
                 })
                 .collect()
@@ -754,20 +818,27 @@ fn ci_failure_proposal(
         .map(str::trim)
         .filter(|g| !g.is_empty())
         .map(|g| cut(&strip_untrusted_fences(g), EVENT_TEXT_MAX_CHARS));
-    let mut prompt = DecisionPrompt::CiFailureProposal {
+    let data = CiFailureProposalData {
         repo,
         target,
-        head_sha: non_empty_str(&p["head_sha"]),
-        url: non_empty_str(&p["url"]),
+        head_sha: non_empty_str(&p["head_sha"]).map(|s| strip_untrusted_fences(&s)),
+        url: non_empty_str(&p["url"]).map(|s| strip_untrusted_fences(&s)),
         failed,
         category,
         suggested_action,
         configured_goal,
     };
-    strip_decision_prompt_fences(&mut prompt);
     let raw_json = serde_json::to_string_pretty(p).unwrap_or_else(|_| p.to_string());
     let clean_raw = strip_untrusted_fences(&raw_json);
-    Some((prompt, cut(&clean_raw, CI_RAW_DETAIL_MAX_CHARS)))
+    Some((data, cut(&clean_raw, CI_RAW_DETAIL_MAX_CHARS)))
+}
+
+fn url_host(url: &str) -> Option<String> {
+    url.split("://")
+        .nth(1)
+        .and_then(|rest| rest.split(&['/', ':', '?', '#'][..]).next())
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
 }
 
 /// User-configured routes are constraints for item dispatch.
@@ -837,38 +908,119 @@ pub async fn item_create_event(cx: &mut RunCx<'_>, cfg: &Value, input: &Value) -
                 format!("{summary}\n\n{text}")
             })
         });
-    let propose = cfg["mode"] == "propose";
-    let (proposal_prompt, proposal_draft) = if propose {
-        let configured_display_goal = cfg["goal"]
-            .as_str()
-            .map(|g| cx.render(g, input))
-            .map(|g| steve_modules::outbound::strip_untrusted_fences(&g))
-            .filter(|g| !g.trim().is_empty());
-        if let Some((prompt, raw_json)) =
-            ci_failure_proposal(&ev, configured_display_goal.as_deref())
-        {
-            (Some(prompt), Some(raw_json))
-        } else {
-            let display_goal = configured_display_goal.unwrap_or_else(|| {
-                let text = event_display_text(&ev);
-                if text.is_empty() {
-                    summary.clone()
-                } else {
-                    format!("{summary}\n\n{text}")
-                }
-            });
-            (
-                None,
-                Some(steve_modules::outbound::strip_untrusted_fences(
-                    &display_goal,
-                )),
-            )
-        }
+    let configured_display_goal = cfg["goal"]
+        .as_str()
+        .map(|g| cx.render(g, input))
+        .map(|g| strip_untrusted_fences(&g))
+        .filter(|g| !g.trim().is_empty());
+    let ci_info = ci_failure_data(&ev, configured_display_goal.as_deref());
+    let ci_failure = ci_info.as_ref().map(|(c, _)| c.clone());
+    let card_summary = if let Some((_, ref raw_json)) = ci_info {
+        raw_json.clone()
     } else {
-        (None, None)
+        let display_goal = configured_display_goal.unwrap_or_else(|| {
+            let text = event_display_text(&ev);
+            if text.is_empty() {
+                summary.clone()
+            } else {
+                format!("{summary}\n\n{text}")
+            }
+        });
+        cut(&strip_untrusted_fences(&display_goal), EVENT_TEXT_MAX_CHARS)
     };
-    let req = ItemRequest {
-        requester: None,
+    let path = cx.path_override.take().unwrap_or(match src {
+        "github" => ItemIntakePath::GithubTemplate,
+        "mail" => ItemIntakePath::MailTriage,
+        _ => ItemIntakePath::FlowAction,
+    });
+    let conn_id = non_empty_str(&ev["connection_id"]);
+    let scope_ext =
+        non_empty_str(&ev["scope_ext_id"]).or_else(|| non_empty_str(&ev["payload"]["repo"]));
+    let source_ref = cx.source_ref_override.take().unwrap_or_else(|| match src {
+        "github" => SourceRef::GithubRepo {
+            connection_id: conn_id.clone().unwrap_or_default(),
+            repo_id: non_empty_str(&ev["payload"]["repo_id"])
+                .or_else(|| {
+                    ev["group_key"]
+                        .as_str()
+                        .and_then(|k| k.strip_prefix("repo:"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default(),
+            repo_full_name: non_empty_str(&ev["payload"]["repo"])
+                .or_else(|| scope_ext.clone())
+                .unwrap_or_default(),
+            event_type: ev["type"].as_str().unwrap_or("github.event").to_owned(),
+        },
+        "mail" => SourceRef::MailFolder {
+            connection_id: conn_id.clone().unwrap_or_default(),
+            adapter: non_empty_str(&ev["payload"]["adapter"]).unwrap_or_else(|| "mail".into()),
+            folder_ext_id: scope_ext.clone().unwrap_or_default(),
+            thread_id: non_empty_str(&ev["payload"]["thread_id"]),
+            sender_addr: non_empty_str(&ev["payload"]["from"]),
+        },
+        _ => SourceRef::FlowSource {
+            connection_id: conn_id.clone(),
+            source: src.to_owned(),
+            scope_ext_id: scope_ext.clone(),
+        },
+    });
+    let mut links = Vec::new();
+    links.push(PendingLinkSpec {
+        predicate: "from".into(),
+        object_kind: "flow_run".into(),
+        object_id: cx.run.id.clone(),
+        props: json!({}),
+        source: "sig".into(),
+        confidence: 1.0,
+    });
+    if let Some(e) = non_empty_str(&ev["id"]) {
+        links.push(PendingLinkSpec {
+            predicate: "from".into(),
+            object_kind: "event".into(),
+            object_id: e,
+            props: json!({}),
+            source: "sig".into(),
+            confidence: 1.0,
+        });
+    }
+    if let Some(p) = non_empty_str(&ev["actor_party_id"]) {
+        links.push(PendingLinkSpec {
+            predicate: "raised_by".into(),
+            object_kind: "party".into(),
+            object_id: p,
+            props: json!({}),
+            source: "sig".into(),
+            confidence: 1.0,
+        });
+    }
+    links.extend(std::mem::take(&mut cx.pending_links));
+
+    let sender_name = non_empty_str(&cx.sender["name"])
+        .or_else(|| non_empty_str(&ev["payload"]["sender_name"]))
+        .or_else(|| non_empty_str(&ev["payload"]["from"]));
+    let sample_url = non_empty_str(&ev["payload"]["url"]);
+    let link_host = sample_url.as_deref().and_then(url_host);
+    let fold_key_override = ci_failure
+        .as_ref()
+        .and_then(|c| c.identity())
+        .map(|id| id.to_key());
+    let source_label = source_label(src).to_string();
+    let sample_summary = if summary.trim().is_empty() {
+        title.clone()
+    } else {
+        cut(&strip_untrusted_fences(&summary), EVENT_TITLE_MAX_CHARS)
+    };
+    let sample = Some(ItemProposalSample {
+        id: non_empty_str(&ev["id"]).unwrap_or_else(|| cx.run.id.clone()),
+        summary: sample_summary,
+        sender_name: sender_name.clone(),
+        url: sample_url,
+        at: ev["occurred"].as_i64().unwrap_or_else(|| cx.now()),
+    });
+    let req = ItemCandidateRequest {
         ws: ws.clone(),
         title,
         goal,
@@ -880,65 +1032,48 @@ pub async fn item_create_event(cx: &mut RunCx<'_>, cfg: &Value, input: &Value) -
             .map(str::to_owned),
         project: cfg["project"].as_str().map(String::from),
         tag_ids: super::str_list(cfg, "tags").unwrap_or_default(),
-        source: (source_label(src).to_string(), "sig".into()),
-        propose,
-        proposal_prompt,
-        proposal_draft,
+        source: (source_label.clone(), steve_types::ItemSourceKind::Sig),
         accept_auto: cfg["accept"] == "auto",
         run_id: cx.run.id.clone(),
+        title_fallback: false,
+        path,
+        source_ref,
+        source_label,
+        sender_name,
+        space_id: non_empty_str(&ev["space_id"]),
+        summary: card_summary,
+        link_host,
+        sample,
+        fold_key_override,
+        ci_failure,
+        links,
+        tier_decide: None,
     };
-    let item_id = match cx.flow.core.create_item(req).await {
-        Ok(id) => id,
+    let outcome = match cx.flow.core.submit_item_candidate(req).await {
+        Ok(outcome) => outcome,
         Err(e) => return NodeOutcome::Fail(format!("建事项失败：{e}")),
     };
-    let evt = ev["id"].as_str().map(String::from);
-    let party = ev["actor_party_id"].as_str().map(String::from);
-    let run_id = cx.run.id.clone();
-    let linked = cx
-        .flow
-        .store()
-        .write(|w| link_created_item(w, &ws, &item_id, &run_id, evt.as_deref(), party.as_deref()));
-    if let Err(e) = linked {
-        tracing::warn!(item = %item_id, "item links: {e}");
+    match outcome {
+        IntakeOutcome::Created { item_id } => {
+            cx.effects.outcome = Some("item".into());
+            cx.effects.label = Some(format!("建了事项 {item_id}"));
+            cx.effects.item_id = Some(item_id.clone());
+            NodeOutcome::next(json!({ "item_id": item_id }))
+        }
+        IntakeOutcome::Proposed { decision_id } | IntakeOutcome::Folded { decision_id } => {
+            cx.effects.outcome = Some("item".into());
+            cx.effects.decision_id = Some(decision_id.clone());
+            cx.effects.label = Some("待你决定是否建事项".into());
+            cx.effects.item_id = None;
+            NodeOutcome::next(json!({ "decision_id": decision_id, "proposed": true }))
+        }
+        IntakeOutcome::Muted | IntakeOutcome::RateLimited => {
+            cx.effects.outcome = Some("recorded".into());
+            cx.effects.label = Some("只记录".into());
+            cx.effects.item_id = None;
+            NodeOutcome::next(json!({ "recorded": true, "outcome": outcome.as_str() }))
+        }
     }
-    let label = if propose {
-        format!("提了方案 {item_id}")
-    } else {
-        format!("建了事项 {item_id}")
-    };
-    cx.effects.outcome = Some("item".into());
-    cx.effects.label = Some(label);
-    cx.effects.item_id = Some(item_id.clone());
-    NodeOutcome::next(json!({ "item_id": item_id }))
-}
-
-/// Attach the new item's run, event and actor provenance within one transaction.
-fn link_created_item(
-    w: &mut steve_store::W<'_>,
-    ws: &str,
-    item_id: &str,
-    run_id: &str,
-    evt: Option<&str>,
-    party: Option<&str>,
-) -> FlowResult<()> {
-    let item = || ObjRef::new("item", item_id);
-    Links(w).add(
-        ws,
-        &NewLink::new(item(), "from", ObjRef::new("flow_run", run_id), "sig"),
-    )?;
-    if let Some(e) = evt {
-        Links(w).add(
-            ws,
-            &NewLink::new(item(), "from", ObjRef::new("event", e), "sig"),
-        )?;
-    }
-    if let Some(p) = party {
-        Links(w).add(
-            ws,
-            &NewLink::new(item(), "raised_by", ObjRef::new("party", p), "sig"),
-        )?;
-    }
-    Ok(())
 }
 
 pub struct ItemCreate;
@@ -949,7 +1084,7 @@ impl Action for ItemCreate {
         "item.create"
     }
     fn validate(&self, cfg: &Value) -> Result<(), String> {
-        check_mode(cfg)
+        check_item_cfg(cfg, true)
     }
     fn outcome(&self) -> Option<&'static str> {
         Some("item")
@@ -979,7 +1114,7 @@ impl Action for ItemLink {
             return Err(steve_i18n::t!("flow.node.link_by"));
         }
         match opt_str(cfg, "fallback")?.unwrap_or("none") {
-            "create" => check_mode(cfg),
+            "create" => check_item_cfg(cfg, false),
             f if LINK_FALLBACKS.contains(&f) => Ok(()),
             _ => Err(steve_i18n::t!("flow.node.link_fallback")),
         }

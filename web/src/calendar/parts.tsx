@@ -811,7 +811,7 @@ export function SourcesRail({
         ) : (
           <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: color }} aria-hidden />
         )}
-        <a href={`#/integrations/connections/${encodeURIComponent(s.connection_id)}?focus=calendar`} className="min-w-0 flex-1 truncate type-footnote text-foreground/85 hover:text-foreground" title={c.name}>{c.name}</a>
+        <a href={`#/settings/connections/connections/${encodeURIComponent(s.connection_id)}?focus=calendar`} className="min-w-0 flex-1 truncate type-footnote text-foreground/85 hover:text-foreground" title={c.name}>{c.name}</a>
         {toggle && onColor && !readOnly && (
           <CalendarColorPicker
             id={c.id}
@@ -871,7 +871,7 @@ export function SourcesRail({
         </section>
       )}
 
-      <a href="#/integrations" className="inline-flex items-center gap-1 px-1 type-footnote text-muted-foreground hover:text-foreground" data-cal-manage>{t("calendar:rail.manage")}</a>
+      <a href="#/settings/connections" className="inline-flex items-center gap-1 px-1 type-footnote text-muted-foreground hover:text-foreground" data-cal-manage>{t("calendar:rail.manage")}</a>
     </div>
   )
 }

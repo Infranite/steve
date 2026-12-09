@@ -50,8 +50,9 @@ pub use steve_types::devices::{
     NODE_POLICY_MAX_PENDING_REQUESTS, NODE_POLICY_REQUEST_TTL_MS, NODE_POLICY_REQUESTS_FILE,
     NODE_POLICY_SOCKET, NodePolicyChange, NodePolicyChangeRequest, NodePolicyFile, NodePolicyKey,
     NodePolicyParseError, NodePolicyPermission, NodePolicyRequestStatus, NodePolicyRequestView,
-    NodePolicyState, NodePolicyView, ProtectedAccess, ProtectedLocation, extract_login_shell_path,
-    login_shell_path_script, shell_supports_interactive_login,
+    NodePolicyState, NodePolicyView, NodeUpgradeFailure, NodeUpgradeFailureCode, NodeUpgradeStep,
+    NodeUpgradeTransferPath, NodeUpgradeTransientError, ProtectedAccess, ProtectedLocation,
+    extract_login_shell_path, login_shell_path_script, shell_supports_interactive_login,
 };
 pub use steve_types::gateway::{GatewayFailure, TimeoutPhase};
 pub use steve_types::{
@@ -105,7 +106,7 @@ pub use workspace::*;
 /// Any PR that increments `PROTOCOL` must include both `Protocol-Bump: <category> — <reason>`
 /// and `Upgrade:` trailers in its PR description (enforced by `ops/cut-release.py lint`), and
 /// update the baseline fixtures under `tests/fixtures/ordinary_compat/`.
-pub const PROTOCOL: u32 = 17;
+pub const PROTOCOL: u32 = 18;
 
 /// Ordinary WebSocket envelope size ceiling (288 KiB), shared across Node and Hub so answers
 /// bound themselves before crossing the wire.

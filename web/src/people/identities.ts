@@ -213,7 +213,7 @@ export function readableAccountText(
   return ""
 }
 
-/** Picks the row title and optional monospace handle subtitle for `#/accounts`:
+/** Picks the row title and optional monospace handle subtitle for `#/settings/connections/accounts`:
  *  - Opaque accounts hide their machine handle and show only a readable name (never a raw ID).
  *  - Non-opaque accounts preserve a user-edited `display_name` (such as `"AWS 主账号"` or
  *    `"招商银行信用卡"`) as the title and show `handle` once in the subtitle when distinct. */
@@ -239,39 +239,6 @@ export function accountRowDisplay(
       : (handle || readableAccountText(account, personName))
   const subtitleHandle = handle && handle !== title && !title.includes(handle) ? handle : null
   return { title, subtitleHandle }
-}
-
-/** Picks the left-hand display label for a merge proposal card without leaking opaque handles or
- *  `:value` tails from `from.name`. Empty `text` means the caller should render a localized unnamed
- *  placeholder. */
-export function proposalFromDisplay(m: {
-  from: { name: string }
-  from_label?: string
-  from_nameless?: boolean
-  account?: { handle: string; opaque?: boolean; system_name?: string } | null
-}): { text: string; mono: boolean; nameless: boolean } {
-  const handle = m.account?.handle?.trim() ?? ""
-  const handles = handle ? [handle] : []
-  const accountOpaque = m.account
-    ? (typeof m.account.opaque === "boolean" ? m.account.opaque : looksLikeOpaqueHandle(handle))
-    : true
-  const nameless = typeof m.from_nameless === "boolean"
-    ? m.from_nameless
-    : matchesRawHandle(m.from.name, handles)
-  if (m.account && !accountOpaque && handle) {
-    return { text: handle, mono: true, nameless }
-  }
-  const label = m.from_label?.trim() ?? ""
-  if (label && !matchesRawHandle(label, handles)) {
-    return { text: label, mono: false, nameless }
-  }
-  if (!nameless) {
-    const name = m.from.name.trim()
-    if (name && !matchesRawHandle(name, handles)) {
-      return { text: name, mono: false, nameless: false }
-    }
-  }
-  return { text: "", mono: false, nameless: true }
 }
 
 function normalizeConnStatus(status: string): "ok" | "reauth" | "error" | "paused" | "revoked" {

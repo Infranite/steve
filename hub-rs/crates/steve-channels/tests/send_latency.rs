@@ -110,14 +110,18 @@ struct FakeThread {
 }
 
 impl Thread for FakeThread {
-    fn say(&self, ws: &str, turn: Turn) -> Result<String, String> {
+    fn say(
+        &self,
+        ws: &str,
+        turn: Turn,
+    ) -> Result<steve_channels::conversations::SayReceipt, String> {
         let id = self
             .store
             .messages()
             .add(ws, "me", &turn.text, None, &turn.meta, &turn.space)
             .map_err(|e| e.to_string())?;
         self.turns.lock().unwrap().push((id.clone(), turn));
-        Ok(id)
+        Ok(steve_channels::conversations::SayReceipt::accepted(id))
     }
 }
 
@@ -128,13 +132,18 @@ impl Core for NoopCore {
     async fn create_item(&self, _req: ItemRequest) -> Result<String, String> {
         Ok("ST-1".into())
     }
+    async fn submit_item_candidate(
+        &self,
+        _req: steve_flow::ports::ItemCandidateRequest,
+    ) -> Result<steve_types::IntakeOutcome, String> {
+        Ok(steve_types::IntakeOutcome::Proposed {
+            decision_id: "dec_noop".into(),
+        })
+    }
     async fn pause_item(&self, _ws: &str, _item_id: &str) -> Result<(), String> {
         Ok(())
     }
     async fn resume_item(&self, _ws: &str, _item_id: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn post_steve_message(&self, _ws: &str, _text: &str, _meta: Value) -> Result<(), String> {
         Ok(())
     }
     async fn digest_text(&self, _ws: &str) -> Result<String, String> {
@@ -492,6 +501,7 @@ async fn verified_owner_only_dm_skips_disclosure_model_check() {
                     bot_member_count: Some(0),
                     verified_conn: Some(&h.me),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -573,6 +583,7 @@ async fn owner_identity_and_trigger_all_public_skip_model_and_persist_step() {
                     bot_member_count: Some(0),
                     verified_conn: Some(&h.me),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -1271,6 +1282,7 @@ async fn compose_gather_tracks_d1_d2a_d2b_d2c_d2d_untracked_inputs_and_refuses_s
                     bot_member_count: Some(0),
                     verified_conn: Some(&h.me),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -1540,7 +1552,18 @@ async fn compose_gather_tracks_d1_d2a_d2b_d2c_d2d_untracked_inputs_and_refuses_s
             &steve_store::NewItem {
                 title: "apollo_launch 内部上线检查".into(),
                 goal: "内部核对 apollo_launch 发布节奏".into(),
-                ..Default::default()
+                bot_id: String::new(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                tags: Vec::new(),
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap();

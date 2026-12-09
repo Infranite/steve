@@ -4,6 +4,7 @@ use crate::Tier;
 use crate::error::msg;
 use crate::repo::WS;
 use crate::testkit::Kit;
+use crate::thread::SayTo;
 use serde_json::json;
 use std::time::Duration;
 
@@ -86,6 +87,7 @@ async fn an_explicit_target_supplements_the_item() {
             crate::thread::SayTo {
                 item: Some(i.clone()),
                 reply_to: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -111,6 +113,7 @@ async fn an_explicit_target_supplements_the_item() {
                     on: true,
                     ws,
                     space: None,
+                    mid: Some(_),
                     phase: Some(phase),
                     started_at: Some(_),
                     at: Some(_),
@@ -323,18 +326,44 @@ async fn one_message_drafts_several_settings_and_their_cards_remember_what_happe
         if p.starts_with("You are the router") {
             Ok(r#"{"kind":"config","title":"x"}"#.into())
         } else if p.starts_with("Which Steve configuration") {
-            assert!(p.contains("settings:notify — 免打扰时段"));
-            Ok(r#"{"targets":["settings:notify","bot:dev","bot:dev","nope:x"]}"#.into())
-        } else if p.contains("Steve settings · notify") {
+            assert!(p.contains("settings:myconn — 飞书自动拉取的安静时段"));
+            Ok(r#"{"targets":["settings:myconn","bot:dev","bot:dev","nope:x"]}"#.into())
+        } else if p.contains("Steve settings · myconn") {
             Ok(r#"{"changes":[{"key":"quiet","value":"22:00 – 09:00"}]}"#.into())
         } else {
             Ok(r#"{"changes":[{"key":"reasoning_effort","value":"high"}]}"#.into())
         }
     });
+    k.db()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_ws_owner",
+                WS,
+                "sub_thread_ws_owner",
+                "ThreadWsOwner",
+                "member",
+                1,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_ws_owner", "owner", 1)?;
+            steve_store::UserRows(w).insert(
+                "usr_member",
+                WS,
+                "sub_thread_member",
+                "ThreadMember",
+                "member",
+                2,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_member", "member", 2)?;
+            Ok(())
+        })
+        .unwrap();
     k.core
-        .say(
+        .say_as(
             WS,
+            Some("usr_ws_owner"),
             "免打扰改成 22 点到 9 点，开发 Bot 思考强度调到 high",
+            &[],
             &[],
         )
         .unwrap();
@@ -342,29 +371,138 @@ async fn one_message_drafts_several_settings_and_their_cards_remember_what_happe
     // the quiet hours (local) applied at once, the bot is a card to apply
     assert_eq!(
         ms[1].text,
-        "已经改好了「设置 · 通知」，不对的话在卡片上撤销：\n「Steve 开发 Bot 的设置」的改动起草好了，确认后应用："
+        "已经改好了「设置 · 我的连接」，不对的话在卡片上撤销：\n「Steve 开发 Bot 的设置」的改动起草好了，确认后应用："
     );
     let ps = ms[1].meta["proposals"].as_array().unwrap().clone();
     assert_eq!(ps.len(), 2, "a target named twice is drafted once");
+    assert_eq!(ps[0]["target"], json!({"kind": "settings", "id": "myconn"}));
+    assert_eq!(ps[0]["title"], json!("设置 · 我的连接"));
+    assert_eq!(ps[0]["href"], json!("#/settings/myconn"));
     assert_eq!(
         ps[0]["changes"],
-        json!([{"label": "免打扰", "from": "23:00 – 08:00", "to": "22:00 – 09:00"}])
+        json!([{"label": "飞书自动拉取的安静时段", "from": "23:00 – 08:00", "to": "22:00 – 09:00"}])
     );
     assert_eq!(ps[1]["target"], json!({"kind": "bot", "id": "dev"}));
     let (a, b) = (ps[0]["id"].as_str().unwrap(), ps[1]["id"].as_str().unwrap());
     assert_eq!(ms[1].meta["cfg_state"], json!({a: "applied"}));
     assert_eq!(k.db().setting(WS, "quiet", "x").unwrap(), "22:00 – 09:00");
-    k.core.drop_draft(b, WS).unwrap();
+    let drop_err = k.core.drop_draft(b, "usr_member", WS).unwrap_err();
+    assert!(
+        matches!(drop_err, crate::CoreError::Module(ref api) if api.status() == 403),
+        "non-drafter member cannot drop unattributed draft (expected 403 Module error): {drop_err:?}"
+    );
+    k.core.drop_draft(b, "usr_ws_owner", WS).unwrap();
     let m = k.db().message(&ms[1].id).unwrap().unwrap();
     assert_eq!(m.meta["cfg_state"], json!({a: "applied", b: "dropped"}));
     assert!(
         k.core.apply(b, "me", WS).is_err(),
         "a dropped draft is gone"
     );
-    k.core.undo(a, "me", WS).unwrap();
+    k.core.undo(a, "usr_ws_owner", WS).unwrap();
     let m = k.db().message(&ms[1].id).unwrap().unwrap();
     assert_eq!(m.meta["cfg_state"], json!({b: "dropped"}));
     assert_eq!(k.db().setting(WS, "quiet", "x").unwrap(), "23:00 – 08:00");
+}
+
+#[tokio::test]
+async fn non_owner_shared_settings_request_explains_owner_requirement() {
+    let k = Kit::new();
+    k.db()
+        .store()
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::UserRows(w).insert(
+                "usr_member_cfg",
+                WS,
+                "sub_member_cfg",
+                "MemberCfg",
+                "member",
+                1,
+            )?;
+            steve_store::Members::new(w).add(WS, "usr_member_cfg", "member", 1)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. `quiet` (in `AUTO_SETTINGS`): auto-apply returns 403; reply must explain owner-only refusal.
+    let quiet_before = k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap();
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(r#"{"kind":"config","title":"x"}"#.into())
+        } else if p.starts_with("Which Steve configuration") {
+            Ok(r#"{"targets":["settings:myconn"]}"#.into())
+        } else {
+            assert!(
+                p.contains("Steve settings · myconn"),
+                "unexpected quiet prompt: {p}"
+            );
+            Ok(r#"{"changes":[{"key":"quiet","value":"22:00 – 09:00"}]}"#.into())
+        }
+    });
+    k.core
+        .say_as(
+            WS,
+            Some("usr_member_cfg"),
+            "免打扰改成 22 点到 9 点",
+            &[],
+            &[],
+        )
+        .unwrap();
+    let ms = settle(&k, 2).await;
+    let owner_reason = steve_i18n::t!("core.settings.owner_only");
+    assert!(
+        ms[1].text.contains(owner_reason.as_str()),
+        "non-owner quiet reply must explain owner requirement: {}",
+        ms[1].text
+    );
+    assert!(
+        !ms[1].text.contains("确认后应用到"),
+        "non-owner quiet reply must not tell member to confirm and apply: {}",
+        ms[1].text
+    );
+    assert_eq!(
+        k.db().setting(WS, "quiet", "23:00 – 08:00").unwrap(),
+        quiet_before
+    );
+
+    // 2. `noExecutor` (not in `AUTO_SETTINGS`): stays draft; reply must still explain owner requirement.
+    let no_exec_before = k.db().setting(WS, "noExecutor", "ask").unwrap();
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(r#"{"kind":"config","title":"x"}"#.into())
+        } else if p.starts_with("Which Steve configuration") {
+            Ok(r#"{"targets":["settings:items"]}"#.into())
+        } else {
+            assert!(
+                p.contains("Steve settings · items"),
+                "unexpected items prompt: {p}"
+            );
+            Ok(r#"{"changes":[{"key":"noExecutor","value":"steve"}]}"#.into())
+        }
+    });
+    k.core
+        .say_as(
+            WS,
+            Some("usr_member_cfg"),
+            "无人可接时改成 Steve 自己做",
+            &[],
+            &[],
+        )
+        .unwrap();
+    let ms2 = settle(&k, 4).await;
+    assert!(
+        ms2[3].text.contains(owner_reason.as_str()),
+        "non-owner noExecutor reply must explain owner requirement: {}",
+        ms2[3].text
+    );
+    assert!(
+        !ms2[3].text.contains("确认后应用到"),
+        "non-owner noExecutor reply must not tell member to confirm and apply: {}",
+        ms2[3].text
+    );
+    assert_eq!(
+        k.db().setting(WS, "noExecutor", "ask").unwrap(),
+        no_exec_before
+    );
 }
 
 #[tokio::test]
@@ -376,7 +514,7 @@ async fn following_steves_proposal_drafts_new_and_existing_bots_from_it() {
             "steve",
             "建议补齐分工：新增「设计」Bot 负责交互方案；开发 Bot 交付要附复现步骤。",
             None,
-            None,
+            Some(&json!({"origin": "msg_proposal_q"})),
         )
         .unwrap();
     k.gw.set(|p, _| {
@@ -428,7 +566,7 @@ async fn asking_how_a_setting_is_set_shows_it_without_drafting() {
         if p.starts_with("You are the router") {
             Ok(r#"{"kind":"config","title":"x"}"#.into())
         } else if p.starts_with("Which Steve configuration") {
-            Ok(r#"{"targets":["settings:notify"],"ask":true}"#.into())
+            Ok(r#"{"targets":["settings:myconn"],"ask":true}"#.into())
         } else {
             Err(msg("no draft when only asking"))
         }
@@ -437,7 +575,7 @@ async fn asking_how_a_setting_is_set_shows_it_without_drafting() {
     let ms = settle(&k, 2).await;
     assert_eq!(
         ms[1].text,
-        "「设置 · 通知」现在是：\n- 免打扰：23:00 – 08:00\n\n要改的话直接说改成什么，我起草好给你确认。"
+        "「设置 · 我的连接」现在是：\n- 飞书自动拉取的安静时段：23:00 – 08:00\n\n要改的话直接说改成什么，我起草好给你确认。"
     );
     assert!(ms[1].meta.get("proposal").is_none());
 }
@@ -449,16 +587,16 @@ async fn a_request_that_changes_nothing_says_how_it_is_set() {
         if p.starts_with("You are the router") {
             Ok(r#"{"kind":"config","title":"x"}"#.into())
         } else if p.starts_with("Which Steve configuration") {
-            Ok(r#"{"target":"settings:look"}"#.into())
+            Ok(r#"{"target":"settings:myconn"}"#.into())
         } else {
             Ok(r#"{"changes":[]}"#.into())
         }
     });
-    k.core.say(WS, "字体弄好看点", &[]).unwrap();
+    k.core.say(WS, "通知弄舒服点", &[]).unwrap();
     let ms = settle(&k, 2).await;
     assert_eq!(
         ms[1].text,
-        "我没看出要改「设置 · 外观」的哪一项，换个说法试试？现在是：\n- 减弱动态效果：关"
+        "我没看出要改「设置 · 我的连接」的哪一项，换个说法试试？现在是：\n- 飞书自动拉取的安静时段：23:00 – 08:00"
     );
     assert!(ms[1].meta.get("proposal").is_none());
 }
@@ -884,10 +1022,10 @@ async fn a_contact_field_said_in_the_conversation_is_applied_at_once() {
     assert!(important);
 }
 
-/// #52: a plain question is researched without asking the router (`route_guard = "q"`); one that
-/// names an item or asks for work still goes to the router.
+/// Obvious greetings/acknowledgements skip the router (`route_guard = "obvious"`); questions and
+/// work go through the router without text pattern matching.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_plain_question_skips_the_router() {
+async fn obvious_reply_skips_the_router_while_questions_route_through_model() {
     let k = Kit::new();
     let routed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let r2 = routed.clone();
@@ -899,12 +1037,12 @@ async fn a_plain_question_skips_the_router() {
             Ok("答好了".into())
         }
     });
-    let q = k.core.say(WS, "检索是怎么打分的？", &[]).unwrap();
+    let q = k.core.say(WS, "谢谢", &[]).unwrap();
     settle(&k, 2).await;
     assert_eq!(
         routed.load(std::sync::atomic::Ordering::SeqCst),
         0,
-        "no router"
+        "obvious reply skips the router"
     );
     let log = k
         .db()
@@ -912,16 +1050,23 @@ async fn a_plain_question_skips_the_router() {
         .read(|r| steve_store::thread::receipt_by_origin(r, &q))
         .unwrap()
         .expect("reply receipt");
-    assert_eq!(log.route_guard.as_deref(), Some("q"));
+    assert_eq!(log.route_guard.as_deref(), Some("obvious"));
     assert_eq!(log.route_model, None);
     steve_runtime::testkit::eventually_sync("The main conversation is no longer busy.", || {
         !k.core.main_busy(WS).unwrap()
     })
     .await;
-    // asking for work: the router decides
-    k.core.say(WS, "把检索的打分改成按时间加权", &[]).unwrap();
+    k.core.say(WS, "检索是怎么打分的？", &[]).unwrap();
     settle(&k, 4).await;
     assert_eq!(routed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    steve_runtime::testkit::eventually_sync("The main conversation is idle again.", || {
+        !k.core.main_busy(WS).unwrap()
+    })
+    .await;
+    // asking for work: the router decides
+    k.core.say(WS, "把检索的打分改成按时间加权", &[]).unwrap();
+    settle(&k, 6).await;
+    assert_eq!(routed.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 /// In your own conversation a question whose answer reached for a tool it may not use is not
@@ -1002,6 +1147,7 @@ async fn receipts_record_dispatch_refs_for_create_append_and_plain_replies() {
             crate::thread::SayTo {
                 item: Some(created_item_id.clone()),
                 reply_to: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1148,4 +1294,267 @@ async fn receipts_record_dispatch_refs_for_create_append_and_plain_replies() {
         promoted_disp.target_item_id.as_deref(),
         Some(promoted.id.as_str())
     );
+}
+
+#[tokio::test]
+async fn say_receipt_reports_inflight_duplicate_and_channel_party_isolation() {
+    let k = Kit::new();
+    k.db().store().maintenance_set(true).unwrap();
+
+    // First send from web user u1 -> not a duplicate.
+    let first = k
+        .core
+        .say_to_with_key_receipt(
+            WS,
+            Some("u1"),
+            "检查一下磁盘",
+            &[],
+            &[],
+            crate::thread::SayTo::default(),
+            Some("cid_web_1"),
+        )
+        .unwrap();
+    assert!(!first.duplicate);
+    assert!(!first.in_flight_duplicate);
+
+    // Same client_key retry -> duplicate = true, in_flight_duplicate = false.
+    let same_key = k
+        .core
+        .say_to_with_key_receipt(
+            WS,
+            Some("u1"),
+            "检查一下磁盘",
+            &[],
+            &[],
+            crate::thread::SayTo::default(),
+            Some("cid_web_1"),
+        )
+        .unwrap();
+    assert_eq!(same_key.message_id, first.message_id);
+    assert!(same_key.duplicate);
+    assert!(!same_key.in_flight_duplicate);
+
+    // New client_key while still queued -> duplicate = true, in_flight_duplicate = true!
+    let resend = k
+        .core
+        .say_to_with_key_receipt(
+            WS,
+            Some("u1"),
+            "检查一下磁盘",
+            &[],
+            &[],
+            crate::thread::SayTo::default(),
+            Some("cid_web_2"),
+        )
+        .unwrap();
+    assert_eq!(resend.message_id, first.message_id);
+    assert!(resend.duplicate);
+    assert!(resend.in_flight_duplicate);
+
+    // Channel group chat (`user: None`) isolates distinct `meta.chan.party` senders while
+    // deduplicating identical in-flight resends from the same party.
+    let conv = crate::thread::Conv {
+        space: "chan:sp_group".into(),
+        research: true,
+        items: false,
+        owner_only: false,
+        start: false,
+        hands_on: false,
+    };
+    let alice_1 = k
+        .core
+        .say_in_as(
+            WS,
+            conv.clone(),
+            "在吗",
+            &json!({"chan": {"message": "cm_a1", "party": "pty_alice"}}),
+            None,
+            true,
+        )
+        .unwrap();
+    let alice_2 = k
+        .core
+        .say_in_as(
+            WS,
+            conv.clone(),
+            "在吗",
+            &json!({"chan": {"message": "cm_a2", "party": "pty_alice"}}),
+            None,
+            true,
+        )
+        .unwrap();
+    let alice_rich = k
+        .core
+        .say_in_as(
+            WS,
+            conv.clone(),
+            "[消息]",
+            &json!({"chan": {"message": "cm_a_img", "party": "pty_alice"}}),
+            None,
+            false,
+        )
+        .unwrap();
+    let bob_1 = k
+        .core
+        .say_in_as(
+            WS,
+            conv,
+            "在吗",
+            &json!({"chan": {"message": "cm_b1", "party": "pty_bob"}}),
+            None,
+            true,
+        )
+        .unwrap();
+    assert!(!alice_1.duplicate);
+    assert!(!alice_1.in_flight_duplicate);
+    assert_eq!(
+        alice_2.message_id, alice_1.message_id,
+        "same IM party in-flight resend must dedup"
+    );
+    assert!(alice_2.duplicate);
+    assert!(alice_2.in_flight_duplicate);
+    assert!(!alice_rich.duplicate);
+    assert_ne!(
+        bob_1.message_id, alice_1.message_id,
+        "different IM party in same space must not be deduplicated"
+    );
+}
+
+#[test]
+fn say_in_as_skips_inflight_dedup_when_actor_key_empty() {
+    let k = Kit::new();
+    let conv = crate::thread::Conv {
+        space: "chan:sp_anon_group".into(),
+        research: true,
+        items: false,
+        owner_only: false,
+        start: false,
+        hands_on: false,
+    };
+
+    let anon_null_1 = k
+        .core
+        .say_in_as(
+            WS,
+            conv.clone(),
+            "在吗",
+            &json!({"chan": {"message": "cm_anon_1", "party": null}}),
+            None,
+            true,
+        )
+        .unwrap();
+    let anon_null_2 = k
+        .core
+        .say_in_as(
+            WS,
+            conv.clone(),
+            "在吗",
+            &json!({"chan": {"message": "cm_anon_2", "party": null}}),
+            None,
+            true,
+        )
+        .unwrap();
+    assert_ne!(
+        anon_null_2.message_id, anon_null_1.message_id,
+        "distinct unidentified senders with party=null must NOT in-flight dedup"
+    );
+    assert!(!anon_null_2.duplicate);
+
+    let anon_omitted_3 = k
+        .core
+        .say_in_as(
+            WS,
+            conv,
+            "在吗",
+            &json!({"chan": {"message": "cm_anon_3"}}),
+            None,
+            true,
+        )
+        .unwrap();
+    assert_ne!(anon_omitted_3.message_id, anon_null_1.message_id);
+    assert_ne!(anon_omitted_3.message_id, anon_null_2.message_id);
+}
+
+#[test]
+fn inflight_dedup_includes_normalized_structured_refs() {
+    let k = Kit::new();
+    k.db().store().maintenance_set(true).unwrap();
+    let id_a = k.item("run", "Target A", None);
+    let id_b = k.item("run", "Target B", None);
+    let title_a = k.db().item(&id_a).unwrap().unwrap().title;
+    let user = k
+        .db()
+        .store()
+        .users()
+        .create("local:u_refs_dedup", "U", None, "owner")
+        .unwrap();
+
+    let first = k
+        .core
+        .say_to_with_key_receipt(
+            WS,
+            Some(&user),
+            "补充同样的话",
+            &[],
+            &[],
+            SayTo {
+                refs: vec![steve_types::ThreadRef::Item {
+                    id: format!("#{}", id_a.to_lowercase()).into(),
+                    title: None,
+                    relation: None,
+                    why: None,
+                }],
+                ..Default::default()
+            },
+            Some("cid_ref_1"),
+        )
+        .unwrap();
+    let same_normalized = k
+        .core
+        .say_to_with_key_receipt(
+            WS,
+            Some(&user),
+            "补充同样的话",
+            &[],
+            &[],
+            SayTo {
+                refs: vec![steve_types::ThreadRef::Item {
+                    id: id_a.clone().into(),
+                    title: Some(format!("  {title_a}  ")),
+                    relation: None,
+                    why: None,
+                }],
+                ..Default::default()
+            },
+            Some("cid_ref_2"),
+        )
+        .unwrap();
+    let different_ref = k
+        .core
+        .say_to_with_key_receipt(
+            WS,
+            Some(&user),
+            "补充同样的话",
+            &[],
+            &[],
+            SayTo {
+                refs: vec![steve_types::ThreadRef::Item {
+                    id: id_b.into(),
+                    title: None,
+                    relation: None,
+                    why: None,
+                }],
+                ..Default::default()
+            },
+            Some("cid_ref_3"),
+        )
+        .unwrap();
+
+    assert!(!first.duplicate);
+    assert_eq!(same_normalized.message_id, first.message_id);
+    assert!(same_normalized.duplicate);
+    assert!(same_normalized.in_flight_duplicate);
+    assert_ne!(different_ref.message_id, first.message_id);
+    assert!(!different_ref.duplicate);
+    assert!(!different_ref.in_flight_duplicate);
 }

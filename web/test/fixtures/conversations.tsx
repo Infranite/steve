@@ -1,5 +1,5 @@
 import { StrictMode, useEffect, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import ImPage from "../../src/channels/im"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
@@ -21,4 +21,4 @@ function Fixture() {
     <ImPage key={scope} space={c ? decodeURIComponent(c[1]) : undefined} connection={im ? decodeURIComponent(im[1] ?? "") : undefined} />
   </main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<StrictMode><Fixture /></StrictMode>)
+void mountFixture(<StrictMode><Fixture /></StrictMode>)

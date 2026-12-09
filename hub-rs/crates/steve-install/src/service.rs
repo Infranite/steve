@@ -9,7 +9,6 @@ pub use boot::run_boot_node;
 pub mod file_access;
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -496,25 +495,13 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Legacy macOS LaunchAgent shell-wrapper shape (from v0.12.0 and earlier).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LegacyMacosServiceKind {
-    /// LaunchAgent invokes `/bin/zsh <home>/current/ops/run.sh`.
-    RunSh,
-    /// LaunchAgent invokes `/bin/sh <home>/current/ops/run-managed.sh`.
-    RunManagedSh,
-}
-
-/// Snapshot of a Hub service definition captured before rewriting its entrypoint
-/// (e.g. migrating a legacy `ops/run.sh` plist or `ops/run-managed.sh` systemd unit to direct
-/// `steve-hub` execution), so rollback restores the exact prior service file.
+/// Snapshot of a Hub LaunchAgent plist captured before updating its environment or working
+/// directory, so pre-commit recovery restores the exact prior service file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceDefinitionBackup {
     pub path: PathBuf,
     pub original: Vec<u8>,
     pub mode: u32,
-    pub reload_systemd: bool,
 }
 
 fn previous_service_path(path: &Path) -> PathBuf {
@@ -525,18 +512,55 @@ fn previous_service_path(path: &Path) -> PathBuf {
     path.with_extension(ext)
 }
 
-/// Path where [`sync_hub_launchd_plist`] / [`sync_hub_systemd_unit`] stores the prior definition.
+/// Path where [`backup_service_definition`] and [`sync_hub_launchd_plist`] store the prior plist.
 pub fn previous_service_definition_path(path: &Path) -> PathBuf {
     previous_service_path(path)
 }
 
+fn trim_trailing_slash(raw: &str) -> &str {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() && raw.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn join_home(home: &str, relative: &str) -> String {
+    if home == "/" {
+        format!("/{relative}")
+    } else {
+        format!("{home}/{relative}")
+    }
+}
+
+/// Shell-quoted command to stop an existing signed Hub service and rebuild its direct-launch
+/// definition from its existing `current` release before upgrading.
+pub fn signed_hub_reinstall_command(home: &str) -> String {
+    let trimmed = trim_trailing_slash(home);
+    let quoted_home = shell_quote(trimmed);
+    let quoted_current = shell_quote(&join_home(trimmed, "current"));
+    format!(
+        "steve hub stop --home {quoted_home} && steve hub install --home {quoted_home} --release {quoted_current}"
+    )
+}
+
+fn direct_hub_reinstall_hint(home: &str) -> String {
+    format!(
+        "for an existing signed install, run `{}` to rebuild the direct-launch plist from `current` before upgrading; for an unsigned managed install, run `steve setup`",
+        signed_hub_reinstall_command(home)
+    )
+}
+
 fn home_variants(home: &Path) -> Result<Vec<String>> {
-    let mut out = vec![text(home)?];
+    let mut out = vec![trim_trailing_slash(&text(home)?).to_owned()];
     if let Ok(resolved) = resolve(home)
         && let Ok(resolved_text) = text(&resolved)
-        && !out.contains(&resolved_text)
     {
-        out.push(resolved_text);
+        let normalized = trim_trailing_slash(&resolved_text).to_owned();
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
     }
     Ok(out)
 }
@@ -585,43 +609,46 @@ pub fn hub_launchd_plist_path(
     Ok((label, plist))
 }
 
-/// Inspect a LaunchAgent plist file for a legacy v0.12.0 wrapper script entrypoint.
-pub fn detect_legacy_hub_launchd_plist(
-    plist_path: &Path,
-    home: &Path,
-) -> Option<LegacyMacosServiceKind> {
-    let bytes = regular(plist_path).ok()?;
-    let def: Value = plist::from_bytes(&bytes).ok()?;
-    let args: Vec<String> = def
+fn direct_hub_launchd_home(def: &Value, plist_path: &Path, home: &Path) -> Result<String> {
+    let homes = home_variants(home)?;
+    let primary = &homes[0];
+    let primary_bin = join_home(primary, "current/bin/steve-hub");
+    if def.get("Program").is_some() {
+        bail!(
+            "LaunchAgent plist {} must invoke {primary_bin} via ProgramArguments without a Program key; remove Program and reinstall the service ({})",
+            plist_path.display(),
+            direct_hub_reinstall_hint(primary)
+        );
+    }
+    let args = def
         .get("ProgramArguments")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
-    if args.len() != 2 || !matches!(args[0].as_str(), "/bin/zsh" | "/bin/sh") {
-        return None;
+        .and_then(Value::as_array)
+        .and_then(|items| items.iter().map(Value::as_str).collect::<Option<Vec<_>>>());
+    if let Some(args) = &args
+        && let Some(matched) = homes.iter().find(|h| {
+            let direct = join_home(h, "current/bin/steve-hub");
+            *args == [direct.as_str()] || *args == [direct.as_str(), "--supervise"]
+        })
+    {
+        return Ok(matched.clone());
     }
-    let homes = home_variants(home).ok()?;
-    for h in &homes {
-        if args[1] == format!("{h}/current/ops/run.sh") {
-            return Some(LegacyMacosServiceKind::RunSh);
-        }
-        if args[1] == format!("{h}/current/ops/run-managed.sh") {
-            return Some(LegacyMacosServiceKind::RunManagedSh);
-        }
-    }
-    None
+    bail!(
+        "LaunchAgent plist {} must invoke {primary_bin} directly (got {:?}); wrapper-script service definitions are no longer rewritten — reinstall the service ({})",
+        plist_path.display(),
+        def.get("ProgramArguments"),
+        direct_hub_reinstall_hint(primary)
+    );
 }
 
-/// Locate the Hub's macOS LaunchAgent plist for `home` and detect whether it still uses a legacy
-/// shell wrapper script.
-pub fn detect_legacy_hub_launchd(
-    service_home: &Path,
-    home: &Path,
-) -> Option<LegacyMacosServiceKind> {
-    let (_, plist_path) = hub_launchd_plist_path(service_home, home, None).ok()?;
-    detect_legacy_hub_launchd_plist(&plist_path, home)
+/// Verify that a macOS Hub LaunchAgent plist invokes `<home>/current/bin/steve-hub` directly
+/// (with optional `--supervise`). Rejects wrapper-script definitions and asks the operator to
+/// reinstall rather than rewriting `ProgramArguments`.
+pub fn require_direct_hub_launchd_plist(plist_path: &Path, home: &Path) -> Result<()> {
+    let bytes = regular(plist_path)?;
+    let def: Value = plist::from_bytes(&bytes)
+        .with_context(|| format!("parse launchd plist {}", plist_path.display()))?;
+    direct_hub_launchd_home(&def, plist_path, home)?;
+    Ok(())
 }
 
 fn remove_regular_file(path: &Path) -> Result<()> {
@@ -802,7 +829,6 @@ pub fn backup_service_definition(
             path: plist_path.to_owned(),
             original,
             mode,
-            reload_systemd: false,
         }));
     }
     let original = regular(plist_path)?;
@@ -811,11 +837,10 @@ pub fn backup_service_definition(
         path: plist_path.to_owned(),
         original,
         mode,
-        reload_systemd: false,
     }))
 }
 
-/// Remove the `.previous` service backup file once rollback completes cleanly.
+/// Remove the `.previous` service backup file once rollback or confirmation completes cleanly.
 pub fn remove_service_definition_backup(path: &Path) -> Result<()> {
     let backup_path = previous_service_path(path);
     if exists(&backup_path) {
@@ -824,36 +849,26 @@ pub fn remove_service_definition_backup(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Rewrite a legacy macOS LaunchAgent plist (`/bin/zsh <home>/current/ops/run.sh` or
-/// `/bin/sh <home>/current/ops/run-managed.sh`) to invoke `<home>/current/bin/steve-hub` directly
-/// with `PATH`, `NO_COLOR`, and `WorkingDirectory` when switching to a script-free release, or
-/// restore the wrapper launcher when switching back to a legacy release that still ships it.
+/// Validate that an existing macOS Hub LaunchAgent plist invokes `<home>/current/bin/steve-hub`
+/// directly and fill in missing `PATH`, `NO_COLOR`, `STEVE_HOME`, or `WorkingDirectory` entries.
+/// Never rewrites `ProgramArguments`; wrapper-script plists return an error asking to reinstall.
 pub fn sync_hub_launchd_plist(
     plist_path: &Path,
     home: &Path,
-    target_release: &Path,
 ) -> Result<Option<ServiceDefinitionBackup>> {
-    sync_hub_launchd_plist_with(
-        plist_path,
-        home,
-        target_release,
-        &execute_shell_probe,
-        false,
-    )
+    sync_hub_launchd_plist_with(plist_path, home, &execute_shell_probe, false)
 }
 
 /// Same as [`sync_hub_launchd_plist`], optionally preserving an existing `.plist.previous` snapshot
-/// captured at Step 0 of an upgrade so crash recovery never loses the original v0.12.0 plist.
+/// captured at Step 0 of an upgrade so crash recovery never loses the original plist.
 pub(crate) fn sync_hub_launchd_plist_preserving_backup(
     plist_path: &Path,
     home: &Path,
-    target_release: &Path,
     preserve_existing_backup: bool,
 ) -> Result<Option<ServiceDefinitionBackup>> {
     sync_hub_launchd_plist_with(
         plist_path,
         home,
-        target_release,
         &execute_shell_probe,
         preserve_existing_backup,
     )
@@ -862,7 +877,6 @@ pub(crate) fn sync_hub_launchd_plist_preserving_backup(
 fn sync_hub_launchd_plist_with(
     plist_path: &Path,
     home: &Path,
-    target_release: &Path,
     run: &dyn Fn(&[String], Duration, &[(&str, &str)]) -> Result<Output>,
     preserve_existing_backup: bool,
 ) -> Result<Option<ServiceDefinitionBackup>> {
@@ -873,140 +887,63 @@ fn sync_hub_launchd_plist_with(
     let mode = meta.permissions().mode() & 0o777;
     let mut def: Value = plist::from_bytes(&original)
         .with_context(|| format!("parse launchd plist {}", plist_path.display()))?;
-    let Some(args) = def
-        .get("ProgramArguments")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-    else {
-        return Ok(None);
-    };
-    let homes = home_variants(home)?;
-    let primary_home = homes[0].clone();
-    let target_has_run_sh = target_release.join("ops/run.sh").is_file();
-    let target_has_managed_sh = target_release.join("ops/run-managed.sh").is_file();
-    let matched_home = homes.iter().find(|h| {
-        args == [format!("{h}/current/bin/steve-hub")]
-            || args
-                == [
-                    format!("{h}/current/bin/steve-hub"),
-                    "--supervise".to_owned(),
-                ]
-            || args == ["/bin/zsh".to_owned(), format!("{h}/current/ops/run.sh")]
-            || args == ["/bin/sh".to_owned(), format!("{h}/current/ops/run.sh")]
-            || args
-                == [
-                    "/bin/sh".to_owned(),
-                    format!("{h}/current/ops/run-managed.sh"),
-                ]
-            || args
-                == [
-                    "/bin/zsh".to_owned(),
-                    format!("{h}/current/ops/run-managed.sh"),
-                ]
-    });
-    let h = matched_home.unwrap_or(&primary_home);
-    let direct_hub = format!("{h}/current/bin/steve-hub");
-    let legacy_signed = vec!["/bin/zsh".to_owned(), format!("{h}/current/ops/run.sh")];
-    let legacy_managed = vec![
-        "/bin/sh".to_owned(),
-        format!("{h}/current/ops/run-managed.sh"),
-    ];
-    let is_legacy_signed = args.len() == 2
-        && matches!(args[0].as_str(), "/bin/zsh" | "/bin/sh")
-        && args[1] == legacy_signed[1];
-    let is_legacy_managed = args.len() == 2
-        && matches!(args[0].as_str(), "/bin/sh" | "/bin/zsh")
-        && args[1] == legacy_managed[1];
-    let is_direct =
-        args == [direct_hub.clone()] || args == [direct_hub.clone(), "--supervise".to_owned()];
+    let h = direct_hub_launchd_home(&def, plist_path, home)?;
+
+    let existing_path = def
+        .get("EnvironmentVariables")
+        .and_then(|v| v.get("PATH"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let desired_wd = join_home(&h, "current");
+    let needs_path = existing_path.as_deref().is_none_or(|p| p.trim().is_empty());
+    let needs_no_color = def
+        .get("EnvironmentVariables")
+        .and_then(|v| v.get("NO_COLOR"))
+        .and_then(Value::as_str)
+        .is_none_or(|v| v.trim().is_empty());
+    let needs_steve_home = def
+        .get("EnvironmentVariables")
+        .and_then(|v| v.get("STEVE_HOME"))
+        .and_then(Value::as_str)
+        .is_none_or(|v| v.trim().is_empty());
+    let needs_wd = def
+        .get("WorkingDirectory")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .as_deref()
+        != Some(desired_wd.as_str());
 
     let mut changed = false;
-    let desired_direct = !target_has_run_sh && is_legacy_signed
-        || !target_has_managed_sh && is_legacy_managed
-        || (!target_has_run_sh && !target_has_managed_sh && is_direct);
-
-    if !target_has_run_sh && is_legacy_signed {
+    if needs_path || needs_no_color || needs_steve_home || needs_wd {
+        let resolved_path =
+            needs_path.then(|| resolve_hub_launchd_path_with(home, existing_path.as_deref(), run));
         if let Some(obj) = def.as_object_mut() {
-            obj.insert("ProgramArguments".into(), json!([direct_hub]));
-            changed = true;
-        }
-    } else if !target_has_managed_sh && is_legacy_managed {
-        if let Some(obj) = def.as_object_mut() {
-            obj.insert(
-                "ProgramArguments".into(),
-                json!([direct_hub, "--supervise"]),
-            );
-            changed = true;
-        }
-    } else if target_has_run_sh && args == [direct_hub.clone()] {
-        if let Some(obj) = def.as_object_mut() {
-            obj.insert("ProgramArguments".into(), json!(legacy_signed));
-            changed = true;
-        }
-    } else if target_has_managed_sh && args == [direct_hub, "--supervise".to_owned()] {
-        if let Some(obj) = def.as_object_mut() {
-            obj.insert("ProgramArguments".into(), json!(legacy_managed));
-            changed = true;
-        }
-    } else if !desired_direct {
-        return Ok(None);
-    }
-
-    if desired_direct {
-        let existing_path = def
-            .get("EnvironmentVariables")
-            .and_then(|v| v.get("PATH"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let desired_wd = format!("{h}/current");
-        let needs_path = existing_path.as_deref().is_none_or(|p| p.trim().is_empty());
-        let needs_no_color = def
-            .get("EnvironmentVariables")
-            .and_then(|v| v.get("NO_COLOR"))
-            .and_then(Value::as_str)
-            .is_none_or(|v| v.trim().is_empty());
-        let needs_wd = def
-            .get("WorkingDirectory")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .as_deref()
-            != Some(desired_wd.as_str());
-        if changed || needs_path || needs_no_color || needs_wd {
-            let resolved_path = resolve_hub_launchd_path_with(home, existing_path.as_deref(), run);
-            if let Some(obj) = def.as_object_mut() {
-                if !obj
-                    .get("EnvironmentVariables")
-                    .is_some_and(Value::is_object)
-                {
-                    obj.insert("EnvironmentVariables".into(), json!({}));
-                }
-                if let Some(env_obj) = obj
-                    .get_mut("EnvironmentVariables")
-                    .and_then(Value::as_object_mut)
-                {
-                    if !env_obj.contains_key("STEVE_HOME") {
-                        env_obj.insert("STEVE_HOME".into(), json!(h));
-                        changed = true;
-                    }
-                    if needs_no_color {
-                        env_obj.insert("NO_COLOR".into(), json!("1"));
-                        changed = true;
-                    }
-                    if changed || existing_path.as_deref() != Some(resolved_path.as_str()) {
-                        env_obj.insert("PATH".into(), json!(resolved_path));
-                        changed = true;
-                    }
-                }
-                if needs_wd {
-                    obj.insert("WorkingDirectory".into(), json!(desired_wd));
+            if !obj
+                .get("EnvironmentVariables")
+                .is_some_and(Value::is_object)
+            {
+                obj.insert("EnvironmentVariables".into(), json!({}));
+            }
+            if let Some(env_obj) = obj
+                .get_mut("EnvironmentVariables")
+                .and_then(Value::as_object_mut)
+            {
+                if needs_steve_home {
+                    env_obj.insert("STEVE_HOME".into(), json!(h));
                     changed = true;
                 }
+                if needs_no_color {
+                    env_obj.insert("NO_COLOR".into(), json!("1"));
+                    changed = true;
+                }
+                if let Some(resolved_path) = resolved_path {
+                    env_obj.insert("PATH".into(), json!(resolved_path));
+                    changed = true;
+                }
+            }
+            if needs_wd {
+                obj.insert("WorkingDirectory".into(), json!(desired_wd));
+                changed = true;
             }
         }
     }
@@ -1028,44 +965,19 @@ fn sync_hub_launchd_plist_with(
         path: plist_path.to_owned(),
         original: backup_bytes,
         mode,
-        reload_systemd: false,
     }))
 }
 
-/// Migrate a legacy macOS Hub LaunchAgent plist under `service_home/Library/LaunchAgents` after
-/// a committed upgrade.
-pub fn sync_hub_launchd_for_home(
-    service_home: &Path,
-    home: &Path,
-    target_release: &Path,
-) -> Result<Option<ServiceDefinitionBackup>> {
-    let (_, plist_path) = hub_launchd_plist_path(service_home, home, None)?;
-    sync_hub_launchd_plist(&plist_path, home, target_release)
-}
-
-/// Cross-platform post-commit Hub service definition migration: rewrites a legacy Linux systemd
-/// unit (`ops/run-managed.sh`) or macOS LaunchAgent plist (`ops/run.sh` / `ops/run-managed.sh`)
-/// to launch `steve-hub` directly.
-pub fn sync_hub_service_definition(
-    home: &Path,
-    target_release: &Path,
-) -> Result<Option<ServiceDefinitionBackup>> {
-    #[cfg(target_os = "linux")]
-    {
-        sync_hub_systemd_unit(home, target_release)
+/// Verify an optional `.plist.previous` snapshot before stopping the running service.
+/// Returns `Ok(true)` when a readable, owned regular backup file exists, `Ok(false)` when absent,
+/// and rejects symlinks, directories, or foreign-owned files so rollback fails prior to `bootout`.
+pub(crate) fn has_valid_service_definition_backup(plist_path: &Path) -> Result<bool> {
+    let backup_path = previous_service_path(plist_path);
+    if !exists(&backup_path) {
+        return Ok(false);
     }
-    #[cfg(target_os = "macos")]
-    {
-        let Some(service_home) = account_home_dir() else {
-            return Ok(None);
-        };
-        sync_hub_launchd_for_home(&service_home, home, target_release)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (home, target_release);
-        Ok(None)
-    }
+    regular(&backup_path)?;
+    Ok(true)
 }
 
 /// Restore a LaunchAgent plist from its persisted `.plist.previous` snapshot, if present.
@@ -1083,115 +995,10 @@ pub fn restore_service_definition_from_backup(plist_path: &Path) -> Result<bool>
     Ok(true)
 }
 
-fn hub_systemd_unit_path(home: &Path) -> Option<PathBuf> {
-    let record = home.join("services/hub.json");
-    if let Ok(meta) = fs::symlink_metadata(&record)
-        && meta.is_file()
-        && let Ok(doc) = read_json(&record)
-        && let Some(path) = doc.get("config").and_then(Value::as_str)
-        && path.ends_with(".service")
-    {
-        return Some(PathBuf::from(path));
-    }
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".config"))
-        })?;
-    Some(xdg.join("systemd/user/steve-hub.service"))
-}
-
-/// Rewrite a legacy Linux systemd user unit (`ExecStart=.../ops/run-managed.sh`) to invoke
-/// `<home>/current/bin/steve-hub --supervise` directly, or restore `ops/run-managed.sh` when
-/// switching back to a legacy release that still ships it.
-pub fn sync_hub_systemd_unit(
-    home: &Path,
-    target_release: &Path,
-) -> Result<Option<ServiceDefinitionBackup>> {
-    let Some(unit_path) = hub_systemd_unit_path(home) else {
-        return Ok(None);
-    };
-    sync_hub_systemd_unit_at(&unit_path, home, target_release, &execute)
-}
-
-fn sync_hub_systemd_unit_at(
-    unit_path: &Path,
-    home: &Path,
-    target_release: &Path,
-    run: &dyn Fn(&[String]) -> Result<Output>,
-) -> Result<Option<ServiceDefinitionBackup>> {
-    let Ok(meta) = fs::symlink_metadata(unit_path) else {
-        return Ok(None);
-    };
-    let original = regular(unit_path)?;
-    let mode = meta.permissions().mode() & 0o777;
-    let body = String::from_utf8(original.clone())
-        .with_context(|| format!("systemd unit is not UTF-8: {}", unit_path.display()))?;
-    let home_text = text(home)?;
-    let legacy_script = format!("{home_text}/current/ops/run-managed.sh");
-    let legacy_exec_quoted = format!(
-        "ExecStart={} {}",
-        unit_quote("/bin/sh", true)?,
-        unit_quote(&legacy_script, true)?
-    );
-    let legacy_exec_plain = format!("ExecStart=/bin/sh {legacy_script}");
-    let direct_exec = format!(
-        "ExecStart={} {}",
-        unit_quote(&format!("{home_text}/current/bin/steve-hub"), true)?,
-        unit_quote("--supervise", true)?
-    );
-    let target_has_managed_sh = target_release.join("ops/run-managed.sh").is_file();
-    let mut changed = false;
-    let mut lines: Vec<String> = Vec::new();
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if !target_has_managed_sh && (trimmed == legacy_exec_quoted || trimmed == legacy_exec_plain)
-        {
-            lines.push(direct_exec.clone());
-            changed = true;
-        } else if target_has_managed_sh && trimmed == direct_exec {
-            lines.push(legacy_exec_quoted.clone());
-            changed = true;
-        } else {
-            lines.push(line.to_owned());
-        }
-    }
-    if !changed {
-        return Ok(None);
-    }
-    let mut updated = lines.join("\n");
-    if body.ends_with('\n') {
-        updated.push('\n');
-    }
-    atomic(&previous_service_path(unit_path), &original)?;
-    atomic_mode(unit_path, updated.as_bytes(), mode)?;
-    let _ = run(&["systemctl".into(), "--user".into(), "daemon-reload".into()]);
-    Ok(Some(ServiceDefinitionBackup {
-        path: unit_path.to_owned(),
-        original,
-        mode,
-        reload_systemd: true,
-    }))
-}
-
-/// Restore a Hub service definition previously backed up by [`sync_hub_launchd_plist`] or
-/// [`sync_hub_systemd_unit`].
+/// Restore a Hub LaunchAgent plist previously backed up by [`backup_service_definition`] or
+/// [`sync_hub_launchd_plist`].
 pub fn restore_service_definition(backup: &ServiceDefinitionBackup) -> Result<()> {
-    restore_service_definition_with(backup, &execute)
-}
-
-fn restore_service_definition_with(
-    backup: &ServiceDefinitionBackup,
-    run: &dyn Fn(&[String]) -> Result<Output>,
-) -> Result<()> {
-    atomic_mode(&backup.path, &backup.original, backup.mode)?;
-    if backup.reload_systemd {
-        let _ = run(&["systemctl".into(), "--user".into(), "daemon-reload".into()]);
-    }
-    Ok(())
+    atomic_mode(&backup.path, &backup.original, backup.mode)
 }
 
 /// Stage an external release directory into `<home>/releases/<dir_name>` with full SHA-256
@@ -4174,66 +3981,91 @@ esac
     }
 
     #[test]
-    fn legacy_012_launchd_plist_rewrites_to_direct_hub_and_restores_on_rollback() {
+    fn launchd_plist_sync_rejects_wrapper_scripts_and_normalizes_direct_plist() {
         let f = Fixture::new();
-        let legacy_release = f.root.join("releases/0.12.0");
-        fs::create_dir_all(legacy_release.join("ops")).unwrap();
-        fs::write(legacy_release.join("ops/run.sh"), "#!/bin/zsh\n").unwrap();
-        let new_release = f.release.clone();
-        assert!(!new_release.join("ops").exists());
-
         let plist_path = f
             .root
             .join("Library/LaunchAgents/io.github.infranite.steve.hub.plist");
-        let legacy_plist = json!({
-            "Label": "io.github.infranite.steve.hub",
-            "ProgramArguments": ["/bin/zsh", format!("{}/current/ops/run.sh", f.home.display())],
-            "EnvironmentVariables": {"STEVE_HOME": f.home.display().to_string()},
-            "RunAtLoad": true,
-            "KeepAlive": true,
-        });
-        let mut original_bytes = Vec::new();
-        plist::to_writer_xml(&mut original_bytes, &legacy_plist).unwrap();
-        atomic(&plist_path, &original_bytes).unwrap();
 
-        let backup = sync_hub_launchd_plist(&plist_path, &f.home, &new_release)
-            .unwrap()
-            .expect("legacy plist must be rewritten");
-        let rewritten: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
-        assert_eq!(
-            rewritten["ProgramArguments"],
-            json!([format!("{}/current/bin/steve-hub", f.home.display())])
-        );
-        assert_eq!(
-            fs::read(previous_service_path(&plist_path)).unwrap(),
-            original_bytes
-        );
-        // Repeating on already-migrated plist is a no-op.
-        assert!(
-            sync_hub_launchd_plist(&plist_path, &f.home, &new_release)
-                .unwrap()
-                .is_none()
-        );
-
-        // Pre-commit rollback restores the exact original 0.12.0 plist.
-        restore_service_definition(&backup).unwrap();
-        assert_eq!(fs::read(&plist_path).unwrap(), original_bytes);
-
-        // Forward upgrade then explicit downgrade back to 0.12.0 restores ops/run.sh launcher.
-        sync_hub_launchd_plist(&plist_path, &f.home, &new_release)
-            .unwrap()
-            .unwrap();
-        sync_hub_launchd_plist(&plist_path, &f.home, &legacy_release)
-            .unwrap()
-            .expect("downgrade to 0.12.0 restores ops/run.sh");
-        let downgraded: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
-        assert_eq!(
-            downgraded["ProgramArguments"],
+        // Both v0.12/v0.13 shell-wrapper entrypoints are refused without mutating the plist.
+        for wrapper_args in [
             json!([
                 "/bin/zsh",
                 format!("{}/current/ops/run.sh", f.home.display())
-            ])
-        );
+            ]),
+            json!([
+                "/bin/sh",
+                format!("{}/current/ops/run-managed.sh", f.home.display())
+            ]),
+        ] {
+            let wrapper_plist = json!({
+                "Label": "io.github.infranite.steve.hub",
+                "ProgramArguments": wrapper_args,
+                "EnvironmentVariables": {"STEVE_HOME": f.home.display().to_string()},
+                "RunAtLoad": true,
+                "KeepAlive": true,
+            });
+            let mut original_bytes = Vec::new();
+            plist::to_writer_xml(&mut original_bytes, &wrapper_plist).unwrap();
+            atomic(&plist_path, &original_bytes).unwrap();
+            let err = sync_hub_launchd_plist(&plist_path, &f.home)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("reinstall"),
+                "wrapper plist rejection must tell operator to reinstall: {err}"
+            );
+            assert!(
+                require_direct_hub_launchd_plist(&plist_path, &f.home)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("reinstall")
+            );
+            assert_eq!(fs::read(&plist_path).unwrap(), original_bytes);
+            assert!(!previous_service_path(&plist_path).exists());
+        }
+
+        // Direct signed and managed (`--supervise`) plists keep ProgramArguments intact, fill
+        // missing PATH/NO_COLOR/WorkingDirectory, are idempotent, and restore cleanly.
+        for direct_args in [
+            json!([format!("{}/current/bin/steve-hub", f.home.display())]),
+            json!([
+                format!("{}/current/bin/steve-hub", f.home.display()),
+                "--supervise"
+            ]),
+        ] {
+            let _ = fs::remove_file(previous_service_path(&plist_path));
+            let direct_plist = json!({
+                "Label": "io.github.infranite.steve.hub",
+                "ProgramArguments": direct_args,
+                "EnvironmentVariables": {"STEVE_HOME": f.home.display().to_string()},
+                "RunAtLoad": true,
+                "KeepAlive": true,
+            });
+            let mut original_bytes = Vec::new();
+            plist::to_writer_xml(&mut original_bytes, &direct_plist).unwrap();
+            atomic(&plist_path, &original_bytes).unwrap();
+
+            require_direct_hub_launchd_plist(&plist_path, &f.home).unwrap();
+            let backup = sync_hub_launchd_plist(&plist_path, &f.home)
+                .unwrap()
+                .expect("direct plist missing env/wd must be normalized");
+            let updated: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
+            assert_eq!(updated["ProgramArguments"], direct_args);
+            assert_eq!(
+                fs::read(previous_service_path(&plist_path)).unwrap(),
+                original_bytes
+            );
+            assert!(
+                sync_hub_launchd_plist(&plist_path, &f.home)
+                    .unwrap()
+                    .is_none(),
+                "normalized direct plist must be idempotent"
+            );
+
+            restore_service_definition(&backup).unwrap();
+            assert_eq!(fs::read(&plist_path).unwrap(), original_bytes);
+        }
     }
 
     #[test]
@@ -4247,37 +4079,37 @@ esac
         let plist_path = f
             .root
             .join("Library/LaunchAgents/io.github.infranite.steve.hub.plist");
-        let legacy_plist = json!({
+        let direct_plist = json!({
             "Label": "io.github.infranite.steve.hub",
-            "ProgramArguments": ["/bin/zsh", format!("{}/current/ops/run.sh", f.home.display())],
+            "ProgramArguments": [format!("{}/current/bin/steve-hub", f.home.display())],
             "EnvironmentVariables": {"STEVE_HOME": f.home.display().to_string()},
             "RunAtLoad": true,
             "KeepAlive": true,
         });
         let mut original_bytes = Vec::new();
-        plist::to_writer_xml(&mut original_bytes, &legacy_plist).unwrap();
+        plist::to_writer_xml(&mut original_bytes, &direct_plist).unwrap();
         atomic(&plist_path, &original_bytes).unwrap();
 
-        sync_hub_launchd_plist(&plist_path, &f.home, &f.release)
+        sync_hub_launchd_plist(&plist_path, &f.home)
             .unwrap()
-            .expect("legacy plist must be rewritten");
+            .expect("direct plist missing env/wd must be updated");
         let rewritten: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
         assert_eq!(
             rewritten["WorkingDirectory"],
             json!(format!("{}/current", f.home.display())),
-            "rewritten plist must preserve WorkingDirectory=current"
+            "updated plist must preserve WorkingDirectory=current"
         );
         assert_eq!(
             rewritten["EnvironmentVariables"]["NO_COLOR"],
             json!("1"),
-            "rewritten plist must set NO_COLOR=1"
+            "updated plist must set NO_COLOR=1"
         );
         let path = rewritten["EnvironmentVariables"]["PATH"]
             .as_str()
-            .expect("rewritten plist must set PATH");
+            .expect("updated plist must set PATH");
         assert!(
             path.contains("/opt/homebrew/bin") && path.contains("/custom/harness/bin"),
-            "rewritten plist PATH must include Homebrew and steve.env PATH: {path}"
+            "updated plist PATH must include Homebrew and steve.env PATH: {path}"
         );
     }
 
@@ -4287,15 +4119,15 @@ esac
         let plist_path = f
             .root
             .join("Library/LaunchAgents/io.github.infranite.steve.hub.plist");
-        let legacy_plist = json!({
+        let direct_plist = json!({
             "Label": "io.github.infranite.steve.hub",
-            "ProgramArguments": ["/bin/zsh", format!("{}/current/ops/run.sh", f.home.display())],
+            "ProgramArguments": [format!("{}/current/bin/steve-hub", f.home.display())],
             "EnvironmentVariables": {"STEVE_HOME": f.home.display().to_string()},
             "RunAtLoad": true,
             "KeepAlive": true,
         });
         let mut original_bytes = Vec::new();
-        plist::to_writer_xml(&mut original_bytes, &legacy_plist).unwrap();
+        plist::to_writer_xml(&mut original_bytes, &direct_plist).unwrap();
 
         // 1. Interactive login probe (`-l -i -c` with TERM=dumb) populates plist PATH.
         atomic(&plist_path, &original_bytes).unwrap();
@@ -4322,13 +4154,13 @@ esac
                     stderr: String::new(),
                 })
             };
-        sync_hub_launchd_plist_with(&plist_path, &f.home, &f.release, &interactive_runner, false)
+        sync_hub_launchd_plist_with(&plist_path, &f.home, &interactive_runner, false)
             .unwrap()
-            .expect("legacy plist must be rewritten");
+            .expect("direct plist missing PATH must be updated");
         let rewritten: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
         let plist_path_env = rewritten["EnvironmentVariables"]["PATH"]
             .as_str()
-            .expect("rewritten plist must set PATH");
+            .expect("updated plist must set PATH");
         let probed_shell = resolve_user_shell_for_system(System::Darwin);
         if shell_supports_interactive_login(Path::new(&probed_shell)) {
             assert!(
@@ -4367,9 +4199,9 @@ esac
                     stderr: String::new(),
                 })
             };
-        sync_hub_launchd_plist_with(&plist_path, &f.home, &f.release, &fallback_runner, false)
+        sync_hub_launchd_plist_with(&plist_path, &f.home, &fallback_runner, false)
             .unwrap()
-            .expect("legacy plist must be rewritten on fallback");
+            .expect("direct plist missing PATH must be updated on fallback");
         let fallback_plist: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
         let fallback_path_env = fallback_plist["EnvironmentVariables"]["PATH"]
             .as_str()
@@ -4381,128 +4213,137 @@ esac
     }
 
     #[test]
-    fn review593_9_post_commit_service_sync_migrates_macos_managed_plist() {
+    fn sync_hub_launchd_plist_fills_missing_or_blank_steve_home_without_overwriting_path() {
         let f = Fixture::new();
         let plist_path = f
             .root
             .join("Library/LaunchAgents/io.github.infranite.steve.hub.plist");
-        let legacy_plist = json!({
-            "Label": "io.github.infranite.steve.hub",
-            "ProgramArguments": ["/bin/sh", format!("{}/current/ops/run-managed.sh", f.home.display())],
-            "EnvironmentVariables": {"STEVE_HOME": f.home.display().to_string()},
-            "RunAtLoad": true,
-            "KeepAlive": true,
-        });
-        let mut original_bytes = Vec::new();
-        plist::to_writer_xml(&mut original_bytes, &legacy_plist).unwrap();
-        atomic(&plist_path, &original_bytes).unwrap();
+        let custom_path = "/custom/only/bin:/usr/bin";
+        let expected_home = f.home.display().to_string();
+        let expected_wd = format!("{expected_home}/current");
+        let forbid_shell_probe =
+            |_args: &[String], _timeout: Duration, _env: &[(&str, &str)]| -> Result<Output> {
+                panic!("login shell must not be probed when PATH is already set");
+            };
 
-        let migrated = sync_hub_launchd_for_home(&f.root, &f.home, &f.release)
-            .unwrap()
-            .expect("macOS run-managed.sh plist must migrate after committed in-app upgrade");
-        assert_eq!(migrated.path, plist_path);
-        let rewritten: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
-        assert_eq!(
-            rewritten["ProgramArguments"],
-            json!([
-                format!("{}/current/bin/steve-hub", f.home.display()),
-                "--supervise"
-            ])
-        );
-        assert_eq!(
-            rewritten["WorkingDirectory"],
-            json!(format!("{}/current", f.home.display()))
-        );
-        assert_eq!(rewritten["EnvironmentVariables"]["NO_COLOR"], json!("1"));
-        assert!(
-            rewritten["EnvironmentVariables"]["PATH"]
-                .as_str()
-                .is_some_and(|p| p.contains("/opt/homebrew/bin"))
-        );
+        for env_vars in [
+            json!({"PATH": custom_path, "NO_COLOR": "1"}),
+            json!({"PATH": custom_path, "NO_COLOR": "1", "STEVE_HOME": ""}),
+            json!({"PATH": custom_path, "NO_COLOR": "1", "STEVE_HOME": "   "}),
+            json!({"PATH": custom_path, "NO_COLOR": "1", "STEVE_HOME": 123}),
+        ] {
+            let _ = fs::remove_file(previous_service_path(&plist_path));
+            let direct_plist = json!({
+                "Label": "io.github.infranite.steve.hub",
+                "ProgramArguments": [format!("{expected_home}/current/bin/steve-hub")],
+                "EnvironmentVariables": env_vars,
+                "WorkingDirectory": expected_wd,
+                "RunAtLoad": true,
+                "KeepAlive": true,
+            });
+            let mut bytes = Vec::new();
+            plist::to_writer_xml(&mut bytes, &direct_plist).unwrap();
+            atomic(&plist_path, &bytes).unwrap();
+
+            sync_hub_launchd_plist_with(&plist_path, &f.home, &forbid_shell_probe, false)
+                .unwrap()
+                .expect("direct plist missing or blank STEVE_HOME must be updated");
+            let updated: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
+            assert_eq!(
+                updated["EnvironmentVariables"]["STEVE_HOME"],
+                json!(expected_home)
+            );
+            assert_eq!(
+                updated["EnvironmentVariables"]["PATH"],
+                json!(custom_path),
+                "existing custom PATH must be preserved when only STEVE_HOME is missing"
+            );
+            assert!(
+                sync_hub_launchd_plist_with(&plist_path, &f.home, &forbid_shell_probe, false)
+                    .unwrap()
+                    .is_none(),
+                "normalized direct plist must be idempotent"
+            );
+        }
     }
 
     #[test]
-    fn legacy_012_systemd_unit_rewrites_to_direct_supervisor_and_restores_on_rollback() {
+    fn direct_hub_launchd_plist_handles_trailing_slash_symlink_rejects_program_and_quotes_hint() {
         let f = Fixture::new();
-        let legacy_release = f.root.join("releases/0.12.0");
-        fs::create_dir_all(legacy_release.join("ops")).unwrap();
-        fs::write(legacy_release.join("ops/run-managed.sh"), "#!/bin/sh\n").unwrap();
-        let new_release = f.release.clone();
+        let link_home = f.root.join("my 'steve' home");
+        std::os::unix::fs::symlink(&f.home, &link_home).unwrap();
+        let trailing_home = PathBuf::from(format!("{}/", link_home.display()));
+        let link_str = link_home.display().to_string();
+        let plist_path = f
+            .root
+            .join("Library/LaunchAgents/io.github.infranite.steve.hub.plist");
+        let forbid_shell_probe =
+            |_args: &[String], _timeout: Duration, _env: &[(&str, &str)]| -> Result<Output> {
+                panic!("login shell must not be probed when PATH is already set");
+            };
 
-        let unit_path = f.root.join(".config/systemd/user/steve-hub.service");
-        let legacy_exec = format!(
-            "ExecStart={} {}",
-            unit_quote("/bin/sh", true).unwrap(),
-            unit_quote(
-                &format!("{}/current/ops/run-managed.sh", f.home.display()),
-                true
-            )
-            .unwrap(),
-        );
-        let direct_exec = format!(
-            "ExecStart={} {}",
-            unit_quote(&format!("{}/current/bin/steve-hub", f.home.display()), true).unwrap(),
-            unit_quote("--supervise", true).unwrap(),
-        );
-        let legacy_unit = format!(
-            "[Unit]\nDescription=Steve hub\n[Service]\nType=simple\n{legacy_exec}\nEnvironment={}\nRestart=on-failure\n[Install]\nWantedBy=default.target\n",
-            unit_quote(&format!("STEVE_HOME={}", f.home.display()), false).unwrap(),
-        );
-        atomic(&unit_path, legacy_unit.as_bytes()).unwrap();
-
-        let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
-        let recorded = calls.clone();
-        let runner = move |args: &[String]| -> Result<Output> {
-            recorded.lock().unwrap().push(args.to_vec());
-            Ok(Output {
-                code: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        };
-
-        let backup = sync_hub_systemd_unit_at(&unit_path, &f.home, &new_release, &runner)
+        // Symlinked home passed with trailing slash must match direct entry without `//`.
+        let direct_plist = json!({
+            "Label": "io.github.infranite.steve.hub",
+            "ProgramArguments": [format!("{link_str}/current/bin/steve-hub")],
+            "EnvironmentVariables": {"PATH": "/custom/bin", "NO_COLOR": "1"},
+            "WorkingDirectory": format!("{link_str}/current"),
+        });
+        let mut bytes = Vec::new();
+        plist::to_writer_xml(&mut bytes, &direct_plist).unwrap();
+        atomic(&plist_path, &bytes).unwrap();
+        require_direct_hub_launchd_plist(&plist_path, &trailing_home).unwrap();
+        sync_hub_launchd_plist_with(&plist_path, &trailing_home, &forbid_shell_probe, false)
             .unwrap()
-            .expect("legacy systemd unit must be rewritten");
-        let rewritten = fs::read_to_string(&unit_path).unwrap();
-        assert!(rewritten.contains(&direct_exec), "{rewritten}");
-        assert!(!rewritten.contains("run-managed.sh"), "{rewritten}");
+            .expect("missing STEVE_HOME must be filled");
+        let updated: Value = plist::from_bytes(&fs::read(&plist_path).unwrap()).unwrap();
         assert_eq!(
-            fs::read_to_string(previous_service_path(&unit_path)).unwrap(),
-            legacy_unit
+            updated["EnvironmentVariables"]["STEVE_HOME"],
+            json!(link_str)
         );
         assert_eq!(
-            calls.lock().unwrap().as_slice(),
-            &[vec![
-                "systemctl".to_owned(),
-                "--user".to_owned(),
-                "daemon-reload".to_owned()
-            ]]
+            updated["WorkingDirectory"],
+            json!(format!("{link_str}/current"))
         );
 
-        // Idempotent when already rewritten.
+        // Plist setting `Program` alongside `ProgramArguments` is rejected.
+        let mut with_program = direct_plist.clone();
+        with_program["Program"] = json!("/bin/sh");
+        let mut prog_bytes = Vec::new();
+        plist::to_writer_xml(&mut prog_bytes, &with_program).unwrap();
+        atomic(&plist_path, &prog_bytes).unwrap();
+        let prog_err = require_direct_hub_launchd_plist(&plist_path, &trailing_home)
+            .unwrap_err()
+            .to_string();
+        assert!(prog_err.contains("Program"), "unexpected error: {prog_err}");
         assert!(
-            sync_hub_systemd_unit_at(&unit_path, &f.home, &new_release, &runner)
-                .unwrap()
-                .is_none()
+            prog_err.contains("reinstall"),
+            "unexpected error: {prog_err}"
         );
 
-        // Rollback restores exact original 0.12.0 unit and reloads systemd.
-        restore_service_definition_with(&backup, &runner).unwrap();
-        assert_eq!(fs::read_to_string(&unit_path).unwrap(), legacy_unit);
-        assert_eq!(calls.lock().unwrap().len(), 2);
-
-        // Explicit downgrade to 0.12.0 restores run-managed.sh ExecStart as well.
-        sync_hub_systemd_unit_at(&unit_path, &f.home, &new_release, &runner)
-            .unwrap()
-            .unwrap();
-        sync_hub_systemd_unit_at(&unit_path, &f.home, &legacy_release, &runner)
-            .unwrap()
-            .expect("downgrade restores run-managed.sh");
+        // Wrapper rejection shell-quotes `--home` and `--release <home>/current` without `//`.
+        let wrapper_plist = json!({
+            "Label": "io.github.infranite.steve.hub",
+            "ProgramArguments": ["/bin/zsh", format!("{link_str}/current/ops/run.sh")],
+        });
+        let mut wrap_bytes = Vec::new();
+        plist::to_writer_xml(&mut wrap_bytes, &wrapper_plist).unwrap();
+        atomic(&plist_path, &wrap_bytes).unwrap();
+        let wrap_err = require_direct_hub_launchd_plist(&plist_path, &trailing_home)
+            .unwrap_err()
+            .to_string();
+        let expected_cmd = signed_hub_reinstall_command(&link_str);
         assert!(
-            fs::read_to_string(&unit_path)
-                .unwrap()
-                .contains("run-managed.sh")
+            wrap_err.contains(&expected_cmd),
+            "expected shell-quoted reinstall command `{expected_cmd}` in: {wrap_err}"
+        );
+        assert!(
+            !wrap_err.contains("//current"),
+            "trailing slash must not produce double slash: {wrap_err}"
+        );
+        assert!(
+            wrap_err.contains("my '\\''steve'\\'' home"),
+            "single quotes in --home must be shell-quoted: {wrap_err}"
         );
     }
 

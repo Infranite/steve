@@ -25,6 +25,10 @@ const NAVIGATION_TIMEOUT_MS = 10000
 export function shellBridge(bridge: NativeBridge | null): NativeBridge | null {
   return bridge && OPERATIONS.every((op) => bridge.can.includes(op)) ? bridge : null
 }
+/** True inside the macOS native app WebView (bridge present on macOS), regardless of optional capabilities. */
+export const isMacNativeApp = (bridge: NativeBridge | null): boolean =>
+  !!bridge && bridge.platform === "macos"
+
 /** Only the Hub switcher is duplicated by the Mac toolbar. Business navigation/actions stay in Web. */
 export const nativeHubChrome = (bridge: NativeBridge | null): boolean =>
   !!shellBridge(bridge) && bridge!.platform === "macos" && bridge!.can.includes("shell.chrome.hub")
@@ -39,7 +43,7 @@ export function shellRoute(raw: unknown): string | null {
   if (/[#\\\u0000-\u001f\u007f]/u.test(decoded)) return null
   const path = decoded.split("?")[0], parts = path.slice(1).split("/")
   if (path.includes("//") || parts.some((p) => p === "." || p === "..")) return null
-  const roots = ["", "c", "feed", "inbox", "items", "projects", "sessions", "settings", "bots", "capabilities", "design", "knowledge", "devices", "github", "integrations", "channels", "auto", "signals", "mail", "accounts", "vault", "stats", "contacts", "orgs", "teams", "publications", "more", "hub"]
+  const roots = ["", "c", "feed", "inbox", "items", "projects", "sessions", "settings", "bots", "design", "knowledge", "channels", "auto", "mail", "stats", "contacts", "orgs", "teams", "publications", "more", "hub"]
   if (!roots.includes(parts[0])) return null
   // Hub actions are the two explicit modal routes.
   if (parts[0] === "hub" && (parts.length !== 2 || !["add", "pair"].includes(parts[1]) || route.includes("?"))) return null

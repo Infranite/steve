@@ -7,6 +7,8 @@ python3 scripts/check-public-boundary.py
 python3 scripts/test-public-boundary.py
 python3 scripts/check-read-side-guard.py
 python3 scripts/test-check-read-side-guard.py
+python3 scripts/check-no-bridges.py
+python3 scripts/test-check-no-bridges.py
 python3 scripts/format-locales.py --check
 python3 scripts/test-format-locales.py
 python3 scripts/test-github-asset.py
@@ -33,4 +35,3 @@ python3 scripts/test-self-hosted-local-archive.py
 python3 scripts/test-prune-self-hosted-cache.py
 python3 scripts/test-rerun-unacquired.py
 python3 scripts/test-ci-workflow.py
-python3 ops/test-rehearse-upgrade.py

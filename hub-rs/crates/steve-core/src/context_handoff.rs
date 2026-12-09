@@ -136,11 +136,19 @@ pub struct BotDefaultUpdated {
     pub previous: BotDefaultSnapshot,
 }
 
+/// Reason an explicit `make_bot_default` request did not update the Bot's default surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotDefaultSkippedReason {
+    InstanceOwnerRequired,
+}
+
 /// Result of a manual handoff call.
 #[derive(Debug, Clone)]
 pub struct HandoffOutcome {
     pub session: Session,
     pub bot_default_updated: Option<BotDefaultUpdated>,
+    pub bot_default_skipped: Option<BotDefaultSkippedReason>,
 }
 
 /// Strong-typed reason for a session handoff (ASCII codes for metrics/diagnostics; display text
@@ -505,6 +513,18 @@ impl Tx<'_> {
             opts.push("look".into());
             opts.push("drop".into());
 
+            let card = steve_store::card_fallback::synthesize_card(
+                "fail",
+                HANDOFF_UNAVAILABLE_SUBJECT,
+                &item.id,
+                Some(&item.id),
+                Some(&session.id),
+                "当前 Bot 不可用，怎么继续？",
+                None,
+                &format!("- **不可用说明**：{why}"),
+                &opts,
+                false,
+            );
             let d = self.db().decision_create(NewDecision {
                 workspace_id: i.workspace_id.clone(),
                 kind: "fail".into(),
@@ -515,6 +535,7 @@ impl Tx<'_> {
                 question: why.clone(),
                 options: Some(opts),
                 requested_by: "steve".into(),
+                card: Some(card),
                 ..Default::default()
             })?;
             self.mark_fail(
@@ -771,6 +792,30 @@ impl Tx<'_> {
         let (next_bot, choice, placement) =
             self.resolve_handoff_placement(item, prev, &target, reason)?;
 
+        let default_patch = (target.make_bot_default
+            && matches!(reason, HandoffReason::OwnerRequest))
+        .then(|| handoff_default_patch(&next_bot, &choice))
+        .filter(|patch| !patch.is_empty());
+
+        // Enforce main Bot default update authorization BEFORE stopping/ending the previous
+        // session so a refused handoff leaves the active session untouched.
+        if let Some(ref patch) = default_patch
+            && next_bot.main
+            && crate::models::touches_main_bot_model(patch)
+            && !self
+                .db()
+                .store()
+                .read(|r| crate::models::is_instance_admin(r, actor))?
+        {
+            metrics::counter!(
+                "steve_security_refusals_total",
+                "boundary" => "main_bot_model",
+                "reason" => "instance_owner_required"
+            )
+            .increment(1);
+            return Err(CoreError::Handoff(HandoffError::MainBotDefaultOwnerOnly));
+        }
+
         // Admission check BEFORE stopping or ending the previous session so a rejected target
         // leaves the existing session untouched.
         self.rt().can_run_choice(&item.id, &next_bot.id, &choice)?;
@@ -874,45 +919,88 @@ impl Tx<'_> {
         )?;
 
         // Optional explicit default update ("以后这个 Bot 都用这个"), audited and reversible.
+        // Live admin check and default mutation share one SQLite `Store::write` transaction.
         let effective_effort = choice.effective_effort();
-        let bot_default_updated = if target.make_bot_default
-            && matches!(reason, HandoffReason::OwnerRequest)
-            && (next_bot.harness.as_str().ne(choice.harness.as_str())
-                || next_bot.model != choice.model
-                || next_bot.reasoning_effort != effective_effort)
-        {
-            let previous = BotDefaultSnapshot {
-                harness: next_bot.harness.clone(),
-                model: next_bot.model.clone(),
-                reasoning_effort: next_bot.reasoning_effort,
-            };
-            let mut patch = serde_json::Map::new();
-            patch.insert("harness".into(), json!(choice.harness));
-            patch.insert("model".into(), json!(choice.model));
-            patch.insert("reasoning_effort".into(), json!(effective_effort));
-            self.db().bot_patch(&next_bot.id, &patch, actor)?;
-            self.db().audit(
-                actor,
-                "bot.handoff_default",
-                &next_bot.id,
-                &json!({
-                    "item": item.id,
-                    "session": next_session.id,
-                    "before": previous,
-                    "after": {
-                        "harness": choice.harness,
-                        "model": choice.model,
-                        "reasoning_effort": effective_effort,
-                    },
-                }),
-                &item.workspace_id,
-            )?;
-            Some(BotDefaultUpdated {
-                bot: next_bot.id.clone(),
-                previous,
-            })
+        let (bot_default_updated, bot_default_skipped) = if let Some(ref patch) = default_patch {
+            let db = self.db().clone();
+            let ws_id = item.workspace_id.as_str();
+            let item_id = item.id.as_str();
+            let prev_id = prev.id.as_str();
+            let next_sid = next_session.id.as_str();
+            let next_bot_id = next_bot.id.as_str();
+            let next_is_main = next_bot.main;
+            let next_harness = next_bot.harness.clone();
+            let next_model = next_bot.model.clone();
+            let next_effort = next_bot.reasoning_effort;
+            let next_harness_choice = choice.harness.clone();
+            let next_model_choice = choice.model.clone();
+            db.store().write::<_, CoreError>(|w| {
+                if next_is_main
+                    && crate::models::touches_main_bot_model(patch)
+                    && !crate::models::is_instance_admin(w, actor)?
+                {
+                    metrics::counter!(
+                        "steve_security_refusals_total",
+                        "boundary" => "main_bot_model",
+                        "reason" => "instance_owner_required"
+                    )
+                    .increment(1);
+                    tracing::warn!(
+                        actor,
+                        workspace_id = %ws_id,
+                        item_id = %item_id,
+                        bot_id = %next_bot_id,
+                        from_session_id = %prev_id,
+                        next_session_id = %next_sid,
+                        "skipping main bot default update after handoff because caller is no longer instance admin"
+                    );
+                    db.audit(
+                        actor,
+                        "bot.handoff_default_skipped",
+                        next_bot_id,
+                        &json!({
+                            "item": item_id,
+                            "from_session": prev_id,
+                            "session": next_sid,
+                            "reason": "instance_owner_required",
+                            "attempted": patch,
+                        }),
+                        ws_id,
+                    )?;
+                    return Ok((None, Some(BotDefaultSkippedReason::InstanceOwnerRequired)));
+                }
+                let previous = BotDefaultSnapshot {
+                    harness: next_harness,
+                    model: next_model,
+                    reasoning_effort: next_effort,
+                };
+                db.bot_patch(next_bot_id, patch, actor)?;
+                db.audit(
+                    actor,
+                    "bot.handoff_default",
+                    next_bot_id,
+                    &json!({
+                        "item": item_id,
+                        "session": next_sid,
+                        "before": previous,
+                        "after": {
+                            "harness": next_harness_choice,
+                            "model": next_model_choice,
+                            "reasoning_effort": effective_effort,
+                        },
+                    }),
+                    ws_id,
+                )?;
+                Ok((
+                    Some(BotDefaultUpdated {
+                        bot: next_bot_id.to_string(),
+                        previous,
+                    }),
+                    None,
+                ))
+            })?
         } else {
-            None
+            (None, None)
         };
 
         self.db().event_add(
@@ -980,6 +1068,7 @@ impl Tx<'_> {
         Ok(HandoffOutcome {
             session: next_session,
             bot_default_updated,
+            bot_default_skipped,
         })
     }
 
@@ -1310,6 +1399,24 @@ impl Tx<'_> {
     }
 }
 
+fn handoff_default_patch(
+    next_bot: &Bot,
+    choice: &HarnessChoice,
+) -> serde_json::Map<String, serde_json::Value> {
+    let effective_effort = choice.effective_effort();
+    let mut patch = serde_json::Map::new();
+    if next_bot.harness.as_str() != choice.harness.as_str() {
+        patch.insert("harness".into(), json!(choice.harness));
+    }
+    if next_bot.model != choice.model {
+        patch.insert("model".into(), json!(choice.model));
+    }
+    if next_bot.reasoning_effort != effective_effort {
+        patch.insert("reasoning_effort".into(), json!(effective_effort));
+    }
+    patch
+}
+
 fn format_handoff_opening(working_memory: &str, reason: HandoffReason, last: &str) -> String {
     let tail = if last.is_empty() {
         String::new()
@@ -1373,6 +1480,11 @@ mod tests {
                 HandoffError::AutoBotSwitchForbidden,
                 "handoff.auto_bot_switch_forbidden",
                 400,
+            ),
+            (
+                HandoffError::MainBotDefaultOwnerOnly,
+                "handoff.main_bot_default_owner_only",
+                403,
             ),
         ] {
             let text = CoreError::Handoff(err).to_string();

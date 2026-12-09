@@ -482,17 +482,30 @@ impl<C: Read> TurnFacts<'_, C> {
     }
 }
 
+/// Workspace setting key storing the per-workspace statistics day-cut IANA time zone.
+pub const STATS_TIMEZONE_KEY: &str = "stats.timezone";
+
 impl<C: Read> StatsSettings<'_, C> {
     pub fn prices(&mut self, ws: &str) -> Result<Option<serde_json::Value>> {
         Ok(WorkspaceSettings(self.0)
             .get(ws, "stats.prices")?
             .and_then(|value| serde_json::from_str(&value).ok()))
     }
+
+    /// Explicit workspace IANA time zone used to cut statistics days (`None` = follow Hub zone).
+    pub fn timezone(&mut self, ws: &str) -> Result<Option<String>> {
+        Ok(WorkspaceSettings(self.0)
+            .get(ws, STATS_TIMEZONE_KEY)?
+            .and_then(|value| serde_json::from_str::<String>(&value).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    }
 }
 
 #[derive(Clone, Copy)]
 pub enum Setting {
     Prices,
+    Timezone,
 }
 
 impl StatsSettings<'_, W<'_>> {
@@ -506,6 +519,7 @@ impl StatsSettings<'_, W<'_>> {
     ) -> Result<()> {
         let (key, kind) = match setting {
             Setting::Prices => ("stats.prices", "stats_prices"),
+            Setting::Timezone => (STATS_TIMEZONE_KEY, "stats_timezone"),
         };
         let w = &mut *self.0;
         match value {
@@ -572,17 +586,18 @@ impl<C: Read> StatRebuilds<'_, C> {
     }
 
     pub fn is_pending(&mut self, ws: &str) -> Result<bool> {
-        Ok(self
-            .0
-            .one(
-                Query::select()
-                    .expr(Expr::val(1_i64))
-                    .from("stat_rebuild_pending")
-                    .and_where(Expr::col("workspace_id").eq(ws)),
-                |row| row.get::<i64>(0),
-            )?
-            .is_some())
+        // Discard the dummy literal column so PostgreSQL INT4 (`SELECT 1`) is never decoded as INT8.
+        Ok(self.0.one(&is_pending_query(ws), |_| Ok(()))?.is_some())
     }
+}
+
+pub(crate) fn is_pending_query(ws: &str) -> SelectStatement {
+    Query::select()
+        // Literal `1` avoids an untyped bound `$n` parameter in PostgreSQL SELECT lists.
+        .expr(Expr::cust("1"))
+        .from("stat_rebuild_pending")
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .take()
 }
 
 impl StatRebuilds<'_, W<'_>> {

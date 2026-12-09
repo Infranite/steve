@@ -1,10 +1,10 @@
 // Vite-only fixture: 设置 · 插件 (web/src/plugins.tsx) in the real SettingsView and Hub-managed provider
-// plugin connection on #/integrations (web/src/integrations/index.tsx), every /api call answered here.
+// plugin connection on #/settings/connections (web/src/integrations/index.tsx), every /api call answered here.
 // Checks the 3-tab structure (已安装 / 商店 / 来源): attention notices first, installed plugins grouped by kind with
 // health, companion daemon status/enablement, version detail sheet, rollback, explicit uninstall impact (with
-// optional companion data purge), active connection links to #/integrations/connections/:id, NO connect button on
+// optional companion data purge), active connection links to #/settings/connections/connections/:id, NO connect button on
 // the plugins page, expanded Store browsing with search/kind filters & release notes, Sources with private-library
-// Bearer auth, theme registration and refusal, member permission gating, #/integrations companion prerequisite +
+// Bearer auth, theme registration and refusal, member permission gating, #/settings/connections companion prerequisite +
 // optional-field-blank connect flow, and overflow-free layout at 1280 and 390 in light and dark mode.
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
@@ -256,8 +256,13 @@ const open = async ({ width = 1440, theme = "light", owner = true, vaultInitiali
   return { page, calls }
 }
 
-const openWithRoutes = async ({ viewFn }) => {
-  const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 900 }, reducedMotion: "reduce", colorScheme: "light" })
+const openWithRoutes = async ({ viewFn, width = 1440, theme = "light" }) => {
+  const page = await browser.newPage({
+    locale: "zh-CN",
+    viewport: { width, height: 900 },
+    reducedMotion: "reduce",
+    colorScheme: theme,
+  })
   page.on("pageerror", (e) => errors.push(e.message))
   const calls = []
   await page.addInitScript(() => localStorage.setItem("steve-lang", "zh-CN"))
@@ -275,7 +280,7 @@ const openWithRoutes = async ({ viewFn }) => {
     if (u.pathname.endsWith("/refresh")) return json({ id: "stale", checked: Date.now(), error: null, error_code: null, needs_refresh: false })
     return json({ ok: true })
   })
-  await page.goto(base + "/test/fixtures/settings-panes.html#/settings/plugins")
+  await page.goto(base + `/test/fixtures/settings-panes.html${theme === "dark" ? "?theme=dark" : ""}#/settings/plugins`)
   return { page, calls }
 }
 
@@ -302,24 +307,24 @@ try {
     assert.equal((await im.locator('[data-plugin-companion="example-gw"]').innerText()).includes("example-gw"), false)
     assert.equal(
       await page.locator('[data-plugin-down="i1"] [data-plugin-down-link]').getAttribute("data-plugin-down-link"),
-      "#/integrations/connections/c1",
-      "down connection notice routes to #/integrations/connections/:id",
+      "#/settings/connections/connections/c1",
+      "down connection notice routes to #/settings/connections/connections/:id",
     )
     assert.equal(
       await im.locator("[data-plugin-connection-open]").getAttribute("data-plugin-connection-href"),
-      "#/integrations/connections/c1",
-      "active connection row routes to #/integrations/connections/:id",
+      "#/settings/connections/connections/c1",
+      "active connection row routes to #/settings/connections/connections/:id",
     )
 
     assert.equal(
       await im.locator('[data-plugin-destination="integrations"]').getAttribute("data-plugin-destination-href"),
-      "#/integrations/feishu",
+      "#/settings/connections/feishu",
     )
     const calendar = page.locator('[data-plugins-installed] [data-plugin="calendar"]')
     assert.equal(await calendar.locator('[data-plugin-destination="integrations"]').count(), 1)
     assert.equal(
       await calendar.locator('[data-plugin-destination="integrations"]').getAttribute("data-plugin-destination-href"),
-      "#/integrations/calendar",
+      "#/settings/connections/calendar",
     )
 
     /* B1 + S3-1 + S3-4: Detail sheet single companion CTA, directional version switch (install vs rollback), and single-overlay uninstall */
@@ -328,7 +333,7 @@ try {
     await sheet.waitFor()
     assert.equal(
       await sheet.locator('[data-plugin-detail-destination="integrations"]').getAttribute("data-plugin-detail-destination-href"),
-      "#/integrations/feishu",
+      "#/settings/connections/feishu",
     )
     assert.equal(await sheet.locator("[data-plugin-detail-enable-companion]").count(), 1)
     assert.equal(await sheet.locator('[data-plugin-detail-companion] button').count(), 0, "S3-1: no duplicate enable button inside companion panel")
@@ -530,13 +535,13 @@ try {
     )
     assert.equal(
       await page.locator('[data-plugin="calendar"] [data-plugin-destination="integrations"]').getAttribute("data-plugin-destination-href"),
-      "#/integrations/calendar",
+      "#/settings/connections/calendar",
     )
     await page.locator('[data-plugins-tab="sources"]').click()
     assert.equal(await page.locator("[data-plugin-add], [data-store-refresh], [data-store-remove], [data-store-address]").count(), 0)
     await page.locator('[data-plugins-tab="installed"]').click()
     await page.locator('[data-plugin="calendar"] [data-plugin-destination="integrations"]').click()
-    assert.equal(await page.evaluate(() => location.hash), "#/integrations/calendar")
+    assert.equal(await page.evaluate(() => location.hash), "#/settings/connections/calendar")
     await page.close()
   }
 
@@ -560,7 +565,7 @@ try {
     await page.close()
   }
 
-  /* #/integrations: Hub-managed provider plugin shared-companion prerequisite + optional-blank connect */
+  /* #/settings/connections: Hub-managed provider plugin shared-companion prerequisite + optional-blank connect */
   const openIntegrations = async ({
     width = 1280,
     theme = "light",
@@ -806,7 +811,7 @@ try {
     })
 
     const q = theme === "dark" ? "?dark" : ""
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/settings/connections`)
     await page.locator("[data-integrations-plugins]").waitFor()
     return { page, calls }
   }
@@ -823,7 +828,7 @@ try {
     await page.close()
   }
 
-  /* Owner enables zero-field shared companion directly from #/integrations row (auto-continues to connect) */
+  /* Owner enables zero-field shared companion directly from #/settings/connections row (auto-continues to connect) */
   {
     const { page, calls } = await openIntegrations({ owner: true, initialConfigured: false })
     assert.equal(
@@ -878,7 +883,7 @@ try {
     )
 
     /* Platform-specific provider route surfaces installed plugin for that platform */
-    await page.goto(`${base}/test/fixtures/connections-by-domain.html#/integrations/example`)
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html#/settings/connections/example`)
     await page.locator('[data-provider-page="example"] [data-provider-plugins]').waitFor()
     assert.equal(await page.locator('[data-provider-plugins] [data-integrations-plugin="bridge-im"]').count(), 1)
     await page.close()
@@ -1034,6 +1039,137 @@ try {
     assert.equal(await page.locator("[data-plugins-stores-detail]").count(), 0)
     assert.equal(await page.locator("[data-plugins-reset-stores]").count(), 0)
     await page.close()
+  }
+
+  /* Unsupported pre-v2 plugin leftovers: visible with empty installed list & with broken stores.json,
+   * owner-only single Delete action with confirmation dialog, temporarily unreadable and in-use rows
+   * blocked even for owner, member read-only, dual-theme 1280 + 390 screenshots. */
+  {
+    let leftovers = [
+      { kind: "install", key: "legacy-store/example-chat-v1", store: "legacy-store", plugin: "example-chat-v1", reason: "invalid_manifest", removable: true },
+      { kind: "install", key: "archive-store/sample-driver", store: "archive-store", plugin: "sample-driver", reason: "missing_manifest", removable: true },
+      { kind: "instance", key: "inst_legacy_019a", id: "inst_legacy_019a", reason: "invalid_manifest", removable: true },
+      { kind: "instance", key: "inst_io_busy", id: "inst_io_busy", reason: "temporarily_unreadable", removable: false },
+      { kind: "instance", key: "inst_in_use", id: "inst_in_use", reason: "unreadable", removable: false },
+    ]
+    const removedBodies = []
+    const { page } = await openWithRoutes({
+      width: 1280,
+      theme: "light",
+      viewFn: () => ({
+        target: "aarch64-apple-darwin",
+        owner: true,
+        stores: [],
+        leftovers,
+      }),
+    })
+    await page.route("**/api/plugins/leftovers/remove", async (route) => {
+      const body = route.request().postDataJSON()
+      removedBodies.push(body)
+      leftovers = leftovers.filter((item) =>
+        body.kind === "install"
+          ? !(item.kind === "install" && item.store === body.store && item.plugin === body.plugin)
+          : !(item.kind === "instance" && item.id === body.id),
+      )
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true, revoked_vault_items: body.kind === "instance" ? 1 : 0 }),
+      })
+    })
+    await page.locator("[data-plugins-leftovers]").waitFor()
+    await page.locator("[data-plugins-leftovers-notice]").waitFor()
+    const lightOver = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+    assert.ok(lightOver <= 0, `plugins leftovers light 1280: ${lightOver}px wider than the screen`)
+    assert.equal(await page.locator("[data-plugin-leftover]").count(), 5)
+    assert.equal(await page.locator("[data-leftover-remove]").count(), 3)
+    assert.equal(await page.locator('[data-leftover-remove="inst_io_busy"]').count(), 0)
+    assert.equal(
+      await page.locator('[data-plugin-leftover="inst_io_busy"]').getAttribute("data-leftover-removable"),
+      "false",
+    )
+    assert.equal(await page.locator('[data-leftover-remove="inst_in_use"]').count(), 0)
+    assert.equal(
+      await page.locator('[data-plugin-leftover="inst_in_use"]').getAttribute("data-leftover-removable"),
+      "false",
+    )
+    assert.ok(
+      (await page.locator('[data-plugin-leftover="inst_in_use"]').textContent())?.includes("仍在使用"),
+      "expected in-use leftover row to display '仍在使用' badge",
+    )
+    if (shots) await page.screenshot({ path: `${shots}/plugins-leftovers-light-1280.png`, fullPage: true })
+
+    // Remove the legacy instance and confirm exact typed payload + row disappearance.
+    await page.locator('[data-leftover-remove="inst_legacy_019a"]').click()
+    await page.locator('[data-leftover-remove-dialog="inst_legacy_019a"]').waitFor()
+    await page.locator("[data-leftover-remove-confirm]").click()
+    await page.locator('[data-plugin-leftover="inst_legacy_019a"]').waitFor({ state: "detached" })
+    assert.deepEqual(removedBodies[0], { kind: "instance", id: "inst_legacy_019a" })
+
+    // Remove one legacy install and verify exact typed payload.
+    await page.locator('[data-leftover-remove="legacy-store/example-chat-v1"]').click()
+    await page.locator("[data-leftover-remove-confirm]").click()
+    await page.locator('[data-plugin-leftover="legacy-store/example-chat-v1"]').waitFor({ state: "detached" })
+    assert.deepEqual(removedBodies[1], { kind: "install", store: "legacy-store", plugin: "example-chat-v1" })
+    await page.close()
+  }
+  {
+    const mockLeftovers = [
+      { kind: "install", key: "legacy-store/example-chat-v1", store: "legacy-store", plugin: "example-chat-v1", reason: "invalid_manifest", removable: true },
+      { kind: "install", key: "archive-store/sample-driver", store: "archive-store", plugin: "sample-driver", reason: "missing_manifest", removable: true },
+      { kind: "instance", key: "inst_legacy_019a", id: "inst_legacy_019a", reason: "invalid_manifest", removable: true },
+      { kind: "instance", key: "inst_io_busy", id: "inst_io_busy", reason: "temporarily_unreadable", removable: false },
+      { kind: "instance", key: "inst_in_use", id: "inst_in_use", reason: "unreadable", removable: false },
+    ]
+    for (const [theme, width] of [["dark", 1280], ["light", 390], ["dark", 390]]) {
+      const { page } = await openWithRoutes({
+        width,
+        theme,
+        viewFn: () => ({
+          target: "aarch64-apple-darwin",
+          owner: true,
+          stores: [],
+          leftovers: mockLeftovers,
+        }),
+      })
+      await page.locator("[data-plugins-leftovers]").waitFor()
+      const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+      assert.ok(over <= 0, `plugins leftovers ${theme} ${width}: ${over}px wider than the screen`)
+      if (shots) {
+        await page.screenshot({ path: `${shots}/plugins-leftovers-${theme}-${width}.png`, fullPage: true })
+      }
+      await page.close()
+    }
+    // Non-owner sees the read-only leftovers section with zero Delete buttons.
+    const { page: memberPage } = await openWithRoutes({
+      viewFn: () => ({
+        target: "aarch64-apple-darwin",
+        owner: false,
+        stores: [],
+        leftovers: mockLeftovers,
+      }),
+    })
+    await memberPage.locator("[data-plugins-leftovers]").waitFor()
+    assert.equal(await memberPage.locator("[data-plugin-leftover]").count(), 5)
+    assert.equal(await memberPage.locator("[data-leftover-remove]").count(), 0)
+    await memberPage.close()
+
+    // Invalid stores.json recovery view still exposes leftovers so owners can remove deterministic entries.
+    const { page: brokenPage } = await openWithRoutes({
+      viewFn: () => ({
+        target: "aarch64-apple-darwin",
+        owner: true,
+        stores: [],
+        leftovers: mockLeftovers,
+        stores_error: { code: "invalid_store_list", detail: "unexpected EOF" },
+      }),
+    })
+    await brokenPage.locator("[data-plugins-stores-invalid]").waitFor()
+    await brokenPage.locator("[data-plugins-leftovers]").waitFor()
+    assert.equal(await brokenPage.locator("[data-leftover-remove]").count(), 3)
+    assert.equal(await brokenPage.locator('[data-leftover-remove="inst_io_busy"]').count(), 0)
+    assert.equal(await brokenPage.locator('[data-leftover-remove="inst_in_use"]').count(), 0)
+    await brokenPage.close()
   }
 
   /* Responsive overflow check in light and dark mode (1280 & 390) */

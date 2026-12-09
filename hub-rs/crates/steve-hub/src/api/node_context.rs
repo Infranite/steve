@@ -48,7 +48,7 @@ pub async fn put(
     Extension(cx): Extension<Ctx>,
     Json(b): Json<Body>,
 ) -> Result<Json<Value>, ApiError> {
-    if cx.user.get("role").and_then(Value::as_str) != Some("owner") {
+    if !super::is_hub_admin(&cx) {
         return Err(ApiError::Json(
             403,
             steve_i18n::t!("hub.node.context_owner_only"),

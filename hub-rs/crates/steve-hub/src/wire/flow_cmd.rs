@@ -559,7 +559,7 @@ mod tests {
             "p1",
             "r1",
             &format!(
-                "echo ran >> '{root}/{step}.runs'; echo $$ > '{root}/{step}.pid'; exec sleep 120",
+                "echo ran >> '{root}/{step}.runs'; if [ -r /proc/self/stat ]; then sed 's/.*) //' /proc/self/stat | cut -d' ' -f3; else echo $$; fi > '{root}/{step}.pid'; exec sleep 120",
                 root = t.root.display()
             ),
         );

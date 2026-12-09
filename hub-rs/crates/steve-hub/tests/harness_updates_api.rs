@@ -1,6 +1,6 @@
 //! Real isolated Hub HTTP routes, real local Nodes and Wire transport. npm is a fixture.
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -504,20 +504,85 @@ async fn authorization_policy_old_nodes_and_failed_installers_are_explicit() {
     dn.shutdown().await;
 }
 
+fn fake_available_pi(local: &Fixture) {
+    executable(
+        &local.cfg.acp.node,
+        r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if not args or args[0] in ("-v", "--version"):
+    print("v26.0.0")
+    sys.exit(0)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {"mcpCapabilities": {"http": True}}, "agentInfo": {"name": "pi", "version": "1.1.0"}}
+    elif method == "session/new":
+        result = {"sessionId": "s1", "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}]}}
+    else:
+        result = {}
+    if mid is not None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+        sys.stdout.flush()
+"#,
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_upgrade_policy_is_owner_only_and_idle_auto_upgrade_notifies_and_stops_on_failure() {
-    let local = Fixture::new("local", "1.0.0", "1.0.0", "2.0.0");
+    let local = Fixture::new("local", "1.1.0", "1.1.0", "2.0.0");
+    fake_available_pi(&local);
     let n = Arc::new(local.node());
     checked(n.as_ref()).await;
     let e = start(n.clone()).await;
 
-    // Default auto-upgrade is OFF; running an auto pass does nothing.
+    // Default auto-upgrade policy is ON, but unmanaged harnesses (standby/unused) are never auto-upgraded.
     let initial = e.report("local").await;
-    assert_eq!(initial["auto_upgrade"]["enabled"], false);
+    assert_eq!(initial["auto_upgrade"]["enabled"], true);
     assert_eq!(initial["auto_upgrade"]["harnesses"], json!({}));
     let node_dyn: Arc<dyn Node> = n.clone();
-    steve_hub::api::harness_updates::run_auto_upgrade_pass(&e.store, Some(&node_dyn), None, None)
+    let empty_roles = BTreeSet::new();
+    steve_hub::api::harness_updates::run_auto_upgrade_pass(
+        &e.store,
+        Some(&node_dyn),
+        None,
+        None,
+        &empty_roles,
+    )
+    .await;
+    assert_eq!(local.installs(), 0);
+
+    // Explicitly manage `pi`, then turn Node-level auto-upgrade OFF -> running an auto pass does nothing.
+    let (s, state_res) = e
+        .call(
+            "PUT",
+            "/api/node-harnesses/local/pi/state",
+            Some(json!({ "state": "enabled" })),
+        )
         .await;
+    assert_eq!(s, 200, "{state_res}");
+    let (s, off_policy) = e
+        .call(
+            "PUT",
+            "/api/node-harness-updates/local/auto-upgrade",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(s, 200, "{off_policy}");
+    assert_eq!(off_policy["enabled"], false);
+    steve_hub::api::harness_updates::run_auto_upgrade_pass(
+        &e.store,
+        Some(&node_dyn),
+        None,
+        None,
+        &empty_roles,
+    )
+    .await;
     assert_eq!(local.installs(), 0);
 
     // Owner enables per-harness override ON (Node default still OFF).
@@ -532,9 +597,15 @@ async fn auto_upgrade_policy_is_owner_only_and_idle_auto_upgrade_notifies_and_st
     assert_eq!(policy["enabled"], false);
     assert_eq!(policy["harnesses"]["pi"], true);
 
-    // Auto-upgrade pass sees pi available & idle -> upgrades and writes notification.
-    steve_hub::api::harness_updates::run_auto_upgrade_pass(&e.store, Some(&node_dyn), None, None)
-        .await;
+    // Auto-upgrade pass sees pi available, managed & idle -> upgrades and writes notification.
+    steve_hub::api::harness_updates::run_auto_upgrade_pass(
+        &e.store,
+        Some(&node_dyn),
+        None,
+        None,
+        &empty_roles,
+    )
+    .await;
     let latest_ok = std::sync::Mutex::new(None::<Value>);
     eventually(
         on_timeout(|| async {
@@ -606,8 +677,14 @@ async fn auto_upgrade_policy_is_owner_only_and_idle_auto_upgrade_notifies_and_st
         "fresh check must observe 3.0.0 before second auto-upgrade pass: {refreshed:?}"
     );
     local.mark("fail");
-    steve_hub::api::harness_updates::run_auto_upgrade_pass(&e.store, Some(&node_dyn), None, None)
-        .await;
+    steve_hub::api::harness_updates::run_auto_upgrade_pass(
+        &e.store,
+        Some(&node_dyn),
+        None,
+        None,
+        &empty_roles,
+    )
+    .await;
     let latest_fail = std::sync::Mutex::new(None::<Value>);
     eventually(
         on_timeout(|| async {
@@ -627,8 +704,14 @@ async fn auto_upgrade_policy_is_owner_only_and_idle_auto_upgrade_notifies_and_st
     .await;
     assert_eq!(local.installs(), 2);
     // Second auto-upgrade pass for the same failed version does not re-run.
-    steve_hub::api::harness_updates::run_auto_upgrade_pass(&e.store, Some(&node_dyn), None, None)
-        .await;
+    steve_hub::api::harness_updates::run_auto_upgrade_pass(
+        &e.store,
+        Some(&node_dyn),
+        None,
+        None,
+        &empty_roles,
+    )
+    .await;
     assert_eq!(local.installs(), 2);
 
     // Clearing override (`inherit`) + enabling Node-level toggle works.
@@ -654,6 +737,132 @@ async fn auto_upgrade_policy_is_owner_only_and_idle_auto_upgrade_notifies_and_st
         )
         .await;
     assert_eq!(s, 403);
+
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconciled_auto_upgrade_failure_does_not_retrigger_in_same_pass() {
+    let local = Fixture::new("local", "1.1.0", "1.1.0", "2.0.0");
+    fake_available_pi(&local);
+    local.mark("fail");
+    let n = Arc::new(local.node());
+    checked(n.as_ref()).await;
+    let cmd = local.command("hup_auto_pre", "2.0.0");
+    n.upgrade_harness(cmd.clone()).await.unwrap();
+    let pre_receipt = finished(n.as_ref(), OperationId::new("hup_auto_pre").unwrap()).await;
+    assert!(
+        matches!(
+            pre_receipt.state,
+            Observed::Finished {
+                outcome: Outcome::Failed,
+                ..
+            }
+        ),
+        "{pre_receipt:?}"
+    );
+    assert_eq!(local.installs(), 1);
+    local.unmark("fail");
+
+    let e = start(n.clone()).await;
+    let (s, _) = e
+        .call(
+            "PUT",
+            "/api/node-harnesses/local/pi/state",
+            Some(json!({ "state": "enabled" })),
+        )
+        .await;
+    assert_eq!(s, 200);
+
+    // Seed an un-reconciled `Running` Auto run for `hup_auto_pre`, simulating Hub restart before
+    // polling completion. One `run_auto_upgrade_pass` reconciles it into `auto_failed`, reloads
+    // `saved`, and must NOT re-submit "2.0.0" in the same pass.
+    let initial_versions: BTreeMap<String, String> = steve_harness_spec::components("pi")
+        .iter()
+        .map(|c| (c.id.into(), "2.0.0".into()))
+        .collect();
+    let saved_json = json!({
+        "at": 100,
+        "runs": {
+            "pi": {
+                "command": cmd,
+                "receipt": {
+                    "operation": "hup_auto_pre",
+                    "state": { "state": "running" }
+                },
+                "reconciled": false,
+                "trigger": "auto",
+                "notified": false
+            }
+        },
+        "auto_upgrade": { "enabled": true, "harnesses": {} },
+        "auto_failed": {}
+    })
+    .to_string();
+    e.store
+        .write(|tx| {
+            steve_store::WorkspaceSettings(tx).set(
+                steve_store::WS,
+                "harness.updates.local",
+                &saved_json,
+                100,
+            )
+        })
+        .unwrap();
+
+    let node_dyn: Arc<dyn Node> = n.clone();
+    steve_hub::api::harness_updates::run_auto_upgrade_pass(
+        &e.store,
+        Some(&node_dyn),
+        None,
+        None,
+        &BTreeSet::new(),
+    )
+    .await;
+    assert_eq!(
+        local.installs(),
+        1,
+        "reconciled failure must reload auto_failed before selecting candidates in the same pass"
+    );
+    let rep = e.report("local").await;
+    assert_eq!(rep["auto_failed"]["pi"], json!(initial_versions));
+
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_upgrade_uses_referenced_role_harnesses_for_local() {
+    let local = Fixture::new("local", "1.1.0", "1.1.0", "2.0.0");
+    fake_available_pi(&local);
+    let n = Arc::new(local.node());
+    checked(n.as_ref()).await;
+    let e = start(n.clone()).await;
+
+    let node_dyn: Arc<dyn Node> = n.clone();
+    let roles = BTreeSet::from(["pi".to_string()]);
+    steve_hub::api::harness_updates::run_auto_upgrade_pass(
+        &e.store,
+        Some(&node_dyn),
+        None,
+        None,
+        &roles,
+    )
+    .await;
+    eventually(
+        on_timeout(|| async {
+            format!(
+                "pi role auto-upgrade finishes: {:?}",
+                e.report("local").await
+            )
+        }),
+        || async {
+            let r = e.report("local").await;
+            r["runs"]["pi"]["state"]["state"] == "finished"
+                && r["runs"]["pi"]["state"]["outcome"] == "succeeded"
+        },
+    )
+    .await;
+    assert_eq!(local.installs(), 1);
 
     n.shutdown().await;
 }

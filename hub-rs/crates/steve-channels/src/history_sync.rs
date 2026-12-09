@@ -796,6 +796,7 @@ pub(crate) fn publish_space_event(ch: &Channels, ws: &str, space_id: &str) {
     ch.store().publish(steve_types::ChannelsEvent::Space {
         ws: ws.into(),
         id: space_id.into(),
+        kind: steve_types::SpaceEventKind::Data,
     });
 }
 

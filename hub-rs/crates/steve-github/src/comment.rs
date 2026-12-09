@@ -29,8 +29,8 @@ use crate::accept::Slot;
 use crate::effects::{self, Fail, Ran};
 use steve_store::github::RepoRow;
 
-/// `subject_type` of “may this bot post this comment” (subject = the `ghp_…` or `ghi_…`).
-pub const COMMENT: &str = "gh_comment";
+use steve_store::github::COMMENT_SUBJECT_TYPE;
+
 pub const OPTIONS: [&str; 3] = ["yes", "no", "grant_8h"];
 /// Hours of the grant `grant_8h` writes.
 pub const GRANT_HOURS: i64 = 8;
@@ -300,10 +300,65 @@ impl GitHub {
             question.push_str("（披露检查没跑完）");
         }
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes()));
+        let mut body_md = format!("- **发起方**：{bot}\n- **目标位置**：`{}`", t.label());
+        if let Some(login) = &pat {
+            body_md.push_str(&format!("\n- **发送身份**：通过 `{login}` 的 PAT 发布"));
+        }
+        if check.verdict == Verdict::Leak {
+            body_md.push_str("\n- **风险提醒**：披露检查提示可能包含内部信息");
+        } else if !cleared {
+            body_md.push_str("\n- **风险提醒**：披露检查尚未完成");
+        }
+        body_md.push_str(&format!("\n\n{body}"));
+        let mut sources = vec![steve_types::CardSource {
+            kind: steve_types::CardSourceKind::PullRequest,
+            label: t.label(),
+            href: Some(format!("https://github.com/{}", t.repo.full_name)),
+        }];
+        if let Some(ref item_id) = cx.item_id {
+            sources.push(steve_types::CardSource {
+                kind: steve_types::CardSourceKind::Item,
+                label: format!("事项 {item_id}"),
+                href: Some(format!("#/items/{item_id}")),
+            });
+        }
+        let mut terms = Vec::new();
+        if pat.is_some() {
+            terms.push(steve_types::CardTerm {
+                term: "PAT".into(),
+                plain: "个人访问令牌：代表你本人身份在 GitHub 公开操作的授权凭证".into(),
+            });
+        }
+        let comment_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+            title: format!(
+                "发 GitHub 评论到 {}？",
+                steve_types::clip_display_chars(&t.label(), 8)
+            ),
+            impact: "同意后，这条评论内容将公开发布在 GitHub 页面上".into(),
+            body: body_md,
+            sources,
+            options: vec![
+                steve_types::CardOption {
+                    id: "yes".into(),
+                    label: "批准发布评论".into(),
+                    effect: "公开提交这条 GitHub 评论并通知执行器".into(),
+                    recommended: false,
+                },
+                steve_types::CardOption {
+                    id: "no".into(),
+                    label: "不发评论".into(),
+                    effect: "取消发布，不在 GitHub 上留下这条评论".into(),
+                    recommended: false,
+                },
+            ],
+            terms,
+            allow_free_text: true,
+            fallback_used: false,
+        });
         let mut d = NewDecision {
             workspace_id: ws.clone(),
             kind: DecisionKind::Approve.code().into(),
-            subject_type: COMMENT.into(),
+            subject_type: COMMENT_SUBJECT_TYPE.into(),
             subject_id: t.subject.clone(),
             item_id: cx.item_id.clone(),
             session_id: cx.session_id.clone(),
@@ -318,6 +373,7 @@ impl GitHub {
             question_template: None,
             source: None,
             wait: None,
+            card: Some(comment_card),
         };
         let session_ref = cx.session_id.as_deref().unwrap_or("");
         self.store()
@@ -325,7 +381,7 @@ impl GitHub {
                 let settled = steve_store::decision_repo::settled_count(
                     tx,
                     &ws,
-                    COMMENT,
+                    COMMENT_SUBJECT_TYPE,
                     &t.subject,
                     DecisionKind::Approve.code(),
                 )?;
@@ -351,9 +407,6 @@ impl GitHub {
         if d.result["choice"] == "no" {
             self.tell_session(&ws, item, session, DENIED).await;
             return Ran::Done(json!({}));
-        }
-        if d.requested_by == crate::automation::APPROVAL_ACTOR && d.result["choice"] != "yes" {
-            return Ran::Failed("没有逐条批准这条分析评论".into());
         }
         let t = match self.store().read(|c| target(c, &ws, &d.subject_id)) {
             Ok(Some(t)) => t,
@@ -383,9 +436,6 @@ impl GitHub {
             self.posted_before(&conn, &t, &body).await
         } else {
             async {
-                if d.requested_by == crate::automation::APPROVAL_ACTOR {
-                    crate::automation::check_before_send(self, d, &conn, &t).await?;
-                }
                 self.effect_sending(&d.id)?;
                 self.post_on(&conn, &t, &body).await
             }
@@ -437,23 +487,10 @@ fn not_posted(f: &Fail) -> String {
 pub(crate) struct CommentDecisions(pub(crate) Slot);
 
 impl DecisionHandler for CommentDecisions {
-    fn retain_on_completed_item_recovery(&self, d: &Decision) -> bool {
-        d.kind == "approve" && d.requested_by == crate::automation::APPROVAL_ACTOR
-    }
-
     fn resolve(&self, tx: &mut W<'_>, cx: &DecisionCx, d: &Decision) -> ApiResult<DecisionOutcome> {
         let gh = self.0.need()?;
         let t = target(tx, cx.ws, &d.subject_id)?.ok_or_else(|| ApiError::not_found("PR"))?;
         let mut out = choice_result(cx);
-        if d.requested_by == crate::automation::APPROVAL_ACTOR {
-            if !matches!(cx.choice, "yes" | "no") {
-                return Err(ApiError::invalid("choice"));
-            }
-            if cx.choice == "yes" {
-                crate::automation::check_approval(tx, d)?;
-            }
-            out.as_object_mut().expect("choice result").remove("text");
-        }
         if cx.choice == "grant_8h" {
             let now = gh.now();
             let id = steve_store::uid("gr");

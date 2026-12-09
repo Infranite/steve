@@ -1,12 +1,14 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
+  UPGRADE_RECEIPT_TTL_MS,
   availableUpgradableHarnesses,
   componentReasonI18n,
   effectiveAutoUpgrade,
   hasUnmetRequirement,
   hasUpgradeAction,
   isAutoUpgradeOverridden,
+  isReceiptVisible,
   mergeNodeHarnesses,
   receiptStatus,
   selfUpdateTargets,
@@ -57,11 +59,25 @@ test("one click targets managed and verified external components with a checked 
   assert.deepEqual(selfUpdateTargets(harness), ["self_cli"])
   assert.equal(hasUpgradeAction(harness), true)
   assert.equal(hasUpgradeAction({ can_upgrade: true, components: [comp({ id: "ro", can_upgrade: false, state: "unsupported" })] }), false)
+  // check_on_upgrade alone must never drive hasUpgradeAction or sit alongside a succeeded receipt
+  const checkOnly = {
+    can_upgrade: true,
+    components: [comp({ id: "self_cli", managed: false, source: "standalone", upgrade_method: "self_update", can_upgrade: true, state: "check_on_upgrade", latest: undefined })],
+  }
+  assert.equal(hasUpgradeAction(checkOnly), false)
+  const succeeded = { operation: "op-ok", state: { state: "finished", outcome: "succeeded" } }
+  assert.equal(isReceiptVisible(succeeded, true, 1000, 1500), false)
+  assert.equal(isReceiptVisible(succeeded, false, 1000, 1500), true)
+  assert.equal(isReceiptVisible(succeeded, false, 1000, 1000 + UPGRADE_RECEIPT_TTL_MS), false)
+  assert.equal(
+    isReceiptVisible({ operation: "op-err", state: { state: "finished", outcome: "failed" } }, true, 1000, 1000 + UPGRADE_RECEIPT_TTL_MS),
+    true,
+  )
 })
 
-test("auto-upgrade policy resolves Node default, per-harness overrides, and check-on-upgrade capability", () => {
+test("auto-upgrade policy resolves default-on, per-harness overrides, and check-on-upgrade capability", () => {
   const policy = { enabled: false, harnesses: { alpha: true, beta: false } }
-  assert.equal(effectiveAutoUpgrade(null, "alpha"), false)
+  assert.equal(effectiveAutoUpgrade(null, "alpha"), true)
   assert.equal(effectiveAutoUpgrade(policy, "alpha"), true)
   assert.equal(effectiveAutoUpgrade(policy, "beta"), false)
   assert.equal(effectiveAutoUpgrade(policy, "gamma"), false)
@@ -107,6 +123,25 @@ test("availableUpgradableHarnesses lists idle or queued-eligible updates and exc
     code: null,
   }
   assert.deepEqual(availableUpgradableHarnesses(data).map((h) => h.harness), ["ready"])
+
+  // Exclude unavailable or non-managed harnesses from upgrade prompts
+  const probeReport = {
+    harnesses: [
+      { id: "ready", available: true, takeover: "managed" },
+      { id: "standby_tool", available: true, takeover: "standby" },
+      { id: "broken_managed", available: false, takeover: "managed" },
+    ],
+  }
+  const mixed = {
+    ...data,
+    report: {
+      node: "n-1",
+      checking: false,
+      harnesses: [mk("ready", "available", 0), mk("standby_tool", "available", 0), mk("broken_managed", "available", 0)],
+    },
+    runs: {},
+  }
+  assert.deepEqual(availableUpgradableHarnesses(mixed, probeReport).map((h) => h.harness), ["ready"])
 })
 
 test("componentReasonI18n maps every typed reason code and mergeNodeHarnesses unifies probe and update entries", () => {

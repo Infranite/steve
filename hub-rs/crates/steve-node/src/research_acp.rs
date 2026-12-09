@@ -433,8 +433,16 @@ const RESEARCH_READ_ONLY_STEVE_TOOLS: &[&str] = &[
     "steve_sessions_list",
     "steve_bots_list",
     "steve_nodes_list",
+    "steve_im_history",
     "steve_im_thread",
     "steve_im_media",
+    "steve_im_read",
+    "steve_tools_search",
+    "steve_tool_call",
+    "steve_calendar_agenda",
+    "steve_calendar_search",
+    "steve_calendar_get",
+    "steve_calendar_find_time",
 ];
 
 /// Prepared inputs for one ACP call; no polling or stop policy lives in the transport.

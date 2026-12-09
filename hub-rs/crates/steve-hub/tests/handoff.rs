@@ -29,7 +29,7 @@ use steve_store::{NoPublisher, Store};
 use tower::ServiceExt;
 
 const HUB_FAKE_ACP_PY: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, tempfile
 
 ctrl_dir = os.environ["FAKE_HANDOFF_CTRL"]
 adapter_kind = os.environ.get("FAKE_ADAPTER_KIND", "primary")
@@ -39,6 +39,20 @@ def log(obj):
     if os.path.basename(os.getcwd()) != "probe":
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(obj) + "\n")
+
+def write_atomic(path, text):
+    parent = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 def send(obj):
     sys.stdout.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\n")
@@ -92,8 +106,7 @@ for raw in sys.stdin:
         if "PeerBot" in text:
             session_is_peer = True
         if "HUB:MANUAL" in text and "主人手动将事项交接" not in text:
-            with open(os.path.join(os.getcwd(), "manual1.txt"), "w", encoding="utf-8") as f:
-                f.write("m1")
+            write_atomic(os.path.join(os.getcwd(), "manual1.txt"), "m1")
             update(sid, {
                 "sessionUpdate": "tool_call",
                 "toolCallId": "t-m1",
@@ -111,11 +124,9 @@ for raw in sys.stdin:
                 "usage": {"inputTokens": 500, "outputTokens": 100, "cachedReadTokens": 0, "cachedWriteTokens": 0, "totalTokens": 600},
             }})
         elif "HUB:MANUAL" in text and adapter_kind != "alt-harness":
-            with open(os.path.join(ctrl_dir, "m2.prompt"), "w", encoding="utf-8") as f:
-                f.write(text)
+            write_atomic(os.path.join(ctrl_dir, "m2.prompt"), text)
             m1 = open(os.path.join(os.getcwd(), "manual1.txt"), "r", encoding="utf-8").read()
-            with open(os.path.join(os.getcwd(), "manual2.txt"), "w", encoding="utf-8") as f:
-                f.write(m1 + "+m2")
+            write_atomic(os.path.join(os.getcwd(), "manual2.txt"), m1 + "+m2")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Manual step 2 done on primary"}})
             update(sid, {"sessionUpdate": "usage_update", "used": 1500, "size": 10000})
             send({"id": mid, "result": {
@@ -123,13 +134,10 @@ for raw in sys.stdin:
                 "usage": {"inputTokens": 300, "outputTokens": 60, "cachedReadTokens": 0, "cachedWriteTokens": 0, "totalTokens": 360},
             }})
         elif "HUB:MANUAL" in text and adapter_kind == "alt-harness":
-            with open(os.path.join(ctrl_dir, "m3.prompt"), "w", encoding="utf-8") as f:
-                f.write(text)
-            with open(os.path.join(ctrl_dir, "m3.meta"), "w", encoding="utf-8") as f:
-                f.write(json.dumps({"adapter": adapter_kind, "model": active_model, "cwd": os.getcwd()}))
+            write_atomic(os.path.join(ctrl_dir, "m3.prompt"), text)
+            write_atomic(os.path.join(ctrl_dir, "m3.meta"), json.dumps({"adapter": adapter_kind, "model": active_model, "cwd": os.getcwd()}))
             m2 = open(os.path.join(os.getcwd(), "manual2.txt"), "r", encoding="utf-8").read()
-            with open(os.path.join(os.getcwd(), "manual3.txt"), "w", encoding="utf-8") as f:
-                f.write(m2 + "+m3")
+            write_atomic(os.path.join(os.getcwd(), "manual3.txt"), m2 + "+m3")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Manual step 3 done on alt"}})
             update(sid, {"sessionUpdate": "usage_update", "used": 1100, "size": 20000})
             send({"id": mid, "result": {
@@ -140,58 +148,46 @@ for raw in sys.stdin:
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "near quota hit"}})
             send({"id": mid, "error": {"code": -32000, "message": "API Error: 429 · upstream account quota exhausted; try again in 5m"}})
         elif "HUB:QUOTA_FAR" in text and adapter_kind != "alt-harness":
-            with open(os.path.join(os.getcwd(), "quota1.txt"), "w", encoding="utf-8") as f:
-                f.write("q1")
+            write_atomic(os.path.join(os.getcwd(), "quota1.txt"), "q1")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "quota1 done before 429"}})
             send({"id": mid, "error": {"code": -32000, "message": "API Error: 429 · upstream account quota exhausted; try again in 3h"}})
         elif "HUB:QUOTA_FAR" in text and adapter_kind == "alt-harness":
-            with open(os.path.join(ctrl_dir, "quota.prompt"), "w", encoding="utf-8") as f:
-                f.write(text)
-            with open(os.path.join(ctrl_dir, "quota.meta"), "w", encoding="utf-8") as f:
-                f.write(json.dumps({"adapter": adapter_kind, "model": active_model, "cwd": os.getcwd()}))
+            write_atomic(os.path.join(ctrl_dir, "quota.prompt"), text)
+            write_atomic(os.path.join(ctrl_dir, "quota.meta"), json.dumps({"adapter": adapter_kind, "model": active_model, "cwd": os.getcwd()}))
             q1 = open(os.path.join(os.getcwd(), "quota1.txt"), "r", encoding="utf-8").read()
-            with open(os.path.join(os.getcwd(), "quota2.txt"), "w", encoding="utf-8") as f:
-                f.write(q1 + "+q2")
+            write_atomic(os.path.join(os.getcwd(), "quota2.txt"), q1 + "+q2")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "quota fallback completed"}})
             send({"id": mid, "result": {
                 "stopReason": "end_turn",
                 "usage": {"inputTokens": 200, "outputTokens": 40, "cachedReadTokens": 20, "cachedWriteTokens": 0, "totalTokens": 260},
             }})
         elif ("HUB:PROV_SWITCH" in text or session_scenario == "HUB:PROV_SWITCH") and adapter_kind != "alt-harness":
-            with open(os.path.join(os.getcwd(), "prov1.txt"), "w", encoding="utf-8") as f:
-                f.write("p1")
+            write_atomic(os.path.join(os.getcwd(), "prov1.txt"), "p1")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "prov primary failed"}})
             send({"id": mid, "error": {"code": -32000, "message": "upstream provider error: gateway rejected request"}})
         elif ("HUB:PROV_SWITCH" in text or session_scenario == "HUB:PROV_SWITCH") and adapter_kind == "alt-harness":
             prov_prompt = os.path.join(ctrl_dir, "prov.prompt")
             if not os.path.exists(prov_prompt):
-                with open(prov_prompt, "w", encoding="utf-8") as f:
-                    f.write(text)
-            with open(os.path.join(ctrl_dir, "prov.meta"), "w", encoding="utf-8") as f:
-                f.write(json.dumps({"adapter": adapter_kind, "model": active_model, "cwd": os.getcwd()}))
+                write_atomic(prov_prompt, text)
+            write_atomic(os.path.join(ctrl_dir, "prov.meta"), json.dumps({"adapter": adapter_kind, "model": active_model, "cwd": os.getcwd()}))
             p1 = open(os.path.join(os.getcwd(), "prov1.txt"), "r", encoding="utf-8").read()
-            with open(os.path.join(os.getcwd(), "prov2.txt"), "w", encoding="utf-8") as f:
-                f.write(p1 + "+p2")
+            write_atomic(os.path.join(os.getcwd(), "prov2.txt"), p1 + "+p2")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "prov fallback completed"}})
             send({"id": mid, "result": {
                 "stopReason": "end_turn",
                 "usage": {"inputTokens": 180, "outputTokens": 35, "cachedReadTokens": 10, "cachedWriteTokens": 0, "totalTokens": 225},
             }})
         elif ("HUB:ALL_DOWN" in text or session_scenario == "HUB:ALL_DOWN") and not session_is_peer:
-            with open(os.path.join(os.getcwd(), "all1.txt"), "w", encoding="utf-8") as f:
-                f.write("a1")
+            write_atomic(os.path.join(os.getcwd(), "all1.txt"), "a1")
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"all_down fail on {adapter_kind}"}})
             send({"id": mid, "error": {"code": -32000, "message": f"upstream provider failure on {adapter_kind}"}})
         elif ("HUB:ALL_DOWN" in text or session_scenario == "HUB:ALL_DOWN") and session_is_peer:
             peer_prompt = os.path.join(ctrl_dir, "peer.prompt")
             if not os.path.exists(peer_prompt):
-                with open(peer_prompt, "w", encoding="utf-8") as f:
-                    f.write(text)
+                write_atomic(peer_prompt, text)
             a1 = open(os.path.join(os.getcwd(), "all1.txt"), "r", encoding="utf-8").read()
-            with open(os.path.join(os.getcwd(), "all2.txt"), "w", encoding="utf-8") as f:
-                f.write(a1 + "+peer")
-            with open(os.path.join(ctrl_dir, "peer.cwd"), "w", encoding="utf-8") as f:
-                f.write(os.getcwd())
+            write_atomic(os.path.join(os.getcwd(), "all2.txt"), a1 + "+peer")
+            write_atomic(os.path.join(ctrl_dir, "peer.cwd"), os.getcwd())
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "peer bot finished"}})
             send({"id": mid, "result": {
                 "stopReason": "end_turn",
@@ -364,13 +360,37 @@ impl HubEnv {
     }
 
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        self.call_as(&self.cookie, None, None, method, path, body)
+            .await
+    }
+
+    async fn call_as(
+        &self,
+        cookie: &str,
+        ws: Option<&str>,
+        lang: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
         let peer = SocketAddr::from(([127, 0, 0, 1], 18791));
+        let mut cookie_hdr = cookie.to_string();
+        if let Some(ws) = ws {
+            cookie_hdr.push_str(&format!("; steve_ws={ws}"));
+        }
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
             .header("host", "127.0.0.1:18791")
-            .header("cookie", &self.cookie)
+            .header("cookie", cookie_hdr)
+            .header("origin", "http://127.0.0.1:18791")
             .extension(ConnectInfo(peer));
+        if let Some(ws) = ws {
+            builder = builder.header("x-steve-ws", ws);
+        }
+        if let Some(lang) = lang {
+            builder = builder.header("accept-language", lang);
+        }
         let req_body = if let Some(b) = body {
             builder = builder.header("content-type", "application/json");
             Body::from(serde_json::to_vec(&b).expect("json body"))
@@ -472,7 +492,7 @@ async fn manual_handoff_same_and_cross_harness_preserves_work_and_blocks_invalid
 
     eventually("session #1 completed", || async {
         fixtures::acp_turns(&e.db, &s1)
-            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .map(|t| t.len() == 1 && t[0].ended())
             .unwrap_or(false)
     })
     .await;
@@ -517,7 +537,7 @@ async fn manual_handoff_same_and_cross_harness_preserves_work_and_blocks_invalid
     let s2 = hv2["session"].as_str().expect("s2 id").to_string();
     eventually("session #2 completed", || async {
         fixtures::acp_turns(&e.db, &s2)
-            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .map(|t| t.len() == 1 && t[0].ended())
             .unwrap_or(false)
     })
     .await;
@@ -553,7 +573,7 @@ async fn manual_handoff_same_and_cross_harness_preserves_work_and_blocks_invalid
 
     eventually("session #3 completed", || async {
         fixtures::acp_turns(&e.db, &s3)
-            .map(|t| t.len() == 1 && t[0].0.is_some())
+            .map(|t| t.len() == 1 && t[0].ended())
             .unwrap_or(false)
     })
     .await;
@@ -710,7 +730,7 @@ async fn quota_exhausted_waits_when_near_and_auto_handoffs_fallback_when_far() {
                 return false;
             }
             fixtures::acp_turns(&e.db, &sessions[1].id)
-                .map(|t| !t.is_empty() && t[0].0.is_some())
+                .map(|t| !t.is_empty() && t[0].ended())
                 .unwrap_or(false)
         },
     )
@@ -812,7 +832,7 @@ async fn provider_error_switches_fallback_surface_and_escalates_card_when_all_un
                 return false;
             }
             fixtures::acp_turns(&e.db, &sessions[1].id)
-                .map(|t| !t.is_empty() && t[0].0.is_some())
+                .map(|t| !t.is_empty() && t[0].ended())
                 .unwrap_or(false)
         },
     )
@@ -944,7 +964,7 @@ async fn provider_error_switches_fallback_surface_and_escalates_card_when_all_un
                 .iter()
                 .find(|s| s.bot_id.as_deref() == Some(peer.as_str()))
                 .and_then(|s| fixtures::acp_turns(&e.db, &s.id).ok())
-                .is_some_and(|t| !t.is_empty() && t[0].0.is_some())
+                .is_some_and(|t| !t.is_empty() && t[0].ended())
         },
     )
     .await;
@@ -978,4 +998,238 @@ async fn provider_error_switches_fallback_surface_and_escalates_card_when_all_un
         .expect("peer view");
     assert_eq!(peer_view["placement"]["bot"], peer);
     assert_eq!(peer_view["placement"]["reason"], "handoff_owner_request");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handoff_main_bot_default_requires_instance_admin() {
+    let e = HubEnv::start(&[]).await;
+    e.refresh_local_capabilities().await;
+
+    // Put main bot steve on primary-harness so fake ACP serves its turns cleanly.
+    let (ps, pv) = e
+        .call(
+            "PATCH",
+            "/api/bots/steve",
+            Some(json!({ "harness": "primary-harness", "model": Value::Null, "perm_mode": "ask" })),
+        )
+        .await;
+    assert_eq!(ps, 200, "configure steve harness: {pv}");
+
+    let member_token = "tok_member_handoff_default";
+    steve_store::testkit::hub::api::seed_member_session(
+        &e.store,
+        "sub_member_handoff",
+        "MemberHandoff",
+        &["default"],
+        member_token,
+    )
+    .unwrap();
+    let member_cookie = format!("steve_session={member_token}");
+
+    let ws_owner_token = "tok_ws_owner_handoff_default";
+    steve_store::testkit::hub::api::seed_principal_session(
+        &e.store,
+        "usr_ws_owner_handoff",
+        "sub_ws_owner_handoff",
+        "WsOwnerHandoff",
+        "member",
+        "default",
+        "owner",
+        ws_owner_token,
+    )
+    .unwrap();
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}");
+
+    let (steve_iid, steve_s1) = e
+        .create_item("steve", "Main bot handoff guard", "HUB:HANDOFF_MAIN")
+        .await;
+    eventually("steve session #1 settled", || async {
+        fixtures::acp_turns(&e.db, &steve_s1)
+            .map(|t| t.len() == 1 && t[0].ended())
+            .unwrap_or(false)
+    })
+    .await;
+
+    let other_bot = e.create_bot("OtherHandoffBot", "primary-harness").await;
+    let (other_iid, other_s1) = e
+        .create_item(&other_bot, "Other bot handoff", "HUB:HANDOFF_OTHER")
+        .await;
+    eventually("other session #1 settled", || async {
+        fixtures::acp_turns(&e.db, &other_s1)
+            .map(|t| t.len() == 1 && t[0].ended())
+            .unwrap_or(false)
+    })
+    .await;
+
+    let before_steve = e.store.bots().get("steve").unwrap().unwrap();
+
+    // 1. Regular member on /api/items/{id}/handoff (zh-CN default) -> 403 before ending session.
+    let (s, body) = e
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            None,
+            "POST",
+            &format!("/api/items/{steve_iid}/handoff"),
+            Some(json!({
+                "harness": "alt-harness",
+                "model": "alt-model-2",
+                "make_bot_default": true
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s, body["error"].as_str()),
+        (403, Some("仅实例管理员可以修改主 Bot 的模型设置")),
+        "member item handoff with make_bot_default must return 403: {body}"
+    );
+    assert_eq!(e.store.sessions().of_item(&steve_iid).unwrap().len(), 1);
+    assert_ne!(
+        e.store.sessions().get(&steve_s1).unwrap().unwrap().status,
+        "ended"
+    );
+
+    // 2. Workspace-only owner on /api/sessions/{id}/handoff (en) -> 403 before ending session.
+    let (s, en_body) = e
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            Some("en"),
+            "POST",
+            &format!("/api/sessions/{steve_s1}/handoff"),
+            Some(json!({
+                "harness": "alt-harness",
+                "model": "alt-model-2",
+                "make_bot_default": true
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s, en_body["error"].as_str()),
+        (
+            403,
+            Some("Only the instance admin can change the main Bot's model settings")
+        ),
+        "ws owner session handoff with make_bot_default must return en 403: {en_body}"
+    );
+    assert_eq!(e.store.sessions().of_item(&steve_iid).unwrap().len(), 1);
+
+    // 3. Non-admin switching a non-main item onto steve with make_bot_default: true -> 403.
+    let (s, switch_body) = e
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            None,
+            "POST",
+            &format!("/api/items/{other_iid}/handoff"),
+            Some(json!({
+                "bot": "steve",
+                "harness": "alt-harness",
+                "model": "alt-model-2",
+                "make_bot_default": true
+            })),
+        )
+        .await;
+    assert_eq!(
+        (s, switch_body["error"].as_str()),
+        (403, Some("仅实例管理员可以修改主 Bot 的模型设置")),
+        "non-admin switching to steve with make_bot_default must return 403: {switch_body}"
+    );
+    assert_eq!(e.store.sessions().of_item(&other_iid).unwrap().len(), 1);
+
+    let after_refused = e.store.bots().get("steve").unwrap().unwrap();
+    assert_eq!(after_refused.harness, before_steve.harness);
+    assert_eq!(after_refused.model, before_steve.model);
+
+    // 4. Non-admin handing off steve with make_bot_default: true on unchanged defaults succeeds (no default change).
+    let (s, same_v) = e
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            None,
+            "POST",
+            &format!("/api/items/{steve_iid}/handoff"),
+            Some(json!({ "make_bot_default": true })),
+        )
+        .await;
+    assert_eq!(s, 200, "same-surface handoff on steve failed: {same_v}");
+    assert!(same_v.get("bot_default_updated").is_none());
+    let steve_s2 = same_v["session"].as_str().unwrap().to_string();
+    eventually("steve session #2 settled", || async {
+        fixtures::acp_turns(&e.db, &steve_s2)
+            .map(|t| t.len() == 1 && t[0].ended())
+            .unwrap_or(false)
+    })
+    .await;
+
+    // 5. Non-admin handing off steve with make_bot_default: false succeeds without mutating steve.
+    let (s, one_off_v) = e
+        .call_as(
+            &ws_owner_cookie,
+            Some("default"),
+            None,
+            "POST",
+            &format!("/api/items/{steve_iid}/handoff"),
+            Some(json!({
+                "harness": "alt-harness",
+                "model": "alt-model-2",
+                "make_bot_default": false
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "one-off handoff on steve failed: {one_off_v}");
+    assert!(one_off_v.get("bot_default_updated").is_none());
+    assert_eq!(
+        e.store.bots().get("steve").unwrap().unwrap().harness,
+        "primary-harness"
+    );
+    let steve_s3 = one_off_v["session"].as_str().unwrap().to_string();
+    eventually("steve session #3 settled", || async {
+        fixtures::acp_turns(&e.db, &steve_s3)
+            .map(|t| t.len() == 1 && t[0].ended())
+            .unwrap_or(false)
+    })
+    .await;
+
+    // 6. Non-admin updating non-main bot's default via handoff succeeds.
+    let (s, other_v) = e
+        .call_as(
+            &member_cookie,
+            Some("default"),
+            None,
+            "POST",
+            &format!("/api/items/{other_iid}/handoff"),
+            Some(json!({
+                "harness": "alt-harness",
+                "model": "alt-model-2",
+                "make_bot_default": true
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "non-main bot handoff default failed: {other_v}");
+    assert_eq!(other_v["bot_default_updated"]["bot"], other_bot);
+    let updated_other = e.store.bots().get(&other_bot).unwrap().unwrap();
+    assert_eq!(updated_other.harness, "alt-harness");
+    assert_eq!(updated_other.model.as_deref(), Some("alt-model-2"));
+
+    // 7. Instance admin updating steve's default via session handoff succeeds.
+    let (s, admin_v) = e
+        .call_as(
+            &e.cookie,
+            Some("default"),
+            None,
+            "POST",
+            &format!("/api/sessions/{steve_s3}/handoff"),
+            Some(json!({
+                "harness": "alt-harness",
+                "model": "alt-model-2",
+                "make_bot_default": true
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "admin handoff default on steve failed: {admin_v}");
+    assert_eq!(admin_v["bot_default_updated"]["bot"], "steve");
+    let updated_steve = e.store.bots().get("steve").unwrap().unwrap();
+    assert_eq!(updated_steve.harness, "alt-harness");
+    assert_eq!(updated_steve.model.as_deref(), Some("alt-model-2"));
 }

@@ -11,13 +11,15 @@ import { Clamp } from "@/auto/common"
 import { Select } from "@/view-shared"
 import { tm, toast } from "@/store"
 import { useBusy } from "@/accounts/load"
+import { fetchSharedPersonas } from "@/data/personas"
+import { matchesConfigSpaceEvent } from "@/channels/space-events"
 import { useHubQuery } from "@/data/use-hub-query"
 import { accountsApi, CONN_STATUS } from "@/api/accounts"
 import { channelsApi, type ChannelAccount, type Rule, type Space, type Trigger } from "@/api/channels"
 import { GroupedSpaces } from "@/channels/space-groups"
 import { Rules, ruleOk } from "@/channels/rules"
 import { ActorAvatar } from "@/components/actor-avatar"
-import { PermissionList, SelfButtons } from "@/integrations/feishu"
+import { PermissionList } from "@/integrations/feishu"
 import { integrationsApi, type IAdapter } from "@/api/integrations"
 import { receiveNote, selfSidesFor } from "@/integrations/sides"
 import { SEND_DELAY_OPTIONS_S } from "@/channels/trigger-model"
@@ -29,8 +31,8 @@ export { ScopePicker }
 export function AccountView({ id }: { id: string }) {
   const t = useT()
   const L = useHubQuery(["channels", "account", id], async () => {
-    const a = await channelsApi.account(id)
-    const [personas, ig] = await Promise.all([channelsApi.personas(), integrationsApi.all()])
+    const ig = await integrationsApi.all()
+    const [a, personas] = await Promise.all([channelsApi.account(id, ig), fetchSharedPersonas()])
     /* “你本人” through this bot: a side acting as you that pairs with this bot's adapter, and its connections */
     const adapters: IAdapter[] = ig.providers.flatMap((p) => p.adapters)
     const sides = a && a.mode === "bot" ? selfSidesFor(adapters, a.connection.adapter) : []
@@ -38,7 +40,7 @@ export function AccountView({ id }: { id: string }) {
     const self = all.filter((c) => sides.some((x) => x.id === c.adapter))
     const side = (sides[0] as IAdapter | undefined) ?? null
     return { a, personas, self, side }
-  }, { events: ["connection", "account", "space", "persona", "channel"] })
+  }, { events: ["connection", "account_config", "space", "space_cleanup", "persona", "channel"], filter: matchesConfigSpaceEvent })
   const [busy, act] = useBusy(), [rules, setRules] = useState<Rule[] | null>(null)
   const back: [string, string] = ["#/channels", t("channels:list.title")]
   if (L.loading) return <Page title={t("channels:account.title")} back={back}><div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div></Page>
@@ -56,10 +58,10 @@ export function AccountView({ id }: { id: string }) {
     <Page title={a.name} back={back} max={700}
       sub={<Meta><span>{a.provider.name}</span><span>{t(me ? "channels:word.you" : "channels:word.bot")}</span>{!bad && <span className="inline-flex items-center gap-1" data-conn-state><StatusDot s={dot} />{[st, recv].filter(Boolean).join(t("channels:account.sep"))}</span>}</Meta>}
       actions={<div className="flex items-center gap-1"><Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={test} data-conn-test aria-label={t("channels:account.test")}><RefreshCwIcon /><span className="max-sm:hidden">{t("channels:account.test")}</span></Button>
-        <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => go("#/accounts/" + a.account.id)} data-open-account>{t("channels:account.accountAuth")}</Button></div>}>
+        <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => go(me ? `#/settings/myconn/connections/${encodeURIComponent(c.id)}` : `#/settings/connections/connections/${encodeURIComponent(c.id)}`)} data-open-account>{t("channels:account.accountAuth")}</Button></div>}>
       <div className="flex flex-col gap-8" data-channel-account={c.id}>
         {bad && <Notice tone={c.status === "reauth" ? "attention" : "destructive"} data-conn-state
-          action={(c.status === "reauth" || c.status === "error") && <Button size="sm" variant="outline" onClick={() => go(`#/accounts/${a.account.id}/reauth`)}>{t("channels:account.reauth")}</Button>}>
+          action={(c.status === "reauth" || c.status === "error") && <Button size="sm" variant="outline" onClick={() => go(`#/settings/connections/accounts/${a.account.id}/reauth`)}>{t("channels:account.reauth")}</Button>}>
           <div className="font-medium">{t("channels:account.badTitle", { status: st })}</div>
           <div className="type-footnote text-muted-foreground">{[c.health.last_error ? <Clamp key="e" text={c.health.last_error} lines={2} /> : null, c.health.last_ok ? t("channels:account.lastOk", { time: tm(c.health.last_ok) }) : ""].filter(Boolean).map((x, n) => <div key={n}>{x}</div>)}</div>
         </Notice>}
@@ -83,10 +85,8 @@ export function AccountView({ id }: { id: string }) {
         </section>
         {me && <TriggerSection a={a} onSave={(x) => patch({ trigger: x }, t("channels:account.triggerSaved"))} busy={busy} />}
         {side && <section><SectionLabel>{t("channels:word.you")}</SectionLabel>
-          {self.length ? <Group>{self.map((s) => <Row key={s.id} icon={<ActorAvatar actorId="me" size={28} />} title={t("channels:account.selfAuthorized")} sub={t("channels:account.selfAuthorizedSub", { status: CONN_STATUS[s.status]?.[0] ?? s.status })} onClick={() => go("#/channels/acc/" + s.id)}><ChevronRightIcon className="size-4 text-tertiary" /></Row>)}</Group>
-            : <div className="flex flex-col gap-3 rounded-xl bg-card p-5 shadow-[var(--lift)]" data-self-auth>
-              <div className="type-callout text-muted-foreground">{t("channels:account.selfAuthHint")}</div>
-              <div className="flex flex-wrap justify-end gap-2"><SelfButtons app={c.id} side={side} /></div></div>}</section>}
+          {self.length ? <Group>{self.map((s) => <Row key={s.id} icon={<ActorAvatar actorId="me" size={28} />} title={t("channels:account.selfAuthorized")} sub={t("channels:account.selfAuthorizedSub", { status: CONN_STATUS[s.status]?.[0] ?? s.status })} onClick={() => go(`#/settings/myconn/connections/${encodeURIComponent(s.id)}`)} data-channel-self-link><span className="type-footnote text-muted-foreground">{t("manage:settings.goSettings")}</span><ChevronRightIcon className="size-4 text-tertiary" /></Row>)}</Group>
+            : <Group><Row icon={<ActorAvatar actorId="me" size={28} />} title={t("manage:settings.catMyConn")} sub={t("channels:account.selfAuthHint")} onClick={() => go("#/settings/myconn")} data-self-auth data-channel-self-link><span className="type-footnote text-muted-foreground">{t("manage:settings.goSettings")}</span><ChevronRightIcon className="size-4 text-tertiary" /></Row></Group>}</section>}
         {!me && <section><SectionLabel>{t("channels:account.permissions")}</SectionLabel>{a.permissions ? <PermissionList checks={a.permissions} /> : <Blank data-permissions="none">{t("channels:account.permissionsNone")}</Blank>}</section>}
       </div>
     </Page>

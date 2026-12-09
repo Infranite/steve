@@ -40,7 +40,7 @@ export type Summary = {
   spend: { est: number; reported: number; unpriced_tokens: number; unpriced: Record<string, number>; saved_by_cache: number; by_source: Record<string, number>; gateway_by_purpose: Record<string, number>; priced_by: Partial<Record<PriceSource, number>>; catalog: SyncState }
   throughput: { created: number; created_by_source: Record<string, number>; done: number; dropped: number; drop_rate: number | null; wip: number; delivered: number; delivered_auto: number; delivered_manual: number; net: number }
   time: { lead: P; cycle: P; first_deliver: P; wait: P; agent: P; other: P; releases: number; released: number; release_success_rate: number | null; not_released: number; accept_to_release: P }
-  quality: { first_pass: number | null; first_pass_n: number; reworks: number; reworks_per_done: number | null; fails: Record<string, number>; stalled_then_done: number | null; rollbacks: number; release_unknown: number; turn_error_rate: number | null; reopened: number }
+  quality: { first_pass: number | null; first_pass_n: number; reworks: number; reworks_per_done: number | null; fails: Record<string, number>; fails_per_done: number | null; stalled_then_done: number | null; rollbacks: number; release_unknown: number; turn_error_rate: number | null; reopened: number }
   human: { decisions: number; by_kind: Record<string, number>; response: P; response_by_kind: Record<string, P>; expired: number; approval: { sessions: number; turns: number; by_mode?: Record<string, { sessions: number; turns: number }>; permissions: number; permissions_by_resolver: Record<string, Record<string, number>>; questions: number }; messages: number; per_done: number | null }
   agents: { turns: number; turn_ms: P; tools: number; tool_error_rate: number | null; tool_kinds: Record<string, number>; retries: number; retry_success: number | null; gateway_fallbacks: number; gateway_failed: number; permissions: number; interrupted: number; cancelled: number; tokens_per_turn: number | null; tools_per_turn: number | null }
   per_item: { tokens: P; est_p50: number | null; est_avg: number | null; est_top: [string, number][] }
@@ -87,11 +87,19 @@ export type PriceSource = "table" | "models_dev"
 export type SyncState = { synced: number | null; tried: number | null; error: string | null; models: number }
 /** a model's price today: `match` is the table row, or `provider/model` of the catalog; `since` 0 = first sync */
 export type Quote = Price & { source: PriceSource; via: string | null; since: number }
+export type StatsTimezone = {
+  explicit: string | null
+  effective: string
+  hub: string
+  source: "workspace" | "hub"
+  can_edit?: boolean
+  rebuilding?: boolean
+}
 export type Prices = {
   prices: Price[]; custom: boolean; defaults: Price[]; unpriced: { model: string; tokens: number }[]
   models: { model: string; tokens: number; match: string | null; via: string | null; price?: Quote | null }[]
   catalog?: SyncState & { source: string; url: string; enabled: boolean }
-  tz: string | null; hub_tz: string | null; tz_follows_me?: boolean
+  tz: string | null; tz_explicit?: string | null; tz_source?: "workspace" | "hub"; hub_tz: string | null; can_edit_tz?: boolean
 }
 
 const f = (x: Filter) => qs({ range: x.range, from: x.range === "custom" ? x.from : undefined, to: x.range === "custom" ? x.to : undefined, project: x.project, bot: x.bot, model: x.model, source: x.source, node: x.node, hour: x.hour })
@@ -133,5 +141,7 @@ export const stats = {
   prices: () => req<Prices>("GET", "/stats/prices"),
   setPrices: (prices: Price[] | null) => req<{ ok: true; prices: Price[] }>("PUT", "/stats/prices", { prices }),
   syncPrices: () => req<{ ok: true; models?: number; changed?: number; unchanged?: boolean }>("POST", "/stats/prices/sync", {}),
+  timezone: () => req<StatsTimezone>("GET", "/stats/timezone"),
+  setTimezone: (timezone: string | null) => req<StatsTimezone>("PUT", "/stats/timezone", { timezone }),
   rebuild: () => req<{ ok: true }>("POST", "/stats/rebuild", {}),
 }

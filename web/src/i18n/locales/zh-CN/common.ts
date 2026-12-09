@@ -41,8 +41,7 @@ export default {
     none: "无",
   },
   settings: {
-    language: "语言",
-    languageSub: "只影响这台设备",
+    language: "界面语言",
   },
   /* the name of each language, always in that language */
   lang: {
@@ -105,6 +104,7 @@ export default {
     hover: "{{name}} · {{kind}}",
     disambiguated: "{{name}}（{{extra}}）",
     delegatedApproval: "替我审批",
+    preauthorizedApproval: "预授权",
   },
   imageViewer: {
     zoomIn: "放大",

@@ -118,6 +118,30 @@ pub fn strip_decision_view_fences(d: &mut DecisionView) {
     if d.subject_type != "chan_message" && !d.draft.is_empty() {
         d.draft = steve_core::strip_untrusted_fences(&d.draft);
     }
+    strip_decision_card_fences(&mut d.card, d.subject_type != "chan_message");
+}
+
+fn strip_decision_card_fences(card: &mut steve_types::DecisionCard, strip_body: bool) {
+    card.title = steve_core::strip_untrusted_fences(&card.title);
+    card.impact = steve_core::strip_untrusted_fences(&card.impact);
+    if strip_body && !card.body.is_empty() {
+        card.body = steve_core::strip_untrusted_fences(&card.body);
+    }
+    for opt in &mut card.options {
+        opt.id = steve_core::strip_untrusted_fences(&opt.id);
+        opt.label = steve_core::strip_untrusted_fences(&opt.label);
+        opt.effect = steve_core::strip_untrusted_fences(&opt.effect);
+    }
+    for term in &mut card.terms {
+        term.term = steve_core::strip_untrusted_fences(&term.term);
+        term.plain = steve_core::strip_untrusted_fences(&term.plain);
+    }
+    for src in &mut card.sources {
+        src.label = steve_core::strip_untrusted_fences(&src.label);
+        if let Some(href) = &mut src.href {
+            *href = steve_core::strip_untrusted_fences(href);
+        }
+    }
 }
 
 /// Strips model-only untrusted-content fences from a raw `Decision` JSON object returned by
@@ -141,6 +165,14 @@ pub fn strip_decision_obj_fences(o: &mut Obj) {
     {
         *draft = steve_core::strip_untrusted_fences(draft);
     }
+    if let Some(card_val) = o.get_mut("card")
+        && let Ok(mut card) = serde_json::from_value::<steve_types::DecisionCard>(card_val.clone())
+    {
+        strip_decision_card_fences(&mut card, !is_chan_message);
+        if let Ok(encoded) = serde_json::to_value(card) {
+            *card_val = encoded;
+        }
+    }
 }
 
 /// Strips model-only untrusted-content fences from human-facing `goalsList` entries in item
@@ -149,8 +181,11 @@ pub fn strip_decision_obj_fences(o: &mut Obj) {
 /// editing never escalates untrusted external content into trusted user instructions. Leaves
 /// stored prompt-fenced goals in SQLite untouched for agents, and leaves non-inline sources
 /// (`chat`, `manual`, `mail`, etc.) verbatim.
-pub fn sanitize_item_text_for_display(text: &mut Obj, source_kind: Option<&str>) {
-    if !source_kind.is_some_and(steve_core::supports_inline_untrusted_fences) {
+pub fn sanitize_item_text_for_display(
+    text: &mut Obj,
+    source_kind: Option<steve_types::ItemSourceKind>,
+) {
+    if !source_kind.is_some_and(steve_types::ItemSourceKind::supports_inline_untrusted_fences) {
         return;
     }
     if let Some(Value::Array(goals)) = text.get_mut("goalsList") {
@@ -419,6 +454,7 @@ mod tests {
             options: vec!["yes".into(), "no".into()],
             status: DecisionStatus::Open,
             result: None,
+            release_status: None,
             requested_by: "steve".into(),
             resolved_by: None,
             created: Millis(1),
@@ -429,11 +465,50 @@ mod tests {
             folded: None,
             revision: 1,
             wait: None,
+            card: steve_types::DecisionCard {
+                title: quote_untrusted("先给你方案"),
+                impact: quote_untrusted("影响"),
+                body: fenced.clone(),
+                sources: vec![steve_types::CardSource {
+                    kind: steve_types::CardSourceKind::PullRequest,
+                    label: quote_untrusted("PR #7"),
+                    href: Some(quote_untrusted("https://example.com/pr/7")),
+                }],
+                options: vec![steve_types::CardOption {
+                    id: quote_untrusted("yes"),
+                    label: quote_untrusted("批准执行"),
+                    effect: quote_untrusted("立即执行方案"),
+                    recommended: true,
+                }],
+                terms: vec![steve_types::CardTerm {
+                    term: quote_untrusted("worktree"),
+                    plain: quote_untrusted("独立工作副本"),
+                }],
+                allow_free_text: false,
+                fallback_used: false,
+            },
+            owner_user: None,
         };
         strip_decision_view_fences(&mut view);
         assert_eq!(view.draft, "处理：{\"repo\":\"acme/widget\"}");
         assert!(!view.draft.contains(UNTRUSTED_OPEN));
         assert!(!view.draft.contains(UNTRUSTED_CLOSE));
+        assert_eq!(view.card.title, "先给你方案");
+        assert_eq!(view.card.impact, "影响");
+        assert_eq!(view.card.body, "处理：{\"repo\":\"acme/widget\"}");
+        assert_eq!(view.card.options[0].id, "yes");
+        assert_eq!(view.card.options[0].label, "批准执行");
+        assert_eq!(view.card.options[0].effect, "立即执行方案");
+        assert_eq!(view.card.terms[0].term, "worktree");
+        assert_eq!(view.card.terms[0].plain, "独立工作副本");
+        assert_eq!(view.card.sources[0].label, "PR #7");
+        assert_eq!(
+            view.card.sources[0].href.as_deref(),
+            Some("https://example.com/pr/7")
+        );
+        let card_json = serde_json::to_string(&view.card).unwrap();
+        assert!(!card_json.contains(UNTRUSTED_OPEN), "{card_json}");
+        assert!(!card_json.contains(UNTRUSTED_CLOSE), "{card_json}");
         assert_eq!(
             view.question,
             Said::Raw {
@@ -493,7 +568,7 @@ mod tests {
                 {"version": 2, "text": "纯用户目标", "created": 2}
             ]),
         );
-        sanitize_item_text_for_display(&mut item_text, Some("sig"));
+        sanitize_item_text_for_display(&mut item_text, Some(steve_types::ItemSourceKind::Sig));
         assert_eq!(
             item_text["goalsList"][0]["text"],
             json!("处理：{\"repo\":\"acme/widget\"}")
@@ -509,7 +584,12 @@ mod tests {
 
         // Non-inline sources (`chat`, `manual`, `mail`) must keep text verbatim and never split out
         // `editable_text` even when the body contains literal fence markers.
-        for non_inline in [Some("chat"), Some("manual"), Some("mail"), None] {
+        for non_inline in [
+            Some(steve_types::ItemSourceKind::Chat),
+            Some(steve_types::ItemSourceKind::Manual),
+            Some(steve_types::ItemSourceKind::Mail),
+            None,
+        ] {
             let mut raw_item = Obj::new();
             raw_item.insert(
                 "goalsList".into(),

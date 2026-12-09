@@ -2,8 +2,31 @@
 use crate::{Result, Store};
 use rusqlite::params;
 
+/// Sets or clears the workspace statistics day-cut timezone (`settings['stats.timezone']`) in fixtures.
+pub fn set_timezone(store: &Store, ws: &str, zone: Option<&str>) -> Result<()> {
+    store.write_locked(|c| {
+        match zone.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(z) => {
+                let v = serde_json::Value::String(z.to_string()).to_string();
+                c.execute(
+                    "INSERT INTO settings (workspace_id, key, value, updated) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(workspace_id, key) DO UPDATE SET value = excluded.value, updated = excluded.updated",
+                    params![ws, crate::statistics::STATS_TIMEZONE_KEY, v, crate::now()],
+                )?;
+            }
+            None => {
+                c.execute(
+                    "DELETE FROM settings WHERE workspace_id = ?1 AND key = ?2",
+                    params![ws, crate::statistics::STATS_TIMEZONE_KEY],
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
 pub fn seed_active(s: &Store) -> Result<()> {
-    super::modules::set_owner_timezone(s, "default", Some("Asia/Shanghai"))
+    set_timezone(s, "default", Some("Asia/Shanghai"))
 }
 
 pub fn seed_events(s: &Store, m: impl Fn(i64) -> i64) -> Result<()> {
@@ -41,7 +64,7 @@ pub fn seed_events(s: &Store, m: impl Fn(i64) -> i64) -> Result<()> {
 pub type Card<'a> = (&'a str, Option<&'a str>, &'a str, i64, Option<i64>, bool);
 
 pub fn seed_time(s: &Store, cards: &[Card<'_>]) -> Result<()> {
-    super::modules::set_owner_timezone(s, "default", Some("Asia/Shanghai"))?;
+    set_timezone(s, "default", Some("Asia/Shanghai"))?;
     let mut sql = String::from(
         "INSERT INTO sessions (id, workspace_id, harness, cwd, status, created, updated) VALUES ('s1', 'default', 'claude-code', '/tmp', 'idle', 0, 0);
          INSERT INTO items(id, workspace_id, no, title, phase, created, updated) VALUES ('ST-1', 'default', 1, 't1', 'active', 0, 0);
@@ -69,7 +92,7 @@ pub fn seed_time(s: &Store, cards: &[Card<'_>]) -> Result<()> {
 }
 
 pub fn seed_delivery(s: &Store, m: impl Fn(i64) -> i64) -> Result<()> {
-    super::modules::set_owner_timezone(s, "default", Some("UTC"))?;
+    set_timezone(s, "default", Some("UTC"))?;
     let mut sql = String::from("PRAGMA foreign_keys = OFF;\n");
     for no in [1, 5] {
         sql.push_str(&format!(
@@ -117,7 +140,7 @@ pub fn seed_delivery(s: &Store, m: impl Fn(i64) -> i64) -> Result<()> {
 }
 
 pub fn seed_hourly(s: &Store, items: [(i64, i64, Option<i64>); 5]) -> Result<()> {
-    super::modules::set_owner_timezone(s, "default", Some("Asia/Shanghai"))?;
+    set_timezone(s, "default", Some("Asia/Shanghai"))?;
     let mut sql = String::from(
         "INSERT INTO sessions (id, workspace_id, bot_id, harness, cwd, status, created, updated) VALUES ('s1', 'default', 'dev', 'claude-code', '/tmp', 'idle', 0, 0);\n",
     );
@@ -215,7 +238,7 @@ INSERT INTO item_marks (workspace_id, item_id, ts, kind, from_v, to_v, actor, re
 "#;
 
 pub fn seed_fixture(s: &Store, m: impl Fn(i64) -> i64) -> Result<()> {
-    super::modules::set_owner_timezone(s, "default", Some("UTC"))?;
+    set_timezone(s, "default", Some("UTC"))?;
     let mut sql = String::new();
     let item = |sql: &mut String, no: i64, outcome: Option<&str>, created: i64, updated: i64| {
         let phase = if outcome.is_some() {
@@ -939,6 +962,44 @@ pub fn bind_session_node(
             "INSERT OR REPLACE INTO runtime_sessions(session_id, node_id, workspace_ref, node_session_id, config_revision, phase, updated)
              VALUES (?1, ?2, 'ws', ?1, '1', ?3, 1)",
             rusqlite::params![session_id, node_id, phase],
+        )?;
+        Ok(())
+    })
+}
+
+/// Inserts a single `item_marks` row for workspace [`crate::WS`] in statistics tests.
+pub fn seed_item_mark(
+    s: &Store,
+    item_id: &str,
+    ts: i64,
+    kind: &str,
+    from_v: Option<&str>,
+    to_v: Option<&str>,
+    actor: &str,
+) -> Result<()> {
+    s.write_locked(|c| {
+        c.execute(
+            "INSERT INTO item_marks (workspace_id, item_id, ts, kind, from_v, to_v, actor, ref, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, '{}')",
+            params![crate::WS, item_id, ts, kind, from_v, to_v, actor],
+        )?;
+        Ok(())
+    })
+}
+
+/// Inserts a resolved `accept`/`rework` decision row for [`crate::WS`] in statistics tests.
+pub fn seed_accept_rework(
+    s: &Store,
+    id: &str,
+    item_id: &str,
+    created: i64,
+    resolved: i64,
+) -> Result<()> {
+    s.write_locked(|c| {
+        c.execute(
+            "INSERT INTO decisions (id, workspace_id, kind, subject_type, subject_id, item_id, question, status, result, requested_by, created, resolved)
+             VALUES (?1, ?2, 'accept', 'item', ?3, ?3, 'ok', 'resolved', '{\"choice\":\"rework\"}', 'dev', ?4, ?5)",
+            params![id, crate::WS, item_id, created, resolved],
         )?;
         Ok(())
     })

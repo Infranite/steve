@@ -1089,6 +1089,8 @@ fn resolve_release_command_rejects_control_chars_in_script_branch_and_item_id() 
         archived: false,
         created: 1,
         updated: 1,
+        review_skill_id: None,
+        pre_merge_checks: Vec::new(),
     };
     for bad in ["a\nb", "a\rb", "a\0b", "a\x1bb"] {
         assert!(

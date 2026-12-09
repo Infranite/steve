@@ -32,10 +32,16 @@ const i18nStub = {
   t: (k) => I18N_MAP[k] ?? k,
 }
 
+const stdExports = {}
+runInNewContext(transpile("../src/data/steve-tool-display.ts"), {
+  exports: stdExports,
+})
+
 const tmExports = {}
 runInNewContext(transpile("../src/data/transcript-model.ts"), {
   exports: tmExports,
   require: (id) => {
+    if (id === "./steve-tool-display" || id === "./steve-tool-display.ts") return stdExports
     if (id === "../i18n") return i18nStub
     throw new Error(`unexpected transcript-model import: ${id}`)
   },
@@ -51,6 +57,7 @@ runInNewContext(transpile("../src/thread/live-activity.ts"), {
   exports: laExports,
   require: (id) => {
     if (id === "../data/transcript-model") return tmExports
+    if (id === "../data/steve-tool-display" || id === "../data/steve-tool-display.ts") return stdExports
     if (id === "../i18n") return i18nStub
     if (id === "../tool-icons") return { __esModule: true, steveToolIcon: () => "SteveIcon" }
     if (id === "./shell-summary") return ssExports
@@ -109,7 +116,7 @@ test("doingStep handles read, edit, search, fetch, steve, and mcp tools", () => 
   assert.deepEqual({ ...doingStep([editEv]) }, { text: "编辑 view.tsx", concrete: true, isCommand: false })
   assert.deepEqual({ ...doingStep([searchEv]) }, { text: "搜索 data-runbar", concrete: true, isCommand: false })
   assert.deepEqual({ ...doingStep([fetchEv]) }, { text: "网页搜索 https://example.com/docs", concrete: true, isCommand: false })
-  assert.deepEqual({ ...doingStep([steveEv]) }, { text: "steve_update 核对实时状态 多行说明", concrete: true, isCommand: false })
+  assert.deepEqual({ ...doingStep([steveEv]) }, { text: "update 核对实时状态 多行说明", concrete: true, isCommand: false })
   assert.deepEqual({ ...doingStep([mcpEv]) }, { text: "list_pulls Infranite/steve", concrete: true, isCommand: false })
 })
 

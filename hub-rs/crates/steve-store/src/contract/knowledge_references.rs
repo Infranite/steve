@@ -226,7 +226,7 @@ impl<C: Read> Members<'_, C> {
     }
 
     pub fn first(&mut self, ws: &str) -> Result<Option<String>> {
-        let owner = Expr::col("role").eq(Expr::Constant("owner".into()));
+        let owner = Expr::col("role").eq(Expr::Constant(crate::WORKSPACE_OWNER_ROLE.into()));
         self.raw().one(
             Query::select()
                 .column("user_id")
@@ -508,7 +508,7 @@ impl MessageEvidence<'_, crate::W<'_>> {
             item_id,
             meta,
             space,
-        );
+        )?;
         self.0.exec(&statement)?;
         self.0.emit(steve_types::DomainEvent::from(
             steve_types::WorkEvent::Message {

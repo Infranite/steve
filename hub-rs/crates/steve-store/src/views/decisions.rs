@@ -37,6 +37,7 @@ mod schema {
         WaitDeadline,
         WaitOnTimeout,
         ResolvedBy,
+        Card,
     }
 
     #[derive(Iden, Clone, Copy)]
@@ -69,16 +70,35 @@ fn is_decide_kind(d: &DecisionView) -> bool {
     }
     match d.subject_type.as_str() {
         // Permission approvals
-        "tool_call" | "secret_use" | "connection" => true,
+        "tool_call" | "secret_use" | "connection" | "plugin_install" => true,
         // Outbound approvals & channel handoff asks
         ABOUT_CHAT_MESSAGE => d.kind == "ask",
-        "mail_draft" | "gh_pr_open" | "gh_issue_open" | "gh_pr_merge" | "gh_comment"
-        | "gh_ci_rerun" | "release" => true,
+        "mail_draft"
+        | "gh_pr_open"
+        | "gh_issue_open"
+        | "gh_pr_merge"
+        | "gh_comment"
+        | steve_types::GH_CI_RERUN
+        | "release" => true,
         // Delivery acceptance, design gate, blocking item questions & effectful actions
-        "design_implementation" | "question" | "action" => true,
-        "item" => matches!(d.kind.as_str(), "accept" | "propose" | "ask" | "approve"),
-        // Bot creation / placement decisions
-        "no_executor" | "handoff_unavailable" | "agents_proposal" => true,
+        "design_implementation" | "question" | "action" | steve_types::UNPUSHED_COMMITS => true,
+        "item" => matches!(d.kind.as_str(), "accept" | "ask" | "approve" | "propose"),
+        steve_types::ITEM_PROPOSAL_SUBJECT_TYPE => {
+            d.kind == "propose"
+                && matches!(
+                    &d.question,
+                    Said::Key {
+                        template: DecisionPrompt::ItemProposal(p),
+                    } if p.tier_decide
+                )
+        }
+        // Bot creation / placement decisions & Project <-> Node binding gates
+        "no_executor"
+        | "handoff_unavailable"
+        | "agents_proposal"
+        | steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
+        | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT => true,
+        steve_types::GOAL_PROPOSAL_SUBJECT_TYPE => d.kind == "propose",
         // Failures & stalls
         "stall" | "turn_stall" | "session_start" | steve_types::HEALTH_ALERT => true,
         // High-risk flow approvals & run budget/recovery gates
@@ -97,13 +117,13 @@ fn tier(
 ) -> (DecisionTier, Option<FoldReason>) {
     let chat = d.subject_type == ABOUT_CHAT_MESSAGE;
     let draft = chat && d.kind == "approve";
-    if chat && (d.kind == "fail" || starred || recovery) {
-        (DecisionTier::Decide, None)
-    } else if matches!(
+    if matches!(
         d.status,
         DecisionStatus::Expired | DecisionStatus::Superseded
     ) {
         (DecisionTier::Folded, Some(FoldReason::Expired))
+    } else if chat && (d.kind == "fail" || starred || recovery) {
+        (DecisionTier::Decide, None)
     } else if replied {
         (DecisionTier::Folded, Some(FoldReason::Replied))
     } else if draft && unsendable {
@@ -196,6 +216,8 @@ fn select() -> SelectStatement {
     .column((D::Table, D::WaitDeadline))
     .column((D::Table, D::WaitOnTimeout))
     .column((D::Table, D::ResolvedBy))
+    .column((D::Table, D::Card))
+    .column((Alias::new("gp"), Alias::new("owner")))
     .from(D::Table)
     .join_as(
         JoinType::LeftJoin,
@@ -215,6 +237,13 @@ fn select() -> SelectStatement {
         Alias::new("connections"),
         Alias::new("c"),
         Expr::cust("c.id = s.connection_id"),
+    )
+    .join_as(
+        JoinType::LeftJoin,
+        Alias::new("goal_proposals"),
+        Alias::new("gp"),
+        Expr::cust("gp.id = decisions.subject_id AND gp.workspace_id = decisions.workspace_id")
+            .and(d(D::SubjectType).eq(steve_types::GOAL_PROPOSAL_SUBJECT_TYPE)),
     );
     decision_chat::join_source(&mut q);
     q
@@ -239,8 +268,10 @@ fn candidate(r: &Row<'_>) -> Result<Candidate> {
         .map(|undo| undo.0);
     let undo_until = crate::decision_repo::undo_until(status, resolved, undo.as_ref());
     let options: Option<Json<Vec<String>>> = r.get(9).ok();
+    let id: String = r.get(0)?;
     let (kind, subject_type): (String, String) = (r.get(2)?, r.get(3)?);
-    let parsed_result = (subject_type == ABOUT_CHAT_MESSAGE && kind == "approve")
+    let parsed_result = ((subject_type == ABOUT_CHAT_MESSAGE || subject_type == "release")
+        && kind == "approve")
         .then(|| {
             result
                 .as_deref()
@@ -255,23 +286,50 @@ fn candidate(r: &Row<'_>) -> Result<Candidate> {
         .as_ref()
         .and_then(|r| r.get("escalated").and_then(serde_json::Value::as_bool))
         == Some(true);
+    let release_status = (subject_type == "release" && kind == "approve")
+        .then(|| super::items::decode_release_status(&id, status.as_str(), parsed_result.as_ref()))
+        .flatten();
     let wait =
         crate::wait_repo::decode_contract(r.get(21)?, r.get(22)?, r.get(23)?, r.get(24)?).ok();
+    let subject_id: String = r.get(4)?;
+    let item_id_raw: Option<String> = r.get(5)?;
+    let session_id_raw: Option<String> = r.get(6)?;
+    let raw_question: String = r.get(7)?;
+    let draft: String = r.get(8)?;
+    let options_vec = options.map(|o| o.0).unwrap_or_default();
+    let template_opt = r.get::<Option<Json<DecisionPrompt>>>(20)?.map(|v| v.0);
+    let stored_card = r
+        .get::<Option<Json<steve_types::DecisionCard>>>(26)
+        .ok()
+        .flatten()
+        .map(|v| v.0);
+    let card = crate::card_fallback::card_for_view(
+        stored_card,
+        &kind,
+        &subject_type,
+        &subject_id,
+        item_id_raw.as_deref(),
+        session_id_raw.as_deref(),
+        &raw_question,
+        template_opt.as_ref(),
+        &draft,
+        &options_vec,
+    );
     let view = DecisionView {
-        id: r.get::<String>(0)?.into(),
+        id: id.into(),
         revision: r.get(19)?,
         ws: r.get::<String>(1)?.into(),
         kind,
         subject_type,
-        subject_id: r.get(4)?,
-        item_id: r.get::<Option<String>>(5)?.map(Into::into),
-        session_id: r.get::<Option<String>>(6)?.map(Into::into),
-        question: match r.get::<Option<Json<DecisionPrompt>>>(20)? {
-            Some(Json(template)) => Said::Key { template },
-            None => Said::Raw { text: r.get(7)? },
+        subject_id,
+        item_id: item_id_raw.map(Into::into),
+        session_id: session_id_raw.map(Into::into),
+        question: match template_opt {
+            Some(template) => Said::Key { template },
+            None => Said::Raw { text: raw_question },
         },
-        draft: r.get(8)?,
-        options: options.map(|o| o.0).unwrap_or_default(),
+        draft,
+        options: options_vec,
         result: result.and_then(|s| RawJson::from_str(&s).ok()),
         requested_by: r.get(12)?,
         resolved_by: r.get(25)?,
@@ -283,6 +341,9 @@ fn candidate(r: &Row<'_>) -> Result<Candidate> {
         tier: DecisionTier::Decide,
         folded: None,
         wait,
+        release_status,
+        card,
+        owner_user: r.get(27)?,
     };
     Ok(Candidate {
         view,
@@ -331,6 +392,18 @@ impl<C: Read> DecisionViews<'_, C> {
         self.read(
             select()
                 .and_where(d(D::Status).eq("open"))
+                .order_by((D::Table, D::Created), Order::Asc)
+                .order_by((D::Table, D::Id), Order::Asc),
+        )
+    }
+
+    /// Open decisions in `ws` created strictly after `since`, oldest first.
+    pub fn open_in_workspace_since(&mut self, ws: &str, since: i64) -> Result<Vec<DecisionView>> {
+        self.read(
+            select()
+                .and_where(d(D::WorkspaceId).eq(ws))
+                .and_where(d(D::Status).eq("open"))
+                .and_where(d(D::Created).gt(since))
                 .order_by((D::Table, D::Created), Order::Asc)
                 .order_by((D::Table, D::Id), Order::Asc),
         )
@@ -478,7 +551,48 @@ mod tests {
             tier: DecisionTier::Decide,
             folded: None,
             wait: None,
+            release_status: None,
+            card: crate::card_fallback::synthesize_card(
+                kind,
+                subject_type,
+                "sub_1",
+                None,
+                None,
+                "q",
+                None,
+                "",
+                &[],
+                false,
+            ),
+            owner_user: None,
         }
+    }
+
+    #[test]
+    fn goal_proposal_visibility_fails_closed_for_non_owners_and_orphans() {
+        let shared = sample("ask", "item");
+        assert!(!shared.is_member_scoped());
+        assert!(shared.is_visible_to(Some("u1")));
+        assert!(shared.is_visible_to(None));
+
+        let mut scoped_other = sample("ask", "item");
+        scoped_other.owner_user = Some("u1".into());
+        assert!(scoped_other.is_member_scoped());
+        assert!(scoped_other.is_visible_to(Some("u1")));
+        assert!(!scoped_other.is_visible_to(Some("u2")));
+        assert!(!scoped_other.is_visible_to(None));
+
+        let mut owned_gp = sample("propose", steve_types::GOAL_PROPOSAL_SUBJECT_TYPE);
+        owned_gp.owner_user = Some("u1".into());
+        assert!(owned_gp.is_member_scoped());
+        assert!(owned_gp.is_visible_to(Some("u1")));
+        assert!(!owned_gp.is_visible_to(Some("u2")));
+        assert!(!owned_gp.is_visible_to(None));
+
+        let orphan_gp = sample("propose", steve_types::GOAL_PROPOSAL_SUBJECT_TYPE);
+        assert!(orphan_gp.is_member_scoped());
+        assert!(!orphan_gp.is_visible_to(Some("u1")));
+        assert!(!orphan_gp.is_visible_to(None));
     }
 
     #[test]
@@ -487,21 +601,24 @@ mod tests {
             ("approve", "tool_call"),
             ("approve", "secret_use"),
             ("approve", "connection"),
+            ("approve", "plugin_install"),
             ("approve", "mail_draft"),
             ("approve", "gh_pr_open"),
             ("approve", "gh_issue_open"),
             ("approve", "gh_pr_merge"),
             ("approve", "gh_comment"),
-            ("propose", "gh_ci_rerun"),
+            ("propose", steve_types::GH_CI_RERUN),
             ("approve", "release"),
             ("accept", "item"),
             ("ask", "design_implementation"),
+            ("ask", steve_types::UNPUSHED_COMMITS),
             ("ask", "question"),
             ("approve", "action"),
             ("propose", "item"),
             ("ask", "no_executor"),
             ("ask", "handoff_unavailable"),
             ("propose", "agents_proposal"),
+            ("propose", steve_types::GOAL_PROPOSAL_SUBJECT_TYPE),
             ("ask", "stall"),
             ("ask", "turn_stall"),
             ("fail", "session_start"),
@@ -561,6 +678,60 @@ mod tests {
         assert_eq!(
             tier(&expired, false, false, false, false, true),
             (DecisionTier::Folded, Some(FoldReason::Expired)),
+        );
+
+        let mut expired_chat_fail = sample("fail", ABOUT_CHAT_MESSAGE);
+        expired_chat_fail.status = DecisionStatus::Expired;
+        assert_eq!(
+            tier(&expired_chat_fail, false, false, false, false, false),
+            (DecisionTier::Folded, Some(FoldReason::Expired)),
+        );
+    }
+
+    #[test]
+    fn item_proposal_tiers_only_decide_flag_as_decide() {
+        let prompt = |tier_decide: bool| {
+            DecisionPrompt::ItemProposal(Box::new(steve_types::ItemProposalPrompt {
+                path: steve_types::ItemIntakePath::BotNotice,
+                source_ref: steve_types::SourceRef::ChannelSpace {
+                    connection_id: "con_1".into(),
+                    adapter: "feishu_user".into(),
+                    space_id: "sp_1".into(),
+                    thread_id: None,
+                    sender_id: Some("bot_1".into()),
+                },
+                source_label: "Ops".into(),
+                sender_name: Some("DeployBot".into()),
+                space_id: Some("sp_1".into()),
+                title: "Alert".into(),
+                summary: "CPU high".into(),
+                link_host: None,
+                recent: vec![],
+                total_count: 1,
+                first_at: 10,
+                last_at: 10,
+                tier_decide,
+                extra_options: vec![],
+                ci_failure: None,
+            }))
+        };
+
+        let mut folded_card = sample("propose", steve_types::ITEM_PROPOSAL_SUBJECT_TYPE);
+        folded_card.question = Said::Key {
+            template: prompt(false),
+        };
+        assert_eq!(
+            tier(&folded_card, false, false, false, false, false),
+            (DecisionTier::Folded, Some(FoldReason::LowPriority)),
+        );
+
+        let mut decide_card = sample("propose", steve_types::ITEM_PROPOSAL_SUBJECT_TYPE);
+        decide_card.question = Said::Key {
+            template: prompt(true),
+        };
+        assert_eq!(
+            tier(&decide_card, false, false, false, false, false),
+            (DecisionTier::Decide, None),
         );
     }
 }

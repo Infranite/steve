@@ -240,26 +240,12 @@ impl<C: Read> TimezoneSettings<'_, C> {
                         Expr::col(("u", "id")).equals(("wm", "user_id")),
                     )
                     .and_where(Expr::col(("wm", "workspace_id")).eq(ws))
-                    .and_where(Expr::col(("wm", "role")).eq("owner"))
+                    .and_where(Expr::col(("wm", "role")).eq(crate::WORKSPACE_OWNER_ROLE))
                     .order_by(("wm", "created"), Order::Asc)
                     .limit(1),
                 |r| r.get::<Option<String>>(0),
             )?
             .flatten())
-    }
-
-    /// Primary owner user ID of `ws` (`workspace_members.role = 'owner'`, earliest created).
-    pub fn owner_user_id(&mut self, ws: &str) -> Result<Option<String>> {
-        self.0.one(
-            Query::select()
-                .column("user_id")
-                .from("workspace_members")
-                .and_where(Expr::col("workspace_id").eq(ws))
-                .and_where(Expr::col("role").eq("owner"))
-                .order_by("created", Order::Asc)
-                .limit(1),
-            |r| r.get(0),
-        )
     }
 
     /// Explicit IANA time zone for `user` when given, otherwise for the workspace owner.
@@ -268,19 +254,6 @@ impl<C: Read> TimezoneSettings<'_, C> {
             Some(user) => self.user(user),
             None => self.owner_of(ws),
         }
-    }
-
-    /// Workspaces where `user` holds the `owner` role (used to rebuild stats cubes on timezone change).
-    pub fn owned_workspaces(&mut self, user: &str) -> Result<Vec<String>> {
-        self.0.all(
-            Query::select()
-                .column("workspace_id")
-                .from("workspace_members")
-                .and_where(Expr::col("user_id").eq(user))
-                .and_where(Expr::col("role").eq("owner"))
-                .order_by("created", Order::Asc),
-            |r| r.get(0),
-        )
     }
 
     /// All workspaces where `user` is a member (any role), used to fan out user-scoped invalidation
@@ -484,6 +457,7 @@ impl<C: Read> AttentionReads<'_, C> {
         let memory_confirm = Expr::col(("decisions", "kind"))
             .eq("confirm")
             .and(Expr::col(("decisions", "subject_type")).eq("mem"));
+        let goal_proposal_subject = steve_types::GOAL_PROPOSAL_SUBJECT_TYPE;
         let count = self
             .0
             .one(
@@ -497,9 +471,26 @@ impl<C: Read> AttentionReads<'_, C> {
                                 .equals(("decisions", "workspace_id")),
                         ),
                     )
+                    .left_join(
+                        "goal_proposals",
+                        Expr::col(("goal_proposals", "id"))
+                            .equals(("decisions", "subject_id"))
+                            .and(
+                                Expr::col(("goal_proposals", "workspace_id"))
+                                    .equals(("decisions", "workspace_id")),
+                            )
+                            .and(
+                                Expr::col(("decisions", "subject_type")).eq(goal_proposal_subject),
+                            ),
+                    )
                     .and_where(Expr::col(("decisions", "workspace_id")).eq(ws))
                     .and_where(Expr::col(("decisions", "status")).eq("open"))
                     .and_where(memory_confirm.not())
+                    .and_where(
+                        Expr::col(("decisions", "subject_type"))
+                            .ne(goal_proposal_subject)
+                            .or(Expr::col(("goal_proposals", "owner")).eq(user)),
+                    )
                     .and_where(
                         item.is_null().or(Expr::col(("items", "archived"))
                             .eq(0_i64)
