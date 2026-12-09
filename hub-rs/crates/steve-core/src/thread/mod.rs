@@ -342,11 +342,12 @@ pub struct SayTo {
     pub refs: Vec<ThreadRef>,
 }
 
-/// Optional per-turn offer and structured-reference context passed into the thread router.
+/// Optional per-turn offer, structured-reference, and retry options passed into the thread router.
 #[derive(Default)]
 pub(crate) struct RouteTurnContext<'a> {
     pub active_offers: Option<gateway::ActiveOfferContext>,
     pub refs: &'a [ThreadRef],
+    pub options: gateway::RouteOptions<'a>,
 }
 
 /// Outcome returned after submitting a message to a thread space.
@@ -1578,15 +1579,17 @@ impl Core {
         promote: bool,
         guest: bool,
     ) -> Result<Route> {
-        self.route_in_with_context(
-            ws,
-            text,
-            history,
-            promote,
-            guest,
-            RouteTurnContext::default(),
-        )
-        .await
+        Ok(self
+            .route_in_with_context(
+                ws,
+                text,
+                history,
+                promote,
+                guest,
+                RouteTurnContext::default(),
+            )
+            .await?
+            .map_err(|e| e.error)?)
     }
 
     pub(crate) async fn route_in_with_context(
@@ -1597,17 +1600,16 @@ impl Core {
         promote: bool,
         guest: bool,
         extra: RouteTurnContext<'_>,
-    ) -> Result<Route> {
+    ) -> Result<std::result::Result<Route, gateway::RouteAttemptError>> {
         let mut c = self.route_ctx_for_team(ws, guest, None)?;
         c.active_offers = extra.active_offers;
         c.refs = extra.refs.to_vec();
-        let route = crate::stats::tagged(
+        Ok(crate::stats::tagged(
             "route",
             ws,
-            gateway::route(self.gw(), &c, text, history, promote),
+            gateway::route_with_options(self.gw(), &c, text, history, promote, extra.options),
         )
-        .await?;
-        Ok(route)
+        .await)
     }
 
     pub async fn route_for_team(

@@ -169,6 +169,7 @@ impl Catalog {
         json!({
             "harness": h.id,
             "name": h.name,
+            "tools_off_enforced": h.tools_off_enforced,
             "source": if probed && !models.is_empty() { ADAPTER } else { BUILTIN },
             "default": default_model,
             "efforts": h.efforts,
@@ -277,9 +278,12 @@ mod tests {
         let c = catalog();
         let declared = Harness::declared("claude-code", None);
         let v = c.list(&declared);
+        assert_eq!(v["tools_off_enforced"], json!(true));
         assert_eq!(v["source"], BUILTIN);
         assert_eq!(ids(&v).len(), 3);
         assert_eq!(v["default"], "claude-opus-5-5");
+        let agy = c.list(&Harness::declared("antigravity", None));
+        assert_eq!(agy["tools_off_enforced"], json!(false));
         let mut probed = Harness::declared("mine", None);
         probed.ready = Some(true);
         probed.models = vec![

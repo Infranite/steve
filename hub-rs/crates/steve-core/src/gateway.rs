@@ -433,6 +433,10 @@ pub fn describe_route_error(err: &RouteError, guest: bool) -> (&'static str, Str
             "route_startup",
             steve_i18n::t!("core.thread.route_failed_startup"),
         ),
+        RouteError::ModelCall(GatewayError::NeedsTools) => (
+            "route_needs_tools",
+            steve_i18n::t!("core.thread.route_failed_needs_tools"),
+        ),
         RouteError::ModelCall(_) | RouteError::UnusableOutput(_) => {
             ("route_failed", steve_i18n::t!("core.thread.route_failed"))
         }
@@ -2296,17 +2300,91 @@ fn route_new_tags(value: Option<&Value>) -> Option<Vec<NewTag>> {
     })
 }
 
-fn route_call_error(scope: &str, e: CoreError) -> RouteError {
+const ROUTE_NO_TOOLS_REMINDER: &str = "REMINDER: ALL tools are disabled for this router call. Do NOT invoke any tool or request permission to run tools; reply ONLY with the JSON object described in the instructions.";
+
+/// Options controlling a single [`route_with_options`] attempt.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RouteOptions<'a> {
+    /// Model id to exclude when an alternate model is configured or offered.
+    pub exclude_model: Option<&'a str>,
+    /// Append an explicit reminder reinforcing that tool calls are disabled.
+    pub no_tools_reminder: bool,
+}
+
+/// Failure detail from [`route_with_options`], preserving the attempted harness and model for
+/// fallback selection and diagnostics.
+#[derive(Debug, Clone)]
+pub(crate) struct RouteAttemptError {
+    pub error: RouteError,
+    pub harness: String,
+    pub model: String,
+}
+
+fn route_call_error(scope: &str, harness: &str, model: &str, e: CoreError) -> RouteError {
     let gw_err = gateway_error(e);
-    let reason = if matches!(gw_err, GatewayError::LocalNodeUpdating) {
-        tracing::warn!("{scope} blocked: local node updating");
-        "local_node_updating"
-    } else {
-        tracing::error!("{scope} failed {gw_err}");
-        "model_call"
+    let reason = match &gw_err {
+        GatewayError::LocalNodeUpdating => {
+            tracing::warn!("{scope} blocked: local node updating");
+            "local_node_updating"
+        }
+        GatewayError::NeedsTools => {
+            let h = if harness.is_empty() {
+                "unknown"
+            } else {
+                harness
+            };
+            let m = if model.is_empty() { "unknown" } else { model };
+            tracing::warn!(
+                harness = h,
+                model = m,
+                "{scope} refused tool use under tools_off"
+            );
+            metrics::counter!(
+                "steve_router_tool_refused_total",
+                "harness" => h.to_string(),
+                "model" => m.to_string(),
+            )
+            .increment(1);
+            "needs_tools"
+        }
+        _ => {
+            tracing::error!("{scope} failed {gw_err}");
+            "model_call"
+        }
     };
     metrics::counter!("steve_router_failures_total", "reason" => reason).increment(1);
     RouteError::ModelCall(gw_err)
+}
+
+async fn call_router_json<T>(
+    gw: &dyn ModelGateway,
+    scope: &'static str,
+    prompt: &str,
+    timeout: Duration,
+    exclude_model: Option<&str>,
+    interpret: impl FnOnce(&str, String) -> std::result::Result<T, RouteError>,
+) -> std::result::Result<T, RouteAttemptError> {
+    let attempt = with_excluded_model(
+        exclude_model,
+        gw.attempt(prompt, Tier::Fast, timeout, &ThinkTools::None, None),
+    )
+    .await;
+    match attempt.result {
+        Ok(Printed {
+            text: raw,
+            model: printed_model,
+            ..
+        }) => interpret(&raw, printed_model).map_err(|error| RouteAttemptError {
+            error,
+            harness: attempt.harness,
+            model: attempt.model,
+        }),
+        Err(e) => Err(RouteAttemptError {
+            error: route_call_error(scope, &attempt.harness, &attempt.model, e),
+            harness: attempt.harness,
+            model: attempt.model,
+        }),
+    }
 }
 
 /// Route a burst in one call; failures and unusable replies return [`RouteError`]. Do not replay a
@@ -2318,19 +2396,22 @@ pub async fn route_many(
     history: &[Said],
 ) -> std::result::Result<Vec<Route>, RouteError> {
     let prompt = route_prompt_for(c, texts, history, false);
-    match gw
-        .call(&prompt, Tier::Fast, ROUTE_TIMEOUT, &ThinkTools::None)
-        .await
-    {
-        Ok(Printed {
-            text: raw, model, ..
-        }) => received_routes(c, texts, &raw, model).ok_or_else(|| {
-            metrics::counter!("steve_router_failures_total", "reason" => "unusable_output")
-                .increment(1);
-            RouteError::UnusableOutput(js_head(&raw, 200).into())
-        }),
-        Err(e) => Err(route_call_error("route batch", e)),
-    }
+    call_router_json(
+        gw,
+        "route batch",
+        &prompt,
+        ROUTE_TIMEOUT,
+        None,
+        |raw, model| {
+            received_routes(c, texts, raw, model).ok_or_else(|| {
+                metrics::counter!("steve_router_failures_total", "reason" => "unusable_output")
+                    .increment(1);
+                RouteError::UnusableOutput(js_head(raw, 200).into())
+            })
+        },
+    )
+    .await
+    .map_err(|e| e.error)
 }
 
 /// Interpret one successful batch reply and attach its answering model after validation.
@@ -2360,20 +2441,39 @@ pub async fn route(
     history: &[Said],
     promote: bool,
 ) -> std::result::Result<Route, RouteError> {
-    let prompt = route_prompt(c, text, history, promote);
-    match gw
-        .call(&prompt, Tier::Fast, ROUTE_TIMEOUT, &ThinkTools::None)
+    route_with_options(gw, c, text, history, promote, RouteOptions::default())
         .await
-    {
-        Ok(Printed {
-            text: raw, model, ..
-        }) => received_route(c, text, &raw, model, promote).ok_or_else(|| {
-            metrics::counter!("steve_router_failures_total", "reason" => "unusable_output")
-                .increment(1);
-            RouteError::UnusableOutput(js_head(&raw, 200).into())
-        }),
-        Err(e) => Err(route_call_error("route", e)),
+        .map_err(|e| e.error)
+}
+
+pub(crate) async fn route_with_options(
+    gw: &dyn ModelGateway,
+    c: &RouteCtx,
+    text: &str,
+    history: &[Said],
+    promote: bool,
+    opts: RouteOptions<'_>,
+) -> std::result::Result<Route, RouteAttemptError> {
+    let mut prompt = route_prompt(c, text, history, promote);
+    if opts.no_tools_reminder {
+        prompt.push('\n');
+        prompt.push_str(ROUTE_NO_TOOLS_REMINDER);
     }
+    call_router_json(
+        gw,
+        "route",
+        &prompt,
+        ROUTE_TIMEOUT,
+        opts.exclude_model,
+        |raw, model| {
+            received_route(c, text, raw, model, promote).ok_or_else(|| {
+                metrics::counter!("steve_router_failures_total", "reason" => "unusable_output")
+                    .increment(1);
+                RouteError::UnusableOutput(js_head(raw, 200).into())
+            })
+        },
+    )
+    .await
 }
 
 /// Interpret one successful routing reply; unusable output returns `None`.
@@ -2412,6 +2512,7 @@ pub struct NamedItem {
 pub fn name_item_prompt(c: &RouteCtx, text: &str) -> String {
     let mut head = vec![
         "You name a single work item requested directly in chat and optionally classify its tag and workspace project.".to_string(),
+        "This call runs with ALL tools disabled (no files, shell, search, or MCP tools exist). Do NOT invoke any tool or inspect files; answer ONLY from the text provided below.".to_string(),
         "Rules for \"title\":".to_string(),
         "- Write one concise, self-contained summary of what this item will do, in the user's language (<= 40 chars).".to_string(),
         "- NEVER copy request phrasing like 'please create an item for ...' or its equivalent in the user's language, NEVER end mid-clause or with '…'/'...', and NEVER leave unclosed brackets or parentheses.".to_string(),
@@ -2526,13 +2627,16 @@ pub async fn name_item(
     text: &str,
 ) -> std::result::Result<Option<NamedItem>, RouteError> {
     let prompt = name_item_prompt(c, text);
-    match gw
-        .call(&prompt, Tier::Fast, ITEM_NAME_TIMEOUT, &ThinkTools::None)
-        .await
-    {
-        Ok(Printed { text: raw, .. }) => Ok(parse_named_item(c, text, &raw)),
-        Err(e) => Err(route_call_error("name_item", e)),
-    }
+    call_router_json(
+        gw,
+        "name_item",
+        &prompt,
+        ITEM_NAME_TIMEOUT,
+        None,
+        |raw, _| Ok(parse_named_item(c, text, raw)),
+    )
+    .await
+    .map_err(|e| e.error)
 }
 
 /// Attachments of a chat message, as copied next to the print-mode run (its cwd is the scratch dir).
@@ -4467,5 +4571,194 @@ OFFER: [{"key":1,"title":"步一","goal":"A","node_tags":["Linux","BAD TAG","t1"
             steve_i18n::with(steve_i18n::EN, || describe_route_error(&timeout, false));
         assert_eq!(t_code, "route_timeout");
         assert!(t_msg.contains("Settings → Models"), "{t_msg}");
+    }
+
+    #[test]
+    fn route_and_name_item_prompts_forbid_tool_calls_keeping_prefixes() {
+        let c = ctx();
+        let rp = route_prompt(&c, "hi", &[], false);
+        assert!(rp.starts_with("You are the router"));
+        assert!(rp.contains("ALL tools disabled"));
+        assert!(rp.contains("Do NOT invoke any tool"));
+
+        let np = name_item_prompt(&c, "fix login");
+        assert!(np.starts_with("You name a single"));
+        assert!(np.contains("ALL tools disabled"));
+        assert!(np.contains("Do NOT invoke any tool"));
+    }
+
+    #[test]
+    fn describe_route_error_handles_needs_tools_and_sanitizes_guest() {
+        let needs = RouteError::ModelCall(GatewayError::NeedsTools);
+        let (zh_code, zh_msg) =
+            steve_i18n::with(steve_i18n::ZH_CN, || describe_route_error(&needs, false));
+        assert_eq!(zh_code, "route_needs_tools");
+        assert!(
+            zh_msg.contains("工具") && zh_msg.contains("设置 → 模型"),
+            "{zh_msg}"
+        );
+
+        let (en_code, en_msg) =
+            steve_i18n::with(steve_i18n::EN, || describe_route_error(&needs, false));
+        assert_eq!(en_code, "route_needs_tools");
+        assert!(
+            en_msg.contains("tool") && en_msg.contains("Settings → Models"),
+            "{en_msg}"
+        );
+
+        let (guest_code, guest_msg) =
+            steve_i18n::with(steve_i18n::ZH_CN, || describe_route_error(&needs, true));
+        assert_eq!(guest_code, "route_failed");
+        assert_eq!(guest_msg, steve_i18n::t!("core.thread.route_failed_guest"));
+    }
+
+    #[tokio::test]
+    async fn route_needs_tools_records_reason_and_harness_model_metrics() {
+        use std::collections::BTreeMap;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll};
+
+        type CountMap = BTreeMap<(String, Vec<(String, String)>), u64>;
+        struct CounterHandle(Arc<Mutex<CountMap>>, (String, Vec<(String, String)>));
+        impl metrics::CounterFn for CounterHandle {
+            fn increment(&self, value: u64) {
+                *self.0.lock().unwrap().entry(self.1.clone()).or_default() += value;
+            }
+            fn absolute(&self, value: u64) {
+                self.0.lock().unwrap().insert(self.1.clone(), value);
+            }
+        }
+        #[derive(Default)]
+        struct TestRecorder(Arc<Mutex<CountMap>>);
+        impl TestRecorder {
+            fn count(&self, name: &str, labels: &[(&str, &str)]) -> u64 {
+                let mut sorted: Vec<(String, String)> = labels
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect();
+                sorted.sort();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .get(&(name.to_owned(), sorted))
+                    .copied()
+                    .unwrap_or(0)
+            }
+        }
+        impl metrics::Recorder for TestRecorder {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                let mut labels: Vec<(String, String)> = key
+                    .labels()
+                    .map(|l| (l.key().to_owned(), l.value().to_owned()))
+                    .collect();
+                labels.sort();
+                metrics::Counter::from_arc(Arc::new(CounterHandle(
+                    self.0.clone(),
+                    (key.name().to_owned(), labels),
+                )))
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+        struct WithRecorder<F, R> {
+            fut: Pin<Box<F>>,
+            recorder: Arc<R>,
+        }
+        impl<F: Future, R: metrics::Recorder + Send + Sync> Future for WithRecorder<F, R> {
+            type Output = F::Output;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let rec = self.recorder.clone();
+                metrics::with_local_recorder(rec.as_ref(), || self.fut.as_mut().poll(cx))
+            }
+        }
+
+        struct NeedsToolsGw;
+        #[async_trait]
+        impl ModelGateway for NeedsToolsGw {
+            async fn call(&self, _: &str, _: Tier, _: Duration, _: &ThinkTools) -> Result<Printed> {
+                Err(GatewayError::NeedsTools.into())
+            }
+            async fn attempt(
+                &self,
+                _: &str,
+                _: Tier,
+                _: Duration,
+                _: &ThinkTools,
+                _: Option<OnText<'_>>,
+            ) -> Attempt {
+                Attempt {
+                    result: Err(GatewayError::NeedsTools.into()),
+                    attempts: 1,
+                    duration_ms: 5,
+                    usage: vec![],
+                    model: "gemini-flash".into(),
+                    failures: vec!["gemini-flash: needs tools".into()],
+                    harness: "antigravity".into(),
+                }
+            }
+        }
+
+        let rec = Arc::new(TestRecorder::default());
+        let c = ctx();
+        let err = WithRecorder {
+            fut: Box::pin(route(&NeedsToolsGw, &c, "hi", &[], false)),
+            recorder: rec.clone(),
+        }
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            RouteError::ModelCall(GatewayError::NeedsTools)
+        ));
+        assert_eq!(
+            rec.count("steve_router_failures_total", &[("reason", "needs_tools")]),
+            1
+        );
+        assert_eq!(
+            rec.count(
+                "steve_router_tool_refused_total",
+                &[("harness", "antigravity"), ("model", "gemini-flash")]
+            ),
+            1
+        );
     }
 }
