@@ -28,7 +28,8 @@ use steve_store::knowledge::{
     SourceRole, SourceRow, SourceTrustTier, WriteMode,
 };
 use steve_store::{
-    CANONICAL_PARTY_MAX_HOPS, ContactMerges, Contacts, Members, Party, Read, W, uid,
+    CANONICAL_PARTY_MAX_HOPS, ContactMerge, ContactMerges, Contacts, MePartyProof, Members, Party,
+    Read, W, uid,
 };
 
 use crate::memory_file::{
@@ -64,40 +65,116 @@ const PROPOSED_REVISIONS_SCAN_LIMIT: usize = 500;
 /// Audit action recorded once when a verified primary owner party's memories collapse into `me.md`.
 const AUDIT_SELF_PARTY_REATTRIBUTE: &str = "memory.self_party_reattribute";
 
-/// Structural evidence proving a `user_id`-linked party row was explicitly created as "我".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SelfProof {
-    RelsMe,
-    PartyCreateAudit,
-}
+/// Structural evidence proving an active `contact` row with `user_id IS NOT NULL` was explicitly
+/// created as "我" (re-exported from `steve_store` as the single source of truth).
+pub type SelfProof = MePartyProof;
 
-impl SelfProof {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::RelsMe => "rels_me",
-            Self::PartyCreateAudit => "party_create_audit",
-        }
-    }
-}
-
-/// Checks whether an active `parties` row carries structural proof that it represents "我"
-/// (`user_id IS NOT NULL` plus `rels` containing `"me"` OR `party.create` audit `me:true`).
+/// Checks whether an active `contact` row carries structural proof that it represents "我".
+/// Delegates directly to [`Contacts::verified_me_party_proof`].
 pub fn has_structural_self_proof(
     c: &mut impl Read,
     ws: &str,
     party: &Party,
 ) -> steve_store::Result<Option<SelfProof>> {
-    if party.workspace_id != ws || party.user_id.is_none() || party.status != "active" {
+    Contacts::new(c).verified_me_party_proof(ws, party)
+}
+
+/// Returns the folder root iff `src` is an unpaused `role = memory`, `kind = folder` source owned
+/// by `ws` with a valid filesystem path.
+fn actionable_memory_folder_root(ws: &str, src: &SourceRow) -> Option<PathBuf> {
+    if src.workspace_id != ws
+        || src.role != SourceRole::Memory
+        || src.kind != "folder"
+        || src.paused
+    {
+        return None;
+    }
+    folder_root(src)
+}
+
+fn load_actionable_memory_sources(
+    r: &mut impl Read,
+    ws: &str,
+) -> ApiResult<HashMap<String, SourceRow>> {
+    Ok(Documents(r)
+        .memory_folder_sources(ws)?
+        .into_iter()
+        .filter(|s| actionable_memory_folder_root(ws, s).is_some())
+        .map(|s| (s.id.clone(), s))
+        .collect())
+}
+
+fn matching_unsplit_merge(
+    c: &mut impl Read,
+    ws: &str,
+    from_id: &str,
+    next_id: &str,
+) -> ApiResult<Option<ContactMerge<steve_modules::contacts::merge::Moved>>> {
+    let Some(row) = ContactMerges(c)
+        .latest_unsplit_for_from_strict::<steve_modules::contacts::merge::Moved>(ws, from_id)?
+    else {
+        return Ok(None);
+    };
+    if row.into_id != next_id {
+        tracing::warn!(
+            ws,
+            from = %from_id,
+            expected_into = %next_id,
+            merge_id = %row.id,
+            merge_into = %row.into_id,
+            "kb.sweep: latest unsplit merge row into_id differs from parties.merged_into; ignoring row"
+        );
         return Ok(None);
     }
-    if party.rels.iter().any(|r| r == "me") {
-        return Ok(Some(SelfProof::RelsMe));
+    Ok(Some(row))
+}
+
+fn is_confirmed_merge_into_next(
+    merge_row: Option<&ContactMerge<steve_modules::contacts::merge::Moved>>,
+    next_id: &str,
+) -> bool {
+    merge_row.is_some_and(|m| m.moved.confirmed && m.into_id == next_id)
+}
+
+/// Strictly validates `merges.moved` and any pre-existing `hooks["memory"]` entry, merges
+/// `addition` into `hooks["memory"]` while preserving every other JSON key untouched, and updates
+/// the row.
+fn merge_and_persist_memory_hook(
+    tx: &mut W<'_>,
+    ws: &str,
+    merge_id: &str,
+    addition: MovedMemory,
+) -> ApiResult<()> {
+    let Some(mut raw_row) = ContactMerges(tx).get_strict::<Value>(merge_id)? else {
+        return Err(ApiError::conflict(steve_i18n::t!(
+            "knowledge.proposal.file_changed"
+        )));
+    };
+    if raw_row.workspace_id != ws || raw_row.split.is_some() {
+        return Err(ApiError::conflict(steve_i18n::t!(
+            "knowledge.proposal.file_changed"
+        )));
     }
-    if Contacts::new(c).has_me_create_audit(ws, &party.id)? {
-        return Ok(Some(SelfProof::PartyCreateAudit));
-    }
-    Ok(None)
+    let _validated: steve_modules::contacts::merge::Moved =
+        serde_json::from_value(raw_row.moved.clone())?;
+    let obj = raw_row
+        .moved
+        .as_object_mut()
+        .ok_or_else(|| ApiError::Internal("merges.moved must be a JSON object".into()))?;
+    let hooks_val = obj
+        .entry("hooks".to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let hooks_obj = hooks_val
+        .as_object_mut()
+        .ok_or_else(|| ApiError::Internal("merges.moved.hooks must be a JSON object".into()))?;
+    let mut existing = match hooks_obj.get(HOOK_NAME) {
+        Some(v) if !v.is_null() => serde_json::from_value::<MovedMemory>(v.clone())?,
+        _ => MovedMemory::default(),
+    };
+    existing.merge_from(addition);
+    hooks_obj.insert(HOOK_NAME.to_string(), serde_json::to_value(&existing)?);
+    ContactMerges(tx).update_moved(merge_id, &raw_row.moved)?;
+    Ok(())
 }
 
 /// Classification of active `user_id IS NOT NULL` parties in a workspace for single-`me.md` rules.
@@ -360,11 +437,36 @@ struct ProposedPartyMove {
     entry_ids: Vec<String>,
 }
 
-/// Best-effort filesystem rollback guard pairing SQLite transaction rollbacks with touched files.
+fn restore_file_snapshots(originals: Vec<(PathBuf, String, Option<String>)>) {
+    if originals.is_empty() {
+        return;
+    }
+    for (root, rel_path, prior) in originals.into_iter().rev() {
+        let res = match prior {
+            Some(text) => atomic_write_file(&root, &rel_path, &text).map(|_| ()),
+            None => remove_memory_file_if_exists(&root, &rel_path),
+        };
+        if let Err(err) = res {
+            tracing::error!(
+                root = %root.display(),
+                rel_path = %rel_path,
+                error = %err,
+                "failed to roll back party memory file change"
+            );
+        }
+    }
+    metrics::counter!("steve_memory_party_move_rollbacks_total").increment(1);
+}
+
+/// Filesystem rollback guard pairing SQLite transaction and savepoint rollbacks with touched files.
+///
+/// While in local scope, an early `Err` or panic rolls back immediately via [`Drop`]. Call
+/// [`Self::defer_to_tx`] when returning cleanly inside an open write transaction so rollback
+/// stays armed until the enclosing savepoint merges and the root SQLite `COMMIT` succeeds.
 struct FileRollbackGuard {
     originals: Vec<(PathBuf, String, Option<String>)>,
     seen: HashSet<PathBuf>,
-    committed: bool,
+    transferred: bool,
 }
 
 impl FileRollbackGuard {
@@ -372,7 +474,7 @@ impl FileRollbackGuard {
         Self {
             originals: Vec::new(),
             seen: HashSet::new(),
-            committed: false,
+            transferred: false,
         }
     }
 
@@ -388,27 +490,22 @@ impl FileRollbackGuard {
         Ok(())
     }
 
-    fn commit(mut self) {
-        self.committed = true;
+    fn defer_to_tx(mut self, tx: &mut W<'_>) {
+        self.transferred = true;
+        let originals = std::mem::take(&mut self.originals);
+        if !originals.is_empty() {
+            tx.on_rollback(move || restore_file_snapshots(originals));
+        }
     }
 }
 
 impl Drop for FileRollbackGuard {
     fn drop(&mut self) {
-        if self.committed || self.originals.is_empty() {
+        if self.transferred || self.originals.is_empty() {
             return;
         }
-        for (root, rel_path, prior) in self.originals.iter().rev() {
-            match prior {
-                Some(text) => {
-                    let _ = atomic_write_file(root, rel_path, text);
-                }
-                None => {
-                    let _ = remove_memory_file_if_exists(root, rel_path);
-                }
-            }
-        }
-        metrics::counter!("steve_memory_party_move_rollbacks_total").increment(1);
+        let originals = std::mem::take(&mut self.originals);
+        restore_file_snapshots(originals);
     }
 }
 
@@ -440,7 +537,7 @@ impl PartyHooks for MemoryFileHooks {
                 force_direct: false,
             },
         )?;
-        guard.commit();
+        guard.defer_to_tx(tx);
         Ok(serde_json::to_value(&outcome.moved)?)
     }
 
@@ -454,7 +551,7 @@ impl PartyHooks for MemoryFileHooks {
         }
         let mut guard = FileRollbackGuard::new();
         restore_moved_memory_tx(tx, &mut guard, ctx, &parsed)?;
-        guard.commit();
+        guard.defer_to_tx(tx);
         metrics::counter!("steve_memory_party_splits_total").increment(1);
         Ok(())
     }
@@ -488,6 +585,7 @@ struct TargetPlacement {
     reattribute: bool,
     reattribution_cause: Option<ReattributionCause>,
     warn_unverified_into: bool,
+    blocked_unconfirmed_me: bool,
 }
 
 fn determine_target_placement(
@@ -507,6 +605,7 @@ fn determine_target_placement(
             reattribute: true,
             reattribution_cause: Some(ReattributionCause::VerifiedSelfPartySweep),
             warn_unverified_into: false,
+            blocked_unconfirmed_me: false,
         });
     }
 
@@ -524,6 +623,19 @@ fn determine_target_placement(
             reattribute: true,
             reattribution_cause: Some(ReattributionCause::ConfirmedSelfMerge),
             warn_unverified_into: false,
+            blocked_unconfirmed_me: false,
+        });
+    }
+    if is_verified_primary_me {
+        return Ok(TargetPlacement {
+            subject_type: "party".to_string(),
+            subject_id: into_party_id.to_string(),
+            rel_path: target_rel_path("party", into_party_id),
+            doc_title: String::new(),
+            reattribute: false,
+            reattribution_cause: None,
+            warn_unverified_into: false,
+            blocked_unconfirmed_me: true,
         });
     }
 
@@ -544,6 +656,7 @@ fn determine_target_placement(
         reattribute: false,
         reattribution_cause: None,
         warn_unverified_into,
+        blocked_unconfirmed_me: false,
     })
 }
 
@@ -687,6 +800,309 @@ fn existing_party_move_proposal_covers(
     Ok(false)
 }
 
+fn has_open_party_move_proposal(
+    r: &mut impl Read,
+    ws: &str,
+    from_party_id: &str,
+    target_subject_type: &str,
+    target_subject_id: &str,
+    reason: &str,
+) -> ApiResult<bool> {
+    for rev in MemoryRevisions(r).list(
+        ws,
+        Some(RevisionStatus::Proposed),
+        PROPOSED_REVISIONS_SCAN_LIMIT,
+    )? {
+        if rev.reason != reason {
+            continue;
+        }
+        let Ok(prop) = serde_json::from_str::<ProposedPartyMove>(&rev.after_block) else {
+            continue;
+        };
+        if prop.workspace_id == ws
+            && prop.from_party_id == from_party_id
+            && prop.target_subject_type == target_subject_type
+            && prop.target_subject_id == target_subject_id
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Returns `true` when reattributing `from_party_id`'s pending observations and rejection
+/// tombstones into `me.md` must stay deferred because `from_party_id` still has live entries
+/// residing in a `Propose` or `ReadOnly` actionable folder memory source, or because every
+/// actionable folder memory source in the workspace is `ReadOnly`.
+fn me_reattribution_blocked_by_sources(
+    r: &mut impl Read,
+    ws: &str,
+    from_party_id: &str,
+    sources: &HashMap<String, SourceRow>,
+) -> ApiResult<bool> {
+    let entries = MemoryEntries(r).list_non_deleted_by_subject(ws, "party", from_party_id)?;
+    for e in entries {
+        if let Some(src) = sources.get(&e.source_id)
+            && matches!(src.write_mode, WriteMode::Propose | WriteMode::ReadOnly)
+        {
+            return Ok(true);
+        }
+    }
+    if !sources.is_empty()
+        && sources
+            .values()
+            .all(|src| src.write_mode == WriteMode::ReadOnly)
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn relocate_observations_and_tombstones_tx(
+    tx: &mut W<'_>,
+    ws: &str,
+    from_party_id: &str,
+    target: &TargetPlacement,
+    now: i64,
+    moved: &mut MovedMemory,
+) -> ApiResult<()> {
+    for obs in Observations(tx).list_pending_for_subject(ws, "party", from_party_id)? {
+        let (new_tier, new_origin) = if target.reattribute {
+            (SourceTrustTier::Tier1Owner, OriginClass::OwnerReattributed)
+        } else {
+            (obs.source_tier, obs.origin_class)
+        };
+        if Observations(tx).relocate(
+            &obs.id,
+            &target.subject_type,
+            &target.subject_id,
+            &target.rel_path,
+            new_tier,
+            new_origin,
+            now,
+        )? {
+            moved.observations.push(MovedObservationRecord {
+                id: obs.id,
+                prev_subject_type: obs.subject_type,
+                prev_subject_id: obs.subject_id,
+                prev_target_rel_path: obs.target_rel_path,
+                prev_source_tier: obs.source_tier,
+                prev_origin_class: obs.origin_class,
+            });
+        }
+    }
+
+    for rej in RejectedPatterns(tx).list_for_subject(ws, "party", from_party_id)? {
+        if RejectedPatterns(tx).relocate(&rej.id, &target.subject_type, &target.subject_id)? {
+            moved.rejected_patterns.push(MovedRejectedPatternRecord {
+                id: rej.id,
+                prev_subject_type: rej.subject_type,
+                prev_subject_id: rej.subject_id,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_relocated_entries_tx(
+    tx: &mut W<'_>,
+    params: &MoveParams<'_>,
+    target: &TargetPlacement,
+    into_rel: &str,
+    into_doc: &DocRow,
+    is_self_sweep: bool,
+    reason: &str,
+    moved_entries: Vec<(MemoryEntryRow, MovedEntryRecord)>,
+    prior_entries_audit: &mut Vec<Value>,
+) -> ApiResult<Vec<MovedEntryRecord>> {
+    let mut finalized_records = Vec::with_capacity(moved_entries.len());
+    for (idx, (entry, mut record)) in moved_entries.into_iter().enumerate() {
+        let (new_tier, new_origin, new_conf, new_verified_at) =
+            if let Some(cause) = target.reattribution_cause {
+                let plan = reattribute_on_self_merge(
+                    cause,
+                    entry.origin_class,
+                    entry.source_tier,
+                    entry.has_conflict,
+                    entry.episode_count,
+                    PROMOTE_MIN_EPISODES,
+                );
+                prior_entries_audit.push(json!({
+                    "entry_id": entry.id,
+                    "prev_source_tier": entry.source_tier.as_i64(),
+                    "prev_origin_class": entry.origin_class.code(),
+                    "prev_confidence_tier": entry.confidence_tier.code(),
+                }));
+                (
+                    plan.source_tier,
+                    plan.origin_class,
+                    plan.confidence_tier,
+                    plan.verified_at,
+                )
+            } else {
+                (
+                    entry.source_tier,
+                    entry.origin_class,
+                    entry.confidence_tier,
+                    entry.verified_at,
+                )
+            };
+
+        // Assign a collision-free staging anchor before calling `reconcile_memory_file`
+        // so `UNIQUE(source_id, rel_path, block_anchor)` cannot fail across multi-entry moves.
+        let temp_anchor = format!("move_{}_{}", entry.id, idx);
+        MemoryEntries(tx).relocate_entry(
+            &entry.id,
+            &RelocateEntry {
+                rel_path: into_rel,
+                doc_id: Some(&into_doc.id),
+                block_anchor: &temp_anchor,
+                obsidian_id: entry.obsidian_id.as_deref(),
+                heading_path: &entry.heading_path,
+                line_start: entry.line_start,
+                line_end: entry.line_end,
+                subject_type: &target.subject_type,
+                subject_id: &target.subject_id,
+                source_tier: new_tier,
+                origin_class: new_origin,
+                confidence_tier: new_conf,
+                episode_count: entry.episode_count,
+                correction_count: entry.correction_count,
+                has_conflict: entry.has_conflict,
+                level: entry.level,
+                visibility: &entry.visibility,
+                status: entry.status,
+                verified_at: new_verified_at,
+                now: params.now,
+            },
+        )?;
+
+        if target.reattribute {
+            let origin_kind = if is_self_sweep {
+                EVIDENCE_ORIGIN_SELF_PARTY_SWEEP
+            } else {
+                EVIDENCE_ORIGIN_PARTY_MERGE
+            };
+            let origin_id = params.merge_id.unwrap_or(params.from_party_id);
+            let ep_key = format!("{origin_kind}:{origin_id}:{}", entry.id);
+            let added = MemoryEvidences(tx).add(&NewMemoryEvidence {
+                workspace_id: params.ws,
+                entry_id: &entry.id,
+                origin_kind,
+                origin_id,
+                origin_label: &target.doc_title,
+                episode_key: &ep_key,
+                quote_hash: &entry.content_sha256,
+                rationale: reason,
+                source_tier: SourceTrustTier::Tier1Owner,
+                now: params.now,
+            })?;
+            if added {
+                record.added_evidence_episode_key = Some(ep_key);
+            }
+        }
+        finalized_records.push(record);
+    }
+    Ok(finalized_records)
+}
+
+fn rewrite_front_matter_subject(
+    raw_md: &str,
+    expected_type: &str,
+    expected_id: &str,
+    new_type: &str,
+    new_id: &str,
+) -> Option<String> {
+    let (front, body) = crate::extract_text::split_front_matter(raw_md);
+    if front.subject_type.as_deref() != Some(expected_type)
+        || front.subject_id.as_deref() != Some(expected_id)
+    {
+        return None;
+    }
+    let prefix_len = raw_md.len().checked_sub(body.len())?;
+    if prefix_len == 0 {
+        return None;
+    }
+    let prefix = &raw_md[..prefix_len];
+    let mut out = String::with_capacity(raw_md.len() + new_type.len() + new_id.len());
+    let mut changed = false;
+    for line in prefix.split_inclusive('\n') {
+        let (content, ending) = if let Some(stripped) = line.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = line.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (line, "")
+        };
+        if !content.starts_with([' ', '\t'])
+            && let Some((key, _)) = content.split_once(':')
+        {
+            match key.trim_end() {
+                "subject_type" => {
+                    out.push_str("subject_type: ");
+                    out.push_str(new_type);
+                    out.push_str(ending);
+                    changed = true;
+                    continue;
+                }
+                "subject_id" => {
+                    out.push_str("subject_id: ");
+                    out.push_str(new_id);
+                    out.push_str(ending);
+                    changed = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push_str(line);
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(body);
+    Some(out)
+}
+
+fn finalize_source_file_after_removal_tx(
+    tx: &mut W<'_>,
+    root: &Path,
+    src: &SourceRow,
+    from_rel: &str,
+    from_raw_before: Option<&str>,
+    from_md: &str,
+    now: i64,
+) -> ApiResult<Option<String>> {
+    // Remove emptied source file (and detach `status='deleted'` rows BEFORE delete_doc_row
+    // so `ON DELETE CASCADE` on `memory_entries.doc_id` preserves deduped/dropped audit history).
+    let remaining_from_blocks = !parse_memory_file(from_rel, from_md).blocks.is_empty();
+    let remaining_from_live = MemoryEntries(tx)
+        .by_source_path(&src.id, from_rel)?
+        .into_iter()
+        .any(|e| e.status != EntryStatus::Deleted);
+    if !remaining_from_blocks && !remaining_from_live {
+        remove_memory_file_if_exists(root, from_rel)?;
+        if let Some(fd) = Documents(tx).doc_by_ref(&src.id, from_rel)? {
+            MemoryEntries(tx).detach_deleted_from_doc(&fd.id)?;
+            Documents(tx).delete_doc_row(&fd.id)?;
+        }
+        return Ok(None);
+    }
+    if let Some(fd) = Documents(tx).doc_by_ref(&src.id, from_rel)? {
+        let (fsize, fmtime) = atomic_write_file(root, from_rel, from_md)?;
+        Documents(tx).set_doc_seen(&fd.id, fsize, fmtime, now)?;
+        let fd = Documents(tx).doc(&fd.id)?.unwrap_or(fd);
+        reconcile_memory_file(tx, &fd, src, from_md, now)?;
+        return Ok(Some(from_md.to_string()));
+    }
+    if from_raw_before != Some(from_md) {
+        let _ = atomic_write_file(root, from_rel, from_md)?;
+        return Ok(Some(from_md.to_string()));
+    }
+    Ok(from_raw_before.map(str::to_string))
+}
+
 fn move_party_memories_tx(
     tx: &mut W<'_>,
     guard: &mut FileRollbackGuard,
@@ -700,6 +1116,15 @@ fn move_party_memories_tx(
         params.confirmed,
         params.self_sweep_proof,
     )?;
+    if target.blocked_unconfirmed_me {
+        tracing::warn!(
+            ws = params.ws,
+            from = params.from_party_id,
+            into = params.into_party_id,
+            "refusing to relocate party memories on unconfirmed merge targeting verified primary owner me party"
+        );
+        return Ok(MoveOutcome::default());
+    }
     if target.warn_unverified_into {
         tracing::warn!(
             ws = params.ws,
@@ -735,12 +1160,28 @@ fn move_party_memories_tx(
 
     for (source_id, source_entries) in by_source {
         let Some(src) = Documents(tx).source(&source_id)? else {
+            tracing::warn!(
+                ws = params.ws,
+                source_id = %source_id,
+                "skipping party memory entries referencing missing source"
+            );
             continue;
         };
-        if src.role != SourceRole::Memory {
+        let Some(root) = actionable_memory_folder_root(params.ws, &src) else {
+            tracing::warn!(
+                ws = params.ws,
+                source_id = %src.id,
+                source_ws = %src.workspace_id,
+                role = ?src.role,
+                kind = %src.kind,
+                paused = src.paused,
+                "skipping non-actionable memory source during party memory relocation"
+            );
             continue;
-        }
-        if src.write_mode == WriteMode::ReadOnly && !params.force_direct {
+        };
+        // `force_direct` only unlocks `WriteMode::Propose` for an explicitly approved proposal;
+        // `WriteMode::ReadOnly` is never bypassed.
+        if src.write_mode == WriteMode::ReadOnly {
             for e in source_entries {
                 outcome.moved.read_only_skipped.push(SkippedReadOnlyEntry {
                     source_id: src.id.clone(),
@@ -758,7 +1199,29 @@ fn move_party_memories_tx(
         }
 
         if src.write_mode == WriteMode::Propose && !params.force_direct {
-            let mut sorted_ids: Vec<String> = source_entries.iter().map(|e| e.id.clone()).collect();
+            let mut parsed_cache = HashMap::new();
+            let mut non_empty_entries = Vec::with_capacity(source_entries.len());
+            for e in source_entries {
+                let prose = read_entry_prose(tx, &src, &mut parsed_cache, &e)?;
+                if prose.trim().is_empty() {
+                    tracing::warn!(
+                        ws = params.ws,
+                        source_id = %src.id,
+                        rel_path = %e.rel_path,
+                        entry_id = %e.id,
+                        "skipping party memory entry with empty prose when staging proposal"
+                    );
+                    continue;
+                }
+                non_empty_entries.push((e, prose));
+            }
+            if non_empty_entries.is_empty() {
+                continue;
+            }
+            let mut sorted_ids: Vec<String> = non_empty_entries
+                .iter()
+                .map(|(e, _)| e.id.clone())
+                .collect();
             sorted_ids.sort();
             if existing_party_move_proposal_covers(
                 tx,
@@ -770,11 +1233,9 @@ fn move_party_memories_tx(
             )? {
                 continue;
             }
-            let mut parsed_cache = HashMap::new();
             let mut before_lines = Vec::new();
             let mut after_lines = Vec::new();
-            for e in &source_entries {
-                let prose = read_entry_prose(tx, &src, &mut parsed_cache, e)?;
+            for (e, prose) in &non_empty_entries {
                 before_lines.push(format!("{} :: - {}", e.rel_path, prose.trim()));
                 after_lines.push(format!("{} :: - {}", target.rel_path, prose.trim()));
             }
@@ -800,15 +1261,15 @@ fn move_party_memories_tx(
                 entry_ids: sorted_ids,
             };
             let after_payload = serde_json::to_string(&proposal)?;
-            let first_heading = source_entries
+            let first_heading = non_empty_entries
                 .first()
-                .map(|e| e.heading_path.as_str())
+                .map(|(e, _)| e.heading_path.as_str())
                 .unwrap_or("");
             let rev = MemoryRevisions(tx).insert(&NewMemoryRevision {
                 workspace_id: params.ws,
                 source_id: &src.id,
                 rel_path: &target.rel_path,
-                entry_id: source_entries.first().map(|e| e.id.as_str()),
+                entry_id: non_empty_entries.first().map(|(e, _)| e.id.as_str()),
                 op: RevisionOp::Update,
                 write_mode: WriteMode::Propose,
                 status: RevisionStatus::Proposed,
@@ -836,19 +1297,17 @@ fn move_party_memories_tx(
             continue;
         }
 
-        // DirectWrite (or approved Propose revision execution).
-        let root = folder_root(&src)
-            .ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
-        let from_rel = target_rel_path("party", params.from_party_id);
+        // DirectWrite (or approved Propose revision execution). Group by each entry's actual
+        // `rel_path` so custom non-canonical paths and `from_rel == into_rel` update and restore
+        // accurately with one snapshot record per `(source_id, from_rel)`.
         let into_rel = target.rel_path.clone();
-        guard.snapshot(&root, &into_rel)?;
-        guard.snapshot(&root, &from_rel)?;
-
-        let from_raw_before = read_memory_file_from_disk(&src, &from_rel)?;
-        let into_raw_before = read_memory_file_from_disk(&src, &into_rel)?;
-        let mut from_md = from_raw_before.clone().unwrap_or_default();
-        let mut into_md = into_raw_before.clone().unwrap_or_default();
-        let mut parsed_cache = HashMap::new();
+        let mut by_rel_path: BTreeMap<String, Vec<MemoryEntryRow>> = BTreeMap::new();
+        for entry in source_entries {
+            by_rel_path
+                .entry(entry.rel_path.clone())
+                .or_default()
+                .push(entry);
+        }
 
         // Check whether target already has an active Overview in this source.
         let mut target_has_overview = MemoryEntries(tx)
@@ -856,396 +1315,502 @@ fn move_party_memories_tx(
             .into_iter()
             .any(|e| e.source_id == src.id && e.kind == MemoryKind::Overview);
 
-        // Pre-pass: extract prose and snapshot pre-move records before modifying files.
-        let mut prepared = Vec::with_capacity(source_entries.len());
-        for entry in source_entries {
-            let prose = read_entry_prose(tx, &src, &mut parsed_cache, &entry)?;
-            let record = entry_record_from_row(&entry, prose.clone());
-            prepared.push((entry, prose, record));
-        }
-
-        let mut moved_entries = Vec::new();
-        let mut deduped = Vec::new();
-        let mut dropped_overviews = Vec::new();
-        let mut before_diff_lines = Vec::new();
-        let mut after_diff_lines = Vec::new();
-
-        for (entry, prose, mut record) in prepared {
-            let entry_rel = entry.rel_path.clone();
-            if entry_rel != from_rel {
-                guard.snapshot(&root, &entry_rel)?;
+        for (from_rel, rel_entries) in by_rel_path {
+            let same_file = from_rel == into_rel;
+            let mut parsed_cache = HashMap::new();
+            let mut prepared = Vec::with_capacity(rel_entries.len());
+            for entry in rel_entries {
+                let prose = read_entry_prose(tx, &src, &mut parsed_cache, &entry)?;
+                if prose.trim().is_empty() {
+                    tracing::warn!(
+                        ws = params.ws,
+                        source_id = %src.id,
+                        rel_path = %entry.rel_path,
+                        entry_id = %entry.id,
+                        "skipping party memory entry with empty prose to avoid writing an empty bullet"
+                    );
+                    continue;
+                }
+                let record = entry_record_from_row(&entry, prose.clone());
+                prepared.push((entry, prose, record));
             }
-            if !from_md.is_empty() && entry_rel == from_rel {
-                let (next_from, _) = render_remove_entry_block(&from_rel, &from_md, &entry);
-                from_md = next_from;
-            } else if entry_rel != from_rel
-                && let Some(other_raw) = read_memory_file_from_disk(&src, &entry_rel)?
-            {
-                let (next_other, _) = render_remove_entry_block(&entry_rel, &other_raw, &entry);
-                let _ = atomic_write_file(&root, &entry_rel, &next_other)?;
-            }
-
-            before_diff_lines.push(prose.clone());
-
-            if entry.kind == MemoryKind::Overview && target_has_overview {
-                let archived_anchor = format!("dropped_overview_{}_{}", entry.id, params.now);
-                MemoryEntries(tx).mark_deleted_and_archive_anchor(
-                    &entry.id,
-                    &archived_anchor,
-                    params.now,
-                )?;
-                crate::index::remove(tx, "memory_entry", &entry.id)?;
-                tx.memory_index().remove_all(params.ws, &entry.id)?;
-                dropped_overviews.push(DroppedOverviewRecord { entry: record });
+            if prepared.is_empty() {
                 continue;
             }
 
-            if entry.kind != MemoryKind::Overview
-                && !prose.trim().is_empty()
-                && let Some(dup) = find_duplicate_active_entry(
-                    tx,
-                    params.ws,
-                    &target.subject_type,
-                    &target.subject_id,
-                    &prose,
-                )?
-                && dup.id != entry.id
-            {
-                let target_prev_episode_count = dup.episode_count;
-                let target_prev_confidence_tier = dup.confidence_tier;
-                let mut added_target_episode_keys = Vec::new();
-                let source_evs = MemoryEvidences(tx).list_for_entry(&entry.id)?;
-                if source_evs.is_empty() {
-                    let fallback_ep = format!("dedup:{}:{}", params.from_party_id, entry.id);
-                    if MemoryEvidences(tx).add(&NewMemoryEvidence {
-                        workspace_id: params.ws,
-                        entry_id: &dup.id,
-                        origin_kind: if is_self_sweep {
-                            EVIDENCE_ORIGIN_SELF_PARTY_SWEEP
-                        } else {
-                            EVIDENCE_ORIGIN_PARTY_MERGE
-                        },
-                        origin_id: params.merge_id.unwrap_or(params.from_party_id),
-                        origin_label: &target.doc_title,
-                        episode_key: &fallback_ep,
-                        quote_hash: &entry.content_sha256,
-                        rationale: reason,
-                        source_tier: entry.source_tier,
-                        now: params.now,
-                    })? {
-                        added_target_episode_keys.push(fallback_ep);
+            guard.snapshot(&root, &from_rel)?;
+            if !same_file {
+                guard.snapshot(&root, &into_rel)?;
+            }
+
+            let from_raw_before = read_memory_file_from_disk(&src, &from_rel)?;
+            let into_raw_before = if same_file {
+                from_raw_before.clone()
+            } else {
+                read_memory_file_from_disk(&src, &into_rel)?
+            };
+            let mut from_md = from_raw_before.clone().unwrap_or_default();
+            let mut into_md = if same_file {
+                String::new()
+            } else {
+                into_raw_before.clone().unwrap_or_default()
+            };
+            let mut same_file_modified = false;
+
+            let mut moved_entries = Vec::new();
+            let mut deduped = Vec::new();
+            let mut dropped_overviews = Vec::new();
+            let mut before_diff_lines = Vec::new();
+            let mut after_diff_lines = Vec::new();
+
+            for (entry, prose, mut record) in prepared {
+                before_diff_lines.push(prose.clone());
+
+                if entry.kind == MemoryKind::Overview && target_has_overview {
+                    if !from_md.is_empty() {
+                        let (next_from, removed) =
+                            render_remove_entry_block(&from_rel, &from_md, &entry);
+                        from_md = next_from;
+                        same_file_modified |= removed;
                     }
-                } else {
-                    for ev in source_evs {
+                    let archived_anchor = format!("dropped_overview_{}_{}", entry.id, params.now);
+                    MemoryEntries(tx).mark_deleted_and_archive_anchor(
+                        &entry.id,
+                        &archived_anchor,
+                        params.now,
+                    )?;
+                    crate::index::remove(tx, "memory_entry", &entry.id)?;
+                    tx.memory_index().remove_all(params.ws, &entry.id)?;
+                    dropped_overviews.push(DroppedOverviewRecord { entry: record });
+                    continue;
+                }
+
+                if entry.kind != MemoryKind::Overview
+                    && let Some(dup) = find_duplicate_active_entry(
+                        tx,
+                        params.ws,
+                        &target.subject_type,
+                        &target.subject_id,
+                        &prose,
+                    )?
+                    && dup.id != entry.id
+                {
+                    if !from_md.is_empty() {
+                        let (next_from, removed) =
+                            render_remove_entry_block(&from_rel, &from_md, &entry);
+                        from_md = next_from;
+                        same_file_modified |= removed;
+                    }
+                    let target_prev_episode_count = dup.episode_count;
+                    let target_prev_confidence_tier = dup.confidence_tier;
+                    let mut added_target_episode_keys = Vec::new();
+                    let source_evs = MemoryEvidences(tx).list_for_entry(&entry.id)?;
+                    if source_evs.is_empty() {
+                        let fallback_ep = format!("dedup:{}:{}", params.from_party_id, entry.id);
                         if MemoryEvidences(tx).add(&NewMemoryEvidence {
                             workspace_id: params.ws,
                             entry_id: &dup.id,
-                            origin_kind: &ev.origin_kind,
-                            origin_id: &ev.origin_id,
-                            origin_label: &ev.origin_label,
-                            episode_key: &ev.episode_key,
-                            quote_hash: &ev.quote_hash,
-                            rationale: &ev.rationale,
-                            source_tier: ev.source_tier,
+                            origin_kind: if is_self_sweep {
+                                EVIDENCE_ORIGIN_SELF_PARTY_SWEEP
+                            } else {
+                                EVIDENCE_ORIGIN_PARTY_MERGE
+                            },
+                            origin_id: params.merge_id.unwrap_or(params.from_party_id),
+                            origin_label: &target.doc_title,
+                            episode_key: &fallback_ep,
+                            quote_hash: &entry.content_sha256,
+                            rationale: reason,
+                            source_tier: entry.source_tier,
                             now: params.now,
                         })? {
-                            added_target_episode_keys.push(ev.episode_key);
+                            added_target_episode_keys.push(fallback_ep);
+                        }
+                    } else {
+                        for ev in source_evs {
+                            if MemoryEvidences(tx).add(&NewMemoryEvidence {
+                                workspace_id: params.ws,
+                                entry_id: &dup.id,
+                                origin_kind: &ev.origin_kind,
+                                origin_id: &ev.origin_id,
+                                origin_label: &ev.origin_label,
+                                episode_key: &ev.episode_key,
+                                quote_hash: &ev.quote_hash,
+                                rationale: &ev.rationale,
+                                source_tier: ev.source_tier,
+                                now: params.now,
+                            })? {
+                                added_target_episode_keys.push(ev.episode_key);
+                            }
                         }
                     }
-                }
-                let new_ep_count = MemoryEvidences(tx)
-                    .distinct_episode_count(&dup.id)?
-                    .max(dup.episode_count);
-                let new_conf = compute_confidence(&crate::policy::ConfidenceInput {
-                    origin_class: dup.origin_class,
-                    source_tier: dup.source_tier,
-                    episode_count: new_ep_count,
-                    correction_count: dup.correction_count,
-                    has_conflict: dup.has_conflict,
-                    is_explicit_rule: dup.origin_class == OriginClass::OwnerExplicit,
-                    promote_min_episodes: PROMOTE_MIN_EPISODES,
-                });
-                MemoryEntries(tx).bump_episode(&dup.id, new_ep_count, new_conf, params.now)?;
+                    let new_ep_count = MemoryEvidences(tx)
+                        .distinct_episode_count(&dup.id)?
+                        .max(dup.episode_count);
+                    let new_conf = compute_confidence(&crate::policy::ConfidenceInput {
+                        origin_class: dup.origin_class,
+                        source_tier: dup.source_tier,
+                        episode_count: new_ep_count,
+                        correction_count: dup.correction_count,
+                        has_conflict: dup.has_conflict,
+                        is_explicit_rule: dup.origin_class == OriginClass::OwnerExplicit,
+                        promote_min_episodes: PROMOTE_MIN_EPISODES,
+                    });
+                    MemoryEntries(tx).bump_episode(&dup.id, new_ep_count, new_conf, params.now)?;
 
-                let archived_anchor = format!("dedup_merged_{}_{}", entry.id, params.now);
-                MemoryEntries(tx).mark_deleted_and_archive_anchor(
-                    &entry.id,
-                    &archived_anchor,
+                    let archived_anchor = format!("dedup_merged_{}_{}", entry.id, params.now);
+                    MemoryEntries(tx).mark_deleted_and_archive_anchor(
+                        &entry.id,
+                        &archived_anchor,
+                        params.now,
+                    )?;
+                    crate::index::remove(tx, "memory_entry", &entry.id)?;
+                    tx.memory_index().remove_all(params.ws, &entry.id)?;
+                    deduped.push(DedupedEntryRecord {
+                        entry: record,
+                        target_entry_id: dup.id,
+                        target_prev_episode_count,
+                        target_prev_confidence_tier,
+                        added_target_episode_keys,
+                    });
+                    continue;
+                }
+
+                // Standard relocation keeping `entry.id` unchanged so existing evidence/links survive.
+                if entry.kind == MemoryKind::Overview {
+                    target_has_overview = true;
+                }
+                let heading = heading_for_kind(entry.kind);
+                if same_file {
+                    let already_present = !from_md.is_empty()
+                        && find_parsed_block(&parse_memory_file(&into_rel, &from_md), &entry)
+                            .is_some();
+                    if !already_present {
+                        from_md = render_append_block(
+                            if from_md.trim().is_empty() {
+                                None
+                            } else {
+                                Some(&from_md)
+                            },
+                            &target.doc_title,
+                            &target.subject_type,
+                            &target.subject_id,
+                            src.level,
+                            &src.visibility,
+                            heading,
+                            &prose,
+                        );
+                        same_file_modified = true;
+                    }
+                } else {
+                    if !from_md.is_empty() {
+                        let (next_from, _) = render_remove_entry_block(&from_rel, &from_md, &entry);
+                        from_md = next_from;
+                    }
+                    // Always append under the canonical section heading for `entry.kind` so nested
+                    // `Heading > Sub` paths do not become literal `## Heading > Sub` headings.
+                    into_md = render_append_block(
+                        if into_md.trim().is_empty() {
+                            None
+                        } else {
+                            Some(&into_md)
+                        },
+                        &target.doc_title,
+                        &target.subject_type,
+                        &target.subject_id,
+                        src.level,
+                        &src.visibility,
+                        heading,
+                        &prose,
+                    );
+                }
+                after_diff_lines.push(prose.clone());
+                record.reattributed = target.reattribute;
+                moved_entries.push((entry, record));
+            }
+
+            let mut into_raw_after = into_raw_before.clone();
+            let finalized_records = if same_file {
+                if !moved_entries.is_empty() {
+                    if let Some(updated_fm) = rewrite_front_matter_subject(
+                        &from_md,
+                        "party",
+                        params.from_party_id,
+                        &target.subject_type,
+                        &target.subject_id,
+                    ) {
+                        from_md = updated_fm;
+                        same_file_modified = true;
+                    }
+                    let into_doc = if same_file_modified || from_raw_before.is_none() {
+                        let (into_size, into_mtime) =
+                            atomic_write_file(&root, &into_rel, &from_md)?;
+                        ensure_active_doc(
+                            tx,
+                            ActiveDocSpec {
+                                ws: params.ws,
+                                src_id: &src.id,
+                                rel_path: &into_rel,
+                                title: &target.doc_title,
+                                size: into_size,
+                                mtime: into_mtime,
+                                actor: params.actor,
+                                now: params.now,
+                            },
+                        )?
+                    } else if let Some(existing_doc) =
+                        Documents(tx).doc_by_ref(&src.id, &into_rel)?
+                        && existing_doc.status == "active"
+                    {
+                        existing_doc
+                    } else {
+                        let (into_size, into_mtime) =
+                            atomic_write_file(&root, &into_rel, &from_md)?;
+                        ensure_active_doc(
+                            tx,
+                            ActiveDocSpec {
+                                ws: params.ws,
+                                src_id: &src.id,
+                                rel_path: &into_rel,
+                                title: &target.doc_title,
+                                size: into_size,
+                                mtime: into_mtime,
+                                actor: params.actor,
+                                now: params.now,
+                            },
+                        )?
+                    };
+                    let finalized = apply_relocated_entries_tx(
+                        tx,
+                        &params,
+                        &target,
+                        &into_rel,
+                        &into_doc,
+                        is_self_sweep,
+                        reason,
+                        moved_entries,
+                        &mut outcome.prior_entries_audit,
+                    )?;
+                    reconcile_memory_file(tx, &into_doc, &src, &from_md, params.now)?;
+                    into_raw_after = Some(from_md.clone());
+                    finalized
+                } else {
+                    into_raw_after = finalize_source_file_after_removal_tx(
+                        tx,
+                        &root,
+                        &src,
+                        &from_rel,
+                        from_raw_before.as_deref(),
+                        &from_md,
+                        params.now,
+                    )?;
+                    Vec::new()
+                }
+            } else {
+                let finalized = if !moved_entries.is_empty() {
+                    let (into_size, into_mtime) = atomic_write_file(&root, &into_rel, &into_md)?;
+                    let into_doc = ensure_active_doc(
+                        tx,
+                        ActiveDocSpec {
+                            ws: params.ws,
+                            src_id: &src.id,
+                            rel_path: &into_rel,
+                            title: &target.doc_title,
+                            size: into_size,
+                            mtime: into_mtime,
+                            actor: params.actor,
+                            now: params.now,
+                        },
+                    )?;
+                    let finalized = apply_relocated_entries_tx(
+                        tx,
+                        &params,
+                        &target,
+                        &into_rel,
+                        &into_doc,
+                        is_self_sweep,
+                        reason,
+                        moved_entries,
+                        &mut outcome.prior_entries_audit,
+                    )?;
+                    // Reconcile into_doc once all relocated rows sit on `into_rel` with matching hashes.
+                    reconcile_memory_file(tx, &into_doc, &src, &into_md, params.now)?;
+                    into_raw_after = Some(into_md.clone());
+                    finalized
+                } else {
+                    Vec::new()
+                };
+                let _ = finalize_source_file_after_removal_tx(
+                    tx,
+                    &root,
+                    &src,
+                    &from_rel,
+                    from_raw_before.as_deref(),
+                    &from_md,
                     params.now,
                 )?;
-                crate::index::remove(tx, "memory_entry", &entry.id)?;
-                tx.memory_index().remove_all(params.ws, &entry.id)?;
-                deduped.push(DedupedEntryRecord {
-                    entry: record,
-                    target_entry_id: dup.id,
-                    target_prev_episode_count,
-                    target_prev_confidence_tier,
-                    added_target_episode_keys,
-                });
-                continue;
-            }
+                finalized
+            };
 
-            // Standard relocation keeping `entry.id` unchanged so existing evidence/links survive.
-            if entry.kind == MemoryKind::Overview {
-                target_has_overview = true;
-            }
-            // Always append under the canonical section heading for `entry.kind` so nested
-            // `Heading > Sub` paths do not become literal `## Heading > Sub` headings.
-            let heading = heading_for_kind(entry.kind);
-            into_md = render_append_block(
-                if into_md.trim().is_empty() {
-                    None
-                } else {
-                    Some(&into_md)
-                },
-                &target.doc_title,
-                &target.subject_type,
-                &target.subject_id,
-                src.level,
-                &src.visibility,
-                heading,
-                &prose,
-            );
-            after_diff_lines.push(prose.clone());
-            record.reattributed = target.reattribute;
-            moved_entries.push((entry, record));
-        }
-
-        let mut into_raw_after = into_raw_before.clone();
-        let mut finalized_records = Vec::with_capacity(moved_entries.len());
-        if !moved_entries.is_empty() {
-            let (into_size, into_mtime) = atomic_write_file(&root, &into_rel, &into_md)?;
-            let into_doc = ensure_active_doc(
-                tx,
-                ActiveDocSpec {
-                    ws: params.ws,
-                    src_id: &src.id,
+            if !params.force_direct
+                && (!finalized_records.is_empty()
+                    || !deduped.is_empty()
+                    || !dropped_overviews.is_empty())
+            {
+                let diff =
+                    make_diff_preview(&before_diff_lines.join("\n"), &after_diff_lines.join("\n"));
+                let _ = MemoryRevisions(tx).insert(&NewMemoryRevision {
+                    workspace_id: params.ws,
+                    source_id: &src.id,
                     rel_path: &into_rel,
-                    title: &target.doc_title,
-                    size: into_size,
-                    mtime: into_mtime,
+                    entry_id: finalized_records.first().map(|r| r.entry_id.as_str()),
+                    op: RevisionOp::Update,
+                    write_mode: src.write_mode,
+                    status: RevisionStatus::Applied,
+                    heading_path: finalized_records
+                        .first()
+                        .map(|r| r.prev_heading_path.as_str())
+                        .unwrap_or(""),
+                    before_block: &from_rel,
+                    after_block: &into_rel,
+                    diff_preview: &diff,
+                    reason,
+                    origin_class: if target.reattribute {
+                        OriginClass::OwnerReattributed.code()
+                    } else {
+                        finalized_records
+                            .first()
+                            .map(|r| r.prev_origin_class.code())
+                            .unwrap_or(OriginClass::OwnerExplicit.code())
+                    },
                     actor: params.actor,
                     now: params.now,
-                },
-            )?;
-
-            for (idx, (entry, mut record)) in moved_entries.into_iter().enumerate() {
-                let (new_tier, new_origin, new_conf, new_verified_at) =
-                    if let Some(cause) = target.reattribution_cause {
-                        let plan = reattribute_on_self_merge(
-                            cause,
-                            entry.origin_class,
-                            entry.source_tier,
-                            entry.has_conflict,
-                            entry.episode_count,
-                            PROMOTE_MIN_EPISODES,
-                        );
-                        outcome.prior_entries_audit.push(json!({
-                            "entry_id": entry.id,
-                            "prev_source_tier": entry.source_tier.as_i64(),
-                            "prev_origin_class": entry.origin_class.code(),
-                            "prev_confidence_tier": entry.confidence_tier.code(),
-                        }));
-                        (
-                            plan.source_tier,
-                            plan.origin_class,
-                            plan.confidence_tier,
-                            plan.verified_at,
-                        )
-                    } else {
-                        (
-                            entry.source_tier,
-                            entry.origin_class,
-                            entry.confidence_tier,
-                            entry.verified_at,
-                        )
-                    };
-
-                // Assign a collision-free staging anchor before calling `reconcile_memory_file`
-                // so `UNIQUE(source_id, rel_path, block_anchor)` cannot fail across multi-entry moves.
-                let temp_anchor = format!("move_{}_{}", entry.id, idx);
-                MemoryEntries(tx).relocate_entry(
-                    &entry.id,
-                    &RelocateEntry {
-                        rel_path: &into_rel,
-                        doc_id: Some(&into_doc.id),
-                        block_anchor: &temp_anchor,
-                        obsidian_id: entry.obsidian_id.as_deref(),
-                        heading_path: &entry.heading_path,
-                        line_start: entry.line_start,
-                        line_end: entry.line_end,
-                        subject_type: &target.subject_type,
-                        subject_id: &target.subject_id,
-                        source_tier: new_tier,
-                        origin_class: new_origin,
-                        confidence_tier: new_conf,
-                        episode_count: entry.episode_count,
-                        correction_count: entry.correction_count,
-                        has_conflict: entry.has_conflict,
-                        level: entry.level,
-                        visibility: &entry.visibility,
-                        status: entry.status,
-                        verified_at: new_verified_at,
-                        now: params.now,
-                    },
-                )?;
-
-                if target.reattribute {
-                    let origin_kind = if is_self_sweep {
-                        EVIDENCE_ORIGIN_SELF_PARTY_SWEEP
-                    } else {
-                        EVIDENCE_ORIGIN_PARTY_MERGE
-                    };
-                    let origin_id = params.merge_id.unwrap_or(params.from_party_id);
-                    let ep_key = format!("{origin_kind}:{origin_id}:{}", entry.id);
-                    let added = MemoryEvidences(tx).add(&NewMemoryEvidence {
-                        workspace_id: params.ws,
-                        entry_id: &entry.id,
-                        origin_kind,
-                        origin_id,
-                        origin_label: &target.doc_title,
-                        episode_key: &ep_key,
-                        quote_hash: &entry.content_sha256,
-                        rationale: reason,
-                        source_tier: SourceTrustTier::Tier1Owner,
-                        now: params.now,
-                    })?;
-                    if added {
-                        record.added_evidence_episode_key = Some(ep_key);
-                    }
-                }
-                finalized_records.push(record);
+                    applied_at: Some(params.now),
+                })?;
             }
 
-            // Reconcile into_doc once all relocated rows sit on `into_rel` with matching hashes.
-            reconcile_memory_file(tx, &into_doc, &src, &into_md, params.now)?;
-            into_raw_after = Some(into_md.clone());
+            metrics::counter!(
+                "steve_memory_party_moves_total",
+                "mode" => "direct_write",
+                "result" => "moved"
+            )
+            .increment(finalized_records.len() as u64);
+
+            outcome.moved.sources.push(MovedSourceFile {
+                source_id: src.id.clone(),
+                from_rel_path: from_rel,
+                into_rel_path: into_rel.clone(),
+                from_raw_before,
+                into_raw_before,
+                into_raw_after,
+                entries: finalized_records,
+                deduped,
+                dropped_overviews,
+            });
         }
-
-        // Remove emptied `people/<from>.md` (and detach `status='deleted'` rows BEFORE delete_doc_row
-        // so `ON DELETE CASCADE` on `memory_entries.doc_id` preserves deduped/dropped audit history).
-        let remaining_from_blocks = !parse_memory_file(&from_rel, &from_md).blocks.is_empty();
-        let remaining_from_live = MemoryEntries(tx)
-            .by_source_path(&src.id, &from_rel)?
-            .into_iter()
-            .any(|e| e.status != EntryStatus::Deleted);
-        if !remaining_from_blocks && !remaining_from_live {
-            remove_memory_file_if_exists(&root, &from_rel)?;
-            if let Some(fd) = Documents(tx).doc_by_ref(&src.id, &from_rel)? {
-                MemoryEntries(tx).detach_deleted_from_doc(&fd.id)?;
-                Documents(tx).delete_doc_row(&fd.id)?;
-            }
-        } else if let Some(fd) = Documents(tx).doc_by_ref(&src.id, &from_rel)? {
-            let (fsize, fmtime) = atomic_write_file(&root, &from_rel, &from_md)?;
-            Documents(tx).set_doc_seen(&fd.id, fsize, fmtime, params.now)?;
-            let fd = Documents(tx).doc(&fd.id)?.unwrap_or(fd);
-            reconcile_memory_file(tx, &fd, &src, &from_md, params.now)?;
-        }
-
-        if !params.force_direct
-            && (!finalized_records.is_empty()
-                || !deduped.is_empty()
-                || !dropped_overviews.is_empty())
-        {
-            let diff =
-                make_diff_preview(&before_diff_lines.join("\n"), &after_diff_lines.join("\n"));
-            let _ = MemoryRevisions(tx).insert(&NewMemoryRevision {
-                workspace_id: params.ws,
-                source_id: &src.id,
-                rel_path: &into_rel,
-                entry_id: finalized_records.first().map(|r| r.entry_id.as_str()),
-                op: RevisionOp::Update,
-                write_mode: src.write_mode,
-                status: RevisionStatus::Applied,
-                heading_path: finalized_records
-                    .first()
-                    .map(|r| r.prev_heading_path.as_str())
-                    .unwrap_or(""),
-                before_block: &from_rel,
-                after_block: &into_rel,
-                diff_preview: &diff,
-                reason,
-                origin_class: if target.reattribute {
-                    OriginClass::OwnerReattributed.code()
-                } else {
-                    finalized_records
-                        .first()
-                        .map(|r| r.prev_origin_class.code())
-                        .unwrap_or(OriginClass::OwnerExplicit.code())
-                },
-                actor: params.actor,
-                now: params.now,
-                applied_at: Some(params.now),
-            })?;
-        }
-
-        metrics::counter!(
-            "steve_memory_party_moves_total",
-            "mode" => "direct_write",
-            "result" => "moved"
-        )
-        .increment(finalized_records.len() as u64);
-
-        outcome.moved.sources.push(MovedSourceFile {
-            source_id: src.id,
-            from_rel_path: from_rel,
-            into_rel_path: into_rel,
-            from_raw_before,
-            into_raw_before,
-            into_raw_after,
-            entries: finalized_records,
-            deduped,
-            dropped_overviews,
-        });
     }
 
-    // Relocate workspace-wide pending observations and rejection tombstones when moving ALL sources.
+    // Relocate workspace-wide pending observations and rejection tombstones when moving ALL sources,
+    // unless `target.reattribute` is true and live entries remain deferred behind `Propose` or
+    // `ReadOnly` sources (or all actionable folder sources in the workspace are `ReadOnly`).
     if params.source_filter.is_none() && params.entry_id_filter.is_none() {
-        for obs in
-            Observations(tx).list_pending_for_subject(params.ws, "party", params.from_party_id)?
-        {
-            let (new_tier, new_origin) = if target.reattribute {
-                (SourceTrustTier::Tier1Owner, OriginClass::OwnerReattributed)
+        let defer_reattribution = if target.reattribute {
+            if !outcome.moved.proposed_revision_ids.is_empty()
+                || !outcome.moved.read_only_skipped.is_empty()
+            {
+                true
             } else {
-                (obs.source_tier, obs.origin_class)
-            };
-            if Observations(tx).relocate(
-                &obs.id,
-                &target.subject_type,
-                &target.subject_id,
-                &target.rel_path,
-                new_tier,
-                new_origin,
+                let actionable_sources = load_actionable_memory_sources(tx, params.ws)?;
+                me_reattribution_blocked_by_sources(
+                    tx,
+                    params.ws,
+                    params.from_party_id,
+                    &actionable_sources,
+                )? || has_open_party_move_proposal(
+                    tx,
+                    params.ws,
+                    params.from_party_id,
+                    &target.subject_type,
+                    &target.subject_id,
+                    reason,
+                )?
+            }
+        } else {
+            false
+        };
+        if defer_reattribution {
+            tracing::debug!(
+                ws = params.ws,
+                from = params.from_party_id,
+                "deferring observation and tombstone reattribution until memory entries land in me.md"
+            );
+        } else {
+            relocate_observations_and_tombstones_tx(
+                tx,
+                params.ws,
+                params.from_party_id,
+                &target,
                 params.now,
-            )? {
-                outcome.moved.observations.push(MovedObservationRecord {
-                    id: obs.id,
-                    prev_subject_type: obs.subject_type,
-                    prev_subject_id: obs.subject_id,
-                    prev_target_rel_path: obs.target_rel_path,
-                    prev_source_tier: obs.source_tier,
-                    prev_origin_class: obs.origin_class,
-                });
-            }
-        }
-
-        for rej in
-            RejectedPatterns(tx).list_for_subject(params.ws, "party", params.from_party_id)?
-        {
-            if RejectedPatterns(tx).relocate(&rej.id, &target.subject_type, &target.subject_id)? {
-                outcome
-                    .moved
-                    .rejected_patterns
-                    .push(MovedRejectedPatternRecord {
-                        id: rej.id,
-                        prev_subject_type: rej.subject_type,
-                        prev_subject_id: rej.subject_id,
-                    });
-            }
+                &mut outcome.moved,
+            )?;
         }
     }
 
     Ok(outcome)
+}
+
+fn append_restored_entry_block(buf: String, doc_title: &str, rec: &MovedEntryRecord) -> String {
+    render_append_block(
+        if buf.trim().is_empty() {
+            None
+        } else {
+            Some(&buf)
+        },
+        doc_title,
+        &rec.prev_subject_type,
+        &rec.prev_subject_id,
+        rec.prev_level,
+        &rec.prev_visibility,
+        heading_for_kind(rec.kind),
+        &rec.block_text,
+    )
+}
+
+fn recompute_dedup_targets_after_split_tx(
+    tx: &mut W<'_>,
+    affected_targets: &[String],
+    now: i64,
+) -> ApiResult<()> {
+    for target_id in affected_targets {
+        let Some(target_row) = MemoryEntries(tx).get(target_id)? else {
+            continue;
+        };
+        if target_row.status == EntryStatus::Deleted {
+            continue;
+        }
+        let ep_count = MemoryEvidences(tx)
+            .distinct_episode_count(target_id)?
+            .max(1);
+        let recomputed = compute_confidence(&crate::policy::ConfidenceInput {
+            origin_class: target_row.origin_class,
+            source_tier: target_row.source_tier,
+            episode_count: ep_count,
+            correction_count: target_row.correction_count,
+            has_conflict: target_row.has_conflict,
+            is_explicit_rule: target_row.origin_class == OriginClass::OwnerExplicit,
+            promote_min_episodes: PROMOTE_MIN_EPISODES,
+        });
+        let final_conf = if matches!(
+            target_row.origin_class,
+            OriginClass::OwnerFile | OriginClass::OwnerEdited
+        ) || target_row.confidence_tier == ConfidenceTier::Verified
+        {
+            ConfidenceTier::Verified
+        } else {
+            recomputed
+        };
+        MemoryEntries(tx).bump_episode(target_id, ep_count, final_conf, now)?;
+    }
+    Ok(())
 }
 
 fn restore_moved_memory_tx(
@@ -1254,26 +1819,121 @@ fn restore_moved_memory_tx(
     ctx: &SplitContext<'_>,
     moved: &MovedMemory,
 ) -> ApiResult<()> {
+    // Dismiss any still-pending `Propose`-mode move revisions created for this merge.
+    for rev_id in &moved.proposed_revision_ids {
+        if let Some(rev) = MemoryRevisions(tx).get(rev_id)?
+            && rev.workspace_id == ctx.ws
+            && rev.status == RevisionStatus::Proposed
+        {
+            MemoryRevisions(tx).set_status(
+                &rev.id,
+                RevisionStatus::Dismissed,
+                None,
+                Some(ctx.now),
+            )?;
+            crate::state::emit_change(tx, ctx.ws, &rev.id);
+        }
+    }
+
     for src_file in moved.sources.iter().rev() {
         let Some(src) = Documents(tx).source(&src_file.source_id)? else {
+            tracing::warn!(
+                ws = ctx.ws,
+                source_id = %src_file.source_id,
+                "skipping split restore for deleted memory source"
+            );
             continue;
         };
-        let root = folder_root(&src)
-            .ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
-        guard.snapshot(&root, &src_file.into_rel_path)?;
-        guard.snapshot(&root, &src_file.from_rel_path)?;
+        if src.workspace_id != ctx.ws || src.role != SourceRole::Memory || src.kind != "folder" {
+            return Err(ApiError::conflict(steve_i18n::t!(
+                "knowledge.proposal.file_changed"
+            )));
+        }
+        if src.write_mode == WriteMode::ReadOnly || src.paused {
+            return Err(ApiError::conflict(steve_i18n::t!(
+                "knowledge.proposal.file_changed"
+            )));
+        }
+        let Some(root) = folder_root(&src) else {
+            return Err(ApiError::conflict(steve_i18n::t!(
+                "knowledge.proposal.file_changed"
+            )));
+        };
 
-        // Restore or clean target file (`into_rel_path`).
+        let same_file = src_file.from_rel_path == src_file.into_rel_path;
+        guard.snapshot(&root, &src_file.from_rel_path)?;
+        if !same_file {
+            guard.snapshot(&root, &src_file.into_rel_path)?;
+        }
+
+        let from_doc_title = Contacts::new(tx)
+            .party(ctx.from)?
+            .map(|p| p.name)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| folder::default_title(&src_file.from_rel_path));
+
         let cur_into = read_memory_file_from_disk(&src, &src_file.into_rel_path)?;
-        let into_next_raw: Option<String> =
-            if cur_into.as_deref() == src_file.into_raw_after.as_deref() {
+        let (from_next_raw, into_next_raw) = if same_file {
+            let next_same = if cur_into.as_deref() == src_file.into_raw_after.as_deref() {
+                src_file.from_raw_before.clone().unwrap_or_default()
+            } else {
+                match cur_into.as_deref() {
+                    None => src_file.from_raw_before.clone().unwrap_or_default(),
+                    Some(raw) => {
+                        let mut s = raw.to_string();
+                        if let (Some(before_raw), Some(after_raw)) = (
+                            src_file.from_raw_before.as_deref(),
+                            src_file.into_raw_after.as_deref(),
+                        ) {
+                            let (before_fm, _) =
+                                crate::extract_text::split_front_matter(before_raw);
+                            let (after_fm, _) = crate::extract_text::split_front_matter(after_raw);
+                            if let (Some(bt), Some(bi), Some(at), Some(ai)) = (
+                                before_fm.subject_type.as_deref(),
+                                before_fm.subject_id.as_deref(),
+                                after_fm.subject_type.as_deref(),
+                                after_fm.subject_id.as_deref(),
+                            ) && let Some(restored_fm) =
+                                rewrite_front_matter_subject(&s, at, ai, bt, bi)
+                            {
+                                s = restored_fm;
+                            }
+                        }
+                        let existing_blocks = parse_memory_file(&src_file.from_rel_path, &s);
+                        let mut present_texts: HashSet<String> = existing_blocks
+                            .blocks
+                            .into_iter()
+                            .map(|b| b.text.trim().to_string())
+                            .collect();
+                        for rec in &src_file.entries {
+                            if present_texts.insert(rec.block_text.trim().to_string()) {
+                                s = append_restored_entry_block(s, &from_doc_title, rec);
+                            }
+                        }
+                        for d in &src_file.deduped {
+                            s = append_restored_entry_block(s, &from_doc_title, &d.entry);
+                        }
+                        for ov in &src_file.dropped_overviews {
+                            s = append_restored_entry_block(s, &from_doc_title, &ov.entry);
+                        }
+                        s
+                    }
+                }
+            };
+            (next_same, None)
+        } else {
+            // Restore or clean target file (`into_rel_path`).
+            let into_next = if cur_into.as_deref() == src_file.into_raw_after.as_deref() {
                 // Target file was not edited after merge -> restore exact pre-merge bytes.
                 src_file.into_raw_before.clone()
-            } else {
-                // Owner edited target file after merge -> surgically remove moved blocks only.
-                let mut edited = cur_into.clone().unwrap_or_default();
+            } else if let Some(ref existing_into) = cur_into {
+                // Owner edited target file after merge -> surgically remove live moved blocks still residing here.
+                let mut edited = existing_into.clone();
                 for rec in &src_file.entries {
-                    if let Some(live) = MemoryEntries(tx).get(&rec.entry_id)? {
+                    if let Some(live) = MemoryEntries(tx).get(&rec.entry_id)?
+                        && live.status != EntryStatus::Deleted
+                        && live.rel_path == src_file.into_rel_path
+                    {
                         let (next, _) =
                             render_remove_entry_block(&src_file.into_rel_path, &edited, &live);
                         edited = next;
@@ -1288,63 +1948,36 @@ fn restore_moved_memory_tx(
                 } else {
                     Some(edited)
                 }
+            } else {
+                // Target file was deleted completely after merge; do not recreate a 0-byte file.
+                None
             };
 
-        // Restore source file (`from_rel_path`), preferring byte-exact snapshot when unmodified.
-        let cur_from = read_memory_file_from_disk(&src, &src_file.from_rel_path)?;
-        let from_doc_title = Contacts::new(tx)
-            .party(ctx.from)?
-            .map(|p| p.name)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| folder::default_title(&src_file.from_rel_path));
-        let from_next_raw = match cur_from {
-            None => src_file.from_raw_before.clone().unwrap_or_default(),
-            Some(ref s)
-                if parse_memory_file(&src_file.from_rel_path, s)
-                    .blocks
-                    .is_empty() =>
-            {
-                src_file.from_raw_before.clone().unwrap_or_default()
-            }
-            Some(mut s) => {
-                for rec in &src_file.entries {
-                    s = render_append_block(
-                        Some(&s),
-                        &from_doc_title,
-                        &rec.prev_subject_type,
-                        &rec.prev_subject_id,
-                        rec.prev_level,
-                        &rec.prev_visibility,
-                        heading_for_kind(rec.kind),
-                        &rec.block_text,
-                    );
+            // Restore source file (`from_rel_path`), preferring byte-exact snapshot when unmodified.
+            let cur_from = read_memory_file_from_disk(&src, &src_file.from_rel_path)?;
+            let from_next = match cur_from {
+                None => src_file.from_raw_before.clone().unwrap_or_default(),
+                Some(ref s)
+                    if parse_memory_file(&src_file.from_rel_path, s)
+                        .blocks
+                        .is_empty() =>
+                {
+                    src_file.from_raw_before.clone().unwrap_or_default()
                 }
-                for d in &src_file.deduped {
-                    s = render_append_block(
-                        Some(&s),
-                        &from_doc_title,
-                        &d.entry.prev_subject_type,
-                        &d.entry.prev_subject_id,
-                        d.entry.prev_level,
-                        &d.entry.prev_visibility,
-                        heading_for_kind(d.entry.kind),
-                        &d.entry.block_text,
-                    );
+                Some(mut s) => {
+                    for rec in &src_file.entries {
+                        s = append_restored_entry_block(s, &from_doc_title, rec);
+                    }
+                    for d in &src_file.deduped {
+                        s = append_restored_entry_block(s, &from_doc_title, &d.entry);
+                    }
+                    for ov in &src_file.dropped_overviews {
+                        s = append_restored_entry_block(s, &from_doc_title, &ov.entry);
+                    }
+                    s
                 }
-                for ov in &src_file.dropped_overviews {
-                    s = render_append_block(
-                        Some(&s),
-                        &from_doc_title,
-                        &ov.entry.prev_subject_type,
-                        &ov.entry.prev_subject_id,
-                        ov.entry.prev_level,
-                        &ov.entry.prev_visibility,
-                        heading_for_kind(ov.entry.kind),
-                        &ov.entry.block_text,
-                    );
-                }
-                s
-            }
+            };
+            (from_next, into_next)
         };
 
         // Ensure `from_doc` is active in `kb_docs` BEFORE calling `relocate_entry`.
@@ -1384,16 +2017,15 @@ fn restore_moved_memory_tx(
             all_restored_ids.push((rec.entry_id.clone(), rec.block_text.clone()));
         }
 
-        for (idx, d) in src_file.deduped.iter().enumerate() {
+        let mut affected_dedup_targets = Vec::new();
+        let mut seen_dedup_targets = HashSet::new();
+        for (idx, d) in src_file.deduped.iter().enumerate().rev() {
             for ep_key in &d.added_target_episode_keys {
                 MemoryEvidences(tx).delete_by_episode(&d.target_entry_id, ep_key)?;
             }
-            MemoryEntries(tx).bump_episode(
-                &d.target_entry_id,
-                d.target_prev_episode_count,
-                d.target_prev_confidence_tier,
-                ctx.now,
-            )?;
+            if seen_dedup_targets.insert(d.target_entry_id.clone()) {
+                affected_dedup_targets.push(d.target_entry_id.clone());
+            }
             let temp_anchor = format!("split_dedup_{}_{}", d.entry.entry_id, idx);
             restore_entry_record(
                 tx,
@@ -1404,6 +2036,7 @@ fn restore_moved_memory_tx(
             )?;
             all_restored_ids.push((d.entry.entry_id.clone(), d.entry.block_text.clone()));
         }
+        recompute_dedup_targets_after_split_tx(tx, &affected_dedup_targets, ctx.now)?;
 
         for (idx, ov) in src_file.dropped_overviews.iter().enumerate() {
             let temp_anchor = format!("split_ov_{}_{}", ov.entry.entry_id, idx);
@@ -1430,33 +2063,50 @@ fn restore_moved_memory_tx(
                     index_memory_entry_chunk(tx, &row, &src, &fd.title, &fd.r#ref, prose, ctx.now)?;
                 }
             }
+        } else if same_file {
+            let any_remaining = MemoryEntries(tx)
+                .by_source_path(&src.id, &src_file.from_rel_path)?
+                .into_iter()
+                .any(|e| e.status != EntryStatus::Deleted);
+            if !any_remaining {
+                remove_memory_file_if_exists(&root, &src_file.from_rel_path)?;
+                if let Some(fd) = Documents(tx).doc_by_ref(&src.id, &src_file.from_rel_path)? {
+                    MemoryEntries(tx).detach_deleted_from_doc(&fd.id)?;
+                    Documents(tx).delete_doc_row(&fd.id)?;
+                }
+            }
         }
 
-        match into_next_raw {
-            None => {
-                let any_remaining = MemoryEntries(tx)
-                    .by_source_path(&src.id, &src_file.into_rel_path)?
-                    .into_iter()
-                    .any(|e| e.status != EntryStatus::Deleted);
-                if !any_remaining {
-                    remove_memory_file_if_exists(&root, &src_file.into_rel_path)?;
+        if !same_file {
+            match into_next_raw {
+                None => {
+                    let any_remaining = MemoryEntries(tx)
+                        .by_source_path(&src.id, &src_file.into_rel_path)?
+                        .into_iter()
+                        .any(|e| e.status != EntryStatus::Deleted);
+                    if !any_remaining {
+                        remove_memory_file_if_exists(&root, &src_file.into_rel_path)?;
+                        if let Some(id_doc) =
+                            Documents(tx).doc_by_ref(&src.id, &src_file.into_rel_path)?
+                        {
+                            MemoryEntries(tx).detach_deleted_from_doc(&id_doc.id)?;
+                            Documents(tx).delete_doc_row(&id_doc.id)?;
+                        }
+                    }
+                }
+                Some(ref next_md) if cur_into.as_ref() != Some(next_md) => {
+                    let (isize, imtime) =
+                        atomic_write_file(&root, &src_file.into_rel_path, next_md)?;
                     if let Some(id_doc) =
                         Documents(tx).doc_by_ref(&src.id, &src_file.into_rel_path)?
                     {
-                        MemoryEntries(tx).detach_deleted_from_doc(&id_doc.id)?;
-                        Documents(tx).delete_doc_row(&id_doc.id)?;
+                        Documents(tx).set_doc_seen(&id_doc.id, isize, imtime, ctx.now)?;
+                        let id_doc = Documents(tx).doc(&id_doc.id)?.unwrap_or(id_doc);
+                        reconcile_memory_file(tx, &id_doc, &src, next_md, ctx.now)?;
                     }
                 }
+                Some(_) => {}
             }
-            Some(ref next_md) if cur_into.as_ref() != Some(next_md) => {
-                let (isize, imtime) = atomic_write_file(&root, &src_file.into_rel_path, next_md)?;
-                if let Some(id_doc) = Documents(tx).doc_by_ref(&src.id, &src_file.into_rel_path)? {
-                    Documents(tx).set_doc_seen(&id_doc.id, isize, imtime, ctx.now)?;
-                    let id_doc = Documents(tx).doc(&id_doc.id)?.unwrap_or(id_doc);
-                    reconcile_memory_file(tx, &id_doc, &src, next_md, ctx.now)?;
-                }
-            }
-            Some(_) => {}
         }
     }
 
@@ -1522,58 +2172,155 @@ pub fn apply_proposed_party_move(
     actor: &str,
     now: i64,
 ) -> ApiResult<steve_store::knowledge::MemoryRevisionRow> {
-    let proposal: ProposedPartyMove = serde_json::from_str(&rev.after_block)
-        .map_err(|_| ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed")))?;
+    if rev.workspace_id != ws {
+        return Err(ApiError::not_found("revision"));
+    }
+    if rev.status != RevisionStatus::Proposed {
+        return Err(ApiError::conflict(steve_i18n::t!(
+            "knowledge.proposal.already_handled"
+        )));
+    }
+    let conflict = || ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed"));
+    let proposal: ProposedPartyMove =
+        serde_json::from_str(&rev.after_block).map_err(|_| conflict())?;
     if proposal.workspace_id != ws {
         return Err(ApiError::not_found("revision"));
     }
+    if proposal.source_id != rev.source_id {
+        return Err(conflict());
+    }
+    let expected_reason = move_reason(proposal.kind == ProposedMoveKind::SelfPartySweep);
+    if rev.reason != expected_reason {
+        return Err(conflict());
+    }
+    let src = Documents(tx)
+        .source(&proposal.source_id)?
+        .ok_or_else(conflict)?;
+    if actionable_memory_folder_root(ws, &src).is_none() || src.write_mode == WriteMode::ReadOnly {
+        return Err(conflict());
+    }
+
+    let (confirmed, live_self_proof) = match proposal.kind {
+        ProposedMoveKind::Merge => {
+            let mid = proposal.merge_id.as_deref().ok_or_else(conflict)?;
+            let merge_row = ContactMerges(tx)
+                .get_strict::<steve_modules::contacts::merge::Moved>(mid)?
+                .ok_or_else(conflict)?;
+            if merge_row.workspace_id != ws
+                || merge_row.split.is_some()
+                || merge_row.from_id != proposal.from_party_id
+                || merge_row.into_id != proposal.into_party_id
+            {
+                return Err(conflict());
+            }
+            let from_party = Contacts::new(tx)
+                .party(&proposal.from_party_id)?
+                .ok_or_else(conflict)?;
+            if from_party.workspace_id != ws
+                || from_party.status != "merged"
+                || from_party.merged_into.as_deref() != Some(proposal.into_party_id.as_str())
+            {
+                return Err(conflict());
+            }
+            let confirmed = merge_row.moved.confirmed;
+            if proposal.target_subject_type == "me" {
+                let owner_res = resolve_primary_owner_me(tx, ws)?;
+                let still_primary_me = owner_res
+                    .verified_primary_me
+                    .as_ref()
+                    .is_some_and(|(p, _)| p.id == proposal.into_party_id);
+                if !still_primary_me || !confirmed {
+                    return Err(conflict());
+                }
+            }
+            (confirmed, None)
+        }
+        ProposedMoveKind::SelfPartySweep => {
+            if proposal.from_party_id != proposal.into_party_id || proposal.proof.is_none() {
+                return Err(conflict());
+            }
+            let owner_res = resolve_primary_owner_me(tx, ws)?;
+            let (me_party, live_proof) = owner_res.verified_primary_me.ok_or_else(conflict)?;
+            if me_party.id != proposal.from_party_id {
+                return Err(conflict());
+            }
+            (true, Some(live_proof))
+        }
+    };
+
     let id_filter: HashSet<String> = proposal.entry_ids.into_iter().collect();
     let mut guard = FileRollbackGuard::new();
-    let outcome = move_party_memories_tx(
+    let mut outcome = move_party_memories_tx(
         tx,
         &mut guard,
         MoveParams {
             ws,
             from_party_id: &proposal.from_party_id,
             into_party_id: &proposal.into_party_id,
-            confirmed: proposal.reattribute,
+            confirmed,
             merge_id: proposal.merge_id.as_deref(),
             actor,
             now,
-            self_sweep_proof: if proposal.kind == ProposedMoveKind::SelfPartySweep {
-                Some(proposal.proof.unwrap_or(SelfProof::RelsMe))
-            } else {
-                None
-            },
+            self_sweep_proof: live_self_proof,
             source_filter: Some(&proposal.source_id),
             entry_id_filter: Some(&id_filter),
             force_direct: true,
         },
     )?;
-    guard.commit();
+    guard.defer_to_tx(tx);
 
-    if let Some(ref mid) = proposal.merge_id
-        && let Some(mut merge_row) =
-            ContactMerges(tx).get::<steve_modules::contacts::merge::Moved>(mid)?
-        && merge_row.workspace_id == ws
-        && merge_row.split.is_none()
-        && !outcome.moved.sources.is_empty()
-    {
-        let mut existing: MovedMemory = merge_row
-            .moved
-            .hooks
-            .get(HOOK_NAME)
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        existing.merge_from(outcome.moved);
-        merge_row
-            .moved
-            .hooks
-            .insert(HOOK_NAME.to_string(), serde_json::to_value(&existing)?);
-        ContactMerges(tx).update_moved(mid, &merge_row.moved)?;
+    MemoryRevisions(tx).set_status(&rev.id, RevisionStatus::Applied, Some(now), None)?;
+
+    // Once the final deferred proposal for this party completes and no live entries remain on
+    // `Propose` or `ReadOnly` folder sources, relocate pending observations and tombstones too.
+    let target = determine_target_placement(
+        tx,
+        ws,
+        &proposal.from_party_id,
+        &proposal.into_party_id,
+        confirmed,
+        live_self_proof,
+    )?;
+    if !target.blocked_unconfirmed_me {
+        let still_blocked = if target.reattribute {
+            let actionable_sources = load_actionable_memory_sources(tx, ws)?;
+            me_reattribution_blocked_by_sources(
+                tx,
+                ws,
+                &proposal.from_party_id,
+                &actionable_sources,
+            )? || has_open_party_move_proposal(
+                tx,
+                ws,
+                &proposal.from_party_id,
+                &target.subject_type,
+                &target.subject_id,
+                expected_reason,
+            )?
+        } else {
+            false
+        };
+        if !still_blocked {
+            relocate_observations_and_tombstones_tx(
+                tx,
+                ws,
+                &proposal.from_party_id,
+                &target,
+                now,
+                &mut outcome.moved,
+            )?;
+        }
     }
 
-    if proposal.kind == ProposedMoveKind::SelfPartySweep && !outcome.prior_entries_audit.is_empty()
+    if proposal.kind == ProposedMoveKind::Merge
+        && let Some(ref mid) = proposal.merge_id
+        && !outcome.moved.is_empty()
+    {
+        merge_and_persist_memory_hook(tx, ws, mid, outcome.moved)?;
+    }
+
+    if let Some(proof) = live_self_proof
+        && !outcome.prior_entries_audit.is_empty()
     {
         tx.audit(
             ws,
@@ -1583,13 +2330,12 @@ pub fn apply_proposed_party_move(
             &json!({
                 "reason": "self_party_owner",
                 "party_id": proposal.from_party_id,
-                "proof": proposal.proof.map(|p| p.code()).unwrap_or("unknown"),
+                "proof": proof.code(),
                 "entries": outcome.prior_entries_audit,
             }),
         )?;
     }
 
-    MemoryRevisions(tx).set_status(&rev.id, RevisionStatus::Applied, Some(now), None)?;
     tx.audit(
         ws,
         actor,
@@ -1645,24 +2391,37 @@ fn collect_pending_party_work(r: &mut impl Read, ws: &str) -> ApiResult<PendingP
         let Some(ref next_id) = p.merged_into else {
             continue;
         };
+        if next_id == pid {
+            tracing::warn!(
+                ws,
+                party_id = %pid,
+                "kb.sweep: skipping self-loop merged_into reference"
+            );
+            continue;
+        }
         let Some(next) = Contacts::new(r).party(next_id)? else {
             continue;
         };
         if next.workspace_id != ws {
             continue;
         }
-        // Depth = hops remaining from `pid` to canonical active root.
+        // Depth = hops remaining from `pid` to canonical non-merged root (bounded by
+        // `CANONICAL_PARTY_MAX_HOPS` total hops including `pid -> next`).
         let mut depth = 1usize;
         let mut seen = HashSet::from([p.id.clone(), next.id.clone()]);
         let mut cur = next;
-        for _ in 0..CANONICAL_PARTY_MAX_HOPS {
+        let mut reached_non_merged = false;
+        let mut hit_cycle = false;
+        for _ in 1..CANONICAL_PARTY_MAX_HOPS {
             if cur.status != "merged" {
+                reached_non_merged = true;
                 break;
             }
             let Some(ref hop_id) = cur.merged_into else {
                 break;
             };
             if !seen.insert(hop_id.clone()) {
+                hit_cycle = true;
                 break;
             }
             let Some(hop_p) = Contacts::new(r).party(hop_id)? else {
@@ -1673,6 +2432,20 @@ fn collect_pending_party_work(r: &mut impl Read, ws: &str) -> ApiResult<PendingP
             }
             depth += 1;
             cur = hop_p;
+        }
+        if !reached_non_merged && cur.status != "merged" {
+            reached_non_merged = true;
+        }
+        if !reached_non_merged {
+            tracing::warn!(
+                ws,
+                party_id = %pid,
+                next_id = %next_id,
+                hit_cycle,
+                depth,
+                "kb.sweep: skipping merged_into chain that does not reach a non-merged target"
+            );
+            continue;
         }
         hops_with_depth.push((depth, pid.clone(), next_id.clone()));
     }
@@ -1705,14 +2478,26 @@ fn party_has_actionable_work(
     reason: &str,
     sources_cache: &HashMap<String, SourceRow>,
 ) -> ApiResult<bool> {
-    if !Observations(r)
+    let has_obs_or_rej = !Observations(r)
         .list_pending_for_subject(ws, "party", from_id)?
         .is_empty()
         || !RejectedPatterns(r)
             .list_for_subject(ws, "party", from_id)?
-            .is_empty()
-    {
-        return Ok(true);
+            .is_empty();
+    if has_obs_or_rej {
+        let obs_deferred = target_subject_type == "me"
+            && (me_reattribution_blocked_by_sources(r, ws, from_id, sources_cache)?
+                || has_open_party_move_proposal(
+                    r,
+                    ws,
+                    from_id,
+                    target_subject_type,
+                    target_subject_id,
+                    reason,
+                )?);
+        if !obs_deferred {
+            return Ok(true);
+        }
     }
     let entries = MemoryEntries(r).list_non_deleted_by_subject(ws, "party", from_id)?;
     if entries.is_empty() {
@@ -1727,7 +2512,8 @@ fn party_has_actionable_work(
         let Some(src) = sources_cache.get(&src_id) else {
             continue;
         };
-        if src.role != SourceRole::Memory || src.write_mode == WriteMode::ReadOnly {
+        if actionable_memory_folder_root(ws, src).is_none() || src.write_mode == WriteMode::ReadOnly
+        {
             continue;
         }
         if src.write_mode == WriteMode::DirectWrite {
@@ -1799,11 +2585,7 @@ pub fn reconcile_workspace_party_memories(
     metrics::counter!("steve_memory_party_sweep_runs_total").increment(1);
     let (pre_report, needs_write) = m.store.read(|r| {
         let work = collect_pending_party_work(r, ws)?;
-        let sources: HashMap<String, SourceRow> = Documents(r)
-            .memory_folder_sources(ws)?
-            .into_iter()
-            .map(|s| (s.id.clone(), s))
-            .collect();
+        let sources = load_actionable_memory_sources(r, ws)?;
 
         let owner_res = resolve_primary_owner_me(r, ws)?;
         let verified_me_id = owner_res
@@ -1814,14 +2596,13 @@ pub fn reconcile_workspace_party_memories(
         let mut actionable = false;
         let mut unconfirmed_me_merges = Vec::new();
         for (from_id, next_id) in &work.merged_hops {
-            let merge_row = ContactMerges(r)
-                .latest_unsplit_for_from::<steve_modules::contacts::merge::Moved>(ws, from_id)?;
+            let merge_row = matching_unsplit_merge(r, ws, from_id, next_id)?;
             let into_verified_me = verified_me_id == Some(next_id.as_str());
-            if merge_row.is_none() && into_verified_me {
+            let confirmed = is_confirmed_merge_into_next(merge_row.as_ref(), next_id);
+            if into_verified_me && !confirmed {
                 unconfirmed_me_merges.push(from_id.clone());
                 continue;
             }
-            let confirmed = merge_row.as_ref().is_some_and(|m| m.moved.confirmed);
             let (st, si) = if into_verified_me && confirmed {
                 ("me", "me")
             } else {
@@ -1911,20 +2692,20 @@ pub fn reconcile_workspace_party_memories_tx(
         }
         for (from_id, next_id) in pending {
             attempted_hops.insert(from_id.clone());
-            let merge_row = ContactMerges(tx)
-                .latest_unsplit_for_from::<steve_modules::contacts::merge::Moved>(ws, &from_id)?;
+            let merge_row = matching_unsplit_merge(tx, ws, &from_id, &next_id)?;
             let into_verified_me = verified_me_id.as_deref() == Some(next_id.as_str());
-            if merge_row.is_none() && into_verified_me {
+            let confirmed = is_confirmed_merge_into_next(merge_row.as_ref(), &next_id);
+            if into_verified_me && !confirmed {
                 tracing::warn!(
                     ws,
                     from = %from_id,
                     into = %next_id,
-                    "kb.sweep: merged party into verified me lacks unsplit merges proof row; skipping automatic move/reattribution"
+                    has_merge_row = merge_row.is_some(),
+                    "kb.sweep: merged party into verified primary me lacks confirmed unsplit merge row; skipping automatic move/reattribution"
                 );
                 report.unconfirmed_me_merges.push(from_id);
                 continue;
             }
-            let confirmed = merge_row.as_ref().is_some_and(|m| m.moved.confirmed);
 
             let mut guard = FileRollbackGuard::new();
             let outcome = move_party_memories_tx(
@@ -1944,24 +2725,14 @@ pub fn reconcile_workspace_party_memories_tx(
                     force_direct: false,
                 },
             )?;
-            guard.commit();
+            guard.defer_to_tx(tx);
 
             accumulate_report(&mut report, &outcome.moved);
 
-            if let Some(mut mrow) = merge_row
+            if let Some(mrow) = merge_row
                 && !outcome.moved.is_empty()
             {
-                let mut existing: MovedMemory = mrow
-                    .moved
-                    .hooks
-                    .get(HOOK_NAME)
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-                existing.merge_from(outcome.moved);
-                mrow.moved
-                    .hooks
-                    .insert(HOOK_NAME.to_string(), serde_json::to_value(&existing)?);
-                ContactMerges(tx).update_moved(&mrow.id, &mrow.moved)?;
+                merge_and_persist_memory_hook(tx, ws, &mrow.id, outcome.moved)?;
             }
         }
     }
@@ -1986,7 +2757,7 @@ pub fn reconcile_workspace_party_memories_tx(
                 force_direct: false,
             },
         )?;
-        guard.commit();
+        guard.defer_to_tx(tx);
 
         let moved_now: usize = outcome.moved.sources.iter().map(|s| s.entries.len()).sum();
         let obs_now = outcome.moved.observations.len();

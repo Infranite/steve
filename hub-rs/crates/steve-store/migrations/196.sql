@@ -133,10 +133,16 @@ CREATE INDEX memory_entries_subject
 CREATE INDEX memory_entries_sha
     ON memory_entries(workspace_id, content_sha256);
 
--- Populate `moved.confirmed` on existing `merges` rows so `Moved.confirmed` is a strict boolean
--- with no runtime fallback. `merge_tx` has always rejected merging into a `me` party, so rows
--- targeting a structurally verified `me` party (`rels` contains `"me"` or `party.create` audit
--- has `detail.me = true`) are `true`; all others default fail-closed to `false`.
+-- Populate `moved.confirmed` on existing `merges` rows so `Moved.confirmed` is a required JSON
+-- boolean with no runtime fallback. Historically, background contact enrichment could merge into a
+-- `me` party before the `into.is_me()` confirmation guard was enforced (2026-12-03), so this
+-- backfill is strictly fail-closed: it writes `true` only when the target is an active `contact`
+-- with `user_id IS NOT NULL` carrying structural `me` proof (`rels` is a JSON array containing text
+-- `"me"`, or `audit` records `party.create` with object `detail.me = true`) AND `decisions` holds a
+-- `resolved` `party_merge` approval (`result.choice = 'merge'` and `result.merge_id = merges.id`).
+-- All other object rows whose `$.confirmed` is missing or not a JSON boolean are set to `false`.
+-- Malformed (non-JSON or non-object) `moved` payloads are left untouched so strict deserialization
+-- surfaces them rather than silently rewriting data.
 UPDATE merges
 SET moved = json_set(
     moved,
@@ -146,22 +152,51 @@ SET moved = json_set(
             SELECT 1 FROM parties p
             WHERE p.workspace_id = merges.workspace_id
               AND p.id = merges.into_id
+              AND p.type = 'contact'
+              AND p.status = 'active'
               AND p.user_id IS NOT NULL
               AND (
-                  (CASE WHEN json_valid(p.rels) = 1 THEN (SELECT EXISTS(SELECT 1 FROM json_each(p.rels) r WHERE r.value = 'me')) ELSE 0 END) = 1
+                  (
+                      CASE
+                          WHEN json_valid(p.rels) = 1 AND json_type(p.rels) = 'array'
+                          THEN (
+                              SELECT EXISTS(
+                                  SELECT 1 FROM json_each(p.rels) r
+                                  WHERE r.type = 'text' AND r.value = 'me'
+                              )
+                          )
+                          ELSE 0
+                      END
+                  ) = 1
                   OR EXISTS (
                       SELECT 1 FROM audit a
                       WHERE a.workspace_id = p.workspace_id
                         AND a.action = 'party.create'
                         AND a.target = p.id
                         AND json_valid(a.detail) = 1
+                        AND json_type(a.detail) = 'object'
                         AND json_type(a.detail, '$.me') = 'true'
                   )
               )
+        )
+        AND EXISTS (
+            SELECT 1 FROM decisions d
+            WHERE d.workspace_id = merges.workspace_id
+              AND d.subject_type = 'party_merge'
+              AND d.status = 'resolved'
+              AND json_valid(d.result) = 1
+              AND json_type(d.result) = 'object'
+              AND json_type(d.result, '$.choice') = 'text'
+              AND json_extract(d.result, '$.choice') = 'merge'
+              AND json_type(d.result, '$.merge_id') = 'text'
+              AND json_extract(d.result, '$.merge_id') = merges.id
         ) THEN json('true')
         ELSE json('false')
     END
 )
 WHERE json_valid(moved) = 1
   AND json_type(moved) = 'object'
-  AND (json_type(moved, '$.confirmed') IS NULL OR json_type(moved, '$.confirmed') = 'null');
+  AND (
+      json_type(moved, '$.confirmed') IS NULL
+      OR json_type(moved, '$.confirmed') NOT IN ('true', 'false')
+  );

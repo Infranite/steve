@@ -66,31 +66,40 @@ pub struct MovedMember {
 /// `merges.moved`. The `*_shared` / `*_dropped` lists are what `into` already had: the split restores
 /// `from`'s side without taking `into`'s away.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Moved {
     /// Attribute value ids moved to `into` (exact duplicates of `into`'s values stay on `from`).
+    #[serde(default)]
     pub attrs: Vec<String>,
+    #[serde(default)]
     pub links: Vec<MovedLink>,
+    #[serde(default)]
     pub links_dropped: Vec<DroppedLink>,
     /// Memories moved from `from` to `into`.
+    #[serde(default)]
     pub mems: Vec<String>,
     /// Memories that were about both.
+    #[serde(default)]
     pub mems_shared: Vec<String>,
+    #[serde(default)]
     pub teams: Vec<MovedMember>,
+    #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
     pub tags_shared: Vec<String>,
     /// Steward rows (they move like accounts).
+    #[serde(default)]
     pub stewards: super::stewards::MovedStewards,
-    /// Whether this merge ran through [`merge_tx_confirmed`].
+    /// Whether this merge ran through [`merge_tx_confirmed`]. Required in persisted JSON (no serde default).
     pub confirmed: bool,
     /// [`PartyHooks::on_merge`] results by [`PartyHooks::name`].
+    #[serde(default)]
     pub hooks: Map<String, Value>,
 }
 
 type MergeRow = ContactMerge<Moved>;
 
 fn merge_get(tx: &mut W<'_>, id: &str) -> ApiResult<Option<MergeRow>> {
-    Ok(ContactMerges(tx).get(id)?)
+    Ok(ContactMerges(tx).get_strict(id)?)
 }
 
 fn later_merge(tx: &mut W<'_>, merge: &MergeRow) -> ApiResult<bool> {

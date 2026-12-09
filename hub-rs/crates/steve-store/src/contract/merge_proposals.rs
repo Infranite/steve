@@ -214,7 +214,7 @@ pub fn merge_cols() -> [&'static str; 8] {
     ]
 }
 
-fn merge_from_row<T: serde::de::DeserializeOwned + Default>(
+fn merge_from_row_strict<T: serde::de::DeserializeOwned>(
     row: &crate::contract::Row<'_>,
 ) -> Result<ContactMerge<T>> {
     let moved: String = row.get(4)?;
@@ -223,7 +223,7 @@ fn merge_from_row<T: serde::de::DeserializeOwned + Default>(
         workspace_id: row.get(1)?,
         from_id: row.get(2)?,
         into_id: row.get(3)?,
-        moved: serde_json::from_str(&moved).unwrap_or_default(),
+        moved: serde_json::from_str(&moved)?,
         actor: row.get(5)?,
         created: row.get(6)?,
         split: row.get(7)?,
@@ -231,7 +231,9 @@ fn merge_from_row<T: serde::de::DeserializeOwned + Default>(
 }
 
 impl<C: Read> ContactMerges<'_, C> {
-    pub fn get<T: serde::de::DeserializeOwned + Default>(
+    /// Fetches a merge row by `id`, returning [`crate::StoreError::Json`] if `merges.moved` cannot
+    /// be decoded as `T`.
+    pub fn get_strict<T: serde::de::DeserializeOwned>(
         &mut self,
         id: &str,
     ) -> Result<Option<ContactMerge<T>>> {
@@ -240,12 +242,21 @@ impl<C: Read> ContactMerges<'_, C> {
                 .from("merges")
                 .columns(merge_cols())
                 .and_where(Expr::col("id").eq(id)),
-            merge_from_row,
+            merge_from_row_strict,
         )
     }
 
-    /// Returns the most recent unsplit merge row where `from_id` was merged inside `ws`.
-    pub fn latest_unsplit_for_from<T: serde::de::DeserializeOwned + Default>(
+    /// Alias of [`Self::get_strict`].
+    pub fn get<T: serde::de::DeserializeOwned>(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<ContactMerge<T>>> {
+        self.get_strict(id)
+    }
+
+    /// Returns the most recent unsplit merge row where `from_id` was merged inside `ws`, returning
+    /// [`crate::StoreError::Json`] if `merges.moved` fails strict deserialization.
+    pub fn latest_unsplit_for_from_strict<T: serde::de::DeserializeOwned>(
         &mut self,
         ws: &str,
         from_id: &str,
@@ -261,7 +272,7 @@ impl<C: Read> ContactMerges<'_, C> {
                 .order_by("created", Order::Desc)
                 .order_by_expr(order, Order::Desc)
                 .limit(1),
-            merge_from_row,
+            merge_from_row_strict,
         )
     }
 
@@ -658,5 +669,30 @@ mod tests {
                 Ok::<_, crate::StoreError>(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn strict_merge_reads_reject_malformed_moved_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(dir.path().join("merge_strict.sqlite3"), crate::NoPublisher)
+            .unwrap();
+        store.ensure_workspace().unwrap();
+        store
+            .write(|w| {
+                let conn = crate::contract::Q::connection(w);
+                conn.execute(
+                    "INSERT INTO merges(id, workspace_id, from_id, into_id, moved, actor, created, split)
+                     VALUES ('mg_bad', ?1, 'pt_a', 'pt_b', '{not-json', 'actor', 1, NULL)",
+                    [WS],
+                )?;
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+        let by_id = store.read(|r| ContactMerges(r).get_strict::<serde_json::Value>("mg_bad"));
+        assert!(matches!(by_id, Err(crate::StoreError::Json(_))));
+        let latest = store.read(|r| {
+            ContactMerges(r).latest_unsplit_for_from_strict::<serde_json::Value>(WS, "pt_a")
+        });
+        assert!(matches!(latest, Err(crate::StoreError::Json(_))));
     }
 }

@@ -142,8 +142,8 @@ pub use contract::{
 };
 pub use contract::{AttrDef, AttrValue, Attributes, ContactQuery, NewDef, NewValue};
 pub use contract::{
-    ContactMerge, ContactMerges, DirectoryConnection, MergeProposals, NewMergeProposal, Proposal,
-    ProposalMeta,
+    ContactMerge, ContactMerges, DirectoryConnection, MePartyProof, MergeProposals,
+    NewMergeProposal, Proposal, ProposalMeta,
 };
 pub use contract::{DeviceIdentity, DeviceRows, PersonaIdentity, PersonaRows};
 pub use contract::{

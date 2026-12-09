@@ -39,7 +39,11 @@ fn migration_196_allows_owner_reattributed_and_preserves_memory_fk_children() {
                  ('usr_1','default','sub_1','Owner One','owner',1),
                  ('usr_2','default','sub_2','Owner Two','member',1),
                  ('usr_3','default','sub_3','User Three','member',1),
-                 ('usr_4','default','sub_4','User Four','member',1);
+                 ('usr_4','default','sub_4','User Four','member',1),
+                 ('usr_5','default','sub_5','User Five','member',1),
+                 ('usr_6','default','sub_6','User Six','member',1),
+                 ('usr_7','default','sub_7','User Seven','member',1),
+                 ('usr_8','default','sub_8','User Eight','member',1);
              INSERT INTO kb_sources(id,workspace_id,kind,name,config,visibility,level,role,write_mode,created_by,created,updated)
                VALUES('ks_1','default','folder','Context','{}','private','reasoning','memory','direct_write','usr_1',1,1);
              INSERT INTO kb_docs(id,workspace_id,source_id,ref,title,mime,size,sha256,chunks,status,created_by,created,updated,indexed)
@@ -58,17 +62,49 @@ fn migration_196_allows_owner_reattributed_and_preserves_memory_fk_children() {
                  ('pt_me_aud','default','contact','Me Aud','[]','usr_2','manual','active',1,1,'usr_2'),
                  ('pt_unver','default','contact','Unverified','[]','usr_3','manual','active',1,1,'usr_3'),
                  ('pt_bad','default','contact','Bad Rels','{bad','usr_4','manual','active',1,1,'usr_4'),
+                 ('pt_obj_rels','default','contact','Obj Rels','{\"k\":\"me\"}','usr_5','manual','active',1,1,'usr_5'),
+                 ('pt_str_rels','default','contact','Str Rels','\"me\"','usr_6','manual','active',1,1,'usr_6'),
+                 ('pt_org','default','org','Org Me','[\"me\"]','usr_7','manual','active',1,1,'usr_7'),
+                 ('pt_inactive','default','contact','Merged Me','[\"me\"]','usr_8','manual','merged',1,1,'usr_8'),
                  ('pt_other','default','contact','Other','[]',NULL,'manual','active',1,1,'usr_1');
              INSERT INTO audit(workspace_id,ts,actor,action,target,detail)
                VALUES('default',1,'usr_2','party.create','pt_me_aud','{\"me\":true}');
+             INSERT INTO decisions(id,workspace_id,kind,subject_type,subject_id,question,status,result,requested_by,created,resolved)
+               VALUES
+                 ('dec_rel','default','propose','party_merge','mp_rel','Merge?','resolved','{\"choice\":\"merge\",\"merge_id\":\"mg_rel_approved\"}','usr_1',1,2),
+                 ('dec_aud','default','propose','party_merge','mp_aud','Merge?','resolved','{\"choice\":\"merge\",\"merge_id\":\"mg_aud_approved\"}','usr_2',1,2),
+                 ('dec_open','default','propose','party_merge','mp_open','Merge?','open','{\"choice\":\"merge\",\"merge_id\":\"mg_rel_open_dec\"}','usr_1',1,NULL),
+                 ('dec_rej','default','propose','party_merge','mp_rej','Merge?','resolved','{\"choice\":\"not_same\",\"merge_id\":\"mg_rel_rej_dec\"}','usr_1',1,2),
+                 ('dec_obj','default','propose','party_merge','mp_obj','Merge?','resolved','{\"choice\":\"merge\",\"merge_id\":\"mg_obj_rels\"}','usr_5',1,2),
+                 ('dec_str','default','propose','party_merge','mp_str','Merge?','resolved','{\"choice\":\"merge\",\"merge_id\":\"mg_str_rels\"}','usr_6',1,2),
+                 ('dec_org','default','propose','party_merge','mp_org','Merge?','resolved','{\"choice\":\"merge\",\"merge_id\":\"mg_org_type\"}','usr_7',1,2),
+                 ('dec_ina','default','propose','party_merge','mp_ina','Merge?','resolved','{\"choice\":\"merge\",\"merge_id\":\"mg_inactive_tgt\"}','usr_8',1,2),
+                 ('dec_unv','default','propose','party_merge','mp_unv','Merge?','resolved','{\"choice\":\"merge\",\"merge_id\":\"mg_unv\"}','usr_3',1,2),
+                 ('dec_bad','default','propose','party_merge','mp_bad','Merge?','resolved','{\"choice\":\"merge\",\"merge_id\":\"mg_bad\"}','usr_4',1,2),
+                 ('dec_exp','default','propose','party_merge','mp_exp','Merge?','resolved','{\"choice\":\"merge\",\"merge_id\":\"mg_exp_false\"}','usr_1',1,2);
              INSERT INTO merges(id,workspace_id,from_id,into_id,moved,actor,created,split)
                VALUES
-                 ('mg_rel','default','pt_src_1','pt_me_rel','{\"attrs\":[]}','usr_1',1,NULL),
-                 ('mg_aud','default','pt_src_2','pt_me_aud','{\"attrs\":[]}','usr_2',1,NULL),
-                 ('mg_unv','default','pt_src_3','pt_unver','{\"attrs\":[]}','usr_3',1,NULL),
-                 ('mg_bad','default','pt_src_6','pt_bad','{\"attrs\":[]}','usr_4',1,NULL),
-                 ('mg_oth','default','pt_src_4','pt_other','{\"attrs\":[]}','usr_1',1,NULL),
-                 ('mg_exp','default','pt_src_5','pt_me_rel','{\"attrs\":[],\"confirmed\":false}','usr_1',1,NULL);",
+                 ('mg_rel_approved','default','pt_src_1','pt_me_rel','{\"attrs\":[]}','usr_1',1,NULL),
+                 ('mg_aud_approved','default','pt_src_2','pt_me_aud','{\"attrs\":[]}','usr_2',1,NULL),
+                 ('mg_rel_no_dec','default','pt_src_3','pt_me_rel','{\"attrs\":[]}','usr_1',1,NULL),
+                 ('mg_rel_open_dec','default','pt_src_4','pt_me_rel','{\"attrs\":[]}','usr_1',1,NULL),
+                 ('mg_rel_rej_dec','default','pt_src_5','pt_me_rel','{\"attrs\":[]}','usr_1',1,NULL),
+                 ('mg_obj_rels','default','pt_src_6','pt_obj_rels','{\"attrs\":[]}','usr_5',1,NULL),
+                 ('mg_str_rels','default','pt_src_7','pt_str_rels','{\"attrs\":[]}','usr_6',1,NULL),
+                 ('mg_org_type','default','pt_src_8','pt_org','{\"attrs\":[]}','usr_7',1,NULL),
+                 ('mg_inactive_tgt','default','pt_src_9','pt_inactive','{\"attrs\":[]}','usr_8',1,NULL),
+                 ('mg_unv','default','pt_src_10','pt_unver','{\"attrs\":[]}','usr_3',1,NULL),
+                 ('mg_bad','default','pt_src_11','pt_bad','{\"attrs\":[]}','usr_4',1,NULL),
+                 ('mg_oth','default','pt_src_12','pt_other','{\"attrs\":[]}','usr_1',1,NULL),
+                 ('mg_num_0','default','pt_src_13','pt_other','{\"attrs\":[],\"confirmed\":0}','usr_1',1,NULL),
+                 ('mg_num_1','default','pt_src_14','pt_me_rel','{\"attrs\":[],\"confirmed\":1}','usr_1',1,NULL),
+                 ('mg_str_true','default','pt_src_15','pt_me_rel','{\"attrs\":[],\"confirmed\":\"true\"}','usr_1',1,NULL),
+                 ('mg_arr_conf','default','pt_src_16','pt_other','{\"attrs\":[],\"confirmed\":[true]}','usr_1',1,NULL),
+                 ('mg_null_conf','default','pt_src_17','pt_other','{\"attrs\":[],\"confirmed\":null}','usr_1',1,NULL),
+                 ('mg_exp_false','default','pt_src_18','pt_me_rel','{\"attrs\":[],\"confirmed\":false}','usr_1',1,NULL),
+                 ('mg_exp_true','default','pt_src_19','pt_other','{\"attrs\":[],\"confirmed\":true}','usr_1',1,NULL),
+                 ('mg_malformed','default','pt_src_20','pt_other','not-valid-json','usr_1',1,NULL),
+                 ('mg_non_obj','default','pt_src_21','pt_other','[1,2,3]','usr_1',1,NULL);",
         )
         .unwrap();
         (cols, triggers)
@@ -124,12 +160,25 @@ fn migration_196_allows_owner_reattributed_and_preserves_memory_fk_children() {
                 })?;
             assert_eq!(fk_issues, 0, "foreign_key_check must be clean after 196.sql");
             for (mg_id, expected) in [
-                ("mg_rel", "true"),
-                ("mg_aud", "true"),
+                ("mg_rel_approved", "true"),
+                ("mg_aud_approved", "true"),
+                ("mg_rel_no_dec", "false"),
+                ("mg_rel_open_dec", "false"),
+                ("mg_rel_rej_dec", "false"),
+                ("mg_obj_rels", "false"),
+                ("mg_str_rels", "false"),
+                ("mg_org_type", "false"),
+                ("mg_inactive_tgt", "false"),
                 ("mg_unv", "false"),
                 ("mg_bad", "false"),
                 ("mg_oth", "false"),
-                ("mg_exp", "false"),
+                ("mg_num_0", "false"),
+                ("mg_num_1", "false"),
+                ("mg_str_true", "false"),
+                ("mg_arr_conf", "false"),
+                ("mg_null_conf", "false"),
+                ("mg_exp_false", "false"),
+                ("mg_exp_true", "true"),
             ] {
                 let kind: String = c.query_row(
                     "SELECT json_type(moved, '$.confirmed') FROM merges WHERE id = ?1",
@@ -137,6 +186,17 @@ fn migration_196_allows_owner_reattributed_and_preserves_memory_fk_children() {
                     |r| r.get(0),
                 )?;
                 assert_eq!(kind, expected, "merges.moved.confirmed backfill for {mg_id}");
+            }
+            for (mg_id, raw_expected) in [
+                ("mg_malformed", "not-valid-json"),
+                ("mg_non_obj", "[1,2,3]"),
+            ] {
+                let raw: String = c.query_row(
+                    "SELECT moved FROM merges WHERE id = ?1",
+                    [mg_id],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(raw, raw_expected, "malformed moved must stay untouched for {mg_id}");
             }
             let mut idx_stmt = c.prepare(
                 "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='memory_entries' AND sql IS NOT NULL ORDER BY name",
@@ -286,8 +346,10 @@ fn upgrade_read_only_checklist_sql_queries_match_four_buckets() {
                    VALUES ('usr_owner','default','sub_owner','Demo Owner','owner',10),
                           ('usr_co','default','sub_co','Co Owner','owner',20),
                           ('usr_mem','default','sub_mem','Member One','member',30),
+                          ('usr_org','default','sub_org','Org User','member',35),
                           ('usr_129','ws_129','sub_129','Backfill Owner','owner',15),
-                          ('usr_bad','ws_bad','sub_bad','Corrupt Rels Owner','owner',16);
+                          ('usr_bad','ws_bad','sub_bad','Corrupt Rels Owner','owner',16),
+                          ('usr_obj','ws_bad','sub_obj','Obj Rels User','member',17);
                  INSERT INTO workspace_members(workspace_id,user_id,role,created)
                    VALUES ('default','usr_owner','owner',10),
                           ('default','usr_co','owner',20),
@@ -298,80 +360,217 @@ fn upgrade_read_only_checklist_sql_queries_match_four_buckets() {
                    VALUES ('ct_me','default','contact','Demo Owner','[\"me\"]','usr_owner','active',NULL,'manual','usr_owner',10,10),
                           ('ct_129','ws_129','contact','Backfill Owner','[]','usr_129','active',NULL,'directory','migrate_129',15,15),
                           ('ct_bad_json','ws_bad','contact','Corrupt Rels','{bad','usr_bad','active',NULL,'manual','usr_bad',16,16),
+                          ('ct_obj_rels','ws_bad','contact','Obj Rels','{\"k\":\"me\"}','usr_obj','active',NULL,'manual','usr_obj',17,17),
+                          ('ct_org_me','default','org','Org Not Contact','[\"me\"]','usr_org','active',NULL,'manual','usr_org',18,18),
                           ('ct_co','default','contact','Co Owner','[\"me\"]','usr_co','active',NULL,'manual','usr_co',20,20),
                           ('ct_mem','default','contact','Member One','[\"me\"]','usr_mem','active',NULL,'manual','usr_mem',30,30),
                           ('ct_merged','default','contact','Old Twin','[]',NULL,'merged','ct_me','manual','usr_owner',25,25);
                  INSERT INTO merges(id,workspace_id,from_id,into_id,moved,actor,created,split)
-                   VALUES ('mg_1','default','ct_merged','ct_me','{}','usr_owner',26,NULL);
-                 INSERT INTO kb_sources(id,workspace_id,kind,name,config,visibility,level,role,write_mode,created_by,created,updated)
-                   VALUES ('ks_1','default','folder','Context','{}','private','reasoning','memory','direct_write','usr_owner',10,10),
-                          ('ks_129','ws_129','folder','Context','{}','private','reasoning','memory','direct_write','usr_129',15,15);
+                   VALUES ('mg_1','default','ct_merged','ct_me','{\"confirmed\":true}','usr_owner',26,NULL),
+                          ('mg_wrong_into','default','ct_merged','ct_co','{\"confirmed\":false}','usr_owner',27,NULL);
+                 INSERT INTO kb_sources(id,workspace_id,kind,name,config,visibility,level,role,write_mode,paused,created_by,created,updated)
+                   VALUES ('ks_1','default','folder','Context','{}','private','reasoning','memory','direct_write',0,'usr_owner',10,10),
+                          ('ks_paused','default','folder','Paused','{}','private','reasoning','memory','direct_write',1,'usr_owner',11,11),
+                          ('ks_non_mem','default','folder','Docs','{}','private','reasoning','knowledge','direct_write',0,'usr_owner',12,12),
+                          ('ks_129','ws_129','folder','Context','{}','private','reasoning','memory','direct_write',0,'usr_129',15,15);
                  INSERT INTO memory_entries(id,workspace_id,source_id,doc_id,rel_path,block_anchor,content_sha256,kind,subject_type,subject_id,confidence_tier,origin_class,source_tier,created_by,created_at,updated_at)
                    VALUES ('me_m1','default','ks_1',NULL,'people/ct_merged.md','a1','s1','fact','party','ct_merged','provisional','implicit_pattern',2,'usr_owner',1,1),
+                          ('me_m1_paused','default','ks_paused',NULL,'people/ct_merged.md','a1p','s1p','fact','party','ct_merged','provisional','implicit_pattern',2,'usr_owner',1,1),
+                          ('me_m1_ref','default','ks_non_mem',NULL,'people/ct_merged.md','a1r','s1r','fact','party','ct_merged','provisional','implicit_pattern',2,'usr_owner',1,1),
                           ('me_m2','default','ks_1',NULL,'people/ct_me.md','a2','s2','fact','party','ct_me','verified','owner_explicit',1,'usr_owner',1,1),
                           ('me_m3','ws_129','ks_129',NULL,'people/ct_129.md','a3','s3','fact','party','ct_129','provisional','external_entity',3,'usr_129',1,1),
                           ('me_m4','default','ks_1',NULL,'people/ct_co.md','a4','s4','fact','party','ct_co','verified','owner_explicit',1,'usr_co',1,1);
                  INSERT INTO observations(id,workspace_id,kind,subject_type,subject_id,target_rel_path,proposed_text,content_sha256,origin_class,source_tier,status,created_by,created_at,updated_at,expires_at)
                    VALUES ('obs_m1','default','fact','party','ct_merged','people/ct_merged.md','Obs merged','o1','implicit_pattern',2,'pending','usr_owner',1,1,999),
                           ('obs_m2','default','fact','party','ct_me','people/ct_me.md','Obs me','o2','implicit_pattern',2,'pending','usr_owner',1,1,999),
-                          ('obs_m3','ws_129','fact','party','ct_129','people/ct_129.md','Obs 129','o3','implicit_pattern',2,'pending','usr_129',1,1,999);
+                          ('obs_m3','ws_129','fact','party','ct_129','people/ct_129.md','Obs 129','o3','implicit_pattern',2,'pending','usr_129',1,1,999),
+                          ('obs_m4','default','fact','party','ct_co','people/ct_co.md','Obs co','o4','implicit_pattern',2,'pending','usr_co',1,1,999);
                  INSERT INTO rejected_patterns(id,workspace_id,subject_type,subject_id,content_sha256,simhash,bigram_fingerprint,reason,created_by,created_at)
                    VALUES ('rej_m1','default','party','ct_merged','r1',1,'','owner_deleted','usr_owner',1),
                           ('rej_m2','default','party','ct_me','r2',2,'','owner_deleted','usr_owner',1),
-                          ('rej_m3','ws_129','party','ct_129','r3',3,'','owner_deleted','usr_129',1);",
+                          ('rej_m3','ws_129','party','ct_129','r3',3,'','owner_deleted','usr_129',1),
+                          ('rej_m4','default','party','ct_co','r4',4,'','owner_deleted','usr_co',1);",
             )?;
 
-            // Bucket 1: merged parties retaining active entries, pending observations, or tombstones.
-            let q1 = "SELECT 'memory_entry' AS item_kind, e.workspace_id, e.subject_id AS from_party_id,
+            // Bucket 1: merged parties retaining active entries (in unpaused memory folder sources),
+            // pending observations, or tombstones, with canonical target resolution and matching merge metadata.
+            let q1 = "WITH RECURSIVE primary_owner AS (
+                          SELECT workspace_id, user_id
+                          FROM (
+                              SELECT workspace_id, user_id,
+                                     ROW_NUMBER() OVER (PARTITION BY workspace_id ORDER BY created ASC, user_id ASC) AS rn
+                              FROM workspace_members WHERE role = 'owner'
+                          ) WHERE rn = 1
+                      ),
+                      verified_primary_me AS (
+                          SELECT workspace_id, id AS party_id
+                          FROM (
+                              SELECT p.workspace_id, p.id,
+                                     ROW_NUMBER() OVER (PARTITION BY p.workspace_id ORDER BY p.created ASC, p.id ASC) AS rn
+                              FROM parties p
+                              JOIN primary_owner po ON po.workspace_id = p.workspace_id AND po.user_id = p.user_id
+                              WHERE p.type = 'contact' AND p.status = 'active' AND p.user_id IS NOT NULL
+                                AND (
+                                    (CASE WHEN json_valid(p.rels) = 1 AND json_type(p.rels) = 'array'
+                                          THEN (SELECT EXISTS(SELECT 1 FROM json_each(p.rels) r WHERE r.type = 'text' AND r.value = 'me'))
+                                          ELSE 0 END) = 1
+                                    OR EXISTS (
+                                        SELECT 1 FROM audit a
+                                        WHERE a.workspace_id = p.workspace_id AND a.action = 'party.create'
+                                          AND a.target = p.id AND json_valid(a.detail) = 1
+                                          AND json_type(a.detail) = 'object' AND json_type(a.detail, '$.me') = 'true'
+                                    )
+                                )
+                          ) WHERE rn = 1
+                      ),
+                      chain(workspace_id, start_id, cur_id, cur_status, next_id, depth, visited) AS (
+                          SELECT p.workspace_id, p.id, p.id, p.status, p.merged_into, 0, ',' || p.id || ','
+                          FROM parties p
+                          WHERE p.status = 'merged' AND p.merged_into IS NOT NULL AND p.merged_into != p.id
+                          UNION ALL
+                          SELECT c.workspace_id, c.start_id, nxt.id, nxt.status, nxt.merged_into, c.depth + 1, c.visited || nxt.id || ','
+                          FROM chain c
+                          JOIN parties nxt ON nxt.workspace_id = c.workspace_id AND nxt.id = c.next_id
+                          WHERE c.cur_status = 'merged' AND c.next_id IS NOT NULL
+                            AND c.depth < 32 AND instr(c.visited, ',' || nxt.id || ',') = 0
+                      ),
+                      canonical AS (
+                          SELECT workspace_id, start_id, cur_id AS canonical_party_id
+                          FROM (
+                              SELECT workspace_id, start_id, cur_id,
+                                     ROW_NUMBER() OVER (PARTITION BY workspace_id, start_id ORDER BY depth DESC) AS rn
+                              FROM chain
+                          ) WHERE rn = 1
+                      )
+                      SELECT 'memory_entry' AS item_kind, e.workspace_id, e.subject_id AS from_party_id,
                              p.name AS from_name, p.merged_into, tgt.name AS into_name,
-                             COALESCE(m.id, '(no unsplit merges row)') AS merge_id, COUNT(*) AS item_count
+                             can.canonical_party_id,
+                             CASE WHEN v.party_id IS NOT NULL THEN 1 ELSE 0 END AS resolves_to_me_md,
+                             s.write_mode,
+                             COALESCE(m.id, '(no unsplit merges row)') AS merge_id,
+                             CASE WHEN json_valid(m.moved) = 1 AND json_type(m.moved) = 'object'
+                                  THEN json_extract(m.moved, '$.confirmed') END AS merge_confirmed,
+                             m.actor AS merge_actor,
+                             m.created AS merge_created,
+                             COUNT(*) AS item_count
                       FROM memory_entries e
-                      JOIN parties p ON p.id = e.subject_id
-                      LEFT JOIN parties tgt ON tgt.id = p.merged_into
+                      JOIN kb_sources s ON s.id = e.source_id AND s.workspace_id = e.workspace_id
+                       AND s.role = 'memory' AND s.kind = 'folder' AND s.paused = 0
+                      JOIN parties p ON p.workspace_id = e.workspace_id AND p.id = e.subject_id
+                      JOIN parties tgt ON tgt.workspace_id = p.workspace_id AND tgt.id = p.merged_into
+                      LEFT JOIN canonical can ON can.workspace_id = p.workspace_id AND can.start_id = p.id
+                      LEFT JOIN verified_primary_me v ON v.workspace_id = can.workspace_id AND v.party_id = can.canonical_party_id
                       LEFT JOIN merges m ON m.id = (
                           SELECT m2.id FROM merges m2
-                          WHERE m2.workspace_id = e.workspace_id AND m2.from_id = p.id AND m2.split IS NULL
+                          WHERE m2.workspace_id = e.workspace_id AND m2.from_id = p.id
+                            AND m2.into_id = p.merged_into AND m2.split IS NULL
                           ORDER BY m2.created DESC, m2.rowid DESC LIMIT 1
                       )
-                      WHERE e.subject_type = 'party' AND e.status != 'deleted' AND p.status = 'merged'
-                      GROUP BY e.workspace_id, e.subject_id, p.name, p.merged_into, tgt.name, m.id
+                      WHERE e.subject_type = 'party' AND e.status != 'deleted'
+                        AND p.status = 'merged' AND p.merged_into IS NOT NULL AND tgt.id IS NOT NULL
+                      GROUP BY e.workspace_id, e.subject_id, p.name, p.merged_into, tgt.name,
+                               can.canonical_party_id, resolves_to_me_md, s.write_mode,
+                               m.id, merge_confirmed, m.actor, m.created
                       UNION ALL
                       SELECT 'observation', o.workspace_id, o.subject_id, p.name, p.merged_into, tgt.name,
-                             COALESCE(m.id, '(no unsplit merges row)'), COUNT(*)
+                             can.canonical_party_id,
+                             CASE WHEN v.party_id IS NOT NULL THEN 1 ELSE 0 END,
+                             NULL,
+                             COALESCE(m.id, '(no unsplit merges row)'),
+                             CASE WHEN json_valid(m.moved) = 1 AND json_type(m.moved) = 'object'
+                                  THEN json_extract(m.moved, '$.confirmed') END,
+                             m.actor,
+                             m.created,
+                             COUNT(*)
                       FROM observations o
-                      JOIN parties p ON p.id = o.subject_id
-                      LEFT JOIN parties tgt ON tgt.id = p.merged_into
+                      JOIN parties p ON p.workspace_id = o.workspace_id AND p.id = o.subject_id
+                      JOIN parties tgt ON tgt.workspace_id = p.workspace_id AND tgt.id = p.merged_into
+                      LEFT JOIN canonical can ON can.workspace_id = p.workspace_id AND can.start_id = p.id
+                      LEFT JOIN verified_primary_me v ON v.workspace_id = can.workspace_id AND v.party_id = can.canonical_party_id
                       LEFT JOIN merges m ON m.id = (
                           SELECT m2.id FROM merges m2
-                          WHERE m2.workspace_id = o.workspace_id AND m2.from_id = p.id AND m2.split IS NULL
+                          WHERE m2.workspace_id = o.workspace_id AND m2.from_id = p.id
+                            AND m2.into_id = p.merged_into AND m2.split IS NULL
                           ORDER BY m2.created DESC, m2.rowid DESC LIMIT 1
                       )
-                      WHERE o.subject_type = 'party' AND o.status = 'pending' AND p.status = 'merged'
-                      GROUP BY o.workspace_id, o.subject_id, p.name, p.merged_into, tgt.name, m.id
+                      WHERE o.subject_type = 'party' AND o.status = 'pending'
+                        AND p.status = 'merged' AND p.merged_into IS NOT NULL AND tgt.id IS NOT NULL
+                      GROUP BY o.workspace_id, o.subject_id, p.name, p.merged_into, tgt.name,
+                               can.canonical_party_id, v.party_id,
+                               m.id, m.moved, m.actor, m.created
                       UNION ALL
                       SELECT 'rejected_pattern', r.workspace_id, r.subject_id, p.name, p.merged_into, tgt.name,
-                             COALESCE(m.id, '(no unsplit merges row)'), COUNT(*)
+                             can.canonical_party_id,
+                             CASE WHEN v.party_id IS NOT NULL THEN 1 ELSE 0 END,
+                             NULL,
+                             COALESCE(m.id, '(no unsplit merges row)'),
+                             CASE WHEN json_valid(m.moved) = 1 AND json_type(m.moved) = 'object'
+                                  THEN json_extract(m.moved, '$.confirmed') END,
+                             m.actor,
+                             m.created,
+                             COUNT(*)
                       FROM rejected_patterns r
-                      JOIN parties p ON p.id = r.subject_id
-                      LEFT JOIN parties tgt ON tgt.id = p.merged_into
+                      JOIN parties p ON p.workspace_id = r.workspace_id AND p.id = r.subject_id
+                      JOIN parties tgt ON tgt.workspace_id = p.workspace_id AND tgt.id = p.merged_into
+                      LEFT JOIN canonical can ON can.workspace_id = p.workspace_id AND can.start_id = p.id
+                      LEFT JOIN verified_primary_me v ON v.workspace_id = can.workspace_id AND v.party_id = can.canonical_party_id
                       LEFT JOIN merges m ON m.id = (
                           SELECT m2.id FROM merges m2
-                          WHERE m2.workspace_id = r.workspace_id AND m2.from_id = p.id AND m2.split IS NULL
+                          WHERE m2.workspace_id = r.workspace_id AND m2.from_id = p.id
+                            AND m2.into_id = p.merged_into AND m2.split IS NULL
                           ORDER BY m2.created DESC, m2.rowid DESC LIMIT 1
                       )
-                      WHERE r.subject_type = 'party' AND p.status = 'merged'
-                      GROUP BY r.workspace_id, r.subject_id, p.name, p.merged_into, tgt.name, m.id
+                      WHERE r.subject_type = 'party'
+                        AND p.status = 'merged' AND p.merged_into IS NOT NULL AND tgt.id IS NOT NULL
+                      GROUP BY r.workspace_id, r.subject_id, p.name, p.merged_into, tgt.name,
+                               can.canonical_party_id, v.party_id,
+                               m.id, m.moved, m.actor, m.created
                       ORDER BY item_kind, from_party_id";
-            let b1: Vec<(String, String, String, i64)> = c
+            type Bucket1Row = (String, String, i64, Option<String>, String, Option<i64>, i64);
+            let b1: Vec<Bucket1Row> = c
                 .prepare(q1)?
-                .query_map([], |r| Ok((r.get(0)?, r.get(2)?, r.get(6)?, r.get(7)?)))?
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(2)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(13)?,
+                    ))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             assert_eq!(
                 b1,
                 vec![
-                    ("memory_entry".into(), "ct_merged".into(), "mg_1".into(), 1),
-                    ("observation".into(), "ct_merged".into(), "mg_1".into(), 1),
-                    ("rejected_pattern".into(), "ct_merged".into(), "mg_1".into(), 1),
+                    (
+                        "memory_entry".into(),
+                        "ct_merged".into(),
+                        1,
+                        Some("direct_write".into()),
+                        "mg_1".into(),
+                        Some(1),
+                        1,
+                    ),
+                    (
+                        "observation".into(),
+                        "ct_merged".into(),
+                        1,
+                        None,
+                        "mg_1".into(),
+                        Some(1),
+                        1,
+                    ),
+                    (
+                        "rejected_pattern".into(),
+                        "ct_merged".into(),
+                        1,
+                        None,
+                        "mg_1".into(),
+                        Some(1),
+                        1,
+                    ),
                 ]
             );
 
@@ -391,19 +590,24 @@ fn upgrade_read_only_checklist_sql_queries_match_four_buckets() {
                                      ROW_NUMBER() OVER (PARTITION BY p.workspace_id ORDER BY p.created ASC, p.id ASC) AS rn
                               FROM parties p
                               JOIN primary_owner po ON po.workspace_id = p.workspace_id AND po.user_id = p.user_id
-                              WHERE p.status = 'active' AND p.user_id IS NOT NULL
+                              WHERE p.type = 'contact' AND p.status = 'active' AND p.user_id IS NOT NULL
                                 AND (
-                                    (CASE WHEN json_valid(p.rels) = 1 THEN (SELECT EXISTS(SELECT 1 FROM json_each(p.rels) r WHERE r.value = 'me')) ELSE 0 END) = 1
+                                    (CASE WHEN json_valid(p.rels) = 1 AND json_type(p.rels) = 'array'
+                                          THEN (SELECT EXISTS(SELECT 1 FROM json_each(p.rels) r WHERE r.type = 'text' AND r.value = 'me'))
+                                          ELSE 0 END) = 1
                                     OR EXISTS (
                                         SELECT 1 FROM audit a
                                         WHERE a.workspace_id = p.workspace_id AND a.action = 'party.create'
-                                          AND a.target = p.id AND json_valid(a.detail) = 1 AND json_type(a.detail, '$.me') = 'true'
+                                          AND a.target = p.id AND json_valid(a.detail) = 1
+                                          AND json_type(a.detail) = 'object' AND json_type(a.detail, '$.me') = 'true'
                                     )
                                 )
                           ) WHERE rn = 1
                       )
                       SELECT 'memory_entry' AS item_kind, v.workspace_id, v.party_id, v.name, v.user_id, COUNT(*) AS item_count
                       FROM memory_entries e
+                      JOIN kb_sources s ON s.id = e.source_id AND s.workspace_id = e.workspace_id
+                       AND s.role = 'memory' AND s.kind = 'folder' AND s.paused = 0
                       JOIN verified_primary_me v ON v.workspace_id = e.workspace_id AND v.party_id = e.subject_id
                       WHERE e.subject_type = 'party' AND e.status != 'deleted'
                       GROUP BY v.workspace_id, v.party_id, v.name, v.user_id
@@ -433,7 +637,7 @@ fn upgrade_read_only_checklist_sql_queries_match_four_buckets() {
                 ]
             );
 
-            // Bucket 3: unverified `user_id` rows (e.g. 129.sql display-name backfill) left untouched with warning.
+            // Bucket 3: unverified `user_id` contact rows lacking structural `"me"` proof (warning only).
             let q3 = "SELECT p.workspace_id, p.id AS party_id, p.name, p.user_id,
                              p.source, p.rels, p.created_by,
                              CASE WHEN EXISTS (
@@ -441,6 +645,8 @@ fn upgrade_read_only_checklist_sql_queries_match_four_buckets() {
                                  WHERE a.workspace_id = p.workspace_id AND a.action = 'party.create' AND a.target = p.id
                              ) THEN 1 ELSE 0 END AS has_party_create_audit,
                              (SELECT COUNT(*) FROM memory_entries e
+                              JOIN kb_sources s ON s.id = e.source_id AND s.workspace_id = e.workspace_id
+                               AND s.role = 'memory' AND s.kind = 'folder' AND s.paused = 0
                               WHERE e.workspace_id = p.workspace_id AND e.subject_type = 'party'
                                 AND e.subject_id = p.id AND e.status != 'deleted') AS live_entries,
                              (SELECT COUNT(*) FROM observations o
@@ -450,12 +656,15 @@ fn upgrade_read_only_checklist_sql_queries_match_four_buckets() {
                               WHERE r.workspace_id = p.workspace_id AND r.subject_type = 'party'
                                 AND r.subject_id = p.id) AS tombstones
                       FROM parties p
-                      WHERE p.status = 'active' AND p.user_id IS NOT NULL
-                        AND (CASE WHEN json_valid(p.rels) = 1 THEN (SELECT EXISTS(SELECT 1 FROM json_each(p.rels) r WHERE r.value = 'me')) ELSE 0 END) = 0
+                      WHERE p.type = 'contact' AND p.status = 'active' AND p.user_id IS NOT NULL
+                        AND (CASE WHEN json_valid(p.rels) = 1 AND json_type(p.rels) = 'array'
+                                  THEN (SELECT EXISTS(SELECT 1 FROM json_each(p.rels) r WHERE r.type = 'text' AND r.value = 'me'))
+                                  ELSE 0 END) = 0
                         AND NOT EXISTS (
                             SELECT 1 FROM audit a
                             WHERE a.workspace_id = p.workspace_id AND a.action = 'party.create'
-                              AND a.target = p.id AND json_valid(a.detail) = 1 AND json_type(a.detail, '$.me') = 'true'
+                              AND a.target = p.id AND json_valid(a.detail) = 1
+                              AND json_type(a.detail) = 'object' AND json_type(a.detail, '$.me') = 'true'
                         )
                       ORDER BY p.workspace_id, p.created, p.id";
             type UnverifiedMeRow = (String, String, String, String, i64, i64, i64, i64);
@@ -497,6 +706,16 @@ fn upgrade_read_only_checklist_sql_queries_match_four_buckets() {
                         0,
                         0,
                     ),
+                    (
+                        "ct_obj_rels".into(),
+                        "manual".into(),
+                        "{\"k\":\"me\"}".into(),
+                        "usr_obj".into(),
+                        0,
+                        0,
+                        0,
+                        0,
+                    ),
                 ]
             );
 
@@ -516,13 +735,16 @@ fn upgrade_read_only_checklist_sql_queries_match_four_buckets() {
                                      ROW_NUMBER() OVER (PARTITION BY p.workspace_id ORDER BY p.created ASC, p.id ASC) AS rn
                               FROM parties p
                               JOIN primary_owner po ON po.workspace_id = p.workspace_id AND po.user_id = p.user_id
-                              WHERE p.status = 'active' AND p.user_id IS NOT NULL
+                              WHERE p.type = 'contact' AND p.status = 'active' AND p.user_id IS NOT NULL
                                 AND (
-                                    (CASE WHEN json_valid(p.rels) = 1 THEN (SELECT EXISTS(SELECT 1 FROM json_each(p.rels) r WHERE r.value = 'me')) ELSE 0 END) = 1
+                                    (CASE WHEN json_valid(p.rels) = 1 AND json_type(p.rels) = 'array'
+                                          THEN (SELECT EXISTS(SELECT 1 FROM json_each(p.rels) r WHERE r.type = 'text' AND r.value = 'me'))
+                                          ELSE 0 END) = 1
                                     OR EXISTS (
                                         SELECT 1 FROM audit a
                                         WHERE a.workspace_id = p.workspace_id AND a.action = 'party.create'
-                                          AND a.target = p.id AND json_valid(a.detail) = 1 AND json_type(a.detail, '$.me') = 'true'
+                                          AND a.target = p.id AND json_valid(a.detail) = 1
+                                          AND json_type(a.detail) = 'object' AND json_type(a.detail, '$.me') = 'true'
                                     )
                                 )
                           ) WHERE rn = 1
@@ -530,31 +752,52 @@ fn upgrade_read_only_checklist_sql_queries_match_four_buckets() {
                       SELECT p.workspace_id, p.id AS party_id, p.name, p.user_id,
                              COALESCE(wm.role, '(not a workspace_member)') AS member_role,
                              (SELECT COUNT(*) FROM memory_entries e
+                              JOIN kb_sources s ON s.id = e.source_id AND s.workspace_id = e.workspace_id
+                               AND s.role = 'memory' AND s.kind = 'folder' AND s.paused = 0
                               WHERE e.workspace_id = p.workspace_id AND e.subject_type = 'party'
-                                AND e.subject_id = p.id AND e.status != 'deleted') AS live_entries
+                                AND e.subject_id = p.id AND e.status != 'deleted') AS live_entries,
+                             (SELECT COUNT(*) FROM observations o
+                              WHERE o.workspace_id = p.workspace_id AND o.subject_type = 'party'
+                                AND o.subject_id = p.id AND o.status = 'pending') AS pending_observations,
+                             (SELECT COUNT(*) FROM rejected_patterns r
+                              WHERE r.workspace_id = p.workspace_id AND r.subject_type = 'party'
+                                AND r.subject_id = p.id) AS tombstones
                       FROM parties p
                       LEFT JOIN workspace_members wm ON wm.workspace_id = p.workspace_id AND wm.user_id = p.user_id
                       LEFT JOIN verified_primary_me v ON v.workspace_id = p.workspace_id AND v.party_id = p.id
-                      WHERE p.status = 'active' AND p.user_id IS NOT NULL
-                        AND (v.party_id IS NULL OR p.id != v.party_id)
+                      WHERE p.type = 'contact' AND p.status = 'active' AND p.user_id IS NOT NULL
+                        AND v.party_id IS NULL
                         AND (
-                            (CASE WHEN json_valid(p.rels) = 1 THEN (SELECT EXISTS(SELECT 1 FROM json_each(p.rels) r WHERE r.value = 'me')) ELSE 0 END) = 1
+                            (CASE WHEN json_valid(p.rels) = 1 AND json_type(p.rels) = 'array'
+                                  THEN (SELECT EXISTS(SELECT 1 FROM json_each(p.rels) r WHERE r.type = 'text' AND r.value = 'me'))
+                                  ELSE 0 END) = 1
                             OR EXISTS (
                                 SELECT 1 FROM audit a
                                 WHERE a.workspace_id = p.workspace_id AND a.action = 'party.create'
-                                  AND a.target = p.id AND json_valid(a.detail) = 1 AND json_type(a.detail, '$.me') = 'true'
+                                  AND a.target = p.id AND json_valid(a.detail) = 1
+                                  AND json_type(a.detail) = 'object' AND json_type(a.detail, '$.me') = 'true'
                             )
                         )
                       ORDER BY p.workspace_id, p.created, p.id";
-            let b4: Vec<(String, String, String, i64)> = c
+            type Bucket4Row = (String, String, String, i64, i64, i64);
+            let b4: Vec<Bucket4Row> = c
                 .prepare(q4)?
-                .query_map([], |r| Ok((r.get(1)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+                .query_map([], |r| {
+                    Ok((
+                        r.get(1)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             assert_eq!(
                 b4,
                 vec![
-                    ("ct_co".into(), "usr_co".into(), "owner".into(), 1),
-                    ("ct_mem".into(), "usr_mem".into(), "member".into(), 0),
+                    ("ct_co".into(), "usr_co".into(), "owner".into(), 1, 1, 1),
+                    ("ct_mem".into(), "usr_mem".into(), "member".into(), 0, 0, 0),
                 ]
             );
             Ok(())
