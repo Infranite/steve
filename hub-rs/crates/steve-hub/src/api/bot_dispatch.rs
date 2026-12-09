@@ -393,6 +393,10 @@ async fn confirm_proposal(
         || !edit.specialties.iter().all(|t| valid(t, 48))
         || !valid(&edit.harness, 80)
         || edit.model.as_ref().is_some_and(|m| !valid(m, 256))
+        || edit
+            .perm_mode
+            .as_deref()
+            .is_some_and(|mode| !matches!(mode, "ask" | "plan"))
     {
         return Err(bad());
     }

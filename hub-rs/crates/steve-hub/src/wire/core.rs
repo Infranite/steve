@@ -731,6 +731,18 @@ impl RoutedRuntime {
 }
 
 impl steve_core::AgentRuntime for RoutedRuntime {
+    fn inspect_remote_nodes(
+        &self,
+        workspace: &str,
+    ) -> steve_core::Result<Vec<steve_core::runtime::RemoteNodeSnapshot>> {
+        Ok(super::research_mcp::inspect_remote_nodes(
+            &self.store,
+            self.fleet.as_deref(),
+            self.dispatch_harnesses.as_deref(),
+            workspace,
+        )?)
+    }
+
     fn retry_session(
         &self,
         session: &str,

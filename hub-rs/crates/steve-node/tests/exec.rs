@@ -755,6 +755,52 @@ async fn a_command_cannot_reach_the_control_plane() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readonly_exec_rejects_unknown_guarantees_and_denies_workspace_writes() {
+    let t = T::new();
+    let n = t.node();
+    let w = workspace(&n).await;
+
+    // Unknown sandbox guarantees are rejected rather than downgraded.
+    let mut bad = spec(&w, "true", Duration::from_secs(5));
+    bad.policy.sandbox = SandboxRequirement::Required {
+        guarantees: vec!["no-network".into()],
+    };
+    let err = n.exec(now_cmd("op_bad_sb", bad)).await.unwrap_err();
+    assert_eq!(err.code, Code::Unsupported);
+
+    if cfg!(target_os = "macos") && !steve_confine::seatbelt_works() {
+        eprintln!("skipped: no seatbelt here");
+        return;
+    }
+    if cfg!(target_os = "linux") && !steve_confine::bwrap_works() {
+        eprintln!("skipped: no bwrap here");
+        return;
+    }
+
+    let caps = n.probe(false).await.unwrap();
+    assert!(caps.supports_exec_readonly_sandbox());
+
+    std::fs::write(t.root.join("work/proj/hello.txt"), "readonly-ok\n").unwrap();
+
+    let mut ro_read = spec(&w, "cat hello.txt", Duration::from_secs(10));
+    ro_read.policy.sandbox = SandboxRequirement::Required {
+        guarantees: vec![SANDBOX_FS_READONLY.into()],
+    };
+    let (outcome, read_res) = run(&n, "op_ro_read", ro_read).await;
+    assert_eq!(outcome, Outcome::Succeeded);
+    assert_eq!(read_res.exit_code, Some(0));
+    assert_eq!(read_res.stdout, "readonly-ok\n");
+
+    let mut ro_write = spec(&w, "touch blocked_write.txt", Duration::from_secs(10));
+    ro_write.policy.sandbox = SandboxRequirement::Required {
+        guarantees: vec![SANDBOX_FS_READONLY.into()],
+    };
+    let (_, write_res) = run(&n, "op_ro_write", ro_write).await;
+    assert_ne!(write_res.exit_code, Some(0));
+    assert!(!t.root.join("work/proj/blocked_write.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn minimal_env_and_unsandboxed_policy_contract_are_enforced_by_node() {
     let t = T::new();
     let n = t.node();
@@ -809,7 +855,7 @@ async fn minimal_env_and_unsandboxed_policy_contract_are_enforced_by_node() {
         "ExecSpec JSON omitting env_mode must fail deserialization"
     );
 
-    // 2. unsandboxed=true with SandboxRequirement::Required is refused.
+    // 2. unsandboxed=true with SandboxRequirement::Required is refused with Code::Invalid.
     let mut bad_sbx = spec(&w, "true", Duration::from_secs(5));
     bad_sbx.unsandboxed = true;
     bad_sbx.env_mode = ExecEnvMode::Minimal;
@@ -821,7 +867,7 @@ async fn minimal_env_and_unsandboxed_policy_contract_are_enforced_by_node() {
         .exec(now_cmd("op_unsbx_bad_sbx", bad_sbx))
         .await
         .unwrap_err();
-    assert_eq!(err.code, Code::Unsupported, "{err:?}");
+    assert_eq!(err.code, Code::Invalid, "{err:?}");
 
     // 3. A Node whose ceiling caps permissions at Auto refuses FullAccess unsandboxed exec.
     let t_cap = T::new();
@@ -871,5 +917,117 @@ async fn minimal_env_and_unsandboxed_policy_contract_are_enforced_by_node() {
         ran.stdout, "SECRET=|OP=op_rel_682|HAS_PATH=yes",
         "Minimal env must strip parent secrets and pass explicit env: {ran:?}"
     );
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readonly_exec_strips_parent_env_and_hides_sensitive_home_dirs() {
+    let t = T::new();
+    let ssh_dir = t.root.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    let ssh_key = ssh_dir.join("id_ed25519");
+    std::fs::write(&ssh_key, "SSH-SECRET-SHOULD-NOT-LEAK\n").unwrap();
+    let n = t.node();
+    let caps = n.probe(true).await.unwrap();
+    if !caps.supports_exec_readonly_sandbox() {
+        n.shutdown().await;
+        return;
+    }
+    let w = workspace(&n).await;
+
+    // SAFETY: unique test-only env variable removed right after the exec completes.
+    unsafe {
+        std::env::set_var("STEVE_TEST_READONLY_ENV_SECRET_742", "hub-secret-742");
+    }
+    let cmd_str = format!(
+        "printf 'ENV=%s|SSH=' \"${{STEVE_TEST_READONLY_ENV_SECRET_742:-}}\"; if cat '{}' 2>/dev/null; then echo LEAKED; else echo DENIED; fi",
+        ssh_key.display()
+    );
+    let mut s = spec(&w, &cmd_str, Duration::from_secs(10));
+    s.env_mode = ExecEnvMode::Minimal;
+    s.policy.permissions = PermissionMode::Plan;
+    s.policy.sandbox = SandboxRequirement::Required {
+        guarantees: vec![SANDBOX_FS_READONLY.into()],
+    };
+    let (outcome, ran) = run(&n, "op_ro_sec_742", s).await;
+    unsafe {
+        std::env::remove_var("STEVE_TEST_READONLY_ENV_SECRET_742");
+    }
+    assert_eq!(outcome, Outcome::Succeeded, "{ran:?}");
+    assert_eq!(ran.exit_code, Some(0), "{ran:?}");
+    assert_eq!(
+        ran.stdout.trim(),
+        "ENV=|SSH=DENIED",
+        "readonly exec with Minimal env must strip parent secrets and block ~/.ssh reads: {ran:?}"
+    );
+    assert!(!ran.stdout.contains("hub-secret-742"));
+    assert!(!ran.stdout.contains("SSH-SECRET-SHOULD-NOT-LEAK"));
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readonly_exec_in_scratch_under_default_dot_steve_home_succeeds_and_denies_ssh() {
+    let t = T::new();
+    let steve_home = t.root.join(".steve");
+    let node_home = steve_home.join("data/node");
+    let secrets_dir = steve_home.join("secrets");
+    let ssh_dir = t.root.join(".ssh");
+    std::fs::create_dir_all(&node_home).unwrap();
+    std::fs::create_dir_all(&secrets_dir).unwrap();
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    let ssh_key = ssh_dir.join("id_ed25519");
+    let secret_file = secrets_dir.join("token.key");
+    std::fs::write(&ssh_key, "SSH-SENTINEL-742\n").unwrap();
+    std::fs::write(&secret_file, "STEVE-SECRET-742\n").unwrap();
+
+    let mut cfg = t.config(4);
+    cfg.acp.steve_home = steve_home;
+    cfg.home = node_home;
+    let n = LocalNode::open(cfg).unwrap();
+    n.connect(Arc::new(RecordingSink::default()), None);
+    let caps = n.probe(true).await.unwrap();
+    if !caps.supports_exec_readonly_sandbox() {
+        n.shutdown().await;
+        return;
+    }
+
+    n.prepare_workspace(now_cmd(
+        "op_prep_scratch_742",
+        Prepare {
+            resource: "nodeop:scratch:local:default".into(),
+            kind: PrepareKind::Scratch,
+        },
+    ))
+    .await
+    .unwrap();
+    let w = match finished(&n, "op_prep_scratch_742").await {
+        Observed::Finished {
+            result: Some(OperationResult::Workspace(v)),
+            ..
+        } => v.workspace,
+        other => panic!("prepare scratch: {other:?}"),
+    };
+
+    let cmd_str = format!(
+        "pwd >/dev/null && ls -a . >/dev/null && printf 'OK|' && (cat '{}' 2>/dev/null && printf 'SSH_LEAK|' || printf 'SSH_DENIED|') && (cat '{}' 2>/dev/null && printf 'SEC_LEAK' || printf 'SEC_DENIED')",
+        ssh_key.display(),
+        secret_file.display(),
+    );
+    let mut s = spec(&w, &cmd_str, Duration::from_secs(10));
+    s.env_mode = ExecEnvMode::Minimal;
+    s.policy.permissions = PermissionMode::Plan;
+    s.policy.sandbox = SandboxRequirement::Required {
+        guarantees: vec![SANDBOX_FS_READONLY.into()],
+    };
+    let (outcome, ran) = run(&n, "op_ro_scratch_742", s).await;
+    assert_eq!(
+        outcome,
+        Outcome::Succeeded,
+        "readonly Scratch exec under $HOME/.steve must not fail with getcwd EPERM: {ran:?}"
+    );
+    assert_eq!(ran.exit_code, Some(0), "{ran:?}");
+    assert_eq!(ran.stdout.trim(), "OK|SSH_DENIED|SEC_DENIED", "{ran:?}");
+    assert!(!ran.stdout.contains("SSH-SENTINEL-742"));
+    assert!(!ran.stdout.contains("STEVE-SECRET-742"));
     n.shutdown().await;
 }

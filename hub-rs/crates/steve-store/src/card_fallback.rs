@@ -252,6 +252,9 @@ fn default_impact(kind: &str, subject_type: &str) -> &'static str {
         ("approve", "gh_comment") => "同意后，将在 GitHub 议题或 PR 下公开这条评论",
         ("approve", "secret_use") => "同意后，对应 Bot 将在限定范围内读取一次或限时使用该凭证",
         ("approve", "plugin_install") => "同意后，系统将从插件库安装并启用该插件",
+        ("approve", steve_types::NODE_ACTION_SUBJECT) => {
+            "同意后，系统将在目标节点上立即执行这项运维操作"
+        }
         ("approve", "flow_step") => "同意后，自动化流程将继续执行这一步对外操作",
         ("approve", _) => "同意后，系统将立即执行这项外部操作并记录结果",
         ("accept", _) => "确认通过将结束本轮事项并触发后续收尾，退回则会重新开工",
@@ -353,6 +356,11 @@ fn describe_option(
         (_, "party_merge", "not_same") => {
             ("不是同一人", "保持两位联系人互相独立，不再重复建议", false)
         }
+        (_, "no_executor", "join_bot") => (
+            "拉入已有 Bot",
+            "将所选已有 Bot 加入当前工作区并接手等待事项",
+            true,
+        ),
         (_, "no_executor", "assign_bot") => (
             "指定执行 Bot",
             "将当前等待事项指派给所选 Bot 立即开干",
@@ -416,6 +424,14 @@ fn describe_option(
             ("批准安装", "立即从指定插件库安装并启用该插件", true)
         }
         ("approve", "plugin_install", "no") => ("暂不安装", "取消本次插件安装，保持现状", false),
+        ("approve", steve_types::NODE_ACTION_SUBJECT, "yes") => (
+            "批准执行",
+            "立即在目标节点上执行这项运维操作并记录审计日志",
+            true,
+        ),
+        ("approve", steve_types::NODE_ACTION_SUBJECT, "no") => {
+            ("暂不执行", "拒绝这次节点操作，保持目标节点现状", false)
+        }
         (_, "project_node_binding_proposal", "confirm") => {
             ("验证并绑定", "验证节点可访问该目录并启用项目绑定", true)
         }
@@ -952,6 +968,45 @@ mod tests {
         assert!(escalation.body.contains("集成测试在第 3 轮仍报连接拒绝"));
         assert_eq!(
             validate_card(&escalation, ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+
+        let node_action = synthesize_card(
+            "approve",
+            steve_types::NODE_ACTION_SUBJECT,
+            "na_1",
+            None,
+            None,
+            "允许在 mac-mini 上执行 systemctl status？",
+            None,
+            "systemctl status steve-node",
+            &["yes".into(), "no".into()],
+            false,
+        );
+        assert!(node_action.impact.contains("目标节点"));
+        assert!(node_action.body.contains("systemctl status steve-node"));
+        assert_eq!(node_action.options[0].label, "批准执行");
+        assert_eq!(node_action.options[1].label, "暂不执行");
+        assert_eq!(
+            validate_card(&node_action, ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+
+        let no_exec_join = synthesize_card(
+            "propose",
+            "no_executor",
+            "ne_1",
+            None,
+            None,
+            "有 1 个事项缺少可执行的 Bot？",
+            None,
+            "",
+            &["join_bot".into(), "retry_dispatch".into(), "later".into()],
+            false,
+        );
+        assert_eq!(no_exec_join.options[0].label, "拉入已有 Bot");
+        assert_eq!(
+            validate_card(&no_exec_join, ValidationProfile::SystemBuilt),
             Ok(())
         );
 

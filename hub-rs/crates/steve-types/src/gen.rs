@@ -105,6 +105,7 @@ fn bindings_match() {
         OfferProjectCandidate,
         ThreadOffer,
         DispatchNodeSummary,
+        JoinableBotCandidate,
         BotProposal,
         ProposalTeam,
         ProjectNodeBindingStatus,
