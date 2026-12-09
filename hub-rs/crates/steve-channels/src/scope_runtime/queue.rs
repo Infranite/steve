@@ -407,7 +407,7 @@ pub async fn dispatch_next_turn(
     scope_hash: &str,
     now_ms: i64,
 ) -> ChannelResult<DispatchStep> {
-    let (claimed, _dispatching_guard) = {
+    let (claimed, dispatching_guard) = {
         let mutex = rt.scope_mutex(ws, scope_hash);
         let _guard = mutex.lock().await;
         let maybe_claim =
@@ -515,13 +515,29 @@ pub async fn dispatch_next_turn(
             .await
         {
             Ok(()) => {
+                if dispatching_guard.finish_and_take_saw_event()
+                    && let Some(rt_arc) = ch
+                        .scope_runtime()
+                        .filter(|attached| std::ptr::eq(Arc::as_ptr(attached), rt))
+                {
+                    rt_arc.dispatch_session_event_async(
+                        ch.clone(),
+                        core.clone(),
+                        ws.to_string(),
+                        sid.clone().into(),
+                    );
+                }
                 return Ok(DispatchStep::Dispatched {
                     turn_id: turn.id,
                     session_id: sid,
                 });
             }
             Err(ScopeSessionError::Conflict(_)) => {
-                // Session ended concurrently: the pre-start check below verifies generation.
+                // Session ended concurrently: clear any deferred notification from the retired
+                // session before falling through to the pre-start generation check.
+                dispatching_guard
+                    .saw_event
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
             }
             Err(err) => {
                 tracing::warn!(
@@ -584,10 +600,41 @@ pub async fn dispatch_next_turn(
         )
     });
     match bound_ok {
-        Ok(true) => Ok(DispatchStep::Dispatched {
-            turn_id: turn.id,
-            session_id: new_sid,
-        }),
+        Ok(true) => {
+            let saw_event = dispatching_guard.finish_and_take_saw_event();
+            let already_settled = !saw_event
+                && match ch.store().sessions().get(&new_sid) {
+                    Ok(Some(s)) => {
+                        matches!(s.status.as_str(), "idle" | "ended" | "failed" | "error")
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        tracing::warn!(
+                            ws,
+                            scope_hash,
+                            session_id = %new_sid,
+                            "failed to probe newly bound scope session status: {err}"
+                        );
+                        false
+                    }
+                };
+            if (saw_event || already_settled)
+                && let Some(rt_arc) = ch
+                    .scope_runtime()
+                    .filter(|attached| std::ptr::eq(Arc::as_ptr(attached), rt))
+            {
+                rt_arc.dispatch_session_event_async(
+                    ch.clone(),
+                    core.clone(),
+                    ws.to_string(),
+                    new_sid.clone().into(),
+                );
+            }
+            Ok(DispatchStep::Dispatched {
+                turn_id: turn.id,
+                session_id: new_sid,
+            })
+        }
         Ok(false) => {
             // Generation advanced (or scope merged) while `start_scope_session` was in flight:
             // immediately end the newly created session so it can never revive stale context.
@@ -678,8 +725,8 @@ pub(crate) async fn handle_inbound_turn(
     now_ms: i64,
 ) -> ChannelResult<Response> {
     let enqueued = enqueue_turn_for_input(rt, ch, core.clone(), &input, now_ms).await?;
-    let scope = match enqueued {
-        EnqueueOutcome::Queued { scope, .. } => scope,
+    let (scope, turn) = match enqueued {
+        EnqueueOutcome::Queued { scope, turn, .. } => (scope, turn),
         EnqueueOutcome::Duplicate { .. } => {
             return Ok(Response::skipped(LABEL_SCOPE_TURN_DEDUP));
         }
@@ -692,6 +739,15 @@ pub(crate) async fn handle_inbound_turn(
             return Ok(Response::skipped(LABEL_SCOPE_SKIPPED_MERGE_ERROR));
         }
     };
+    let intent = crate::fast_reaction::pick(&input.instruction);
+    ch.react_instant_intent_for_scope_turn(
+        &input.message_id,
+        &input.ws,
+        &input.connection_id,
+        &turn.id,
+        intent,
+    )
+    .await;
     let step = dispatch_next_turn(rt, ch, core, &input.ws, &scope.scope_hash, now_ms).await?;
     if let DispatchStep::Failed { turn_id } = step {
         record_lifecycle(scope.scope_kind, "dispatch_failed");
@@ -1554,12 +1610,20 @@ pub(crate) async fn on_session_event(
     }
     match session.status.as_str() {
         "idle" => {
-            let Some(settling_guard) = rt.try_begin_settling(&turn.id) else {
-                return Ok(());
+            let settling_guard = loop {
+                let Some(guard) = rt.try_begin_settling(&turn.id) else {
+                    return Ok(());
+                };
+                if !rt.defer_if_dispatching(ws, &scope.scope_hash, &turn.id) {
+                    break guard;
+                }
+                drop(guard);
+                // If dispatch finished before `SettlingGuard` dropped, a redispatched worker could
+                // have exited on `try_begin_settling`; re-check once to avoid missing settlement.
+                if rt.is_turn_dispatching(ws, &scope.scope_hash, &turn.id) {
+                    return Ok(());
+                }
             };
-            if rt.is_turn_dispatching(ws, &scope.scope_hash, &turn.id) {
-                return Ok(());
-            }
             match extract_latest_assistant_text(rt, ch, ws, &scope, &turn, session_id)? {
                 TranscriptExtraction::Reply(reply) => {
                     let _ = complete_running_turn_with_reply_guarded(
