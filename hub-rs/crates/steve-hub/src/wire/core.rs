@@ -2275,6 +2275,23 @@ impl CoreDomain {
                 .map_err(cerr)?,
         )
     }
+    pub async fn thread_route_action(
+        &self,
+        ws: &str,
+        msg_id: &str,
+        item_id: &str,
+        action: steve_types::ThreadRouteAction,
+        by: &str,
+    ) -> BResult<steve_types::ThreadRouteActionResponse> {
+        let (c, ws, msg_id, item_id, by) = (
+            self.core.clone(),
+            ws.to_string(),
+            msg_id.to_string(),
+            item_id.to_string(),
+            by.to_string(),
+        );
+        blocking(move || c.thread_route_action(&ws, &msg_id, &item_id, action, Some(&by))).await
+    }
     pub async fn offer(
         &self,
         ws: &str,

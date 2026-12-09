@@ -14,6 +14,8 @@ export default {
       native_workflow: "workflow",
     },
     mergePullRequest: "Merge PR #{{number}} ({{repo}})?",
+    installPlugin: "Install plugin {{plugin}} from store {{store}}?",
+    installPluginVersion: "Install plugin {{plugin}} ({{version}}) from store {{store}}?",
     partyMerge: "{{handle}} may be {{intoName}}",
     ciFailureProposalPr: "CI failed on {{repo}} PR #{{number}} ({{checks}}). Category: {{category}}. Suggested action: {{action}}.",
     ciFailureProposalBranch: "CI failed on {{repo}} branch {{branch}} ({{checks}}). Category: {{category}}. Suggested action: {{action}}.",

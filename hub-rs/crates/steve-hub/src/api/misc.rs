@@ -59,6 +59,12 @@ struct RerouteBody {
 }
 
 #[derive(serde::Deserialize)]
+struct RouteActionBody {
+    item_id: String,
+    action: steve_types::ThreadRouteAction,
+}
+
+#[derive(serde::Deserialize)]
 struct OfferItemBody {
     offer_id: String,
     #[serde(default)]
@@ -911,6 +917,25 @@ pub async fn thread_reroute(
         return Err(ApiError::Invalid(vec!["to".into()]));
     }
     thread_result(st.domain.reroute(&c.ws, &id, &to, &c.me).await?)
+}
+
+/// `POST /api/thread/:id/route-action {item_id, action}`.
+pub async fn thread_route_action(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path(id): Path<String>,
+    b: Bytes,
+) -> ApiResult {
+    let req: RouteActionBody = json_body(&b)?;
+    let item_id = req.item_id.trim();
+    if !check_len(item_id, 1, MAX_THREAD_REF_ID_LEN) {
+        return Err(ApiError::Invalid(vec!["item_id".into()]));
+    }
+    ok(json!(
+        st.domain
+            .thread_route_action(&c.ws, &id, item_id, req.action, &c.me)
+            .await?
+    ))
 }
 
 /// Maximum length of an explicit Bot identifier accepted by `POST /api/thread/:id/offer`.
@@ -2360,6 +2385,7 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         )
         .route("/thread/{id}/promote", post(misc::thread_promote))
         .route("/thread/{id}/reroute", post(misc::thread_reroute))
+        .route("/thread/{id}/route-action", post(misc::thread_route_action))
         .route("/thread/{id}/offer", post(misc::thread_offer))
         .route("/thread/{id}/a2ui", post(misc::thread_a2ui))
         .route("/thread/runs/{id}/stop", post(misc::thread_run_stop))

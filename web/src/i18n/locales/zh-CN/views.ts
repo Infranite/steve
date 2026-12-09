@@ -12,6 +12,8 @@ export default {
       native_workflow: "工作流",
     },
     mergePullRequest: "合并 PR #{{number}}（{{repo}}）？",
+    installPlugin: "从插件库 {{store}} 安装插件 {{plugin}}？",
+    installPluginVersion: "从插件库 {{store}} 安装插件 {{plugin}}（{{version}}）？",
     partyMerge: "{{handle}} 可能是 {{intoName}}",
     ciFailureProposalPr: "{{repo}} 的 PR #{{number}} 检查失败（{{checks}}），原因类别：{{category}}，建议{{action}}。",
     ciFailureProposalBranch: "{{repo}} 的 {{branch}} 分支检查失败（{{checks}}），原因类别：{{category}}，建议{{action}}。",

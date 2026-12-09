@@ -1046,6 +1046,8 @@ impl Core {
             d.subject_type.as_str(),
             "question"
                 | "tool_call"
+                | "plugin_install"
+                | "gh_pr_merge"
                 | steve_types::orchestration::TURN_STALL
                 | steve_types::NO_EXECUTOR
                 | steve_types::HEALTH_ALERT
@@ -1174,6 +1176,11 @@ impl Core {
                     metrics::counter!("steve_channel_fail_dismiss_total", "path" => "discard")
                         .increment(1);
                     return Ok(resolved);
+                }
+                DecisionCommand::Dismiss
+                    if d.subject_type == "plugin_install" || d.subject_type == "gh_pr_merge" =>
+                {
+                    return Ok(decisions::resolve(m, caller, id, revision, "no", "")?);
                 }
                 DecisionCommand::Dismiss
                     if d.subject_type == steve_types::GOAL_PROPOSAL_SUBJECT_TYPE =>
@@ -2316,12 +2323,24 @@ impl Tx<'_> {
         Ok((previous != hash).then_some((protocol, hash)))
     }
 
+    fn record_stale_cycle(path: &'static str, action: &'static str) {
+        metrics::counter!(
+            "steve_session_stale_cycle_total",
+            "path" => path,
+            "action" => action,
+        )
+        .increment(1);
+    }
+
     pub(crate) fn active_session(&self, item: &str) -> Result<Option<Session>> {
+        let Some(i) = self.db().item(item)? else {
+            return Ok(None);
+        };
         Ok(self
             .db()
             .sessions_of_item(item)?
             .into_iter()
-            .rfind(|s| s.status != "ended"))
+            .rfind(|s| s.status != "ended" && s.cycle == i.cycle))
     }
 
     /// Steve's own messages still queued for the item's sessions are taken back: your Finish wins
@@ -3533,10 +3552,50 @@ impl Tx<'_> {
         Ok(((!parts.is_empty()).then(|| parts.join("\n\n")), files))
     }
 
+    /// Collects every `deferred_supplement:{cycle}` recorded while `item` waited on prerequisites
+    /// or async dispatch, returning `(has_entries, formatted_text, deduped_files)`.
+    pub(crate) fn collect_deferred_supplements(
+        &self,
+        item: &Item,
+    ) -> Result<(bool, Option<String>, Vec<FileRef>)> {
+        let supp_kind = format!("deferred_supplement:{}", item.cycle);
+        let timeline = self.db().timeline(&item.id)?;
+        let mut has_entries = false;
+        let mut parts = Vec::new();
+        let mut files: Vec<FileRef> = Vec::new();
+        for entry in timeline.iter().filter(|e| e.kind == supp_kind) {
+            has_entries = true;
+            if !entry.text.is_empty() {
+                parts.push(format!("补充信息：{}", entry.text));
+            }
+            for f in &entry.files {
+                if !files.iter().any(|existing| existing.id == f.id) {
+                    files.push(f.clone());
+                }
+            }
+        }
+        Ok((
+            has_entries,
+            (!parts.is_empty()).then(|| parts.join("\n\n")),
+            files,
+        ))
+    }
+
+    pub(crate) fn clear_deferred_supplements(&self, item: &Item) -> Result<()> {
+        self.db()
+            .store()
+            .write(|w| steve_store::delete_deferred_supplements_in(w, &item.id, item.cycle))?;
+        Ok(())
+    }
+
     pub(crate) fn start_waiting_item(&mut self, item_id: &str) -> Result<()> {
         let item = self.item(item_id)?;
         let (opening, files) = self.collect_deferred_opening(&item, true)?;
-        self.start_or_fail_files(item_id, opening.as_deref(), None, &files)
+        self.start_or_fail_files(item_id, opening.as_deref(), None, &files)?;
+        if self.active_session(item_id)?.is_some() {
+            self.clear_deferred_supplements(&item)?;
+        }
+        Ok(())
     }
 
     fn resolve_no_executor(
@@ -4195,6 +4254,11 @@ impl Tx<'_> {
         };
         self.db()
             .item_patch(item_id, patch![cwd: cwd_patch, branch: branch.as_deref()])?;
+        for prev in self.db().sessions_of_item(item_id)? {
+            if prev.status != "ended" && prev.cycle != item.cycle {
+                self.end_and_release(&prev.id)?;
+            }
+        }
         let tok = token();
         let reasoning_effort = choice.effective_effort();
         let mut s = self.db().session_create(&NewSession {
@@ -5357,6 +5421,20 @@ impl Tx<'_> {
             (m == Mark::Approval && (end.is_none() || self.runs_now(turn.as_ref(), end.as_ref())))
                 .then_some(m)
         });
+        let Some(item) = self.db().item(item_id)? else {
+            return Ok(());
+        };
+        if session.cycle != item.cycle {
+            self.diagnostic_session(
+                &session.id,
+                t.attempt.as_deref(),
+                "turn.end_evaluated",
+                "stale_cycle",
+                true,
+                Default::default(),
+            );
+            return Ok(());
+        }
         /* the turn answered something forwarded from the conversation: its reply goes back there.
          * A question you asked it there (not an instruction) is answered on purpose, not continued */
         let is_cancelled_or_stalled = stop_reason == "cancelled" || is_stall_stop;
@@ -5378,9 +5456,6 @@ impl Tx<'_> {
                 );
             }
         }
-        let Some(item) = self.db().item(item_id)? else {
-            return Ok(());
-        };
         let receipt = self.turn_receipt(&item, &session, t.attempt.as_deref())?;
         /* a closing waits for this turn (among others): look at it again; what it still waits on is said */
         if item.phase == crate::cycle::CLOSING {
@@ -6008,7 +6083,21 @@ impl Tx<'_> {
             self.dependency_summary(item_id)?
         );
         match self.active_session(item_id)? {
-            Some(s) => self.prompt(&s.id, &m, "steve"),
+            Some(s) => {
+                let (has_supp, supp, files) = self.collect_deferred_supplements(&i)?;
+                let m = match supp {
+                    Some(text) => format!("{m}\n{text}"),
+                    None => m,
+                };
+                match self.rt_prompt(&s.id, &m, "steve", &files) {
+                    Ok(_) => {
+                        if has_supp {
+                            self.clear_deferred_supplements(&i)?;
+                        }
+                    }
+                    Err(e) => tracing::warn!("prompt {}: {e}", s.id),
+                }
+            }
             None => {
                 let (opening, files) = self.collect_deferred_opening(&i, false)?;
                 let m = match opening {
@@ -6016,6 +6105,9 @@ impl Tx<'_> {
                     None => m,
                 };
                 self.start_or_fail_files(item_id, Some(&m), None, &files)?;
+                if self.active_session(item_id)?.is_some() {
+                    self.clear_deferred_supplements(&i)?;
+                }
             }
         }
         Ok(())
@@ -6080,6 +6172,9 @@ impl Tx<'_> {
         match to {
             To::Decision { live, item } => {
                 if let Some(i) = item {
+                    if self.db().item(i)?.is_some_and(|it| it.is_closed()) {
+                        return Ok(());
+                    }
                     supersede(self.db(), i, &["ask", "fail"], "你已经回复，会话继续")?;
                     recover_quiet(self.db(), i);
                 }
@@ -6101,6 +6196,9 @@ impl Tx<'_> {
     ) -> Result<ConversationWake> {
         let To::Decision { live, item } = to;
         if let Some(item) = item {
+            if self.db().item(item)?.is_some_and(|it| it.is_closed()) {
+                return Ok(ConversationWake::None);
+            }
             supersede(self.db(), item, &["ask", "fail"], "你已经回复，会话继续")?;
             recover_quiet(self.db(), item);
         }
@@ -6351,21 +6449,32 @@ impl Tx<'_> {
             (None, Some(i)) => self.active_session(i)?,
             _ => None,
         };
-        if item_id
+        let item_row = item_id
             .as_deref()
             .map(|i| self.db().item(i))
             .transpose()?
-            .flatten()
-            .is_none()
-        {
+            .flatten();
+        if item_row.is_none() {
             return self.resolve_detached_with_delegated(&d, &cx, s, delegated);
         }
+        if item_row.as_ref().is_some_and(|it| it.is_closed()) {
+            return Err(crate::cycle::conflict(crate::cycle::closed_msg()));
+        }
         let sid = s.as_ref().map(|s| s.id.clone());
+        let same_cycle_live = s.as_ref().filter(|s| {
+            s.status != "ended"
+                && item_row
+                    .as_ref()
+                    .is_none_or(|it| !it.is_closed() && s.cycle == it.cycle)
+        });
         let to = To::Decision {
-            live: s
-                .as_ref()
-                .filter(|s| s.status != "ended")
-                .map(|s| s.id.clone()),
+            live: same_cycle_live.map(|s| s.id.clone()).or_else(|| {
+                item_row
+                    .as_ref()
+                    .filter(|it| !it.is_closed())
+                    .and_then(|it| self.active_session(&it.id).ok().flatten())
+                    .map(|cur| cur.id)
+            }),
             item: item_id.clone(),
         };
         let iid = || {
@@ -6385,10 +6494,8 @@ impl Tx<'_> {
                 if choice != "retry" {
                     return Err(msg("会话启动失败需要你修正配置后手动重试。"));
                 }
-                let session = s
-                    .as_ref()
-                    .filter(|s| s.status != "ended")
-                    .ok_or_else(|| msg("旧会话已结束，请使用当前会话。"))?;
+                let session = same_cycle_live
+                    .ok_or_else(|| msg(steve_i18n::t!("core.session.stale_cycle")))?;
                 let bot = self
                     .db()
                     .bot(session.bot_id.as_deref().unwrap_or("steve"))?
@@ -8110,21 +8217,37 @@ impl Tx<'_> {
                     steve_i18n::t!("core.decision.handled"),
                 ));
             }
-            let live = d.session_id.clone().filter(|sid| {
-                self.db()
-                    .session(sid)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|s| s.status != "ended")
-            });
-            let to = To::Decision {
-                live,
-                item: d.item_id.clone(),
-            };
-            self.send(
-                &to,
-                "你之前请求权限的那次工具调用已经失效（会话被重启过）。如果还需要，请重新执行。",
-            )?;
+            let item_row = d
+                .item_id
+                .as_deref()
+                .map(|iid| self.db().item(iid))
+                .transpose()?
+                .flatten();
+            if item_row.as_ref().is_none_or(|it| !it.is_closed()) {
+                let live = d
+                    .session_id
+                    .as_deref()
+                    .and_then(|sid| self.db().session(sid).ok().flatten())
+                    .filter(|s| {
+                        s.status != "ended"
+                            && item_row.as_ref().is_none_or(|it| s.cycle == it.cycle)
+                    })
+                    .map(|s| s.id)
+                    .or_else(|| {
+                        item_row
+                            .as_ref()
+                            .and_then(|it| self.active_session(&it.id).ok().flatten())
+                            .map(|cur| cur.id)
+                    });
+                let to = To::Decision {
+                    live,
+                    item: d.item_id.clone(),
+                };
+                self.send(
+                    &to,
+                    "你之前请求权限的那次工具调用已经失效（会话被重启过）。如果还需要，请重新执行。",
+                )?;
+            }
         }
         if let Some(ref iid) = d.item_id {
             self.flush_deferred_wf_wakeup_if_unblocked(iid, "deferred_permission_settled")?;
@@ -8606,7 +8729,10 @@ impl Tx<'_> {
                 .db()
                 .store()
                 .read(|r| steve_store::bot_dispatch::is_dispatching(r, item_id))?;
-        let deferred = if dispatching {
+        let waiting_deps =
+            self.dependency_waiting(item_id)? || !deps_open(self.db(), item_id)?.is_empty();
+        let defer_for_deps = waiting_deps && mode != SupplementMode::New;
+        let deferred = if dispatching || defer_for_deps {
             None
         } else {
             self.db().store().write::<_, CoreError>(|w| {
@@ -8617,6 +8743,15 @@ impl Tx<'_> {
             Some(ref d) => format!("\n\n{}", d.prompt),
             None => String::new(),
         };
+        if defer_for_deps {
+            let kind = format!("deferred_supplement:{}", item.cycle);
+            self.db()
+                .timeline_add_files(item_id, actor, &kind, text, None, files)?;
+            if !self.dependency_waiting(item_id)? {
+                self.db().store().dependency_waits().arm(item_id)?;
+            }
+            return Ok(());
+        }
         let s = match s {
             Some(s) if mode != SupplementMode::New => s,
             _ => {
@@ -9007,6 +9142,47 @@ impl Tx<'_> {
             .ok_or_else(|| msg(steve_i18n::t!("core.conversation.not_found")))?;
         if let Some(i) = s.item_id.as_deref() {
             self.require_open_item(i)?;
+            let item = self.item(i)?;
+            let current = self.active_session(i)?;
+            let is_stale_cycle = s.cycle != item.cycle
+                || (s.status == "ended" && current.as_ref().is_some_and(|c| c.id != s.id));
+            if is_stale_cycle {
+                if let Some(cur) = current {
+                    Self::record_stale_cycle("session_message", "rerouted");
+                    self.db()
+                        .timeline_add_files(i, actor, "me", text, Some(&cur.id), files)?;
+                    supersede(self.db(), i, &["ask", "fail"], "你直接在会话里发了消息")?;
+                    recover_quiet(self.db(), i);
+                    self.reactivate(Some(i))?;
+                    if interrupt && self.busy(&cur.id) {
+                        self.stop_after_prompt(&cur.id);
+                    }
+                    return self.rt_prompt(&cur.id, text, "me", files);
+                }
+                if self.dependency_waiting(i)? || !deps_open(self.db(), i)?.is_empty() {
+                    Self::record_stale_cycle("session_message", "refused");
+                    return Err(crate::cycle::conflict(steve_i18n::t!(
+                        "core.session.stale_cycle"
+                    )));
+                }
+                self.ensure_cwd(i)?;
+                self.db()
+                    .timeline_add_files(i, actor, "me", text, None, files)?;
+                supersede(self.db(), i, &["ask", "fail"], "你直接在会话里发了消息")?;
+                recover_quiet(self.db(), i);
+                self.reactivate(Some(i))?;
+                let opening = format!("补充信息：{text}\n\n（这是事项 {i} 的新会话。）");
+                return match self.start_session_files(i, Some(&opening), None, files) {
+                    Ok(_) => {
+                        Self::record_stale_cycle("session_message", "rerouted");
+                        Ok(Prompted::Sent)
+                    }
+                    Err(e) => {
+                        Self::record_stale_cycle("session_message", "refused");
+                        Err(e)
+                    }
+                };
+            }
             self.db()
                 .timeline_add_files(i, actor, "me", text, Some(&s.id), files)?;
             supersede(self.db(), i, &["ask", "fail"], "你直接在会话里发了消息")?;
@@ -9081,6 +9257,16 @@ impl Tx<'_> {
             .ok_or_else(|| msg(steve_i18n::t!("core.conversation.not_found")))?;
         if let Some(i) = s.item_id.as_deref() {
             self.require_open_item(i)?;
+            let item = self.item(i)?;
+            let current = self.active_session(i)?;
+            if s.cycle != item.cycle
+                || (s.status == "ended" && current.as_ref().is_some_and(|c| c.id != s.id))
+            {
+                Self::record_stale_cycle("queued_send_now", "refused");
+                return Err(crate::cycle::conflict(steve_i18n::t!(
+                    "core.session.stale_cycle"
+                )));
+            }
         }
         let q = self.db().queue_front(sid, qid)?.ok_or_else(already_sent)?;
         if self.holding() {
@@ -9149,9 +9335,46 @@ impl Tx<'_> {
         let item = item_id
             .map(String::from)
             .or_else(|| s.as_ref().and_then(|s| s.item_id.clone()));
-        let live = match (&s, item.as_deref()) {
-            (Some(s), _) if s.status != "ended" => Some(s.clone()),
-            (_, Some(i)) => self.active_session(i)?,
+        let item_row = item
+            .as_deref()
+            .map(|id| self.db().item(id))
+            .transpose()?
+            .flatten();
+        if item_row.as_ref().is_some_and(|it| it.is_closed()) {
+            Self::record_stale_cycle("send_to_session", "refused");
+            return Err(crate::cycle::conflict(crate::cycle::closed_msg()));
+        }
+        if let (Some(sess), Some(it)) = (&s, &item_row)
+            && sess.cycle != it.cycle
+        {
+            if let Some(cur) = self.active_session(&it.id)? {
+                Self::record_stale_cycle("send_to_session", "rerouted");
+                self.reactivate(Some(&it.id))?;
+                return self.rt_prompt(&cur.id, text, "steve", &[]).map(|_| ());
+            }
+            if self.dependency_waiting(&it.id)? || !deps_open(self.db(), &it.id)?.is_empty() {
+                Self::record_stale_cycle("send_to_session", "refused");
+                return Err(crate::cycle::conflict(steve_i18n::t!(
+                    "core.session.stale_cycle"
+                )));
+            }
+            self.ensure_cwd(&it.id)?;
+            self.reactivate(Some(&it.id))?;
+            return match self.start_session_files(&it.id, Some(text), None, &[]) {
+                Ok(_) => {
+                    Self::record_stale_cycle("send_to_session", "rerouted");
+                    Ok(())
+                }
+                Err(e) => {
+                    Self::record_stale_cycle("send_to_session", "refused");
+                    Err(e)
+                }
+            };
+        }
+        let live = match (&s, &item_row, item.as_deref()) {
+            (Some(s), Some(it), _) if s.status != "ended" && s.cycle == it.cycle => Some(s.clone()),
+            (Some(s), None, None) if s.status != "ended" => Some(s.clone()),
+            (_, _, Some(i)) => self.active_session(i)?,
             _ => None,
         };
         if let Some(i) = item.as_deref() {
@@ -9203,6 +9426,13 @@ impl Tx<'_> {
             .item_id
             .clone()
             .ok_or_else(|| msg(steve_i18n::t!("core.conversation.not_found")))?;
+        self.require_open_item(&item)?;
+        let it = self.item(&item)?;
+        if s.cycle != it.cycle {
+            return Err(crate::cycle::conflict(steve_i18n::t!(
+                "core.session.stale_cycle"
+            )));
+        }
         let ctx = self.transcript_up_to(sid, i64::MAX)?;
         self.end_and_release(sid)?;
         self.db().event_add(
@@ -9240,6 +9470,12 @@ impl Tx<'_> {
         let Some(item) = s.item_id.clone() else {
             return Ok(None);
         };
+        let Some(it) = self.db().item(&item)? else {
+            return Ok(None);
+        };
+        if it.is_closed() || s.cycle != it.cycle {
+            return Ok(None);
+        }
         let waiting = self.db().queued(sid)?;
         if waiting.is_empty() || s.status == "ended" {
             return Ok(None);
@@ -9338,6 +9574,13 @@ impl Tx<'_> {
         let opening =
             format!("这是从另一个会话派生出来的。派生点之前的对话：\n\n{ctx}\n\n现在要做的：{g}");
         if let (true, Some(item)) = (as_session, s.item_id.as_deref()) {
+            self.require_open_item(item)?;
+            let it = self.item(item)?;
+            if s.cycle != it.cycle {
+                return Err(crate::cycle::conflict(steve_i18n::t!(
+                    "core.session.stale_cycle"
+                )));
+            }
             self.db().timeline_add(
                 item,
                 actor,
@@ -9673,15 +9916,25 @@ impl Tx<'_> {
 
     /// The turn of `s` a restart cut, which nothing continues: said in its conversation (and, for
     /// an item still at work, as a failure card), the session idle again.
-    fn not_continued(&mut self, s: &Session) -> Result<()> {
+    pub(crate) fn not_continued(&mut self, s: &Session) -> Result<()> {
         let item = match s.item_id.as_deref() {
             Some(i) => self.db().item(i)?,
             None => None,
         };
-        let (text, fail) = match &item {
-            Some(i) if i.is_closed() => {
-                ("Hub 重启，这一回合被中断。事项已结束，不自动继续。", false)
+        if let Some(i) = &item
+            && (i.is_closed() || s.cycle != i.cycle)
+        {
+            if i.is_closed() {
+                self.db().event_add(
+                    &s.id,
+                    "system",
+                    json!({"text": "Hub 重启，这一回合被中断。事项已结束，不自动继续。"}),
+                )?;
             }
+            self.end_and_release(&s.id)?;
+            return Ok(());
+        }
+        let (text, fail) = match &item {
             Some(i) if self.dependency_waiting(&i.id)? => {
                 ("Hub 重启，事项仍在等待前置完成，不恢复执行。", false)
             }
@@ -9730,6 +9983,14 @@ impl Tx<'_> {
         };
         if s.status == "ended" || self.db().queued(sid)?.is_empty() {
             return Ok(());
+        }
+        if let Some(item_id) = s.item_id.as_deref() {
+            let Some(item) = self.db().item(item_id)? else {
+                return Ok(());
+            };
+            if item.is_closed() || s.cycle != item.cycle {
+                return Ok(());
+            }
         }
         if !self.rt().cwd_usable(sid, &s.cwd) {
             tracing::warn!("not flushing {sid}: cwd {} unusable", s.cwd);

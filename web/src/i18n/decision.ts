@@ -129,6 +129,10 @@ export function decisionText(said: Said): string {
         : t("views:decision.turnNoProgress")
     }
     case "merge_pull_request": return t("views:decision.mergePullRequest", { number: prompt.number, repo: prompt.repo })
+    case "install_plugin":
+      return prompt.version
+        ? t("views:decision.installPluginVersion", { store: prompt.store, plugin: prompt.plugin, version: prompt.version })
+        : t("views:decision.installPlugin", { store: prompt.store, plugin: prompt.plugin })
     case "ci_failure_proposal": return formatCiFailureHeadline(prompt)
     case "open_github_pull_request": {
       const key = prompt.draft

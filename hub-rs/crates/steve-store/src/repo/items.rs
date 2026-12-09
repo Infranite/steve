@@ -781,17 +781,53 @@ impl Deps<'_> {
     }
 
     pub fn remove(&self, item: &str, dep: &str) -> Result<bool> {
-        self.0.write(|tx| {
-            let removed = tx.conn.execute(
-                "DELETE FROM item_deps WHERE item_id = ? AND dep_id = ?",
-                [item, dep],
-            )?;
-            if removed > 0 {
-                super::dependency_waits::clear_closing_wait_if_unblocked_in(tx, item)?;
-                emit_items_in(tx, &[item, dep])?;
-            }
-            Ok(removed > 0)
-        })
+        self.0.write(|tx| dep_remove_in(tx, item, dep))
+    }
+}
+
+/// Removes a single blocking dependency `(item, dep)` inside the caller's write transaction,
+/// clearing any lingering closing-phase wait row and emitting item update events when removed.
+pub fn dep_remove_in(tx: &mut crate::W<'_>, item: &str, dep: &str) -> Result<bool> {
+    let removed = tx.conn.execute(
+        "DELETE FROM item_deps WHERE item_id = ? AND dep_id = ?",
+        [item, dep],
+    )?;
+    if removed > 0 {
+        super::dependency_waits::clear_closing_wait_if_unblocked_in(tx, item)?;
+        emit_items_in(tx, &[item, dep])?;
+    }
+    Ok(removed > 0)
+}
+
+/// Reports whether `item_id` still has any prerequisite in `item_deps` that is not `closed(completed)`.
+pub fn has_open_deps_in(r: &mut impl crate::Read, item_id: &str) -> Result<bool> {
+    let conn = r.connection();
+    let open: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM item_deps d
+             LEFT JOIN items p ON p.id = d.dep_id
+             WHERE d.item_id = ?1
+               AND (p.id IS NULL OR p.phase <> 'closed' OR p.outcome IS NULL OR p.outcome <> 'completed')
+         )",
+        [item_id],
+        |row| row.get(0),
+    )?;
+    Ok(open)
+}
+
+/// Outcome of [`ItemRelations::upsert_link`], distinguishing newly created links from updates to
+/// pre-existing links so cycle-reopen undo only deletes links created by that reopen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkUpsert {
+    Inserted,
+    Updated,
+    Unchanged,
+}
+
+impl LinkUpsert {
+    /// Returns `true` when the link row was newly inserted or had its metadata/source updated.
+    pub const fn is_changed(self) -> bool {
+        !matches!(self, Self::Unchanged)
     }
 }
 
@@ -963,7 +999,7 @@ fn upsert_link_in(
     extra_props: Option<Value>,
     override_reason: bool,
     emit: bool,
-) -> Result<bool> {
+) -> Result<LinkUpsert> {
     let predicate = match kind {
         ItemRelationKind::Relates => "related",
         ItemRelationKind::From => "from",
@@ -993,7 +1029,7 @@ fn upsert_link_in(
         [ws, subj, predicate, obj],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let changed = match existing {
+    let outcome = match existing {
         None => {
             let mut props_map = extra_map;
             if !reason.is_empty() {
@@ -1005,7 +1041,7 @@ fn upsert_link_in(
                  VALUES (?1, 'item', ?2, ?3, 'item', ?4, ?5, ?6, 1.0, ?7)",
                 params![ws, subj, predicate, obj, props_json, source, ts],
             )?;
-            true
+            LinkUpsert::Inserted
         }
         Some((old_props, old_source)) => {
             let old_map = serde_json::from_str::<Value>(&old_props)
@@ -1034,7 +1070,7 @@ fn upsert_link_in(
                 source
             };
             if next_map == old_map && next_source == old_source {
-                false
+                LinkUpsert::Unchanged
             } else {
                 let next_props = to_json(&Value::Object(next_map))?;
                 tx.conn.execute(
@@ -1042,15 +1078,15 @@ fn upsert_link_in(
                      WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
                     params![ws, subj, predicate, obj, next_props, next_source, ts],
                 )?;
-                true
+                LinkUpsert::Updated
             }
         }
     };
 
-    if changed && emit {
+    if outcome.is_changed() && emit {
         emit_items_in(tx, &[item, target])?;
     }
-    Ok(changed)
+    Ok(outcome)
 }
 
 fn delete_link_in(
@@ -1358,7 +1394,8 @@ impl ItemRelations<'_> {
                         None,
                         true,
                         true,
-                    )?,
+                    )?
+                    .is_changed(),
                 };
                 if !changed {
                     return Ok(RetypeRelationOutcome::Noop);
@@ -1466,7 +1503,6 @@ impl ItemRelations<'_> {
 
     /// Inserts or updates a non-blocking item link (`Relates` or `From`) in `links`.
     /// Symmetric `Relates` links are canonicalized to `(min(item, target), max(item, target))`.
-    /// Returns `true` only when a row was inserted or its props/source actually changed.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_link(
         &self,
@@ -1477,7 +1513,7 @@ impl ItemRelations<'_> {
         reason: &str,
         source: &str,
         extra_props: Option<Value>,
-    ) -> Result<bool> {
+    ) -> Result<LinkUpsert> {
         self.0.write(|tx| {
             ensure_task_in(tx.conn, ws, item)?;
             ensure_task_in(tx.conn, ws, target)?;
@@ -1504,14 +1540,83 @@ impl ItemRelations<'_> {
         target: &str,
         kind: ItemRelationKind,
     ) -> Result<bool> {
-        self.0.write(|tx| {
-            let removed = delete_link_in(tx, ws, item, target, kind)?;
-            if removed {
-                emit_items_in(tx, &[item, target])?;
-            }
-            Ok(removed)
-        })
+        self.0
+            .write(|tx| remove_link_in(tx, ws, item, target, kind))
     }
+
+    /// Removes the cycle-reopen self-link `(item, from, item)` matching `new_cycle`.
+    pub fn remove_cycle_reopen_from(&self, ws: &str, item: &str, new_cycle: i64) -> Result<bool> {
+        self.0
+            .write(|tx| remove_cycle_reopen_from_in(tx, ws, item, new_cycle))
+    }
+}
+
+/// Removes a non-blocking relation row (`Relates` or `From`) inside the caller's write transaction,
+/// using canonical `(min, max)` endpoints for symmetric `Relates` links.
+pub fn remove_link_in(
+    tx: &mut crate::W<'_>,
+    ws: &str,
+    item: &str,
+    target: &str,
+    kind: ItemRelationKind,
+) -> Result<bool> {
+    let removed = delete_link_in(tx, ws, item, target, kind)?;
+    if removed {
+        emit_items_in(tx, &[item, target])?;
+    }
+    Ok(removed)
+}
+
+/// Removes the cycle-reopen self-link `(item, from, item)` matching `new_cycle` inside `tx`.
+pub fn remove_cycle_reopen_from_in(
+    tx: &mut crate::W<'_>,
+    ws: &str,
+    item: &str,
+    new_cycle: i64,
+) -> Result<bool> {
+    use crate::contract::Q;
+    use sea_query::{Expr, ExprTrait, Query};
+
+    let existing: Option<String> = tx.one(
+        Query::select()
+            .column("props")
+            .from("links")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("subject_type").eq("item"))
+            .and_where(Expr::col("subject_id").eq(item))
+            .and_where(Expr::col("predicate").eq("from"))
+            .and_where(Expr::col("object_type").eq("item"))
+            .and_where(Expr::col("object_id").eq(item)),
+        |r| r.get(0),
+    )?;
+    let matches = existing.as_deref().is_some_and(|raw| {
+        serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| v.get("new_cycle").and_then(serde_json::Value::as_i64))
+            == Some(new_cycle)
+    });
+    if !matches {
+        return Ok(false);
+    }
+    let removed = tx.exec(
+        Query::delete()
+            .from_table("links")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("subject_type").eq("item"))
+            .and_where(Expr::col("subject_id").eq(item))
+            .and_where(Expr::col("predicate").eq("from"))
+            .and_where(Expr::col("object_type").eq("item"))
+            .and_where(Expr::col("object_id").eq(item)),
+    )?;
+    if removed > 0 {
+        tx.emit(steve_types::DomainEvent::from(
+            steve_types::WorkEvent::Item {
+                ws: ws.into(),
+                id: item.into(),
+            },
+        ));
+    }
+    Ok(removed > 0)
 }
 
 pub struct Timeline<'a>(&'a Store);
@@ -1968,6 +2073,74 @@ pub fn lifecycle_write_in(
     one(w.conn, ITEM, [id], Item::from_row)
 }
 
+/// Sets `archived` on an item inside the caller's write transaction.
+pub fn item_set_archived_in(w: &mut crate::W<'_>, id: &str, archived: bool) -> Result<()> {
+    use sea_query::{Expr, ExprTrait, Query};
+
+    w.exec(
+        Query::update()
+            .table("items")
+            .value("archived", if archived { 1_i64 } else { 0_i64 })
+            .and_where(Expr::col("id").eq(id)),
+    )?;
+    Ok(())
+}
+
+/// Reads a full `Item` row inside the caller's read or write transaction.
+pub fn item_get_in(r: &mut impl crate::Read, id: &str) -> Result<Option<Item>> {
+    one(r.connection(), ITEM, [id], Item::from_row)
+}
+
+/// Removes internal deferred opening entries (`deferred_start:{cycle}` / `deferred_supplement:{cycle}`)
+/// recorded for an undone reopen cycle so a later legitimate reopen of the same cycle cannot replay them.
+pub fn delete_deferred_openings_in(w: &mut crate::W<'_>, item_id: &str, cycle: i64) -> Result<u64> {
+    use sea_query::{Expr, ExprTrait, Query};
+
+    let start_kind = format!("deferred_start:{cycle}");
+    let supp_kind = format!("deferred_supplement:{cycle}");
+    w.exec(
+        Query::delete()
+            .from_table("timeline")
+            .and_where(Expr::col("item_id").eq(item_id))
+            .and_where(Expr::col("kind").is_in([start_kind, supp_kind])),
+    )
+}
+
+/// Removes consumed internal `deferred_supplement:{cycle}` entries so subsequent dependency wakes
+/// in the same cycle do not replay already-delivered supplements or attachments.
+pub fn delete_deferred_supplements_in(
+    w: &mut crate::W<'_>,
+    item_id: &str,
+    cycle: i64,
+) -> Result<u64> {
+    use sea_query::{Expr, ExprTrait, Query};
+
+    let supp_kind = format!("deferred_supplement:{cycle}");
+    w.exec(
+        Query::delete()
+            .from_table("timeline")
+            .and_where(Expr::col("item_id").eq(item_id))
+            .and_where(Expr::col("kind").eq(supp_kind)),
+    )
+}
+
+/// Reports whether `item_id` already has workflow runs or deliveries recorded for `cycle`.
+pub fn has_cycle_progress_in(r: &mut impl crate::Read, item_id: &str, cycle: i64) -> Result<bool> {
+    let conn = r.connection();
+    let progressed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wf_runs WHERE parent_item_id = ?1 AND parent_cycle = ?2)
+             OR EXISTS(SELECT 1 FROM item_delivery_refs WHERE item_id = ?1 AND cycle = ?2)
+             OR EXISTS(
+                 SELECT 1 FROM deliveries d
+                 JOIN sessions s ON s.id = d.session_id
+                 WHERE d.item_id = ?1 AND s.cycle = ?2
+             )",
+        params![item_id, cycle],
+        |row| row.get(0),
+    )?;
+    Ok(progressed)
+}
+
 /// Records a cycle that ended; `false` when this cycle was already recorded (a cycle closes once).
 #[allow(clippy::too_many_arguments)]
 pub fn item_cycle_add_in(
@@ -2153,6 +2326,122 @@ mod tests {
     }
 
     #[test]
+    fn relates_upsert_and_remove_use_canonical_order_and_clear_deferred_supplements() {
+        let (_dir, store, bot_id) = test_store();
+        let a = new_task(&store, &bot_id, "A");
+        let b = new_task(&store, &bot_id, "B");
+        let (lo, hi) = if a < b {
+            (a.as_str(), b.as_str())
+        } else {
+            (b.as_str(), a.as_str())
+        };
+
+        assert_eq!(
+            store
+                .item_relations()
+                .upsert_link(WS, hi, lo, ItemRelationKind::Relates, "ctx", "manual", None)
+                .unwrap(),
+            LinkUpsert::Inserted
+        );
+        // Stored strictly under canonical (min, max).
+        let stored: (String, String) = store
+            .read_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT subject_id, object_id FROM links WHERE workspace_id=?1 AND predicate='related'",
+                    [WS],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(stored, (lo.to_owned(), hi.to_owned()));
+        assert_eq!(
+            store
+                .item_relations()
+                .upsert_link(WS, lo, hi, ItemRelationKind::Relates, "ctx", "manual", None)
+                .unwrap(),
+            LinkUpsert::Unchanged
+        );
+        assert_eq!(
+            store
+                .item_relations()
+                .upsert_link(
+                    WS,
+                    hi,
+                    lo,
+                    ItemRelationKind::Relates,
+                    "ctx2",
+                    "manual",
+                    None
+                )
+                .unwrap(),
+            LinkUpsert::Updated
+        );
+        // Single canonical DELETE removes regardless of argument order.
+        assert!(
+            store
+                .item_relations()
+                .remove_link(WS, hi, lo, ItemRelationKind::Relates)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .item_relations()
+                .remove_link(WS, lo, hi, ItemRelationKind::Relates)
+                .unwrap()
+        );
+
+        // delete_deferred_supplements_in clears only deferred_supplement:{cycle}.
+        store
+            .write(|w| {
+                crate::item_repo::store_timeline(
+                    w,
+                    &a,
+                    "me",
+                    "deferred_start:1",
+                    "open",
+                    None,
+                    None,
+                    1,
+                )?;
+                crate::item_repo::store_timeline(
+                    w,
+                    &a,
+                    "me",
+                    "deferred_supplement:1",
+                    "s1",
+                    None,
+                    None,
+                    2,
+                )?;
+                crate::item_repo::store_timeline(
+                    w,
+                    &a,
+                    "me",
+                    "deferred_supplement:2",
+                    "s2",
+                    None,
+                    None,
+                    3,
+                )?;
+                let deleted = delete_deferred_supplements_in(w, &a, 1)?;
+                assert_eq!(deleted, 1);
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+        let kinds: Vec<String> = store
+            .read_conn(|c| {
+                let mut st =
+                    c.prepare("SELECT kind FROM timeline WHERE item_id=?1 ORDER BY kind")?;
+                let rows = st.query_map([&a], |r| r.get(0))?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+        assert!(kinds.contains(&"deferred_start:1".to_owned()));
+        assert!(!kinds.contains(&"deferred_supplement:1".to_owned()));
+        assert!(kinds.contains(&"deferred_supplement:2".to_owned()));
+    }
+
+    #[test]
     fn concurrent_add_blocks_checked_prevents_cycles_and_removes_once() {
         let (_dir, store, bot_id) = test_store();
         let a = new_task(&store, &bot_id, "Item A");
@@ -2243,17 +2532,19 @@ mod tests {
         assert!(store.item_relations().list(WS, &a).unwrap().is_empty());
 
         // 2. Canonical Relates dedupe: repeated insert is no-op, reverse key deduplicated.
-        assert!(
+        assert_eq!(
             store
                 .item_relations()
                 .upsert_link(WS, &b, &a, ItemRelationKind::Relates, "ctx", "manual", None)
-                .unwrap()
+                .unwrap(),
+            LinkUpsert::Inserted
         );
-        assert!(
-            !store
+        assert_eq!(
+            store
                 .item_relations()
                 .upsert_link(WS, &a, &b, ItemRelationKind::Relates, "ctx", "manual", None)
-                .unwrap()
+                .unwrap(),
+            LinkUpsert::Unchanged
         );
         assert_eq!(store.item_relations().list(WS, &a).unwrap().len(), 1);
         assert_eq!(store.item_relations().list(WS, &b).unwrap().len(), 1);
@@ -2273,11 +2564,12 @@ mod tests {
                 .unwrap(),
             AddBlocksOutcome::Added
         );
-        assert!(
+        assert_eq!(
             store
                 .item_relations()
                 .upsert_link(WS, &c, &a, ItemRelationKind::Relates, "ca", "manual", None)
-                .unwrap()
+                .unwrap(),
+            LinkUpsert::Inserted
         );
         assert_eq!(
             store
@@ -2355,7 +2647,7 @@ mod tests {
         );
 
         // 6. relations_count view parity with ItemRelations::list (including multi-kind on A & ignoring chat links).
-        assert!(
+        assert_eq!(
             store
                 .item_relations()
                 .upsert_link(
@@ -2367,7 +2659,8 @@ mod tests {
                     "structured",
                     None
                 )
-                .unwrap()
+                .unwrap(),
+            LinkUpsert::Inserted
         );
         let _ = store.write(|tx| {
             tx.conn.execute(
@@ -2564,7 +2857,7 @@ mod tests {
         } else {
             (c.as_str(), b.as_str())
         };
-        assert!(
+        assert_eq!(
             store
                 .item_relations()
                 .upsert_link(
@@ -2576,7 +2869,8 @@ mod tests {
                     "structured",
                     None
                 )
-                .unwrap()
+                .unwrap(),
+            LinkUpsert::Inserted
         );
         let stored_bc: (String, String) = store
             .read_conn(|conn| {
@@ -2601,6 +2895,7 @@ mod tests {
                     None
                 )
                 .unwrap()
+                .is_changed()
         );
         let merged_rel = store
             .item_relations()

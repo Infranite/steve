@@ -23,6 +23,7 @@ pub struct Extra {
     pub modules: Modules,
     pub ports: Ports,
     pub kb: steve_knowledge::Knowledge,
+    pub plugins: crate::plugins::Plugins,
     pub tools: super::modules::Tools,
     /// The Hub's connections to the library's MCP servers.
     pub library: std::sync::Arc<super::library_mcp::LibraryMcp>,
@@ -41,6 +42,7 @@ pub(crate) enum Owner {
     Items,
     WorkflowRun,
     Upgrade,
+    Plugins,
     Contacts,
     Knowledge,
     Digest,
@@ -248,6 +250,8 @@ pub(crate) fn owner_of(name: &str) -> Option<Owner> {
         Some(Owner::WorkflowRun)
     } else if name == "steve_upgrade" {
         Some(Owner::Upgrade)
+    } else if crate::plugins::mcp::handles(name) {
+        Some(Owner::Plugins)
     } else if name == steve_knowledge::candidates::REMEMBER || name == mcp::REMEMBER {
         Some(Owner::Remember)
     } else if mcp::handles(name) {
@@ -298,6 +302,7 @@ fn extra_tools() -> Vec<Value> {
     v.push(devices_tool());
     v.push(project_bind_propose_tool());
     v.extend(steve_channels::im_mcp::tools());
+    v.extend(crate::plugins::mcp::tools());
     v.push(json!({"name":"steve_upgrade","description":"Check Steve GitHub releases, inspect an upgrade, or request an instance upgrade. A request requires instance owner approval in Settings / Versions before execution. Never grants approval through an agent token.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["check","status","request"]},"version":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["action"]}}));
     v
 }
@@ -648,6 +653,10 @@ async fn call_owned_inner(
         Owner::WorkflowRun => unreachable!("workflow_run preserves the session above"),
         Owner::A2a => unreachable!("remote agents are answered above"),
         Owner::Upgrade => call_upgrade(x, &cx, &args).await,
+        Owner::Plugins => {
+            let out = crate::plugins::mcp::call(&x.plugins, &x.store, &cx, name, &args).await;
+            approval(x, &cx, out)
+        }
         Owner::Contacts => mcp::call(&x.modules, &x.ports, &cx, name, &args).await,
         Owner::Digest => steve_digest::tools::call(&x.modules, &cx, name, &args).await,
         // the person's own todos: refused for a service session, applied at once and undoable

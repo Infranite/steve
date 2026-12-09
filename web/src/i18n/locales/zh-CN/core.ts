@@ -39,7 +39,7 @@ export default {
   harnessModel: "{{harness}} · {{model}}",
   projectByItem: "按事项推断",
   brief: { titled: "任务说明 · {{title}}", plain: "任务说明" },
-  steveTool: { steve_contacts: "查联系人与归属", steve_github_read: "读 GitHub 状态与日志", steve_mail_read: "读邮件与附件", steve_matters: "查跨对话事项", steve_tools_search: "搜索工具", steve_tool_call: "调用工具", steve_person_holdings: "查负责的资源", steve_digest_batch: "领取整理批次", steve_digest_read: "读整理片段", steve_digest_chunk: "保存整理片段", steve_digest_finish: "完成对话整理", steve_digest_control: "管理整理批次", steve_digest_report: "查看整理改动", steve_matters_search: "搜跨对话事项", steve_matter_read: "读跨对话事项", steve_todo_list: "列待办", steve_todo_add: "记待办", steve_todo_update: "改待办", steve_todo_complete: "完成待办",  steve_update: "更新计划", steve_ask: "向你提问", steve_request_approval: "请求批准", steve_deliver: "交付", steve_deliver_file: "交付文件", steve_workflow_run: "运行脚本工作流", steve_publish: "申请发布", steve_lane_status: "查看发布进度", steve_item_read: "读事项", steve_items_search: "搜事项", steve_item_dependencies: "查事项依赖", steve_knowledge_search: "查知识库", steve_knowledge_read: "读知识", steve_knowledge_get: "读知识", steve_debug: "诊断", steve_devices: "查设备", steve_project_bind_propose: "提议绑定设备", steve_reply_source: "查回复来源", steve_event_get: "读事件", steve_sessions_list: "列出会话", steve_remember: "记住", steve_memory_list: "列出记忆", steve_memory_tidy: "整理记忆", steve_note: "记笔记", steve_whois: "查是谁", steve_contacts_find: "找联系人", steve_contacts_search: "搜联系人", steve_contact_get: "查联系人", steve_contacts_remember: "记住联系人", steve_im_read: "读消息", steve_mail_thread: "读邮件往来", steve_mail_attachment: "读附件", steve_mail_draft: "起草邮件", steve_mail_send: "发送邮件", steve_github_status: "查 GitHub 状态", steve_github_ci_log: "读 CI 日志", steve_github_comment: "发 GitHub 评论", steve_github_open_pr: "开 PR", steve_github_open_issue: "开 Issue", steve_secret_list: "列出密钥", steve_secret_use: "使用密钥", steve_steward_propose: "提出建议", steve_upgrade: "升级" },
+  steveTool: { steve_contacts: "查联系人与归属", steve_github_read: "读 GitHub 状态与日志", steve_mail_read: "读邮件与附件", steve_matters: "查跨对话事项", steve_tools_search: "搜索工具", steve_tool_call: "调用工具", steve_person_holdings: "查负责的资源", steve_digest_batch: "领取整理批次", steve_digest_read: "读整理片段", steve_digest_chunk: "保存整理片段", steve_digest_finish: "完成对话整理", steve_digest_control: "管理整理批次", steve_digest_report: "查看整理改动", steve_matters_search: "搜跨对话事项", steve_matter_read: "读跨对话事项", steve_todo_list: "列待办", steve_todo_add: "记待办", steve_todo_update: "改待办", steve_todo_complete: "完成待办",  steve_update: "更新计划", steve_ask: "向你提问", steve_request_approval: "请求批准", steve_deliver: "交付", steve_deliver_file: "交付文件", steve_workflow_run: "运行脚本工作流", steve_publish: "申请发布", steve_lane_status: "查看发布进度", steve_item_read: "读事项", steve_items_search: "搜事项", steve_item_dependencies: "查事项依赖", steve_knowledge_search: "查知识库", steve_knowledge_read: "读知识", steve_knowledge_get: "读知识", steve_debug: "诊断", steve_devices: "查设备", steve_project_bind_propose: "提议绑定设备", steve_reply_source: "查回复来源", steve_event_get: "读事件", steve_sessions_list: "列出会话", steve_remember: "记住", steve_memory_list: "列出记忆", steve_memory_tidy: "整理记忆", steve_note: "记笔记", steve_whois: "查是谁", steve_contacts_find: "找联系人", steve_contacts_search: "搜联系人", steve_contact_get: "查联系人", steve_contacts_remember: "记住联系人", steve_im_read: "读消息", steve_mail_thread: "读邮件往来", steve_mail_attachment: "读附件", steve_mail_draft: "起草邮件", steve_mail_send: "发送邮件", steve_github_status: "查 GitHub 状态", steve_github_ci_log: "读 CI 日志", steve_github_comment: "发 GitHub 评论", steve_github_open_pr: "开 PR", steve_github_merge_pr: "合并 PR", steve_github_open_issue: "开 Issue", steve_plugin_install: "安装插件", steve_secret_list: "列出密钥", steve_secret_use: "使用密钥", steve_steward_propose: "提出建议", steve_upgrade: "升级" },
   tool: { fallback: "工具", permission: "工具调用" },
   queueLine: {
     queued: "已排队：{{text}}",
@@ -287,6 +287,27 @@ export default {
       "allowed": "允许",
       "rejected": "拒绝",
       "unknown": "未知"
+    },
+    "preauthorized": {
+      "title": "常规操作预授权",
+      "subtitle": "以下常规 Bot 操作按操作类型确定性判定，默认允许直接执行并在事项时间线上直接留痕，无需逐次弹卡审批。",
+      "statusCount": "{{enabled}}/{{total}} 已开启",
+      "classes": {
+        "public_repo_push": {
+          "name": "推公开仓分支",
+          "desc": "向已关联公开仓库推送非默认分支并开 PR；私有仓库和默认分支仍需主人批准。"
+        },
+        "plugin_repo_merge": {
+          "name": "合并插件仓 PR",
+          "desc": "在已配置为插件库的仓库中合并满足就绪条件的 PR；其他仓库仍需主人批准。"
+        },
+        "plugin_install": {
+          "name": "从已配置商店装插件",
+          "desc": "从已配置的插件库安装或升级插件；添加新插件库仍需主人批准。"
+        }
+      },
+      "guardrailTitle": "始终需要主人批准",
+      "guardrailSummary": "涉及凭据、沙箱边界或权限变更的操作永远不走预授权，照旧出决定卡；关闭任意开关后，对应操作会立即恢复逐次弹卡审批。"
     },
     "delegated": {
       "title": "替我审批",

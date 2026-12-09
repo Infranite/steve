@@ -75,7 +75,7 @@ async function open({ overview, availableByConn = {}, width = 1280, hash = "/#/s
     if (path === "/api/hub/info") return json({ version: "fixture", web_version: "fixture", update: null })
     if (path === "/api/summary") return json({ ws: ws.id, workspace_name: ws.name, thinking: false, hold: null })
     if (path === "/api/notifications") return json([])
-    if (path === "/api/permission-policy") return json({ policy: { mode: "ask", revision: 1, actor: null }, editable: true, harnesses: [], unconfined_harnesses: ["Codex"] })
+    if (path === "/api/permission-policy") return json({ policy: { mode: "ask", preauthorized: { public_repo_push: true, plugin_repo_merge: true, plugin_install: true }, revision: 1, actor: null }, editable: true, harnesses: [], unconfined_harnesses: ["Codex"] })
     if (path === "/api/conversations/channels") return json({ channels: [] })
     if (path === "/api/conversations") return json({ conversations: [], has_more: false, next_offset: null, total: 0 })
     if (path === "/api/github" && req.method() === "GET") return json(current)
