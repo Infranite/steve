@@ -130,6 +130,7 @@ fn bindings_match() {
         MessageDeletedInfo,
         MessageCreatedEvent,
         MessageEditedEvent,
+        MessageContentUpdatedEvent,
         MessageDeletedEvent,
         ReactionChangedEvent,
         ReadUpdatedEvent,

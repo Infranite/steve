@@ -1038,6 +1038,25 @@ impl Plugins {
         )
     }
 
+    #[cfg(test)]
+    fn new_with_hub_version(
+        home: &Path,
+        first: Option<String>,
+        store: steve_store::Store,
+        vault: steve_modules::vault::Vault,
+        hub_version: Option<semver::Version>,
+    ) -> Result<Plugins> {
+        Self::new_with_opts(
+            home,
+            first,
+            store,
+            vault,
+            Runner::default(),
+            companion::COMPANION_READY_WITHIN,
+            hub_version,
+        )
+    }
+
     fn new_with_runner_and_companion_ready_within(
         home: &Path,
         first: Option<String>,
@@ -1046,14 +1065,34 @@ impl Plugins {
         runner: Runner,
         companion_ready_within: Duration,
     ) -> Result<Plugins> {
+        let hub_version =
+            option_env!("STEVE_BUILD_VERSION").and_then(|v| semver::Version::parse(v).ok());
+        Self::new_with_opts(
+            home,
+            first,
+            store,
+            vault,
+            runner,
+            companion_ready_within,
+            hub_version,
+        )
+    }
+
+    fn new_with_opts(
+        home: &Path,
+        first: Option<String>,
+        store: steve_store::Store,
+        vault: steve_modules::vault::Vault,
+        runner: Runner,
+        companion_ready_within: Duration,
+        hub_version: Option<semver::Version>,
+    ) -> Result<Plugins> {
         let home = crate::config::resolve(home);
         let first = match first.as_deref().map(str::trim) {
             Some("off") | Some("") => None,
             Some(a) => Some(a.to_string()),
             None => Some(OFFICIAL_LIBRARY.to_string()),
         };
-        let hub_version =
-            option_env!("STEVE_BUILD_VERSION").and_then(|v| semver::Version::parse(v).ok());
         let plugins = Plugins(Arc::new(Inner {
             dir: home.join("plugins"),
             home,
