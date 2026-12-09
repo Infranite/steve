@@ -154,10 +154,17 @@ pub fn sanitize_candidate_link(raw: Option<&str>) -> Option<String> {
     if trimmed.starts_with("#/") {
         return Some(trimmed.to_owned());
     }
-    let lower_prefix_len = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
-        8
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
-        7
+    let bytes = trimmed.as_bytes();
+    let (scheme, lower_prefix_len) = if bytes
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
+        ("https://", 8)
+    } else if bytes
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        ("http://", 7)
     } else {
         return None;
     };
@@ -166,11 +173,6 @@ pub fn sanitize_candidate_link(raw: Option<&str>) -> Option<String> {
     if authority.is_empty() {
         return None;
     }
-    let scheme = if lower_prefix_len == 8 {
-        "https://"
-    } else {
-        "http://"
-    };
     Some(format!("{scheme}{rest}"))
 }
 
@@ -986,5 +988,39 @@ impl DecisionHandler for AttentionTypeReviewDecisions {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_candidate_link;
+
+    #[test]
+    fn sanitize_candidate_link_handles_utf8_boundaries_without_panicking() {
+        // IDN http:// URL where byte index 8 lands inside 3-byte '例' (bytes 7..10).
+        assert_eq!(
+            sanitize_candidate_link(Some("http://例え.jp")),
+            Some("http://例え.jp".to_owned())
+        );
+        assert_eq!(
+            sanitize_candidate_link(Some("HTTP://例え.jp/path?q=中文#frag")),
+            Some("http://例え.jp/path?q=中文#frag".to_owned())
+        );
+        assert_eq!(
+            sanitize_candidate_link(Some("HTTPS://例え.jp")),
+            Some("https://例え.jp".to_owned())
+        );
+        // Non-URL multi-byte inputs whose byte indices 7 and/or 8 split UTF-8 code points.
+        assert_eq!(sanitize_candidate_link(Some("中文链接")), None);
+        assert_eq!(sanitize_candidate_link(Some("a中文链接")), None);
+        assert_eq!(sanitize_candidate_link(Some("ab中文链接")), None);
+        assert_eq!(sanitize_candidate_link(Some("h中文链接")), None);
+        assert_eq!(sanitize_candidate_link(Some("http://")), None);
+        assert_eq!(sanitize_candidate_link(Some("https:///only-path")), None);
+        assert_eq!(sanitize_candidate_link(Some("javascript:alert(1)")), None);
+        assert_eq!(
+            sanitize_candidate_link(Some("#/items/ST-1")),
+            Some("#/items/ST-1".to_owned())
+        );
     }
 }

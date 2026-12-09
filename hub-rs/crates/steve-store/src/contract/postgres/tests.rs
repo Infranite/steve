@@ -1316,7 +1316,11 @@ fn goals_round_trip(f: &mut Fixture) -> Result<()> {
             crate::attention_intake::list_noted_buckets(w, "w", "user")?.len(),
             1
         );
-        // Pruning never removes active undismissed capped rows.
+        // Pruning with limit 0 deletes nothing, and pruning never removes active undismissed capped rows.
+        assert_eq!(
+            crate::attention_intake::prune_candidate_log(w, "w", at + 100, 0)?,
+            0
+        );
         assert_eq!(
             crate::attention_intake::prune_candidate_log(w, "w", at + 100, 10)?,
             1

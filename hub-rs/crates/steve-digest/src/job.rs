@@ -36,27 +36,33 @@ pub fn run_attention_maintenance(
     now: i64,
 ) -> steve_modules::ApiResult<(usize, u64)> {
     let cutoff = now.saturating_sub(steve_store::attention_intake::CANDIDATE_LOG_RETENTION_MS);
-    m.store.write(|w| {
-        let owners = steve_store::Members::new(w).owners(ws)?;
-        let mut opened = 0usize;
-        for owner in owners {
-            opened += steve_modules::attention::evaluate_attention_act_rates(
-                w,
-                &m.registry,
-                ws,
-                &owner,
-                now,
-            )?
-            .len();
+    let owners = m.store.read(|r| steve_store::Members::new(r).owners(ws))?;
+    let mut opened = 0usize;
+    for owner in owners {
+        match m.store.write(|w| {
+            steve_modules::attention::evaluate_attention_act_rates(w, &m.registry, ws, &owner, now)
+        }) {
+            Ok(cards) => opened += cards.len(),
+            Err(e) => {
+                tracing::warn!(workspace = %ws, owner = %owner, "attention act-rate evaluation: {e}");
+            }
         }
-        let pruned = steve_store::attention_intake::prune_candidate_log(
+    }
+    let pruned = match m.store.write(|w| {
+        steve_store::attention_intake::prune_candidate_log(
             w,
             ws,
             cutoff,
             steve_store::attention_intake::CANDIDATE_LOG_PRUNE_BATCH,
-        )?;
-        Ok((opened, pruned))
-    })
+        )
+    }) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(workspace = %ws, "attention candidate log prune: {e}");
+            0
+        }
+    };
+    Ok((opened, pruned))
 }
 
 impl DueSource for DigestIntakeSource {
@@ -83,12 +89,18 @@ impl DueSource for DigestIntakeSource {
             Ok::<_, steve_store::StoreError>(())
         })
         .await;
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("digest intake: {e}"),
-            Err(e) => tracing::warn!("digest intake task: {e}"),
-        }
-        if run_attention {
+        let workspaces_ok = match result {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                tracing::warn!("digest intake: {e}");
+                false
+            }
+            Err(e) => {
+                tracing::warn!("digest intake task: {e}");
+                false
+            }
+        };
+        if run_attention && workspaces_ok {
             self.next_attention_at.store(
                 now.saturating_add(ATTENTION_MAINTENANCE_INTERVAL.as_millis() as i64),
                 Ordering::Relaxed,

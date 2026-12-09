@@ -6,7 +6,7 @@ import { getItems, getItem } from "@/store"
  *   #/todos?view=all     全部: also later, snoozed, everything handed and the latest closed
  *   #/todos?view=goals   目标: every goal as a card
  *   #/todos/<id>         a todo's details, or a goal's page */
-import { useEffect, useMemo, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { BotIcon, CheckIcon, CircleSlashIcon, LinkIcon, TargetIcon, UnlinkIcon, UndoIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 import { HubError } from "@/api"
@@ -141,20 +141,23 @@ function Line({ label, children, k }: { label: string; children: ReactNode; k: s
 
 function TodoDetail({ x }: { x: Todo }) {
   const t = useT(), now = useMinute(), due = useDueText(), s = useTodos()
+  const activeIdRef = useRef(x.id)
+  activeIdRef.current = x.id
   const [keeping, setKeeping] = useState(false)
   const [kept, setKept] = useState(false)
   useEffect(() => { setKept(false); setKeeping(false) }, [x.id])
   const keep = async () => {
     if (keeping || kept) return
+    const targetId = x.id
     setKeeping(true)
     try {
-      await todosApi.keep(x.id)
-      setKept(true)
+      await todosApi.keep(targetId)
+      if (activeIdRef.current === targetId) setKept(true)
       toast(t("todos:toast.kept"))
     } catch (e) {
       toast((e as Error)?.message || t("core:error.generic"))
     } finally {
-      setKeeping(false)
+      if (activeIdRef.current === targetId) setKeeping(false)
     }
   }
   const goals = (s.todos ?? []).filter((g) => g.kind === "goal" && g.assignee !== "steve" && (g.state === "open" || g.id === x.parent?.id))

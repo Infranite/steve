@@ -426,6 +426,9 @@ pub fn dismiss_capped_for_dedupe(
 /// Deletes historical `attention_candidates_log` rows older than `before` (capped at `limit` rows
 /// per pass), strictly preserving active undismissed `capped` rows.
 pub fn prune_candidate_log(w: &mut W<'_>, ws: &str, before: i64, limit: u64) -> Result<u64> {
+    if limit == 0 {
+        return Ok(0);
+    }
     let mut sub = Query::select();
     sub.column("id")
         .from("attention_candidates_log")
@@ -437,7 +440,7 @@ pub fn prune_candidate_log(w: &mut W<'_>, ws: &str, before: i64, limit: u64) -> 
                 .or(Expr::col("dismissed_at").is_not_null()),
         )
         .order_by("created_at", Order::Asc)
-        .limit(std::cmp::max(limit, 1));
+        .limit(limit);
     w.exec(
         Query::delete()
             .from_table("attention_candidates_log")
@@ -796,4 +799,45 @@ pub fn set_type_review_state(
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("id").eq(id)),
     )? != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NewCandidateLog, prune_candidate_log, record_candidate};
+    use crate::{NoPublisher, Store};
+
+    #[test]
+    fn prune_candidate_log_zero_limit_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("steve.sqlite3"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        store
+            .write(|w| {
+                record_candidate(
+                    w,
+                    &NewCandidateLog {
+                        ws: "default",
+                        owner: "u1",
+                        source_id: "github",
+                        source_connection: "conn_gh",
+                        source_kind: "item_source",
+                        source_label: "GitHub",
+                        scope_key: "owner/repo",
+                        candidate_type: "pr_review_requested",
+                        kind: "owner_todo",
+                        dedupe_key: "pr:1",
+                        title: "Review PR",
+                        link: None,
+                        outcome: "recorded",
+                        reason: Some("fyi"),
+                        todo_id: None,
+                        now: 100,
+                    },
+                )?;
+                assert_eq!(prune_candidate_log(w, "default", 200, 0)?, 0);
+                assert_eq!(prune_candidate_log(w, "default", 200, 1)?, 1);
+                Ok::<_, crate::StoreError>(())
+            })
+            .unwrap();
+    }
 }
