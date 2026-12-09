@@ -33,7 +33,7 @@ export default {
   harnessModel: "{{harness}} · {{model}}",
   projectByItem: "Inferred from the item",
   brief: { titled: "Task brief · {{title}}", plain: "Task brief" },
-  steveTool: { steve_contacts: "Look up contacts and ownership", steve_github_read: "Read GitHub status and logs", steve_mail_read: "Read email and attachments", steve_matters: "Look up matters", steve_tools_search: "Find tools", steve_tool_call: "Run a tool", steve_person_holdings: "Read responsibilities", steve_digest_batch: "Lease digest batch", steve_digest_read: "Read digest packet", steve_digest_chunk: "Save digest chunk", steve_digest_finish: "Finish digest", steve_digest_control: "Manage digest lease", steve_digest_report: "Read digest changes", steve_matters_search: "Search matters", steve_matter_read: "Read matter", steve_todo_list: "List todos", steve_todo_add: "Add a todo", steve_todo_update: "Change a todo", steve_todo_complete: "Complete a todo",  steve_update: "Update plan", steve_ask: "Ask you", steve_request_approval: "Request approval", steve_deliver: "Deliver", steve_deliver_file: "Deliver a file", steve_workflow_run: "Run script workflow", steve_publish: "Request release", steve_lane_status: "Check release progress", steve_item_read: "Read item", steve_items_search: "Search items", steve_item_dependencies: "Item dependencies", steve_knowledge_search: "Search knowledge", steve_knowledge_read: "Read knowledge", steve_knowledge_get: "Read knowledge", steve_debug: "Diagnose", steve_devices: "List devices", steve_project_bind_propose: "Propose device binding", steve_reply_source: "Find reply source", steve_event_get: "Read event", steve_sessions_list: "List sessions", steve_remember: "Remember", steve_memory_list: "List memories", steve_memory_tidy: "Tidy memories", steve_note: "Take a note", steve_whois: "Look up who", steve_contacts_find: "Find contacts", steve_contacts_search: "Search contacts", steve_contact_get: "Read contact", steve_contacts_remember: "Remember contact", steve_im_read: "Read messages", steve_mail_thread: "Read mail thread", steve_mail_attachment: "Read attachment", steve_mail_draft: "Draft email", steve_mail_send: "Send email", steve_github_status: "GitHub status", steve_github_ci_log: "Read CI log", steve_github_comment: "Comment on GitHub", steve_github_open_pr: "Open pull request", steve_github_open_issue: "Open issue", steve_secret_list: "List secrets", steve_secret_use: "Use secret", steve_steward_propose: "Propose", steve_upgrade: "Upgrade" },
+  steveTool: { steve_contacts: "Look up contacts and ownership", steve_github_read: "Read GitHub status and logs", steve_mail_read: "Read email and attachments", steve_matters: "Look up matters", steve_tools_search: "Find tools", steve_tool_call: "Run a tool", steve_person_holdings: "Read responsibilities", steve_digest_batch: "Lease digest batch", steve_digest_read: "Read digest packet", steve_digest_chunk: "Save digest chunk", steve_digest_finish: "Finish digest", steve_digest_control: "Manage digest lease", steve_digest_report: "Read digest changes", steve_matters_search: "Search matters", steve_matter_read: "Read matter", steve_todo_list: "List todos", steve_todo_add: "Add a todo", steve_todo_update: "Change a todo", steve_todo_complete: "Complete a todo",  steve_update: "Update plan", steve_ask: "Ask you", steve_request_approval: "Request approval", steve_deliver: "Deliver", steve_deliver_file: "Deliver a file", steve_workflow_run: "Run script workflow", steve_publish: "Request release", steve_lane_status: "Check release progress", steve_item_read: "Read item", steve_items_search: "Search items", steve_item_dependencies: "Item dependencies", steve_knowledge_search: "Search knowledge", steve_knowledge_read: "Read knowledge", steve_knowledge_get: "Read knowledge", steve_debug: "Diagnose", steve_devices: "List devices", steve_project_bind_propose: "Propose device binding", steve_reply_source: "Find reply source", steve_event_get: "Read event", steve_sessions_list: "List sessions", steve_remember: "Remember", steve_memory_list: "List memories", steve_memory_tidy: "Tidy memories", steve_note: "Take a note", steve_whois: "Look up who", steve_contacts_find: "Find contacts", steve_contacts_search: "Search contacts", steve_contact_get: "Read contact", steve_contacts_remember: "Remember contact", steve_im_read: "Read messages", steve_mail_thread: "Read mail thread", steve_mail_attachment: "Read attachment", steve_mail_draft: "Draft email", steve_mail_send: "Send email", steve_github_status: "GitHub status", steve_github_ci_log: "Read CI log", steve_github_comment: "Comment on GitHub", steve_github_open_pr: "Open pull request", steve_github_merge_pr: "Merge pull request", steve_github_open_issue: "Open issue", steve_plugin_install: "Install plugin", steve_secret_list: "List secrets", steve_secret_use: "Use secret", steve_steward_propose: "Propose", steve_upgrade: "Upgrade" },
   tool: { fallback: "Tool", permission: "Tool call" },
   queueLine: {
     queued: "Queued: {{text}}",
@@ -284,6 +284,27 @@ export default {
       "allowed": "Allowed",
       "rejected": "Rejected",
       "unknown": "Unknown"
+    },
+    "preauthorized": {
+      "title": "Pre-authorized routine actions",
+      "subtitle": "These routine Bot actions are decided deterministically by action type. Enabled by default, they run without a per-action approval card and leave a visible trace on the item.",
+      "statusCount": "{{enabled}}/{{total}} enabled",
+      "classes": {
+        "public_repo_push": {
+          "name": "Push branch to public repository",
+          "desc": "Push a non-default branch and open a PR on a linked public repository; private repositories and default branches still ask the owner."
+        },
+        "plugin_repo_merge": {
+          "name": "Merge plugin repository PR",
+          "desc": "Merge a ready PR in a repository configured as a plugin library store; other repositories still ask the owner."
+        },
+        "plugin_install": {
+          "name": "Install plugin from configured store",
+          "desc": "Install or upgrade a plugin from an already-configured plugin store; adding new stores still asks the owner."
+        }
+      },
+      "guardrailTitle": "Always asks the owner",
+      "guardrailSummary": "Actions touching credentials, sandbox boundaries, or permissions are never pre-authorized and always open an approval card. Turning any switch off restores the per-action approval card."
     },
     "delegated": {
       "title": "Delegated approval",

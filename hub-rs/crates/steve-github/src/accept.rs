@@ -34,6 +34,29 @@ pub const PR_DENIED: &str =
 /// The message to an agent's session after you said no to opening an issue, verbatim.
 pub const ISSUE_DENIED: &str = "用户没有批准开 Issue。不要通过 shell 自己开 Issue；需要的话用 steve_ask 问用户，或先复用已有 Issue。";
 
+/// Typed failure returned by [`GitHub::preauthorized_push_and_open`] indicating whether the remote
+/// branch push already completed and left its partial trace + metric.
+#[derive(Debug)]
+pub(crate) struct PreauthPushErr {
+    pub(crate) fail: Fail,
+    pub(crate) pushed_and_traced: bool,
+}
+
+impl From<Fail> for PreauthPushErr {
+    fn from(fail: Fail) -> Self {
+        Self {
+            fail,
+            pushed_and_traced: false,
+        }
+    }
+}
+
+impl From<String> for PreauthPushErr {
+    fn from(message: String) -> Self {
+        Self::from(Fail::definite(message))
+    }
+}
+
 /// The [`GitHub`] service for things registered before it exists (decision handlers and item
 /// hooks go into the [`Registry`], which `Modules` needs, which the connections need, which
 /// [`GitHub::new`] needs). Holds it weakly.
@@ -872,13 +895,27 @@ impl GitHub {
         }
     }
 
-    /// After a `gh_pr_merge` `yes`: merge at the approved head and apply the branch cleanup policy.
+    /// After a `gh_pr_merge` answer: on `no` notifies a waiting agent session; on `yes` merges at
+    /// the approved head, applies branch cleanup, and notifies a waiting agent session.
     /// `reconcile`: an earlier try may have merged it, so GitHub is asked first; only a merge of
     /// the approved head counts.
     pub(crate) async fn merge_pr(&self, d: &Decision, reconcile: bool) -> Ran {
         let ws = d.workspace_id.clone();
+        if d.result["choice"] != "yes" {
+            if d.session_id.is_some() {
+                let text = steve_i18n::t!("github.merge.denied");
+                self.tell_session(&ws, d.item_id.as_deref(), d.session_id.as_deref(), &text)
+                    .await;
+            }
+            return Ran::Done(json!({}));
+        }
         let Some(sha) = d.result["sha"].as_str().map(String::from) else {
-            return Ran::Failed("批准里没有要合并的提交".into());
+            let text = "批准里没有要合并的提交".to_string();
+            if d.session_id.is_some() {
+                self.tell_session(&ws, d.item_id.as_deref(), d.session_id.as_deref(), &text)
+                    .await;
+            }
+            return Ran::Failed(text);
         };
         let loaded = self.store().read(|c| {
             let pr =
@@ -891,22 +928,34 @@ impl GitHub {
         });
         let (pr, r) = match loaded {
             Ok(Some(x)) => x,
-            Ok(None) => return Ran::Failed("PR 不在了".into()),
+            Ok(None) => {
+                let text = "PR 不在了".to_string();
+                if d.session_id.is_some() {
+                    self.tell_session(&ws, d.item_id.as_deref(), d.session_id.as_deref(), &text)
+                        .await;
+                }
+                return Ran::Failed(text);
+            }
             Err(e) => return Ran::Unknown(e.to_string()),
         };
         let item = pr.item_id.clone().or(d.item_id.clone());
-        let note = |text: String| {
+        let fail_note = |text: String| async {
             if let Some(i) = &item {
                 self.timeline(i, &text);
+            }
+            if d.session_id.is_some() {
+                self.tell_session(&ws, item.as_deref(), d.session_id.as_deref(), &text)
+                    .await;
             }
             Ran::Failed(text)
         };
         let conn = match self.effect_conn(&ws, &r.connection_id) {
             Ok(c) => c,
             Err(f) => {
-                return f
-                    .ran()
-                    .unwrap_or_else(|| note(format!("合并 PR #{} 失败：{f}", pr.number)));
+                return match f.ran() {
+                    Some(ran) => ran,
+                    None => fail_note(format!("合并 PR #{} 失败：{f}", pr.number)).await,
+                };
             }
         };
         let s = Settings::of(&r.settings);
@@ -915,10 +964,11 @@ impl GitHub {
             match conn.get_if_changed(&path, None).await {
                 Ok(v) if v.body["merged"].as_bool() == Some(true) => {
                     if v.body["head"]["sha"].as_str() != Some(sha.as_str()) {
-                        return note(format!(
+                        return fail_note(format!(
                             "PR #{} 已经合并，但合并的不是批准的那个提交",
                             pr.number
-                        ));
+                        ))
+                        .await;
                     }
                     true
                 }
@@ -942,16 +992,18 @@ impl GitHub {
                 Ok(v) if v["merged"].as_bool() == Some(true) => {}
                 Ok(_) => return Ran::Unknown("GitHub 的回答没有说已经合并".into()),
                 Err(GhError::Status { status: 409, .. }) => {
-                    return note(format!(
+                    return fail_note(format!(
                         "没有合并 PR #{}：PR 有新的提交，等检查重新通过",
                         pr.number
-                    ));
+                    ))
+                    .await;
                 }
                 Err(e) => {
                     let f = Fail::from(e);
-                    return f
-                        .ran()
-                        .unwrap_or_else(|| note(format!("合并 PR #{} 失败：{f}", pr.number)));
+                    return match f.ran() {
+                        Some(ran) => ran,
+                        None => fail_note(format!("合并 PR #{} 失败：{f}", pr.number)).await,
+                    };
                 }
             }
         }
@@ -998,7 +1050,884 @@ impl GitHub {
             // merged on GitHub; what is left is ours: the next run sees it merged and does it
             Err(e) => return Ran::Unknown(e.to_string()),
         }
+        if d.session_id.is_some() {
+            let sha_short = sha.get(..7).unwrap_or(&sha);
+            let text = steve_i18n::t!(
+                "github.merge.approved_done",
+                number = pr.number,
+                sha = sha_short
+            );
+            self.tell_session(&ws, item.as_deref(), d.session_id.as_deref(), &text)
+                .await;
+        }
         Ran::Done(json!({ "merged": sha }))
+    }
+
+    /// Queries GitHub live for `r`'s structured `private` visibility and `default_branch`,
+    /// failing closed if either structured field is missing and syncing any change back to SQLite.
+    pub(crate) async fn refresh_live_repo_visibility(
+        &self,
+        ws: &str,
+        r: &RepoRow,
+    ) -> Result<(bool, String), Fail> {
+        let conn = self.effect_conn(ws, &r.connection_id)?;
+        let live = conn
+            .get_if_changed(&format!("/repos/{}", r.full_name), None)
+            .await?;
+        let Some(private) = live.body["private"].as_bool() else {
+            return Err(Fail::definite(
+                "GitHub repository response is missing structured `private` visibility",
+            ));
+        };
+        let Some(default_branch) = live.body["default_branch"]
+            .as_str()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(str::to_owned)
+        else {
+            return Err(Fail::definite(
+                "GitHub repository response is missing structured `default_branch`",
+            ));
+        };
+        if private != r.private || default_branch != r.default_branch {
+            let now = self.now();
+            if let Err(e) = self.store().write(|tx| {
+                steve_store::github::update_repo_metadata(tx, &r.id, private, &default_branch, now)
+                    .map_err(ApiError::from)
+            }) {
+                tracing::warn!(
+                    repo = %r.full_name,
+                    error = %e,
+                    "failed syncing refreshed GitHub repository visibility metadata"
+                );
+            }
+        }
+        Ok((private, default_branch))
+    }
+
+    /// Verifies live against GitHub REST API that `pr` is currently open, non-draft, at the exact
+    /// expected `head_sha`, cleanly mergeable (`mergeable_state == "clean"`), has no unresolved
+    /// `CHANGES_REQUESTED` review, and has all checks passing (`checks_state == ("success", true)`).
+    async fn verify_live_pr_merge_ready(
+        &self,
+        conn: &crate::api::GhConn,
+        r: &RepoRow,
+        pr: &PrRow,
+    ) -> Result<(), Fail> {
+        /// Maximum pages fetched when auditing live PR reviews before pre-authorized merge.
+        const MAX_LIVE_REVIEW_PAGES: usize = 5;
+
+        let pr_path = format!("/repos/{}/pulls/{}", r.full_name, pr.number);
+        let live_pr = conn.get_if_changed(&pr_path, None).await?;
+        if live_pr.body["state"].as_str() != Some("open")
+            || live_pr.body["merged"].as_bool() == Some(true)
+        {
+            return Err(Fail::definite("PR is no longer open on GitHub"));
+        }
+        if live_pr.body["draft"].as_bool() != Some(false) {
+            return Err(Fail::definite("PR is currently marked as draft on GitHub"));
+        }
+        if live_pr.body["head"]["sha"].as_str() != Some(pr.head_sha.as_str()) {
+            return Err(Fail::definite(steve_i18n::t!("github.pr.new_commits")));
+        }
+        if live_pr.body["mergeable_state"].as_str() != Some("clean") {
+            return Err(Fail::definite(
+                "PR is not cleanly mergeable on GitHub (mergeable_state is not clean)",
+            ));
+        }
+
+        // Check live reviews: fail closed if any reviewer's latest decisive review is CHANGES_REQUESTED.
+        let mut review_path = format!(
+            "/repos/{}/pulls/{}/reviews?per_page=100",
+            r.full_name, pr.number
+        );
+        let mut reviewer_state: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for page in 0..MAX_LIVE_REVIEW_PAGES {
+            let res = conn.get_if_changed(&review_path, None).await?;
+            let Some(arr) = res.body.as_array() else {
+                return Err(Fail::definite(
+                    "GitHub pull request reviews response was not a list",
+                ));
+            };
+            for (idx, rev) in arr.iter().enumerate() {
+                let state = rev["state"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_uppercase();
+                // GitHub updates a dismissed review's `state` to DISMISSED in-place, so ignore
+                // DISMISSED here rather than letting a newer dismissed review erase an earlier
+                // still-active CHANGES_REQUESTED review from the same reviewer.
+                if matches!(state.as_str(), "APPROVED" | "CHANGES_REQUESTED") {
+                    let reviewer = rev["user"]["login"]
+                        .as_str()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            rev["id"].as_i64().map_or_else(
+                                || format!("__review_anon:{page}:{idx}"),
+                                |id| format!("__review_id:{id}"),
+                            )
+                        });
+                    reviewer_state.insert(reviewer, state);
+                }
+            }
+            match res.next {
+                Some(next) if page + 1 < MAX_LIVE_REVIEW_PAGES => review_path = next,
+                Some(_) => {
+                    return Err(Fail::definite(
+                        "PR has too many review pages to verify live review state safely",
+                    ));
+                }
+                None => break,
+            }
+        }
+        if reviewer_state
+            .values()
+            .any(|state| state == "CHANGES_REQUESTED")
+        {
+            return Err(Fail::definite(
+                "PR has an active CHANGES_REQUESTED review on GitHub",
+            ));
+        }
+
+        // Check live commit check-runs and commit statuses for the exact head SHA (bypass ETag
+        // cache and paginate completely so missing/failing checks are never missed).
+        const MAX_LIVE_STATUS_PAGES: usize = 100;
+        let runs_path = format!(
+            "/repos/{}/commits/{}/check-runs?per_page=100",
+            r.full_name, pr.head_sha
+        );
+        let mut status_url = format!(
+            "/repos/{}/commits/{}/status?per_page=100",
+            r.full_name, pr.head_sha
+        );
+        let fetch_statuses = async {
+            let mut statuses = Vec::new();
+            let mut combined_state: Option<String> = None;
+            let mut total_count: Option<u64> = None;
+            for page in 0..MAX_LIVE_STATUS_PAGES {
+                let res = conn
+                    .get_if_changed(&status_url, None)
+                    .await
+                    .map_err(Fail::from)?;
+                if page == 0 {
+                    combined_state = res.body["state"].as_str().map(str::to_owned);
+                    total_count = res.body["total_count"].as_u64();
+                }
+                let Some(arr) = res.body["statuses"].as_array() else {
+                    return Err(Fail::definite(
+                        "GitHub commit status response is missing structured `statuses` list",
+                    ));
+                };
+                statuses.extend(arr.iter().cloned());
+                match res.next {
+                    Some(next) if page + 1 < MAX_LIVE_STATUS_PAGES => status_url = next,
+                    Some(_) => {
+                        return Err(Fail::definite(
+                            "PR has too many commit status pages to verify live check state safely",
+                        ));
+                    }
+                    None => break,
+                }
+            }
+            if total_count.is_some_and(|n| (statuses.len() as u64) < n) {
+                return Err(Fail::definite(
+                    "GitHub commit status response was incomplete (total_count exceeds returned statuses)",
+                ));
+            }
+            if !statuses.is_empty() && combined_state.as_deref() != Some("success") {
+                return Err(Fail::definite(
+                    "GitHub combined commit status is not success for the current head commit",
+                ));
+            }
+            Ok::<Vec<Value>, Fail>(statuses)
+        };
+        let (run_items, statuses) = tokio::try_join!(
+            async {
+                conn.get_all_complete(&runs_path, Some("check_runs"))
+                    .await
+                    .map_err(Fail::from)
+            },
+            fetch_statuses,
+        )?;
+        let now = self.now();
+        let mut live_checks = Vec::new();
+        for run in &run_items {
+            if let Some(row) = crate::sync::check_from_run(r, run, now) {
+                live_checks.push(row);
+            }
+        }
+        for st in &statuses {
+            if let Some(row) = crate::sync::check_from_status(r, &pr.head_sha, st, now) {
+                live_checks.push(row);
+            }
+        }
+        if crate::sync::checks_state(&live_checks) != ("success", true) {
+            return Err(Fail::definite(
+                "PR checks are not all passing on GitHub for the current head commit",
+            ));
+        }
+        let latest = crate::sync::latest_checks(&live_checks);
+        let has_real_success = latest.iter().any(|c| {
+            c.status == "completed"
+                && c.conclusion
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("success"))
+        });
+        if !has_real_success {
+            return Err(Fail::definite(
+                "PR requires at least one completed check with conclusion `success` before pre-authorized merge",
+            ));
+        }
+        let effective_base = live_pr_base_ref(&live_pr.body, &pr.base_ref);
+        let required = crate::ci_triage::effective_required_checks(
+            &r.poll_state,
+            &Settings::of(&r.settings).required_checks,
+            effective_base,
+        );
+        let missing_required: Vec<&str> = required
+            .iter()
+            .filter(|name| {
+                !latest
+                    .iter()
+                    .any(|c| c.name == name.as_str() && crate::sync::row_is_passing(c))
+            })
+            .map(String::as_str)
+            .collect();
+        if !missing_required.is_empty() {
+            return Err(Fail::definite(format!(
+                "PR is missing passing required check(s) on GitHub: {}",
+                missing_required.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Executes a pre-authorized branch push and PR creation on a linked public repository
+    /// without opening a per-action approval card, recording a visible pre-authorization trace on
+    /// the item (including if the branch push succeeded but opening the PR subsequently failed).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn preauthorized_push_and_open(
+        &self,
+        ws: &str,
+        item_id: &str,
+        cycle: i64,
+        session_id: Option<&str>,
+        r: &RepoRow,
+        branch: &str,
+        target_base: &str,
+        base_source: steve_types::PullRequestBaseSource,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<PrRow, PreauthPushErr> {
+        // Re-verify workspace policy switch, exact open item cycle, and enabled repo before touching remote.
+        let fresh_repo = self
+            .store()
+            .read(|c| {
+                let policy = steve_store::approval::policy(c, ws)?;
+                if !policy.preauthorized.public_repo_push {
+                    return Ok::<_, ApiError>(Err(
+                        "public_repo_push pre-authorization is disabled".to_string(),
+                    ));
+                }
+                if steve_store::item_repo::open_cycle(c, ws, item_id)? != Some(cycle) {
+                    return Ok(Err("The item cycle is closed or changed.".to_string()));
+                }
+                let Some(repo) = steve_store::github::repo_get(c, &r.id)?
+                    .filter(|repo| repo.workspace_id == ws && repo.enabled)
+                else {
+                    return Ok(Err("Repository is unlinked or disabled.".to_string()));
+                };
+                Ok(Ok(repo))
+            })
+            .map_err(|e| Fail::unknown(e.to_string()))?;
+        let mut r = match fresh_repo {
+            Ok(repo) => repo,
+            Err(msg) => return Err(Fail::definite(msg).into()),
+        };
+
+        // Re-verify live visibility and default branch directly from GitHub API (never stale SQLite).
+        let (live_private, live_default_branch) = self.refresh_live_repo_visibility(ws, &r).await?;
+        r.private = live_private;
+        r.default_branch = live_default_branch;
+        let effective_base = match base_source {
+            steve_types::PullRequestBaseSource::RepoDefault => r.default_branch.as_str(),
+            steve_types::PullRequestBaseSource::Project
+            | steve_types::PullRequestBaseSource::Explicit => target_base,
+        };
+        if r.private || branch == r.default_branch || branch == effective_base {
+            return Err(Fail::definite(
+                "Repository is private or branch matches the live default or target branch",
+            )
+            .into());
+        }
+
+        let nodes = self.git_nodes().ok_or_else(|| {
+            push::PushError::NoNodeAvailable(steve_i18n::t!("github.push.no_git_nodes")).to_string()
+        })?;
+        let conn = self.effect_conn(ws, &r.connection_id)?;
+        let sha = nodes
+            .head_of(item_id, branch)
+            .await
+            .ok_or_else(|| {
+                push::PushError::NoNodeAvailable(steve_i18n::t!("github.push.no_node_head"))
+            })
+            .and_then(|h| h)
+            .map_err(|e| Fail::definite(e.to_string()))?;
+        if !push::branch_ok(branch) {
+            return Err(
+                Fail::definite(push::PushError::BadBranch(branch.to_owned()).to_string()).into(),
+            );
+        }
+        push::check_git_base(&self.env().git_base).map_err(|e| Fail::definite(e.to_string()))?;
+
+        // Re-read pre-authorization switch, exact open item cycle, and enabled public repo state
+        // right before issuing the remote push to close TOCTOU.
+        let still_allowed = self
+            .store()
+            .read(|c| {
+                if !steve_store::approval::policy(c, ws)?
+                    .preauthorized
+                    .public_repo_push
+                {
+                    return Ok::<_, ApiError>(Err(
+                        "public_repo_push pre-authorization was disabled before push".to_string(),
+                    ));
+                }
+                if steve_store::item_repo::open_cycle(c, ws, item_id)? != Some(cycle) {
+                    return Ok(Err(
+                        "The item cycle closed or changed before push.".to_string()
+                    ));
+                }
+                let Some(cur_repo) = steve_store::github::repo_get(c, &r.id)?
+                    .filter(|repo| repo.workspace_id == ws && repo.enabled)
+                else {
+                    return Ok(Err(
+                        "Repository was unlinked or disabled before push.".to_string()
+                    ));
+                };
+                if cur_repo.private
+                    || branch == cur_repo.default_branch
+                    || branch == effective_base
+                {
+                    return Ok(Err(
+                        "Repository became private or branch matches default or target branch before push."
+                            .to_string(),
+                    ));
+                }
+                Ok(Ok(()))
+            })
+            .map_err(|e| Fail::unknown(e.to_string()))?;
+        if let Err(reason) = still_allowed {
+            return Err(Fail::definite(reason).into());
+        }
+
+        let token = conn
+            .cx()
+            .access_token()
+            .await
+            .map_err(|e| Fail::definite(e.to_string()))?;
+        let url = format!(
+            "{}/{}.git",
+            self.env().git_base.trim_end_matches('/'),
+            r.full_name
+        );
+        let push_key = format!("preauth:open:{item_id}:{cycle}:{branch}:{sha}");
+        match nodes
+            .push(&push::NodePush {
+                item: item_id,
+                key: &push_key,
+                branch,
+                full_name: &r.full_name,
+                url: &url,
+                token: token.expose(),
+                expect: &sha,
+            })
+            .await
+        {
+            Some(Ok(_)) => {}
+            Some(Err(push::PushError::Lost)) => {
+                self.confirm_push(&conn, &r, branch, &sha).await?;
+            }
+            Some(Err(e @ push::PushError::Running)) => {
+                return Err(Fail::unknown(e.to_string()).into());
+            }
+            Some(Err(e)) => return Err(Fail::definite(e.to_string()).into()),
+            None => {
+                return Err(Fail::definite(
+                    push::PushError::NoNodeAvailable(steve_i18n::t!("github.push.no_node_push"))
+                        .to_string(),
+                )
+                .into());
+            }
+        }
+
+        // Branch push has succeeded on the remote public repository; any subsequent PR creation
+        // failure MUST still leave an immutable pre-authorization trace on the item.
+        let record_push_only_trace = |err_msg: &str| {
+            let now = self.now();
+            let sha_short = sha.get(..7).unwrap_or(&sha);
+            let summary = steve_i18n::t!(
+                "github.preauthorized.public_repo_push_pr_failed",
+                repo = r.full_name,
+                branch = branch,
+                sha = sha_short,
+                error = err_msg
+            );
+            let params = json!({
+                "class": steve_types::PreauthorizedActionClass::PublicRepoPush.as_str(),
+                "action": "push_branch_pr_open_failed",
+                "repo": r.full_name,
+                "branch": branch,
+                "base": effective_base,
+                "head_sha": sha,
+                "head_sha_short": sha_short,
+                "error": err_msg,
+                "at": now,
+            });
+            if let Err(trace_err) = self.store().write(|tx| {
+                steve_store::item_repo::add_preauthorized_trace(
+                    tx,
+                    ws,
+                    item_id,
+                    session_id,
+                    steve_types::PreauthorizedActionClass::PublicRepoPush,
+                    &summary,
+                    &params,
+                    now,
+                )
+                .map_err(ApiError::from)
+            }) {
+                tracing::error!(
+                    repo = %r.full_name,
+                    branch = %branch,
+                    item = %item_id,
+                    error = %trace_err,
+                    "failed recording push-only preauthorized trace after PR open failure"
+                );
+            }
+            metrics::counter!(
+                "steve_preauthorized_actions_total",
+                "class" => steve_types::PreauthorizedActionClass::PublicRepoPush.as_str(),
+                "outcome" => "partial_push_pr_failed",
+            )
+            .increment(1);
+        };
+
+        let opened = conn
+            .post(
+                &format!("/repos/{}/pulls", r.full_name),
+                &json!({
+                    "title": title,
+                    "head": branch,
+                    "base": effective_base,
+                    "body": body,
+                    "draft": draft,
+                }),
+            )
+            .await;
+        let resp = match opened {
+            Ok(v) if v["number"].as_i64().is_some() => {
+                record_pr_open(base_source);
+                v
+            }
+            Ok(_) => {
+                let f = Fail::unknown("GitHub response did not include a pull request number");
+                record_push_only_trace(&f.message);
+                return Err(PreauthPushErr {
+                    fail: f,
+                    pushed_and_traced: true,
+                });
+            }
+            Err(GhError::Status { status: 422, .. }) => {
+                match self
+                    .find_opened_pull_request(&conn, &r, branch, effective_base, &sha)
+                    .await
+                {
+                    Ok(Some(v)) => {
+                        record_pr_open(base_source);
+                        v
+                    }
+                    Ok(None) => {
+                        let f = Fail::definite(
+                            "GitHub rejected opening the pull request (422) and no matching PR exists",
+                        );
+                        record_push_only_trace(&f.message);
+                        return Err(PreauthPushErr {
+                            fail: f,
+                            pushed_and_traced: true,
+                        });
+                    }
+                    Err(f) => {
+                        record_push_only_trace(&f.message);
+                        return Err(PreauthPushErr {
+                            fail: f,
+                            pushed_and_traced: true,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                let f: Fail = e.into();
+                record_push_only_trace(&f.message);
+                return Err(PreauthPushErr {
+                    fail: f,
+                    pushed_and_traced: true,
+                });
+            }
+        };
+        let now = self.now();
+        let res = self.store().write(|tx| {
+            let mut fx = Effects::default();
+            let pr = self
+                .sync_pr(
+                    tx,
+                    &r,
+                    &resp,
+                    "opened",
+                    &[],
+                    &Value::Null,
+                    Some(item_id),
+                    now,
+                    &mut fx,
+                )?
+                .ok_or_else(|| ApiError::Internal("GitHub did not return a PR number".into()))?;
+            crate::after::emit(tx, &r.workspace_id, &r.connection_id, &mut fx)?;
+            let summary = steve_i18n::t!(
+                "github.preauthorized.public_repo_push",
+                repo = r.full_name,
+                branch = branch,
+                pr = pr.number,
+                url = pr.url
+            );
+            let params = json!({
+                "class": steve_types::PreauthorizedActionClass::PublicRepoPush.as_str(),
+                "action": "push_branch_and_open_pr",
+                "repo": r.full_name,
+                "branch": branch,
+                "base": effective_base,
+                "head_sha": sha,
+                "pr_number": pr.number,
+                "pr_url": pr.url,
+                "draft": pr.draft,
+                "at": now,
+            });
+            steve_store::item_repo::add_preauthorized_trace(
+                tx,
+                ws,
+                item_id,
+                session_id,
+                steve_types::PreauthorizedActionClass::PublicRepoPush,
+                &summary,
+                &params,
+                now,
+            )?;
+            Ok::<_, ApiError>(pr)
+        });
+        let pr = match res {
+            Ok(pr) => pr,
+            Err(e) => {
+                let pr_number = resp["number"].as_i64().unwrap_or(0);
+                let pr_url = resp["html_url"].as_str().unwrap_or_default();
+                let pr_draft = resp["draft"].as_bool().unwrap_or(draft);
+                tracing::warn!(
+                    repo = %r.full_name,
+                    pr = pr_number,
+                    item = %item_id,
+                    error = %e,
+                    "failed syncing opened PR snapshot; recording fallback preauthorized trace"
+                );
+                let summary = steve_i18n::t!(
+                    "github.preauthorized.public_repo_push",
+                    repo = r.full_name,
+                    branch = branch,
+                    pr = pr_number,
+                    url = pr_url
+                );
+                let params = json!({
+                    "class": steve_types::PreauthorizedActionClass::PublicRepoPush.as_str(),
+                    "action": "push_branch_and_open_pr",
+                    "repo": r.full_name,
+                    "branch": branch,
+                    "base": effective_base,
+                    "head_sha": sha,
+                    "pr_number": pr_number,
+                    "pr_url": pr_url,
+                    "draft": pr_draft,
+                    "sync_error": e.to_string(),
+                    "at": now,
+                });
+                if let Err(trace_err) = self.store().write(|tx| {
+                    steve_store::item_repo::add_preauthorized_trace(
+                        tx,
+                        ws,
+                        item_id,
+                        session_id,
+                        steve_types::PreauthorizedActionClass::PublicRepoPush,
+                        &summary,
+                        &params,
+                        now,
+                    )
+                    .map_err(ApiError::from)
+                }) {
+                    tracing::error!(
+                        repo = %r.full_name,
+                        pr = pr_number,
+                        item = %item_id,
+                        error = %trace_err,
+                        "failed recording fallback preauthorized trace after sync_pr failure"
+                    );
+                }
+                metrics::counter!(
+                    "steve_preauthorized_actions_total",
+                    "class" => steve_types::PreauthorizedActionClass::PublicRepoPush.as_str(),
+                    "outcome" => "executed",
+                )
+                .increment(1);
+                return Err(PreauthPushErr {
+                    fail: Fail::unknown(e.to_string()),
+                    pushed_and_traced: true,
+                });
+            }
+        };
+        metrics::counter!(
+            "steve_preauthorized_actions_total",
+            "class" => steve_types::PreauthorizedActionClass::PublicRepoPush.as_str(),
+            "outcome" => "executed",
+        )
+        .increment(1);
+        tracing::info!(
+            repo = %r.full_name,
+            number = pr.number,
+            item = %item_id,
+            "github PR opened via public_repo_push pre-authorization"
+        );
+        Ok(pr)
+    }
+
+    /// Executes a pre-authorized merge of a ready pull request belonging to `item_id` in a
+    /// configured plugin repository without opening a per-action approval card, after verifying
+    /// live PR status, reviews, and checks directly against GitHub API.
+    pub(crate) async fn preauthorized_merge_pr(
+        &self,
+        ws: &str,
+        item_id: &str,
+        session_id: Option<&str>,
+        r: &RepoRow,
+        pr: &PrRow,
+    ) -> Result<String, Fail> {
+        let fresh = self
+            .store()
+            .read(|c| {
+                let policy = steve_store::approval::policy(c, ws)?;
+                if !policy.preauthorized.plugin_repo_merge {
+                    return Ok::<_, ApiError>(Err(
+                        "plugin_repo_merge pre-authorization is disabled".to_string(),
+                    ));
+                }
+                if steve_store::item_repo::open_cycle(c, ws, item_id)?.is_none() {
+                    return Ok(Err("The item cycle is already closed.".to_string()));
+                }
+                let Some(cur_pr) =
+                    steve_store::github::pr_get(c, &pr.id)?.filter(|p| p.workspace_id == ws)
+                else {
+                    return Ok(Err("Pull request no longer exists.".to_string()));
+                };
+                if cur_pr.item_id.as_deref() != Some(item_id) {
+                    return Ok(Err(
+                        "Pre-authorized merge is only allowed for pull requests belonging to the current item."
+                            .to_string(),
+                    ));
+                }
+                let Some(cur_repo) = steve_store::github::repo_get(c, &cur_pr.repo_id)?
+                    .filter(|repo| repo.id == r.id && repo.workspace_id == ws && repo.enabled)
+                else {
+                    return Ok(Err("Repository is unlinked or disabled.".to_string()));
+                };
+                if cur_pr.head_sha != pr.head_sha || !merge_ready(&cur_pr) {
+                    return Ok(Err(steve_i18n::t!("github.pr.new_commits")));
+                }
+                Ok(Ok((cur_repo, cur_pr)))
+            })
+            .map_err(|e| Fail::unknown(e.to_string()))?;
+        let (r, pr) = match fresh {
+            Ok(pair) => pair,
+            Err(msg) => return Err(Fail::definite(msg)),
+        };
+        if !self.is_plugin_repo(&r.full_name) {
+            return Err(Fail::definite(
+                "Target repository is not a configured plugin store repository",
+            ));
+        }
+        let conn = self.effect_conn(ws, &r.connection_id)?;
+
+        // Verify live PR state, draft, head SHA, mergeability, reviews, and checks directly on GitHub.
+        self.verify_live_pr_merge_ready(&conn, &r, &pr).await?;
+
+        // Re-read pre-authorization switch, open item cycle, PR identity/head SHA, and enabled
+        // plugin repository state right before issuing the remote merge to close TOCTOU.
+        let still_allowed = self
+            .store()
+            .read(|c| {
+                if !steve_store::approval::policy(c, ws)?
+                    .preauthorized
+                    .plugin_repo_merge
+                {
+                    return Ok::<_, ApiError>(Err(
+                        "plugin_repo_merge pre-authorization was disabled before merge".to_string(),
+                    ));
+                }
+                if steve_store::item_repo::open_cycle(c, ws, item_id)?.is_none() {
+                    return Ok(Err("The item cycle closed before merge.".to_string()));
+                }
+                let Some(cur_pr) =
+                    steve_store::github::pr_get(c, &pr.id)?.filter(|p| p.workspace_id == ws)
+                else {
+                    return Ok(Err(
+                        "Pull request no longer exists before merge.".to_string()
+                    ));
+                };
+                if cur_pr.item_id.as_deref() != Some(item_id) || cur_pr.head_sha != pr.head_sha {
+                    return Ok(Err(steve_i18n::t!("github.pr.new_commits")));
+                }
+                let Some(cur_repo) = steve_store::github::repo_get(c, &cur_pr.repo_id)?
+                    .filter(|repo| repo.id == r.id && repo.workspace_id == ws && repo.enabled)
+                else {
+                    return Ok(Err(
+                        "Repository was unlinked or disabled before merge.".to_string()
+                    ));
+                };
+                if !self.is_plugin_repo(&cur_repo.full_name) {
+                    return Ok(Err(
+                        "Target repository is no longer a configured plugin store repository."
+                            .to_string(),
+                    ));
+                }
+                Ok(Ok(()))
+            })
+            .map_err(|e| Fail::unknown(e.to_string()))?;
+        if let Err(reason) = still_allowed {
+            return Err(Fail::definite(reason));
+        }
+
+        let s = Settings::of(&r.settings);
+        let path = format!("/repos/{}/pulls/{}", r.full_name, pr.number);
+        let res = conn
+            .put(
+                &format!("{path}/merge"),
+                &json!({"merge_method": s.merge_method, "sha": pr.head_sha}),
+            )
+            .await;
+        match res {
+            Ok(v) if v["merged"].as_bool() == Some(true) => {}
+            Ok(_) => {
+                return Err(Fail::unknown(
+                    "GitHub did not confirm the pull request merge",
+                ));
+            }
+            Err(GhError::Status { status: 409, .. }) => {
+                return Err(Fail::definite(steve_i18n::t!("github.pr.new_commits")));
+            }
+            Err(e) => return Err(Fail::from(e)),
+        }
+        if s.delete_branch && push::branch_ok(&pr.head_ref) {
+            let one = format!("/repos/{}/git/ref/heads/{}", r.full_name, pr.head_ref);
+            let refs = format!("/repos/{}/git/refs/heads/{}", r.full_name, pr.head_ref);
+            match conn.get_if_changed(&one, None).await {
+                Ok(v) if v.body["object"]["sha"].as_str() == Some(pr.head_sha.as_str()) => {
+                    if let Err(e) = conn.delete(&refs).await {
+                        tracing::warn!(repo = %r.full_name, error = %e, "github branch not deleted");
+                    }
+                }
+                Ok(_) => {
+                    tracing::info!(repo = %r.full_name, branch = %pr.head_ref, "github branch moved since the merge: kept");
+                }
+                Err(e) => {
+                    tracing::warn!(repo = %r.full_name, error = %e, "github branch not checked");
+                }
+            }
+        }
+        let fresh_body = conn.get_if_changed(&path, None).await.ok();
+        let now = self.now();
+        let sha_short = pr.head_sha.get(..7).unwrap_or(&pr.head_sha);
+        let summary = steve_i18n::t!(
+            "github.preauthorized.plugin_repo_merge",
+            repo = r.full_name,
+            pr = pr.number,
+            sha = sha_short
+        );
+        let params = json!({
+            "class": steve_types::PreauthorizedActionClass::PluginRepoMerge.as_str(),
+            "action": "merge_pull_request",
+            "repo": r.full_name,
+            "pr_number": pr.number,
+            "pr_url": pr.url,
+            "head_sha": pr.head_sha,
+            "head_sha_short": sha_short,
+            "merge_method": s.merge_method,
+            "at": now,
+        });
+        let fx = self.store().write(|tx| {
+            let mut fx = Effects::default();
+            if let Some(v) = &fresh_body
+                && let Err(e) = self.sync_pr(
+                    tx,
+                    &r,
+                    &v.body,
+                    "closed",
+                    &[],
+                    &Value::Null,
+                    None,
+                    now,
+                    &mut fx,
+                )
+            {
+                tracing::warn!(
+                    repo = %r.full_name,
+                    number = pr.number,
+                    error = %e,
+                    "failed syncing merged PR snapshot; still recording preauthorized trace"
+                );
+            }
+            crate::after::emit(tx, &r.workspace_id, &r.connection_id, &mut fx)?;
+            steve_store::item_repo::add_preauthorized_trace(
+                tx,
+                ws,
+                item_id,
+                session_id,
+                steve_types::PreauthorizedActionClass::PluginRepoMerge,
+                &summary,
+                &params,
+                now,
+            )?;
+            Ok::<_, ApiError>(())
+        });
+        if let Err(e) = fx {
+            tracing::error!(
+                repo = %r.full_name,
+                number = pr.number,
+                sha = %pr.head_sha,
+                item = %item_id,
+                error = %e,
+                "failed recording preauthorized merge trace after GitHub merge"
+            );
+            return Err(Fail::unknown(e.to_string()));
+        }
+        metrics::counter!(
+            "steve_preauthorized_actions_total",
+            "class" => steve_types::PreauthorizedActionClass::PluginRepoMerge.as_str(),
+            "outcome" => "executed",
+        )
+        .increment(1);
+        tracing::info!(
+            repo = %r.full_name,
+            number = pr.number,
+            item = %item_id,
+            "github PR merged via plugin_repo_merge pre-authorization"
+        );
+        Ok(pr.head_sha)
     }
 }
 
@@ -1121,12 +2050,22 @@ pub(crate) async fn request_merge(
     })
 }
 
-fn merge_ready(pr: &PrRow) -> bool {
+pub(crate) fn merge_ready(pr: &PrRow) -> bool {
     pr.state == "open"
         && !pr.draft
         && pr.checks_state == "success"
         && pr.review_state != "changes_requested"
         && pr.mergeable.as_deref() == Some("clean")
+}
+
+/// Picks a non-empty, validated `base.ref` from a live GitHub pull-request response, falling back
+/// to the locally cached base branch when absent or invalid.
+fn live_pr_base_ref<'a>(body: &'a Value, fallback: &'a str) -> &'a str {
+    body["base"]["ref"]
+        .as_str()
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && steve_types::validate_git_branch_name(b).is_ok())
+        .unwrap_or(fallback)
 }
 
 /// Merges only the head shown when the owner opened the approval.
@@ -1135,26 +2074,38 @@ struct PrMergeDecisions(Slot);
 impl DecisionHandler for PrMergeDecisions {
     fn resolve(&self, tx: &mut W<'_>, cx: &DecisionCx, d: &Decision) -> ApiResult<DecisionOutcome> {
         let gh = self.0.need()?;
-        let pr = steve_store::github::pr_get(tx, &d.subject_id)?
-            .filter(|p| p.workspace_id == cx.ws)
-            .ok_or_else(|| ApiError::not_found("PR"))?;
-        if pr.state != "open" {
-            return Err(ApiError::conflict(steve_i18n::t!("github.pr.closed")));
+        if cx.choice != "yes" && cx.choice != "no" {
+            return Err(ApiError::invalid("choice"));
         }
-        if cx.choice == "yes" && !steve_store::UserRows(tx).is_hub_admin(cx.actor)? {
+        if !steve_store::approval::release_owner(tx, cx.ws, cx.actor)? {
             return Err(ApiError::forbidden(
-                "only the owner can approve a pull request merge",
+                "only the owner can answer a pull request merge card",
             ));
         }
-        if pr.item_id != d.item_id {
-            return Err(ApiError::conflict("pull request association changed"));
-        }
-        if cx.choice == "yes" && (!merge_ready(&pr) || pr.head_sha != d.draft) {
-            return Err(ApiError::conflict(steve_i18n::t!("github.pr.new_commits")));
+        let pr =
+            steve_store::github::pr_get(tx, &d.subject_id)?.filter(|p| p.workspace_id == cx.ws);
+        if cx.choice == "yes" {
+            let pr = pr.as_ref().ok_or_else(|| ApiError::not_found("PR"))?;
+            if pr.state != "open" {
+                return Err(ApiError::conflict(steve_i18n::t!("github.pr.closed")));
+            }
+            if pr.item_id != d.item_id {
+                return Err(ApiError::conflict("pull request association changed"));
+            }
+            if let Some(item) = d.item_id.as_deref()
+                && steve_store::item_repo::open_cycle(tx, cx.ws, item)?.is_none()
+            {
+                return Err(ApiError::conflict("item cycle is closed"));
+            }
+            if !merge_ready(pr) || pr.head_sha != d.draft {
+                return Err(ApiError::conflict(steve_i18n::t!("github.pr.new_commits")));
+            }
         }
         let mut out = choice_result(cx);
-        out["sha"] = json!(pr.head_sha);
-        if cx.choice == "yes" {
+        if let Some(pr) = pr.as_ref() {
+            out["sha"] = json!(pr.head_sha);
+        }
+        if cx.choice == "yes" || d.session_id.is_some() {
             effects::queue(tx, &gh, cx.ws, &d.id, effects::MERGE)?;
         }
         Ok(out.into())
@@ -1650,5 +2601,30 @@ mod tests {
                 false
             )
         );
+    }
+
+    #[test]
+    fn live_pr_base_ref_prefers_valid_live_base_and_falls_back() {
+        assert_eq!(
+            live_pr_base_ref(&json!({ "base": { "ref": "release/v2" } }), "main"),
+            "release/v2"
+        );
+        assert_eq!(
+            live_pr_base_ref(&json!({ "base": { "ref": "  main  " } }), "dev"),
+            "main"
+        );
+        assert_eq!(
+            live_pr_base_ref(&json!({ "base": { "ref": "" } }), "main"),
+            "main"
+        );
+        assert_eq!(
+            live_pr_base_ref(&json!({ "base": { "ref": "origin/main" } }), "main"),
+            "main"
+        );
+        assert_eq!(
+            live_pr_base_ref(&json!({ "base": { "ref": "bad..ref" } }), "main"),
+            "main"
+        );
+        assert_eq!(live_pr_base_ref(&json!({}), "main"), "main");
     }
 }

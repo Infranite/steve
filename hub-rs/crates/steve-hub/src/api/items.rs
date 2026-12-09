@@ -1119,6 +1119,55 @@ fn render_hub_timeline(code: &str, params: &Value) -> Option<String> {
         "hub.item.timeline.snooze_set" => {
             steve_i18n::t!("hub.item.timeline.snooze_set", l = s("l"))
         }
+        "hub.item.timeline.plugin_install.approved" => steve_i18n::t!(
+            "hub.item.timeline.plugin_install.approved",
+            store = s("store"),
+            plugin = s("plugin"),
+            version = s("version"),
+        ),
+        "hub.item.timeline.plugin_install.failed" => steve_i18n::t!(
+            "hub.item.timeline.plugin_install.failed",
+            store = s("store"),
+            plugin = s("plugin"),
+            detail = s("detail"),
+        ),
+        code if steve_types::PreauthorizedActionClass::from_trace_code(code).is_some() => {
+            match steve_types::PreauthorizedActionClass::from_trace_code(code)
+                .expect("checked above")
+            {
+                steve_types::PreauthorizedActionClass::PublicRepoPush => {
+                    if s("action") == "push_branch_pr_open_failed" {
+                        steve_i18n::t!(
+                            "hub.item.timeline.preauthorized.public_repo_push_pr_failed",
+                            repo = s("repo"),
+                            branch = s("branch"),
+                            sha = s("head_sha_short"),
+                            error = s("error"),
+                        )
+                    } else {
+                        steve_i18n::t!(
+                            "hub.item.timeline.preauthorized.public_repo_push",
+                            repo = s("repo"),
+                            branch = s("branch"),
+                            pr = params.get("pr_number").and_then(Value::as_i64).unwrap_or(0),
+                            url = s("pr_url"),
+                        )
+                    }
+                }
+                steve_types::PreauthorizedActionClass::PluginRepoMerge => steve_i18n::t!(
+                    "hub.item.timeline.preauthorized.plugin_repo_merge",
+                    repo = s("repo"),
+                    pr = params.get("pr_number").and_then(Value::as_i64).unwrap_or(0),
+                    sha = s("head_sha_short"),
+                ),
+                steve_types::PreauthorizedActionClass::PluginInstall => steve_i18n::t!(
+                    "hub.item.timeline.preauthorized.plugin_install",
+                    store = s("store"),
+                    plugin = s("plugin"),
+                    version = s("version"),
+                ),
+            }
+        }
         "hub.session.linked_existing" => steve_i18n::t!("hub.session.linked_existing"),
         _ => return None,
     })

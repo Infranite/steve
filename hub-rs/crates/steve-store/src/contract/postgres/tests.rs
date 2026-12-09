@@ -391,6 +391,7 @@ fn domain_round_trips(f: &mut Fixture) -> Result<()> {
     stat_rebuilds_and_foreign_bot_round_trip(f)?;
     profile_round_trip(f)?;
     goals_round_trip(f)?;
+    preauth_and_plugin_install_effects_round_trip(f)?;
     Ok(())
 }
 
@@ -1223,6 +1224,61 @@ fn goals_round_trip(f: &mut Fixture) -> Result<()> {
         GoalProposals(w).mark_rejected(&prop_id, at + 22)?;
         assert!(GoalPendingTicks(w).take("w", &goal_id)?.is_some());
         assert!(GoalPendingTicks(w).get("w", &goal_id)?.is_none());
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn preauth_and_plugin_install_effects_round_trip(f: &mut Fixture) -> Result<()> {
+    use crate::{approval, plugin_install_effects as fx};
+
+    let at = 4_000_000_500_i64;
+    let dec_id = f.write(|w| {
+        w.db().batch(
+            "INSERT INTO approval_policies (workspace_id, mode, revision, actor)
+             VALUES ('w', 'ask', 1, 'usr_owner');",
+        )?;
+        let (dec, _) = DecisionRows(w).open_in(&NewDecision {
+            workspace_id: "w".into(),
+            kind: "approve".into(),
+            subject_type: "plugin_install".into(),
+            subject_id: "plug_pg".into(),
+            question: "Install plugin?".into(),
+            options: Some(vec!["yes".into(), "no".into()]),
+            requested_by: "steve".into(),
+            ..Default::default()
+        })?;
+        fx::enqueue(w, &dec.id, "w", "yes", at)?;
+        // Idempotent duplicate enqueue is ignored.
+        fx::enqueue(w, &dec.id, "w", "yes", at + 1)?;
+        Ok(dec.id)
+    })?;
+
+    f.read(|r| {
+        let pol = approval::policy(r, "w")?;
+        assert_eq!(pol.revision, 1);
+        assert!(pol.preauthorized.public_repo_push);
+        assert!(pol.preauthorized.plugin_repo_merge);
+        assert!(pol.preauthorized.plugin_install);
+        assert_eq!(fx::pending_ids(r, 10)?, vec![dec_id.clone()]);
+        Ok(())
+    })?;
+
+    f.write(|w| {
+        assert_eq!(fx::claim(w, &dec_id, at + 2)?, Some(1));
+        assert_eq!(fx::claim(w, &dec_id, at + 3)?, None);
+        assert_eq!(fx::recover_interrupted_running(w, at + 4)?, 1);
+        assert_eq!(fx::claim(w, &dec_id, at + 5)?, Some(2));
+        fx::mark_done(w, &dec_id, at + 6)?;
+        assert_eq!(fx::mark_failed_if_pending(w, &dec_id, "late", at + 7)?, 0);
+        Ok(())
+    })?;
+
+    f.read(|r| {
+        assert_eq!(
+            fx::get_status(r, &dec_id)?,
+            Some((fx::STATE_DONE.into(), 2, None))
+        );
         Ok(())
     })?;
     Ok(())
