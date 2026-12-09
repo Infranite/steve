@@ -567,6 +567,7 @@ fn gate_b3_chunk_trust_boundary_blocks_mixed_and_external_spans_and_allows_all_m
                         external_id: ext_id,
                         thread_key: Some("b3-topic"),
                         reply_to: None,
+                        root_id: None,
                         sender_account_id: None,
                         sender_party_id,
                         text,

@@ -221,6 +221,7 @@ fn seed_space_and_msg(
                     external_id: ext_msg_id,
                     thread_key: None,
                     reply_to: None,
+                    root_id: None,
                     sender_account_id: None,
                     sender_party_id: None,
                     text: "trigger text",
@@ -332,6 +333,7 @@ fn seed_private_dm_space_and_msg(
                     external_id: ext_msg_id,
                     thread_key: None,
                     reply_to: None,
+                    root_id: None,
                     sender_account_id: None,
                     sender_party_id: None,
                     text: "trigger text",
@@ -5249,4 +5251,84 @@ async fn auth_state_changed_keeps_write_policy_and_blocks_until_ready() {
             Ok(())
         })
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_v2_persists_root_id_without_backfilling_thread_key() {
+    let h = setup_harness();
+    let store = h.env.store();
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let (space_id, root_msg_id) = seed_space_and_msg(
+        store,
+        &h.own_con,
+        DEFAULT_GROUP_SPACE,
+        "om_v2_root_origin",
+        now,
+    );
+
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let v2_bound =
+        v2_session::register_v2_driver(&h.ch, WS, &h.own_con, fake, Duration::from_secs(5))
+            .await
+            .expect("register v2 driver");
+
+    let remote_space = RemoteSpaceId::new(DEFAULT_GROUP_SPACE);
+    let outcome = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &v2_bound,
+        env_of(
+            "ev_v2_root_reply_1",
+            now + 10,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_platform(
+                    remote_space.clone(),
+                    PlatformMessageId::new("om_v2_reply_child"),
+                ),
+                thread_id: None,
+                root_locator: Some(MessageLocator::from_platform(
+                    remote_space.clone(),
+                    PlatformMessageId::new("om_v2_root_origin"),
+                )),
+                reply_to: Some(MessageLocator::from_platform(
+                    remote_space,
+                    PlatformMessageId::new("om_v2_root_origin"),
+                )),
+                sender: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("plain quote reply without native thread"),
+                created_at: TimestampMs::new(now + 10),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("ingest v2 quoted reply");
+
+    let InboundV2Outcome::StoredMessage { message_id, .. } = outcome else {
+        panic!("expected StoredMessage, got {outcome:?}");
+    };
+    assert_ne!(message_id, root_msg_id);
+
+    let (persisted_root, src, by_root) = store
+        .read(|r| {
+            let root = ingress::root_id_of(r, &space_id, &message_id)?;
+            let src = ingress::source(r, WS, &message_id)?;
+            let ids = ingress::list_ids_by_root(r, &space_id, "om_v2_root_origin", 10)?;
+            Ok::<_, StoreError>((root, src, ids))
+        })
+        .expect("read persisted root_id via store contract");
+
+    assert_eq!(persisted_root.as_deref(), Some("om_v2_root_origin"));
+    assert_eq!(
+        src.and_then(|s| s.thread),
+        None,
+        "quote reply without native thread_id must keep thread_key = NULL"
+    );
+    assert_eq!(by_root, vec![message_id]);
 }

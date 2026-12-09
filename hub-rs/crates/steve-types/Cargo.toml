@@ -9,6 +9,7 @@ description = "Steve's shared contract types: ids, code values, errors and domai
 serde = { version = "=1.0.229", features = ["derive"] }
 # Only for the opaque `RawJson` payload; contract types never hold a parsed `Value`.
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
+sha2 = "=0.11.1"
 strum = { version = "=0.28.0", features = ["derive"] }
 
 [dev-dependencies]

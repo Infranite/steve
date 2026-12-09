@@ -45,6 +45,7 @@ pub use contract::channel_sends;
 pub use contract::channel_spaces;
 pub use contract::channel_task_bindings;
 pub use contract::channel_write_policy;
+pub use contract::conversation_scopes;
 pub use contract::delegated_approval;
 pub use contract::feishu_registration;
 pub use contract::health_watch;

@@ -41,6 +41,7 @@ pub mod channel_write_policy;
 mod connection_rows;
 pub mod connections;
 mod contacts;
+pub mod conversation_scopes;
 #[cfg(feature = "testkit")]
 pub mod core_fixture;
 pub mod core_usage;
@@ -340,7 +341,7 @@ impl Drop for EndRead<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 impl<'a> R<'a> {
     pub(crate) fn test_with_backend(conn: &'a Connection, db: &'a mut dyn Backend) -> Self {
         Self {
@@ -350,6 +351,7 @@ impl<'a> R<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn split_for_test(&mut self) -> (&Connection, &mut dyn Backend) {
         (self.conn, self.db)
     }
@@ -361,7 +363,7 @@ impl<'a> W<'a> {
         self.conn
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn test_with_backend(
         store: &'a Store,
         conn: &'a Connection,
@@ -529,6 +531,55 @@ impl sealed::Q for W<'_> {
     }
 }
 impl Read for W<'_> {}
+
+#[cfg(test)]
+pub(crate) fn lock_row_exclusive_query(
+    table: &'static str,
+    scope: Option<(&'static str, &str)>,
+    key_col: &'static str,
+    key_val: &str,
+) -> sea_query::SelectStatement {
+    use sea_query::ExprTrait as _;
+    let mut q = sea_query::Query::select();
+    q.column(key_col).from(table);
+    if let Some((ws_col, ws_val)) = scope {
+        q.and_where(sea_query::Expr::col(ws_col).eq(ws_val));
+    }
+    q.and_where(sea_query::Expr::col(key_col).eq(key_val))
+        .lock(sea_query::LockType::NoKeyUpdate);
+    q
+}
+
+impl W<'_> {
+    /// Acquires a row-level `FOR NO KEY UPDATE` lock
+    /// (`SELECT <key_col> FROM <table> WHERE ... FOR NO KEY UPDATE`) on MVCC backends
+    /// (`Dialect::Postgres`, where transactions run at `READ COMMITTED`), serializing row updates
+    /// without blocking or inverting PostgreSQL foreign-key `FOR KEY SHARE` checks. Returns
+    /// `Ok(true)` if the row was locked (or on SQLite, where write transactions already serialize
+    /// globally under `BEGIN IMMEDIATE` and reject row-lock clauses) and `Ok(false)` on
+    /// PostgreSQL when no matching row exists so callers can fail immediately with
+    /// [`StoreError::NotFound`] instead of performing an unlocked follow-up read.
+    pub(crate) fn lock_row_exclusive(
+        &mut self,
+        table: &'static str,
+        scope: Option<(&'static str, &str)>,
+        key_col: &'static str,
+        key_val: &str,
+    ) -> Result<bool> {
+        match sealed::Q::db(self).dialect() {
+            Dialect::Sqlite => {
+                let _ = (table, scope, key_col, key_val);
+                Ok(true)
+            }
+            #[cfg(test)]
+            Dialect::Postgres => {
+                let q = lock_row_exclusive_query(table, scope, key_col, key_val);
+                let found: Option<String> = self.one(&q, |row| row.get(0))?;
+                Ok(found.is_some())
+            }
+        }
+    }
+}
 
 pub mod node_jobs;
 pub mod node_write;

@@ -3909,6 +3909,7 @@ async fn handle_system_notice(
                 external_id: &ext_id,
                 thread_key: ev.thread_id.as_ref().map(|t| t.as_str()),
                 reply_to: None,
+                root_id: None,
                 sender_account_id: None,
                 sender_party_id: None,
                 text: &ev.content.plain_fallback,

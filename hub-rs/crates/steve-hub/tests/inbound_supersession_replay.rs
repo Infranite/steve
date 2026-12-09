@@ -269,6 +269,7 @@ fn inbound_replay_15k_space_keeps_snapshot_and_ws_heartbeats_responsive() {
                             external_id: &ext,
                             thread_key: None,
                             reply_to: None,
+                            root_id: None,
                             sender_account_id: Some(&other_account_id),
                             sender_party_id: Some(&other_party_id),
                             text: "historical message",

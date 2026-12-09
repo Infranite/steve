@@ -38,6 +38,7 @@ pub mod card;
 pub mod change_request;
 pub mod channels;
 pub mod config;
+pub mod conversation_scope;
 pub mod devices;
 pub mod effort;
 pub mod error;
@@ -178,6 +179,15 @@ pub use change_request::{
 };
 pub use channels::{ChannelsEvent, SpaceEventKind};
 pub use config::{ConfigEvent, ConfigReason};
+pub use conversation_scope::{
+    CommandBoundary, CommandToolScope, CommandToolTier, ConversationScopeRef, IM_DM_SCOPE_KEY,
+    MAX_KNOWLEDGE_RECORDS_PER_GENERATION, MAX_SCOPE_MERGE_HOPS, MAX_SCOPE_MUTATION_HASHES,
+    ReactionIntent, SCOPE_HASH_DOMAIN, SCOPE_KNOWLEDGE_HASH_DOMAIN, SCOPE_MUTATION_HASH_DOMAIN,
+    SCOPE_REF_CODE_LEN, SHA256_HEX_LEN, ScopeKind, ScopeKnowledgeRecord, ScopeSurface,
+    ScopeValidationError, WEB_MAIN_CONTAINER_ID, WEB_UNCLASSIFIED_SCOPE_KEY,
+    format_generation_suffix, format_workspace_key, mutation_hash, scope_hash, validate_sha256_hex,
+    validate_workspace_key, validated_scope_part,
+};
 pub use devices::{
     AdminNodeAction, AdminNodeLifecycle, AdminNodeOwnerKind, AdminNodePauseReason, AdminNodeView,
     AdminNodesResponse, DevicesEvent, NODE_ACTION_SUBJECT, NodeReason, RootCategory,
@@ -199,7 +209,7 @@ pub use item_workbench::{
     ItemWorkflowReviewGateFailure, ItemWorkflowRun, ItemWorkflowRunStatus, SessionSubtaskMoney,
     SessionSubtaskOrigin, SessionSubtaskStatus, SessionSubtaskSummary, SessionSubtaskUsage,
 };
-pub use knowledge::KnowledgeEvent;
+pub use knowledge::{KnowledgeEvent, Level};
 pub use people::{
     AvatarRef, MemberIdentity, MergePartyCard, MergeProposalReason, PartyMergePrompt, PeopleEvent,
     TimezoneSource, UserTimezone,

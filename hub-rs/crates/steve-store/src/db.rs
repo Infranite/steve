@@ -411,6 +411,8 @@ pub const MIGRATIONS: &[&str] = &[
     // 197: Proposal Pool (#723): proposals ledger, links, mentions, settings, audit logs,
     // filter rules, and optional external sync links.
     include_str!("../migrations/197.sql"),
+    // 198: platform-neutral conversation scopes, turns, tasks, mutations, knowledge, and chan_messages.root_id (#1262).
+    include_str!("../migrations/198.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).
