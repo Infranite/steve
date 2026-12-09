@@ -667,6 +667,7 @@ pub struct Decision {
     #[serde(skip_serializing)]
     pub source_revision: Option<crate::DecisionSource>,
     pub resolved_by: Option<String>,
+    pub card: Option<steve_types::DecisionCard>,
     pub wait: steve_types::WaitContract,
 }
 
@@ -704,6 +705,7 @@ impl Decision {
             source_revision: json_col(r, "source_revision", None)?,
             resolved_by: r.get("resolved_by")?,
             wait: crate::wait_repo::decode_contract_rusqlite(r)?,
+            card: json_col(r, "card", None)?,
         })
     }
 }

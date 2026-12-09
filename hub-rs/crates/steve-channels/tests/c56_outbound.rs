@@ -1294,6 +1294,7 @@ async fn a_finished_item_answers_in_its_thread_as_a_draft() {
                 question_template: None,
                 source: None,
                 wait: None,
+                card: None,
             })
         })
         .unwrap();

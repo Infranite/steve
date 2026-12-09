@@ -429,7 +429,7 @@ fn continue_text(stop: &Stop, i: &Item) -> String {
     s.push_str(
         "如果上下文压缩过，提醒你：Steve 的工具 steve_update、steve_ask、steve_deliver 仍然可用。",
     );
-    s.push_str("如果工作已经完成，现在就用 steve_deliver 交付，可以直接用你刚才的汇报做摘要，列出实际跑过的检查；如果正在等只有用户能做的事（如登录、扫码、输验证码、本机确认），或者有需要用户决定的事，请用 steve_ask 提问（有选项时给出 recommended）并停下等待，不要当成用户已经完成、不要自行继续；只有在你还能自己推进时才接着做完。");
+    s.push_str("如果工作已经完成，现在就用 steve_deliver 交付，可以直接用你刚才的汇报做摘要，列出实际跑过的检查；如果正在等只有用户能做的事（如登录、扫码、输验证码、本机确认），或者有需要用户决定的事，请用 steve_ask 发送结构化卡片提问（写清短标题、一句话 impact 和每个选项的动作后果，不要用 yes/no 裸选项）并停下等待，不要当成用户已经完成、不要自行继续；只有在你还能自己推进时才接着做完。");
     if let Stop::Stopped { whole, .. } = stop
         && stopped_to_report(whole)
     {

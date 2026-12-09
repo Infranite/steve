@@ -611,6 +611,7 @@ pub fn reconcile_workspace_alerts(
                 revision: format!("health_alert:{ws}:{}:{epoch}", fault.fault_key),
             }),
             wait: None,
+            card: None,
         })?;
         if inserted {
             summary.opened.push(fault.class);

@@ -587,6 +587,7 @@ impl IsolatedHubEnv {
                 requested_by: self.bot_id.clone(),
                 source: None,
                 wait: None,
+                card: None,
             })
             .expect("record delivery summary decision");
 
@@ -1786,6 +1787,7 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
             requested_by: e.bot_id.clone(),
             source: None,
             wait: None,
+            card: None,
         })
         .expect("create real approval decision")
         .expect("approval decision row");
@@ -1957,6 +1959,7 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
             requested_by: e.bot_id.clone(),
             source: None,
             wait: None,
+            card: None,
         })
         .expect("create real human-input decision")
         .expect("ask decision row");
@@ -2006,6 +2009,7 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
             requested_by: e.bot_id.clone(),
             source: None,
             wait: None,
+            card: None,
         })
         .expect("create approve/action deny decision")
         .expect("approve/action deny row");
@@ -2058,6 +2062,7 @@ async fn e2e_bot_bidirectional_decisions_fail_closed_callbacks_stop_and_real_hub
             requested_by: e.bot_id.clone(),
             source: None,
             wait: None,
+            card: None,
         })
         .expect("create approve/tool_call deny decision")
         .expect("approve/tool_call deny row");

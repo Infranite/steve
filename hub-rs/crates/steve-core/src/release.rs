@@ -1606,6 +1606,19 @@ impl Tx<'_> {
         let source = source.unwrap_or_else(|| steve_store::DecisionSource::Revision {
             revision: format!("release_unknown:{}:{}", i.cycle, crate::util::sha(text)),
         });
+        let opts = vec!["release_live".into(), "release_retry".into(), "look".into()];
+        let release_card = steve_store::card_fallback::synthesize_card(
+            "fail",
+            "item",
+            item_id,
+            Some(item_id),
+            None,
+            "线上发布状态不明，请核实？",
+            None,
+            &format!("- **情况说明**：{text}\n- 请确认线上版本是否已经生效，避免重复发布"),
+            &opts,
+            false,
+        );
         self.db().decision_create(crate::repo::NewDecision {
             workspace_id: i.workspace_id.clone(),
             kind: "fail".into(),
@@ -1613,13 +1626,10 @@ impl Tx<'_> {
             subject_id: item_id.into(),
             item_id: Some(item_id.into()),
             question: format!("{text}。请核对线上版本：已经上线，还是需要重新发布？"),
-            options: Some(vec![
-                "release_live".into(),
-                "release_retry".into(),
-                "look".into(),
-            ]),
+            options: Some(opts),
             requested_by: "steve".into(),
             source: Some(source),
+            card: Some(release_card),
             ..Default::default()
         })?;
         Ok(())

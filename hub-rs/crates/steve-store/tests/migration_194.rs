@@ -1,18 +1,17 @@
-use rusqlite::Connection;
-use steve_store::{NoPublisher, Store, db};
+use rusqlite::{Connection, params};
+use steve_store::{DecisionRows, NewDecision, NoPublisher, Store, Views, db};
 use steve_types::{
-    CreateProposalRequest, ProposalIngestOutcome, ProposalSourceKind, ProposalStatus,
-    ProposalWeeklyCapMode, UpdateProposalSettingsRequest,
+    CardOption, CardSource, CardSourceKind, DecisionCard, ValidationProfile, validate_card,
 };
 
 const WS: &str = steve_store::WS;
 
 #[test]
-fn migration_194_creates_proposal_pool_tables_and_round_trips() {
+fn migration_194_adds_decisions_card_column_and_round_trips_structured_card() {
     let idx = db::MIGRATIONS
         .iter()
-        .position(|sql| sql.contains("CREATE TABLE proposals ("))
-        .expect("proposal pool migration registered");
+        .position(|sql| sql.contains("ALTER TABLE decisions ADD COLUMN card TEXT"))
+        .expect("194.sql migration registered");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hub.db");
 
@@ -24,93 +23,74 @@ fn migration_194_creates_proposal_pool_tables_and_round_trips() {
             [WS],
         )
         .unwrap();
+        c.execute(
+            "INSERT INTO decisions(id, workspace_id, kind, subject_type, subject_id, question, draft, options, status, requested_by, created)
+             VALUES ('dec_pre', ?1, 'approve', 'action', 'act_1', 'Ship build?', 'details', '[\"yes\",\"no\"]', 'open', 'steve', 100)",
+            params![WS],
+        )
+        .unwrap();
     }
 
     let store = Store::open(&path, NoPublisher).unwrap();
-    let now = 1_700_000_000_000_i64;
 
-    let res = store
-        .write(|w| {
-            steve_store::proposals::ingest_proposal(
-                w,
-                WS,
-                "owner",
-                &CreateProposalRequest {
-                    title: "Upgrade smoke proposal".into(),
-                    source_kind: ProposalSourceKind::Manual,
-                    source_quote: "quote".into(),
-                    source_link: "#/".into(),
-                    source_thread_key: None,
-                    source_external_ref: None,
-                    project_id: None,
-                    project_assign_mode: None,
-                    tags: vec!["ops".into()],
-                    suggested_tag: None,
-                    proposer_party_id: None,
-                    proposer_name: "Alex".into(),
-                    beneficiary_party_id: None,
-                    beneficiary_name: String::new(),
-                    owner_party_id: None,
-                    owner_name: "Steve".into(),
-                    conclusion: String::new(),
-                    known_context: String::new(),
-                    options: Vec::new(),
-                    recommendation: String::new(),
-                    why_parked: "later".into(),
-                    capability_kind: None,
-                    capability_hint: String::new(),
-                    capability_connect_target: None,
-                    wake_kind: None,
-                    wake_at: None,
-                    wake_lead_ms: None,
-                    wake_condition_label: String::new(),
-                    wake_target_ref: None,
-                    link_reason: String::new(),
-                    related_item_id: None,
-                    related_proposal_id: None,
-                    origin_offer_message_id: None,
-                    origin_offer_id: None,
-                    is_auto: false,
-                    is_maintenance: false,
-                    maintenance_reason: String::new(),
-                },
-                now,
-            )
+    // Existing upgraded row with card IS NULL projects a valid synthesized DecisionCard.
+    let pre_view = store
+        .read(|r| r.decision_views().of(WS, &["dec_pre".to_string()]))
+        .unwrap();
+    assert_eq!(pre_view.len(), 1);
+    assert_eq!(
+        validate_card(&pre_view[0].card, ValidationProfile::SystemBuilt),
+        Ok(())
+    );
+
+    // Newly opened decision persists and reads back its validated DecisionCard verbatim.
+    let explicit = DecisionCard {
+        title: "将修复步骤存成通用技能？".into(),
+        impact: "同意后，后续同类任务会直接按这 2 步排查".into(),
+        body: "1. 先复现偶发超时\n2. 改用条件唤醒替代固定等待".into(),
+        sources: vec![CardSource {
+            kind: CardSourceKind::Item,
+            label: "事项 ST-1".into(),
+            href: Some("#/items/ST-1".into()),
+        }],
+        options: vec![
+            CardOption {
+                id: "yes".into(),
+                label: "存成技能".into(),
+                effect: "写入通用手册，后续项目助手直接复用".into(),
+                recommended: true,
+            },
+            CardOption {
+                id: "no".into(),
+                label: "暂不保存".into(),
+                effect: "忽略这条建议，不改动通用手册".into(),
+                recommended: false,
+            },
+        ],
+        terms: vec![],
+        allow_free_text: false,
+        fallback_used: false,
+    };
+    let created = store
+        .write(|tx| {
+            DecisionRows(tx).open(&NewDecision {
+                workspace_id: WS.into(),
+                kind: "confirm".into(),
+                subject_type: "agents_proposal".into(),
+                subject_id: "prop_1".into(),
+                question: explicit.title.clone(),
+                options: Some(vec!["yes".into(), "no".into()]),
+                requested_by: "steve".into(),
+                card: Some(explicit.clone()),
+                ..Default::default()
+            })
         })
         .unwrap();
-    assert_eq!(res.outcome, ProposalIngestOutcome::CreatedResting);
-    let pid = res.proposal.expect("created proposal").id;
+    assert_eq!(created.card.as_ref(), Some(&explicit));
 
-    let listed = store
-        .read(|r| steve_store::proposals::list_proposals(r, WS, now))
+    let fetched = store
+        .read(|r| r.decision_views().of(WS, std::slice::from_ref(&created.id)))
         .unwrap();
-    assert_eq!(listed.resting.len(), 1);
-    assert_eq!(listed.resting[0].id, pid);
-
-    let (settings, _) = store
-        .write(|w| {
-            steve_store::proposals::update_settings(
-                w,
-                WS,
-                "owner",
-                &UpdateProposalSettingsRequest {
-                    weekly_cap_mode: ProposalWeeklyCapMode::Unlimited,
-                    weekly_cap_limit: 35,
-                    weekly_digest_enabled: false,
-                    auto_archive_days: None,
-                    repetition_wake_threshold: None,
-                    expected_revision: Some(0),
-                },
-                now + 1,
-            )
-        })
-        .unwrap();
-    assert_eq!(settings.weekly_cap_mode, ProposalWeeklyCapMode::Unlimited);
-
-    let dismissed = store
-        .write(|w| {
-            steve_store::proposals::dismiss_proposal(w, WS, "owner", pid.as_str(), "done", now + 2)
-        })
-        .unwrap();
-    assert_eq!(dismissed.status, ProposalStatus::Dismissed);
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].card, explicit);
 }

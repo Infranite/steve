@@ -53,6 +53,7 @@ export const SMOKE = Object.freeze([
   "connections-by-domain",
   "debug",
   "decision-ask-markdown",
+  "decision-cards",
   "decision-im-context",
   "delivery-isolation",
   "delivery-offers",

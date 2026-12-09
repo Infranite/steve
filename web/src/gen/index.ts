@@ -34,6 +34,10 @@ export type { BotProposal } from "./BotProposal";
 export type { BusEvent } from "./BusEvent";
 export type { ById } from "./ById";
 export type { CalendarId } from "./CalendarId";
+export type { CardOption } from "./CardOption";
+export type { CardSource } from "./CardSource";
+export type { CardSourceKind } from "./CardSourceKind";
+export type { CardTerm } from "./CardTerm";
 export type { ChanMessageId } from "./ChanMessageId";
 export type { ChangeRequestPipelineView } from "./ChangeRequestPipelineView";
 export type { ChangeRequestStage } from "./ChangeRequestStage";
@@ -63,6 +67,7 @@ export type { CreateProfileLineRequest } from "./CreateProfileLineRequest";
 export type { CreateProposalFilterRuleRequest } from "./CreateProposalFilterRuleRequest";
 export type { CreateProposalRequest } from "./CreateProposalRequest";
 export type { DayWindow } from "./DayWindow";
+export type { DecisionCard } from "./DecisionCard";
 export type { DecisionId } from "./DecisionId";
 export type { DecisionPrompt } from "./DecisionPrompt";
 export type { DecisionStatus } from "./DecisionStatus";
@@ -492,3 +497,14 @@ export type {
   WorkspaceSettingKey,
   WorkspaceSettingValue,
 } from "./settings-schema";
+export {
+  CARD_TITLE_MAX_CHARS,
+  CARD_IMPACT_MAX_CHARS,
+  CARD_BODY_FOLD_CHARS,
+  CARD_BODY_FOLD_LINES,
+  CARD_BODY_PARAGRAPH_MAX_CHARS,
+  CARD_BODY_MAX_CHARS,
+  CARD_OPTION_LABEL_MAX_CHARS,
+  CARD_OPTION_EFFECT_MAX_CHARS,
+  CARD_REWRITE_MAX_ATTEMPTS,
+} from "./card-constants";

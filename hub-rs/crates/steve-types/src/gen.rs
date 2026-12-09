@@ -274,6 +274,11 @@ fn bindings_match() {
         ThreadLiveThought,
         ThreadLiveSnapshot,
         ViewKind,
+        CardSourceKind,
+        CardSource,
+        CardOption,
+        CardTerm,
+        DecisionCard,
         DecisionView,
         DecisionStatus,
         DecisionPrompt,
@@ -514,8 +519,9 @@ fn bindings_match() {
         .collect::<String>();
     files.insert("reasons.ts".into(), reasons_binding(ALL_REASONS));
     files.insert("settings-schema.ts".into(), settings_schema_binding());
+    files.insert("card-constants.ts".into(), card_constants_binding());
     let index = format!(
-        "{HEADER}{index}export {{ REASONS }} from \"./reasons\";\nexport type {{ KnownReason }} from \"./reasons\";\nexport {{\n  WORKSPACE_SETTINGS_SCHEMA,\n  WORKSPACE_SETTING_DEFAULTS,\n  WORKSPACE_SETTING_VALUES,\n}} from \"./settings-schema\";\nexport type {{\n  WorkspaceSettingCategory,\n  WorkspaceSettingKey,\n  WorkspaceSettingValue,\n}} from \"./settings-schema\";\n"
+        "{HEADER}{index}export {{ REASONS }} from \"./reasons\";\nexport type {{ KnownReason }} from \"./reasons\";\nexport {{\n  WORKSPACE_SETTINGS_SCHEMA,\n  WORKSPACE_SETTING_DEFAULTS,\n  WORKSPACE_SETTING_VALUES,\n}} from \"./settings-schema\";\nexport type {{\n  WorkspaceSettingCategory,\n  WorkspaceSettingKey,\n  WorkspaceSettingValue,\n}} from \"./settings-schema\";\nexport {{\n  CARD_TITLE_MAX_CHARS,\n  CARD_IMPACT_MAX_CHARS,\n  CARD_BODY_FOLD_CHARS,\n  CARD_BODY_FOLD_LINES,\n  CARD_BODY_PARAGRAPH_MAX_CHARS,\n  CARD_BODY_MAX_CHARS,\n  CARD_OPTION_LABEL_MAX_CHARS,\n  CARD_OPTION_EFFECT_MAX_CHARS,\n  CARD_REWRITE_MAX_ATTEMPTS,\n}} from \"./card-constants\";\n"
     );
     files.insert("index.ts".into(), index);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/src/gen");
@@ -630,6 +636,20 @@ export const WORKSPACE_SETTING_VALUES = {values}\n\n\
 export type WorkspaceSettingCategory = keyof typeof WORKSPACE_SETTINGS_SCHEMA\n\
 export type WorkspaceSettingKey = keyof typeof WORKSPACE_SETTING_DEFAULTS\n\
 export type WorkspaceSettingValue<K extends WorkspaceSettingKey> = (typeof WORKSPACE_SETTING_VALUES)[K][number]\n"
+    )
+}
+
+fn card_constants_binding() -> String {
+    format!(
+        "{HEADER}export const CARD_TITLE_MAX_CHARS = {CARD_TITLE_MAX_CHARS} as const;\n\
+export const CARD_IMPACT_MAX_CHARS = {CARD_IMPACT_MAX_CHARS} as const;\n\
+export const CARD_BODY_FOLD_CHARS = {CARD_BODY_FOLD_CHARS} as const;\n\
+export const CARD_BODY_FOLD_LINES = {CARD_BODY_FOLD_LINES} as const;\n\
+export const CARD_BODY_PARAGRAPH_MAX_CHARS = {CARD_BODY_PARAGRAPH_MAX_CHARS} as const;\n\
+export const CARD_BODY_MAX_CHARS = {CARD_BODY_MAX_CHARS} as const;\n\
+export const CARD_OPTION_LABEL_MAX_CHARS = {CARD_OPTION_LABEL_MAX_CHARS} as const;\n\
+export const CARD_OPTION_EFFECT_MAX_CHARS = {CARD_OPTION_EFFECT_MAX_CHARS} as const;\n\
+export const CARD_REWRITE_MAX_ATTEMPTS = {CARD_REWRITE_MAX_ATTEMPTS} as const;\n"
     )
 }
 
