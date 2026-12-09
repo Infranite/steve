@@ -624,17 +624,19 @@ impl Channels {
     /// semantic adapter reactor is bound). Never blocks the caller on provider I/O while strictly
     /// ordering any subsequent [`Self::react_append_finish`] behind the spawned dispatch.
     pub async fn react_instant_intent(&self, message_id: &str, intent: ReactionIntent) {
-        self.react_instant_intent_inner(message_id, intent, None, false)
+        self.react_instant_intent_inner(message_id, intent, None, None)
             .await;
     }
 
     /// Persistent IM scope turn variant of [`Self::react_instant_intent`] called strictly after
-    /// `scope_runtime` verifies connection-owner authorization and records a newly queued turn row.
-    /// Persists the applied emoji (fail-open) into `conversation_scope_turns.reaction_emoji`.
+    /// `scope_runtime` verifies connection-owner authorization on `connection_id` and records a
+    /// newly queued turn row. Persists the applied emoji (fail-open, in its own write transaction)
+    /// into `conversation_scope_turns.reaction_emoji`.
     pub(crate) async fn react_instant_intent_for_scope_turn(
         &self,
         message_id: &str,
         ws: &str,
+        connection_id: &str,
         turn_id: &str,
         intent: ReactionIntent,
     ) {
@@ -642,20 +644,21 @@ impl Channels {
             message_id,
             intent,
             Some((ws.to_string(), turn_id.to_string())),
-            true,
+            Some(connection_id),
         )
         .await;
     }
 
     /// Persistent IM scope control (`/new`, `/clear`) variant of [`Self::react_instant_intent`]
-    /// called strictly after `scope_runtime` verifies connection-owner authorization and commits a
-    /// non-duplicate reset mutation.
+    /// called strictly after `scope_runtime` verifies connection-owner authorization on
+    /// `connection_id` and commits a non-duplicate reset mutation.
     pub(crate) async fn react_instant_intent_for_scope_control(
         &self,
         message_id: &str,
+        connection_id: &str,
         intent: ReactionIntent,
     ) {
-        self.react_instant_intent_inner(message_id, intent, None, true)
+        self.react_instant_intent_inner(message_id, intent, None, Some(connection_id))
             .await;
     }
 
@@ -664,10 +667,10 @@ impl Channels {
         message_id: &str,
         intent: ReactionIntent,
         scope_turn: Option<(String, String)>,
-        verified_owner_scope: bool,
+        verified_owner_conn: Option<&str>,
     ) {
         let guard = self.reaction_locks().of(message_id).lock_owned().await;
-        let t = match self.instant_ack_record(message_id, intent, verified_owner_scope) {
+        let t = match self.instant_ack_record(message_id, intent, verified_owner_conn) {
             Ok(Some(t)) => t,
             Ok(None) => return,
             Err(e) => {
@@ -685,10 +688,11 @@ impl Channels {
             }
         };
         let (ch, id) = (self.clone(), message_id.to_string());
+        let verified_owner_conn = verified_owner_conn.map(str::to_owned);
         tokio::spawn(async move {
             let _g = guard;
             if let Err(e) = ch
-                .instant_ack_provider(&id, &t, intent, scope_turn, verified_owner_scope)
+                .instant_ack_provider(&id, &t, intent, scope_turn, verified_owner_conn.as_deref())
                 .await
             {
                 tracing::warn!(
@@ -704,33 +708,43 @@ impl Channels {
         &self,
         message_id: &str,
         intent: ReactionIntent,
-        verified_owner_scope: bool,
+        verified_owner_conn: Option<&str>,
     ) -> ChannelResult<Option<Target>> {
         let (t, row, sender_kind, unasked) = self.store().read(|r| {
             let t = target(r, message_id)?;
             let row = repo::get(r, message_id)?;
             let (sender_kind, unasked) = match &t {
-                Some(t) => (
-                    crate::membership::classify_sender_kind(
-                        r,
-                        t.account.as_deref(),
-                        t.party.as_deref(),
-                    )?,
-                    // `scope_runtime` already verified connection-owner identity via
-                    // `is_connection_owner_sender` (which resolves `accounts.party_id` and accepts
-                    // non-admin members owning a personal `Mode::Own` connection); skip the
-                    // narrower `unasked_as_you` check only for verified owner scope dispatches.
-                    if verified_owner_scope {
-                        false
-                    } else {
-                        unasked_as_you(r, t)?
-                    },
-                ),
+                Some(t) => {
+                    let conn_verified = t
+                        .via
+                        .as_ref()
+                        .is_some_and(|(conn, _)| verified_owner_conn == Some(conn.as_str()));
+                    (
+                        crate::membership::classify_sender_kind(
+                            r,
+                            t.account.as_deref(),
+                            t.party.as_deref(),
+                        )?,
+                        // `scope_runtime` already verified connection-owner identity via
+                        // `is_connection_owner_sender` for `verified_owner_conn`; skip the
+                        // narrower `unasked_as_you` check only when target dispatch uses that
+                        // exact connection.
+                        if conn_verified {
+                            false
+                        } else {
+                            unasked_as_you(r, t)?
+                        },
+                    )
+                }
                 None => (PrincipalKind::Human, false),
             };
             Ok::<_, crate::ChannelError>((t, row, sender_kind, unasked))
         })?;
-        let Some(t) = t.filter(|t| t.via.is_some()) else {
+        let Some(t) = t.filter(|t| {
+            t.via
+                .as_ref()
+                .is_some_and(|(conn, _)| verified_owner_conn.is_none_or(|vc| vc == conn.as_str()))
+        }) else {
             record_scope_reaction(
                 REACTION_SURFACE_CHANNEL,
                 intent.as_str(),
@@ -781,7 +795,7 @@ impl Channels {
         message_id: &str,
         bound: &BoundDriver,
         now_ms: i64,
-        verified_owner_scope: bool,
+        verified_owner_conn: Option<&str>,
     ) -> Result<(), String> {
         let (hub_mode, is_owner_cmd) = self
             .store()
@@ -791,7 +805,7 @@ impl Channels {
                     steve_store::channel_spaces::rows::get_in_workspace(r, &t.ws, &t.space)?
                         .filter(|s| s.connection_id == conn)
                         .map(|space| {
-                            if verified_owner_scope {
+                            if verified_owner_conn == Some(conn) {
                                 Ok(true)
                             } else {
                                 crate::outbound::is_owner_trigger_source(
@@ -840,7 +854,7 @@ impl Channels {
         t: &Target,
         intent: ReactionIntent,
         scope_turn: Option<(String, String)>,
-        verified_owner_scope: bool,
+        verified_owner_conn: Option<&str>,
     ) -> ChannelResult<()> {
         let Some((conn, msg)) = &t.via else {
             return Ok(());
@@ -855,7 +869,7 @@ impl Channels {
                     message_id,
                     &bound,
                     now,
-                    verified_owner_scope,
+                    verified_owner_conn,
                 ) {
                     Ok(()) => {
                         run_timed_emoji_or_ack(
@@ -909,44 +923,50 @@ impl Channels {
                 None,
                 now,
             )?;
-            if let Some((ref turn_ws, ref turn_id)) = scope_turn
-                && error.is_none()
-                && let Some(applied_emoji) = emoji.filter(|e| !e.trim().is_empty())
-            {
-                if t.ws != *turn_ws {
-                    tracing::warn!(
-                        message = message_id,
-                        target_ws = %t.ws,
-                        turn_ws = %turn_ws,
-                        turn_id = %turn_id,
-                        "skipping scope turn reaction persistence due to workspace mismatch"
-                    );
-                } else {
-                    match steve_store::conversation_scopes::set_turn_reaction(
+            channel_message_repo::emit(w, &t.ws, &t.space, message_id);
+            Ok::<(), steve_store::StoreError>(())
+        })?;
+        // Persist the applied glyph in a separate write transaction so a database error (e.g.
+        // PostgreSQL SQLSTATE 25P02 aborting the enclosing transaction) stays strictly fail-open
+        // and can never roll back `chan_reactions`.
+        if let Some((ref turn_ws, ref turn_id)) = scope_turn
+            && error.is_none()
+            && let Some(applied_emoji) = emoji.filter(|e| !e.trim().is_empty())
+        {
+            if t.ws != *turn_ws {
+                tracing::warn!(
+                    message = message_id,
+                    target_ws = %t.ws,
+                    turn_ws = %turn_ws,
+                    turn_id = %turn_id,
+                    "skipping scope turn reaction persistence due to workspace mismatch"
+                );
+            } else {
+                match self.store().write(|w| {
+                    steve_store::conversation_scopes::set_turn_reaction(
                         w,
                         turn_ws,
                         turn_id,
                         Some(applied_emoji),
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) => tracing::debug!(
-                            message = message_id,
-                            turn_ws = %turn_ws,
-                            turn_id = %turn_id,
-                            "scope turn row not found while saving instant reaction"
-                        ),
-                        Err(err) => tracing::warn!(
-                            message = message_id,
-                            turn_ws = %turn_ws,
-                            turn_id = %turn_id,
-                            "failed to persist scope turn instant reaction: {err}"
-                        ),
-                    }
+                    )
+                }) {
+                    Ok(true) => {}
+                    Ok(false) => tracing::debug!(
+                        message = message_id,
+                        turn_ws = %turn_ws,
+                        turn_id = %turn_id,
+                        "scope turn row not found while saving instant reaction"
+                    ),
+                    Err(err) => tracing::warn!(
+                        message = message_id,
+                        turn_ws = %turn_ws,
+                        turn_id = %turn_id,
+                        "failed to persist scope turn instant reaction: {err}"
+                    ),
                 }
             }
-            channel_message_repo::emit(w, &t.ws, &t.space, message_id);
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     /// Appends a terminal reaction ([`Finish::Done`] `✅` or [`Finish::Failed`] `❌`) onto
@@ -1018,7 +1038,7 @@ impl Channels {
                     require_existing_row: true,
                     now_ms: now,
                 },
-                || self.check_v2_reaction_gate(&t, conn, message_id, &bound, now, false),
+                || self.check_v2_reaction_gate(&t, conn, message_id, &bound, now, None),
             )
             .await;
         }
@@ -2518,6 +2538,7 @@ pub(crate) mod tests {
         h.ch.react_instant_intent_for_scope_turn(
             &m_sent.message_id,
             WS,
+            &h.bot_conn,
             &t_sent.id,
             ReactionIntent::Action,
         )
@@ -2549,6 +2570,7 @@ pub(crate) mod tests {
         h.ch.react_instant_intent_for_scope_turn(
             &m_fb.message_id,
             WS,
+            &h.bot_conn,
             &t_fb.id,
             ReactionIntent::Questioning,
         )
@@ -2592,6 +2614,7 @@ pub(crate) mod tests {
         h.ch.react_instant_intent_for_scope_turn(
             &m_fail.message_id,
             WS,
+            &h.bot_conn,
             &t_fail.id,
             ReactionIntent::Inspect,
         )
@@ -2621,6 +2644,7 @@ pub(crate) mod tests {
         h.ch.react_instant_intent_for_scope_turn(
             &m_bot.message_id,
             WS,
+            &h.bot_conn,
             &t_bot.id,
             ReactionIntent::Approve,
         )
@@ -2649,6 +2673,7 @@ pub(crate) mod tests {
         h.ch.react_instant_intent_for_scope_turn(
             &m_ws.message_id,
             "ws_other",
+            &h.bot_conn,
             &t_ws.id,
             ReactionIntent::Inspect,
         )
@@ -2713,6 +2738,7 @@ pub(crate) mod tests {
         h.ch.react_instant_intent_for_scope_turn(
             &m_plain_scope.message_id,
             WS,
+            &h.self_conn,
             &t_own.id,
             ReactionIntent::Inspect,
         )
@@ -2757,10 +2783,128 @@ pub(crate) mod tests {
                 &m_sent.message_id,
                 &self_bound,
                 now + 8,
-                true,
+                Some(&h.self_conn),
             )
             .is_err(),
             "space row belonging to bot_conn must be ignored when checking gate for self_conn"
+        );
+
+        // 7. Shared `spaces` row bound to two `Mode::Own` connections (`conn_a` and `conn_b`, with
+        // `spaces.connection_id = conn_b`): authorizing `conn_a` must skip instead of dispatching
+        // through `conn_b` for both scope turn and scope control reactions, and
+        // `check_v2_reaction_gate(..., conn_b, ..., Some(conn_a))` must fail under `Off`.
+        let alice_id = h
+            .env
+            .store()
+            .users()
+            .create("alice_shared", "Alice", None, "member")
+            .expect("create alice");
+        h.env
+            .store()
+            .write(|w| {
+                if w.members().role(WS, &alice_id)?.is_none() {
+                    w.members().add(WS, &alice_id, "owner", now + 9)?;
+                }
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .expect("add alice member");
+        let (conn_a, _) =
+            FakeChannel::seed_connection(h.env.store(), &caller(WS, &alice_id), Some("ualice"))
+                .expect("seed conn_a");
+        let conn_b = h.self_conn.clone();
+        h.env
+            .store()
+            .write(|w| {
+                steve_store::channel_spaces::registration::see(
+                    w,
+                    WS,
+                    &m_plain_scope.space_id,
+                    &conn_a,
+                    Some(FakeChannel::SYSTEM),
+                    now + 9,
+                )?;
+                steve_store::channel_spaces::registration::see(
+                    w,
+                    WS,
+                    &m_plain_scope.space_id,
+                    &conn_b,
+                    Some(FakeChannel::SYSTEM),
+                    now + 9,
+                )
+            })
+            .expect("bind both Mode::Own connections onto shared space");
+        let m_shared_turn =
+            h.ch.on_message(
+                WS,
+                &conn_b,
+                FakeChannel::message("C_SELF", "m_srx_shared_turn", "ualice", "继续跟进"),
+            )
+            .await
+            .expect("m_shared_turn");
+        let t_shared = mk_turn(&m_shared_turn.message_id, "m_srx_shared_turn", now + 10);
+        let recorded_before = h.self_driver.recorded().len();
+        h.ch.react_instant_intent_for_scope_turn(
+            &m_shared_turn.message_id,
+            WS,
+            &conn_a,
+            &t_shared.id,
+            ReactionIntent::Inspect,
+        )
+        .await;
+        h.ch.react_settled(&m_shared_turn.message_id).await;
+        assert_eq!(
+            h.self_driver.recorded().len(),
+            recorded_before,
+            "conn_b must not emit a reaction authorized only for conn_a"
+        );
+        assert_eq!(
+            h.env
+                .store()
+                .read(|r| conversation_scopes::get_turn(r, WS, &t_shared.id))
+                .expect("get t_shared")
+                .expect("t_shared row")
+                .reaction_emoji,
+            None
+        );
+
+        let m_shared_ctrl =
+            h.ch.on_message(
+                WS,
+                &conn_b,
+                FakeChannel::message("C_SELF", "m_srx_shared_ctrl", "ualice", "/new"),
+            )
+            .await
+            .expect("m_shared_ctrl");
+        h.ch.react_instant_intent_for_scope_control(
+            &m_shared_ctrl.message_id,
+            &conn_a,
+            ReactionIntent::Action,
+        )
+        .await;
+        h.ch.react_settled(&m_shared_ctrl.message_id).await;
+        assert_eq!(
+            h.self_driver.recorded().len(),
+            recorded_before,
+            "conn_b must not emit a control reaction authorized only for conn_a"
+        );
+
+        let shared_target = h
+            .env
+            .store()
+            .read(|r| super::target(r, &m_shared_turn.message_id))
+            .expect("read shared target")
+            .expect("shared target exists");
+        assert!(
+            h.ch.check_v2_reaction_gate(
+                &shared_target,
+                &conn_b,
+                &m_shared_turn.message_id,
+                &self_bound,
+                now + 10,
+                Some(&conn_a),
+            )
+            .is_err(),
+            "check_v2_reaction_gate for conn_b must reject OwnerCommand escalation from conn_a"
         );
     }
 }

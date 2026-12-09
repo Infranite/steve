@@ -307,6 +307,7 @@ pub(crate) async fn handle_inbound_control(
         } => {
             ch.react_instant_intent_for_scope_control(
                 &cmd.message_id,
+                &cmd.connection_id,
                 steve_types::ReactionIntent::Action,
             )
             .await;

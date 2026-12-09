@@ -533,7 +533,11 @@ pub async fn dispatch_next_turn(
                 });
             }
             Err(ScopeSessionError::Conflict(_)) => {
-                // Session ended concurrently: the pre-start check below verifies generation.
+                // Session ended concurrently: clear any deferred notification from the retired
+                // session before falling through to the pre-start generation check.
+                dispatching_guard
+                    .saw_event
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
             }
             Err(err) => {
                 tracing::warn!(
@@ -597,7 +601,24 @@ pub async fn dispatch_next_turn(
     });
     match bound_ok {
         Ok(true) => {
-            if dispatching_guard.finish_and_take_saw_event()
+            let saw_event = dispatching_guard.finish_and_take_saw_event();
+            let already_settled = !saw_event
+                && match ch.store().sessions().get(&new_sid) {
+                    Ok(Some(s)) => {
+                        matches!(s.status.as_str(), "idle" | "ended" | "failed" | "error")
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        tracing::warn!(
+                            ws,
+                            scope_hash,
+                            session_id = %new_sid,
+                            "failed to probe newly bound scope session status: {err}"
+                        );
+                        false
+                    }
+                };
+            if (saw_event || already_settled)
                 && let Some(rt_arc) = ch
                     .scope_runtime()
                     .filter(|attached| std::ptr::eq(Arc::as_ptr(attached), rt))
@@ -719,8 +740,14 @@ pub(crate) async fn handle_inbound_turn(
         }
     };
     let intent = crate::fast_reaction::pick(&input.instruction);
-    ch.react_instant_intent_for_scope_turn(&input.message_id, &input.ws, &turn.id, intent)
-        .await;
+    ch.react_instant_intent_for_scope_turn(
+        &input.message_id,
+        &input.ws,
+        &input.connection_id,
+        &turn.id,
+        intent,
+    )
+    .await;
     let step = dispatch_next_turn(rt, ch, core, &input.ws, &scope.scope_hash, now_ms).await?;
     if let DispatchStep::Failed { turn_id } = step {
         record_lifecycle(scope.scope_kind, "dispatch_failed");
