@@ -11,6 +11,8 @@ pub mod disclosure;
 pub mod queue;
 pub mod recovery;
 pub mod resolve;
+pub mod send;
+pub mod tasks;
 
 #[cfg(test)]
 mod tests;
@@ -24,7 +26,9 @@ use steve_flow::Core;
 use steve_store::channel_message_repo::ingress;
 use steve_store::channel_spaces::rows as space_rows;
 use steve_store::conversation_scopes::ConversationScope;
-use steve_types::{DomainEvent, Notification, ScopeKind, ScopeSurface, SessionId, WorkEvent};
+use steve_types::{
+    DomainEvent, ItemId, Notification, ScopeKind, ScopeSurface, SessionId, WorkEvent,
+};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -66,6 +70,8 @@ pub(crate) const LABEL_SCOPE_SKIPPED_WITHDRAWN_ROOT: &str = "引用根消息已�
 pub(crate) const LABEL_SCOPE_SKIPPED_MERGE_ERROR: &str = "会话合并链异常，已忽略";
 pub(crate) const LABEL_SCOPE_SKIPPED_OWNER_MISMATCH: &str = "会话归属不匹配，已忽略";
 pub(crate) const LABEL_SCOPE_RESET_FAILED: &str = "会话重置失败，请稍后重试";
+pub(crate) const LABEL_SCOPE_TASK: &str = "已处理后台任务指令";
+pub(crate) const LABEL_SCOPE_TASK_FAILED: &str = "后台任务指令未执行";
 
 type ScopeKey = (String, String);
 
@@ -164,22 +170,30 @@ impl Drop for SettlingGuard {
 /// Neither the per-scope mutexes nor the inner registries are ever held across async I/O.
 pub struct ScopeRuntime {
     locks: Mutex<HashMap<ScopeKey, Weak<tokio::sync::Mutex<()>>>>,
+    send_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    in_flight_disclosures: Mutex<HashMap<String, Weak<AtomicBool>>>,
+    pub(crate) send_limiters: Mutex<send::TurnSendLimiterCache>,
     active_turns: Mutex<HashMap<ScopeKey, ActiveTurnSlot>>,
     settling_turns: Arc<Mutex<HashSet<String>>>,
     session_cursors: Mutex<SessionCursorCache>,
     session_dispatch_sem: Arc<Semaphore>,
     session_dispatch_state: Arc<Mutex<SessionDispatchState>>,
+    item_dispatch_state: Arc<Mutex<SessionDispatchState>>,
 }
 
 impl Default for ScopeRuntime {
     fn default() -> Self {
         Self {
             locks: Mutex::default(),
+            send_locks: Mutex::default(),
+            in_flight_disclosures: Mutex::default(),
+            send_limiters: Mutex::default(),
             active_turns: Mutex::default(),
             settling_turns: Arc::default(),
             session_cursors: Mutex::default(),
             session_dispatch_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SCOPE_WORKERS)),
             session_dispatch_state: Arc::default(),
+            item_dispatch_state: Arc::default(),
         }
     }
 }
@@ -345,6 +359,62 @@ impl ScopeRuntime {
             .remove(session_id);
     }
 
+    pub(crate) fn send_lock(&self, turn_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.send_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(turn_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        map.retain(|_, v| v.strong_count() > 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(turn_id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
+    pub(crate) fn turn_disclosure_flag(&self, turn_id: &str) -> Arc<AtomicBool> {
+        let mut map = self
+            .in_flight_disclosures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(turn_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        map.retain(|_, v| v.strong_count() > 0);
+        let flag = Arc::new(AtomicBool::new(false));
+        map.insert(turn_id.to_string(), Arc::downgrade(&flag));
+        flag
+    }
+
+    pub(crate) fn is_turn_disclosure_in_flight(&self, turn_id: &str) -> bool {
+        self.in_flight_disclosures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(turn_id)
+            .and_then(Weak::upgrade)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn add_turn_disclosure_elapsed_ms(&self, turn_id: &str, delta_ms: i64) {
+        self.send_limiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_disclosure_elapsed_ms(turn_id, delta_ms);
+    }
+
+    pub(crate) fn clear_turn_send_state(&self, turn_id: &str) {
+        self.send_limiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(turn_id);
+        self.send_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, v| k != turn_id && v.strong_count() > 0);
+        self.in_flight_disclosures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, v| k != turn_id && v.strong_count() > 0);
+    }
+
     /// Offers a freshly stored (or dual-account duplicate) live `channel.v2` inbound message to
     /// the persistent IM scope runtime.
     ///
@@ -445,6 +515,19 @@ impl ScopeRuntime {
             return Ok(());
         }
         queue::on_session_event(self, ch, core, ws, session_id.as_str(), now_ms).await
+    }
+
+    /// Handles a single [`WorkEvent::Item`] notification for background `Item` tasks owned by a
+    /// persistent conversation scope.
+    pub async fn handle_item_event(
+        &self,
+        ch: &Channels,
+        core: Arc<dyn Core>,
+        ws: &str,
+        item_id: &ItemId,
+        now_ms: i64,
+    ) -> ChannelResult<()> {
+        tasks::handle_item_event(self, ch, core, ws, item_id.as_str(), now_ms).await
     }
 
     /// Runs the one-time startup recovery sweep for pending `queued` / `running` scope turns across
@@ -620,6 +703,57 @@ impl ScopeRuntime {
             }
         });
     }
+
+    /// Schedules asynchronous handling for a [`WorkEvent::Item`] notification with per-item
+    /// coalescing on the shared bounded scope worker semaphore.
+    pub(crate) fn dispatch_item_event_async(
+        self: &Arc<Self>,
+        ch: Channels,
+        core: Arc<dyn Core>,
+        ws: String,
+        item_id: ItemId,
+    ) {
+        let key = (ws.clone(), item_id.as_str().to_string());
+        let state = self.item_dispatch_state.clone();
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.in_flight.contains(&key) {
+                guard.dirty.insert(key);
+                return;
+            }
+            guard.in_flight.insert(key.clone());
+        }
+        let rt = self.clone();
+        let sem = self.session_dispatch_sem.clone();
+        tokio::spawn(async move {
+            let mut in_flight_guard = InFlightSessionGuard {
+                key: key.clone(),
+                state: state.clone(),
+                active: true,
+            };
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            loop {
+                if let Err(err) = rt
+                    .handle_item_event(&ch, core.clone(), &ws, &item_id, ch.now())
+                    .await
+                {
+                    tracing::warn!(
+                        ws = %ws,
+                        item_id = %item_id,
+                        "scope runtime item event handling failed: {err}"
+                    );
+                }
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.dirty.remove(&key) {
+                    guard.in_flight.remove(&key);
+                    in_flight_guard.active = false;
+                    break;
+                }
+            }
+        });
+    }
 }
 
 /// Long-running Hub background job (`scope_idle_expiry`): runs startup pending-turn recovery once,
@@ -658,15 +792,26 @@ pub async fn run_scope_runtime_job(ch: Channels, mut events: mpsc::Receiver<Noti
                 let Some(note) = maybe_note else {
                     break;
                 };
-                if let Some(DomainEvent::Work(WorkEvent::Session { id, item_id, ws })) = note.event.as_domain()
-                    && !matches!(item_id, Some(Some(_)))
-                {
-                    rt.dispatch_session_event_async(
-                        ch.clone(),
-                        core.clone(),
-                        ws.as_str().to_string(),
-                        id.clone(),
-                    );
+                match note.event.as_domain() {
+                    Some(DomainEvent::Work(WorkEvent::Session { id, item_id, ws }))
+                        if !matches!(item_id, Some(Some(_))) =>
+                    {
+                        rt.dispatch_session_event_async(
+                            ch.clone(),
+                            core.clone(),
+                            ws.as_str().to_string(),
+                            id.clone(),
+                        );
+                    }
+                    Some(DomainEvent::Work(WorkEvent::Item { id, ws })) => {
+                        rt.dispatch_item_event_async(
+                            ch.clone(),
+                            core.clone(),
+                            ws.as_str().to_string(),
+                            id.clone(),
+                        );
+                    }
+                    _ => {}
                 }
             }
             _ = interval.tick() => {

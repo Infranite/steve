@@ -4,11 +4,15 @@
 //! Async calls to [`steve_modules::outbound::check`] execute strictly outside any SQLite/Postgres
 //! transaction and outside every per-scope mutex, bounded by [`SCOPE_DISCLOSURE_CHECK_TIMEOUT`].
 
+use std::time::Duration;
+
 use steve_modules::outbound::{Audience, CheckCx, KnowledgeUse, Verdict};
 use steve_store::Store;
 use steve_store::StoreError;
 use steve_store::channel_spaces::rows as space_rows;
-use steve_store::conversation_scopes::{self, RecordKnowledgeOutcome, ScopeState};
+use steve_store::conversation_scopes::{
+    self, RecordKnowledgeOutcome, ScopeState, ScopeTaskStatus, StoredScopeKnowledge,
+};
 use steve_types::ScopeKnowledgeRecord;
 
 use super::{SCOPE_DISCLOSURE_CHECK_TIMEOUT, record_disclosure_verdict};
@@ -86,6 +90,235 @@ enum SnapshotPrep {
     Check(PreparedCheckSnapshot),
 }
 
+fn build_prepared_snapshot(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    connection_id: &str,
+    space_id: &str,
+    rows: &[StoredScopeKnowledge],
+    truncated: bool,
+    now_ms: i64,
+) -> steve_store::Result<SnapshotPrep> {
+    let Some(space) = space_rows::get_in_workspace(r, ws, space_id)? else {
+        return Ok(SnapshotPrep::Draft("space_missing"));
+    };
+    let is_private =
+        crate::outbound_v2::gate::is_space_private_audience(r, ws, connection_id, &space, now_ms)?;
+    if truncated {
+        return Ok(SnapshotPrep::Draft("knowledge_truncated"));
+    }
+    if is_private && rows.is_empty() {
+        return Ok(SnapshotPrep::PrivateSkip);
+    }
+    let Ok((account, _)) = bindings::connection_account(r, ws, connection_id) else {
+        return Ok(SnapshotPrep::Draft("audience_unavailable"));
+    };
+    let Ok(owner) = crate::compose::owner_user(r, ws, connection_id) else {
+        return Ok(SnapshotPrep::Draft("audience_unavailable"));
+    };
+    let audience = match crate::disclosure::space_audience(r, &space, &account, &owner, now_ms) {
+        Ok(a) => a,
+        Err(_) => return Ok(SnapshotPrep::Draft("audience_unavailable")),
+    };
+    let entry_hashes = rows.iter().map(|entry| entry.entry_hash.clone()).collect();
+    let knowledge = rows
+        .iter()
+        .map(|entry| KnowledgeUse::from(&entry.record))
+        .collect();
+    Ok(SnapshotPrep::Check(PreparedCheckSnapshot {
+        is_private,
+        owner,
+        audience,
+        knowledge,
+        entry_hashes,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_audience_and_hashes(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    connection_id: &str,
+    space_id: &str,
+    snap: &PreparedCheckSnapshot,
+    rows: &[StoredScopeKnowledge],
+    truncated: bool,
+    now_ms: i64,
+) -> steve_store::Result<DisclosureDecision> {
+    if truncated {
+        return Ok(DisclosureDecision::Draft {
+            reason: "toctou_truncated",
+        });
+    }
+    let Some(space) = space_rows::get_in_workspace(r, ws, space_id)? else {
+        return Ok(DisclosureDecision::Draft {
+            reason: "space_missing",
+        });
+    };
+    let latest_is_private =
+        crate::outbound_v2::gate::is_space_private_audience(r, ws, connection_id, &space, now_ms)?;
+    if latest_is_private != snap.is_private {
+        return Ok(DisclosureDecision::Draft {
+            reason: "toctou_audience_drift",
+        });
+    }
+    let Ok((account, _)) = bindings::connection_account(r, ws, connection_id) else {
+        return Ok(DisclosureDecision::Draft {
+            reason: "audience_unavailable",
+        });
+    };
+    let Ok(owner) = crate::compose::owner_user(r, ws, connection_id) else {
+        return Ok(DisclosureDecision::Draft {
+            reason: "audience_unavailable",
+        });
+    };
+    let latest_audience =
+        match crate::disclosure::space_audience(r, &space, &account, &owner, now_ms) {
+            Ok(a) => a,
+            Err(_) => {
+                return Ok(DisclosureDecision::Draft {
+                    reason: "audience_unavailable",
+                });
+            }
+        };
+    if latest_audience != snap.audience {
+        return Ok(DisclosureDecision::Draft {
+            reason: "toctou_audience_drift",
+        });
+    }
+    let hashes_match = rows.len() == snap.entry_hashes.len()
+        && rows
+            .iter()
+            .zip(snap.entry_hashes.iter())
+            .all(|(entry, expected)| entry.entry_hash == *expected);
+    if !hashes_match {
+        return Ok(DisclosureDecision::Draft {
+            reason: "toctou_drift",
+        });
+    }
+    Ok(DisclosureDecision::Allow)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_disclosure_check(
+    ch: &Channels,
+    ws: &str,
+    scope_hash: &str,
+    stage: &'static str,
+    budget: Duration,
+    candidate_text: &str,
+    audience_said: Option<String>,
+    prep: steve_store::Result<SnapshotPrep>,
+    verify_fn: impl FnOnce(
+        &mut steve_store::R<'_>,
+        &PreparedCheckSnapshot,
+    ) -> steve_store::Result<DisclosureDecision>,
+) -> DisclosureDecision {
+    let snap = match prep {
+        Ok(SnapshotPrep::PrivateSkip) => {
+            record_disclosure_verdict(stage, "private_skip");
+            return DisclosureDecision::Allow;
+        }
+        Ok(SnapshotPrep::Stale) => {
+            record_disclosure_verdict(stage, "stale_generation");
+            return DisclosureDecision::AbortStaleGeneration;
+        }
+        Ok(SnapshotPrep::Draft(reason)) => {
+            record_disclosure_verdict(stage, reason);
+            return DisclosureDecision::Draft { reason };
+        }
+        Ok(SnapshotPrep::Check(snap)) => snap,
+        Err(err) => {
+            tracing::warn!(
+                ws,
+                scope_hash,
+                stage,
+                "disclosure pre-check read failed: {err}"
+            );
+            record_disclosure_verdict(stage, "store_error");
+            return DisclosureDecision::Draft {
+                reason: "store_error",
+            };
+        }
+    };
+
+    let verdict = if snap.is_private {
+        crate::disclosure::check_private_never(&snap.audience, candidate_text, &snap.knowledge)
+    } else {
+        let cx = CheckCx {
+            ws: ws.to_string(),
+            actor: snap.owner.clone(),
+            draft_model: None,
+            audience_said,
+            skip_model: false,
+            internal_skip: false,
+            audience_seen: None,
+            style_samples: Vec::new(),
+            patient: false,
+        };
+        match tokio::time::timeout(
+            budget,
+            steve_modules::outbound::check(
+                ch.modules(),
+                &cx,
+                &snap.audience,
+                candidate_text,
+                &snap.knowledge,
+            ),
+        )
+        .await
+        {
+            Err(_) => {
+                record_disclosure_verdict(stage, "timeout");
+                return DisclosureDecision::Draft { reason: "timeout" };
+            }
+            Ok(result) => result.verdict,
+        }
+    };
+
+    match verdict {
+        Verdict::Pass => {}
+        Verdict::Leak => {
+            record_disclosure_verdict(stage, "leak");
+            return DisclosureDecision::Draft { reason: "leak" };
+        }
+        Verdict::Unchecked => {
+            record_disclosure_verdict(stage, "unchecked");
+            return DisclosureDecision::Draft {
+                reason: "unchecked",
+            };
+        }
+    }
+
+    let verified = ch.store().read(|r| verify_fn(r, &snap));
+    match verified {
+        Ok(DisclosureDecision::Allow) => {
+            record_disclosure_verdict(stage, "pass");
+            DisclosureDecision::Allow
+        }
+        Ok(DisclosureDecision::Draft { reason }) => {
+            record_disclosure_verdict(stage, reason);
+            DisclosureDecision::Draft { reason }
+        }
+        Ok(DisclosureDecision::AbortStaleGeneration) => {
+            record_disclosure_verdict(stage, "stale_generation");
+            DisclosureDecision::AbortStaleGeneration
+        }
+        Err(err) => {
+            tracing::warn!(
+                ws,
+                scope_hash,
+                stage,
+                "disclosure post-check read failed: {err}"
+            );
+            record_disclosure_verdict(stage, "store_error");
+            DisclosureDecision::Draft {
+                reason: "store_error",
+            }
+        }
+    }
+}
+
 /// Runs cumulative disclosure verification for a candidate final reply in `(ws, scope_hash)`.
 ///
 /// 1. Reads scope metadata (`generation`, `knowledge_truncated`), privacy status, audience, and
@@ -107,6 +340,38 @@ pub async fn check_cumulative_disclosure(
     audience_said: Option<String>,
     now_ms: i64,
 ) -> DisclosureDecision {
+    check_cumulative_disclosure_with_budget(
+        ch,
+        ws,
+        connection_id,
+        space_id,
+        scope_hash,
+        expected_generation,
+        "scope_final",
+        SCOPE_DISCLOSURE_CHECK_TIMEOUT,
+        candidate_text,
+        audience_said,
+        now_ms,
+    )
+    .await
+}
+
+/// Variant of [`check_cumulative_disclosure`] allowing `steve_scope_send` to record the metric
+/// `stage` and cap non-final mid-turn calls to the turn's remaining disclosure budget.
+#[allow(clippy::too_many_arguments)]
+pub async fn check_cumulative_disclosure_with_budget(
+    ch: &Channels,
+    ws: &str,
+    connection_id: &str,
+    space_id: &str,
+    scope_hash: &str,
+    expected_generation: i64,
+    stage: &'static str,
+    budget: Duration,
+    candidate_text: &str,
+    audience_said: Option<String>,
+    now_ms: i64,
+) -> DisclosureDecision {
     let prep = ch.store().read(|r| -> steve_store::Result<SnapshotPrep> {
         let Some(scope) = conversation_scopes::get(r, ws, scope_hash)? else {
             return Ok(SnapshotPrep::Stale);
@@ -114,124 +379,28 @@ pub async fn check_cumulative_disclosure(
         if scope.effective_state() != ScopeState::Open || scope.generation != expected_generation {
             return Ok(SnapshotPrep::Stale);
         }
-        let Some(space) = space_rows::get_in_workspace(r, ws, space_id)? else {
-            return Ok(SnapshotPrep::Draft("space_missing"));
-        };
-        let is_private = crate::outbound_v2::gate::is_space_private_audience(
+        let rows =
+            conversation_scopes::list_foreground_knowledge(r, ws, scope_hash, expected_generation)?;
+        build_prepared_snapshot(
             r,
             ws,
             connection_id,
-            &space,
+            space_id,
+            &rows,
+            scope.knowledge_truncated,
             now_ms,
-        )?;
-        let rows =
-            conversation_scopes::list_foreground_knowledge(r, ws, scope_hash, expected_generation)?;
-        if scope.knowledge_truncated {
-            return Ok(SnapshotPrep::Draft("knowledge_truncated"));
-        }
-        if is_private && rows.is_empty() {
-            return Ok(SnapshotPrep::PrivateSkip);
-        }
-        let Ok((account, _)) = bindings::connection_account(r, ws, connection_id) else {
-            return Ok(SnapshotPrep::Draft("audience_unavailable"));
-        };
-        let Ok(owner) = crate::compose::owner_user(r, ws, connection_id) else {
-            return Ok(SnapshotPrep::Draft("audience_unavailable"));
-        };
-        let audience = match crate::disclosure::space_audience(r, &space, &account, &owner, now_ms)
-        {
-            Ok(a) => a,
-            Err(_) => return Ok(SnapshotPrep::Draft("audience_unavailable")),
-        };
-        let entry_hashes = rows.iter().map(|entry| entry.entry_hash.clone()).collect();
-        let knowledge = rows
-            .iter()
-            .map(|entry| KnowledgeUse::from(&entry.record))
-            .collect();
-        Ok(SnapshotPrep::Check(PreparedCheckSnapshot {
-            is_private,
-            owner,
-            audience,
-            knowledge,
-            entry_hashes,
-        }))
-    });
-
-    let snap = match prep {
-        Ok(SnapshotPrep::PrivateSkip) => {
-            record_disclosure_verdict("scope_final", "private_skip");
-            return DisclosureDecision::Allow;
-        }
-        Ok(SnapshotPrep::Stale) => {
-            record_disclosure_verdict("scope_final", "stale_generation");
-            return DisclosureDecision::AbortStaleGeneration;
-        }
-        Ok(SnapshotPrep::Draft(reason)) => {
-            record_disclosure_verdict("scope_final", reason);
-            return DisclosureDecision::Draft { reason };
-        }
-        Ok(SnapshotPrep::Check(snap)) => snap,
-        Err(err) => {
-            tracing::warn!(ws, scope_hash, "disclosure pre-check read failed: {err}");
-            record_disclosure_verdict("scope_final", "store_error");
-            return DisclosureDecision::Draft {
-                reason: "store_error",
-            };
-        }
-    };
-
-    let verdict = if snap.is_private {
-        crate::disclosure::check_private_never(&snap.audience, candidate_text, &snap.knowledge)
-    } else {
-        let cx = CheckCx {
-            ws: ws.to_string(),
-            actor: snap.owner,
-            draft_model: None,
-            audience_said,
-            skip_model: false,
-            internal_skip: false,
-            audience_seen: None,
-            style_samples: Vec::new(),
-            patient: false,
-        };
-        match tokio::time::timeout(
-            SCOPE_DISCLOSURE_CHECK_TIMEOUT,
-            steve_modules::outbound::check(
-                ch.modules(),
-                &cx,
-                &snap.audience,
-                candidate_text,
-                &snap.knowledge,
-            ),
         )
-        .await
-        {
-            Err(_) => {
-                record_disclosure_verdict("scope_final", "timeout");
-                return DisclosureDecision::Draft { reason: "timeout" };
-            }
-            Ok(result) => result.verdict,
-        }
-    };
-
-    match verdict {
-        Verdict::Pass => {}
-        Verdict::Leak => {
-            record_disclosure_verdict("scope_final", "leak");
-            return DisclosureDecision::Draft { reason: "leak" };
-        }
-        Verdict::Unchecked => {
-            record_disclosure_verdict("scope_final", "unchecked");
-            return DisclosureDecision::Draft {
-                reason: "unchecked",
-            };
-        }
-    }
-
-    // Post-check TOCTOU re-verification in a single read snapshot.
-    let verified = ch
-        .store()
-        .read(|r| -> steve_store::Result<DisclosureDecision> {
+    });
+    run_disclosure_check(
+        ch,
+        ws,
+        scope_hash,
+        stage,
+        budget,
+        candidate_text,
+        audience_said,
+        prep,
+        |r, snap| {
             let Some(scope) = conversation_scopes::get(r, ws, scope_hash)? else {
                 return Ok(DisclosureDecision::AbortStaleGeneration);
             };
@@ -240,90 +409,112 @@ pub async fn check_cumulative_disclosure(
             {
                 return Ok(DisclosureDecision::AbortStaleGeneration);
             }
-            if scope.knowledge_truncated {
-                return Ok(DisclosureDecision::Draft {
-                    reason: "toctou_truncated",
-                });
-            }
-            let Some(space) = space_rows::get_in_workspace(r, ws, space_id)? else {
-                return Ok(DisclosureDecision::Draft {
-                    reason: "space_missing",
-                });
-            };
-            let latest_is_private = crate::outbound_v2::gate::is_space_private_audience(
-                r,
-                ws,
-                connection_id,
-                &space,
-                now_ms,
-            )?;
-            if snap.is_private && !latest_is_private {
-                return Ok(DisclosureDecision::Draft {
-                    reason: "toctou_audience_drift",
-                });
-            }
-            let Ok((account, _)) = bindings::connection_account(r, ws, connection_id) else {
-                return Ok(DisclosureDecision::Draft {
-                    reason: "audience_unavailable",
-                });
-            };
-            let Ok(owner) = crate::compose::owner_user(r, ws, connection_id) else {
-                return Ok(DisclosureDecision::Draft {
-                    reason: "audience_unavailable",
-                });
-            };
-            let latest_audience =
-                match crate::disclosure::space_audience(r, &space, &account, &owner, now_ms) {
-                    Ok(a) => a,
-                    Err(_) => {
-                        return Ok(DisclosureDecision::Draft {
-                            reason: "audience_unavailable",
-                        });
-                    }
-                };
-            if latest_audience != snap.audience {
-                return Ok(DisclosureDecision::Draft {
-                    reason: "toctou_audience_drift",
-                });
-            }
             let rows = conversation_scopes::list_foreground_knowledge(
                 r,
                 ws,
                 scope_hash,
                 expected_generation,
             )?;
-            let hashes_match = rows.len() == snap.entry_hashes.len()
-                && rows
-                    .iter()
-                    .zip(snap.entry_hashes.iter())
-                    .all(|(entry, expected)| entry.entry_hash == *expected);
-            if !hashes_match {
+            verify_audience_and_hashes(
+                r,
+                ws,
+                connection_id,
+                space_id,
+                snap,
+                &rows,
+                scope.knowledge_truncated,
+                now_ms,
+            )
+        },
+    )
+    .await
+}
+
+/// Runs fail-closed effective task knowledge disclosure verification before emitting a background
+/// `ScopeTaskKind::Item` terminal report.
+///
+/// Intentionally permits `scope.generation > task.generation` so background items that outlive
+/// `/new` or `/clear` are still checked against their originating effective knowledge bundle and
+/// reported back to their trigger thread, while drafting fail-closed when the scope is no longer
+/// `Open` or when the bundle is truncated (even in private spaces).
+#[allow(clippy::too_many_arguments)]
+pub async fn check_effective_task_disclosure(
+    ch: &Channels,
+    ws: &str,
+    connection_id: &str,
+    space_id: &str,
+    scope_hash: &str,
+    task_id: &str,
+    candidate_text: &str,
+    audience_said: Option<String>,
+    now_ms: i64,
+) -> DisclosureDecision {
+    let prep = ch.store().read(|r| -> steve_store::Result<SnapshotPrep> {
+        let Some(task) = conversation_scopes::get_task(r, ws, task_id)? else {
+            return Ok(SnapshotPrep::Stale);
+        };
+        if task.scope_hash != scope_hash
+            || task.status != ScopeTaskStatus::Running
+            || task.result_delivered_at.is_some()
+        {
+            return Ok(SnapshotPrep::Stale);
+        }
+        let Some(scope) = conversation_scopes::get(r, ws, scope_hash)? else {
+            return Ok(SnapshotPrep::Stale);
+        };
+        if scope.effective_state() != ScopeState::Open {
+            return Ok(SnapshotPrep::Draft("scope_not_open"));
+        }
+        let bundle = conversation_scopes::list_effective_task_knowledge(r, ws, task_id)?;
+        build_prepared_snapshot(
+            r,
+            ws,
+            connection_id,
+            space_id,
+            &bundle.records,
+            bundle.truncated,
+            now_ms,
+        )
+    });
+    run_disclosure_check(
+        ch,
+        ws,
+        scope_hash,
+        "scope_task_terminal",
+        SCOPE_DISCLOSURE_CHECK_TIMEOUT,
+        candidate_text,
+        audience_said,
+        prep,
+        |r, snap| {
+            let Some(task) = conversation_scopes::get_task(r, ws, task_id)? else {
+                return Ok(DisclosureDecision::AbortStaleGeneration);
+            };
+            if task.scope_hash != scope_hash
+                || task.status != ScopeTaskStatus::Running
+                || task.result_delivered_at.is_some()
+            {
+                return Ok(DisclosureDecision::AbortStaleGeneration);
+            }
+            let Some(scope) = conversation_scopes::get(r, ws, scope_hash)? else {
+                return Ok(DisclosureDecision::AbortStaleGeneration);
+            };
+            if scope.effective_state() != ScopeState::Open {
                 return Ok(DisclosureDecision::Draft {
-                    reason: "toctou_drift",
+                    reason: "scope_not_open",
                 });
             }
-            Ok(DisclosureDecision::Allow)
-        });
-
-    match verified {
-        Ok(DisclosureDecision::Allow) => {
-            record_disclosure_verdict("scope_final", "pass");
-            DisclosureDecision::Allow
-        }
-        Ok(DisclosureDecision::Draft { reason }) => {
-            record_disclosure_verdict("scope_final", reason);
-            DisclosureDecision::Draft { reason }
-        }
-        Ok(DisclosureDecision::AbortStaleGeneration) => {
-            record_disclosure_verdict("scope_final", "stale_generation");
-            DisclosureDecision::AbortStaleGeneration
-        }
-        Err(err) => {
-            tracing::warn!(ws, scope_hash, "disclosure post-check read failed: {err}");
-            record_disclosure_verdict("scope_final", "store_error");
-            DisclosureDecision::Draft {
-                reason: "store_error",
-            }
-        }
-    }
+            let bundle = conversation_scopes::list_effective_task_knowledge(r, ws, task_id)?;
+            verify_audience_and_hashes(
+                r,
+                ws,
+                connection_id,
+                space_id,
+                snap,
+                &bundle.records,
+                bundle.truncated,
+                now_ms,
+            )
+        },
+    )
+    .await
 }

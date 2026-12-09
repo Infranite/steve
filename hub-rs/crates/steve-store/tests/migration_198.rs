@@ -5547,3 +5547,413 @@ fn r2_scope_session_cas_claim_tighten_and_keyset_guards() {
         })
         .expect("verify r2 binding, atomic tighten, and guarded record_turn_send");
 }
+
+#[test]
+fn pr4a_bounded_turn_send_task_cap_workspace_busy_and_cas_helpers() {
+    let (_dir, path, store) = setup_store_with_seed();
+    {
+        let conn = open_fk_conn(&path);
+        conn.execute_batch(
+            "INSERT INTO items(id, workspace_id, no, kind, title, phase, created, updated) VALUES
+                ('it_pr4a_3', 'default', 3, 'task', 'Item 3', 'active', 1, 1),
+                ('it_pr4a_other', 'ws_2', 1, 'task', 'Other Item', 'active', 1, 1);",
+        )
+        .expect("seed extra items");
+    }
+    let (it1, it2, it3, it_other) = ("it_1", "it_2", "it_pr4a_3", "it_pr4a_other");
+    let other_ws_id = "ws_2";
+    let other_owner = "u_other_pr4a";
+
+    let sref = ConversationScopeRef::im_topic("default", "spc_1", "omt_pr4a");
+    let sref_other = ConversationScopeRef::im_topic(other_ws_id, "spc_o", "omt_pr4a_o");
+    let sref_closed = ConversationScopeRef::im_topic("default", "spc_1", "omt_pr4a_closed");
+    let sref_expired = ConversationScopeRef::im_topic("default", "spc_1", "omt_pr4a_expired");
+    let wk = steve_types::format_workspace_key("nod_1", "/repos/app").unwrap();
+
+    store
+        .write(|w| {
+            let scope = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref,
+                    title: Some("PR4a"),
+                    connection_id: Some("conn_1"),
+                    owner_user_id: "u_owner",
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 100,
+                },
+            )?
+            .scope;
+            let scope_other = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref_other,
+                    title: Some("Other"),
+                    connection_id: Some("conn_2"),
+                    owner_user_id: other_owner,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 100,
+                },
+            )?
+            .scope;
+            let scope_closed = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref_closed,
+                    title: Some("Closed"),
+                    connection_id: Some("conn_1"),
+                    owner_user_id: "u_owner",
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 100,
+                },
+            )?
+            .scope;
+            let scope_expired = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref_expired,
+                    title: Some("Expired"),
+                    connection_id: Some("conn_1"),
+                    owner_user_id: "u_owner",
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 100,
+                },
+            )?
+            .scope;
+            assert!(conversation_scopes::set_state(
+                w,
+                "default",
+                &scope_closed.scope_hash,
+                ScopeState::Closed,
+                101,
+            )?);
+            assert!(conversation_scopes::set_state(
+                w,
+                "default",
+                &scope_expired.scope_hash,
+                ScopeState::Expired,
+                101,
+            )?);
+
+            let turn = conversation_scopes::enqueue_turn(
+                w,
+                "default",
+                &NewScopeTurn {
+                    scope_hash: &scope.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: "cm_t1",
+                    trigger_external_id: Some("om_t1"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: 110,
+                },
+            )?;
+            assert_eq!(
+                conversation_scopes::try_record_turn_send(
+                    w,
+                    "default",
+                    &turn.id,
+                    0,
+                    false,
+                    false,
+                    6,
+                    5,
+                    Some(111)
+                )?,
+                conversation_scopes::RecordTurnSendOutcome::NotRunning
+            );
+            assert!(conversation_scopes::transition_turn_status(
+                w,
+                "default",
+                &turn.id,
+                TurnStatus::Queued,
+                0,
+                TurnStatus::Running,
+                None,
+                None,
+            )?);
+            for i in 1..=5 {
+                assert_eq!(
+                    conversation_scopes::try_record_turn_send(
+                        w,
+                        "default",
+                        &turn.id,
+                        0,
+                        true,
+                        false,
+                        6,
+                        5,
+                        Some(110 + i),
+                    )?,
+                    conversation_scopes::RecordTurnSendOutcome::Recorded
+                );
+            }
+            assert_eq!(
+                conversation_scopes::try_record_turn_send(
+                    w,
+                    "default",
+                    &turn.id,
+                    0,
+                    true,
+                    false,
+                    6,
+                    5,
+                    Some(120)
+                )?,
+                conversation_scopes::RecordTurnSendOutcome::MilestoneLimitReached
+            );
+            assert_eq!(
+                conversation_scopes::try_record_turn_send(
+                    w,
+                    "default",
+                    &turn.id,
+                    1,
+                    false,
+                    false,
+                    6,
+                    5,
+                    Some(121)
+                )?,
+                conversation_scopes::RecordTurnSendOutcome::StaleGeneration
+            );
+            assert_eq!(
+                conversation_scopes::try_record_turn_send(
+                    w,
+                    "default",
+                    &turn.id,
+                    0,
+                    false,
+                    false,
+                    6,
+                    5,
+                    Some(122)
+                )?,
+                conversation_scopes::RecordTurnSendOutcome::Recorded
+            );
+            assert_eq!(
+                conversation_scopes::try_record_turn_send(
+                    w,
+                    "default",
+                    &turn.id,
+                    0,
+                    false,
+                    false,
+                    6,
+                    5,
+                    Some(123)
+                )?,
+                conversation_scopes::RecordTurnSendOutcome::MessageLimitReached
+            );
+            assert_eq!(
+                conversation_scopes::try_record_turn_send(
+                    w,
+                    "default",
+                    &turn.id,
+                    0,
+                    false,
+                    true,
+                    7,
+                    5,
+                    Some(124)
+                )?,
+                conversation_scopes::RecordTurnSendOutcome::Recorded
+            );
+            assert_eq!(
+                conversation_scopes::try_record_turn_send(
+                    w,
+                    "default",
+                    &turn.id,
+                    0,
+                    false,
+                    true,
+                    10,
+                    5,
+                    Some(125)
+                )?,
+                conversation_scopes::RecordTurnSendOutcome::AlreadyFinal
+            );
+
+            let t1 = match conversation_scopes::create_task_bounded(
+                w,
+                "default",
+                &NewScopeTask {
+                    scope_hash: &scope.scope_hash,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Item,
+                    item_id: Some(it1),
+                    session_id: None,
+                    ref_code: "aabbccddeef1",
+                    origin: ScopeTaskOrigin::Explicit,
+                    title: "Task 1",
+                    workspace_key: Some(&wk),
+                    trigger_message_id: "cm_t1",
+                    trigger_external_id: None,
+                    now_ms: 200,
+                },
+                2,
+            )? {
+                conversation_scopes::CreateTaskOutcome::Created(t) => t,
+                other => panic!("expected Created t1, got {other:?}"),
+            };
+            assert_eq!(
+                conversation_scopes::create_task_bounded(
+                    w,
+                    "default",
+                    &NewScopeTask {
+                        scope_hash: &scope.scope_hash,
+                        generation: 0,
+                        task_kind: ScopeTaskKind::Item,
+                        item_id: Some(it2),
+                        session_id: None,
+                        ref_code: "aabbccddeef2",
+                        origin: ScopeTaskOrigin::Explicit,
+                        title: "Same WS busy",
+                        workspace_key: Some(&wk),
+                        trigger_message_id: "cm_t2",
+                        trigger_external_id: None,
+                        now_ms: 201,
+                    },
+                    2,
+                )?,
+                conversation_scopes::CreateTaskOutcome::WorkspaceBusy {
+                    conflicting_ref: Some("aabbccddeef1".into()),
+                }
+            );
+            assert_eq!(
+                conversation_scopes::create_task_bounded(
+                    w,
+                    other_ws_id,
+                    &NewScopeTask {
+                        scope_hash: &scope_other.scope_hash,
+                        generation: 0,
+                        task_kind: ScopeTaskKind::Item,
+                        item_id: Some(it_other),
+                        session_id: None,
+                        ref_code: "aabbccddeef9",
+                        origin: ScopeTaskOrigin::Explicit,
+                        title: "Cross WS busy",
+                        workspace_key: Some(&wk),
+                        trigger_message_id: "cm_to",
+                        trigger_external_id: None,
+                        now_ms: 202,
+                    },
+                    2,
+                )?,
+                conversation_scopes::CreateTaskOutcome::WorkspaceBusy {
+                    conflicting_ref: None,
+                }
+            );
+            let t2 = match conversation_scopes::create_task_bounded(
+                w,
+                "default",
+                &NewScopeTask {
+                    scope_hash: &scope.scope_hash,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Item,
+                    item_id: Some(it2),
+                    session_id: None,
+                    ref_code: "aabbccddeef2",
+                    origin: ScopeTaskOrigin::Explicit,
+                    title: "Task 2",
+                    workspace_key: None,
+                    trigger_message_id: "cm_t2",
+                    trigger_external_id: None,
+                    now_ms: 203,
+                },
+                2,
+            )? {
+                conversation_scopes::CreateTaskOutcome::Created(t) => t,
+                other => panic!("expected Created t2, got {other:?}"),
+            };
+            assert_eq!(
+                conversation_scopes::create_task_bounded(
+                    w,
+                    "default",
+                    &NewScopeTask {
+                        scope_hash: &scope.scope_hash,
+                        generation: 0,
+                        task_kind: ScopeTaskKind::Item,
+                        item_id: Some(it3),
+                        session_id: None,
+                        ref_code: "aabbccddeef3",
+                        origin: ScopeTaskOrigin::Explicit,
+                        title: "Cap exceeded",
+                        workspace_key: None,
+                        trigger_message_id: "cm_t3",
+                        trigger_external_id: None,
+                        now_ms: 204,
+                    },
+                    2,
+                )?,
+                conversation_scopes::CreateTaskOutcome::CapExceeded
+            );
+            for closed_hash in [&scope_closed.scope_hash, &scope_expired.scope_hash] {
+                assert_eq!(
+                    conversation_scopes::create_task_bounded(
+                        w,
+                        "default",
+                        &NewScopeTask {
+                            scope_hash: closed_hash,
+                            generation: 0,
+                            task_kind: ScopeTaskKind::Item,
+                            item_id: Some(it3),
+                            session_id: None,
+                            ref_code: "aabbccddeef4",
+                            origin: ScopeTaskOrigin::Explicit,
+                            title: "Closed reject",
+                            workspace_key: None,
+                            trigger_message_id: "cm_t4",
+                            trigger_external_id: None,
+                            now_ms: 205,
+                        },
+                        2,
+                    )?,
+                    conversation_scopes::CreateTaskOutcome::ScopeNotOpen
+                );
+            }
+            assert!(conversation_scopes::transition_task_status(
+                w,
+                "default",
+                &t1.id,
+                ScopeTaskStatus::Running,
+                ScopeTaskStatus::Completed,
+                Some(300),
+                300,
+            )?);
+            assert!(!conversation_scopes::transition_task_status(
+                w,
+                "default",
+                &t1.id,
+                ScopeTaskStatus::Running,
+                ScopeTaskStatus::Failed,
+                Some(301),
+                301,
+            )?);
+            let recent = conversation_scopes::list_recent_tasks_by_scope(
+                w,
+                "default",
+                &scope.scope_hash,
+                10,
+            )?;
+            assert_eq!(recent.len(), 2);
+            assert_eq!(recent[0].id, t2.id);
+            assert_eq!(recent[1].id, t1.id);
+            assert!(
+                conversation_scopes::list_recent_tasks_by_scope(
+                    w,
+                    other_ws_id,
+                    &scope.scope_hash,
+                    10,
+                )?
+                .is_empty()
+            );
+            Ok::<_, StoreError>(())
+        })
+        .expect("verify pr4a bounded helpers");
+}

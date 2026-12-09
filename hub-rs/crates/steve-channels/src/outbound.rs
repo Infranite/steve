@@ -4739,7 +4739,11 @@ impl Outbox {
             // Items bound to a `channel.v2` task-channel binding (`LiveTurn` or `ThreadAppend`)
             // have their single terminal delivery owned by `channels.proactive_outbox` /
             // `thread_append`; never emit a duplicate completion notification or stray draft here.
-            if steve_store::channel_task_bindings::get(r, &item.workspace_id, &item.id)?.is_some() {
+            if steve_store::conversation_scopes::get_task_by_item(r, &item.workspace_id, &item.id)?
+                .is_some()
+                || steve_store::channel_task_bindings::get(r, &item.workspace_id, &item.id)?
+                    .is_some()
+            {
                 return Ok(None);
             }
             let Some(msg) = source_message(r, &item.workspace_id, &item.id)? else {
@@ -5325,6 +5329,23 @@ impl ReturnToSource {
     }
 }
 
+fn is_scope_task_bound(ch: &Channels, ws: &str, item_id: &str) -> bool {
+    match ch
+        .store()
+        .read(|r| steve_store::conversation_scopes::get_task_by_item(r, ws, item_id))
+    {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(err) => {
+            tracing::warn!(
+                item = item_id,
+                "failed to inspect conversation_scope_tasks before react_item_ended: {err}"
+            );
+            true
+        }
+    }
+}
+
 fn is_thread_append_bound(ch: &Channels, ws: &str, item_id: &str) -> bool {
     match ch
         .store()
@@ -5361,7 +5382,9 @@ impl ItemHooks for ReturnToSource {
             if let Err(e) = outbox.on_item_finished(&ch, &item).await {
                 tracing::warn!(item = %item.id, "back to the chat failed: {e}");
             }
-            if is_thread_append_bound(&ch, &item.workspace_id, &item.id) {
+            if is_scope_task_bound(&ch, &item.workspace_id, &item.id)
+                || is_thread_append_bound(&ch, &item.workspace_id, &item.id)
+            {
                 return;
             }
             // the item ended: the message it came from is answered
@@ -5376,7 +5399,9 @@ impl ItemHooks for ReturnToSource {
         };
         let item = item.clone();
         tokio::spawn(async move {
-            if is_thread_append_bound(&ch, &item.workspace_id, &item.id) {
+            if is_scope_task_bound(&ch, &item.workspace_id, &item.id)
+                || is_thread_append_bound(&ch, &item.workspace_id, &item.id)
+            {
                 return;
             }
             ch.react_item_ended(&item.workspace_id, &item.id, false)

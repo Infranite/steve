@@ -1138,6 +1138,20 @@ mod tests {
         ) -> Result<(), steve_flow::ScopeSessionError> {
             self.0.end_scope_session(ws, session_id).await
         }
+        async fn spawn_scope_item_task(
+            &self,
+            req: steve_flow::SpawnScopeItemTask,
+        ) -> Result<steve_flow::ScopeTaskCreated, steve_types::ScopeTaskError> {
+            self.0.spawn_scope_item_task(req).await
+        }
+        async fn drop_item(
+            &self,
+            ws: &str,
+            item_id: &str,
+            actor: &str,
+        ) -> Result<(), steve_types::ScopeTaskError> {
+            self.0.drop_item(ws, item_id, actor).await
+        }
     }
 
     #[tokio::test]
@@ -1716,6 +1730,20 @@ mod tests {
             session_id: &str,
         ) -> Result<(), steve_flow::ScopeSessionError> {
             self.inner.end_scope_session(ws, session_id).await
+        }
+        async fn spawn_scope_item_task(
+            &self,
+            req: steve_flow::SpawnScopeItemTask,
+        ) -> Result<steve_flow::ScopeTaskCreated, steve_types::ScopeTaskError> {
+            self.inner.spawn_scope_item_task(req).await
+        }
+        async fn drop_item(
+            &self,
+            ws: &str,
+            item_id: &str,
+            actor: &str,
+        ) -> Result<(), steve_types::ScopeTaskError> {
+            self.inner.drop_item(ws, item_id, actor).await
         }
     }
 

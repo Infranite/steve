@@ -27,18 +27,86 @@ use crate::inbound::Inbound;
 use crate::spaces::Mode;
 use crate::{ChannelResult, Channels};
 
-/// Explicit session-reset control commands accepted inside persistent IM scopes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Subcommands parsed for explicit `/task` directives inside persistent IM scopes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskSubcommand {
+    List,
+    Run { prompt: String },
+    Inspect { ref_code: String },
+    Stop { ref_code: String },
+    Invalid { usage: &'static str },
+}
+
+/// Concise syntax reminder returned when a `/task` directive has unexpected arguments.
+pub const TASK_COMMAND_USAGE: &str =
+    "用法：/task [list] | /task run <任务说明> | /task <12位编号> | /task stop <12位编号>";
+
+/// Explicit control commands accepted inside persistent IM scopes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScopeControlCommand {
     New,
     Clear,
+    Task(TaskSubcommand),
 }
 
 impl ScopeControlCommand {
-    pub const fn as_str(self) -> &'static str {
+    pub const fn as_str(&self) -> &'static str {
         match self {
             Self::New => "/new",
             Self::Clear => "/clear",
+            Self::Task(_) => "/task",
+        }
+    }
+}
+
+fn is_task_ref_code(token: &str) -> bool {
+    token.len() == 12 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_task_subcommand(rest: &str) -> TaskSubcommand {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return TaskSubcommand::List;
+    }
+    let (head, tail) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+    if head.eq_ignore_ascii_case("list") {
+        if tail.is_empty() {
+            TaskSubcommand::List
+        } else {
+            TaskSubcommand::Invalid {
+                usage: TASK_COMMAND_USAGE,
+            }
+        }
+    } else if head.eq_ignore_ascii_case("run") {
+        if tail.is_empty() {
+            TaskSubcommand::Invalid {
+                usage: TASK_COMMAND_USAGE,
+            }
+        } else {
+            TaskSubcommand::Run {
+                prompt: tail.to_string(),
+            }
+        }
+    } else if head.eq_ignore_ascii_case("stop") {
+        if is_task_ref_code(tail) {
+            TaskSubcommand::Stop {
+                ref_code: tail.to_ascii_lowercase(),
+            }
+        } else {
+            TaskSubcommand::Invalid {
+                usage: TASK_COMMAND_USAGE,
+            }
+        }
+    } else if tail.is_empty() && is_task_ref_code(head) {
+        TaskSubcommand::Inspect {
+            ref_code: head.to_ascii_lowercase(),
+        }
+    } else {
+        TaskSubcommand::Invalid {
+            usage: TASK_COMMAND_USAGE,
         }
     }
 }
@@ -135,13 +203,23 @@ pub fn resolve_im_scope_ref(
     None
 }
 
-/// Parses an exact standalone `/new` or `/clear` directive (ASCII case-insensitive).
+/// Parses an exact standalone `/new`, `/clear`, or `/task` directive (ASCII case-insensitive).
 pub fn parse_control_command(text: &str) -> Option<ScopeControlCommand> {
     let trimmed = text.trim();
     if trimmed.eq_ignore_ascii_case("/new") {
         Some(ScopeControlCommand::New)
     } else if trimmed.eq_ignore_ascii_case("/clear") {
         Some(ScopeControlCommand::Clear)
+    } else if trimmed.eq_ignore_ascii_case("/task") {
+        Some(ScopeControlCommand::Task(TaskSubcommand::List))
+    } else if trimmed.len() > 5
+        && trimmed.is_char_boundary(5)
+        && trimmed[..5].eq_ignore_ascii_case("/task")
+        && trimmed[5..].starts_with(char::is_whitespace)
+    {
+        Some(ScopeControlCommand::Task(parse_task_subcommand(
+            &trimmed[5..],
+        )))
     } else {
         None
     }
@@ -595,12 +673,21 @@ pub(crate) fn inspect_inbound_for_scope(
             }
         }
 
-        // Follow-ups inside an already handed-off item thread stay with that item's pipeline.
+        // Follow-ups inside an already handed-off item thread stay with that item's pipeline,
+        // unless that item belongs to a background task owned by this conversation scope.
         if !explicit_command
             && control_cmd.is_none()
-            && crate::messages::thread_item(r, ws, &inbound.message_id, true)?.is_some()
+            && let Some(thread_item_id) =
+                crate::messages::thread_item(r, ws, &inbound.message_id, true)?
         {
-            return Ok(InboundScopeDecision::PassThrough);
+            let owned_by_scope = match resolved_existing_hash.as_deref() {
+                Some(scope_hash) => conversation_scopes::get_task_by_item(r, ws, &thread_item_id)?
+                    .is_some_and(|task| task.scope_hash == scope_hash),
+                None => false,
+            };
+            if !owned_by_scope {
+                return Ok(InboundScopeDecision::PassThrough);
+            }
         }
 
         let space_name = crate::spaces::display_title(r, &space)?;

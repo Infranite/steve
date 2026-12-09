@@ -13,6 +13,7 @@ use steve_channel_api::{
 };
 use steve_flow::{
     Core, FlowSetup, ItemRequest, LinearExecutor, ScopeSessionError, ScopeSessionRequest,
+    ScopeTaskCreated, SpawnScopeItemTask,
 };
 use steve_modules::Clock;
 use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
@@ -71,6 +72,10 @@ struct RecordingCore {
     next_pause: Mutex<Option<Arc<StartPause>>>,
     fail_next_start: Mutex<Option<String>>,
     next_id: Mutex<u64>,
+    spawned_tasks: Mutex<Vec<SpawnScopeItemTask>>,
+    dropped_items: Mutex<Vec<(String, String, String)>>,
+    next_spawn_error: Mutex<Option<steve_types::ScopeTaskError>>,
+    missing_items: Mutex<std::collections::HashSet<String>>,
 }
 
 impl RecordingCore {
@@ -106,6 +111,38 @@ impl Core for RecordingCore {
     }
     async fn digest_text(&self, _ws: &str) -> Result<String, String> {
         Ok(String::new())
+    }
+    async fn item_info(
+        &self,
+        ws: &str,
+        item_id: &str,
+    ) -> Result<Option<steve_flow::ItemSummary>, String> {
+        if self.missing_items.lock().unwrap().contains(item_id) {
+            return Ok(None);
+        }
+        let Some(store) = self.store.lock().unwrap().clone() else {
+            return Ok(None);
+        };
+        let Some(item) = store.items().get(item_id).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        if item.workspace_id != ws {
+            return Ok(None);
+        }
+        Ok(Some(steve_flow::ItemSummary {
+            id: item.id,
+            workspace_id: item.workspace_id,
+            title: item.title,
+            phase: item.phase.as_str().to_string(),
+            outcome: item.outcome,
+            bot_id: item.bot_id,
+            project_id: item.project_id,
+            branch: None,
+            source_kind: steve_types::ItemSourceKind::Chan,
+            latest_session_harness: None,
+            delivery_summary: None,
+            delivery_result: None,
+        }))
     }
     async fn start_scope_session(
         &self,
@@ -186,6 +223,133 @@ impl Core for RecordingCore {
                 .map_err(|e| ScopeSessionError::Other(e.to_string()))?;
         }
         self.ended.lock().unwrap().push(session_id.to_string());
+        Ok(())
+    }
+    async fn spawn_scope_item_task(
+        &self,
+        req: SpawnScopeItemTask,
+    ) -> Result<ScopeTaskCreated, steve_types::ScopeTaskError> {
+        if let Some(err) = self.next_spawn_error.lock().unwrap().take() {
+            return Err(err);
+        }
+        let store = self.store.lock().unwrap().clone().unwrap();
+        let mut seq = self.next_id.lock().unwrap();
+        *seq += 1;
+        let idx = *seq;
+        drop(seq);
+        let title = if req.title.trim().is_empty() {
+            req.prompt.chars().take(48).collect()
+        } else {
+            req.title.clone()
+        };
+        let item = store
+            .items()
+            .create(
+                &req.ws,
+                &steve_store::NewItem {
+                    title: title.clone(),
+                    goal: req.prompt.clone(),
+                    bot_id: req.bot.clone().unwrap_or_default(),
+                    project_id: req.project.clone(),
+                    kind: None,
+                    phase: Some(steve_types::ItemPhase::Active),
+                    source: Some((
+                        req.trigger_message_id.clone(),
+                        steve_types::ItemSourceKind::Chan,
+                    )),
+                    parent: None,
+                    tags: vec![],
+                    requested_by: Some(req.actor.clone()),
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: req.requested_by.clone(),
+                    },
+                },
+            )
+            .map_err(|e| steve_types::ScopeTaskError::Internal(e.to_string()))?
+            .ok_or_else(|| steve_types::ScopeTaskError::Internal("item not created".into()))?;
+        self.spawned_tasks.lock().unwrap().push(req.clone());
+        if req.propose {
+            return Ok(ScopeTaskCreated::Proposed {
+                item_id: item.id,
+                title,
+            });
+        }
+        let ref_code = if req.ref_code.len() == 12 {
+            req.ref_code.clone()
+        } else {
+            format!("{idx:012x}")
+        };
+        let created = store
+            .write(|w| {
+                conversation_scopes::create_task_bounded(
+                    w,
+                    &req.ws,
+                    &NewScopeTask {
+                        scope_hash: &req.scope_hash,
+                        generation: req.generation,
+                        task_kind: ScopeTaskKind::Item,
+                        item_id: Some(&item.id),
+                        session_id: None,
+                        ref_code: &ref_code,
+                        origin: req.origin,
+                        title: &title,
+                        workspace_key: None,
+                        trigger_message_id: &req.trigger_message_id,
+                        trigger_external_id: req.trigger_external_id.as_deref(),
+                        now_ms: req.now_ms,
+                    },
+                    req.max_running,
+                )
+            })
+            .map_err(|e| steve_types::ScopeTaskError::Internal(e.to_string()))?;
+        match created {
+            conversation_scopes::CreateTaskOutcome::Created(task) => {
+                Ok(ScopeTaskCreated::Started {
+                    task,
+                    item_id: item.id,
+                    title,
+                })
+            }
+            conversation_scopes::CreateTaskOutcome::CapExceeded => {
+                Err(steve_types::ScopeTaskError::CapExceeded)
+            }
+            conversation_scopes::CreateTaskOutcome::WorkspaceBusy { conflicting_ref } => {
+                Err(steve_types::ScopeTaskError::WorkspaceBusy { conflicting_ref })
+            }
+            conversation_scopes::CreateTaskOutcome::ScopeNotOpen => {
+                Err(steve_types::ScopeTaskError::ScopeNotOpen)
+            }
+            conversation_scopes::CreateTaskOutcome::StaleGeneration => {
+                Err(steve_types::ScopeTaskError::StaleGeneration)
+            }
+        }
+    }
+    async fn drop_item(
+        &self,
+        ws: &str,
+        item_id: &str,
+        actor: &str,
+    ) -> Result<(), steve_types::ScopeTaskError> {
+        self.dropped_items.lock().unwrap().push((
+            ws.to_string(),
+            item_id.to_string(),
+            actor.to_string(),
+        ));
+        let store = self.store.lock().unwrap().clone().unwrap();
+        let _ = store.write(|w| {
+            steve_store::lifecycle_write_in(
+                w,
+                item_id,
+                &steve_store::LifecycleWrite {
+                    phase: steve_types::ItemPhase::Closed,
+                    outcome: Some("dropped".into()),
+                    closed_at: Some(1_000),
+                    closed_reason: Some("INTERNAL_DROP_SECRET_REASON".into()),
+                    ..Default::default()
+                },
+            )
+        });
         Ok(())
     }
 }
@@ -4153,5 +4317,1503 @@ async fn r3_transcript_scan_cap_fails_closed_on_consecutive_assistant_deltas() {
     assert!(
         fx.driver.sent_messages().is_empty(),
         "truncated transcript past scan cap must fail closed without sending"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_pr4a_msg(
+    fx: &Fixture,
+    remote: &str,
+    space_id: &str,
+    ext_id: &str,
+    sender_acc: &str,
+    thread_key: Option<&str>,
+    reply_to: Option<&str>,
+    text: &str,
+    created: i64,
+) -> String {
+    fx.driver.seed_history_message(make_owner_created_event(
+        remote, ext_id, thread_key, text, created,
+    ));
+    seed_msg(
+        fx.env.store(),
+        space_id,
+        ext_id,
+        sender_acc,
+        thread_key,
+        None,
+        reply_to,
+        text,
+        json!([]),
+        created,
+    )
+}
+
+#[tokio::test]
+async fn pr4a_task_controls_dedup_cross_scope_isolation_and_stop() {
+    use super::resolve::TaskSubcommand;
+    assert_eq!(
+        resolve::parse_control_command("/TASK"),
+        Some(ScopeControlCommand::Task(TaskSubcommand::List))
+    );
+    assert_eq!(
+        resolve::parse_control_command("/task list"),
+        Some(ScopeControlCommand::Task(TaskSubcommand::List))
+    );
+    assert_eq!(
+        resolve::parse_control_command("/task run   check build "),
+        Some(ScopeControlCommand::Task(TaskSubcommand::Run {
+            prompt: "check build".into(),
+        }))
+    );
+    assert_eq!(
+        resolve::parse_control_command("/task AABBCCDDEEF1"),
+        Some(ScopeControlCommand::Task(TaskSubcommand::Inspect {
+            ref_code: "aabbccddeef1".into(),
+        }))
+    );
+    assert_eq!(
+        resolve::parse_control_command("/task STOP AABBCCDDEEF1"),
+        Some(ScopeControlCommand::Task(TaskSubcommand::Stop {
+            ref_code: "aabbccddeef1".into(),
+        }))
+    );
+    assert!(matches!(
+        resolve::parse_control_command("/task run   "),
+        Some(ScopeControlCommand::Task(TaskSubcommand::Invalid { .. }))
+    ));
+    assert_eq!(resolve::parse_control_command("/tasks"), None);
+
+    let fx = build_fixture().await;
+    let rt = ScopeRuntime::new();
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let sref_a = ConversationScopeRef::im_topic(WS, &space_id, "th_task_a");
+    let sref_b = ConversationScopeRef::im_topic(WS, &space_id, "th_task_b");
+    let (scope_a, scope_b) = fx
+        .env
+        .store()
+        .write(|w| {
+            let a = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref_a,
+                    title: Some("A"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now,
+                },
+            )?
+            .scope;
+            let b = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref_b,
+                    title: Some("B"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now,
+                },
+            )?
+            .scope;
+            Ok::<_, steve_store::StoreError>((a, b))
+        })
+        .unwrap();
+
+    let run_inbound =
+        |mid: String, from_owner: bool| test_inbound(&space_id, mid, &fx.owner_acc, from_owner);
+
+    // Prompt length 2,001 is rejected; exact 2,000 succeeds.
+    let long_text = format!(
+        "/task run {}",
+        "a".repeat(steve_types::MAX_TASK_PROMPT_CHARS + 1)
+    );
+    let m_long = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_t_long",
+        &fx.owner_acc,
+        Some("th_task_a"),
+        None,
+        &long_text,
+        now + 1,
+    );
+    rt.try_handle_v2_inbound_with_core(
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &fx.own_conn,
+        &run_inbound(m_long, true),
+        now + 1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fx.core.spawned_tasks.lock().unwrap().len(), 0);
+    assert!(format!("{:?}", fx.driver.sent_messages().last().unwrap().0.content).contains("2000"));
+
+    let exact_2000 = "b".repeat(steve_types::MAX_TASK_PROMPT_CHARS);
+    let ok1_text = format!("/task run {exact_2000}");
+    let m_ok1 = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_t_ok1",
+        &fx.owner_acc,
+        Some("th_task_a"),
+        None,
+        &ok1_text,
+        now + 2,
+    );
+    let r1 = rt
+        .try_handle_v2_inbound_with_core(
+            &fx.ch,
+            fx.core.clone(),
+            WS,
+            &fx.own_conn,
+            &run_inbound(m_ok1.clone(), true),
+            now + 2,
+        )
+        .await
+        .unwrap()
+        .expect("handled");
+    assert!(r1.item_id.is_some());
+    assert_eq!(fx.core.spawned_tasks.lock().unwrap().len(), 1);
+    let last_reply = format!("{:?}", fx.driver.sent_messages().last().unwrap().0.content);
+    assert!(
+        !last_reply.contains("收到，开始处理"),
+        "must not emit fixed ack template"
+    );
+
+    // Replaying the exact same `(space_id, external_id)` is deduped.
+    let r1_dup = rt
+        .try_handle_v2_inbound_with_core(
+            &fx.ch,
+            fx.core.clone(),
+            WS,
+            &fx.own_conn,
+            &run_inbound(m_ok1.clone(), true),
+            now + 3,
+        )
+        .await
+        .unwrap()
+        .expect("dedup");
+    assert_eq!(r1_dup.label, super::LABEL_SCOPE_RESET_DEDUP);
+    assert_eq!(fx.core.spawned_tasks.lock().unwrap().len(), 1);
+
+    // Distinct message runs a second task cleanly.
+    let m_ok2 = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_t_ok2",
+        &fx.owner_acc,
+        Some("th_task_a"),
+        None,
+        "/task run second background job",
+        now + 4,
+    );
+    rt.try_handle_v2_inbound_with_core(
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &fx.own_conn,
+        &run_inbound(m_ok2, true),
+        now + 4,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fx.core.spawned_tasks.lock().unwrap().len(), 2);
+
+    let tasks_a = fx
+        .env
+        .store()
+        .read(|r| conversation_scopes::list_recent_tasks_by_scope(r, WS, &scope_a.scope_hash, 10))
+        .unwrap();
+    let ref1 = tasks_a[1].ref_code.clone();
+
+    // Cross-scope inspect and stop return not-found without leaking title/status.
+    let foreign_cmd = format!("/task {ref1}");
+    let m_foreign = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_t_foreign",
+        &fx.owner_acc,
+        Some("th_task_b"),
+        None,
+        &foreign_cmd,
+        now + 5,
+    );
+    rt.try_handle_v2_inbound_with_core(
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &fx.own_conn,
+        &run_inbound(m_foreign, true),
+        now + 5,
+    )
+    .await
+    .unwrap();
+    let foreign_text = format!("{:?}", fx.driver.sent_messages().last().unwrap().0.content);
+    assert!(foreign_text.contains("未找到"), "got: {foreign_text}");
+    assert!(!foreign_text.contains("bbb"));
+    let _ = scope_b;
+
+    // Owner `/task stop <ref1>` drops item, transitions Cancelled, deactivates binding, and never leaks closed_reason.
+    let stop_cmd = format!("/task stop {ref1}");
+    let m_stop = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_t_stop",
+        &fx.owner_acc,
+        Some("th_task_a"),
+        None,
+        &stop_cmd,
+        now + 6,
+    );
+    rt.try_handle_v2_inbound_with_core(
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &fx.own_conn,
+        &run_inbound(m_stop, true),
+        now + 6,
+    )
+    .await
+    .unwrap();
+    let stop_text = format!("{:?}", fx.driver.sent_messages().last().unwrap().0.content);
+    assert!(stop_text.contains(&ref1));
+    assert!(!stop_text.contains("INTERNAL_DROP_SECRET_REASON"));
+    assert_eq!(fx.core.dropped_items.lock().unwrap().len(), 1);
+    let stopped_row = fx
+        .env
+        .store()
+        .read(|r| conversation_scopes::get_task(r, WS, &tasks_a[1].id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stopped_row.status,
+        conversation_scopes::ScopeTaskStatus::Cancelled
+    );
+    let binding = fx
+        .env
+        .store()
+        .read(|r| {
+            steve_store::channel_task_bindings::get(r, WS, tasks_a[1].item_id.as_deref().unwrap())
+        })
+        .unwrap()
+        .unwrap();
+    assert!(!binding.active);
+}
+
+#[tokio::test]
+async fn pr4a_background_item_terminal_reporting_yield_guards_g6_and_recovery() {
+    let fx = build_fixture().await;
+    let rt = ScopeRuntime::new();
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let sref = ConversationScopeRef::im_topic(WS, &space_id, "th_term");
+    let scope = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref,
+                    title: Some("Term"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+    let sess = fx
+        .env
+        .store()
+        .sessions()
+        .create(&NewSession {
+            workspace_id: WS.into(),
+            item_id: None,
+            cycle: 1,
+            bot_id: None,
+            harness: "claude".into(),
+            model: None,
+            reasoning_effort: Default::default(),
+            cwd: String::new(),
+            title: "fg".into(),
+            token: "tok_fg_term".into(),
+        })
+        .unwrap();
+    fx.env
+        .store()
+        .write(|w| {
+            conversation_scopes::set_active_session(w, WS, &scope.scope_hash, Some(&sess.id), now)
+        })
+        .unwrap();
+
+    let trig_mid = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_trig_1",
+        &fx.owner_acc,
+        Some("th_term"),
+        None,
+        "/a /task run build report",
+        now + 1,
+    );
+    let created = fx
+        .core
+        .spawn_scope_item_task(SpawnScopeItemTask {
+            ws: WS.into(),
+            scope_hash: scope.scope_hash.clone(),
+            generation: 0,
+            ref_code: "100000000001".into(),
+            origin: ScopeTaskOrigin::Explicit,
+            title: "Build report".into(),
+            prompt: "build report".into(),
+            bot: None,
+            project: None,
+            trigger_message_id: trig_mid.clone(),
+            trigger_external_id: Some("om_trig_1".into()),
+            source_label: "Term".into(),
+            actor: OWNER_USER.into(),
+            requester: Some(OWNER_USER.into()),
+            requested_by: steve_types::RequestedBy::Member {
+                id: OWNER_USER.into(),
+            },
+            propose: false,
+            max_running: 4,
+            refs: vec![],
+            now_ms: now + 2,
+        })
+        .await
+        .unwrap();
+    let (task1, item1_id) = match created {
+        ScopeTaskCreated::Started { task, item_id, .. } => (task, item_id),
+        other => panic!("expected Started, got {other:?}"),
+    };
+
+    // Bind in `LiveTurn` mode as well to confirm both proactive_outbox & thread_append & on_item_finished yield.
+    fx.env
+        .store()
+        .write(|w| {
+            steve_store::channel_task_bindings::bind(
+                w,
+                &steve_store::channel_task_bindings::BindTaskChannel {
+                    task_id: &item1_id,
+                    workspace_id: WS,
+                    connection_id: &fx.own_conn,
+                    space_id: &space_id,
+                    thread_key: Some("th_term"),
+                    root_message_id: Some(&trig_mid),
+                    status_message_id: None,
+                    reporting_mode: steve_store::channel_task_bindings::TaskReportingMode::LiveTurn,
+                    requester_principal_id: Some("u_owner"),
+                    requester_name: Some("Owner"),
+                    now_ms: now + 2,
+                },
+            )
+        })
+        .unwrap();
+
+    // G6: owner follow-up replying to a message tied to this scope's task item stays inside scope_runtime.
+    let follow_mid = seed_msg(
+        fx.env.store(),
+        &space_id,
+        "om_follow_g6",
+        &fx.owner_acc,
+        Some("th_term"),
+        None,
+        Some(&trig_mid),
+        "what about the latency chart?",
+        json!([]),
+        now + 3,
+    );
+    let follow_inbound = test_inbound(&space_id, follow_mid, &fx.owner_acc, true);
+    let decision =
+        resolve::inspect_inbound_for_scope(&fx.ch, WS, &fx.own_conn, &follow_inbound, now + 3)
+            .unwrap();
+    assert!(
+        matches!(decision, resolve::InboundScopeDecision::Turn(_)),
+        "expected scope turn instead of PassThrough, got {decision:?}"
+    );
+
+    fx.env
+        .store()
+        .write(|w| {
+            steve_store::lifecycle_write_in(
+                w,
+                &item1_id,
+                &steve_store::LifecycleWrite {
+                    phase: steve_types::ItemPhase::Closed,
+                    outcome: Some("completed".into()),
+                    closed_at: Some(now + 4),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let item1 = fx.env.store().items().get(&item1_id).unwrap().unwrap();
+
+    // Yield guards: none of the other delivery paths may send for a scope-owned task.
+    let outbox = crate::outbound::Outbox::new(crate::outbound::OutLink::new());
+    assert!(
+        outbox
+            .on_item_finished(&fx.ch, &item1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fx.ch
+            .thread_appends()
+            .handle_item_event(
+                fx.env.store(),
+                fx.ch.drivers(),
+                WS,
+                &item1_id,
+                crate::thread_append::ThreadAppendPolicy::default(),
+                now + 4,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !crate::proactive_outbox::handle_bot_item_event(
+            fx.env.store(),
+            fx.ch.drivers(),
+            fx.ch.live_turns(),
+            WS,
+            &item1_id,
+            steve_store::channel_proactive_outbox::ProactiveOutboxPolicy::default(),
+            now + 4,
+        )
+        .await
+        .unwrap()
+    );
+    assert!(fx.driver.sent_messages().is_empty());
+
+    // Scope runtime delivers once with ref_code, quotes trigger external id, and reinjects same-gen summary.
+    fx.check.push(CheckAction::Immediate(Verdict::Pass));
+    rt.handle_item_event(
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &item1_id.clone().into(),
+        now + 5,
+    )
+    .await
+    .unwrap();
+    let sent = fx.driver.sent_messages();
+    assert_eq!(sent.len(), 1);
+    assert!(format!("{:?}", sent[0].0.content).contains(&task1.ref_code));
+    assert!(format!("{:?}", sent[0].0.target).contains("om_trig_1"));
+    assert_eq!(fx.core.sent.lock().unwrap().len(), 1);
+    assert!(fx.core.sent.lock().unwrap()[0].2.contains(&task1.ref_code));
+
+    // Replaying event emits nothing more.
+    rt.handle_item_event(&fx.ch, fx.core.clone(), WS, &item1_id.into(), now + 6)
+        .await
+        .unwrap();
+    assert_eq!(fx.driver.sent_messages().len(), 1);
+
+    // Cancelled item deactivates silently with zero outbound and zero closed_reason leak.
+    let cancel_created = fx
+        .core
+        .spawn_scope_item_task(SpawnScopeItemTask {
+            ws: WS.into(),
+            scope_hash: scope.scope_hash.clone(),
+            generation: 0,
+            ref_code: "100000000002".into(),
+            origin: ScopeTaskOrigin::Explicit,
+            title: "Cancel me".into(),
+            prompt: "cancel me".into(),
+            bot: None,
+            project: None,
+            trigger_message_id: trig_mid.clone(),
+            trigger_external_id: Some("om_trig_1".into()),
+            source_label: "Term".into(),
+            actor: OWNER_USER.into(),
+            requester: Some(OWNER_USER.into()),
+            requested_by: steve_types::RequestedBy::Member {
+                id: OWNER_USER.into(),
+            },
+            propose: false,
+            max_running: 4,
+            refs: vec![],
+            now_ms: now + 7,
+        })
+        .await
+        .unwrap();
+    let (cancel_task, cancel_item_id) = match cancel_created {
+        ScopeTaskCreated::Started { task, item_id, .. } => (task, item_id),
+        _ => unreachable!(),
+    };
+    fx.env
+        .store()
+        .write(|w| {
+            steve_store::lifecycle_write_in(
+                w,
+                &cancel_item_id,
+                &steve_store::LifecycleWrite {
+                    phase: steve_types::ItemPhase::Closed,
+                    outcome: Some("dropped".into()),
+                    closed_at: Some(now + 8),
+                    closed_reason: Some("SECRET_CANCEL_NOTE".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    rt.handle_item_event(&fx.ch, fx.core.clone(), WS, &cancel_item_id.into(), now + 8)
+        .await
+        .unwrap();
+    assert_eq!(fx.driver.sent_messages().len(), 1);
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_task(r, WS, &cancel_task.id))
+            .unwrap()
+            .unwrap()
+            .status,
+        conversation_scopes::ScopeTaskStatus::Cancelled
+    );
+
+    // Cross-generation completion (after `/new`) reports to thread but does NOT reinject into gen-1 session.
+    let cross_created = fx
+        .core
+        .spawn_scope_item_task(SpawnScopeItemTask {
+            ws: WS.into(),
+            scope_hash: scope.scope_hash.clone(),
+            generation: 0,
+            ref_code: "100000000003".into(),
+            origin: ScopeTaskOrigin::Explicit,
+            title: "Survives reset".into(),
+            prompt: "survives reset".into(),
+            bot: None,
+            project: None,
+            trigger_message_id: trig_mid.clone(),
+            trigger_external_id: Some("om_trig_1".into()),
+            source_label: "Term".into(),
+            actor: OWNER_USER.into(),
+            requester: Some(OWNER_USER.into()),
+            requested_by: steve_types::RequestedBy::Member {
+                id: OWNER_USER.into(),
+            },
+            propose: false,
+            max_running: 4,
+            refs: vec![],
+            now_ms: now + 9,
+        })
+        .await
+        .unwrap();
+    let (_cross_task, cross_item_id) = match cross_created {
+        ScopeTaskCreated::Started { task, item_id, .. } => (task, item_id),
+        _ => unreachable!(),
+    };
+    let mh = mutation_hash(&scope.scope_hash, "control:cross:new").unwrap();
+    let _ = control::execute_reset(
+        &rt,
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &scope.scope_hash,
+        &mh,
+        ScopeControlCommand::New,
+        now + 10,
+    )
+    .await
+    .unwrap();
+    let sess_g1 = fx
+        .env
+        .store()
+        .sessions()
+        .create(&NewSession {
+            workspace_id: WS.into(),
+            item_id: None,
+            cycle: 2,
+            bot_id: None,
+            harness: "claude".into(),
+            model: None,
+            reasoning_effort: Default::default(),
+            cwd: String::new(),
+            title: "fg1".into(),
+            token: "tok_fg_term_1".into(),
+        })
+        .unwrap();
+    fx.env
+        .store()
+        .write(|w| {
+            conversation_scopes::set_active_session_if_generation(
+                w,
+                WS,
+                &scope.scope_hash,
+                1,
+                Some(&sess_g1.id),
+                now + 11,
+            )
+        })
+        .unwrap();
+    fx.env
+        .store()
+        .write(|w| {
+            steve_store::lifecycle_write_in(
+                w,
+                &cross_item_id,
+                &steve_store::LifecycleWrite {
+                    phase: steve_types::ItemPhase::Closed,
+                    outcome: Some("completed".into()),
+                    closed_at: Some(now + 11),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    // Spawn a background item and delete its row so `reconcile_running_tasks` marks it Orphaned alongside settling cross_item_id.
+    let orphan_created = fx
+        .core
+        .spawn_scope_item_task(SpawnScopeItemTask {
+            ws: WS.into(),
+            scope_hash: scope.scope_hash.clone(),
+            generation: 1,
+            ref_code: "deadbeef0001".into(),
+            origin: ScopeTaskOrigin::Explicit,
+            title: "Missing item".into(),
+            prompt: "will be removed".into(),
+            bot: None,
+            project: None,
+            trigger_message_id: trig_mid.clone(),
+            trigger_external_id: None,
+            source_label: "Term".into(),
+            actor: OWNER_USER.into(),
+            requester: Some(OWNER_USER.into()),
+            requested_by: steve_types::RequestedBy::Member {
+                id: OWNER_USER.into(),
+            },
+            propose: false,
+            max_running: 4,
+            refs: vec![],
+            now_ms: now + 11,
+        })
+        .await
+        .unwrap();
+    let (orphan_task, orphan_item_id) = match orphan_created {
+        ScopeTaskCreated::Started { task, item_id, .. } => (task, item_id),
+        _ => unreachable!(),
+    };
+    // Simulate a task whose backing item is no longer visible via `Core::item_info` so
+    // `reconcile_running_tasks` marks it `Orphaned` and deactivates its channel binding.
+    fx.env
+        .store()
+        .write(|w| {
+            steve_store::channel_task_bindings::bind(
+                w,
+                &steve_store::channel_task_bindings::BindTaskChannel {
+                    task_id: &orphan_item_id,
+                    workspace_id: WS,
+                    connection_id: &fx.own_conn,
+                    space_id: &space_id,
+                    thread_key: Some("th_term"),
+                    root_message_id: Some(&trig_mid),
+                    status_message_id: None,
+                    reporting_mode:
+                        steve_store::channel_task_bindings::TaskReportingMode::ThreadAppend,
+                    requester_principal_id: Some("u_owner"),
+                    requester_name: Some("Owner"),
+                    now_ms: now + 11,
+                },
+            )
+        })
+        .unwrap();
+    fx.core
+        .missing_items
+        .lock()
+        .unwrap()
+        .insert(orphan_item_id.clone());
+    fx.check.push(CheckAction::Immediate(Verdict::Pass));
+    let rec = recovery::reconcile_running_tasks(&rt, &fx.ch, fx.core.clone(), now + 12)
+        .await
+        .unwrap();
+    assert_eq!(rec.settled, 1);
+    assert_eq!(rec.orphaned, 1);
+    assert_eq!(fx.driver.sent_messages().len(), 2);
+    assert_eq!(
+        fx.core.sent.lock().unwrap().len(),
+        1,
+        "cross-generation completion must not reinject into gen-1 foreground session"
+    );
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_task(r, WS, &orphan_task.id))
+            .unwrap()
+            .unwrap()
+            .status,
+        conversation_scopes::ScopeTaskStatus::Orphaned
+    );
+}
+
+#[tokio::test]
+async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_mentions() {
+    use super::send::{ScopeSendKind, ScopeSendOutcome, ScopeSendRequest};
+
+    let fx = build_fixture().await;
+    let rt = Arc::new(ScopeRuntime::new());
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let sref = ConversationScopeRef::im_topic(WS, &space_id, "th_send");
+    let scope = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref,
+                    title: Some("Send"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+    let sess = fx
+        .env
+        .store()
+        .sessions()
+        .create(&NewSession {
+            workspace_id: WS.into(),
+            item_id: None,
+            cycle: 1,
+            bot_id: None,
+            harness: "claude".into(),
+            model: None,
+            reasoning_effort: Default::default(),
+            cwd: String::new(),
+            title: "send-sess".into(),
+            token: "tok_send_pr4a".into(),
+        })
+        .unwrap();
+    let m1 = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_s_1",
+        &fx.owner_acc,
+        Some("th_send"),
+        None,
+        "/a start",
+        now + 1,
+    );
+    let m2 = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_s_2",
+        &fx.owner_acc,
+        Some("th_send"),
+        None,
+        "queued follow up",
+        now + 2,
+    );
+    let (t1, t2) = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::set_active_session(w, WS, &scope.scope_hash, Some(&sess.id), now)?;
+            let t1 = conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &scope.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: &m1,
+                    trigger_external_id: Some("om_s_1"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 1,
+                },
+            )?;
+            let t2 = conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &scope.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: &m2,
+                    trigger_external_id: Some("om_s_2"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 2,
+                },
+            )?;
+            conversation_scopes::transition_turn_status(
+                w,
+                WS,
+                &t1.id,
+                TurnStatus::Queued,
+                0,
+                TurnStatus::Running,
+                None,
+                None,
+            )?;
+            Ok::<_, steve_store::StoreError>((t1, t2))
+        })
+        .unwrap();
+
+    // 1. In-flight disclosure coalesces a concurrent milestone immediately.
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    fx.check.push(CheckAction::Paused {
+        entered: entered.clone(),
+        release: release.clone(),
+        verdict: Verdict::Pass,
+    });
+    let rt_c = rt.clone();
+    let ch_c = fx.ch.clone();
+    let sh_c = scope.scope_hash.clone();
+    let inflight = tokio::spawn(async move {
+        rt_c.scope_send(
+            &ch_c,
+            WS,
+            &sh_c,
+            0,
+            ScopeSendRequest {
+                text: "step 1".into(),
+                kind: ScopeSendKind::Milestone,
+                is_final: false,
+                mention_requester: false,
+            },
+            now + 10,
+        )
+        .await
+    });
+    entered.cancelled().await;
+    let coalesced = rt
+        .scope_send(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: "step 1b".into(),
+                kind: ScopeSendKind::Milestone,
+                is_final: false,
+                mention_requester: false,
+            },
+            now + 11,
+        )
+        .await
+        .unwrap();
+    assert_eq!(coalesced, ScopeSendOutcome::Coalesced);
+    release.cancel();
+    assert!(matches!(
+        inflight.await.unwrap().unwrap(),
+        ScopeSendOutcome::Sent { seq: 1, .. }
+    ));
+
+    // 2. SHA-256 dedup and 15 s milestone cooldown.
+    let dup = rt
+        .scope_send(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: "step 1".into(),
+                kind: ScopeSendKind::Milestone,
+                is_final: false,
+                mention_requester: false,
+            },
+            now + 12,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup, ScopeSendOutcome::Deduped);
+    let cooled = rt
+        .scope_send(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: "step 2".into(),
+                kind: ScopeSendKind::Milestone,
+                is_final: false,
+                mention_requester: false,
+            },
+            now + 5_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(cooled, ScopeSendOutcome::CooldownActive { .. }));
+
+    // 3. 300 s identical-error notice cooldown.
+    fx.check.push(CheckAction::Immediate(Verdict::Pass));
+    assert!(matches!(
+        rt.scope_send(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: "upstream timeout".into(),
+                kind: ScopeSendKind::Notice,
+                is_final: false,
+                mention_requester: false,
+            },
+            now + 10_000,
+        )
+        .await
+        .unwrap(),
+        ScopeSendOutcome::Sent { seq: 2, .. }
+    ));
+    assert!(matches!(
+        rt.scope_send(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: "upstream timeout".into(),
+                kind: ScopeSendKind::Notice,
+                is_final: false,
+                mention_requester: false,
+            },
+            now + 100_000,
+        )
+        .await
+        .unwrap(),
+        ScopeSendOutcome::CooldownActive { .. }
+    ));
+
+    // 4. Exhaust cumulative 45 s mid-turn budget -> non-final returns DeferredBudget, while dual
+    //    concurrent `is_final = true` runs full 15 s check and sends strictly once.
+    rt.add_turn_disclosure_elapsed_ms(&t1.id, steve_types::TURN_DISCLOSURE_TOTAL_BUDGET_MS as i64);
+    assert_eq!(
+        rt.scope_send(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: "deferred step".into(),
+                kind: ScopeSendKind::Milestone,
+                is_final: false,
+                mention_requester: false,
+            },
+            now + 400_000,
+        )
+        .await
+        .unwrap(),
+        ScopeSendOutcome::DeferredBudget
+    );
+
+    // Chunking > 4,000 chars with `(1/N)` badge & AI mark during concurrent dual `is_final = true`.
+    // Push only one Pass verdict to confirm the losing concurrent caller returns AlreadyFinal before checking disclosure.
+    let long_final = "paragraph ".repeat(520);
+    fx.check.push(CheckAction::Immediate(Verdict::Pass));
+    let (r_a, r_b) = tokio::join!(
+        rt.scope_send(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: long_final.clone(),
+                kind: ScopeSendKind::Reply,
+                is_final: true,
+                mention_requester: true,
+            },
+            now + 401_000,
+        ),
+        rt.scope_send(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: long_final,
+                kind: ScopeSendKind::Reply,
+                is_final: true,
+                mention_requester: true,
+            },
+            now + 401_000,
+        ),
+    );
+    let outcomes = [r_a.unwrap(), r_b.unwrap()];
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| matches!(o, ScopeSendOutcome::Sent { is_final: true, chunks, .. } if *chunks >= 2))
+            .count(),
+        1,
+        "got {outcomes:?}"
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| matches!(o, ScopeSendOutcome::AlreadyFinal))
+            .count(),
+        1,
+        "got {outcomes:?}"
+    );
+    let sent_before_idle = fx.driver.sent_messages().len();
+    let first_chunk_text = format!("{:?}", fx.driver.sent_messages()[2].0.content);
+    assert!(first_chunk_text.contains("(1/"), "got: {first_chunk_text}");
+    assert!(first_chunk_text.contains("🤖"), "got: {first_chunk_text}");
+
+    // 5. G7(a): session idle with Empty transcript transitions t1 -> Delivered without resending and dispatches t2.
+    set_session_status(fx.env.store(), &sess.id, "idle");
+    rt.handle_session_event(
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &sess.id.into(),
+        None,
+        now + 402_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fx.driver.sent_messages().len(), sent_before_idle);
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t1.id))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Delivered
+    );
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t2.id))
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Running
+    );
+
+    // 6. Turn 1 foreground knowledge blocks Turn 2 milestone (draft persisted), and `is_final = true`
+    //    blocked by disclosure locks `final_sent = 1`.
+    disclosure::record_foreground_knowledge_entry(
+        fx.env.store(),
+        WS,
+        &scope.scope_hash,
+        0,
+        &sample_knowledge("k_turn1", "CONFIDENTIAL_PAYROLL"),
+        now + 403_000,
+    )
+    .unwrap();
+    fx.check.push(CheckAction::Immediate(Verdict::Leak));
+    let blocked_mid = rt
+        .scope_send(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: "CONFIDENTIAL_PAYROLL leak".into(),
+                kind: ScopeSendKind::Milestone,
+                is_final: false,
+                mention_requester: false,
+            },
+            now + 404_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        blocked_mid,
+        ScopeSendOutcome::BlockedByDisclosure { reason: "leak", .. }
+    ));
+    assert_eq!(
+        fx.check
+            .seen_knowledge
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        !fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t2.id))
+            .unwrap()
+            .unwrap()
+            .final_sent
+    );
+    fx.check.push(CheckAction::Immediate(Verdict::Leak));
+    let blocked_final = rt
+        .scope_send(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: "CONFIDENTIAL_PAYROLL final".into(),
+                kind: ScopeSendKind::Reply,
+                is_final: true,
+                mention_requester: false,
+            },
+            now + 405_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        blocked_final,
+        ScopeSendOutcome::BlockedByDisclosure { reason: "leak", .. }
+    ));
+    assert!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_turn(r, WS, &t2.id))
+            .unwrap()
+            .unwrap()
+            .final_sent,
+        "drafted is_final = true must lock final_sent = 1"
+    );
+
+    // 7. `knowledge_truncated = 1` in a private DM space still fails closed.
+    let dm_remote = RemoteSpaceId::new(crate::fake::v2::DEFAULT_SELF_SPACE);
+    let dm_space_id = match inbound_v2::handle_envelope(
+        &fx.ch,
+        WS,
+        &fx.bound,
+        env_of(
+            "sync_dm_priv_trunc",
+            now + 500,
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: dm_remote.clone(),
+                change: SpaceChangeKind::MetadataChanged,
+                metadata: Some(SpaceMetadata {
+                    space_id: dm_remote,
+                    kind: V2SpaceKind::Direct,
+                    name: "Self DM".into(),
+                    topic: None,
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    member_count: Some(1),
+                    human_member_count: Some(1),
+                    bot_member_count: None,
+                    external_boundary: ExternalBoundary::InternalOnly,
+                    shared_space_key: None,
+                    archived: false,
+                    native_url: None,
+                }),
+            }),
+        ),
+    )
+    .await
+    .unwrap()
+    {
+        InboundV2Outcome::SpaceSynced { space_id } => space_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let bot_acc = fx
+        .env
+        .store()
+        .write(|w| {
+            let p = steve_store::Contacts::new(w)
+                .insert(WS, &steve_store::NewParty::new("contact", "HelperBot", ME))?;
+            steve_store::Accounts(w).insert(
+                WS,
+                &NewAccount {
+                    system_id: ext_ws::SYSTEM.into(),
+                    family: ext_ws::SYSTEM.into(),
+                    party_id: p.id,
+                    kind: "bot".into(),
+                    handle: "bot_helper_1".into(),
+                    handle_display: "bot_helper_1".into(),
+                    display_name: "HelperBot".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )
+        })
+        .unwrap();
+    let bot_msg = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_SELF_SPACE,
+        &dm_space_id,
+        "om_bot_1",
+        &bot_acc.id,
+        None,
+        None,
+        "bot msg",
+        now + 501,
+    );
+    let (mention_bot, is_human_bot) = fx
+        .env
+        .store()
+        .read(|r| super::tasks::resolve_message_requester(r, WS, &bot_msg))
+        .unwrap();
+    assert!(mention_bot.is_none());
+    assert!(!is_human_bot);
+
+    let dm_ref = ConversationScopeRef::im_dm(WS, &dm_space_id);
+    let dm_scope = fx
+        .env
+        .store()
+        .write(|w| {
+            let sc = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &dm_ref,
+                    title: Some("DM"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now + 502,
+                },
+            )?
+            .scope;
+            let t = conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &sc.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: &bot_msg,
+                    trigger_external_id: Some("om_bot_1"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 503,
+                },
+            )?;
+            conversation_scopes::transition_turn_status(
+                w,
+                WS,
+                &t.id,
+                TurnStatus::Queued,
+                0,
+                TurnStatus::Running,
+                None,
+                None,
+            )?;
+            Ok::<_, steve_store::StoreError>(sc)
+        })
+        .unwrap();
+    // Non-human mention is stripped cleanly even when `mention_requester = true`.
+    let before_bot_send = fx.driver.sent_messages().len();
+    assert!(matches!(
+        rt.scope_send(
+            &fx.ch,
+            WS,
+            &dm_scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: "clean private note".into(),
+                kind: ScopeSendKind::Reply,
+                is_final: false,
+                mention_requester: true,
+            },
+            now + 504,
+        )
+        .await
+        .unwrap(),
+        ScopeSendOutcome::Sent { seq: 1, .. }
+    ));
+    let bot_send_blocks = &fx.driver.sent_messages()[before_bot_send].0.content.blocks;
+    assert!(!format!("{bot_send_blocks:?}").contains("Mention("));
+
+    // Overflow foreground knowledge -> private DM `scope_send` fails closed with `knowledge_truncated`.
+    for i in 0..=MAX_KNOWLEDGE_RECORDS_PER_GENERATION {
+        let _ = disclosure::record_foreground_knowledge_entry(
+            fx.env.store(),
+            WS,
+            &dm_scope.scope_hash,
+            0,
+            &sample_knowledge(&format!("k_dm_{i}"), "fact"),
+            now + 600 + i as i64,
+        )
+        .unwrap();
+    }
+    let trunc = rt
+        .scope_send(
+            &fx.ch,
+            WS,
+            &dm_scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: "after truncation".into(),
+                kind: ScopeSendKind::Reply,
+                is_final: true,
+                mention_requester: false,
+            },
+            now + 10_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        trunc,
+        ScopeSendOutcome::BlockedByDisclosure {
+            reason: "knowledge_truncated",
+            ..
+        }
+    ));
+
+    // 8. 5-milestone and 6-message hard caps enforced end-to-end through `scope_send`.
+    let cap_space = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now + 20_000).await;
+    let cap_ref = ConversationScopeRef::im_topic(WS, &cap_space, "th_caps");
+    let cap_msg = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &cap_space,
+        "om_cap_1",
+        &fx.owner_acc,
+        Some("th_caps"),
+        None,
+        "/a caps",
+        now + 20_001,
+    );
+    let cap_scope = fx
+        .env
+        .store()
+        .write(|w| {
+            let sc = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &cap_ref,
+                    title: Some("Caps"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now + 20_000,
+                },
+            )?
+            .scope;
+            let t = conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &sc.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: &cap_msg,
+                    trigger_external_id: Some("om_cap_1"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 20_001,
+                },
+            )?;
+            conversation_scopes::transition_turn_status(
+                w,
+                WS,
+                &t.id,
+                TurnStatus::Queued,
+                0,
+                TurnStatus::Running,
+                None,
+                None,
+            )?;
+            Ok::<_, steve_store::StoreError>(sc)
+        })
+        .unwrap();
+    for i in 1..=5_i64 {
+        fx.check.push(CheckAction::Immediate(Verdict::Pass));
+        assert!(matches!(
+            rt.scope_send(
+                &fx.ch,
+                WS,
+                &cap_scope.scope_hash,
+                0,
+                ScopeSendRequest {
+                    text: format!("milestone #{i}"),
+                    kind: ScopeSendKind::Milestone,
+                    is_final: false,
+                    mention_requester: false,
+                },
+                now + 20_000 + i * 20_000,
+            )
+            .await
+            .unwrap(),
+            ScopeSendOutcome::Sent { seq, .. } if seq == i
+        ));
+    }
+    assert_eq!(
+        rt.scope_send(
+            &fx.ch,
+            WS,
+            &cap_scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: "milestone #6".into(),
+                kind: ScopeSendKind::Milestone,
+                is_final: false,
+                mention_requester: false,
+            },
+            now + 200_000,
+        )
+        .await
+        .unwrap(),
+        ScopeSendOutcome::MilestoneLimitReached { limit: 5 }
+    );
+    fx.check.push(CheckAction::Immediate(Verdict::Pass));
+    assert!(matches!(
+        rt.scope_send(
+            &fx.ch,
+            WS,
+            &cap_scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: "reply #6".into(),
+                kind: ScopeSendKind::Reply,
+                is_final: false,
+                mention_requester: false,
+            },
+            now + 220_000,
+        )
+        .await
+        .unwrap(),
+        ScopeSendOutcome::Sent { seq: 6, .. }
+    ));
+    assert_eq!(
+        rt.scope_send(
+            &fx.ch,
+            WS,
+            &cap_scope.scope_hash,
+            0,
+            ScopeSendRequest {
+                text: "reply #7".into(),
+                kind: ScopeSendKind::Reply,
+                is_final: false,
+                mention_requester: false,
+            },
+            now + 240_000,
+        )
+        .await
+        .unwrap(),
+        ScopeSendOutcome::MessageLimitReached { limit: 6 }
     );
 }

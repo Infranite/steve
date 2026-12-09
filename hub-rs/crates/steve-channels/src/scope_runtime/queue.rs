@@ -368,7 +368,7 @@ fn scope_is_open_at_generation(
     })?)
 }
 
-fn verify_turn_still_dispatchable(
+pub(crate) fn verify_turn_still_dispatchable(
     rt: &ScopeRuntime,
     ch: &Channels,
     ws: &str,
@@ -635,6 +635,7 @@ fn cancel_claimed_turn(
     let started = rt
         .release_active_turn(ws, scope_hash, &turn.id)
         .unwrap_or(turn.created_at);
+    rt.clear_turn_send_state(&turn.id);
     if changed {
         record_turn_terminal("cancelled", started, now_ms);
     }
@@ -664,6 +665,7 @@ fn fail_claimed_turn(
     let started = rt
         .release_active_turn(ws, scope_hash, &turn.id)
         .unwrap_or(turn.created_at);
+    rt.clear_turn_send_state(&turn.id);
     if changed {
         record_turn_terminal("failed", started, now_ms);
     }
@@ -737,7 +739,7 @@ pub(crate) async fn handle_inbound_turn(
     })
 }
 
-fn map_v2_space_kind(kind: &str) -> V2SpaceKind {
+pub(crate) fn map_v2_space_kind(kind: &str) -> V2SpaceKind {
     if kind == "dm" {
         V2SpaceKind::Direct
     } else {
@@ -745,7 +747,7 @@ fn map_v2_space_kind(kind: &str) -> V2SpaceKind {
     }
 }
 
-fn build_scope_target(
+pub(crate) fn build_scope_target(
     space: &crate::spaces::SpaceRow,
     scope: &ConversationScope,
     trigger_external_id: Option<&str>,
@@ -868,6 +870,7 @@ fn finalize_as_draft(
     let started = rt
         .release_active_turn(ws, &scope.scope_hash, &turn.id)
         .unwrap_or(turn.created_at);
+    rt.clear_turn_send_state(&turn.id);
     if !changed {
         return Ok(TurnCompletionOutcome::AbortedStaleGeneration);
     }
@@ -1138,6 +1141,7 @@ async fn complete_running_turn_with_reply_guarded(
                     let started = rt
                         .release_active_turn(ws, scope_hash, turn_id)
                         .unwrap_or(turn.created_at);
+                    rt.clear_turn_send_state(turn_id);
                     if !changed {
                         tracing::warn!(
                             ws,
@@ -1560,7 +1564,62 @@ pub(crate) async fn on_session_event(
             if rt.is_turn_dispatching(ws, &scope.scope_hash, &turn.id) {
                 return Ok(());
             }
-            match extract_latest_assistant_text(rt, ch, ws, &scope, &turn, session_id)? {
+            let Some(fresh_turn) = ch
+                .store()
+                .read(|r| conversation_scopes::get_turn(r, ws, &turn.id))?
+            else {
+                return Ok(());
+            };
+            if fresh_turn.status != TurnStatus::Running || fresh_turn.generation != scope.generation
+            {
+                return Ok(());
+            }
+            if fresh_turn.final_sent {
+                // The turn already emitted (or drafted) its monotonic final response via
+                // `steve_scope_send(is_final = true)`; advance the transcript cursor without
+                // re-sending or misclassifying an empty tail transcript as failed.
+                let _ = extract_latest_assistant_text(rt, ch, ws, &scope, &fresh_turn, session_id);
+                let final_draft_msg_id =
+                    operation_message_id(ws, &format!("scope_turn:{}:draft", fresh_turn.id));
+                let was_drafted = ch.store().read(|r| {
+                    Ok::<_, StoreError>(
+                        steve_store::channel_message_repo::outbound::approval(
+                            r,
+                            ws,
+                            &final_draft_msg_id,
+                        )?
+                        .is_some(),
+                    )
+                })?;
+                let (next_status, outcome_label) = if was_drafted {
+                    (TurnStatus::Drafted, "drafted_disclosure")
+                } else {
+                    (TurnStatus::Delivered, "delivered")
+                };
+                let changed = ch.store().write(|w| {
+                    conversation_scopes::transition_turn_status(
+                        w,
+                        ws,
+                        &fresh_turn.id,
+                        TurnStatus::Running,
+                        fresh_turn.generation,
+                        next_status,
+                        None,
+                        Some(now_ms),
+                    )
+                })?;
+                let started = rt
+                    .release_active_turn(ws, &scope.scope_hash, &fresh_turn.id)
+                    .unwrap_or(fresh_turn.created_at);
+                rt.clear_turn_send_state(&fresh_turn.id);
+                if changed {
+                    record_turn_terminal(outcome_label, started, now_ms);
+                }
+                drop(settling_guard);
+                let _ = dispatch_next_turn(rt, ch, core, ws, &scope.scope_hash, now_ms).await?;
+                return Ok(());
+            }
+            match extract_latest_assistant_text(rt, ch, ws, &scope, &fresh_turn, session_id)? {
                 TranscriptExtraction::Reply(reply) => {
                     let _ = complete_running_turn_with_reply_guarded(
                         rt,

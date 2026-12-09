@@ -225,6 +225,59 @@ pub trait Core: Send + Sync {
     ) -> Result<(), ScopeSessionError>;
     /// Ends an item-less conversation scope session (idempotent when already ended).
     async fn end_scope_session(&self, ws: &str, session_id: &str) -> Result<(), ScopeSessionError>;
+    /// Atomically creates a background scope work item (and its `conversation_scope_tasks` row
+    /// when `req.propose == false`) before dispatching the runtime prompt (#1275).
+    async fn spawn_scope_item_task(
+        &self,
+        req: SpawnScopeItemTask,
+    ) -> Result<ScopeTaskCreated, steve_types::ScopeTaskError>;
+    /// Verifies `item_id` resides in `ws` and drops it via `ItemAction::Drop` (#1275).
+    async fn drop_item(
+        &self,
+        ws: &str,
+        item_id: &str,
+        actor: &str,
+    ) -> Result<(), steve_types::ScopeTaskError>;
+}
+
+/// Request to spawn a background work item anchored to a persistent conversation scope (#1275).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnScopeItemTask {
+    pub ws: String,
+    pub scope_hash: String,
+    pub generation: i64,
+    pub ref_code: String,
+    pub origin: steve_store::conversation_scopes::ScopeTaskOrigin,
+    pub title: String,
+    pub prompt: String,
+    pub bot: Option<String>,
+    pub project: Option<String>,
+    pub trigger_message_id: String,
+    pub trigger_external_id: Option<String>,
+    pub source_label: String,
+    pub actor: String,
+    pub requester: Option<String>,
+    pub requested_by: steve_types::RequestedBy,
+    /// When `true`, open a proposed item for owner confirmation without reserving a running
+    /// `conversation_scope_tasks` slot or locking `workspace_key`.
+    pub propose: bool,
+    pub max_running: usize,
+    pub refs: Vec<steve_types::ThreadRef>,
+    pub now_ms: i64,
+}
+
+/// Outcome returned by [`Core::spawn_scope_item_task`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum ScopeTaskCreated {
+    /// Background item and its running `conversation_scope_tasks` row were committed and started.
+    Started {
+        task: steve_store::conversation_scopes::ScopeTask,
+        item_id: String,
+        title: String,
+    },
+    /// Proposal item opened for owner approval without reserving a running slot or `workspace_key`.
+    Proposed { item_id: String, title: String },
 }
 
 /// Snapshot of an existing Steve item for flow inspection (review/rework coordination).

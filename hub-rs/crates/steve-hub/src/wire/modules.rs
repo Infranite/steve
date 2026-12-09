@@ -423,6 +423,67 @@ impl steve_flow::Core for FlowCore {
         .await
         .map_err(|e| steve_flow::ScopeSessionError::Other(e.to_string()))?
     }
+    async fn spawn_scope_item_task(
+        &self,
+        req: steve_flow::SpawnScopeItemTask,
+    ) -> Result<steve_flow::ScopeTaskCreated, steve_types::ScopeTaskError> {
+        let c = self.core.clone();
+        tokio::task::spawn_blocking(move || {
+            c.spawn_scope_item_task(steve_core::ScopeItemTaskSpawn {
+                ws: req.ws,
+                scope_hash: req.scope_hash,
+                generation: req.generation,
+                ref_code: req.ref_code,
+                origin: req.origin,
+                title: req.title,
+                prompt: req.prompt,
+                bot: req.bot,
+                project: req.project,
+                trigger_message_id: req.trigger_message_id,
+                trigger_external_id: req.trigger_external_id,
+                source_label: req.source_label,
+                actor: req.actor,
+                requester: req.requester,
+                requested_by: req.requested_by,
+                propose: req.propose,
+                max_running: req.max_running,
+                refs: req.refs,
+                now_ms: req.now_ms,
+            })
+            .map(|out| match out {
+                steve_core::ScopeItemTaskOutcome::Started {
+                    task,
+                    item_id,
+                    title,
+                } => steve_flow::ScopeTaskCreated::Started {
+                    task,
+                    item_id,
+                    title,
+                },
+                steve_core::ScopeItemTaskOutcome::Proposed { item_id, title } => {
+                    steve_flow::ScopeTaskCreated::Proposed { item_id, title }
+                }
+            })
+        })
+        .await
+        .map_err(|e| steve_types::ScopeTaskError::Internal(e.to_string()))?
+    }
+    async fn drop_item(
+        &self,
+        ws: &str,
+        item_id: &str,
+        actor: &str,
+    ) -> Result<(), steve_types::ScopeTaskError> {
+        let (c, ws, id, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            item_id.to_string(),
+            actor.to_string(),
+        );
+        tokio::task::spawn_blocking(move || c.drop_scope_item(&ws, &id, &actor))
+            .await
+            .map_err(|e| steve_types::ScopeTaskError::Internal(e.to_string()))?
+    }
 }
 
 fn map_scope_session_error(err: steve_core::CoreError) -> steve_flow::ScopeSessionError {

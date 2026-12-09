@@ -254,3 +254,216 @@ fn start_scope_session_uses_steve_via_and_cleans_up_on_refusal_or_prompt_error()
         Err(CoreError::Status(404, _))
     ));
 }
+
+#[test]
+fn spawn_scope_item_task_workspace_busy_rollback_propose_prompt_limit_and_drop_isolation() {
+    let k = Kit::new();
+    let store = k.db().store().clone();
+    let main = k.db().main_bot().unwrap();
+    if !k.db().bot_in_workspace(&main.id, WS).unwrap() {
+        store
+            .write(|w| steve_store::bot_dispatch::join_bot_to_workspace(w, WS, &main.id, &[]))
+            .unwrap();
+    }
+    let project = store
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "SharedRepo".into(),
+                description: "No worktree".into(),
+                device_id: "hub".into(),
+                path: "/tmp/shared-repo".into(),
+                kind: "git".into(),
+                worktree: false,
+                default_bot: Some(main.id.clone()),
+                release: None,
+                remote_url: None,
+                default_branch: None,
+                build_artifact_paths: vec![],
+                review_skill_id: None,
+                pre_merge_checks: vec![],
+            },
+        )
+        .unwrap();
+
+    let sref = ConversationScopeRef::web_topic(WS, "spc_spawn");
+    let scope = store
+        .write(|w| {
+            steve_store::conversation_scopes::open_or_get(
+                w,
+                &steve_store::conversation_scopes::OpenScope {
+                    scope_ref: &sref,
+                    title: Some("Spawn test"),
+                    connection_id: None,
+                    owner_user_id: "me",
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 1_000,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+
+    let too_long = "x".repeat(steve_types::MAX_TASK_PROMPT_CHARS + 1);
+    let err = k
+        .core
+        .spawn_scope_item_task(crate::ScopeItemTaskSpawn {
+            ws: WS.into(),
+            scope_hash: scope.scope_hash.clone(),
+            generation: 0,
+            ref_code: "111111111111".into(),
+            origin: steve_store::conversation_scopes::ScopeTaskOrigin::Explicit,
+            title: "Too long".into(),
+            prompt: too_long,
+            bot: Some(main.id.clone()),
+            project: Some(project.id.clone()),
+            trigger_message_id: "cm_long".into(),
+            trigger_external_id: None,
+            source_label: "scope".into(),
+            actor: "me".into(),
+            requester: Some("me".into()),
+            requested_by: steve_types::RequestedBy::Member { id: "me".into() },
+            propose: false,
+            max_running: 2,
+            refs: vec![],
+            now_ms: 1_010,
+        })
+        .unwrap_err();
+    assert_eq!(err, steve_types::ScopeTaskError::PromptTooLong);
+
+    let first = k
+        .core
+        .spawn_scope_item_task(crate::ScopeItemTaskSpawn {
+            ws: WS.into(),
+            scope_hash: scope.scope_hash.clone(),
+            generation: 0,
+            ref_code: "222222222222".into(),
+            origin: steve_store::conversation_scopes::ScopeTaskOrigin::Explicit,
+            title: "First task".into(),
+            prompt: "Run first task".into(),
+            bot: Some(main.id.clone()),
+            project: Some(project.id.clone()),
+            trigger_message_id: "cm_1".into(),
+            trigger_external_id: Some("om_1".into()),
+            source_label: "scope".into(),
+            actor: "me".into(),
+            requester: Some("me".into()),
+            requested_by: steve_types::RequestedBy::Member { id: "me".into() },
+            propose: false,
+            max_running: 2,
+            refs: vec![],
+            now_ms: 1_020,
+        })
+        .unwrap();
+    let (first_task, first_item_id) = match first {
+        crate::ScopeItemTaskOutcome::Started { task, item_id, .. } => (task, item_id),
+        other => panic!("expected Started, got {other:?}"),
+    };
+    assert!(first_task.workspace_key.is_some());
+    let items_after_first = store.items().list(WS, true).unwrap().len();
+
+    let busy = k
+        .core
+        .spawn_scope_item_task(crate::ScopeItemTaskSpawn {
+            ws: WS.into(),
+            scope_hash: scope.scope_hash.clone(),
+            generation: 0,
+            ref_code: "333333333333".into(),
+            origin: steve_store::conversation_scopes::ScopeTaskOrigin::Explicit,
+            title: "Second task".into(),
+            prompt: "Run conflicting task".into(),
+            bot: Some(main.id.clone()),
+            project: Some(project.id.clone()),
+            trigger_message_id: "cm_2".into(),
+            trigger_external_id: Some("om_2".into()),
+            source_label: "scope".into(),
+            actor: "me".into(),
+            requester: Some("me".into()),
+            requested_by: steve_types::RequestedBy::Member { id: "me".into() },
+            propose: false,
+            max_running: 2,
+            refs: vec![],
+            now_ms: 1_030,
+        })
+        .unwrap_err();
+    assert_eq!(
+        busy,
+        steve_types::ScopeTaskError::WorkspaceBusy {
+            conflicting_ref: Some(first_task.ref_code.clone()),
+        }
+    );
+    assert_eq!(
+        store.items().list(WS, true).unwrap().len(),
+        items_after_first,
+        "WorkspaceBusy rollback must leave zero orphan items"
+    );
+
+    let proposed = k
+        .core
+        .spawn_scope_item_task(crate::ScopeItemTaskSpawn {
+            ws: WS.into(),
+            scope_hash: scope.scope_hash.clone(),
+            generation: 0,
+            ref_code: "444444444444".into(),
+            origin: steve_store::conversation_scopes::ScopeTaskOrigin::Explicit,
+            title: "Proposal".into(),
+            prompt: "Proposed task on busy repo".into(),
+            bot: Some(main.id),
+            project: Some(project.id),
+            trigger_message_id: "cm_3".into(),
+            trigger_external_id: Some("om_3".into()),
+            source_label: "scope".into(),
+            actor: "me".into(),
+            requester: Some("me".into()),
+            requested_by: steve_types::RequestedBy::Member { id: "me".into() },
+            propose: true,
+            max_running: 2,
+            refs: vec![],
+            now_ms: 1_040,
+        })
+        .unwrap();
+    assert!(matches!(
+        proposed,
+        crate::ScopeItemTaskOutcome::Proposed { .. }
+    ));
+    let running_tasks = store
+        .read(|r| steve_store::conversation_scopes::list_running_tasks_in_workspace(r, WS, 10))
+        .unwrap();
+    assert_eq!(
+        running_tasks.len(),
+        1,
+        "propose = true must not create a running conversation_scope_tasks row"
+    );
+
+    assert_eq!(
+        k.core.drop_scope_item("ws_foreign", &first_item_id, "me"),
+        Err(steve_types::ScopeTaskError::NotFound)
+    );
+    k.core.drop_scope_item(WS, &first_item_id, "me").unwrap();
+    let after_drop = store.items().get(&first_item_id).unwrap().unwrap();
+    assert!(
+        after_drop.is_closed() || crate::cycle::stopping(&after_drop),
+        "expected dropped item to be closing or closed, got phase={:?}",
+        after_drop.phase
+    );
+    store
+        .write(|w| {
+            steve_store::lifecycle_write_in(
+                w,
+                &first_item_id,
+                &steve_store::LifecycleWrite {
+                    phase: steve_types::ItemPhase::Closed,
+                    outcome: Some("dropped".into()),
+                    closed_at: Some(2_000),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        k.core.drop_scope_item(WS, &first_item_id, "me"),
+        Err(steve_types::ScopeTaskError::NotRunning)
+    );
+}

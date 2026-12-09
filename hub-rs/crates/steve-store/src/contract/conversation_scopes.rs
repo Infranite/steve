@@ -4,12 +4,13 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use sea_query::{Alias, Expr, ExprTrait, OnConflict, Order, Query, UpdateStatement};
+use sea_query::{Alias, Expr, ExprTrait, Func, OnConflict, Order, Query, UpdateStatement};
 use steve_types::{
     CommandBoundary, CommandToolScope, CommandToolTier, ConversationScopeRef, Level,
-    MAX_KNOWLEDGE_RECORDS_PER_GENERATION, MAX_SCOPE_MERGE_HOPS, MAX_SCOPE_MUTATION_HASHES,
-    SCOPE_REF_CODE_LEN, ScopeKind, ScopeKnowledgeRecord, ScopeSurface, ScopeValidationError,
-    WorkspaceId, validate_sha256_hex, validate_workspace_key, validated_scope_part,
+    MAX_BACKGROUND_TASKS_CEILING, MAX_KNOWLEDGE_RECORDS_PER_GENERATION, MAX_SCOPE_MERGE_HOPS,
+    MAX_SCOPE_MUTATION_HASHES, SCOPE_REF_CODE_LEN, ScopeKind, ScopeKnowledgeRecord, ScopeSurface,
+    ScopeValidationError, WorkspaceId, validate_sha256_hex, validate_workspace_key,
+    validated_scope_part,
 };
 
 use crate::contract::Q;
@@ -618,6 +619,34 @@ pub enum RecordKnowledgeOutcome {
 pub struct EffectiveKnowledgeBundle {
     pub records: Vec<StoredScopeKnowledge>,
     pub truncated: bool,
+}
+
+/// Outcome of [`try_record_turn_send`] when recording a foreground turn outbound send under
+/// explicit per-turn message and milestone bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordTurnSendOutcome {
+    Recorded,
+    AlreadyFinal,
+    MessageLimitReached,
+    MilestoneLimitReached,
+    NotRunning,
+    StaleGeneration,
+}
+
+/// Outcome of [`create_task_bounded`] when inserting a background scope task under concurrency and
+/// workspace mutual-exclusion guarantees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum CreateTaskOutcome {
+    Created(ScopeTask),
+    CapExceeded,
+    /// Another running task holds `workspace_key`. `conflicting_ref` is populated strictly when the
+    /// conflicting task resides in the caller's workspace; cross-workspace conflicts always yield `None`.
+    WorkspaceBusy {
+        conflicting_ref: Option<String>,
+    },
+    ScopeNotOpen,
+    StaleGeneration,
 }
 
 /// Generates a random 12-character lowercase hexadecimal reference code for `conversation_scope_tasks.ref_code`.
@@ -2518,6 +2547,83 @@ pub fn record_turn_send(
     Ok(changed > 0)
 }
 
+/// Atomically records an outbound send for a running foreground turn under the Level-2 scope row
+/// lock while enforcing `sent_message_count < max_messages` and (when `is_milestone == true`)
+/// `milestone_count < max_milestones` both before and inside the SQL `UPDATE ... WHERE` clause.
+#[allow(clippy::too_many_arguments)]
+pub fn try_record_turn_send(
+    w: &mut W<'_>,
+    ws: &str,
+    id: &str,
+    expected_generation: i64,
+    is_milestone: bool,
+    is_final: bool,
+    max_messages: i64,
+    max_milestones: i64,
+    delivered_at: Option<i64>,
+) -> Result<RecordTurnSendOutcome> {
+    if expected_generation < 0 {
+        return Err(rejected("expected turn generation must be >= 0"));
+    }
+    if max_messages < 0 || max_milestones < 0 {
+        return Err(rejected("turn send limits must be >= 0"));
+    }
+    let scope_hash: Option<String> = w.one(
+        Query::select()
+            .column("scope_hash")
+            .from("conversation_scope_turns")
+            .and_where(Expr::col("id").eq(id))
+            .and_where(scope_in_ws_exists("conversation_scope_turns", ws)),
+        |row| row.get(0),
+    )?;
+    let Some(scope_hash) = scope_hash else {
+        return Ok(RecordTurnSendOutcome::NotRunning);
+    };
+    lock_scope_row(w, ws, &scope_hash)?;
+    let Some(scope) = get(w, ws, &scope_hash)? else {
+        return Ok(RecordTurnSendOutcome::StaleGeneration);
+    };
+    if scope.effective_state() != ScopeState::Open || scope.generation != expected_generation {
+        return Ok(RecordTurnSendOutcome::StaleGeneration);
+    }
+    let Some(turn) = get_turn_unchecked(w, id)? else {
+        return Ok(RecordTurnSendOutcome::NotRunning);
+    };
+    if turn.scope_hash != scope_hash || turn.status != TurnStatus::Running {
+        return Ok(RecordTurnSendOutcome::NotRunning);
+    }
+    if turn.generation != expected_generation {
+        return Ok(RecordTurnSendOutcome::StaleGeneration);
+    }
+    if turn.final_sent {
+        return Ok(RecordTurnSendOutcome::AlreadyFinal);
+    }
+    if turn.sent_message_count >= max_messages {
+        return Ok(RecordTurnSendOutcome::MessageLimitReached);
+    }
+    if is_milestone && turn.milestone_count >= max_milestones {
+        return Ok(RecordTurnSendOutcome::MilestoneLimitReached);
+    }
+    let mut q = record_turn_send_query(
+        ws,
+        id,
+        expected_generation,
+        is_milestone,
+        is_final,
+        delivered_at,
+    );
+    q.and_where(Expr::col("sent_message_count").lt(max_messages));
+    if is_milestone {
+        q.and_where(Expr::col("milestone_count").lt(max_milestones));
+    }
+    let changed = w.exec(&q)?;
+    Ok(if changed > 0 {
+        RecordTurnSendOutcome::Recorded
+    } else {
+        RecordTurnSendOutcome::NotRunning
+    })
+}
+
 /// Records the instant acknowledgment emoji chosen for a turn in `ws`.
 pub fn set_turn_reaction(
     w: &mut W<'_>,
@@ -2547,11 +2653,7 @@ fn get_task_unchecked(r: &mut impl Read, id: &str) -> Result<Option<ScopeTask>> 
     )
 }
 
-/// Inserts a background [`ScopeTask`] in `ws` under the Level-2 scope row lock, rejecting merged
-/// scopes and stale generations (`StoreError::Conflict`) and validating `item`/`research`
-/// invariants, canonical `workspace_key`, and same-workspace ownership of `item_id` and
-/// `session_id` (#1262).
-pub fn create_task(w: &mut W<'_>, ws: &str, req: &NewScopeTask<'_>) -> Result<ScopeTask> {
+fn validate_new_scope_task(req: &NewScopeTask<'_>) -> Result<()> {
     validate_sha256_hex("scope_hash", req.scope_hash).map_err(map_val_err)?;
     validated_scope_part("trigger_message_id", req.trigger_message_id).map_err(map_val_err)?;
     if req.generation < 0 {
@@ -2589,29 +2691,14 @@ pub fn create_task(w: &mut W<'_>, ws: &str, req: &NewScopeTask<'_>) -> Result<Sc
             }
         }
     }
+    Ok(())
+}
 
-    lock_scope_row(w, ws, req.scope_hash)?;
-    let scope = get(w, ws, req.scope_hash)?
-        .ok_or_else(|| StoreError::NotFound("conversation scope not found"))?;
-    if scope.effective_state() == ScopeState::Merged {
-        return Err(StoreError::Conflict(
-            "cannot create task on a merged conversation scope".into(),
-        ));
-    }
-    if req.generation != scope.generation {
-        return Err(StoreError::Conflict(format!(
-            "stale task generation {}: current scope generation is {}",
-            req.generation, scope.generation
-        )));
-    }
-    if let Some(item_id) = req.item_id {
-        ensure_entity_in_workspace(w, "items", item_id, ws, "task item not found")?;
-    }
-    if let Some(session_id) = req.session_id {
-        ensure_entity_in_workspace(w, "sessions", session_id, ws, "task session not found")?;
-    }
-    let initial_knowledge_truncated = i64::from(scope.knowledge_truncated);
-
+fn insert_scope_task_row(
+    w: &mut W<'_>,
+    req: &NewScopeTask<'_>,
+    initial_knowledge_truncated: i64,
+) -> Result<String> {
     let id = crate::uid("csk");
     w.exec(
         Query::insert()
@@ -2638,8 +2725,133 @@ pub fn create_task(w: &mut W<'_>, ws: &str, req: &NewScopeTask<'_>) -> Result<Sc
                 req.now_ms.into(),
             ]),
     )?;
+    Ok(id)
+}
+
+fn has_any_running_task_with_workspace_key(r: &mut impl Read, workspace_key: &str) -> Result<bool> {
+    let hit = r.one(
+        Query::select()
+            .column("id")
+            .from("conversation_scope_tasks")
+            .and_where(Expr::col("workspace_key").is_not_null())
+            .and_where(Expr::col("workspace_key").eq(workspace_key))
+            .and_where(Expr::cust(SQL_TASK_RUNNING_PREDICATE))
+            .limit(1),
+        |_| Ok(()),
+    )?;
+    Ok(hit.is_some())
+}
+
+fn is_workspace_busy_rejection(msg: &str) -> bool {
+    msg.contains("conversation_scope_tasks_workspace_busy")
+        || msg.contains("conversation_scope_tasks.workspace_key")
+}
+
+/// Inserts a background [`ScopeTask`] in `ws` under the Level-2 scope row lock, rejecting merged
+/// scopes and stale generations (`StoreError::Conflict`) and validating `item`/`research`
+/// invariants, canonical `workspace_key`, and same-workspace ownership of `item_id` and
+/// `session_id` (#1262).
+pub fn create_task(w: &mut W<'_>, ws: &str, req: &NewScopeTask<'_>) -> Result<ScopeTask> {
+    validate_new_scope_task(req)?;
+
+    lock_scope_row(w, ws, req.scope_hash)?;
+    let scope = get(w, ws, req.scope_hash)?
+        .ok_or_else(|| StoreError::NotFound("conversation scope not found"))?;
+    if scope.effective_state() == ScopeState::Merged {
+        return Err(StoreError::Conflict(
+            "cannot create task on a merged conversation scope".into(),
+        ));
+    }
+    if req.generation != scope.generation {
+        return Err(StoreError::Conflict(format!(
+            "stale task generation {}: current scope generation is {}",
+            req.generation, scope.generation
+        )));
+    }
+    if let Some(item_id) = req.item_id {
+        ensure_entity_in_workspace(w, "items", item_id, ws, "task item not found")?;
+    }
+    if let Some(session_id) = req.session_id {
+        ensure_entity_in_workspace(w, "sessions", session_id, ws, "task session not found")?;
+    }
+    let initial_knowledge_truncated = i64::from(scope.knowledge_truncated);
+    let id = insert_scope_task_row(w, req, initial_knowledge_truncated)?;
     get_task_unchecked(w, &id)?
         .ok_or_else(|| StoreError::NotFound("scope task missing after create"))
+}
+
+/// Inserts a background [`ScopeTask`] in `ws` under the Level-2 scope row lock while enforcing
+/// `scope.effective_state() == ScopeState::Open`, `req.generation == scope.generation`, a per-scope
+/// running task cap clamped to [`MAX_BACKGROUND_TASKS_CEILING`], and `workspace_key` mutual
+/// exclusion mapped to [`CreateTaskOutcome::WorkspaceBusy`] without exposing cross-workspace
+/// `ref_code` metadata.
+pub fn create_task_bounded(
+    w: &mut W<'_>,
+    ws: &str,
+    req: &NewScopeTask<'_>,
+    max_running: usize,
+) -> Result<CreateTaskOutcome> {
+    validate_new_scope_task(req)?;
+    let effective_max = max_running.min(MAX_BACKGROUND_TASKS_CEILING);
+
+    lock_scope_row(w, ws, req.scope_hash)?;
+    let scope = get(w, ws, req.scope_hash)?
+        .ok_or_else(|| StoreError::NotFound("conversation scope not found"))?;
+    if scope.effective_state() != ScopeState::Open {
+        return Ok(CreateTaskOutcome::ScopeNotOpen);
+    }
+    if req.generation != scope.generation {
+        return Ok(CreateTaskOutcome::StaleGeneration);
+    }
+    let running_count: i64 = w
+        .one(
+            Query::select()
+                .expr(Func::count(Expr::col("id")))
+                .from("conversation_scope_tasks")
+                .and_where(Expr::col("scope_hash").eq(req.scope_hash))
+                .and_where(Expr::cust(SQL_TASK_RUNNING_PREDICATE)),
+            |row| row.get(0),
+        )?
+        .unwrap_or(0);
+    if running_count < 0 || running_count as usize >= effective_max {
+        return Ok(CreateTaskOutcome::CapExceeded);
+    }
+    if let Some(item_id) = req.item_id {
+        ensure_entity_in_workspace(w, "items", item_id, ws, "task item not found")?;
+    }
+    if let Some(session_id) = req.session_id {
+        ensure_entity_in_workspace(w, "sessions", session_id, ws, "task session not found")?;
+    }
+    if let Some(wk) = req.workspace_key
+        && let Some(existing) = get_running_task_by_workspace_key(w, ws, wk)?
+    {
+        return Ok(CreateTaskOutcome::WorkspaceBusy {
+            conflicting_ref: Some(existing.ref_code),
+        });
+    }
+    let initial_knowledge_truncated = i64::from(scope.knowledge_truncated);
+    // Run the INSERT inside a savepoint so a PostgreSQL unique violation on
+    // `conversation_scope_tasks_workspace_busy` rolls back only the statement, keeping `w` usable.
+    let inserted =
+        w.scope::<_, StoreError>(|sw| insert_scope_task_row(sw, req, initial_knowledge_truncated));
+    let id = match inserted {
+        Ok(id) => id,
+        Err(StoreError::Rejected(msg)) => {
+            if let Some(wk) = req.workspace_key
+                && (is_workspace_busy_rejection(&msg)
+                    || has_any_running_task_with_workspace_key(w, wk)?)
+            {
+                let conflicting_ref =
+                    get_running_task_by_workspace_key(w, ws, wk)?.map(|task| task.ref_code);
+                return Ok(CreateTaskOutcome::WorkspaceBusy { conflicting_ref });
+            }
+            return Err(StoreError::Rejected(msg));
+        }
+        Err(err) => return Err(err),
+    };
+    let task = get_task_unchecked(w, &id)?
+        .ok_or_else(|| StoreError::NotFound("scope task missing after create"))?;
+    Ok(CreateTaskOutcome::Created(task))
 }
 
 /// Fetches a [`ScopeTask`] in workspace `ws` by primary key `id`.
@@ -2750,6 +2962,70 @@ pub fn list_tasks_by_scope_status(
     )
 }
 
+/// Lists background tasks for `scope_hash` in `ws`, placing `running` tasks first followed by
+/// recent terminal rows ordered deterministically by `(updated_at DESC, id DESC)` (`limit == 0`
+/// returns empty; capped at [`MAX_SCOPE_LIST_LIMIT`]).
+pub fn list_recent_tasks_by_scope(
+    r: &mut impl Read,
+    ws: &str,
+    scope_hash: &str,
+    limit: u64,
+) -> Result<Vec<ScopeTask>> {
+    let Some(limit) = clamp_list_limit(limit) else {
+        return Ok(Vec::new());
+    };
+    if !scope_in_workspace(r, ws, scope_hash)? {
+        return Ok(Vec::new());
+    }
+    let running_first = Expr::case(
+        Expr::col("status").eq(ScopeTaskStatus::Running.as_str()),
+        0_i64,
+    )
+    .finally(1_i64);
+    r.all(
+        Query::select()
+            .columns(TASK_COLUMNS)
+            .from("conversation_scope_tasks")
+            .and_where(Expr::col("scope_hash").eq(scope_hash))
+            .order_by_expr(running_first.into(), Order::Asc)
+            .order_by("updated_at", Order::Desc)
+            .order_by("id", Order::Desc)
+            .limit(limit),
+        task_from_row,
+    )
+}
+
+/// Lists currently running background tasks belonging to workspace `ws` after an optional
+/// `(created_at, id)` keyset cursor (`limit == 0` returns empty; capped at [`MAX_SCOPE_LIST_LIMIT`]).
+pub fn list_running_tasks_in_workspace_after(
+    r: &mut impl Read,
+    ws: &str,
+    after: Option<(i64, &str)>,
+    limit: u64,
+) -> Result<Vec<ScopeTask>> {
+    let Some(limit) = clamp_list_limit(limit) else {
+        return Ok(Vec::new());
+    };
+    let mut q = Query::select();
+    q.columns(TASK_COLUMNS)
+        .from("conversation_scope_tasks")
+        .and_where(Expr::cust(SQL_TASK_RUNNING_PREDICATE))
+        .and_where(scope_in_ws_exists("conversation_scope_tasks", ws))
+        .order_by("created_at", Order::Asc)
+        .order_by("id", Order::Asc)
+        .limit(limit);
+    if let Some((after_ts, after_id)) = after {
+        q.and_where(
+            Expr::col("created_at")
+                .gt(after_ts)
+                .or(Expr::col("created_at")
+                    .eq(after_ts)
+                    .and(Expr::col("id").gt(after_id))),
+        );
+    }
+    r.all(&q, task_from_row)
+}
+
 /// Lists currently running background tasks belonging to workspace `ws` for the Hub startup
 /// recovery sweep (`limit == 0` returns empty; capped at [`MAX_SCOPE_LIST_LIMIT`]).
 pub fn list_running_tasks_in_workspace(
@@ -2757,20 +3033,7 @@ pub fn list_running_tasks_in_workspace(
     ws: &str,
     limit: u64,
 ) -> Result<Vec<ScopeTask>> {
-    let Some(limit) = clamp_list_limit(limit) else {
-        return Ok(Vec::new());
-    };
-    r.all(
-        Query::select()
-            .columns(TASK_COLUMNS)
-            .from("conversation_scope_tasks")
-            .and_where(Expr::cust(SQL_TASK_RUNNING_PREDICATE))
-            .and_where(scope_in_ws_exists("conversation_scope_tasks", ws))
-            .order_by("created_at", Order::Asc)
-            .order_by("id", Order::Asc)
-            .limit(limit),
-        task_from_row,
-    )
+    list_running_tasks_in_workspace_after(r, ws, None, limit)
 }
 
 /// Atomically updates a task's status, optional `result_delivered_at`, and `updated_at` within `ws`.
@@ -2807,6 +3070,66 @@ pub fn update_task_status(
     }
     if status == ScopeTaskStatus::Running
         && let Some(task) = get_task(w, ws, id)?
+        && task.task_kind == ScopeTaskKind::Research
+        && task.session_id.is_none()
+    {
+        return Err(rejected(
+            "cannot set research scope task to running without session_id",
+        ));
+    }
+    Ok(false)
+}
+
+/// Atomically compares and swaps a task's status from `expected_status` to `new_status` under the
+/// Level-2 scope row lock followed by the Level-3 task row lock within `ws`.
+pub fn transition_task_status(
+    w: &mut W<'_>,
+    ws: &str,
+    id: &str,
+    expected_status: ScopeTaskStatus,
+    new_status: ScopeTaskStatus,
+    result_delivered_at: Option<i64>,
+    now_ms: i64,
+) -> Result<bool> {
+    let scope_hash: Option<String> = w.one(
+        Query::select()
+            .column("scope_hash")
+            .from("conversation_scope_tasks")
+            .and_where(Expr::col("id").eq(id))
+            .and_where(scope_in_ws_exists("conversation_scope_tasks", ws)),
+        |row| row.get(0),
+    )?;
+    let Some(scope_hash) = scope_hash else {
+        return Ok(false);
+    };
+    lock_scope_row(w, ws, &scope_hash)?;
+    lock_task_row(w, id)?;
+    let mut q = Query::update();
+    q.table("conversation_scope_tasks")
+        .value("status", new_status.as_str())
+        .value("updated_at", now_ms)
+        .and_where(Expr::col("id").eq(id))
+        .and_where(Expr::col("scope_hash").eq(scope_hash.as_str()))
+        .and_where(Expr::col("status").eq(expected_status.as_str()))
+        .and_where(scope_in_ws_exists("conversation_scope_tasks", ws));
+    if new_status == ScopeTaskStatus::Running {
+        q.and_where(
+            Expr::col("task_kind")
+                .ne(ScopeTaskKind::Research.as_str())
+                .or(Expr::col("session_id").is_not_null()),
+        );
+    }
+    if let Some(ts) = result_delivered_at {
+        q.value("result_delivered_at", ts);
+    }
+    let changed = w.exec(&q)?;
+    if changed > 0 {
+        return Ok(true);
+    }
+    if new_status == ScopeTaskStatus::Running
+        && let Some(task) = get_task_unchecked(w, id)?
+        && task.scope_hash == scope_hash
+        && task.status == expected_status
         && task.task_kind == ScopeTaskKind::Research
         && task.session_id.is_none()
     {
