@@ -638,6 +638,7 @@ impl Core for FakeCore {
                         question_template: None,
                         source: Some(steve_store::DecisionSource::Record),
                         wait: None,
+                        card: None,
                     })
                 })
                 .map_err(|e| e.to_string())?

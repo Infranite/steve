@@ -31,6 +31,10 @@ export type { BotProposal } from "./BotProposal";
 export type { BusEvent } from "./BusEvent";
 export type { ById } from "./ById";
 export type { CalendarId } from "./CalendarId";
+export type { CardOption } from "./CardOption";
+export type { CardSource } from "./CardSource";
+export type { CardSourceKind } from "./CardSourceKind";
+export type { CardTerm } from "./CardTerm";
 export type { ChanMessageId } from "./ChanMessageId";
 export type { ChangeRequestPipelineView } from "./ChangeRequestPipelineView";
 export type { ChangeRequestStage } from "./ChangeRequestStage";
@@ -57,6 +61,7 @@ export type { CoordinatorDeferSource } from "./CoordinatorDeferSource";
 export type { CreateNodePolicyRequest } from "./CreateNodePolicyRequest";
 export type { CreateProfileLineRequest } from "./CreateProfileLineRequest";
 export type { DayWindow } from "./DayWindow";
+export type { DecisionCard } from "./DecisionCard";
 export type { DecisionId } from "./DecisionId";
 export type { DecisionPrompt } from "./DecisionPrompt";
 export type { DecisionStatus } from "./DecisionStatus";
@@ -166,6 +171,7 @@ export type { ItemWorkflowAttempt } from "./ItemWorkflowAttempt";
 export type { ItemWorkflowAttemptStatus } from "./ItemWorkflowAttemptStatus";
 export type { ItemWorkflowCall } from "./ItemWorkflowCall";
 export type { ItemWorkflowCallStatus } from "./ItemWorkflowCallStatus";
+export type { ItemWorkflowChildSession } from "./ItemWorkflowChildSession";
 export type { ItemWorkflowPauseReason } from "./ItemWorkflowPauseReason";
 export type { ItemWorkflowResponse } from "./ItemWorkflowResponse";
 export type { ItemWorkflowReviewGate } from "./ItemWorkflowReviewGate";
@@ -341,6 +347,11 @@ export type { SessionId } from "./SessionId";
 export type { SessionLiveVitals } from "./SessionLiveVitals";
 export type { SessionPermissionStatus } from "./SessionPermissionStatus";
 export type { SessionPermissionView } from "./SessionPermissionView";
+export type { SessionSubtaskMoney } from "./SessionSubtaskMoney";
+export type { SessionSubtaskOrigin } from "./SessionSubtaskOrigin";
+export type { SessionSubtaskStatus } from "./SessionSubtaskStatus";
+export type { SessionSubtaskSummary } from "./SessionSubtaskSummary";
+export type { SessionSubtaskUsage } from "./SessionSubtaskUsage";
 export type { SessionView } from "./SessionView";
 export type { SessionWaiting } from "./SessionWaiting";
 export type { SetHarnessAutoUpgrade } from "./SetHarnessAutoUpgrade";
@@ -436,3 +447,14 @@ export type {
   WorkspaceSettingKey,
   WorkspaceSettingValue,
 } from "./settings-schema";
+export {
+  CARD_TITLE_MAX_CHARS,
+  CARD_IMPACT_MAX_CHARS,
+  CARD_BODY_FOLD_CHARS,
+  CARD_BODY_FOLD_LINES,
+  CARD_BODY_PARAGRAPH_MAX_CHARS,
+  CARD_BODY_MAX_CHARS,
+  CARD_OPTION_LABEL_MAX_CHARS,
+  CARD_OPTION_EFFECT_MAX_CHARS,
+  CARD_REWRITE_MAX_ATTEMPTS,
+} from "./card-constants";

@@ -19,6 +19,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { TextField } from "@/components/affect/text-field-clean"
 import { Button } from "@/components/ui/button"
 import { SetSelect } from "@/settings-controls"
+import { StructuredCardBody, cardOptionById } from "@/thread/structured-card"
 import { Card, Section } from "@/ui"
 
 /** The Team choice that asks for no Team, even where the workspace has a default one. */
@@ -430,6 +431,9 @@ export function NoExecutorDecisionBody({ w, act, busy, head, foot }: {
   const targetNodeLabel = prompt?.target_node_name ?? (prompt?.target_node === "local" ? t("manage:dispatch.local") : prompt?.target_node)
   const proposalNodeLabel = proposal ? (proposal.node_name ?? (proposal.node === "local" ? t("manage:dispatch.local") : proposal.node)) : undefined
   const showAssignSection = !prompt?.target_node || enabledBots.some(k => !st.bots[k].main)
+  const useCardLabel = !w.prompt
+  const retryOpt = cardOptionById(w.card, "retry_dispatch")
+  const laterOpt = cardOptionById(w.card, "later")
   return <>
     {head(w.q)}
     <div className="flex flex-col gap-3 px-4 pb-3" data-no-executor-card>
@@ -437,6 +441,7 @@ export function NoExecutorDecisionBody({ w, act, busy, head, foot }: {
         {prompt?.team && <Badge>{prompt.team.name}</Badge>}
         {targetNodeLabel && <Badge data-no-executor-target-node>{t("manage:dispatch.noExecutorCard.targetNode", { node: targetNodeLabel })}</Badge>}
       </div>}
+      <StructuredCardBody card={w.card} hideBody />
       {prompt && prompt.items.length > 0 && <div className="flex flex-col gap-1">
         <div className="type-footnote font-medium text-foreground/80">{t("manage:dispatch.noExecutorCard.waitingItems")}</div>
         <ul className="flex flex-col gap-1" data-no-executor-items>
@@ -511,8 +516,8 @@ export function NoExecutorDecisionBody({ w, act, busy, head, foot }: {
       <p className="type-footnote text-muted-foreground">{t("manage:dispatch.noExecutorCard.laterHint")}</p>
     </div>
     {foot(<div className="flex flex-wrap gap-2">
-      {w.options.includes("retry_dispatch") && <Button size="sm" variant="secondary" disabled={busy} data-no-executor-retry onClick={() => void act("retry_dispatch")}>{t("manage:dispatch.noExecutorCard.retryDispatch")}</Button>}
-      <Button size="sm" variant="outline" disabled={busy} data-no-executor-later onClick={() => void act("later")}>{t("manage:dispatch.noExecutorCard.later")}</Button>
+      {w.options.includes("retry_dispatch") && <Button size="sm" variant="secondary" title={retryOpt?.effect} disabled={busy} data-no-executor-retry onClick={() => void act("retry_dispatch")}>{(useCardLabel && retryOpt?.label) || t("manage:dispatch.noExecutorCard.retryDispatch")}</Button>}
+      <Button size="sm" variant="outline" title={laterOpt?.effect} disabled={busy} data-no-executor-later onClick={() => void act("later")}>{(useCardLabel && laterOpt?.label) || t("manage:dispatch.noExecutorCard.later")}</Button>
     </div>)}
   </>
 }

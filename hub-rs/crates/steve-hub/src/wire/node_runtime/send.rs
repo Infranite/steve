@@ -854,16 +854,31 @@ impl NodeRuntime {
             }
             startup::record_stop(w, session, detail, self.clock.now())?;
             if !startup::already_open(w, session, &question)? {
+                let startup_draft = "自动重试已停止。请先修正 Bot 的模型或思考强度，再点击重试；你修改执行器后，重试会创建新会话。";
+                let startup_opts = vec!["retry".into()];
+                let card = steve_store::card_fallback::synthesize_card(
+                    "fail",
+                    reason,
+                    scope.bot.as_deref().unwrap_or_default(),
+                    scope.item.as_deref(),
+                    Some(session),
+                    &question,
+                    None,
+                    &format!("- **停机原因**：{question}\n- **恢复建议**：先确认 Bot 模型/运行器配置正确后再点重试"),
+                    &startup_opts,
+                    false,
+                );
                 steve_store::DecisionRows(w).open(&steve_store::NewDecision {
                     workspace_id: scope.workspace.clone(), kind: "fail".into(), subject_type: reason.into(),
                     subject_id: scope.bot.unwrap_or_default(), item_id: scope.item.clone(), session_id: Some(session.into()),
-                    question: question.clone(), draft: Some("自动重试已停止。请先修正 Bot 的模型或思考强度，再点击重试；你修改执行器后，重试会创建新会话。".into()),
-                    options: Some(vec!["retry".into()]), requested_by: "steve".into(),
+                    question: question.clone(), draft: Some(startup_draft.into()),
+                    options: Some(startup_opts), requested_by: "steve".into(),
                     question_template: None,
                     source: Some(steve_store::DecisionSource::Revision {
                         revision: format!("startup:{session}:{session_revision}"),
                     }),
                     wait: None,
+                    card: Some(card),
                 })?;
             }
             if let Some(item) = scope.item {

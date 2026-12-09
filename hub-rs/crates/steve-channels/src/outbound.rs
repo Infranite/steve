@@ -814,6 +814,23 @@ fn open_approval(
         None => false,
     };
     let options = approval_options(w, &row, rewrite)?;
+    let mut card = steve_store::card_fallback::synthesize_card(
+        DecisionKind::Approve.code(),
+        SUBJECT_MESSAGE,
+        id,
+        None,
+        None,
+        &question,
+        None,
+        text,
+        &options,
+        false,
+    );
+    card.sources.push(steve_types::CardSource {
+        kind: steve_types::CardSourceKind::Chat,
+        label: "群聊会话".into(),
+        href: Some(format!("#/channels/space/{}", row.space_id)),
+    });
     let d = steve_store::DecisionRows(w).open(&NewDecision {
         workspace_id: ws.into(),
         kind: DecisionKind::Approve.code().into(),
@@ -834,6 +851,7 @@ fn open_approval(
             ),
         }),
         wait: None,
+        card: Some(card),
     })?;
     message_repo::link_decision(w, id, &d.id)?;
     if review {
@@ -888,6 +906,24 @@ fn open_fail(
             text_hash(&question)
         ),
     };
+    let opts_vec: Vec<String> = options.iter().map(|s| s.to_string()).collect();
+    let mut card = steve_store::card_fallback::synthesize_card(
+        DecisionKind::Fail.code(),
+        SUBJECT_MESSAGE,
+        &row.id,
+        None,
+        None,
+        &question,
+        None,
+        &row.text,
+        &opts_vec,
+        false,
+    );
+    card.sources.push(steve_types::CardSource {
+        kind: steve_types::CardSourceKind::Chat,
+        label: "群聊会话".into(),
+        href: Some(format!("#/channels/space/{}", row.space_id)),
+    });
     let d = steve_store::DecisionRows(w).open(&NewDecision {
         workspace_id: row.ws.clone(),
         kind: DecisionKind::Fail.code().into(),
@@ -897,11 +933,12 @@ fn open_fail(
         session_id: None,
         question,
         draft: Some(row.text.clone()),
-        options: Some(options.iter().map(|s| s.to_string()).collect()),
+        options: Some(opts_vec),
         requested_by: "steve".into(),
         question_template: None,
         source: Some(source),
         wait: None,
+        card: Some(card),
     })?;
     channel_message_repo::outbound::link_decision(w, &row.id, &d.id)?;
     Ok(d.id)

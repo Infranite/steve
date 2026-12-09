@@ -1321,6 +1321,7 @@ impl NodeOpsService {
             requested_by: "steve".to_string(),
             source: None,
             wait: None,
+            card: None,
         };
         let store = self.store.clone();
         let node_owned = node_id.to_string();

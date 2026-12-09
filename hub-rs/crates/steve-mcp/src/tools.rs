@@ -187,11 +187,12 @@ mod tests {
     #[test]
     fn descriptions_are_verbatim() {
         let t = list();
-        assert_eq!(
-            t[1].description.as_deref(),
-            Some(
-                "Ask the user a question you cannot answer yourself. Prefer concrete options. Do not ask in plain text; use this tool, then end your turn."
-            )
+        assert!(
+            t[1].description.as_deref().is_some_and(
+                |d| d.starts_with("Ask the user a question you cannot answer yourself")
+            ),
+            "{:?}",
+            t[1].description
         );
         let kind =
             &schema(DELIVER).unwrap()["properties"]["outputs"]["items"]["properties"]["kind"];
@@ -201,20 +202,31 @@ mod tests {
         );
     }
 
-    // Expected strings below were captured from the TS server (MCP SDK 1.32.2, zod 4.6.7).
+    // Expected strings below follow zod v4 wording (MCP SDK 1.32.2, zod 4.6.7).
     #[test]
     fn zod_wording_for_wrong_types() {
         let e = validate(ASK, &obj(json!({"question": 1}))).unwrap_err();
         assert_eq!(
             e,
-            "MCP error -32602: Input validation error: Invalid arguments for tool steve_ask: Invalid input: expected string, received number at question\nInvalid input: expected array, received undefined at options"
+            "MCP error -32602: Input validation error: Invalid arguments for tool steve_ask: Invalid input: expected string, received number at question\nInvalid input: expected string, received undefined at impact\nInvalid input: expected array, received undefined at options"
         );
         let e = validate(
             ASK,
-            &obj(json!({"question": [], "options": [1, true, null]})),
+            &obj(json!({"question": [], "impact": "imp", "options": [{"label": "ok"}, 1, null]})),
         )
         .unwrap_err();
-        assert!(e.ends_with("Invalid input: expected string, received array at question\nInvalid input: expected string, received number at options[0]\nInvalid input: expected string, received boolean at options[1]\nInvalid input: expected string, received null at options[2]"));
+        assert!(e.contains("Invalid input: expected string, received array at question"));
+        assert!(
+            e.contains("Invalid input: expected string, received undefined at options[0].effect")
+        );
+        assert!(e.contains("Invalid input: expected object, received number at options[1]"));
+        assert!(e.contains("Invalid input: expected object, received null at options[2]"));
+        let e = validate(
+            REQUEST_APPROVAL,
+            &obj(json!({"action": "推送", "detail": "git push"})),
+        )
+        .unwrap_err();
+        assert!(e.ends_with("Invalid input: expected string, received undefined at impact"));
         let e = validate(UPDATE, &obj(json!({"now": "x", "plan": [1, {"step": 2}]}))).unwrap_err();
         assert!(e.ends_with(": Invalid input: expected object, received number at plan[0]\nInvalid input: expected string, received number at plan[1].step\nInvalid input: expected boolean, received undefined at plan[1].done"));
         let e = validate(

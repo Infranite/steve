@@ -411,6 +411,7 @@ fn open_decision_shows_needs_you_1_on_goal_and_appears_once_in_decide() {
                 requested_by: "bot_1".into(),
                 source: None,
                 wait: None,
+                card: None,
             })?;
             Ok::<_, StoreError>(())
         })
@@ -796,6 +797,7 @@ fn step_state_p1_5_precedence_multi_waits_and_party_name() {
                 requested_by: "steve".into(),
                 source: None,
                 wait: None,
+                card: None,
             })?;
             Todos(w).add_wait(&step_dropped, "decision", &dec.id, env.t0)?;
             todo::complete_by(w, WS, &step_dropped, "dropped", None, ME, env.t0 + 2_000)?;
@@ -822,6 +824,7 @@ fn step_state_p1_5_precedence_multi_waits_and_party_name() {
                 requested_by: "steve".into(),
                 source: None,
                 wait: None,
+                card: None,
             })?;
             DecisionRows(w).apply_by(
                 &d1,
@@ -844,6 +847,7 @@ fn step_state_p1_5_precedence_multi_waits_and_party_name() {
                 requested_by: "steve".into(),
                 source: None,
                 wait: None,
+                card: None,
             })?;
             DecisionRows(w).apply_by(
                 &d2,
@@ -923,6 +927,7 @@ fn step_state_p1_5_precedence_multi_waits_and_party_name() {
                 requested_by: "steve".into(),
                 source: None,
                 wait: None,
+                card: None,
             })?;
             DecisionRows(w).apply_by(
                 &d1,
@@ -945,6 +950,7 @@ fn step_state_p1_5_precedence_multi_waits_and_party_name() {
                 requested_by: "steve".into(),
                 source: None,
                 wait: None,
+                card: None,
             })?;
             Ok::<_, StoreError>((d1.id, d2.id))
         })

@@ -43,7 +43,10 @@ export function DecisionCard({ i, w = i.wait!, showItem = true }: { i: Item; w?:
     body = <NoExecutorDecisionBody key={`${w.decision}:${proposal?.id ?? ""}:${proposal?.revision ?? 0}`} w={w} act={act} busy={busy} head={head} foot={foot} />
   }
   else if (w.subject === "health_alert") body = <HealthAlertDecisionBody w={w} act={act} busy={busy} head={head} foot={foot} />
-  else if (w.type === "confirm" && w.subject === "mem") body = <>{head(memAsk(w.q))}<MemConfirm q={w.q} draft={w.draft} busy={busy} act={(c, t) => void act(c, t)} /></>
+  else if (w.type === "confirm" && w.subject === "mem") {
+    const rawQ = w.rawQ ?? w.q
+    body = <>{head(memAsk(rawQ))}<MemConfirm q={rawQ} draft={w.draft} card={w.card} busy={busy} act={(c, t) => void act(c, t)} /></>
+  }
   else if (isPeopleDecision(w)) body = <>{head(w.q)}<PeopleDecisionBody w={w} busy={busy} act={(c) => void act(c)} /></>
   else if (w.subject === "mail_draft") body = <MailDraftCard w={w} act={act} busy={busy} head={head} foot={foot} />
   else if (isModuleCard(w.subject)) body = MODULE_CARDS[w.subject]({ w, act, busy, head, foot })

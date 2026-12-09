@@ -696,6 +696,21 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Items taken over by the coordinator (Steve) when no executor Bot was eligible. Label: source (card, setting).",
     ),
     MetricSpec::counter(
+        "steve_decision_card_authoring_total",
+        Count,
+        "Final authoring outcomes for structured owner decision cards (valid, rewritten, or template_fallback). Labels: producer, outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_decision_card_rewrites_total",
+        Count,
+        "Model rewrite attempts triggered by structured owner decision card validation failures. Labels: producer, attempt.",
+    ),
+    MetricSpec::counter(
+        "steve_decision_card_validation_failures_total",
+        Count,
+        "Structured owner decision card validation failures before rewrite or template fallback. Labels: producer, reason.",
+    ),
+    MetricSpec::counter(
         "steve_decision_duplicate_prompts_total",
         Count,
         "Repeated permission requests suppressed by their existing attempt and request identity.",
@@ -1279,6 +1294,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_item_relation_total",
         Count,
         "Typed item relationship mutations. Labels: action (add, remove, retype), kind (blocks, relates, from), source (structured, model, manual).",
+    ),
+    MetricSpec::counter(
+        "steve_item_session_subtasks_queries_total",
+        Count,
+        "Item-page session-layer subtask batch lookups by outcome (ok, empty).",
+    ),
+    MetricSpec::histogram(
+        "steve_item_session_subtasks_read_seconds",
+        Seconds,
+        Buckets::Default,
+        "Latency of batch reading persisted session-layer subtasks for an item view. Labels: outcome (ok, empty).",
     ),
     MetricSpec::counter(
         "steve_item_stale_delivery_total",
