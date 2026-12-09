@@ -164,6 +164,35 @@ install! { notifications(reg, cx) [channels, mut jobs, outbox] => [channels, job
             }
         }));
     }
+    {
+        let Env { bus, .. } = cx.clone();
+        let tap_sessions = {
+            let bus = bus.clone();
+            move || {
+                bus.tap(|event| {
+                    matches!(
+                        event.as_domain(),
+                        Some(steve_types::DomainEvent::Work(
+                            steve_types::WorkEvent::Session { .. }
+                        ))
+                    )
+                })
+            }
+        };
+        let initial_sessions = std::sync::Arc::new(std::sync::Mutex::new(Some(tap_sessions())));
+        let ch = channels.clone();
+        jobs.push(Job::supervised("scope_idle_expiry", move || {
+            let ch = ch.clone();
+            let events = initial_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_else(&tap_sessions);
+            async move {
+                steve_channels::scope_runtime::run_scope_runtime_job(ch, events).await;
+            }
+        }));
+    }
 }}
 
 install! { retention(reg, _cx) [mut jobs, modules] => [jobs, modules] {

@@ -18,6 +18,17 @@ enum CommandPlan {
     BareTrigger,
 }
 
+pub(crate) fn pending_command_match_for_scope(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    space: &SpaceRow,
+    conn: &str,
+    message_id: &str,
+    from_owner: bool,
+) -> ChannelResult<Option<crate::arbiter::CommandMatch>> {
+    pending_command_match(r, ws, space, conn, message_id, from_owner)
+}
+
 fn pending_command_match(
     r: &mut impl steve_store::Read,
     ws: &str,

@@ -576,6 +576,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Total deterministic plain/code-fence chunks sent by delegated-user thread appends.",
     ),
     MetricSpec::counter(
+        "steve_channel_thread_append_disclosure_total",
+        Count,
+        "Cumulative outbound disclosure check outcomes for persistent conversation scopes. Labels: stage, verdict.",
+    ),
+    MetricSpec::counter(
         "steve_channel_thread_append_total",
         Count,
         "Delegated-user same-thread key-node appends (started/milestone/blocked/terminal). Labels: stage, outcome.",
@@ -2357,6 +2362,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_router_tool_refused_total",
         Count,
         "Thread router calls aborted because the model attempted tool use with tools_off. Labels: harness, model.",
+    ),
+    MetricSpec::counter(
+        "steve_scope_lifecycle_total",
+        Count,
+        "Persistent conversation scope lifecycle transitions and skips. Labels: surface, scope_kind, action.",
+    ),
+    MetricSpec::histogram(
+        "steve_scope_turn_duration_seconds",
+        Seconds,
+        Buckets::Long,
+        "End-to-end duration from turn creation to terminal outcome for persistent conversation scope turns. Labels: surface, outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_scope_turn_total",
+        Count,
+        "Persistent conversation scope turn outcomes. Labels: surface, outcome.",
     ),
     MetricSpec::counter(
         "steve_security_refusals_total",

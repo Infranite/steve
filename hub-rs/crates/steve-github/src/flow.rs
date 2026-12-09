@@ -1114,6 +1114,30 @@ mod tests {
         ) -> Result<(), SupplementError> {
             Err(SupplementError::ItemClosed("concurrently closed".into()))
         }
+        async fn start_scope_session(
+            &self,
+            req: steve_flow::ScopeSessionRequest,
+        ) -> Result<String, steve_flow::ScopeSessionError> {
+            self.0.start_scope_session(req).await
+        }
+        async fn send_scope_session_message(
+            &self,
+            ws: &str,
+            session_id: &str,
+            text: &str,
+            actor: &str,
+        ) -> Result<(), steve_flow::ScopeSessionError> {
+            self.0
+                .send_scope_session_message(ws, session_id, text, actor)
+                .await
+        }
+        async fn end_scope_session(
+            &self,
+            ws: &str,
+            session_id: &str,
+        ) -> Result<(), steve_flow::ScopeSessionError> {
+            self.0.end_scope_session(ws, session_id).await
+        }
     }
 
     #[tokio::test]
@@ -1668,6 +1692,30 @@ mod tests {
             mode: &str,
         ) -> Result<(), SupplementError> {
             self.inner.supplement(ws, item_id, text, mode).await
+        }
+        async fn start_scope_session(
+            &self,
+            req: steve_flow::ScopeSessionRequest,
+        ) -> Result<String, steve_flow::ScopeSessionError> {
+            self.inner.start_scope_session(req).await
+        }
+        async fn send_scope_session_message(
+            &self,
+            ws: &str,
+            session_id: &str,
+            text: &str,
+            actor: &str,
+        ) -> Result<(), steve_flow::ScopeSessionError> {
+            self.inner
+                .send_scope_session_message(ws, session_id, text, actor)
+                .await
+        }
+        async fn end_scope_session(
+            &self,
+            ws: &str,
+            session_id: &str,
+        ) -> Result<(), steve_flow::ScopeSessionError> {
+            self.inner.end_scope_session(ws, session_id).await
         }
     }
 

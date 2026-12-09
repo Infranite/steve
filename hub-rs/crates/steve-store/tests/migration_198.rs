@@ -2107,16 +2107,18 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     .expect("turns.list_turns_by_scope_status");
     record_plans("turns.list_turns_by_scope_status", plans);
 
-    let (_, plans) = explain_read(&path, |r| conversation_scopes::list_pending_turns(r, 50))
-        .expect("turns.list_pending_turns");
+    let (_, plans) = explain_read(&path, |r| {
+        conversation_scopes::list_pending_turns_in_workspace(r, "default", 50)
+    })
+    .expect("turns.list_pending_turns_in_workspace");
     if let Some(p) = plans.first() {
         partial_index_sqls.push((
-            "turns.list_pending_turns",
+            "turns.list_pending_turns_in_workspace",
             p.sql.clone(),
             "status IN ('queued', 'running')",
         ));
     }
-    record_plans("turns.list_pending_turns", plans);
+    record_plans("turns.list_pending_turns_in_workspace", plans);
 
     let (_, plans) = explain_read(&path, |r| {
         conversation_scopes::list_turns_by_trigger_message(r, "default", "trig_noise_0", 50)
@@ -2165,16 +2167,18 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     .expect("tasks.list_tasks_by_scope_status");
     record_plans("tasks.list_tasks_by_scope_status", plans);
 
-    let (_, plans) = explain_read(&path, |r| conversation_scopes::list_running_tasks(r, 50))
-        .expect("tasks.list_running_tasks");
+    let (_, plans) = explain_read(&path, |r| {
+        conversation_scopes::list_running_tasks_in_workspace(r, "default", 50)
+    })
+    .expect("tasks.list_running_tasks_in_workspace");
     if let Some(p) = plans.first() {
         partial_index_sqls.push((
-            "tasks.list_running_tasks",
+            "tasks.list_running_tasks_in_workspace",
             p.sql.clone(),
             "status = 'running'",
         ));
     }
-    record_plans("tasks.list_running_tasks", plans);
+    record_plans("tasks.list_running_tasks_in_workspace", plans);
 
     let (_, plans) = explain_read(&path, |r| {
         conversation_scopes::list_foreground_knowledge(r, "default", &target_hash, 0)
@@ -3871,7 +3875,7 @@ fn s7_exported_repository_helpers_and_s5_validations() {
             assert!(queued[0].final_sent);
             assert_eq!(queued[0].delivered_at, Some(145));
 
-            let pending = conversation_scopes::list_pending_turns(r, 10)?;
+            let pending = conversation_scopes::list_pending_turns_in_workspace(r, "default", 10)?;
             assert_eq!(pending.len(), 1);
             assert_eq!(pending[0].id, t_q.id);
 
@@ -3896,7 +3900,7 @@ fn s7_exported_repository_helpers_and_s5_validations() {
                 .map(|t| t.id),
                 Some(task_item.id.clone())
             );
-            let running = conversation_scopes::list_running_tasks(r, 50)?;
+            let running = conversation_scopes::list_running_tasks_in_workspace(r, "default", 50)?;
             assert_eq!(running.len(), 1);
             assert_eq!(running[0].id, task_item.id);
             let completed = conversation_scopes::list_tasks_by_scope_status(
@@ -4345,7 +4349,7 @@ fn r2_security_concurrency_bounds_and_isolation_regressions() {
                 )?
                 .is_empty()
             );
-            assert!(conversation_scopes::list_pending_turns(r, 0)?.is_empty());
+            assert!(conversation_scopes::list_pending_turns_in_workspace(r, WS1, 0)?.is_empty());
             assert!(
                 conversation_scopes::list_turns_by_trigger_message(r, WS1, "r2_msg_0_1", 0)?
                     .is_empty()
@@ -4360,7 +4364,7 @@ fn r2_security_concurrency_bounds_and_isolation_regressions() {
                 )?
                 .is_empty()
             );
-            assert!(conversation_scopes::list_running_tasks(r, 0)?.is_empty());
+            assert!(conversation_scopes::list_running_tasks_in_workspace(r, WS1, 0)?.is_empty());
 
             // Cross-workspace reads return None / empty / 0 / false.
             assert!(conversation_scopes::get(r, WS2, &sh_a)?.is_none());
@@ -4834,4 +4838,308 @@ fn r3_create_task_rejects_stale_generation_with_conflict() {
             Ok::<_, StoreError>(())
         })
         .expect("verify create_task stale-generation guard");
+}
+
+#[test]
+fn pr2b_cas_helpers_and_workspace_scoped_sweeps() {
+    const UUID_G1: &str = "550e8400-e29b-41d4-a716-446655440401";
+    let (_dir, path, store) = setup_store_with_seed();
+    {
+        let conn = open_fk_conn(&path);
+        conn.execute_batch(
+            "INSERT INTO items(id, workspace_id, no, kind, title, phase, created, updated) VALUES
+                ('it_ws2_cas', 'ws_2', 1, 'task', 'WS2 Item', 'active', 1, 1);
+             INSERT INTO sessions(id, workspace_id, item_id, no, harness, cwd, status, created, updated) VALUES
+                ('sess_ws2_cas', 'ws_2', NULL, 1, 'claude', '/srv/ws2', 'idle', 1, 1);",
+        )
+        .expect("seed ws2 rows");
+    }
+
+    let ref_a = ConversationScopeRef::im_topic("default", "spc_1", "thr_cas_a");
+    let ref_b = ConversationScopeRef::im_topic("default", "spc_1", "thr_cas_b");
+    let ref_ws2 = ConversationScopeRef::im_topic("ws_2", "spc_2_other", "thr_cas_ws2");
+    store
+        .write(|w| {
+            let sa = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &ref_a,
+                    title: Some("A"),
+                    connection_id: Some("conn_1"),
+                    owner_user_id: "u_owner",
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 1_000,
+                },
+            )?
+            .scope;
+            let sb = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &ref_b,
+                    title: Some("B"),
+                    connection_id: Some("conn_1"),
+                    owner_user_id: "u_owner",
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 1_000,
+                },
+            )?
+            .scope;
+            let s2 = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &ref_ws2,
+                    title: Some("WS2"),
+                    connection_id: Some("conn_2"),
+                    owner_user_id: "u_owner_2",
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 1_000,
+                },
+            )?
+            .scope;
+
+            // `set_active_session_if_generation`: matches generation, rejects wrong generation and cross-ws session.
+            assert!(matches!(
+                conversation_scopes::set_active_session_if_generation(
+                    w,
+                    "default",
+                    &sa.scope_hash,
+                    0,
+                    Some("sess_ws2_cas"),
+                    1_001,
+                ),
+                Err(StoreError::NotFound(_))
+            ));
+            assert!(conversation_scopes::set_active_session_if_generation(
+                w,
+                "default",
+                &sa.scope_hash,
+                0,
+                Some("sess_1"),
+                1_002,
+            )?);
+            let t0 = conversation_scopes::enqueue_turn(
+                w,
+                "default",
+                &NewScopeTurn {
+                    scope_hash: &sa.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: "msg_cas_0",
+                    trigger_external_id: Some("om_cas_0"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: 1_003,
+                },
+            )?;
+            let mh = mutation_hash(&sa.scope_hash, "cas_reset_1").unwrap();
+            let _ = conversation_scopes::reset_generation(
+                w,
+                "default",
+                &ResetGeneration {
+                    scope_hash: &sa.scope_hash,
+                    mutation_hash: &mh,
+                    suffix_tail: UUID_G1,
+                    now_ms: 1_004,
+                },
+            )?;
+            // Stale generation session bind returns false and keeps active_session_id cleared.
+            assert!(!conversation_scopes::set_active_session_if_generation(
+                w,
+                "default",
+                &sa.scope_hash,
+                0,
+                Some("sess_1"),
+                1_005,
+            )?);
+            assert_eq!(
+                conversation_scopes::get(w, "default", &sa.scope_hash)?
+                    .unwrap()
+                    .active_session_id,
+                None
+            );
+            // `transition_turn_status`: cannot revive queued turn concurrently cancelled by reset.
+            assert!(!conversation_scopes::transition_turn_status(
+                w,
+                "default",
+                &t0.id,
+                TurnStatus::Queued,
+                0,
+                TurnStatus::Running,
+                None,
+                None,
+            )?);
+
+            // Workspace-scoped pending turn & running task queries isolate tenants and paginate.
+            let t1 = conversation_scopes::enqueue_turn(
+                w,
+                "default",
+                &NewScopeTurn {
+                    scope_hash: &sa.scope_hash,
+                    generation: 1,
+                    turn_seq: None,
+                    trigger_message_id: "msg_cas_1",
+                    trigger_external_id: Some("om_cas_1"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: 1_006,
+                },
+            )?;
+            let t2 = conversation_scopes::enqueue_turn(
+                w,
+                "ws_2",
+                &NewScopeTurn {
+                    scope_hash: &s2.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: "msg_cas_ws2",
+                    trigger_external_id: Some("om_cas_ws2"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: 1_007,
+                },
+            )?;
+            let p_ws1 = conversation_scopes::list_pending_turns_in_workspace(w, "default", 10)?;
+            assert_eq!(
+                p_ws1.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+                vec![t1.id.as_str()]
+            );
+            let p_ws2 = conversation_scopes::list_pending_turns_in_workspace(w, "ws_2", 10)?;
+            assert_eq!(
+                p_ws2.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+                vec![t2.id.as_str()]
+            );
+
+            let tk1 = conversation_scopes::create_task(
+                w,
+                "default",
+                &NewScopeTask {
+                    scope_hash: &sa.scope_hash,
+                    generation: 1,
+                    task_kind: ScopeTaskKind::Research,
+                    item_id: None,
+                    session_id: Some("sess_1"),
+                    ref_code: "casref000001",
+                    origin: ScopeTaskOrigin::Auto,
+                    title: "WS1 task",
+                    workspace_key: None,
+                    trigger_message_id: "msg_cas_1",
+                    trigger_external_id: None,
+                    now_ms: 1_008,
+                },
+            )?;
+            let tk2 = conversation_scopes::create_task(
+                w,
+                "ws_2",
+                &NewScopeTask {
+                    scope_hash: &s2.scope_hash,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Research,
+                    item_id: None,
+                    session_id: Some("sess_ws2_cas"),
+                    ref_code: "casref000002",
+                    origin: ScopeTaskOrigin::Auto,
+                    title: "WS2 task",
+                    workspace_key: None,
+                    trigger_message_id: "msg_cas_ws2",
+                    trigger_external_id: None,
+                    now_ms: 1_009,
+                },
+            )?;
+            assert_eq!(
+                conversation_scopes::list_running_tasks_in_workspace(w, "default", 10)?
+                    .into_iter()
+                    .map(|t| t.id)
+                    .collect::<Vec<_>>(),
+                vec![tk1.id]
+            );
+            assert_eq!(
+                conversation_scopes::list_running_tasks_in_workspace(w, "ws_2", 10)?
+                    .into_iter()
+                    .map(|t| t.id)
+                    .collect::<Vec<_>>(),
+                vec![tk2.id]
+            );
+            assert_eq!(
+                conversation_scopes::list_open_scopes_for_container(
+                    w,
+                    "default",
+                    ScopeSurface::Channel,
+                    "spc_1",
+                    10,
+                )?
+                .len(),
+                2
+            );
+
+            // `expire_scope_if_idle`: skips recently touched scope and merged scope (preserving `merged_into_scope_hash`).
+            assert!(conversation_scopes::touch_activity(
+                w,
+                "default",
+                &sb.scope_hash,
+                50_000
+            )?);
+            assert_eq!(
+                conversation_scopes::expire_scope_if_idle(
+                    w,
+                    "default",
+                    &sb.scope_hash,
+                    10_000,
+                    50_001
+                )?,
+                None
+            );
+            assert!(conversation_scopes::merge_into(
+                w,
+                "default",
+                &sa.scope_hash,
+                &sb.scope_hash,
+                50_002,
+            )?);
+            assert_eq!(
+                conversation_scopes::expire_scope_if_idle(
+                    w,
+                    "default",
+                    &sa.scope_hash,
+                    99_999,
+                    99_999
+                )?,
+                None
+            );
+            let merged_after = conversation_scopes::get(w, "default", &sa.scope_hash)?.unwrap();
+            assert_eq!(merged_after.state, ScopeState::Merged);
+            assert_eq!(
+                merged_after.merged_into_scope_hash.as_deref(),
+                Some(sb.scope_hash.as_str())
+            );
+            // Idle open scope expires cleanly and returns its prior active_session_id.
+            assert!(conversation_scopes::set_active_session_if_generation(
+                w,
+                "default",
+                &sb.scope_hash,
+                0,
+                Some("sess_1"),
+                50_003,
+            )?);
+            assert_eq!(
+                conversation_scopes::expire_scope_if_idle(
+                    w,
+                    "default",
+                    &sb.scope_hash,
+                    99_999,
+                    99_999
+                )?,
+                Some(Some("sess_1".to_string()))
+            );
+            let expired_after = conversation_scopes::get(w, "default", &sb.scope_hash)?.unwrap();
+            assert_eq!(expired_after.state, ScopeState::Expired);
+            assert_eq!(expired_after.active_session_id, None);
+            Ok::<_, StoreError>(())
+        })
+        .expect("verify PR 2b CAS helpers and workspace-scoped sweeps");
 }

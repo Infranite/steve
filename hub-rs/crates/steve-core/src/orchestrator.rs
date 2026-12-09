@@ -121,6 +121,24 @@ pub struct DigestBatchCreateRequest {
     pub now: i64,
 }
 
+/// Input for [`Core::start_scope_session`]: opens an item-less foreground session bound to a
+/// persistent conversation scope generation (#1267).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeSessionStart {
+    pub ws: String,
+    pub scope_hash: String,
+    pub generation: i64,
+    pub title: String,
+    pub opening: Option<String>,
+    /// Empty (no project worktree bound) or a canonical absolute path accepted by
+    /// [`steve_types::format_workspace_key`].
+    pub cwd: String,
+    pub bot: Option<String>,
+    pub system_context: Option<String>,
+    pub tool_scope: Option<steve_types::CommandToolScope>,
+    pub actor: String,
+}
+
 /// Outcome returned by [`Core::create_digest_batch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DigestBatchCreated {
@@ -829,6 +847,12 @@ impl Core {
         files: &[FileRef],
     ) -> Result<Session> {
         self.tx().start_session_files(item, opening, bot, files)
+    }
+    /// Starts an item-less (`item_id = None`) foreground session bound to a persistent conversation
+    /// scope, constrained to a read-only canonical (or empty) working directory and optional
+    /// [`steve_types::CommandToolScope`] metadata (#1267).
+    pub fn start_scope_session(&self, req: ScopeSessionStart) -> Result<Session> {
+        self.tx().start_scope_session(req)
     }
     /// The Steve MCP endpoint for an adapter that is starting; mints and stores a new token after a restart.
     pub fn mcp_endpoint(&self, session_id: &str) -> Result<McpEndpoint> {
@@ -4794,6 +4818,123 @@ impl Tx<'_> {
         let hash = crate::util::sha(&self.protocol_body(&it, &bot, &s, None)?);
         self.db()
             .event_add(&s.id, "system", json!({"steve_protocol_hash": hash}))?;
+        Ok(s)
+    }
+
+    pub(crate) fn start_scope_session(&mut self, req: ScopeSessionStart) -> Result<Session> {
+        steve_types::validate_sha256_hex("scope_hash", &req.scope_hash)
+            .map_err(|e| CoreError::Status(400, e.to_string()))?;
+        if req.generation < 0 {
+            return Err(CoreError::Status(
+                400,
+                "scope generation must be >= 0".into(),
+            ));
+        }
+        if !req.cwd.is_empty() {
+            steve_types::format_workspace_key("scope", &req.cwd)
+                .map_err(|e| CoreError::Status(400, e.to_string()))?;
+        }
+        if let Some(ts) = &req.tool_scope
+            && ts.ws != req.ws
+        {
+            return Err(CoreError::Status(
+                404,
+                "tool_scope workspace not found".into(),
+            ));
+        }
+        if self.db().store().workspaces().get(&req.ws)?.is_none() {
+            return Err(CoreError::Status(404, "workspace not found".into()));
+        }
+        let bot = match req.bot.as_deref() {
+            Some(id) => self.db().bot(id)?.ok_or_else(|| {
+                CoreError::Placement(steve_types::PlacementBlocked {
+                    reason: steve_types::PlacementRejection::Bot,
+                    rejected: vec![],
+                })
+            })?,
+            None => self.db().main_bot()?,
+        };
+        let model = bot
+            .model
+            .clone()
+            .or_else(|| self.c.models().agent_model(&req.ws, &bot.harness));
+        let choice = steve_node_api::HarnessChoice {
+            harness: bot.harness.clone(),
+            model,
+            effort: bot.reasoning_effort.non_default(),
+        };
+        self.rt().can_run_choice("", &bot.id, &choice)?;
+        let tok = token();
+        let cycle = req.generation.saturating_add(1);
+        let reasoning_effort = choice.effective_effort();
+        let mut s = self.db().session_create(&NewSession {
+            workspace_id: req.ws.clone(),
+            item_id: None,
+            cycle,
+            bot_id: Some(bot.id.clone()),
+            harness: choice.harness,
+            model: choice.model,
+            reasoning_effort,
+            cwd: req.cwd,
+            title: req.title,
+            token: tok.clone(),
+        })?;
+        self.st.tokens.insert(s.id.clone(), tok);
+        self.db().event_add(
+            &s.id,
+            "system",
+            json!({
+                "scope_session": true,
+                "scope_hash": req.scope_hash,
+                "generation": req.generation,
+                "read_only": true,
+                "tool_scope": req.tool_scope,
+            }),
+        )?;
+        let sys_ctx = req
+            .system_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let native_system_context = self.rt().supports_append_system_context(&s.harness);
+        let open_system_context = native_system_context.then_some(sys_ctx).flatten();
+        self.rt()
+            .created_with_placement(&s.id, None, None, open_system_context);
+        if let Some(why) = self.rt().refusal(&s.id) {
+            self.db().session_patch(&s.id, patch![status: "ended"])?;
+            self.db()
+                .event_add(&s.id, "system", json!({"text": why, "refused": true}))?;
+            return Err(msg(why));
+        }
+        let is_remote_runtime = self.db().store().read(|r| {
+            let ps = steve_store::node_sessions::principal_state(r, &s.id)?;
+            Ok::<_, steve_store::StoreError>(
+                ps.is_some_and(|st| !st.node.is_empty() && st.node != "local"),
+            )
+        })?;
+        if is_remote_runtime && !s.cwd.is_empty() {
+            self.db().session_patch(&s.id, patch![cwd: ""])?;
+            s.cwd.clear();
+        }
+        if let Some(opening) = req.opening.as_deref().filter(|o| !o.trim().is_empty()) {
+            let text = match sys_ctx.filter(|_| !native_system_context) {
+                Some(ctx) => format!("{ctx}\n\n{opening}"),
+                None => opening.to_string(),
+            };
+            let actor = if req.actor.trim().is_empty() {
+                "steve"
+            } else {
+                req.actor.as_str()
+            };
+            self.rt().prompt(&s.id, &text, actor, &[])?;
+        }
+        tracing::info!(
+            ws = %req.ws,
+            scope_hash = %req.scope_hash,
+            generation = req.generation,
+            session_id = %s.id,
+            "started item-less conversation scope session"
+        );
         Ok(s)
     }
 
@@ -10904,5 +11045,132 @@ fn plan_note(plan: &[PlanStep]) -> String {
         String::new()
     } else {
         format!("\n\n没做完的计划步骤：{}", open.join("；"))
+    }
+}
+
+#[cfg(test)]
+mod scope_session_tests {
+    use super::*;
+    use crate::testkit::Kit;
+
+    #[test]
+    fn start_scope_session_creates_itemless_session_and_validates_inputs() {
+        let k = Kit::new();
+        let ws = k.db().store().workspaces().ids().unwrap().remove(0);
+        let scope_hash = "b".repeat(64);
+
+        // Invalid scope_hash rejected (400).
+        let bad_hash = k.core.start_scope_session(ScopeSessionStart {
+            ws: ws.clone(),
+            scope_hash: "not-hex".into(),
+            generation: 0,
+            title: "Scope".into(),
+            opening: None,
+            cwd: String::new(),
+            bot: None,
+            system_context: None,
+            tool_scope: None,
+            actor: "u_owner".into(),
+        });
+        assert!(matches!(bad_hash, Err(CoreError::Status(400, _))));
+
+        // Negative generation rejected (400).
+        let bad_gen = k.core.start_scope_session(ScopeSessionStart {
+            ws: ws.clone(),
+            scope_hash: scope_hash.clone(),
+            generation: -1,
+            title: "Scope".into(),
+            opening: None,
+            cwd: String::new(),
+            bot: None,
+            system_context: None,
+            tool_scope: None,
+            actor: "u_owner".into(),
+        });
+        assert!(matches!(bad_gen, Err(CoreError::Status(400, _))));
+
+        // Relative / traversing cwd rejected (400).
+        let bad_cwd = k.core.start_scope_session(ScopeSessionStart {
+            ws: ws.clone(),
+            scope_hash: scope_hash.clone(),
+            generation: 0,
+            title: "Scope".into(),
+            opening: None,
+            cwd: "/srv/../etc".into(),
+            bot: None,
+            system_context: None,
+            tool_scope: None,
+            actor: "u_owner".into(),
+        });
+        assert!(matches!(bad_cwd, Err(CoreError::Status(400, _))));
+
+        // Cross-workspace tool_scope rejected (404).
+        let bad_ts = k.core.start_scope_session(ScopeSessionStart {
+            ws: ws.clone(),
+            scope_hash: scope_hash.clone(),
+            generation: 0,
+            title: "Scope".into(),
+            opening: None,
+            cwd: String::new(),
+            bot: None,
+            system_context: None,
+            tool_scope: Some(steve_types::CommandToolScope {
+                tier: steve_types::CommandToolTier::SpaceOnly,
+                boundary: steve_types::CommandBoundary::Unknown,
+                space_disclosure: steve_types::Level::Conclusion,
+                ws: "ws_foreign".into(),
+                space_id: "spc_1".into(),
+                connection_id: "con_1".into(),
+                user_id: "u_owner".into(),
+                owner_only: false,
+                has_cal_read: false,
+                external_or_unknown: true,
+            }),
+            actor: "u_owner".into(),
+        });
+        assert!(matches!(bad_ts, Err(CoreError::Status(404, _))));
+
+        // Missing workspace rejected (404).
+        let bad_ws = k.core.start_scope_session(ScopeSessionStart {
+            ws: "ws_missing".into(),
+            scope_hash: scope_hash.clone(),
+            generation: 0,
+            title: "Scope".into(),
+            opening: None,
+            cwd: String::new(),
+            bot: None,
+            system_context: None,
+            tool_scope: None,
+            actor: "u_owner".into(),
+        });
+        assert!(matches!(bad_ws, Err(CoreError::Status(404, _))));
+
+        // Valid request creates an item-less session with `cycle = generation + 1`.
+        let session = k
+            .core
+            .start_scope_session(ScopeSessionStart {
+                ws: ws.clone(),
+                scope_hash: scope_hash.clone(),
+                generation: 2,
+                title: "Topic scope".into(),
+                opening: Some("hello scope".into()),
+                cwd: "/srv/readonly".into(),
+                bot: None,
+                system_context: Some("readonly ctx".into()),
+                tool_scope: None,
+                actor: "u_owner".into(),
+            })
+            .expect("start_scope_session");
+        assert_eq!(session.workspace_id, ws);
+        assert_eq!(session.item_id, None);
+        assert_eq!(session.cycle, 3);
+        let events = k.db().store().events().after(&session.id, 0, 20).unwrap();
+        assert!(events.iter().any(|ev| {
+            ev.kind == "system"
+                && ev.data["scope_session"] == json!(true)
+                && ev.data["scope_hash"] == json!(scope_hash)
+                && ev.data["generation"] == json!(2)
+                && ev.data["read_only"] == json!(true)
+        }));
     }
 }

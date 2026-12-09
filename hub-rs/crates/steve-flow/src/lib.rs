@@ -127,7 +127,8 @@ pub use nodes::action::Action;
 pub use nodes::{NodeKind, NodeOutcome, RunCx};
 pub use ports::{
     Core, DigestBatchCreated, DigestBatchRequest, EscalationDecisionRequest, ItemCandidateRequest,
-    ItemRequest, ItemSummary, ScheduleGate, ScheduleGuard, SupplementError,
+    ItemRequest, ItemSummary, ScheduleGate, ScheduleGuard, ScopeSessionError, ScopeSessionRequest,
+    SupplementError,
 };
 pub use scheduler::Scheduler;
 

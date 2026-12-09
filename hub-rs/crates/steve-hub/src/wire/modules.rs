@@ -364,6 +364,135 @@ impl steve_flow::Core for FlowCore {
         })
         .await
     }
+    async fn start_scope_session(
+        &self,
+        req: steve_flow::ScopeSessionRequest,
+    ) -> Result<String, steve_flow::ScopeSessionError> {
+        let c = self.core.clone();
+        tokio::task::spawn_blocking(move || {
+            c.start_scope_session(steve_core::ScopeSessionStart {
+                ws: req.ws,
+                scope_hash: req.scope_hash,
+                generation: req.generation,
+                title: req.title,
+                opening: req.opening,
+                cwd: req.cwd,
+                bot: req.bot,
+                system_context: req.system_context,
+                tool_scope: req.tool_scope,
+                actor: req.actor,
+            })
+            .map(|s| s.id)
+            .map_err(map_scope_session_error)
+        })
+        .await
+        .map_err(|e| steve_flow::ScopeSessionError::Other(e.to_string()))?
+    }
+    async fn send_scope_session_message(
+        &self,
+        ws: &str,
+        session_id: &str,
+        text: &str,
+        actor: &str,
+    ) -> Result<(), steve_flow::ScopeSessionError> {
+        let (c, ws, sid, text, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            session_id.to_string(),
+            text.to_string(),
+            actor.to_string(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let Some(session) = c
+                .store()
+                .store()
+                .sessions()
+                .get(&sid)
+                .map_err(|e| steve_flow::ScopeSessionError::Other(e.to_string()))?
+            else {
+                return Err(steve_flow::ScopeSessionError::NotFound(
+                    "scope session not found".into(),
+                ));
+            };
+            if session.workspace_id != ws || session.item_id.is_some() {
+                return Err(steve_flow::ScopeSessionError::NotFound(
+                    "scope session not found".into(),
+                ));
+            }
+            // Never allow `Tx::session_message` to auto-reopen a retired scope session.
+            if session.status == "ended" {
+                return Err(steve_flow::ScopeSessionError::Conflict(
+                    "scope session has already ended".into(),
+                ));
+            }
+            let actor = if actor.trim().is_empty() {
+                "steve"
+            } else {
+                actor.as_str()
+            };
+            c.session_message(&sid, &text, false, &[], actor)
+                .map(|_| ())
+                .map_err(map_scope_session_error)
+        })
+        .await
+        .map_err(|e| steve_flow::ScopeSessionError::Other(e.to_string()))?
+    }
+    async fn end_scope_session(
+        &self,
+        ws: &str,
+        session_id: &str,
+    ) -> Result<(), steve_flow::ScopeSessionError> {
+        let (c, ws, sid) = (self.core.clone(), ws.to_string(), session_id.to_string());
+        tokio::task::spawn_blocking(move || {
+            let Some(session) = c
+                .store()
+                .store()
+                .sessions()
+                .get(&sid)
+                .map_err(|e| steve_flow::ScopeSessionError::Other(e.to_string()))?
+            else {
+                return Err(steve_flow::ScopeSessionError::NotFound(
+                    "scope session not found".into(),
+                ));
+            };
+            if session.workspace_id != ws || session.item_id.is_some() {
+                return Err(steve_flow::ScopeSessionError::NotFound(
+                    "scope session not found".into(),
+                ));
+            }
+            if session.status == "ended" {
+                return Ok(());
+            }
+            c.end_session(&sid).map_err(map_scope_session_error)
+        })
+        .await
+        .map_err(|e| steve_flow::ScopeSessionError::Other(e.to_string()))?
+    }
+}
+
+fn map_scope_session_error(err: steve_core::CoreError) -> steve_flow::ScopeSessionError {
+    match err {
+        steve_core::CoreError::Status(400, m) => steve_flow::ScopeSessionError::InvalidRequest(m),
+        steve_core::CoreError::Status(404, m) => steve_flow::ScopeSessionError::NotFound(m),
+        steve_core::CoreError::Status(409, m) => steve_flow::ScopeSessionError::Conflict(m),
+        steve_core::CoreError::Placement(b) => {
+            steve_flow::ScopeSessionError::PlacementBlocked(b.to_string())
+        }
+        steve_core::CoreError::NoNodeAvailable(m) => {
+            steve_flow::ScopeSessionError::PlacementBlocked(m)
+        }
+        steve_core::CoreError::Msg(m) => steve_flow::ScopeSessionError::Refused(m),
+        steve_core::CoreError::Store(steve_store::StoreError::NotFound(m)) => {
+            steve_flow::ScopeSessionError::NotFound(m.to_string())
+        }
+        steve_core::CoreError::Store(steve_store::StoreError::Conflict(m)) => {
+            steve_flow::ScopeSessionError::Conflict(m)
+        }
+        steve_core::CoreError::Store(steve_store::StoreError::Rejected(m)) => {
+            steve_flow::ScopeSessionError::InvalidRequest(m)
+        }
+        other => steve_flow::ScopeSessionError::Other(other.to_string()),
+    }
 }
 
 /// The modules, their `/api` routes (still needing the `Caller` layer) and their background jobs.

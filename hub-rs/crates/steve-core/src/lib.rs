@@ -74,7 +74,7 @@ pub use intake::{CoreItemOrigin, ItemCandidate};
 pub use node_git::DecisionGitCaller;
 pub use orchestrator::{
     CreateItem, DecisionCommand, DigestBatchCreateRequest, DigestBatchCreated, Forked,
-    GoalTrustParts, ItemAction, SendNow, SupplementMode, WorkspaceBotMemoryMode,
+    GoalTrustParts, ItemAction, ScopeSessionStart, SendNow, SupplementMode, WorkspaceBotMemoryMode,
     WorkspaceBotRemoval, compose_fenced_goal, design_pending, split_goal_trust,
 };
 pub use quota::has_quota_reset;

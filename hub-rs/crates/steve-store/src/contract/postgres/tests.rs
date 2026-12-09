@@ -2081,7 +2081,90 @@ fn postgres_contract_conversation_scopes(f: &mut Fixture) -> Result<()> {
             RecordKnowledgeOutcome::Duplicate { .. }
         ));
 
+        assert!(!conversation_scopes::set_active_session_if_generation(
+            w,
+            WS,
+            &sh_a,
+            0,
+            Some("sess_pg_scope"),
+            at + 18,
+        )?);
+        assert!(conversation_scopes::set_active_session_if_generation(
+            w,
+            WS,
+            &sh_a,
+            1,
+            Some("sess_pg_scope"),
+            at + 18,
+        )?);
+        assert!(!conversation_scopes::transition_turn_status(
+            w,
+            WS,
+            &turn1.id,
+            TurnStatus::Queued,
+            0,
+            TurnStatus::Running,
+            None,
+            None,
+        )?);
+        assert!(conversation_scopes::transition_turn_status(
+            w,
+            WS,
+            &turn1.id,
+            TurnStatus::Queued,
+            1,
+            TurnStatus::Running,
+            None,
+            None,
+        )?);
+        assert!(!conversation_scopes::transition_turn_status(
+            w,
+            WS,
+            &turn1.id,
+            TurnStatus::Queued,
+            1,
+            TurnStatus::Running,
+            None,
+            None,
+        )?);
+        assert_eq!(
+            conversation_scopes::list_pending_turns_in_workspace(w, WS, 10)?.len(),
+            1
+        );
+        assert!(conversation_scopes::list_pending_turns_in_workspace(w, "other_ws", 10)?.is_empty());
+        assert!(conversation_scopes::list_running_tasks_in_workspace(w, WS, 10)?.is_empty());
+        assert!(conversation_scopes::transition_turn_status(
+            w,
+            WS,
+            &turn1.id,
+            TurnStatus::Running,
+            1,
+            TurnStatus::Queued,
+            None,
+            None,
+        )?);
+
         assert!(conversation_scopes::merge_into(w, WS, &sh_a, &sh_b, at + 19)?);
+        assert_eq!(
+            conversation_scopes::expire_scope_if_idle(w, WS, &sh_a, at + 10_000, at + 10_000)?,
+            None
+        );
+        assert!(!conversation_scopes::set_active_session_if_generation(
+            w,
+            WS,
+            &sh_a,
+            1,
+            Some("sess_pg_scope"),
+            at + 19,
+        )?);
+        assert_eq!(
+            conversation_scopes::expire_scope_if_idle(w, WS, &sh_b, at + 1, at + 20)?,
+            None
+        );
+        assert!(
+            conversation_scopes::expire_scope_if_idle(w, WS, &sh_b, at + 10_000, at + 10_000)?
+                .is_some()
+        );
         assert!(matches!(
             conversation_scopes::merge_into(w, WS, &sh_b, &sh_a, at + 20),
             Err(StoreError::Rejected(_))

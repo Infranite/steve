@@ -44,7 +44,9 @@ fn clamp_list_limit(limit: u64) -> Option<u64> {
 //   Level 1: `workspaces(id)`                — `merge_into` (serializes all workspace merges)
 //   Level 2: `conversation_scopes(scope_hash)` — `record_mutation`, `reset_generation`,
 //                                                `enqueue_turn`, `create_task`,
-//                                                `record_foreground_knowledge`
+//                                                `record_foreground_knowledge`,
+//                                                `set_active_session_if_generation`,
+//                                                `expire_scope_if_idle`
 //   Level 3: `conversation_scope_tasks(id)`  — `record_task_knowledge` (after locking its
 //                                              immutable parent Level-2 scope row first so
 //                                              PostgreSQL's implicit `FOR KEY SHARE` FK check on
@@ -79,6 +81,48 @@ fn lock_task_row(w: &mut W<'_>, task_id: &str) -> Result<()> {
         return Err(StoreError::NotFound("scope task not found"));
     }
     Ok(())
+}
+
+/// Returns a workspace's configured item key prefix (e.g. `"ST"`), if the workspace exists.
+pub fn workspace_item_prefix(r: &mut impl Read, ws: &str) -> Result<Option<String>> {
+    r.one(
+        Query::select()
+            .column("item_prefix")
+            .from("workspaces")
+            .and_where(Expr::col("id").eq(ws))
+            .limit(1),
+        |row| row.get(0),
+    )
+}
+
+/// Looks up `(id, title)` for an item owned by workspace `ws`.
+pub fn item_ref_by_id(
+    r: &mut impl Read,
+    ws: &str,
+    item_id: &str,
+) -> Result<Option<(String, String)>> {
+    r.one(
+        Query::select()
+            .columns(["id", "title"])
+            .from("items")
+            .and_where(Expr::col("id").eq(item_id))
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .limit(1),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
+/// Looks up `(id, title)` for an item numbered `no` inside workspace `ws`.
+pub fn item_ref_by_no(r: &mut impl Read, ws: &str, no: i64) -> Result<Option<(String, String)>> {
+    r.one(
+        Query::select()
+            .columns(["id", "title"])
+            .from("items")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("no").eq(no))
+            .limit(1),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
 }
 
 fn ensure_entity_in_workspace(
@@ -912,6 +956,34 @@ pub fn get_by_active_item(
     )
 }
 
+/// Lists open scopes bound to `(ws, surface, container_id)` ordered by `last_activity_at DESC,
+/// scope_hash ASC` using `conversation_scopes_idle` (`limit == 0` returns empty; capped at
+/// [`MAX_SCOPE_LIST_LIMIT`]).
+pub fn list_open_scopes_for_container(
+    r: &mut impl Read,
+    ws: &str,
+    surface: ScopeSurface,
+    container_id: &str,
+    limit: u64,
+) -> Result<Vec<ConversationScope>> {
+    let Some(limit) = clamp_list_limit(limit) else {
+        return Ok(Vec::new());
+    };
+    r.all(
+        Query::select()
+            .columns(SCOPE_COLUMNS)
+            .from("conversation_scopes")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("state").eq(ScopeState::Open.as_str()))
+            .and_where(Expr::col("surface").eq(surface.as_str()))
+            .and_where(Expr::col("container_id").eq(container_id))
+            .order_by("last_activity_at", Order::Desc)
+            .order_by("scope_hash", Order::Asc)
+            .limit(limit),
+        scope_from_row,
+    )
+}
+
 /// Lists open scopes in `ws` inactive before `inactive_before_ms`, oldest first
 /// (`limit == 0` returns empty; capped at [`MAX_SCOPE_LIST_LIMIT`]).
 pub fn list_idle_open(
@@ -1029,6 +1101,55 @@ pub fn touch_activity(w: &mut W<'_>, ws: &str, scope_hash: &str, now_ms: i64) ->
     Ok(changed > 0)
 }
 
+/// Binds or clears `active_session_id` on `scope_hash` in `ws` under the Level-2 scope row lock
+/// only when `generation == expected_generation` (and, when `session_id.is_some()`, when the scope
+/// is not actively `merged` and `session_id` belongs to `ws`).
+///
+/// Returns `Ok(false)` when a concurrent generation reset (or merge, for binding `Some`) raced
+/// ahead, so callers can immediately end the freshly created session instead of attaching a stale
+/// session to the new generation.
+pub fn set_active_session_if_generation(
+    w: &mut W<'_>,
+    ws: &str,
+    scope_hash: &str,
+    expected_generation: i64,
+    session_id: Option<&str>,
+    now_ms: i64,
+) -> Result<bool> {
+    validate_sha256_hex("scope_hash", scope_hash).map_err(map_val_err)?;
+    if expected_generation < 0 {
+        return Err(rejected("expected generation must be >= 0"));
+    }
+    lock_scope_row(w, ws, scope_hash)?;
+    let scope = get(w, ws, scope_hash)?
+        .ok_or_else(|| StoreError::NotFound("conversation scope not found"))?;
+    if scope.generation != expected_generation {
+        return Ok(false);
+    }
+    if let Some(sid) = session_id {
+        if scope.effective_state() == ScopeState::Merged {
+            return Ok(false);
+        }
+        ensure_entity_in_workspace(w, "sessions", sid, ws, "session not found")?;
+    }
+    let mut q = Query::update();
+    q.table("conversation_scopes")
+        .value("active_session_id", session_id)
+        .value("updated_at", now_ms)
+        .and_where(Expr::col("scope_hash").eq(scope_hash))
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("generation").eq(expected_generation));
+    if session_id.is_some() {
+        q.and_where(
+            Expr::col("state")
+                .ne(ScopeState::Merged.as_str())
+                .or(Expr::col("merged_into_scope_hash").is_null()),
+        );
+    }
+    let changed = w.exec(&q)?;
+    Ok(changed > 0)
+}
+
 /// Binds or clears `active_session_id` on `scope_hash` in `ws`, verifying same-workspace ownership.
 pub fn set_active_session(
     w: &mut W<'_>,
@@ -1096,6 +1217,40 @@ pub fn set_tool_scope(
             .and_where(Expr::col("workspace_id").eq(ws)),
     )?;
     Ok(changed > 0)
+}
+
+/// Transitions `scope_hash` in `ws` from `open` to `expired` and clears `active_session_id` under
+/// the Level-2 scope row lock only while `state = 'open'` and `last_activity_at < inactive_before_ms`.
+///
+/// Never clears `merged_into_scope_hash` and never alters active, closed, or merged scopes.
+/// Returns `Ok(Some(previous_session_id))` when the row transitioned to `expired`, or `Ok(None)`
+/// when skipped due to concurrent activity, merge, or prior state change.
+pub fn expire_scope_if_idle(
+    w: &mut W<'_>,
+    ws: &str,
+    scope_hash: &str,
+    inactive_before_ms: i64,
+    now_ms: i64,
+) -> Result<Option<Option<String>>> {
+    validate_sha256_hex("scope_hash", scope_hash).map_err(map_val_err)?;
+    lock_scope_row(w, ws, scope_hash)?;
+    let scope = get(w, ws, scope_hash)?
+        .ok_or_else(|| StoreError::NotFound("conversation scope not found"))?;
+    if scope.state != ScopeState::Open || scope.last_activity_at >= inactive_before_ms {
+        return Ok(None);
+    }
+    let changed = w.exec(
+        Query::update()
+            .table("conversation_scopes")
+            .value("state", ScopeState::Expired.as_str())
+            .value("active_session_id", Option::<String>::None)
+            .value("updated_at", now_ms)
+            .and_where(Expr::col("scope_hash").eq(scope_hash))
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("state").eq(ScopeState::Open.as_str()))
+            .and_where(Expr::col("last_activity_at").lt(inactive_before_ms)),
+    )?;
+    Ok((changed > 0).then_some(scope.active_session_id))
 }
 
 /// Sets or clears a scope's non-merged lifecycle `state` in `ws`.
@@ -1691,9 +1846,13 @@ pub fn list_turns_by_scope_status(
     r.all(&q, turn_from_row)
 }
 
-/// Lists `queued` and `running` turns across all workspaces for the Hub startup recovery sweep
-/// (`limit == 0` returns empty; capped at [`MAX_SCOPE_LIST_LIMIT`]).
-pub fn list_pending_turns(r: &mut impl Read, limit: u64) -> Result<Vec<ScopeTurn>> {
+/// Lists `queued` and `running` turns belonging to workspace `ws` for the Hub startup recovery
+/// sweep (`limit == 0` returns empty; capped at [`MAX_SCOPE_LIST_LIMIT`]).
+pub fn list_pending_turns_in_workspace(
+    r: &mut impl Read,
+    ws: &str,
+    limit: u64,
+) -> Result<Vec<ScopeTurn>> {
     let Some(limit) = clamp_list_limit(limit) else {
         return Ok(Vec::new());
     };
@@ -1702,6 +1861,7 @@ pub fn list_pending_turns(r: &mut impl Read, limit: u64) -> Result<Vec<ScopeTurn
             .columns(TURN_COLUMNS)
             .from("conversation_scope_turns")
             .and_where(Expr::cust(SQL_TURN_PENDING_PREDICATE))
+            .and_where(scope_in_ws_exists("conversation_scope_turns", ws))
             .order_by("created_at", Order::Asc)
             .order_by("id", Order::Asc)
             .limit(limit),
@@ -1731,6 +1891,43 @@ pub fn list_turns_by_trigger_message(
             .limit(limit),
         turn_from_row,
     )
+}
+
+/// Atomically transitions a turn in `ws` from `expected_status` to `new_status` only when its
+/// `generation == expected_generation`, validating `target_item_id` workspace ownership first when
+/// supplied. Prevents reviving a `queued` turn concurrently cancelled by generation reset.
+#[allow(clippy::too_many_arguments)]
+pub fn transition_turn_status(
+    w: &mut W<'_>,
+    ws: &str,
+    id: &str,
+    expected_status: TurnStatus,
+    expected_generation: i64,
+    new_status: TurnStatus,
+    target_item_id: Option<&str>,
+    delivered_at: Option<i64>,
+) -> Result<bool> {
+    if expected_generation < 0 {
+        return Err(rejected("expected turn generation must be >= 0"));
+    }
+    if let Some(item_id) = target_item_id {
+        ensure_entity_in_workspace(w, "items", item_id, ws, "target item not found")?;
+    }
+    let mut q = Query::update();
+    q.table("conversation_scope_turns")
+        .value("status", new_status.as_str())
+        .and_where(Expr::col("id").eq(id))
+        .and_where(Expr::col("status").eq(expected_status.as_str()))
+        .and_where(Expr::col("generation").eq(expected_generation))
+        .and_where(scope_in_ws_exists("conversation_scope_turns", ws));
+    if let Some(item_id) = target_item_id {
+        q.value("target_item_id", item_id);
+    }
+    if let Some(ts) = delivered_at {
+        q.value("delivered_at", ts);
+    }
+    let changed = w.exec(&q)?;
+    Ok(changed > 0)
 }
 
 /// Updates a turn's lifecycle `status`, optional `target_item_id` (verified in `ws`), and `delivered_at`.
@@ -2036,9 +2233,13 @@ pub fn list_tasks_by_scope_status(
     )
 }
 
-/// Lists currently running background tasks across all workspaces for the Hub startup recovery
-/// sweep (`limit == 0` returns empty; capped at [`MAX_SCOPE_LIST_LIMIT`]).
-pub fn list_running_tasks(r: &mut impl Read, limit: u64) -> Result<Vec<ScopeTask>> {
+/// Lists currently running background tasks belonging to workspace `ws` for the Hub startup
+/// recovery sweep (`limit == 0` returns empty; capped at [`MAX_SCOPE_LIST_LIMIT`]).
+pub fn list_running_tasks_in_workspace(
+    r: &mut impl Read,
+    ws: &str,
+    limit: u64,
+) -> Result<Vec<ScopeTask>> {
     let Some(limit) = clamp_list_limit(limit) else {
         return Ok(Vec::new());
     };
@@ -2047,6 +2248,7 @@ pub fn list_running_tasks(r: &mut impl Read, limit: u64) -> Result<Vec<ScopeTask
             .columns(TASK_COLUMNS)
             .from("conversation_scope_tasks")
             .and_where(Expr::cust(SQL_TASK_RUNNING_PREDICATE))
+            .and_where(scope_in_ws_exists("conversation_scope_tasks", ws))
             .order_by("created_at", Order::Asc)
             .order_by("id", Order::Asc)
             .limit(limit),
