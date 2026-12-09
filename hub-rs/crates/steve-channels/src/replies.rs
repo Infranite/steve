@@ -448,9 +448,26 @@ impl Replies {
                 return Ok(None);
             }
         };
+        let intent = crate::fast_reaction::pick(&plan.text);
+        let requester_kind = ch.store().read(|r| {
+            crate::membership::classify_sender_kind(
+                r,
+                plan.sender_account_id.as_deref(),
+                plan.sender_party_id.as_deref(),
+            )
+        })?;
         let item = match outcome {
             IntakeOutcome::Created { item_id } => item_id,
             IntakeOutcome::Proposed { decision_id } | IntakeOutcome::Folded { decision_id } => {
+                let _ = crate::reactions::check_silence_guard(
+                    crate::reactions::ReactionSilenceInput {
+                        is_bot_notice: false,
+                        acknowledge,
+                        requester_kind,
+                        is_proposed: true,
+                    },
+                    intent,
+                );
                 metrics::counter!(
                     "steve_channel_task_bind_total",
                     "outcome" => "skipped",
@@ -476,9 +493,26 @@ impl Replies {
         };
         ch.store()
             .write(|w| crate::conversations::link_channel_item(w, &ws, plan, &item))?;
-        let should_ack = acknowledge && !sender_is_bot;
+        let should_ack = acknowledge
+            && !sender_is_bot
+            && matches!(
+                requester_kind,
+                steve_channel_api::PrincipalKind::Human
+                    | steve_channel_api::PrincipalKind::ExternalGuest
+            );
+        let reaction_allowed = crate::reactions::check_silence_guard(
+            crate::reactions::ReactionSilenceInput {
+                is_bot_notice: false,
+                acknowledge,
+                requester_kind,
+                is_proposed: false,
+            },
+            intent,
+        );
         if should_ack {
-            ch.react_ack(&plan.message_id).await;
+            if reaction_allowed {
+                ch.react_instant_intent(&plan.message_id, intent).await;
+            }
             let ta_started = ch.bind_channel_task_for_item(&ws, plan, &item, None).await;
             if let Some(crate::thread_append::ThreadAppendOutcome::Sent {
                 first_message_id, ..

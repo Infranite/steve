@@ -125,7 +125,7 @@ struct Inner {
     flow: Option<Arc<FlowCx>>,
     reactor: Arc<dyn Reactor>,
     thread: Option<Arc<dyn Thread>>,
-    locks: Locks,
+    locks: Arc<Locks>,
     /// Tier C switch: allow cross-source read-only tools + connectors for owner `/a` turns in
     /// external or unverified-boundary spaces (default true).
     allow_external_command_cross_source_tools: std::sync::atomic::AtomicBool,
@@ -323,6 +323,10 @@ impl ChannelsBuilder {
         for adapter in self.adapters.values() {
             adapter.bind_drivers(&drivers);
         }
+        let locks = Arc::new(Locks::default());
+        let thread_appends = Arc::new(
+            crate::thread_append::ThreadAppendCoordinator::with_reaction_locks(Arc::clone(&locks)),
+        );
         Channels(Arc::new(Inner {
             closed: tokio_util::sync::CancellationToken::new(),
             modules: self.modules,
@@ -334,7 +338,7 @@ impl ChannelsBuilder {
             flow: self.flow,
             reactor: self.reactor,
             thread: self.thread,
-            locks: Locks::default(),
+            locks,
             allow_external_command_cross_source_tools: std::sync::atomic::AtomicBool::new(true),
             handoffs: Handoffs::default(),
             profiles: self.profiles,
@@ -351,7 +355,7 @@ impl ChannelsBuilder {
             group_avatar_backfill: crate::inbound_v2::GroupAvatarBackfillCache::new(),
             member_sync: crate::inbound_v2::MemberSyncCache::new(),
             live_turns: Arc::new(crate::live_turn::LiveTurnBridge::new()),
-            thread_appends: Arc::new(crate::thread_append::ThreadAppendCoordinator::new()),
+            thread_appends,
             history_sync: crate::history_sync::SpaceHistorySyncTracker::new(),
             older_pager: crate::history_paging::OlderHistoryPager::new(),
             proactive_wake: Arc::new(tokio::sync::Notify::new()),

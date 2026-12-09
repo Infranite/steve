@@ -133,6 +133,7 @@ pub(crate) fn plan_in(
         participation_mode: set.participation_mode,
         trigger: None,
         burst_message_ids: Vec::new(),
+        instant_intent: None,
     })
 }
 

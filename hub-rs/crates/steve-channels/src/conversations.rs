@@ -751,7 +751,7 @@ pub(crate) fn v2_space_kind(kind: &str) -> steve_channel_api::SpaceKind {
     }
 }
 
-fn resolve_message_locator(
+pub(crate) fn resolve_message_locator(
     r: &mut impl steve_store::Read,
     ws: &str,
     conn_id: &str,
@@ -765,6 +765,12 @@ fn resolve_message_locator(
         hub_space_id,
         message_id,
     )?;
+    let belongs_to_space = ext.is_some()
+        || steve_store::channel_message_repo::ingress::source_space(r, ws, message_id)?.as_deref()
+            == Some(hub_space_id);
+    if !belongs_to_space {
+        return Ok(None);
+    }
     let src = steve_store::channel_message_repo::provider::source_id(r, message_id, conn_id)?;
     Ok(
         match (
@@ -1131,6 +1137,9 @@ impl Channels {
                 let is_proposed = steve_store::DecisionRows(r)
                     .open_for(ws, "item", item_id)?
                     .is_some_and(|d| d.kind == steve_store::base::DecisionKind::Propose.code());
+                let reaction_already_tracked =
+                    steve_store::channel_message_repo::reactions::get(r, &plan.message_id)?
+                        .is_some_and(|row| row.state != "cleared");
                 Ok(Some((
                     space,
                     remote_space,
@@ -1138,18 +1147,34 @@ impl Channels {
                     sender_account_id,
                     requester,
                     is_proposed,
+                    reaction_already_tracked,
                 )))
             })
             .ok()
             .flatten()?;
-        let (space, remote_space, trigger_locator, sender_account_id, requester, is_proposed) =
-            target_info;
+        let (
+            space,
+            remote_space,
+            trigger_locator,
+            sender_account_id,
+            requester,
+            is_proposed,
+            reaction_already_tracked,
+        ) = target_info;
 
         if !matches!(
             requester.kind,
             steve_channel_api::PrincipalKind::Human
                 | steve_channel_api::PrincipalKind::ExternalGuest
         ) {
+            if !reaction_already_tracked {
+                let intent = crate::fast_reaction::pick(&plan.text);
+                crate::reactions::record_scope_reaction(
+                    crate::reactions::REACTION_SURFACE_CHANNEL,
+                    intent.as_str(),
+                    crate::reactions::ScopeReactionOutcome::SilentGuard,
+                );
+            }
             tracing::debug!(
                 item_id,
                 space = %plan.space_id,
@@ -1165,6 +1190,14 @@ impl Channels {
             return None;
         }
         if is_proposed {
+            if !reaction_already_tracked {
+                let intent = crate::fast_reaction::pick(&plan.text);
+                crate::reactions::record_scope_reaction(
+                    crate::reactions::REACTION_SURFACE_CHANNEL,
+                    intent.as_str(),
+                    crate::reactions::ScopeReactionOutcome::SilentGuard,
+                );
+            }
             tracing::debug!(
                 item_id,
                 space = %plan.space_id,
@@ -2434,7 +2467,11 @@ impl Channels {
                 } else {
                     Finish::Done
                 };
-                self.react_finish(source, how).await;
+                match how {
+                    Finish::Done => self.react_inline_settle_message(source).await,
+                    Finish::Failed => self.react_append_finish(source, Finish::Failed).await,
+                    Finish::Clear => self.react_finish(source, Finish::Clear).await,
+                }
             }
             return Ok(None);
         }
@@ -2645,7 +2682,18 @@ impl Channels {
             return Ok(None);
         };
         if m.meta.get("error").is_some_and(|v| v == true) {
-            self.react_finish(&plan.message_id, Finish::Failed).await;
+            if self.is_owner_command_source(
+                ws,
+                Some(&plan.space_id),
+                &plan.message_id,
+                plan.mode == Mode::Own,
+                command,
+            ) {
+                self.react_append_finish(&plan.message_id, Finish::Failed)
+                    .await;
+            } else {
+                self.react_finish(&plan.message_id, Finish::Failed).await;
+            }
             // a trigger word answered as you: said in its thread too, as you; the reaction stays failed
             if command && plan.mode == Mode::Own {
                 let op = match self.claim_outbound_ref(&m, origin, OP_TRIGGER_FAILED)? {
@@ -3030,6 +3078,50 @@ impl Channels {
         Ok(Some(d))
     }
 
+    fn is_owner_command_source(
+        &self,
+        ws: &str,
+        space_id: Option<&str>,
+        message_id: &str,
+        mode_is_own: bool,
+        is_command: bool,
+    ) -> bool {
+        if !mode_is_own || !is_command {
+            return false;
+        }
+        self.store()
+            .read(|r| -> ChannelResult<bool> {
+                let Some(src) =
+                    steve_store::channel_message_repo::ingress::source(r, ws, message_id)?
+                else {
+                    return Ok(false);
+                };
+                if sender_is_owner(r, ws, src.party.as_deref())? {
+                    return Ok(true);
+                }
+                let resolved_space = match space_id {
+                    Some(id) => Some(id.to_owned()),
+                    None => {
+                        steve_store::channel_message_repo::ingress::source_space(r, ws, message_id)?
+                    }
+                };
+                let Some(space) = resolved_space
+                    .as_deref()
+                    .map(|sid| steve_store::channel_spaces::rows::get_in_workspace(r, ws, sid))
+                    .transpose()?
+                    .flatten()
+                else {
+                    return Ok(false);
+                };
+                if space.connection_id.is_empty() {
+                    return Ok(false);
+                }
+                let (mine, _) = bindings::connection_account(r, ws, &space.connection_id)?;
+                Ok(src.account.as_deref() == Some(mine.as_str()))
+            })
+            .unwrap_or(false)
+    }
+
     async fn conv_disconnected(
         &self,
         m: &steve_store::Message,
@@ -3067,10 +3159,29 @@ impl Channels {
                 Some(c) => c.generation.outcome == Outcome::Reply,
                 None => !as_you && self.fixed_or_routed_answer(m, origin)?,
             };
+        let is_command = turn
+            .as_ref()
+            .is_some_and(|o| o.meta["chan"]["command"] == true);
+        let space_id = turn
+            .as_ref()
+            .and_then(|o| o.meta["chan"]["space"].as_str())
+            .map(str::to_string);
         let source = turn.and_then(|o| o.meta["chan"]["message"].as_str().map(str::to_string));
         if let Some(cm) = &source {
-            self.react_finish(cm, if said { Finish::Failed } else { Finish::Clear })
-                .await;
+            if said
+                && self.is_owner_command_source(
+                    &m.workspace_id,
+                    space_id.as_deref(),
+                    cm,
+                    as_you,
+                    is_command,
+                )
+            {
+                self.react_append_finish(cm, Finish::Failed).await;
+            } else {
+                self.react_finish(cm, if said { Finish::Failed } else { Finish::Clear })
+                    .await;
+            }
         }
         if !said {
             return Ok(None);

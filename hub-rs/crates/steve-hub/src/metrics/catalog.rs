@@ -2394,6 +2394,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Thread router calls aborted because the model attempted tool use with tools_off. Labels: harness, model.",
     ),
     MetricSpec::counter(
+        "steve_scope_reaction_total",
+        Count,
+        "Deterministic instant acknowledgment and append-only terminal channel reactions. Labels: surface (channel, web), intent (inspect, action, questioning, approve, thanks, greeting, done, failed, cleared), outcome (sent, appended_done, appended_failed, fallback_ack, skipped, silent_guard).",
+    ),
+    MetricSpec::counter(
         "steve_security_refusals_total",
         Count,
         "Actions refused at a security or tenant boundary. Labels: boundary, reason.",

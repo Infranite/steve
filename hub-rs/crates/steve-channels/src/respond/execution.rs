@@ -2,6 +2,23 @@ use super::*;
 use std::ops::ControlFlow;
 
 impl Channels {
+    pub(super) async fn react_for_plan(&self, plan: &Plan) {
+        match plan.instant_intent {
+            Some(intent) => self.react_instant_intent(&plan.message_id, intent).await,
+            None => self.react_ack(&plan.message_id).await,
+        }
+    }
+
+    pub(super) async fn react_plan_failed(&self, plan: &Plan) {
+        if plan.instant_intent.is_some() {
+            self.react_append_finish(&plan.message_id, crate::reactions::Finish::Failed)
+                .await;
+        } else {
+            self.react_finish(&plan.message_id, crate::reactions::Finish::Failed)
+                .await;
+        }
+    }
+
     pub(super) async fn respond_without_grant(
         &self,
         plan: &Plan,
@@ -11,7 +28,7 @@ impl Channels {
         r.label = NO_SEND_AS_YOU.into();
         if let Some(i) = &plan.trigger {
             let handoff = self.begin_handoff(&plan.ws, &plan.space_id, &plan.message_id);
-            self.react_ack(&plan.message_id).await;
+            self.react_for_plan(plan).await;
             let _gate = handoff.gate().lock().await;
             if handoff.is_cancelled() {
                 drop(_gate);
@@ -31,8 +48,7 @@ impl Channels {
                         space = plan.space_id,
                         "command to the web conversation: {e}"
                     );
-                    self.react_finish(&plan.message_id, crate::reactions::Finish::Failed)
-                        .await;
+                    self.react_plan_failed(plan).await;
                     self.conv_failed(plan, &not_answered(&format!("{NO_SEND_AS_YOU}（{e}）")));
                 }
             }
@@ -160,8 +176,7 @@ impl Channels {
     ) -> ChannelResult<Response> {
         r.label = "触发语未接入，只记录".into();
         r.act = Act::Record;
-        self.react_finish(&plan.message_id, crate::reactions::Finish::Failed)
-            .await;
+        self.react_plan_failed(plan).await;
         let why = if !failed.is_empty() {
             failed.join("；")
         } else if self.thread().is_none() {

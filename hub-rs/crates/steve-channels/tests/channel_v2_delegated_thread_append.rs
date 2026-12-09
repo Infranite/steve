@@ -308,11 +308,15 @@ async fn acceptance_1_three_message_chinese_thread_loop_matches_owner_example() 
             .plain_fallback
             .contains("https://example.invalid/org/repo/actions/runs/987654")
     );
-    // Ack replaced by Done reaction on trigger message (no stale Ack remaining).
+    // Initial intent reaction is preserved while Done is appended without removal.
     let final_reactions = fake.stored_message(&trigger_loc).unwrap().reactions;
-    assert_eq!(final_reactions.len(), 1);
+    assert_eq!(final_reactions.len(), 2);
     assert_eq!(
         final_reactions[0].2,
+        steve_channel_api::EmojiRef::unicode(steve_types::ReactionIntent::Action.emoji())
+    );
+    assert_eq!(
+        final_reactions[1].2,
         steve_channel_api::EmojiRef::unicode(
             steve_channel_api::SemanticReaction::Done.default_unicode()
         )

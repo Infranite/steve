@@ -425,6 +425,7 @@ async fn a_channel_service_platform_is_localized_searchable_and_used_in_context_
         participation_mode: steve_types::ParticipationMode::Active,
         trigger: None,
         burst_message_ids: vec![m.message_id.clone()],
+        instant_intent: None,
     };
     let ctx = steve_i18n::with(steve_i18n::EN, || {
         h.env
