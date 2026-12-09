@@ -138,6 +138,42 @@ fn clean_opt_text(value: Option<&str>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Validates and normalizes an incoming candidate navigation link at the intake boundary.
+/// Allows only in-app `#/` routes and `http://` / `https://` URLs with a non-empty authority
+/// and no ASCII control characters or whitespace; rejects/strips everything else (`javascript:`,
+/// `data:`, `file:`, relative paths).
+pub fn sanitize_candidate_link(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    if trimmed.starts_with("#/") {
+        return Some(trimmed.to_owned());
+    }
+    let lower_prefix_len = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        8
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        7
+    } else {
+        return None;
+    };
+    let rest = &trimmed[lower_prefix_len..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let scheme = if lower_prefix_len == 8 {
+        "https://"
+    } else {
+        "http://"
+    };
+    Some(format!("{scheme}{rest}"))
+}
+
 /// Persists a `recorded` entry in `attention_candidates_log` and increments
 /// `steve_attention_candidates_total{outcome="recorded"}`. Shared by `steve-core::intake` for
 /// `ItemCandidate` / `Fyi` / `RecordOnly` gating.
@@ -154,6 +190,7 @@ pub fn record_candidate_in_tx(
     let conn = candidate.source.connection_key();
     let scope_key = candidate.source.scope_key();
     let title = strip_untrusted_fences(candidate.title.trim());
+    let clean_link = sanitize_candidate_link(candidate.link.as_deref());
     attention_intake::record_candidate(
         w,
         &NewCandidateLog {
@@ -168,7 +205,7 @@ pub fn record_candidate_in_tx(
             kind: candidate.kind.as_str(),
             dedupe_key: candidate.dedupe_key.trim(),
             title: &title,
-            link: candidate.link.as_deref(),
+            link: clean_link.as_deref(),
             outcome: "recorded",
             reason: Some(reason.as_str()),
             todo_id: None,
@@ -228,6 +265,12 @@ pub fn submit_owner_todo_in_tx(
         return Err(ApiError::Invalid(invalid));
     }
 
+    if Members::new(w).role(ws, owner)?.is_none() {
+        return Err(ApiError::Forbidden(
+            "candidate owner is not a member of this workspace".to_owned(),
+        ));
+    }
+
     if resolve_intake_state(w, registry, ws, &candidate.source)? == SourceIntakeState::RecordOnly {
         return record_candidate_in_tx(
             w,
@@ -250,12 +293,6 @@ pub fn submit_owner_todo_in_tx(
         ));
     }
 
-    if Members::new(w).role(ws, owner)?.is_none() {
-        return Err(ApiError::Forbidden(
-            "candidate owner is not a member of this workspace".to_owned(),
-        ));
-    }
-
     let (source_id, source_label, spec_opt) =
         resolve_source_meta(registry, &candidate.source, candidate_type);
     let source_kind = candidate.source.source_kind();
@@ -263,6 +300,7 @@ pub fn submit_owner_todo_in_tx(
     let clean_title = strip_untrusted_fences(candidate.title.trim())
         .trim()
         .to_owned();
+    let clean_link = sanitize_candidate_link(candidate.link.as_deref());
     let clean_link_label = clean_opt_text(candidate.link_label.as_deref());
     let clean_closed_label = clean_opt_text(candidate.closed_label.as_deref());
     let clean_requester = clean_opt_text(candidate.requester.as_deref());
@@ -276,19 +314,53 @@ pub fn submit_owner_todo_in_tx(
         match candidate.upstream {
             UpstreamState::Open => {
                 if existing.state == "open" && !existing.sync_detached {
-                    let next_text = (!clean_title.is_empty()).then_some(clean_title.as_str());
-                    Todos(w).update_from_upstream_open(
-                        ws,
-                        &existing.id,
-                        next_text,
-                        due,
-                        due_date.as_deref(),
-                        candidate.link.as_deref(),
-                        clean_link_label.as_deref(),
-                        clean_requester.as_deref(),
-                        now,
-                    )?;
-                } else if !existing.sync_detached {
+                    let owner_edited = !existing.writer.starts_with("source:");
+                    let next_text = (!owner_edited
+                        && !clean_title.is_empty()
+                        && clean_title != existing.fields.text)
+                        .then_some(clean_title.as_str());
+                    let next_due = (!owner_edited && due.is_some() && due != existing.fields.due)
+                        .then_some(due)
+                        .flatten();
+                    let next_due_date = (!owner_edited
+                        && due.is_none()
+                        && due_date.is_some()
+                        && due_date.as_deref() != existing.fields.due_date.as_deref())
+                    .then_some(due_date.as_deref())
+                    .flatten();
+                    let next_link = clean_link
+                        .as_deref()
+                        .filter(|v| Some(*v) != existing.source_link.as_deref());
+                    let next_link_label = clean_link_label
+                        .as_deref()
+                        .filter(|v| Some(*v) != existing.source_link_label.as_deref());
+                    let next_requester = clean_requester
+                        .as_deref()
+                        .filter(|v| Some(*v) != existing.requester.as_deref());
+                    let upstream_changed = existing.upstream_state != Some(UpstreamState::Open);
+                    if upstream_changed
+                        || next_text.is_some()
+                        || next_due.is_some()
+                        || next_due_date.is_some()
+                        || next_link.is_some()
+                        || next_link_label.is_some()
+                        || next_requester.is_some()
+                    {
+                        Todos(w).update_from_upstream_open(
+                            ws,
+                            &existing.id,
+                            next_text,
+                            next_due,
+                            next_due_date,
+                            next_link,
+                            next_link_label,
+                            next_requester,
+                            now,
+                        )?;
+                    }
+                } else if !existing.sync_detached
+                    && existing.upstream_state != Some(UpstreamState::Open)
+                {
                     Todos(w).set_upstream_state(
                         ws,
                         &existing.id,
@@ -308,13 +380,15 @@ pub fn submit_owner_todo_in_tx(
                     .as_deref()
                     .unwrap_or(source_label.as_str());
                 if existing.sync_detached {
-                    Todos(w).set_upstream_state(
-                        ws,
-                        &existing.id,
-                        candidate.upstream,
-                        Some(closed_tag),
-                        now,
-                    )?;
+                    if existing.upstream_state != Some(candidate.upstream) {
+                        Todos(w).set_upstream_state(
+                            ws,
+                            &existing.id,
+                            candidate.upstream,
+                            None,
+                            now,
+                        )?;
+                    }
                     metrics::counter!(
                         "steve_attention_upstream_sync_total",
                         "state" => "detached"
@@ -359,14 +433,8 @@ pub fn submit_owner_todo_in_tx(
                             state: target_state.to_owned(),
                         });
                     }
-                } else {
-                    Todos(w).set_upstream_state(
-                        ws,
-                        &existing.id,
-                        candidate.upstream,
-                        Some(closed_tag),
-                        now,
-                    )?;
+                } else if existing.upstream_state != Some(candidate.upstream) {
+                    Todos(w).set_upstream_state(ws, &existing.id, candidate.upstream, None, now)?;
                 }
                 emit_candidate_metric(conn, candidate_type, candidate.kind, "deduped");
                 return Ok(AttentionSubmitOutcome::Deduped {
@@ -377,14 +445,23 @@ pub fn submit_owner_todo_in_tx(
     }
 
     if candidate.upstream != UpstreamState::Open {
-        return record_candidate_in_tx(
-            w,
-            registry,
-            ws,
-            candidate,
-            AttentionRecordReason::UpstreamAlreadyClosed,
-            now,
-        );
+        let dismissed =
+            attention_intake::dismiss_capped_for_dedupe(w, ws, owner, conn, dedupe_key, now)?;
+        if dismissed > 0 {
+            emit_digest_event(w, ws, conn);
+            return record_candidate_in_tx(
+                w,
+                registry,
+                ws,
+                candidate,
+                AttentionRecordReason::UpstreamAlreadyClosed,
+                now,
+            );
+        }
+        emit_candidate_metric(conn, candidate_type, candidate.kind, "recorded");
+        return Ok(AttentionSubmitOutcome::Recorded {
+            reason: AttentionRecordReason::UpstreamAlreadyClosed,
+        });
     }
 
     if clean_title.is_empty() {
@@ -423,7 +500,7 @@ pub fn submit_owner_todo_in_tx(
     let recent =
         attention_intake::count_recent_created_for_connection(w, ws, owner, conn, rate_since)?;
     if recent >= INFERRED_TODO_PER_SOURCE_PER_HOUR {
-        attention_intake::record_candidate(
+        let inserted_new = attention_intake::upsert_active_capped(
             w,
             &NewCandidateLog {
                 ws,
@@ -437,7 +514,7 @@ pub fn submit_owner_todo_in_tx(
                 kind: candidate.kind.as_str(),
                 dedupe_key,
                 title: &clean_title,
-                link: candidate.link.as_deref(),
+                link: clean_link.as_deref(),
                 outcome: "capped",
                 reason: None,
                 todo_id: None,
@@ -446,7 +523,9 @@ pub fn submit_owner_todo_in_tx(
         )?;
         let count = attention_intake::count_active_noted_for_connection(w, ws, owner, conn)?;
         emit_candidate_metric(conn, candidate_type, candidate.kind, "capped");
-        emit_digest_event(w, ws, conn);
+        if inserted_new {
+            emit_digest_event(w, ws, conn);
+        }
         return Ok(AttentionSubmitOutcome::Capped {
             source_key: conn.to_owned(),
             count,
@@ -463,7 +542,7 @@ pub fn submit_owner_todo_in_tx(
     };
     let origin = TodoOrigin::inferred(candidate.source.clone());
     let writer = format!("source:{conn}");
-    let todo_id = Todos(w).insert(TodoInput {
+    let Some(todo_id) = Todos(w).insert_if_not_deduped(TodoInput {
         ws,
         owner,
         fields: &fields,
@@ -475,14 +554,25 @@ pub fn submit_owner_todo_in_tx(
             connection: Some(conn),
             dedupe_key: Some(dedupe_key),
             candidate_type: Some(candidate_type),
-            link: candidate.link.as_deref(),
+            link: clean_link.as_deref(),
             link_label: clean_link_label.as_deref(),
-            closed_label: clean_closed_label.as_deref(),
+            closed_label: None,
             upstream_state: Some(UpstreamState::Open),
             requester: clean_requester.as_deref(),
         },
         now,
-    })?;
+    })?
+    else {
+        let existing_id = Todos(w)
+            .find_by_source_dedupe(ws, owner, conn, dedupe_key)?
+            .map(|row| row.id);
+        emit_candidate_metric(conn, candidate_type, candidate.kind, "deduped");
+        return Ok(AttentionSubmitOutcome::Deduped {
+            todo_id: existing_id,
+        });
+    };
+
+    let _ = attention_intake::dismiss_capped_for_dedupe(w, ws, owner, conn, dedupe_key, now)?;
 
     attention_intake::record_candidate(
         w,
@@ -498,7 +588,7 @@ pub fn submit_owner_todo_in_tx(
             kind: candidate.kind.as_str(),
             dedupe_key,
             title: &clean_title,
-            link: candidate.link.as_deref(),
+            link: clean_link.as_deref(),
             outcome: "created",
             reason: None,
             todo_id: Some(&todo_id),
@@ -528,7 +618,7 @@ pub fn submit_owner_todo_in_tx(
             source_conv: None,
             source_message_id: None,
             source_label: Some(&source_label),
-            source_href: candidate.link.as_deref(),
+            source_href: clean_link.as_deref(),
             target_kind: Some("todo"),
             target_id: Some(&todo_id),
             parent_item_id: None,
@@ -552,40 +642,88 @@ pub fn submit_owner_todo_in_tx(
     Ok(AttentionSubmitOutcome::Created { todo_id })
 }
 
-/// Calls `provider.complete_upstream(...)` when the owner checks off an inferred to-do in Steve,
-/// ONLY if the provider declares `supports_complete_upstream = true` AND the owner enabled
+/// Captured parameters for dispatching an opt-in upstream completion write-back **after** the
+/// local database write transaction commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingUpstreamWriteBack {
+    pub ws: String,
+    pub todo_id: String,
+    pub source_ref: SourceRef,
+    pub dedupe_key: String,
+    pub candidate_type: String,
+}
+
+/// Pure read-only gate run inside the transaction: returns `Some(PendingUpstreamWriteBack)` ONLY
+/// if the provider declares `supports_complete_upstream = true` AND the owner enabled
 /// `complete_upstream` for that `(source_id, candidate_type)`.
-pub fn trigger_upstream_write_back_if_enabled(
-    w: &mut W<'_>,
+pub fn pending_upstream_write_back(
+    r: &mut impl Read,
     registry: &Registry,
     ws: &str,
     todo: &Todo,
-) -> ApiResult<bool> {
+) -> ApiResult<Option<PendingUpstreamWriteBack>> {
     let Some(source_ref) = todo.origin.source_ref() else {
-        return Ok(false);
+        return Ok(None);
     };
     let (Some(dedupe_key), Some(candidate_type)) = (
         todo.source_dedupe_key.as_deref(),
         todo.candidate_type.as_deref(),
     ) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(provider) = registry.item_source_for(source_ref) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(spec) = provider.attention_spec() else {
-        return Ok(false);
+        return Ok(None);
     };
     if !spec.supports_complete_upstream {
-        return Ok(false);
+        return Ok(None);
     }
     let opted_in =
-        attention_intake::get_type_setting(w, ws, &todo.owner, &spec.source_id, candidate_type)?
+        attention_intake::get_type_setting(r, ws, &todo.owner, &spec.source_id, candidate_type)?
             .is_some_and(|row| row.complete_upstream);
     if !opted_in {
-        return Ok(false);
+        return Ok(None);
     }
-    provider.complete_upstream(w, ws, source_ref, dedupe_key, candidate_type)
+    Ok(Some(PendingUpstreamWriteBack {
+        ws: ws.to_owned(),
+        todo_id: todo.id.clone(),
+        source_ref: source_ref.clone(),
+        dedupe_key: dedupe_key.to_owned(),
+        candidate_type: candidate_type.to_owned(),
+    }))
+}
+
+/// Dispatches `provider.complete_upstream(...)` **outside** any database write lock after local
+/// completion has committed. Errors are logged via `tracing::warn!` and never roll back the
+/// owner's local `done` state.
+pub fn dispatch_upstream_write_back(
+    registry: &Registry,
+    pending: &PendingUpstreamWriteBack,
+) -> bool {
+    let Some(provider) = registry.item_source_for(&pending.source_ref) else {
+        return false;
+    };
+    match provider.complete_upstream(
+        &pending.ws,
+        &pending.source_ref,
+        &pending.dedupe_key,
+        &pending.candidate_type,
+    ) {
+        Ok(dispatched) => dispatched,
+        Err(err) => {
+            tracing::warn!(
+                workspace = %pending.ws,
+                todo_id = %pending.todo_id,
+                candidate_type = %pending.candidate_type,
+                dedupe_key = %pending.dedupe_key,
+                error = %err,
+                "upstream todo completion write-back failed after local done commit"
+            );
+            false
+        }
+    }
 }
 
 /// Builds the owner's Settings view purely from registered [`AttentionSpec`] declarations.

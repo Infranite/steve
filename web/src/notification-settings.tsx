@@ -213,8 +213,8 @@ function AttentionSourcesSection({ workspace }: { workspace: string }) {
               {src.candidate_types.map((ct) => {
                 const key = `${src.source_id}:${ct.id}`
                 const pending = busy.has(key)
-                const ctLabel = attentionSpecText("attentionTypeLabels", ct.id, ct.label)
-                const ctDesc = ct.description ? attentionSpecText("attentionTypeDescs", ct.id, ct.description) : ""
+                const ctLabel = attentionSpecText("attentionTypeLabels", ct.id, ct.label, src.source_id)
+                const ctDesc = ct.description ? attentionSpecText("attentionTypeDescs", ct.id, ct.description, src.source_id) : ""
                 const rateText = ct.total_count > 0
                   ? t("manage:notify.attentionActRate", {
                       acted: Number(ct.acted_count),

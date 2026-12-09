@@ -154,9 +154,26 @@ pub fn complete_asked_me_on_owner_reply(
     now: i64,
 ) -> Result<Vec<String>> {
     let key = conv.key();
-    let open = Todos(w).open_asked_me_for_conv(ws, owner, &key, reply_at)?;
+    let open = Todos(w).open_asked_me_for_conv(ws, owner, &key)?;
     let mut closed = Vec::new();
     for td in open {
+        let msg_ids: Vec<String> = Todos(w)
+            .sources(&td.id)?
+            .into_iter()
+            .filter_map(|(c, mid)| (c == key).then_some(mid))
+            .collect();
+        let source_at = if msg_ids.is_empty() {
+            td.created
+        } else {
+            crate::conv::by_ids(w, ws, conv, &msg_ids)?
+                .into_iter()
+                .map(|m| m.at)
+                .max()
+                .unwrap_or(td.created)
+        };
+        if source_at > reply_at {
+            continue;
+        }
         let conn = td
             .source_connection
             .as_deref()

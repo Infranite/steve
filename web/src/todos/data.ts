@@ -73,6 +73,8 @@ export function applyOptimisticTodoState(id: string, state: TodoState, now = Dat
     return {
       ...td,
       state,
+      writer: td.writer.startsWith("source:") ? (st.me?.user_id ?? "you") : td.writer,
+      source_closed_label: null,
       closed: state === "done" ? now : state === "open" ? null : td.closed,
       updated: now,
     }

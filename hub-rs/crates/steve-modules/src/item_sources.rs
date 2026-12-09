@@ -84,12 +84,12 @@ pub trait ItemSourceProvider: Send + Sync {
         None
     }
 
-    /// Optional upstream completion write-back invoked ONLY when `attention_spec()` sets
-    /// `supports_complete_upstream = true` AND the owner explicitly turned the switch on.
-    /// Returns `true` when the completion was dispatched/queued upstream.
+    /// Optional upstream completion write-back invoked **outside** any database write transaction
+    /// ONLY when `attention_spec()` sets `supports_complete_upstream = true` AND the owner
+    /// explicitly turned the switch on. Returns `true` when the completion was dispatched/queued
+    /// upstream; errors are logged and never roll back the owner's local completion.
     fn complete_upstream(
         &self,
-        _w: &mut steve_store::W<'_>,
         _ws: &str,
         _source: &SourceRef,
         _dedupe_key: &str,

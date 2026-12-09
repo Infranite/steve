@@ -198,6 +198,9 @@ CREATE TRIGGER goal_wait_alarms_delete AFTER DELETE ON todo_waits BEGIN
     ON CONFLICT DO NOTHING;
 END;
 
+CREATE INDEX IF NOT EXISTS todo_refs_conv
+    ON todo_refs(conv, todo_id);
+
 -- Per-owner switches generated directly from declared `AttentionSpec.candidate_types`.
 CREATE TABLE attention_type_settings (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -252,6 +255,11 @@ CREATE INDEX attention_candidates_act_rate
 CREATE INDEX attention_candidates_todo
     ON attention_candidates_log(workspace_id, todo_id)
     WHERE todo_id IS NOT NULL;
+CREATE UNIQUE INDEX attention_candidates_active_capped
+    ON attention_candidates_log(workspace_id, owner, source_connection, dedupe_key)
+    WHERE outcome = 'capped' AND dismissed_at IS NULL;
+CREATE INDEX attention_candidates_prune
+    ON attention_candidates_log(workspace_id, created_at);
 
 -- Tracks low act-rate review decision cards so Steve opens at most one per type per window.
 CREATE TABLE attention_type_reviews (
@@ -261,7 +269,7 @@ CREATE TABLE attention_type_reviews (
     source_id TEXT NOT NULL,
     candidate_type TEXT NOT NULL,
     decision_id TEXT UNIQUE,
-    state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'disabled', 'kept')),
+    state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'disabled', 'kept', 'expired')),
     acted_count INTEGER NOT NULL,
     total_count INTEGER NOT NULL,
     window_start INTEGER NOT NULL,

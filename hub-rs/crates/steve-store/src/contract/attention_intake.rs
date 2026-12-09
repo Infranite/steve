@@ -79,8 +79,16 @@ pub struct ActRateStats {
     pub total: u64,
 }
 
-const MAX_NOTED_ROWS_SCAN: u64 = 200;
-const MAX_NOTED_ENTRIES_PER_BUCKET: usize = 20;
+const MAX_NOTED_BUCKETS: u64 = 100;
+const MAX_NOTED_ENTRIES_PER_BUCKET: u64 = 20;
+
+/// Retention window for historical `attention_candidates_log` rows; exceeds the 14-day act-rate
+/// review window with a safety margin while bounding unbounded growth.
+pub const CANDIDATE_LOG_RETENTION_DAYS: i64 = 30;
+/// [`CANDIDATE_LOG_RETENTION_DAYS`] in milliseconds.
+pub const CANDIDATE_LOG_RETENTION_MS: i64 = CANDIDATE_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+/// Maximum candidate log rows deleted in one maintenance batch to keep write transactions brief.
+pub const CANDIDATE_LOG_PRUNE_BATCH: u64 = 500;
 
 fn type_setting_row(r: &Row<'_>) -> Result<TypeSettingRow> {
     let enabled: i64 = r.get(2)?;
@@ -317,6 +325,126 @@ pub fn record_candidate(w: &mut W<'_>, entry: &NewCandidateLog<'_>) -> Result<St
     Ok(id)
 }
 
+/// Inserts a new active `capped` row for `(ws, owner, source_connection, dedupe_key)` or updates
+/// the existing undismissed `capped` row in place without duplicating it. Returns `true` when a
+/// new row was inserted (caller should emit a digest update), `false` when updated/deduped.
+pub fn upsert_active_capped(w: &mut W<'_>, entry: &NewCandidateLog<'_>) -> Result<bool> {
+    let updated = w.exec(
+        Query::update()
+            .table("attention_candidates_log")
+            .values([
+                ("source_id", entry.source_id.into()),
+                ("source_kind", entry.source_kind.into()),
+                ("source_label", entry.source_label.into()),
+                ("scope_key", entry.scope_key.into()),
+                ("candidate_type", entry.candidate_type.into()),
+                ("title", entry.title.into()),
+                ("link", entry.link.into()),
+                ("reason", entry.reason.into()),
+                ("created_at", entry.now.into()),
+            ])
+            .and_where(Expr::col("workspace_id").eq(entry.ws))
+            .and_where(Expr::col("owner").eq(entry.owner))
+            .and_where(Expr::col("source_connection").eq(entry.source_connection))
+            .and_where(Expr::col("dedupe_key").eq(entry.dedupe_key))
+            .and_where(Expr::col("outcome").eq("capped"))
+            .and_where(Expr::col("dismissed_at").is_null()),
+    )?;
+    if updated > 0 {
+        return Ok(false);
+    }
+    let id = uid("ac");
+    let inserted = w.exec(
+        Query::insert()
+            .into_table("attention_candidates_log")
+            .columns([
+                "id",
+                "workspace_id",
+                "owner",
+                "source_id",
+                "source_connection",
+                "source_kind",
+                "source_label",
+                "scope_key",
+                "candidate_type",
+                "kind",
+                "dedupe_key",
+                "title",
+                "link",
+                "outcome",
+                "reason",
+                "todo_id",
+                "created_at",
+            ])
+            .values_panic([
+                id.as_str().into(),
+                entry.ws.into(),
+                entry.owner.into(),
+                entry.source_id.into(),
+                entry.source_connection.into(),
+                entry.source_kind.into(),
+                entry.source_label.into(),
+                entry.scope_key.into(),
+                entry.candidate_type.into(),
+                entry.kind.into(),
+                entry.dedupe_key.into(),
+                entry.title.into(),
+                entry.link.into(),
+                "capped".into(),
+                entry.reason.into(),
+                entry.todo_id.into(),
+                entry.now.into(),
+            ])
+            .on_conflict(OnConflict::new().do_nothing().to_owned()),
+    )?;
+    Ok(inserted > 0)
+}
+
+/// Dismisses any active `capped` row matching `(ws, owner, source_connection, dedupe_key)` (for
+/// example once the candidate is subsequently created as a to-do or closed upstream).
+pub fn dismiss_capped_for_dedupe(
+    w: &mut W<'_>,
+    ws: &str,
+    owner: &str,
+    source_connection: &str,
+    dedupe_key: &str,
+    now: i64,
+) -> Result<u64> {
+    w.exec(
+        Query::update()
+            .table("attention_candidates_log")
+            .value("dismissed_at", now)
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("owner").eq(owner))
+            .and_where(Expr::col("source_connection").eq(source_connection))
+            .and_where(Expr::col("dedupe_key").eq(dedupe_key))
+            .and_where(Expr::col("outcome").eq("capped"))
+            .and_where(Expr::col("dismissed_at").is_null()),
+    )
+}
+
+/// Deletes historical `attention_candidates_log` rows older than `before` (capped at `limit` rows
+/// per pass), strictly preserving active undismissed `capped` rows.
+pub fn prune_candidate_log(w: &mut W<'_>, ws: &str, before: i64, limit: u64) -> Result<u64> {
+    let mut sub = Query::select();
+    sub.column("id")
+        .from("attention_candidates_log")
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("created_at").lt(before))
+        .and_where(
+            Expr::col("outcome")
+                .ne("capped")
+                .or(Expr::col("dismissed_at").is_not_null()),
+        )
+        .order_by("created_at", Order::Asc)
+        .limit(std::cmp::max(limit, 1));
+    w.exec(
+        Query::delete()
+            .from_table("attention_candidates_log")
+            .and_where(Expr::col("id").in_subquery(sub)),
+    )
+}
+
 pub fn count_recent_created_for_connection(
     r: &mut impl Read,
     ws: &str,
@@ -367,89 +495,84 @@ pub fn list_noted_buckets(
     ws: &str,
     owner: &str,
 ) -> Result<Vec<AttentionNotedBucket>> {
-    struct RawNoted {
-        id: String,
+    struct BucketSummary {
         source_connection: String,
         source_kind: String,
         source_label: String,
-        candidate_type: String,
-        title: String,
-        link: Option<String>,
-        outcome: String,
-        reason: Option<String>,
-        created_at: i64,
+        count: u64,
+        latest_at: i64,
     }
-    let rows = r.all(
+    let summaries = r.all(
         Query::select()
-            .columns([
-                "id",
-                "source_connection",
-                "source_kind",
-                "source_label",
-                "candidate_type",
-                "title",
-                "link",
-                "outcome",
-                "reason",
-                "created_at",
-            ])
+            .column("source_connection")
+            .expr(Func::max(Expr::col("source_kind")))
+            .expr(Func::max(Expr::col("source_label")))
+            .expr(Func::count(Expr::col("id")))
+            .expr(Func::max(Expr::col("created_at")))
             .from("attention_candidates_log")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("owner").eq(owner))
             .and_where(Expr::col("outcome").eq("capped"))
             .and_where(Expr::col("dismissed_at").is_null())
-            .order_by("created_at", Order::Desc)
-            .limit(MAX_NOTED_ROWS_SCAN),
+            .group_by_col("source_connection")
+            .order_by_expr(Func::max(Expr::col("created_at")).into(), Order::Desc)
+            .order_by("source_connection", Order::Asc)
+            .limit(MAX_NOTED_BUCKETS),
         |row| {
-            Ok(RawNoted {
-                id: row.get(0)?,
-                source_connection: row.get(1)?,
-                source_kind: row.get(2)?,
-                source_label: row.get(3)?,
-                candidate_type: row.get(4)?,
-                title: row.get(5)?,
-                link: row.get(6)?,
-                outcome: row.get(7)?,
-                reason: row.get(8)?,
-                created_at: row.get(9)?,
+            let count: i64 = row.get(3)?;
+            Ok(BucketSummary {
+                source_connection: row.get(0)?,
+                source_kind: row.get(1)?,
+                source_label: row.get(2)?,
+                count: u64::try_from(count).unwrap_or(0),
+                latest_at: row.get(4)?,
             })
         },
     )?;
 
-    let mut map: BTreeMap<String, AttentionNotedBucket> = BTreeMap::new();
-    for item in rows {
-        let bucket = map
-            .entry(item.source_connection.clone())
-            .or_insert_with(|| AttentionNotedBucket {
-                source_key: item.source_connection.clone(),
-                source_kind: item.source_kind.clone(),
-                source_label: item.source_label.clone(),
-                count: 0,
-                latest_at: item.created_at,
-                entries: Vec::new(),
-            });
-        bucket.count += 1;
-        if item.created_at > bucket.latest_at {
-            bucket.latest_at = item.created_at;
-        }
-        if bucket.entries.len() < MAX_NOTED_ENTRIES_PER_BUCKET {
-            bucket.entries.push(AttentionNotedEntry {
-                id: item.id,
-                candidate_type: item.candidate_type,
-                title: item.title,
-                link: item.link,
-                created_at: item.created_at,
-                outcome: item.outcome,
-                reason: item.reason,
-            });
-        }
+    let mut out = Vec::with_capacity(summaries.len());
+    for sum in summaries {
+        let entries = r.all(
+            Query::select()
+                .columns([
+                    "id",
+                    "candidate_type",
+                    "title",
+                    "link",
+                    "outcome",
+                    "reason",
+                    "created_at",
+                ])
+                .from("attention_candidates_log")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("owner").eq(owner))
+                .and_where(Expr::col("source_connection").eq(sum.source_connection.as_str()))
+                .and_where(Expr::col("outcome").eq("capped"))
+                .and_where(Expr::col("dismissed_at").is_null())
+                .order_by("created_at", Order::Desc)
+                .order_by("id", Order::Asc)
+                .limit(MAX_NOTED_ENTRIES_PER_BUCKET),
+            |row| {
+                Ok(AttentionNotedEntry {
+                    id: row.get(0)?,
+                    candidate_type: row.get(1)?,
+                    title: row.get(2)?,
+                    link: row.get(3)?,
+                    outcome: row.get(4)?,
+                    reason: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            },
+        )?;
+        out.push(AttentionNotedBucket {
+            source_key: sum.source_connection,
+            source_kind: sum.source_kind,
+            source_label: sum.source_label,
+            count: sum.count,
+            latest_at: sum.latest_at,
+            entries,
+        });
     }
-    let mut out: Vec<AttentionNotedBucket> = map.into_values().collect();
-    out.sort_by(|a, b| {
-        b.latest_at
-            .cmp(&a.latest_at)
-            .then_with(|| a.source_key.cmp(&b.source_key))
-    });
     Ok(out)
 }
 
@@ -562,7 +685,7 @@ pub fn has_recent_or_open_review(
             .and_where(
                 Expr::col("state")
                     .eq("open")
-                    .or(Expr::col("created_at").gte(since)),
+                    .or(Expr::col("updated_at").gte(since)),
             )
             .limit(1),
         |row| row.get::<String>(0),

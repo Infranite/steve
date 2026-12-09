@@ -644,6 +644,14 @@ CREATE UNIQUE INDEX todos_source_dedupe
 CREATE INDEX todos_origin_kind
     ON todos(workspace_id, owner, origin_kind, state, created);
 
+CREATE TABLE todo_refs (
+    todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+    conv TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (todo_id, conv, message_id)
+);
+CREATE INDEX todo_refs_conv ON todo_refs(conv, todo_id);
+
 CREATE TABLE todo_waits (
     todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('item', 'decision', 'time', 'party', 'source')),
@@ -703,6 +711,11 @@ CREATE INDEX attention_candidates_act_rate
 CREATE INDEX attention_candidates_todo
     ON attention_candidates_log(workspace_id, todo_id)
     WHERE todo_id IS NOT NULL;
+CREATE UNIQUE INDEX attention_candidates_active_capped
+    ON attention_candidates_log(workspace_id, owner, source_connection, dedupe_key)
+    WHERE outcome = 'capped' AND dismissed_at IS NULL;
+CREATE INDEX attention_candidates_prune
+    ON attention_candidates_log(workspace_id, created_at);
 
 CREATE TABLE attention_type_reviews (
     id TEXT PRIMARY KEY,
@@ -711,7 +724,7 @@ CREATE TABLE attention_type_reviews (
     source_id TEXT NOT NULL,
     candidate_type TEXT NOT NULL,
     decision_id TEXT UNIQUE,
-    state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'disabled', 'kept')),
+    state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'disabled', 'kept', 'expired')),
     acted_count BIGINT NOT NULL,
     total_count BIGINT NOT NULL,
     window_start BIGINT NOT NULL,

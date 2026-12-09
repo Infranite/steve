@@ -274,6 +274,8 @@ async fn update_source_type(
         return Err(ApiError::invalid("enabled"));
     }
     m.blocking(move |m| {
+        m.store
+            .read(|r| steve_store::feed::member(r, &who.ws, &who.me).map_err(error))?;
         let Some(spec) = m
             .registry
             .attention_specs()
@@ -962,7 +964,6 @@ mod tests {
             }
             fn complete_upstream(
                 &self,
-                _: &mut steve_store::W<'_>,
                 _: &str,
                 _: &SourceRef,
                 _: &str,
@@ -1094,7 +1095,8 @@ mod tests {
         );
         let row = e.store().read(|r| Todos(r).get(WS, &id1)).unwrap().unwrap();
         assert_eq!(row.writer, "source:conn_stub");
-        e.store()
+        let (_, _, wb_reopen) = e
+            .store()
             .write(|w| {
                 steve_digest::api::set_todo_state_with_registry(
                     w,
@@ -1111,6 +1113,7 @@ mod tests {
                 )
             })
             .unwrap();
+        assert!(wb_reopen.is_none());
         let detached = e
             .store()
             .write(|w| {
@@ -1135,7 +1138,8 @@ mod tests {
 
         // 3. Real-gate conformance #4 (write-back ONLY when declared AND opted in).
         supports_wb.store(true, Ordering::SeqCst);
-        e.store()
+        let (_, _, wb_off) = e
+            .store()
             .write(|w| {
                 steve_digest::api::set_todo_state_with_registry(
                     w,
@@ -1152,6 +1156,7 @@ mod tests {
                 )
             })
             .unwrap();
+        assert!(wb_off.is_none(), "opt-in switch is off");
         assert_eq!(wb_calls.load(Ordering::SeqCst), 0, "opt-in switch is off");
 
         let (ok_wb, updated) = call(
@@ -1181,7 +1186,8 @@ mod tests {
                 }
             })
             .unwrap();
-        e.store()
+        let (_, _, wb_on) = e
+            .store()
             .write(|w| {
                 steve_digest::api::set_todo_state_with_registry(
                     w,
@@ -1198,6 +1204,11 @@ mod tests {
                 )
             })
             .unwrap();
+        let wb_on = wb_on.expect("declared + opted in must return pending write-back");
+        assert!(steve_modules::attention::dispatch_upstream_write_back(
+            &e.modules.registry,
+            &wb_on,
+        ));
         assert_eq!(wb_calls.load(Ordering::SeqCst), 1, "declared + opted in");
 
         // 4. Record-only source records every kind (OwnerTodo + Fyi).
@@ -1311,5 +1322,556 @@ mod tests {
                 .unwrap()
                 >= 2
         );
+
+        // P1-1: AttentionTypeReviewDecisions::expire writes state='expired' cleanly under CHECK.
+        e.store()
+            .write(|w| {
+                use steve_modules::decisions::DecisionHandler;
+                steve_modules::attention::AttentionTypeReviewDecisions.expire(w, &dec)
+            })
+            .unwrap();
+        let expired_row = e
+            .store()
+            .read(|r| attention_intake::get_type_review_by_decision(r, WS, &dec.id))
+            .unwrap()
+            .expect("review row");
+        assert_eq!(expired_row.state, "expired");
+    }
+
+    #[tokio::test]
+    async fn r2_p1_regressions_closed_label_capped_dedupe_cooldown_edits_and_writeback() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use steve_modules::ApiResult;
+        use steve_modules::attention::{
+            dispatch_upstream_write_back, evaluate_attention_act_rates, sanitize_candidate_link,
+            submit_owner_todo_in_tx,
+        };
+        use steve_modules::item_sources::{
+            ItemSourceProvider, SourceIntakeState, SourceOptionResult,
+        };
+        use steve_modules::testkit::{ME, TestEnv, WS};
+        use steve_store::attention_intake;
+        use steve_store::digest::Todos;
+        use steve_types::{
+            AUTO_OUTPUT_REVIEW_MIN_SAMPLES, AUTO_OUTPUT_REVIEW_WINDOW_MS, AttentionCandidate,
+            AttentionRecordReason, AttentionSpec, AttentionSubmitOutcome, CandidateKind,
+            CandidateType, INFERRED_TODO_PER_SOURCE_PER_HOUR, SourceDecisionOption, SourceRef,
+            TodoDue, UpstreamState,
+        };
+
+        struct FailingWbProvider {
+            store_slot: Arc<std::sync::OnceLock<steve_store::Store>>,
+            fail: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl ItemSourceProvider for FailingWbProvider {
+            fn id(&self) -> &'static str {
+                "fail_tracker"
+            }
+            fn supports(&self, s: &SourceRef) -> bool {
+                matches!(s, SourceRef::FlowSource { source, .. } if source == "fail_tracker")
+            }
+            fn intake_mode(
+                &self,
+                _: &mut steve_store::W<'_>,
+                _: &str,
+                _: &SourceRef,
+            ) -> ApiResult<SourceIntakeState> {
+                Ok(SourceIntakeState::Propose)
+            }
+            fn proposal_options(
+                &self,
+                _: &mut steve_store::W<'_>,
+                _: &str,
+                _: &SourceRef,
+            ) -> ApiResult<Vec<SourceDecisionOption>> {
+                Ok(Vec::new())
+            }
+            fn apply_option(
+                &self,
+                _: &mut steve_store::W<'_>,
+                _: &str,
+                _: &str,
+                _: &SourceRef,
+                _: &str,
+                _: i64,
+            ) -> ApiResult<SourceOptionResult> {
+                Ok(SourceOptionResult::default())
+            }
+            fn attention_spec(&self) -> Option<AttentionSpec> {
+                Some(AttentionSpec {
+                    source_id: "fail_tracker".into(),
+                    source_label: "Fail Tracker".into(),
+                    candidate_types: vec![CandidateType {
+                        id: "task".into(),
+                        label: "Task".into(),
+                        description: None,
+                        default_enabled: true,
+                    }],
+                    supports_state_sync: true,
+                    supports_complete_upstream: true,
+                })
+            }
+            fn complete_upstream(
+                &self,
+                ws: &str,
+                _: &SourceRef,
+                _: &str,
+                _: &str,
+            ) -> ApiResult<bool> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(st) = self.store_slot.get() {
+                    // Proves the caller is NOT holding the SQLite write transaction lock.
+                    let _ = st.write(|w| {
+                        let _ = attention_intake::list_type_settings(w, ws, ME)?;
+                        Ok::<_, steve_store::StoreError>(())
+                    });
+                }
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(ApiError::Internal("upstream 503".into()));
+                }
+                Ok(true)
+            }
+        }
+
+        let store_slot = Arc::new(std::sync::OnceLock::new());
+        let fail = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slot_c = store_slot.clone();
+        let fail_c = fail.clone();
+        let calls_c = calls.clone();
+        let e = TestEnv::new(move |reg| {
+            reg.item_source(Box::new(FailingWbProvider {
+                store_slot: slot_c,
+                fail: fail_c,
+                calls: calls_c,
+            }));
+        });
+        let _ = store_slot.set(e.store().clone());
+        steve_store::testkit::flow::seed_workspace(e.store()).unwrap();
+
+        let mk =
+            |dk: &str, title: &str, up: UpstreamState, link: Option<&str>| AttentionCandidate {
+                source: SourceRef::FlowSource {
+                    connection_id: Some("conn_ft".into()),
+                    source: "fail_tracker".into(),
+                    scope_ext_id: Some("proj/a".into()),
+                },
+                dedupe_key: dk.into(),
+                candidate_type: "task".into(),
+                kind: CandidateKind::OwnerTodo,
+                title: title.into(),
+                owner_user_id: ME.into(),
+                requester: Some("alice".into()),
+                due: Some(TodoDue::Date("2026-12-20".into())),
+                upstream: up,
+                link: link.map(str::to_owned),
+                link_label: Some("FT-1".into()),
+                closed_label: Some("GitHub".into()),
+                inferred_kind: None,
+            };
+        let t0 = 1_760_000_000_000_i64;
+
+        // P2: sanitize_candidate_link strips javascript:/data: and normalizes uppercase HTTPS://.
+        assert_eq!(
+            sanitize_candidate_link(Some("HTTPS://example.com/Path")),
+            Some("https://example.com/Path".into())
+        );
+        assert_eq!(
+            sanitize_candidate_link(Some("#/items/ST-1")),
+            Some("#/items/ST-1".into())
+        );
+        assert_eq!(sanitize_candidate_link(Some("javascript:alert(1)")), None);
+        assert_eq!(sanitize_candidate_link(Some("data:text/html,hi")), None);
+
+        // P2: non-member rejected BEFORE logging Fyi rows.
+        let mut outsider = mk("out1", "Spy", UpstreamState::Open, None);
+        outsider.owner_user_id = "usr_outsider".into();
+        outsider.kind = CandidateKind::Fyi;
+        let outsider_err = e
+            .store()
+            .write(|w| submit_owner_todo_in_tx(w, &e.modules.registry, WS, &outsider, t0))
+            .expect_err("non-member Fyi must be refused");
+        assert!(matches!(outsider_err, ApiError::Forbidden(_)));
+        assert_eq!(
+            e.store()
+                .read(|r| attention_intake::count_recorded_by_reason(r, WS, "usr_outsider", "fyi"))
+                .unwrap(),
+            0
+        );
+
+        // P1-2: Open insert persists closed_label = None; manual done keeps closed_label = None
+        // even when upstream later reports Done.
+        let todo_id = e
+            .store()
+            .write(|w| {
+                match submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &mk(
+                        "t1",
+                        "Initial title",
+                        UpstreamState::Open,
+                        Some("HTTPS://example.com/1"),
+                    ),
+                    t0,
+                )? {
+                    AttentionSubmitOutcome::Created { todo_id } => Ok::<_, ApiError>(todo_id),
+                    other => panic!("{other:?}"),
+                }
+            })
+            .unwrap();
+        let inserted = e
+            .store()
+            .read(|r| Todos(r).get(WS, &todo_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(inserted.source_closed_label, None);
+        assert_eq!(
+            inserted.source_link.as_deref(),
+            Some("https://example.com/1")
+        );
+
+        // P1-8: Unchanged upstream open poll skips UPDATE (`updated` does not move).
+        e.store()
+            .write(|w| {
+                submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &mk(
+                        "t1",
+                        "Initial title",
+                        UpstreamState::Open,
+                        Some("https://example.com/1"),
+                    ),
+                    t0 + 10_000,
+                )
+            })
+            .unwrap();
+        let after_noop = e
+            .store()
+            .read(|r| Todos(r).get(WS, &todo_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_noop.updated, t0,
+            "unchanged poll must not bump updated"
+        );
+
+        // P1-8: Owner edit sets writer away from `source:*`; upstream open poll preserves owner text/due.
+        e.store()
+            .write(|w| {
+                let mut f = after_noop.fields.clone();
+                f.text = "Owner custom title".into();
+                f.due_date = Some("2026-12-31".into());
+                Todos(w).change_fields(WS, &todo_id, &f, t0 + 20_000)?;
+                Todos(w).set_writer(WS, &todo_id, ME, t0 + 20_000)?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+        e.store()
+            .write(|w| {
+                submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &mk(
+                        "t1",
+                        "Upstream renamed",
+                        UpstreamState::Open,
+                        Some("https://example.com/1"),
+                    ),
+                    t0 + 30_000,
+                )
+            })
+            .unwrap();
+        let after_edit_poll = e
+            .store()
+            .read(|r| Todos(r).get(WS, &todo_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_edit_poll.fields.text, "Owner custom title");
+        assert_eq!(
+            after_edit_poll.fields.due_date.as_deref(),
+            Some("2026-12-31")
+        );
+        assert_eq!(after_edit_poll.updated, t0 + 20_000);
+
+        // P1-6: Failing upstream write-back does NOT roll back owner's local `done`.
+        e.store()
+            .write(|w| {
+                attention_intake::upsert_type_setting(
+                    w,
+                    WS,
+                    ME,
+                    "fail_tracker",
+                    "task",
+                    true,
+                    true,
+                    t0 + 31_000,
+                )
+            })
+            .unwrap();
+        let (_, _, pending) = e
+            .store()
+            .write(|w| {
+                steve_digest::api::set_todo_state_with_registry(
+                    w,
+                    Some(&e.modules.registry),
+                    WS,
+                    ME,
+                    ME,
+                    &todo_id,
+                    "done",
+                    None,
+                    None,
+                    "you",
+                    t0 + 32_000,
+                )
+            })
+            .unwrap();
+        let pending = pending.expect("write-back should be pending");
+        assert!(!dispatch_upstream_write_back(&e.modules.registry, &pending));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let done_row = e
+            .store()
+            .read(|r| Todos(r).get(WS, &todo_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(done_row.state, "done");
+        assert_eq!(done_row.writer, ME);
+        assert_eq!(done_row.source_closed_label, None);
+
+        // Upstream Done after manual check-off MUST NOT stamp `source_closed_label`.
+        e.store()
+            .write(|w| {
+                submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &mk("t1", "Upstream renamed", UpstreamState::Done, None),
+                    t0 + 33_000,
+                )
+            })
+            .unwrap();
+        let still_manual = e
+            .store()
+            .read(|r| Todos(r).get(WS, &todo_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_manual.writer, ME);
+        assert_eq!(still_manual.source_closed_label, None);
+
+        // P1-3: Upstream Done with NO prior open/capped row skips noisy log insertion.
+        let closed_new = e
+            .store()
+            .write(|w| {
+                submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &mk("never_seen", "Old PR", UpstreamState::Done, None),
+                    t0 + 34_000,
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            closed_new,
+            AttentionSubmitOutcome::Recorded {
+                reason: AttentionRecordReason::UpstreamAlreadyClosed
+            }
+        );
+        assert_eq!(
+            e.store()
+                .read(|r| attention_intake::count_recorded_by_reason(
+                    r,
+                    WS,
+                    ME,
+                    "upstream_already_closed"
+                ))
+                .unwrap(),
+            0
+        );
+
+        // P1-3: Fill hourly cap, repeat same capped dedupe_key -> count stays 1; upstream Done dismisses it.
+        for i in 1..INFERRED_TODO_PER_SOURCE_PER_HOUR {
+            let dk = format!("fill_{i}");
+            let _ = e
+                .store()
+                .write(|w| {
+                    submit_owner_todo_in_tx(
+                        w,
+                        &e.modules.registry,
+                        WS,
+                        &mk(&dk, &dk, UpstreamState::Open, None),
+                        t0 + 40_000 + i as i64,
+                    )
+                })
+                .unwrap();
+        }
+        for poll in 0..3 {
+            let out = e
+                .store()
+                .write(|w| {
+                    submit_owner_todo_in_tx(
+                        w,
+                        &e.modules.registry,
+                        WS,
+                        &mk(
+                            "cap_a",
+                            &format!("Capped A v{poll}"),
+                            UpstreamState::Open,
+                            None,
+                        ),
+                        t0 + 50_000 + poll,
+                    )
+                })
+                .unwrap();
+            assert_eq!(
+                out,
+                AttentionSubmitOutcome::Capped {
+                    source_key: "conn_ft".into(),
+                    count: 1
+                }
+            );
+        }
+        // Create a second capped item that will be created later after the hourly window passes.
+        let _ = e
+            .store()
+            .write(|w| {
+                submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &mk("cap_b", "Capped B", UpstreamState::Open, None),
+                    t0 + 50_010,
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            e.store()
+                .read(|r| attention_intake::count_active_noted_for_connection(r, WS, ME, "conn_ft"))
+                .unwrap(),
+            2
+        );
+        // Closing cap_a upstream dismisses its active capped row.
+        let _ = e
+            .store()
+            .write(|w| {
+                submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &mk("cap_a", "Capped A", UpstreamState::Done, None),
+                    t0 + 50_020,
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            e.store()
+                .read(|r| attention_intake::count_active_noted_for_connection(r, WS, ME, "conn_ft"))
+                .unwrap(),
+            1
+        );
+        // Creating cap_b after the hourly window dismisses cap_b's active capped row.
+        let after_hour = t0 + 2 * 3_600_000;
+        let created_b = e
+            .store()
+            .write(|w| {
+                submit_owner_todo_in_tx(
+                    w,
+                    &e.modules.registry,
+                    WS,
+                    &mk("cap_b", "Capped B", UpstreamState::Open, None),
+                    after_hour,
+                )
+            })
+            .unwrap();
+        assert!(matches!(created_b, AttentionSubmitOutcome::Created { .. }));
+        assert_eq!(
+            e.store()
+                .read(|r| attention_intake::count_active_noted_for_connection(r, WS, ME, "conn_ft"))
+                .unwrap(),
+            0
+        );
+
+        // P1-4 & P1-7: Periodic maintenance opens review card; hanging 13 days then keeping on day 14
+        // suppresses reopening on day 15 (cooldown uses updated_at, not created_at).
+        let day_ms = 24 * 60 * 60 * 1000_i64;
+        let base = after_hour + 2 * day_ms;
+        for batch in 0..3 {
+            let bt = base + batch * 2 * 3_600_000;
+            for j in 0..AUTO_OUTPUT_REVIEW_MIN_SAMPLES {
+                let dk = format!("m_{batch}_{j}");
+                let _ = e
+                    .store()
+                    .write(|w| {
+                        submit_owner_todo_in_tx(
+                            w,
+                            &e.modules.registry,
+                            WS,
+                            &mk(&dk, &dk, UpstreamState::Open, None),
+                            bt + j as i64,
+                        )
+                    })
+                    .unwrap();
+            }
+        }
+        let (opened_count, _) =
+            steve_digest::job::run_attention_maintenance(&e.modules, WS, base + 12 * 3_600_000)
+                .unwrap();
+        assert_eq!(opened_count, 1);
+        // Answer "kept" 14 days after creation -> day 15 must still be inside cooldown window.
+        let keep_at = base + AUTO_OUTPUT_REVIEW_WINDOW_MS;
+        let review_dec = e
+            .store()
+            .read(|r| {
+                steve_store::decision_repo::open_for_type(
+                    r,
+                    WS,
+                    steve_types::ATTENTION_TYPE_REVIEW_SUBJECT_TYPE,
+                )
+            })
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("open attention_type_review decision");
+        let review_id = review_dec.subject_id;
+        e.store()
+            .write(|w| attention_intake::set_type_review_state(w, WS, &review_id, "kept", keep_at))
+            .unwrap();
+        // Add fresh low-act samples near day 15 so act-rate qualifies, then verify cooldown holds.
+        let day15 = base + 15 * day_ms;
+        for j in 0..AUTO_OUTPUT_REVIEW_MIN_SAMPLES {
+            let dk = format!("d15_{j}");
+            let _ = e
+                .store()
+                .write(|w| {
+                    submit_owner_todo_in_tx(
+                        w,
+                        &e.modules.registry,
+                        WS,
+                        &mk(&dk, &dk, UpstreamState::Open, None),
+                        day15 - 3_600_000 + j as i64,
+                    )
+                })
+                .unwrap();
+        }
+        let reopened_day15 = e
+            .store()
+            .write(|w| evaluate_attention_act_rates(w, &e.modules.registry, WS, ME, day15))
+            .unwrap();
+        assert!(
+            reopened_day15.is_empty(),
+            "review kept on day 14 must NOT reopen on day 15"
+        );
+        // P1-3: Retention prune removes old historical rows past CANDIDATE_LOG_RETENTION_MS.
+        let far_future = base + attention_intake::CANDIDATE_LOG_RETENTION_MS + 5 * day_ms;
+        let (_, pruned) =
+            steve_digest::job::run_attention_maintenance(&e.modules, WS, far_future).unwrap();
+        assert!(pruned > 0, "old candidate log rows must be pruned");
     }
 }

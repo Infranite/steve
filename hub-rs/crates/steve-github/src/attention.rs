@@ -172,7 +172,7 @@ pub(crate) fn sync_pr_attention(
                     &pr.url,
                     &link_label,
                     UpstreamState::Open,
-                    Some("GitHub"),
+                    None,
                     out,
                 )?;
             }
@@ -244,7 +244,7 @@ pub(crate) fn sync_pr_attention(
                     &pr.url,
                     &link_label,
                     UpstreamState::Open,
-                    Some("GitHub"),
+                    None,
                     out,
                 )?;
             }
@@ -461,7 +461,7 @@ pub(crate) fn sync_issue_attention(
                 &issue.url,
                 &link_label,
                 UpstreamState::Open,
-                Some("GitHub"),
+                None,
                 out,
             )?;
         }
@@ -592,7 +592,7 @@ pub(crate) fn on_pr_checks_failed(
         &pr.url,
         &link_label,
         UpstreamState::Open,
-        Some("GitHub"),
+        None,
         out,
     )
 }

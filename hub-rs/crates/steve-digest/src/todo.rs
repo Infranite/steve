@@ -826,7 +826,9 @@ pub fn complete_by(
     {
         return Err(bad("linked_open"));
     }
-    let next_writer = row.writer.starts_with("source:").then_some(actor);
+    let next_writer = (row.writer.starts_with("source:")
+        || (!actor.starts_with("source:") && row.source_closed_label.is_some()))
+    .then_some(actor);
     set_state_with_writer(tx, ws, id, state, item, next_writer, now)?;
     if state != "done" || row.state == "done" {
         return Ok(None);

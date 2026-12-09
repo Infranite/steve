@@ -59,17 +59,17 @@ export const isAgentRequestedTodo = (t: Pick<Todo, "origin">): boolean =>
   (t.origin.kind === "requested" && t.origin.by === "agent") || t.origin.kind === "derived"
 
 /** True when the to-do was closed by an upstream source (`writer = "source:<connection>"`). */
-export const isClosedBySource = (t: Pick<Todo, "writer" | "source_closed_label">): boolean =>
-  t.writer.startsWith("source:") || Boolean(t.source_closed_label)
+export const isClosedBySource = (t: Pick<Todo, "writer">): boolean =>
+  t.writer.startsWith("source:")
 
-/** Validates a safe navigation URL (`https:`, `http:`, or in-app `#/` route). */
+/** Validates and normalizes a safe navigation URL (`https:`, `http:`, or in-app `#/` route). */
 export function safeTodoLink(raw?: string | null): string | null {
   if (!raw) return null
   const trimmed = raw.trim()
   if (trimmed.startsWith("#/")) return trimmed
   try {
     const parsed = new URL(trimmed)
-    return parsed.protocol === "https:" || parsed.protocol === "http:" ? trimmed : null
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null
   } catch {
     return null
   }

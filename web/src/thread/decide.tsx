@@ -141,7 +141,7 @@ function Detail({ w, extra, reply = false, ownChannelLinks = false }: { w: Wait;
               ? (
                 <div className="flex flex-col gap-1 rounded-lg bg-muted/55 px-3 py-2 type-footnote text-muted-foreground" data-attention-type-review>
                   <div className="font-medium text-foreground">
-                    {attentionSpecText("attentionSourceLabels", w.prompt.source_id, w.prompt.source_label)} · {attentionSpecText("attentionTypeLabels", w.prompt.candidate_type, w.prompt.candidate_type_label)}
+                    {attentionSpecText("attentionSourceLabels", w.prompt.source_id, w.prompt.source_label)} · {attentionSpecText("attentionTypeLabels", w.prompt.candidate_type, w.prompt.candidate_type_label, w.prompt.source_id)}
                   </div>
                   <div>
                     {t("views:decision.attentionTypeReviewDetail", {

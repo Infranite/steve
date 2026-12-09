@@ -14,12 +14,49 @@ use tokio::sync::Notify;
 
 /// Deterministic window-cutting cadence over already-stored messages (no model or harness calls).
 pub const INTAKE_INTERVAL: Duration = Duration::from_secs(60);
+/// Hourly cadence for low act-rate `attention_type_review` evaluation and retention pruning of
+/// `attention_candidates_log` past the 14-day review window.
+pub const ATTENTION_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const RETRY_BASE: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 
 struct DigestIntakeSource {
     modules: Modules,
     next_at: AtomicI64,
+    next_attention_at: AtomicI64,
+}
+
+/// Evaluates 14-day act rates for every owner of `ws` (opening at most one
+/// `attention_type_review` card per low-signal candidate type within its cooldown window) and
+/// prunes historical `attention_candidates_log` rows past `CANDIDATE_LOG_RETENTION_MS`.
+/// Returns `(opened_review_cards, pruned_log_rows)`.
+pub fn run_attention_maintenance(
+    m: &Modules,
+    ws: &str,
+    now: i64,
+) -> steve_modules::ApiResult<(usize, u64)> {
+    let cutoff = now.saturating_sub(steve_store::attention_intake::CANDIDATE_LOG_RETENTION_MS);
+    m.store.write(|w| {
+        let owners = steve_store::Members::new(w).owners(ws)?;
+        let mut opened = 0usize;
+        for owner in owners {
+            opened += steve_modules::attention::evaluate_attention_act_rates(
+                w,
+                &m.registry,
+                ws,
+                &owner,
+                now,
+            )?
+            .len();
+        }
+        let pruned = steve_store::attention_intake::prune_candidate_log(
+            w,
+            ws,
+            cutoff,
+            steve_store::attention_intake::CANDIDATE_LOG_PRUNE_BATCH,
+        )?;
+        Ok((opened, pruned))
+    })
 }
 
 impl DueSource for DigestIntakeSource {
@@ -33,10 +70,14 @@ impl DueSource for DigestIntakeSource {
 
     async fn run_due(&self, now: i64) -> Result<(), DueError> {
         let m = self.modules.clone();
+        let run_attention = now >= self.next_attention_at.load(Ordering::Relaxed);
         let result = tokio::task::spawn_blocking(move || {
             for ws in m.store.workspaces().all()? {
                 if let Err(e) = crate::window::tick(&m.store, &ws.id, now) {
                     tracing::warn!(workspace = %ws.id, "digest intake: {e}");
+                }
+                if run_attention && let Err(e) = run_attention_maintenance(&m, &ws.id, now) {
+                    tracing::warn!(workspace = %ws.id, "attention maintenance: {e}");
                 }
             }
             Ok::<_, steve_store::StoreError>(())
@@ -46,6 +87,12 @@ impl DueSource for DigestIntakeSource {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!("digest intake: {e}"),
             Err(e) => tracing::warn!("digest intake task: {e}"),
+        }
+        if run_attention {
+            self.next_attention_at.store(
+                now.saturating_add(ATTENTION_MAINTENANCE_INTERVAL.as_millis() as i64),
+                Ordering::Relaxed,
+            );
         }
         self.next_at.store(
             now.saturating_add(INTAKE_INTERVAL.as_millis() as i64),
@@ -63,6 +110,7 @@ pub fn task(m: Modules) -> steve_runtime::Task {
     let source = Arc::new(DigestIntakeSource {
         modules: m,
         next_at: AtomicI64::new(first_at),
+        next_attention_at: AtomicI64::new(first_at),
     });
     let backoff = Backoff {
         base: RETRY_BASE,

@@ -5,7 +5,7 @@ import { cn } from "cn"
 import { attentionApi } from "@/api/attention"
 import type { AttentionNotedBucket } from "@/gen"
 import { useT } from "@/i18n"
-import { useHubEvents } from "@/store"
+import { toast, useHubEvents } from "@/store"
 import { isExternalTodoLink, safeTodoLink } from "./model"
 
 export function formatClosedByLabel(
@@ -82,6 +82,8 @@ export function AttentionNotedRows({
     try {
       await attentionApi.forWorkspace(workspace).dismissNoted(sourceKey)
       setBuckets((prev) => prev.filter((b) => b.source_key !== sourceKey))
+    } catch (e) {
+      toast((e as Error)?.message || t("core:error.generic"))
     } finally {
       setDismissing((prev) => {
         const next = new Set(prev)

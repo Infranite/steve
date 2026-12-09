@@ -1271,6 +1271,111 @@ fn goals_round_trip(f: &mut Fixture) -> Result<()> {
             crate::attention_intake::mark_todo_acted(w, "w", &inf_id, at + 35)?,
             1
         );
+        // Active capped dedupe, dismiss, retention prune, expired review state, and cooldown by updated_at.
+        let capped_entry = crate::attention_intake::NewCandidateLog {
+            ws: "w",
+            owner: "user",
+            source_id: "github",
+            source_connection: "conn_gh_pg",
+            source_kind: "github",
+            source_label: "GitHub",
+            scope_key: &src.scope_key(),
+            candidate_type: "review_requested",
+            kind: "owner_todo",
+            dedupe_key: "pr:pg:capped",
+            title: "Capped PG PR v1",
+            link: Some("https://github.com/acme/pg/pull/2"),
+            outcome: "capped",
+            reason: None,
+            todo_id: None,
+            now: at + 36,
+        };
+        assert!(crate::attention_intake::upsert_active_capped(
+            w,
+            &capped_entry
+        )?);
+        assert!(!crate::attention_intake::upsert_active_capped(
+            w,
+            &crate::attention_intake::NewCandidateLog {
+                title: "Capped PG PR v2",
+                now: at + 37,
+                ..capped_entry
+            },
+        )?);
+        assert_eq!(
+            crate::attention_intake::count_active_noted_for_connection(
+                w,
+                "w",
+                "user",
+                "conn_gh_pg",
+            )?,
+            1
+        );
+        assert_eq!(
+            crate::attention_intake::list_noted_buckets(w, "w", "user")?.len(),
+            1
+        );
+        // Pruning never removes active undismissed capped rows.
+        assert_eq!(
+            crate::attention_intake::prune_candidate_log(w, "w", at + 100, 10)?,
+            1
+        );
+        assert_eq!(
+            crate::attention_intake::dismiss_capped_for_dedupe(
+                w,
+                "w",
+                "user",
+                "conn_gh_pg",
+                "pr:pg:capped",
+                at + 38,
+            )?,
+            1
+        );
+        crate::attention_intake::insert_type_review(
+            w,
+            &crate::attention_intake::NewTypeReview {
+                id: "atr_pg_1",
+                ws: "w",
+                owner: "user",
+                source_id: "github",
+                candidate_type: "review_requested",
+                decision_id: None,
+                acted_count: 0,
+                total_count: 5,
+                window_start: at,
+                now: at,
+            },
+        )?;
+        assert!(crate::attention_intake::set_type_review_state(
+            w,
+            "w",
+            "atr_pg_1",
+            "expired",
+            at + 1000,
+        )?);
+        assert!(crate::attention_intake::has_recent_or_open_review(
+            w,
+            "w",
+            "user",
+            "github",
+            "review_requested",
+            at + 500,
+        )?);
+        assert!(!crate::attention_intake::has_recent_or_open_review(
+            w,
+            "w",
+            "user",
+            "github",
+            "review_requested",
+            at + 1001,
+        )?);
+        // Indexed EXISTS query for open_asked_me_for_conv works identically on PostgreSQL.
+        Todos(w).add_source(&inf_id, "space:pg_conv", "msg_pg_1")?;
+        assert!(
+            Todos(w)
+                .open_asked_me_for_conv("w", "user", "space:pg_conv")?
+                .is_empty()
+        );
         Ok(())
     })?;
     Ok(())

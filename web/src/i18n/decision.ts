@@ -7,14 +7,31 @@ import { t } from "./index.ts"
 
 const CI_HEADLINE_MAX_CHECKS = 3
 
-/** Optional UI translation for declared `AttentionSpec` labels/descriptions; falls back verbatim for plugins. */
+/**
+ * Optional UI translation for declared `AttentionSpec` labels/descriptions; falls back verbatim
+ * for third-party plugins. Reads the dictionary directly with `Object.hasOwn` (disabling `.` key
+ * path traversal) and scopes type labels/descriptions by `${sourceId}:${id}` so third-party
+ * plugins cannot collide with built-in sources.
+ */
 export function attentionSpecText(
   bucket: "attentionSourceLabels" | "attentionTypeLabels" | "attentionTypeDescs",
   id: string,
   fallback: string,
+  sourceId?: string,
 ): string {
-  const key = `manage:notify.${bucket}.${id}`
-  return i18n.exists(key) ? i18n.t(key, { defaultValue: fallback }) : fallback
+  const lookupKey = bucket === "attentionSourceLabels" ? id : sourceId ? `${sourceId}:${id}` : id
+  const langs = [i18n.resolvedLanguage, i18n.language, "en"].filter((x): x is string => Boolean(x))
+  for (const lng of langs) {
+    const bundle = i18n.getResourceBundle(lng, "manage") as
+      | { notify?: Record<string, Record<string, unknown>> }
+      | undefined
+    const dict = bundle?.notify?.[bucket]
+    if (dict && Object.prototype.hasOwnProperty.call(dict, lookupKey)) {
+      const value = dict[lookupKey]
+      if (typeof value === "string") return value
+    }
+  }
+  return fallback
 }
 
 function formatCiChecks(failed: ReadonlyArray<CiFailedCheck>): string {
@@ -241,7 +258,7 @@ export function decisionText(said: Said): string {
     case "attention_type_review":
       return t("views:decision.attentionTypeReview", {
         source: attentionSpecText("attentionSourceLabels", prompt.source_id, prompt.source_label),
-        type: attentionSpecText("attentionTypeLabels", prompt.candidate_type, prompt.candidate_type_label),
+        type: attentionSpecText("attentionTypeLabels", prompt.candidate_type, prompt.candidate_type_label, prompt.source_id),
         acted: Number(prompt.acted_count),
         total: Number(prompt.total_count),
         days: Number(prompt.window_days),

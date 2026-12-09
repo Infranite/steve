@@ -14,7 +14,7 @@ import { monthDayShort, weekday } from "@/i18n/format"
 import { emit, newItem, st, toast } from "@/store"
 import { Card, go, Status } from "@/ui"
 import { applyOptimisticTodoState, change, loadTodos, todosApi } from "./data"
-import { dateOf, dayOf, dueWhen, handClientId, isExternalTodoLink, isInferredTodo, isOwnerRequestedTodo, isSnoozed, parseQuick, safeTodoLink, snoozeChoices, type Goal, type Todo, type Token } from "./model"
+import { dateOf, dayOf, dueWhen, handClientId, isClosedBySource, isExternalTodoLink, isInferredTodo, isOwnerRequestedTodo, isSnoozed, parseQuick, safeTodoLink, snoozeChoices, type Goal, type Todo, type Token } from "./model"
 import { formatClosedByLabel } from "./noted"
 
 /* ───────── a deadline in words ───────── */
@@ -227,7 +227,7 @@ export function TodoRow({ x, now, showGoal = true }: { x: Todo; now: number; sho
     </div>
   )
   const closed = x.state === "done" || x.state === "dropped"
-  const closedBy = x.state === "done" ? formatClosedByLabel(t, x.source_closed_label) : null
+  const closedBy = x.state === "done" && isClosedBySource(x) ? formatClosedByLabel(t, x.source_closed_label) : null
   const showMeta = (x.parent && showGoal) || x.matter || !isOwnerRequestedTodo(x) || x.people.length || x.recur || x.pri || closedBy || x.sync_detached || x.requester
   return (
     <div role="listitem" className="group/todo relative flex min-h-12 items-start gap-3 rounded-lg px-3 py-2.5 transition-colors duration-120 hover:bg-accent focus-within:bg-accent" data-todo={x.id} data-todo-state={x.state}>

@@ -1194,6 +1194,114 @@ async fn attention_p3_gate_rate_limit_tombstone_reply_close_and_origin_guard() {
     assert_eq!(asked_row.writer, "source:conn_chat_1");
     assert_eq!(asked_row.source_closed_label.as_deref(), Some("replied"));
 
+    // P1-5: reply_at is compared against the source message timestamp `m.at` (falling back to
+    // `todos.created`), so an owner reply sent before the digest committed still closes the todo,
+    // while a question asked AFTER the reply stays open.
+    e.store()
+        .write(|tx| {
+            fixture::seed_message(
+                tx,
+                fixture::ChannelInput {
+                    id: "m_ask_early",
+                    space: "s1",
+                    at: NOW + 1_000,
+                    reply: None,
+                    thread: None,
+                    text: "Can you review before lunch?",
+                    mentions: &json!([]),
+                },
+            )?;
+            fixture::seed_message(
+                tx,
+                fixture::ChannelInput {
+                    id: "m_ask_after",
+                    space: "s1",
+                    at: NOW + 3_000,
+                    reply: None,
+                    thread: None,
+                    text: "Follow-up after your reply?",
+                    mentions: &json!([]),
+                },
+            )
+        })
+        .unwrap();
+    let (early_id, after_id) = e
+        .store()
+        .write(|w| {
+            let mk_asked = |dk: &str, title: &str| AttentionCandidate {
+                source: SourceRef::ChannelSpace {
+                    connection_id: "conn_chat_1".into(),
+                    adapter: "channel".into(),
+                    space_id: "s1".into(),
+                    thread_id: None,
+                    sender_id: Some("alice_acc".into()),
+                },
+                dedupe_key: dk.into(),
+                candidate_type: steve_digest::attention::DIGEST_ASKED_ME_TYPE.into(),
+                kind: CandidateKind::OwnerTodo,
+                title: title.into(),
+                owner_user_id: ME.into(),
+                requester: Some("Alice".into()),
+                due: None,
+                upstream: UpstreamState::Open,
+                link: Some("#/channels/space/s1".into()),
+                link_label: Some("Project".into()),
+                closed_label: None,
+                inferred_kind: Some(steve_types::InferredTodoKind::RequestToOwner),
+            };
+            // Digest created both at NOW + 5_000, AFTER the owner replied at NOW + 2_000.
+            let AttentionSubmitOutcome::Created { todo_id: early_id } = submit_owner_todo_in_tx(
+                w,
+                &e.modules.registry,
+                WS,
+                &mk_asked("conv:space:s1:msg:m_ask_early:ask:1", "Review before lunch"),
+                NOW + 5_000,
+            )
+            .unwrap() else {
+                panic!("expected Created for early ask");
+            };
+            Todos(w).add_source(&early_id, "space:s1", "m_ask_early")?;
+            let AttentionSubmitOutcome::Created { todo_id: after_id } = submit_owner_todo_in_tx(
+                w,
+                &e.modules.registry,
+                WS,
+                &mk_asked(
+                    "conv:space:s1:msg:m_ask_after:ask:2",
+                    "Follow-up after reply",
+                ),
+                NOW + 5_000,
+            )
+            .unwrap() else {
+                panic!("expected Created for later ask");
+            };
+            Todos(w).add_source(&after_id, "space:s1", "m_ask_after")?;
+            Ok::<_, StoreError>((early_id, after_id))
+        })
+        .unwrap();
+    let closed_early = e
+        .store()
+        .write(|w| {
+            steve_digest::attention::complete_asked_me_on_owner_reply(
+                w,
+                WS,
+                ME,
+                &steve_digest::ConvRef::parse("space:s1").unwrap(),
+                NOW + 2_000,
+                NOW + 6_000,
+            )
+        })
+        .unwrap();
+    assert_eq!(closed_early, vec![early_id.clone()]);
+    assert_eq!(
+        e.store()
+            .read(|r| Todos(r).get(WS, &after_id))
+            .unwrap()
+            .unwrap()
+            .state,
+        "open",
+        "question sent after owner reply must remain open"
+    );
+
     // Guard invariant: every stored todo has a valid typed origin, and every Inferred todo has a SourceRef.
     let all = e
         .store()

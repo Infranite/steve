@@ -67,7 +67,7 @@ import {
 } from "@/store"
 import { DecisionCard } from "@/thread/decision-card"
 import { todosApi, useMinute } from "@/todos/data"
-import { isSteveGoal, type Goal, type Todo } from "@/todos/model"
+import { isExternalTodoLink, isSteveGoal, safeTodoLink, type Goal, type Todo } from "@/todos/model"
 import { complete, dropNotMine } from "@/todos/parts"
 import {
   Blank,
@@ -1138,20 +1138,25 @@ function SessionOrTodoFallbackOverview({
                   {excerpt}
                 </div>
               )}
-              {todo.source_link && (todo.source_link.startsWith("https://") || todo.source_link.startsWith("http://") || todo.source_link.startsWith("#/")) && (
-                <div className="type-footnote text-muted-foreground">
-                  <a
-                    href={todo.source_link}
-                    target={todo.source_link.startsWith("http") ? "_blank" : undefined}
-                    rel={todo.source_link.startsWith("http") ? "noopener noreferrer" : undefined}
-                    className="inline-flex items-center gap-1 hover:text-foreground hover:underline"
-                    data-todo-source-link
-                  >
-                    <span>{todo.source_link_label?.trim() || todo.source_link}</span>
-                    <ExternalLinkIcon className="size-3" aria-hidden />
-                  </a>
-                </div>
-              )}
+              {(() => {
+                const href = safeTodoLink(todo.source_link)
+                if (!href) return null
+                const external = isExternalTodoLink(href)
+                return (
+                  <div className="type-footnote text-muted-foreground">
+                    <a
+                      href={href}
+                      target={external ? "_blank" : undefined}
+                      rel={external ? "noopener noreferrer" : undefined}
+                      className="inline-flex items-center gap-1 hover:text-foreground hover:underline"
+                      data-todo-source-link
+                    >
+                      <span>{todo.source_link_label?.trim() || href}</span>
+                      {external && <ExternalLinkIcon className="size-3" aria-hidden />}
+                    </a>
+                  </div>
+                )
+              })()}
               {todo.sources?.length > 0 && (
                 <div className="flex flex-col gap-1">
                   {todo.sources.map((s) => (

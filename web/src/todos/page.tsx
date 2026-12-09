@@ -17,12 +17,12 @@ import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Switch } from "@/components/ui/switch"
 import { useT } from "@/i18n"
-import { st, useHubEvents, useStore } from "@/store"
+import { st, toast, useHubEvents, useStore } from "@/store"
 import { Blank, Card, Empty, go, Loading, Note, Panel, Row, Section, Segmented, SearchField, Status, Page } from "@/ui"
 import { Count, Select } from "@/view-shared"
 import { change, isTodoEvent, loadTodos, todosApi, useMinute, useTodos } from "./data"
 import { takeQuickAdd } from "./quick"
-import { dayOf, groups, isExternalTodoLink, isInferredTodo, isOwnerRequestedTodo, RECURS, safeTodoLink, type Bucket, type Goal, type Todo } from "./model"
+import { dayOf, groups, isClosedBySource, isExternalTodoLink, isInferredTodo, isOwnerRequestedTodo, RECURS, safeTodoLink, type Bucket, type Goal, type Todo } from "./model"
 import { AttentionNotedRows, formatClosedByLabel } from "./noted"
 import { complete, daysLeft, drop, dropNotMine, GoalCard, GoalProgress, handing, handToBot, QuickAdd, recurKey, setStar, SnoozeMenu, TodoMenu, TodoRow, useDueText } from "./parts"
 
@@ -141,6 +141,22 @@ function Line({ label, children, k }: { label: string; children: ReactNode; k: s
 
 function TodoDetail({ x }: { x: Todo }) {
   const t = useT(), now = useMinute(), due = useDueText(), s = useTodos()
+  const [keeping, setKeeping] = useState(false)
+  const [kept, setKept] = useState(false)
+  useEffect(() => { setKept(false); setKeeping(false) }, [x.id])
+  const keep = async () => {
+    if (keeping || kept) return
+    setKeeping(true)
+    try {
+      await todosApi.keep(x.id)
+      setKept(true)
+      toast(t("todos:toast.kept"))
+    } catch (e) {
+      toast((e as Error)?.message || t("core:error.generic"))
+    } finally {
+      setKeeping(false)
+    }
+  }
   const goals = (s.todos ?? []).filter((g) => g.kind === "goal" && g.assignee !== "steve" && (g.state === "open" || g.id === x.parent?.id))
   const save = (p: Parameters<typeof todosApi.patch>[1], done = t("common:state.saved")) => change(todosApi.patch(x.id, p), done)
   const time = x.due != null ? new Date(x.due) : null, day = x.due_date ?? (time ? dayOf(time) : null)
@@ -159,6 +175,9 @@ function TodoDetail({ x }: { x: Todo }) {
         <Button size="sm" onClick={() => void complete(x, true)} data-detail-done><CheckIcon />{t("todos:action.done")}</Button>
         <Button size="sm" variant="outline" disabled={handing(x)} onClick={() => void handToBot(x)} data-detail-hand><BotIcon />{t("todos:action.hand")}</Button>
         <SnoozeMenu x={x} now={now} />
+        {isInferredTodo(x) && !kept && (
+          <Button size="sm" variant="outline" disabled={keeping} onClick={() => void keep()} data-todo-keep={x.id}>{t("todos:action.keep")}</Button>
+        )}
         {isInferredTodo(x) && (
           <Button size="sm" variant="ghost" className="text-muted-foreground hover:text-destructive" onClick={() => void dropNotMine(x)} data-todo-remove={x.id}><XIcon />{t("todos:action.removeInferred")}</Button>
         )}
@@ -169,7 +188,7 @@ function TodoDetail({ x }: { x: Todo }) {
           <Blank data-todo-closed>
             {x.state === "done"
               ? (() => {
-                  const closedBy = formatClosedByLabel(t, x.source_closed_label)
+                  const closedBy = isClosedBySource(x) ? formatClosedByLabel(t, x.source_closed_label) : null
                   const base = t("todos:detail.isDone", { when: x.closed ? due({ due: x.closed, due_date: null }, now) : "" })
                   return closedBy ? `${base} · ✓ ${closedBy}` : base
                 })()

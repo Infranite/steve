@@ -1095,26 +1095,20 @@ impl Core {
                     "only the workspace owner can answer an attention type review card".into(),
                 ));
             }
-            let review = self
-                .store()
-                .store()
-                .read(|r| {
-                    let row = if let Some(row) =
-                        steve_store::attention_intake::get_type_review_by_decision(
-                            r, &caller.ws, &d.id,
-                        )? {
-                        Some(row)
-                    } else {
-                        steve_store::attention_intake::get_type_review(
-                            r,
-                            &caller.ws,
-                            &d.subject_id,
-                        )?
-                    };
-                    Ok::<_, steve_store::StoreError>(row)
-                })?
-                .ok_or_else(|| steve_modules::ApiError::not_found("决定"))?;
-            if review.owner != caller.me {
+            let review = self.store().store().read(|r| {
+                let row = if let Some(row) =
+                    steve_store::attention_intake::get_type_review_by_decision(
+                        r, &caller.ws, &d.id,
+                    )? {
+                    Some(row)
+                } else {
+                    steve_store::attention_intake::get_type_review(r, &caller.ws, &d.subject_id)?
+                };
+                Ok::<_, steve_store::StoreError>(row)
+            })?;
+            if let Some(review) = review
+                && review.owner != caller.me
+            {
                 return Err(CoreError::Status(
                     403,
                     "only the attention review owner can answer this card".into(),

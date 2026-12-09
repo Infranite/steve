@@ -410,24 +410,20 @@ impl<C: Read> Todos<'_, C> {
     }
 
     /// Open `asked_me` inferred to-dos belonging to `owner` referencing conversation `conv_key`
-    /// created before `reply_at` and not `sync_detached`.
+    /// and not `sync_detached`. Callers compare `reply_at` against referenced source message
+    /// timestamps (falling back to `created`).
     pub fn open_asked_me_for_conv(
         &mut self,
         ws: &str,
         owner: &str,
         conv_key: &str,
-        reply_at: i64,
     ) -> Result<Vec<Todo>> {
-        let ids: Vec<String> = self.0.all(
-            Query::select()
-                .column("todo_id")
-                .from("todo_refs")
-                .and_where(Expr::col("conv").eq(conv_key)),
-            |r| r.get(0),
-        )?;
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
+        let mut ref_exists = Query::select();
+        ref_exists
+            .column(("todo_refs", "todo_id"))
+            .from("todo_refs")
+            .and_where(Expr::col(("todo_refs", "todo_id")).equals(("todos", "id")))
+            .and_where(Expr::col(("todo_refs", "conv")).eq(conv_key));
         self.0.all(
             full(ws)
                 .and_where(Expr::col("owner").eq(owner))
@@ -435,8 +431,7 @@ impl<C: Read> Todos<'_, C> {
                 .and_where(Expr::col("source_candidate_type").eq("asked_me"))
                 .and_where(Expr::col("state").eq("open"))
                 .and_where(Expr::col("sync_detached").eq(0_i64))
-                .and_where(Expr::col("created").lte(reply_at))
-                .and_where(Expr::col("id").is_in(ids.iter().map(String::as_str)))
+                .and_where(Expr::exists(ref_exists))
                 .order_by("created", Order::Asc),
             todo_row,
         )
@@ -843,6 +838,18 @@ impl<C: Read> Todos<'_, C> {
 
 impl Todos<'_, W<'_>> {
     pub fn insert(&mut self, t: TodoInput<'_>) -> Result<String> {
+        self.insert_inner(t, false)?
+            .ok_or_else(|| crate::StoreError::Rejected("todo insert produced no row".into()))
+    }
+
+    /// Inserts a to-do, returning `Ok(None)` instead of an error if a concurrent writer hits a
+    /// `UNIQUE` index such as `todos_source_dedupe` (safe inside PostgreSQL transactions without
+    /// aborting them).
+    pub fn insert_if_not_deduped(&mut self, t: TodoInput<'_>) -> Result<Option<String>> {
+        self.insert_inner(t, true)
+    }
+
+    fn insert_inner(&mut self, t: TodoInput<'_>, ignore_conflict: bool) -> Result<Option<String>> {
         t.origin.validate().map_err(crate::StoreError::Rejected)?;
         let origin_kind = t.origin.kind_str();
         let origin_by = t.origin.requester().map(steve_types::TodoRequester::as_str);
@@ -854,62 +861,70 @@ impl Todos<'_, W<'_>> {
         let default_conn = t.origin.source_ref().map(|s| s.connection_key().to_owned());
         let source_connection = t.sync.connection.or(default_conn.as_deref());
         let id = crate::uid("td");
-        self.0.exec(
-            Query::insert()
-                .into_table("todos")
-                .columns(EDITABLE.into_iter().chain([
-                    "id",
-                    "workspace_id",
-                    "owner",
-                    "origin_kind",
-                    "origin_by",
-                    "origin_source_ref",
-                    "origin_parent_id",
-                    "source_connection",
-                    "source_dedupe_key",
-                    "source_candidate_type",
-                    "source_link",
-                    "source_link_label",
-                    "source_closed_label",
-                    "upstream_state",
-                    "sync_detached",
-                    "requester",
-                    "writer",
-                    "packet_id",
-                    "inferred_kind",
-                    "created",
-                    "updated",
-                ]))
-                .values_panic(
-                    field_values(t.fields).into_iter().map(Expr::value).chain([
-                        id.as_str().into(),
-                        t.ws.into(),
-                        t.owner.into(),
-                        origin_kind.into(),
-                        origin_by.into(),
-                        origin_source_ref.as_deref().into(),
-                        origin_parent_id.as_deref().into(),
-                        source_connection.into(),
-                        t.sync.dedupe_key.into(),
-                        t.sync.candidate_type.into(),
-                        t.sync.link.into(),
-                        t.sync.link_label.into(),
-                        t.sync.closed_label.into(),
-                        t.sync
-                            .upstream_state
-                            .map(steve_types::UpstreamState::as_str)
-                            .into(),
-                        0_i64.into(),
-                        t.sync.requester.into(),
-                        t.writer.into(),
-                        t.packet.into(),
-                        t.inferred_kind.map(|k| k.as_str()).into(),
-                        t.now.into(),
-                        t.now.into(),
-                    ]),
-                ),
-        )?;
-        Ok(id)
+        let mut q = Query::insert();
+        q.into_table("todos")
+            .columns(EDITABLE.into_iter().chain([
+                "id",
+                "workspace_id",
+                "owner",
+                "origin_kind",
+                "origin_by",
+                "origin_source_ref",
+                "origin_parent_id",
+                "source_connection",
+                "source_dedupe_key",
+                "source_candidate_type",
+                "source_link",
+                "source_link_label",
+                "source_closed_label",
+                "upstream_state",
+                "sync_detached",
+                "requester",
+                "writer",
+                "packet_id",
+                "inferred_kind",
+                "created",
+                "updated",
+            ]))
+            .values_panic(
+                field_values(t.fields).into_iter().map(Expr::value).chain([
+                    id.as_str().into(),
+                    t.ws.into(),
+                    t.owner.into(),
+                    origin_kind.into(),
+                    origin_by.into(),
+                    origin_source_ref.as_deref().into(),
+                    origin_parent_id.as_deref().into(),
+                    source_connection.into(),
+                    t.sync.dedupe_key.into(),
+                    t.sync.candidate_type.into(),
+                    t.sync.link.into(),
+                    t.sync.link_label.into(),
+                    t.sync.closed_label.into(),
+                    t.sync
+                        .upstream_state
+                        .map(steve_types::UpstreamState::as_str)
+                        .into(),
+                    0_i64.into(),
+                    t.sync.requester.into(),
+                    t.writer.into(),
+                    t.packet.into(),
+                    t.inferred_kind.map(|k| k.as_str()).into(),
+                    t.now.into(),
+                    t.now.into(),
+                ]),
+            );
+        if ignore_conflict {
+            q.on_conflict(OnConflict::new().do_nothing().to_owned());
+        }
+        let changed = self.0.exec(&q)?;
+        Ok((changed > 0).then_some(id))
+    }
+
+    pub fn set_writer(&mut self, ws: &str, id: &str, writer: &str, now: i64) -> Result<bool> {
+        let mut q = edit(ws, id, now);
+        q.value("writer", writer);
+        Ok(self.0.exec(&q)? != 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1035,6 +1050,9 @@ impl Todos<'_, W<'_>> {
             .value("closed", (state != "open").then_some(now));
         if let Some(writer) = writer {
             q.value("writer", writer);
+        }
+        if state == "open" || writer.is_some_and(|w| !w.starts_with("source:")) {
+            q.value("source_closed_label", Option::<&str>::None);
         }
         Ok(self.0.exec(&q)? != 0)
     }

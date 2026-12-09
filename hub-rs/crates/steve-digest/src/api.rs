@@ -555,6 +555,15 @@ async fn edit_todo(
             let (before, after) = todo::edit(tx, &who.ws, &id, &p, now)
                 .map_err(todo_error)?
                 .ok_or_else(|| ApiError::not_found(steve_i18n::t!("digest.noun.todo")))?;
+            if (before.text != after.text
+                || before.due != after.due
+                || before.due_date != after.due_date)
+                && steve_store::digest::Todos(tx)
+                    .get(&who.ws, &id)?
+                    .is_some_and(|row| row.writer.starts_with("source:"))
+            {
+                steve_store::digest::Todos(tx).set_writer(&who.ws, &id, &who.me, now)?;
+            }
             let _ = steve_store::attention_intake::mark_todo_acted(tx, &who.ws, &id, now)?;
             let _ =
                 steve_store::auto_outputs::mark_acted_for_target(tx, &who.ws, "todo", &id, now)?;
@@ -616,7 +625,7 @@ async fn todo_state(
             return Err(ApiError::invalid("reason"));
         }
         let now = m.clock.now();
-        let (change, next) = m.store.write(|tx| {
+        let (change, next, pending_wb) = m.store.write(|tx| {
             own_todo(tx, &who, &id)?;
             set_todo_state_with_registry(
                 tx,
@@ -632,6 +641,9 @@ async fn todo_state(
                 now,
             )
         })?;
+        if let Some(wb) = pending_wb {
+            let _ = steve_modules::attention::dispatch_upstream_write_back(&m.registry, &wb);
+        }
         Ok(Json(json!({"ok": true, "change": change, "next": next})))
     })
     .await
@@ -652,14 +664,17 @@ pub fn set_todo_state(
     closed_by: &'static str,
     now: i64,
 ) -> ApiResult<(String, Option<String>)> {
-    set_todo_state_with_registry(
+    let (change, next, _pending_wb) = set_todo_state_with_registry(
         tx, None, ws, run, writer, id, state, item, reason, closed_by, now,
-    )
+    )?;
+    Ok((change, next))
 }
 
-/// Same as [`set_todo_state`], also dispatching opt-in upstream completion write-back when
+/// Same as [`set_todo_state`], also returning an optional [`PendingUpstreamWriteBack`] when
 /// `registry` is supplied and the owner checks off an inferred to-do whose provider declared
-/// `supports_complete_upstream = true` and the owner switched it on.
+/// `supports_complete_upstream = true` and the owner switched it on. Callers MUST dispatch the
+/// returned write-back **after** committing the write transaction via
+/// [`steve_modules::attention::dispatch_upstream_write_back`].
 #[allow(clippy::too_many_arguments)]
 pub fn set_todo_state_with_registry(
     tx: &mut steve_store::W<'_>,
@@ -673,7 +688,11 @@ pub fn set_todo_state_with_registry(
     reason: Option<steve_types::TodoDropReason>,
     closed_by: &'static str,
     now: i64,
-) -> ApiResult<(String, Option<String>)> {
+) -> ApiResult<(
+    String,
+    Option<String>,
+    Option<steve_modules::attention::PendingUpstreamWriteBack>,
+)> {
     let row = steve_store::digest::Todos(tx)
         .get(ws, id)?
         .ok_or_else(|| ApiError::not_found(steve_i18n::t!("digest.noun.todo")))?;
@@ -732,14 +751,15 @@ pub fn set_todo_state_with_registry(
         }));
     }
 
-    if prev_state != state
+    let pending_wb = if prev_state != state
         && state == "done"
         && closed_by == "you"
         && let Some(reg) = registry
     {
-        let _ =
-            steve_modules::attention::trigger_upstream_write_back_if_enabled(tx, reg, ws, &row)?;
-    }
+        steve_modules::attention::pending_upstream_write_back(tx, reg, ws, &row)?
+    } else {
+        None
+    };
 
     let next_updated = match &next {
         Some(n) => todo::fields(tx, ws, n)?.map(|x| x.2),
@@ -786,7 +806,7 @@ pub fn set_todo_state_with_registry(
         )
         .increment(1);
     }
-    Ok((change, next))
+    Ok((change, next, pending_wb))
 }
 
 #[derive(Deserialize)]

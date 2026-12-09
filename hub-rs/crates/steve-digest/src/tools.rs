@@ -841,9 +841,10 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                     }
                 }
                 let dedupe_key = format!(
-                    "conv:{}:msg:{}",
+                    "conv:{}:msg:{}:ask:{}",
                     p.conv,
-                    first_msg_id.unwrap_or(p.id.as_str())
+                    first_msg_id.unwrap_or(p.id.as_str()),
+                    normalized_ask_hash(text_trimmed),
                 );
                 let candidate = steve_types::AttentionCandidate {
                     source: source_ref,
@@ -1352,4 +1353,50 @@ fn control(m: &Modules, cx: &McpCx, args: &Value, now: i64) -> ApiResult<Value> 
             _ => Err(bad("unknown lease action")),
         }
     })
+}
+
+/// Deterministic FNV-1a 64-bit digest over Unicode-lowercased, whitespace-collapsed ask text so
+/// multiple distinct `asked_me` requests from the same source message never collapse onto one
+/// `dedupe_key`, while retries of the same ask stay deduplicated.
+fn normalized_ask_hash(text: &str) -> String {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut prev_space = true;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                hash ^= u64::from(b' ');
+                hash = hash.wrapping_mul(FNV_PRIME);
+                prev_space = true;
+            }
+        } else {
+            prev_space = false;
+            for lc in ch.to_lowercase() {
+                let mut buf = [0_u8; 4];
+                for b in lc.encode_utf8(&mut buf).as_bytes() {
+                    hash ^= u64::from(*b);
+                    hash = hash.wrapping_mul(FNV_PRIME);
+                }
+            }
+        }
+    }
+    format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod ask_dedupe_tests {
+    use super::normalized_ask_hash;
+
+    #[test]
+    fn normalized_ask_hash_separates_distinct_asks_and_stabilizes_retries() {
+        assert_eq!(
+            normalized_ask_hash("  Send   the Q4   report  "),
+            normalized_ask_hash("send the q4 report")
+        );
+        assert_ne!(
+            normalized_ask_hash("Send the Q4 report"),
+            normalized_ask_hash("Approve the staging deploy")
+        );
+    }
 }
