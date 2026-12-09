@@ -244,7 +244,7 @@ const RATIONALE: &[Entry] = &[
     e(Fs, "steve-confine/src/probe.rs", Library, "checks whether the host sandbox executable (sandbox-exec / bwrap) exists"),
     e(Dir, "steve-confine/src/profile.rs", Library, "hide other entries when explicitly opening a harness credential store"),
     e(Fs, "steve-confine/src/profile.rs", Library, "canonicalizes sandbox mount paths and checks directory/file mounts when building Seatbelt/bwrap and read-only host-git profiles"),
-    e(Fs, "steve-confine/src/lib.rs", Library, "sandbox mount directories (including pre-creating NODE_PROTECTED dirs for bwrap), symlink-safe gitdir/commondir checks for writable policy, and validating the single per-probe shadow_git_dir under <node_home>/staging/"),
+    e(Fs, "steve-confine/src/lib.rs", Library, "sandbox mount directories (including pre-creating NODE_PROTECTED dirs for bwrap), canonicalizing read-only exec scratch paths, symlink-safe gitdir/commondir checks for writable policy, and validating the single per-probe shadow_git_dir under <node_home>/staging/"),
     /* the harness libraries: what they start is reached only through the Node (Rule::Harness) */
     e(Spawn, "steve-acp/src/rpc.rs", Library, "an ACP adapter process"),
     e(Spawn, "steve-acp/src/config.rs", Library, "`npm root -g`, to find the adapters"),

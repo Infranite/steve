@@ -2,10 +2,11 @@
 //! the Hub asks. Each figure comes from the platform's own account of it; one it cannot give is
 //! left out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use steve_node_api::{
-    MAX_REPORTED_SESSION_VITALS, NetworkBytes, NodeMeters, NodeVitals, ProcessMeters, RootVitals,
-    SessionId, SessionVitals, Timestamp,
+    MAX_REPORTED_SESSION_VITALS, NetworkBytes, NodeMeters, NodeVitals, ProcessMeters, RootCategory,
+    RootVitals, SessionId, SessionVitals, Timestamp, VolumeLocation, VolumeVitals,
 };
 
 use crate::journal::Journal;
@@ -107,8 +108,233 @@ pub(crate) fn meters(j: &Journal) -> SampledMeters {
     }
 }
 
+struct VolumeAcc {
+    name: String,
+    mount_point: String,
+    free: u64,
+    total: u64,
+    inodes_free: Option<u64>,
+    is_primary: bool,
+    by_category: BTreeMap<RootCategory, BTreeSet<PathBuf>>,
+    worktree_container: Option<PathBuf>,
+    scratch_container: Option<PathBuf>,
+}
+
+fn count_subdirs_nonrecursive(dir: &std::path::Path) -> u32 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            !s.starts_with('.') && e.file_type().is_ok_and(|t| t.is_dir())
+        })
+        .count() as u32
+}
+
+fn infer_category(r: &Root) -> RootCategory {
+    if let Some(cat) = r.category {
+        return cat;
+    }
+    if r.access == steve_node_api::RootAccess::ReadOnly {
+        return RootCategory::Knowledge;
+    }
+    if r.display == "worktrees" {
+        return RootCategory::Worktrees;
+    }
+    if r.display == "scratch" {
+        return RootCategory::Scratch;
+    }
+    RootCategory::Other
+}
+
 pub(crate) fn measure(roots: &[Root], sessions: u32) -> NodeVitals {
     let (mem_total, mem_available) = memory();
+    let mut root_vitals = Vec::new();
+    let mut volumes_map: BTreeMap<String, VolumeAcc> = BTreeMap::new();
+
+    for r in roots {
+        let Some(space) = crate::space::measure(&r.path) else {
+            continue;
+        };
+        let cat = infer_category(r);
+        let canonical = r.path.canonicalize().unwrap_or_else(|_| r.path.clone());
+        let acc = volumes_map
+            .entry(space.volume_id.clone())
+            .or_insert_with(|| VolumeAcc {
+                name: space.volume_name.clone(),
+                mount_point: space.mount_point.clone(),
+                free: space.free,
+                total: space.total,
+                inodes_free: space.inodes_free,
+                is_primary: false,
+                by_category: BTreeMap::new(),
+                worktree_container: None,
+                scratch_container: None,
+            });
+        if matches!(cat, RootCategory::Worktrees | RootCategory::Scratch) {
+            acc.is_primary = true;
+        }
+        // Container directories (`display` or leaf dir name == `"worktrees"` / `"scratch"`) are
+        // counted by child dir count rather than adding 1 to Project/Other.
+        let dir_name = r.path.file_name().and_then(|n| n.to_str());
+        if cat == RootCategory::Worktrees
+            && (r.display == "worktrees" || dir_name == Some("worktrees"))
+        {
+            acc.worktree_container = Some(canonical.clone());
+        } else if cat == RootCategory::Scratch
+            && (r.display == "scratch" || dir_name == Some("scratch"))
+        {
+            acc.scratch_container = Some(canonical.clone());
+        } else {
+            acc.by_category.entry(cat).or_default().insert(canonical);
+        }
+
+        root_vitals.push(RootVitals {
+            root: r.id.clone(),
+            display: r.display.clone(),
+            free: space.free,
+            total: space.total,
+            inodes_free: space.inodes_free,
+            volume_id: Some(space.volume_id),
+            mount_point: Some(space.mount_point),
+            volume_name: Some(space.volume_name),
+            category: Some(cat),
+        });
+    }
+
+    let mut volumes: Vec<VolumeVitals> = volumes_map
+        .into_iter()
+        .map(|(volume_id, acc)| {
+            let bucket = crate::housekeeping::volume_bucket(&volume_id);
+            let mut locations = Vec::new();
+            let wt_child_count = acc
+                .worktree_container
+                .as_deref()
+                .map(count_subdirs_nonrecursive);
+            let wt_root_count = acc
+                .by_category
+                .get(&RootCategory::Worktrees)
+                .map_or(0, |s| s.len() as u32);
+            let wt_count = wt_child_count.unwrap_or(0).max(wt_root_count);
+            if wt_count > 0
+                || bucket
+                    .as_ref()
+                    .is_some_and(|b| b.has_worktrees && b.worktree_bytes > 0)
+            {
+                locations.push(VolumeLocation {
+                    kind: RootCategory::Worktrees,
+                    path: acc
+                        .worktree_container
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    count: wt_count,
+                    bytes: bucket
+                        .as_ref()
+                        .filter(|b| b.has_worktrees)
+                        .map(|b| b.worktree_bytes),
+                    reclaimable_bytes: bucket
+                        .as_ref()
+                        .filter(|b| b.has_worktrees)
+                        .map(|b| b.worktree_reclaimable),
+                });
+            }
+
+            let sc_child_count = acc
+                .scratch_container
+                .as_deref()
+                .map(count_subdirs_nonrecursive);
+            let sc_root_count = acc
+                .by_category
+                .get(&RootCategory::Scratch)
+                .map_or(0, |s| s.len() as u32);
+            let sc_count = sc_child_count.unwrap_or(0).max(sc_root_count);
+            if sc_count > 0
+                || bucket
+                    .as_ref()
+                    .is_some_and(|b| b.has_scratch && b.scratch_bytes > 0)
+            {
+                locations.push(VolumeLocation {
+                    kind: RootCategory::Scratch,
+                    path: acc
+                        .scratch_container
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    count: sc_count,
+                    bytes: bucket
+                        .as_ref()
+                        .filter(|b| b.has_scratch)
+                        .map(|b| b.scratch_bytes),
+                    reclaimable_bytes: bucket
+                        .as_ref()
+                        .filter(|b| b.has_scratch)
+                        .map(|b| b.scratch_reclaimable),
+                });
+            }
+
+            if let Some(ref b) = bucket
+                && b.has_trash
+                && b.trash_bytes > 0
+            {
+                locations.push(VolumeLocation {
+                    kind: RootCategory::Trash,
+                    path: None,
+                    count: 1,
+                    bytes: Some(b.trash_bytes),
+                    reclaimable_bytes: Some(b.trash_bytes),
+                });
+            }
+
+            for cat in [
+                RootCategory::Project,
+                RootCategory::Knowledge,
+                RootCategory::Other,
+            ] {
+                if let Some(paths) = acc.by_category.get(&cat)
+                    && !paths.is_empty()
+                {
+                    locations.push(VolumeLocation {
+                        kind: cat,
+                        path: (paths.len() == 1)
+                            .then(|| paths.iter().next().unwrap().to_string_lossy().into_owned()),
+                        count: paths.len() as u32,
+                        bytes: None,
+                        reclaimable_bytes: None,
+                    });
+                }
+            }
+
+            VolumeVitals {
+                volume_id,
+                name: acc.name,
+                mount_point: acc.mount_point,
+                free: acc.free,
+                total: acc.total,
+                inodes_free: acc.inodes_free,
+                is_primary: acc.is_primary,
+                locations,
+            }
+        })
+        .collect();
+
+    volumes.sort_by(|a, b| {
+        let fill_b = if b.total > 0 {
+            (b.total.saturating_sub(b.free)) as f64 / b.total as f64
+        } else {
+            0.0
+        };
+        let fill_a = if a.total > 0 {
+            (a.total.saturating_sub(a.free)) as f64 / a.total as f64
+        } else {
+            0.0
+        };
+        fill_b
+            .total_cmp(&fill_a)
+            .then_with(|| b.is_primary.cmp(&a.is_primary))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
+
     NodeVitals {
         at: Timestamp(
             std::time::SystemTime::now()
@@ -122,20 +348,8 @@ pub(crate) fn measure(roots: &[Root], sessions: u32) -> NodeVitals {
         load: load(),
         mem_total,
         mem_available,
-        roots: roots
-            .iter()
-            .filter_map(|r| {
-                let space = crate::space::measure(&r.path)?;
-                Some(RootVitals {
-                    root: r.id.clone(),
-                    display: r.display.clone(),
-                    free: space.free,
-                    total: space.total,
-                    inodes_free: space.inodes_free,
-                    volume_id: space.volume_id,
-                })
-            })
-            .collect(),
+        roots: root_vitals,
+        volumes,
         sessions,
         adapter_disk_written_bytes: 0,
         session_vitals: Vec::new(),
@@ -350,6 +564,7 @@ mod tests {
                 path: dir.clone(),
                 display: "tmp".into(),
                 access: Default::default(),
+                category: None,
             }],
             2,
         );
@@ -357,8 +572,165 @@ mod tests {
         assert!(v.load.is_some());
         assert!(v.mem_total.is_some_and(|m| m > 0));
         assert_eq!(v.roots.len(), 1);
+        assert_eq!(v.volumes.len(), 1);
         assert!(v.roots[0].total >= v.roots[0].free && v.roots[0].total > 0);
         assert_eq!(v.sessions, 2);
+    }
+
+    #[test]
+    fn vitals_collapses_multiple_roots_on_same_volume_into_single_volume_with_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt_root = tmp.path().join("worktrees");
+        let sc_root = tmp.path().join("scratch");
+        let proj = tmp.path().join("project");
+        let kb = tmp.path().join("kb");
+        std::fs::create_dir_all(wt_root.join("ST-1")).unwrap();
+        std::fs::create_dir_all(wt_root.join("ST-2")).unwrap();
+        std::fs::create_dir_all(sc_root.join("ST-3")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&kb).unwrap();
+
+        let mut roots = vec![
+            Root {
+                id: steve_node_api::RootId::new("wt").unwrap(),
+                path: wt_root.clone(),
+                display: "worktrees".into(),
+                access: steve_node_api::RootAccess::ReadWrite,
+                category: Some(RootCategory::Worktrees),
+            },
+            Root {
+                id: steve_node_api::RootId::new("sc").unwrap(),
+                path: sc_root.clone(),
+                display: "scratch".into(),
+                access: steve_node_api::RootAccess::ReadWrite,
+                category: Some(RootCategory::Scratch),
+            },
+            Root {
+                id: steve_node_api::RootId::new("pj").unwrap(),
+                path: proj,
+                display: "local workspace".into(),
+                access: steve_node_api::RootAccess::ReadWrite,
+                category: Some(RootCategory::Project),
+            },
+            Root {
+                id: steve_node_api::RootId::new("kb").unwrap(),
+                path: kb,
+                display: "knowledge folder".into(),
+                access: steve_node_api::RootAccess::ReadOnly,
+                category: Some(RootCategory::Knowledge),
+            },
+        ];
+        // Add 20 duplicate roots on the exact same temp volume (reproducing the multi-worktree bug).
+        for idx in 1..=20 {
+            let p = wt_root.join(format!("extra-{idx}"));
+            std::fs::create_dir_all(&p).unwrap();
+            roots.push(Root {
+                id: steve_node_api::RootId::new(format!("r_{idx}")).unwrap(),
+                path: p,
+                display: "local workspace".into(),
+                access: steve_node_api::RootAccess::ReadWrite,
+                category: Some(RootCategory::Worktrees),
+            });
+        }
+
+        let measured = measure(&roots, 0);
+        assert_eq!(
+            measured.volumes.len(),
+            1,
+            "all roots on one volume must group into one VolumeVitals entry: {:?}",
+            measured.volumes
+        );
+        let vol = &measured.volumes[0];
+        assert!(vol.is_primary);
+        let wt_loc = vol
+            .locations
+            .iter()
+            .find(|l| l.kind == RootCategory::Worktrees)
+            .expect("worktrees location");
+        assert_eq!(wt_loc.count, 22);
+        assert!(
+            vol.locations
+                .iter()
+                .any(|l| l.kind == RootCategory::Scratch && l.count == 1)
+        );
+        assert!(
+            vol.locations
+                .iter()
+                .any(|l| l.kind == RootCategory::Project && l.count == 1)
+        );
+        assert!(
+            vol.locations
+                .iter()
+                .any(|l| l.kind == RootCategory::Knowledge && l.count == 1)
+        );
+    }
+
+    #[test]
+    fn vitals_detects_containers_with_local_workspace_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt_root = tmp.path().join("worktrees");
+        let sc_root = tmp.path().join("scratch");
+        let ws_root = tmp.path().join("workspaces");
+        for name in ["WT-1", "WT-2", "WT-3"] {
+            std::fs::create_dir_all(wt_root.join(name)).unwrap();
+        }
+        for name in ["ST-1", "ST-2"] {
+            std::fs::create_dir_all(sc_root.join(name)).unwrap();
+        }
+        std::fs::create_dir_all(&ws_root).unwrap();
+
+        let roots = vec![
+            Root {
+                id: steve_node_api::RootId::new("wt").unwrap(),
+                path: wt_root.clone(),
+                display: "local workspace".into(),
+                access: steve_node_api::RootAccess::ReadWrite,
+                category: Some(RootCategory::Worktrees),
+            },
+            Root {
+                id: steve_node_api::RootId::new("sc").unwrap(),
+                path: sc_root.clone(),
+                display: "local workspace".into(),
+                access: steve_node_api::RootAccess::ReadWrite,
+                category: Some(RootCategory::Scratch),
+            },
+            Root {
+                id: steve_node_api::RootId::new("ws").unwrap(),
+                path: ws_root.clone(),
+                display: "local workspace".into(),
+                access: steve_node_api::RootAccess::ReadWrite,
+                category: Some(RootCategory::Other),
+            },
+        ];
+
+        let measured = measure(&roots, 0);
+        assert_eq!(measured.volumes.len(), 1);
+        let vol = &measured.volumes[0];
+        let wt_loc = vol
+            .locations
+            .iter()
+            .find(|l| l.kind == RootCategory::Worktrees)
+            .expect("worktrees location");
+        assert_eq!(wt_loc.count, 3);
+        assert_eq!(
+            wt_loc.path.as_deref(),
+            Some(wt_root.canonicalize().unwrap().to_string_lossy().as_ref())
+        );
+        let sc_loc = vol
+            .locations
+            .iter()
+            .find(|l| l.kind == RootCategory::Scratch)
+            .expect("scratch location");
+        assert_eq!(sc_loc.count, 2);
+        assert_eq!(
+            sc_loc.path.as_deref(),
+            Some(sc_root.canonicalize().unwrap().to_string_lossy().as_ref())
+        );
+        assert!(
+            vol.locations
+                .iter()
+                .any(|l| l.kind == RootCategory::Other && l.count == 1)
+        );
     }
 
     #[test]

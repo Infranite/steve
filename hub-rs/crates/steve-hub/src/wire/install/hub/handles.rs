@@ -1,6 +1,6 @@
 use super::*;
 
-install! { install(reg, cx) [auth, backend, built, core, harnesses, jobs, local_runtime, mcp, module_routes, nodes, routed, workspaces] => [] {
+install! { install(reg, cx) [auth, backend, built, core, harnesses, jobs, local_runtime, mcp, module_routes, node_ops, nodes, routed, workspaces] => [] {
     let history = local_runtime
         .as_ref()
         .map(|r| r.node() as Arc<dyn steve_node_api::Discovery>);
@@ -60,6 +60,7 @@ install! { install(reg, cx) [auth, backend, built, core, harnesses, jobs, local_
         tools: built.tools,
         jobs,
         nodes,
+        node_ops: Some(node_ops),
         node: local_runtime,
         workspaces,
         harnesses,

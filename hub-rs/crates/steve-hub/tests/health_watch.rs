@@ -441,6 +441,7 @@ fn insert_inbound_msg(
                     external_id: &ext_id,
                     thread_key: None,
                     reply_to: None,
+                    root_id: None,
                     sender_account_id: None,
                     sender_party_id: None,
                     text: "hello",

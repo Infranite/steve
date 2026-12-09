@@ -1891,6 +1891,11 @@ impl InboundWrite<'_> {
                 external_id: &external_id,
                 thread_key: msg.thread_key.as_deref(),
                 reply_to: msg.reply_to.as_deref(),
+                root_id: msg
+                    .root_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
                 sender_account_id: sender_account.as_deref(),
                 sender_party_id: sender_party.as_deref(),
                 text: &msg.text,

@@ -2,6 +2,7 @@
 
 mod node_harness;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use steve_runtime::testkit::eventually_sync;
 
@@ -54,6 +55,7 @@ async fn disk_written_bytes_and_session_vitals_survive_node_to_hub_with_full_fid
         mem_total: Some(16 << 30),
         mem_available: Some(8 << 30),
         roots: vec![],
+        volumes: vec![],
         sessions: 2,
         adapter_disk_written_bytes: remote_adapter_written,
         session_vitals: vec![
@@ -94,6 +96,7 @@ async fn disk_written_bytes_and_session_vitals_survive_node_to_hub_with_full_fid
         mem_total: Some(8 << 30),
         mem_available: Some(4 << 30),
         roots: vec![],
+        volumes: vec![],
         sessions: 1,
         adapter_disk_written_bytes: local_adapter_written,
         session_vitals: vec![SessionVitals {
@@ -229,6 +232,7 @@ async fn local_node_disk_written_bytes_and_session_vitals_roundtrip_in_process()
         mem_total: Some(16 << 30),
         mem_available: Some(8 << 30),
         roots: vec![],
+        volumes: vec![],
         sessions: 2,
         adapter_disk_written_bytes: adapter_written,
         session_vitals: vec![
@@ -299,4 +303,60 @@ async fn local_node_disk_written_bytes_and_session_vitals_roundtrip_in_process()
         !prom.contains("sess_inproc_1") && !prom.contains("session_id="),
         "session_id must never appear in Prometheus exposition"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn volume_grouped_vitals_roundtrip_into_node_days() {
+    let _guard = METRICS_LOCK.lock().await;
+    metrics::install();
+    let fake_local = FakeNode::new("local");
+    fake_local.set_vitals(NodeVitals {
+        at: Timestamp(200),
+        cpus: Some(8),
+        load: Some([1.0, 0.8, 0.5]),
+        mem_total: Some(16 << 30),
+        mem_available: Some(8 << 30),
+        roots: vec![steve_node_api::RootVitals {
+            root: steve_node_api::RootId::new("r_wt").unwrap(),
+            display: "~/.steve/worktrees".into(),
+            free: 100 << 30,
+            total: 1000 << 30,
+            inodes_free: Some(1_000_000),
+            volume_id: Some("vol-disk1".into()),
+            mount_point: Some("/mnt/data".into()),
+            volume_name: Some("Data".into()),
+            category: Some(steve_node_api::RootCategory::Worktrees),
+        }],
+        volumes: vec![steve_node_api::VolumeVitals {
+            volume_id: "vol-disk1".into(),
+            name: "Data".into(),
+            mount_point: "/mnt/data".into(),
+            free: 100 << 30,
+            total: 1000 << 30,
+            inodes_free: Some(1_000_000),
+            is_primary: true,
+            locations: vec![steve_node_api::VolumeLocation {
+                kind: steve_node_api::RootCategory::Worktrees,
+                path: Some("/tmp/wt".into()),
+                count: 4,
+                bytes: Some(20 << 30),
+                reclaimable_bytes: Some(12 << 30),
+            }],
+        }],
+        sessions: 0,
+        adapter_disk_written_bytes: 0,
+        session_vitals: vec![],
+        meters: None,
+    });
+    let local: Arc<dyn Node> = fake_local;
+    vitals::sample_once(Some(&local), None).await;
+    let now = steve_store::now();
+    let days = metrics::node_days(["local".to_string()], now, BTreeMap::new(), BTreeMap::new());
+    let day = &days["local"];
+    assert_eq!(day.latest.volumes.len(), 1);
+    assert_eq!(day.latest.volumes[0].name, "Data");
+    assert_eq!(day.latest.volumes[0].locations.len(), 1);
+    assert_eq!(day.latest.volumes[0].locations[0].count, 4);
+    assert_eq!(day.latest.roots.len(), 1);
+    assert_eq!(day.latest.roots[0].volume_id.as_deref(), Some("vol-disk1"));
 }

@@ -300,6 +300,7 @@ impl Hub {
             path: w.proj.clone(),
             display: "proj".into(),
             access: RootAccess::ReadWrite,
+            category: None,
         }];
         // the scripted adapter as Steve's default one (research follows Steve's harness)
         let id = steve_harness_spec::DEFAULT_ADAPTER.0.to_string();

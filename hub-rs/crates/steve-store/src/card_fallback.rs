@@ -237,6 +237,60 @@ fn prompt_title_and_impact(prompt: &DecisionPrompt) -> (String, String, String) 
                 review.min_act_rate_pct
             ),
         ),
+        DecisionPrompt::DiskLow {
+            volume,
+            mount_point,
+            free_bytes,
+            total_bytes,
+            threshold_bytes,
+            reclaimable_total_bytes,
+            items,
+        } => {
+            const BYTES_PER_MIB: u64 = 1024 * 1024;
+            const BYTES_PER_GIB: u64 = 1024 * BYTES_PER_MIB;
+            const MAX_PREVIEW_ITEMS: usize = 5;
+            let fmt_bytes = |b: u64| -> String {
+                if b >= BYTES_PER_GIB {
+                    format!("{:.1} GiB", b as f64 / BYTES_PER_GIB as f64)
+                } else if b >= BYTES_PER_MIB {
+                    format!("{:.1} MiB", b as f64 / BYTES_PER_MIB as f64)
+                } else {
+                    format!("{b} B")
+                }
+            };
+            let target = if volume.trim().is_empty() {
+                mount_point.as_str()
+            } else {
+                volume.as_str()
+            };
+            let mut lines = vec![
+                format!("- **磁盘卷**：`{target}`"),
+                format!(
+                    "- **可用 / 总量**：{} / {}（告警阈值 {}）",
+                    fmt_bytes(*free_bytes),
+                    fmt_bytes(*total_bytes),
+                    fmt_bytes(*threshold_bytes),
+                ),
+                format!(
+                    "- **可回收构建缓存**：{}（{} 个事项）",
+                    fmt_bytes(*reclaimable_total_bytes),
+                    items.len(),
+                ),
+            ];
+            for it in items.iter().take(MAX_PREVIEW_ITEMS) {
+                lines.push(format!(
+                    "- `{}` {}（{}）",
+                    it.item_id,
+                    it.title,
+                    fmt_bytes(it.reclaimable_bytes),
+                ));
+            }
+            (
+                "磁盘空间不足，要清理构建缓存吗？".into(),
+                "同意后将仅清理所列事项的可回收构建缓存，不影响源码与产出".into(),
+                lines.join("\n"),
+            )
+        }
     }
 }
 
@@ -252,6 +306,9 @@ fn default_impact(kind: &str, subject_type: &str) -> &'static str {
         ("approve", "gh_comment") => "同意后，将在 GitHub 议题或 PR 下公开这条评论",
         ("approve", "secret_use") => "同意后，对应 Bot 将在限定范围内读取一次或限时使用该凭证",
         ("approve", "plugin_install") => "同意后，系统将从插件库安装并启用该插件",
+        ("approve", steve_types::NODE_ACTION_SUBJECT) => {
+            "同意后，系统将在目标节点上立即执行这项运维操作"
+        }
         ("approve", "flow_step") => "同意后，自动化流程将继续执行这一步对外操作",
         ("approve", _) => "同意后，系统将立即执行这项外部操作并记录结果",
         ("accept", _) => "确认通过将结束本轮事项并触发后续收尾，退回则会重新开工",
@@ -272,6 +329,7 @@ fn default_impact(kind: &str, subject_type: &str) -> &'static str {
         ("ask", "unpushed_commits") => "选择后将决定推送分支开 PR 还是丢弃未推送提交",
         ("ask", "project_node_access_alert") => "选择后将决定重新验证节点目录访问或解绑该节点",
         ("ask", "health_alert") => "选择后将决定恢复处理或暂时忽略该巡检告警",
+        ("ask", "disk_low") => "同意后将仅清理所列事项的可回收构建缓存，不影响源码与产出",
         ("fail", "connection") => "选择后将重新授权恢复同步，或暂停接收该账号的新消息",
         ("fail", _) => "选择后将按你的指令重试恢复、人工接手或结束当前等待",
         _ => "选择后，助手会立即按你的决定继续推进当前任务",
@@ -353,6 +411,11 @@ fn describe_option(
         (_, "party_merge", "not_same") => {
             ("不是同一人", "保持两位联系人互相独立，不再重复建议", false)
         }
+        (_, "no_executor", "join_bot") => (
+            "拉入已有 Bot",
+            "将所选已有 Bot 加入当前工作区并接手等待事项",
+            true,
+        ),
         (_, "no_executor", "assign_bot") => (
             "指定执行 Bot",
             "将当前等待事项指派给所选 Bot 立即开干",
@@ -369,6 +432,16 @@ fn describe_option(
         (_, "no_executor", "later") => (
             "改由 Steve 接手",
             "由协调者 Steve 直接接管后续无空闲执行器的事项",
+            false,
+        ),
+        (_, "disk_low", "reclaim_all") => (
+            "立即清理缓存",
+            "仅回收当前列表中的构建缓存目录，保留代码与交付产物",
+            true,
+        ),
+        (_, "disk_low", "later") => (
+            "暂不清理",
+            "暂时保留当前构建缓存，冷却期内不再重复提醒",
             false,
         ),
         (_, "wf_run", "retry") => ("重试这一步", "重新执行当前出错的编排脚本步骤", true),
@@ -416,6 +489,14 @@ fn describe_option(
             ("批准安装", "立即从指定插件库安装并启用该插件", true)
         }
         ("approve", "plugin_install", "no") => ("暂不安装", "取消本次插件安装，保持现状", false),
+        ("approve", steve_types::NODE_ACTION_SUBJECT, "yes") => (
+            "批准执行",
+            "立即在目标节点上执行这项运维操作并记录审计日志",
+            true,
+        ),
+        ("approve", steve_types::NODE_ACTION_SUBJECT, "no") => {
+            ("暂不执行", "拒绝这次节点操作，保持目标节点现状", false)
+        }
         (_, "project_node_binding_proposal", "confirm") => {
             ("验证并绑定", "验证节点可访问该目录并启用项目绑定", true)
         }
@@ -613,6 +694,7 @@ fn draft_is_opaque_metadata(
             | "project_node_access_alert"
             | "project_node_binding_proposal"
             | "health_alert"
+            | "disk_low"
             | "party_merge"
             | "plugin_install"
             | "attention_type_review"
@@ -625,6 +707,7 @@ fn draft_is_opaque_metadata(
                 | DecisionPrompt::ProjectNodeAccessAlert { .. }
                 | DecisionPrompt::ProjectNodeBindingProposal { .. }
                 | DecisionPrompt::HealthAlert(_)
+                | DecisionPrompt::DiskLow { .. }
                 | DecisionPrompt::PartyMerge(_)
                 | DecisionPrompt::UnpushedCommits { .. }
                 | DecisionPrompt::AttentionTypeReview(_)
@@ -955,6 +1038,45 @@ mod tests {
             Ok(())
         );
 
+        let node_action = synthesize_card(
+            "approve",
+            steve_types::NODE_ACTION_SUBJECT,
+            "na_1",
+            None,
+            None,
+            "允许在 mac-mini 上执行 systemctl status？",
+            None,
+            "systemctl status steve-node",
+            &["yes".into(), "no".into()],
+            false,
+        );
+        assert!(node_action.impact.contains("目标节点"));
+        assert!(node_action.body.contains("systemctl status steve-node"));
+        assert_eq!(node_action.options[0].label, "批准执行");
+        assert_eq!(node_action.options[1].label, "暂不执行");
+        assert_eq!(
+            validate_card(&node_action, ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+
+        let no_exec_join = synthesize_card(
+            "propose",
+            "no_executor",
+            "ne_1",
+            None,
+            None,
+            "有 1 个事项缺少可执行的 Bot？",
+            None,
+            "",
+            &["join_bot".into(), "retry_dispatch".into(), "later".into()],
+            false,
+        );
+        assert_eq!(no_exec_join.options[0].label, "拉入已有 Bot");
+        assert_eq!(
+            validate_card(&no_exec_join, ValidationProfile::SystemBuilt),
+            Ok(())
+        );
+
         let prompt = DecisionPrompt::ItemProposal(Box::new(steve_types::ItemProposalPrompt {
             path: steve_types::ItemIntakePath::GithubTemplate,
             source_ref: steve_types::SourceRef::GithubRepo {
@@ -1032,5 +1154,45 @@ mod tests {
             validate_card(&review_card, ValidationProfile::SystemBuilt),
             Ok(())
         );
+    }
+
+    #[test]
+    fn synthesizes_valid_card_for_disk_low_prompt() {
+        let prompt = DecisionPrompt::DiskLow {
+            volume: "Data".into(),
+            mount_point: "/data".into(),
+            free_bytes: 5 * 1024 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024 * 1024,
+            threshold_bytes: 10 * 1024 * 1024 * 1024,
+            reclaimable_total_bytes: 512 * 1024 * 1024,
+            items: vec![steve_types::DiskReclaimCandidate {
+                item_id: "ST-7".into(),
+                title: "Build demo".into(),
+                phase: "closed".into(),
+                location: "scratch".into(),
+                reclaimable_bytes: 512 * 1024 * 1024,
+                paths: vec!["target".into()],
+            }],
+        };
+        let card = synthesize_card(
+            "ask",
+            steve_types::DISK_LOW,
+            "dev:1",
+            None,
+            None,
+            "",
+            Some(&prompt),
+            "{\"opaque_disk\":true}",
+            &["reclaim_all".into(), "later".into()],
+            false,
+        );
+        assert_eq!(card.options[0].label, "立即清理缓存");
+        assert!(card.options[0].recommended);
+        assert_eq!(card.options[1].label, "暂不清理");
+        assert!(!card.options[1].recommended);
+        assert!(card.body.contains("Data"));
+        assert!(card.body.contains("ST-7"));
+        assert!(!card.body.contains("opaque_disk"));
+        assert_eq!(validate_card(&card, ValidationProfile::SystemBuilt), Ok(()));
     }
 }

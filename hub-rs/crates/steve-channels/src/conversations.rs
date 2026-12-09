@@ -458,56 +458,7 @@ pub const CONV_SPACE_ONLY_NOTE: &str = "注意：当前群聊含外部成员或�
 
 const CAL_READ_CAP: &str = "cal.read";
 
-/// Audience boundary classification for an owner `/a` command turn, unified with [`crate::disclosure`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandBoundary {
-    Private,
-    Internal,
-    External,
-    Unknown,
-}
-
-impl CommandBoundary {
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::Private => "private",
-            Self::Internal => "internal",
-            Self::External => "external",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    pub const fn is_external_or_unknown(self) -> bool {
-        matches!(self, Self::External | Self::Unknown)
-    }
-}
-
-/// Effective tool exposure tier for an owner's `/a` command research turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandToolTier {
-    /// Tier A: external or unverified group (when Tier C switch is off) — only this space's own
-    /// history/thread/media tools (`steve_im_history`, `steve_im_thread`, `steve_im_media`).
-    SpaceOnly,
-    /// Tier B (verified private DM or verified-internal space) or Tier C (external/unknown when switch is on):
-    /// read-only Steve tools and authorized read-only plugin connector operations in addition to
-    /// this space's tools (plus read-only owner calendar tools when `cal.read` is enabled).
-    FullReadOnly,
-}
-
-/// Live authorization snapshot for an owner's `/a` command turn answering a channel conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandToolScope {
-    pub tier: CommandToolTier,
-    pub boundary: CommandBoundary,
-    pub space_disclosure: steve_store::base::Level,
-    pub ws: String,
-    pub space_id: String,
-    pub connection_id: String,
-    pub user_id: String,
-    pub owner_only: bool,
-    pub has_cal_read: bool,
-    pub external_or_unknown: bool,
-}
+pub use steve_types::{CommandBoundary, CommandToolScope, CommandToolTier};
 
 /// Secret-free audit record of one tool invocation during an `/a` command research run.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -4872,6 +4823,7 @@ mod tests {
                         external_id: ext_own.as_str(),
                         thread_key: None,
                         reply_to: None,
+                        root_id: None,
                         sender_account_id: Some(&owner_acc_id),
                         sender_party_id: Some(&me_party.id),
                         text: "/a 总结一下",
@@ -4893,6 +4845,7 @@ mod tests {
                         external_id: ext_bot.as_str(),
                         thread_key: None,
                         reply_to: None,
+                        root_id: None,
                         sender_account_id: Some(&owner_acc_id),
                         sender_party_id: Some(&me_party.id),
                         text: "总结一下",

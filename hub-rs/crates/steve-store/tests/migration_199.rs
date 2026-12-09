@@ -1,4 +1,4 @@
-//! 196: add `'owner_reattributed'` to `memory_entries.origin_class` while preserving existing
+//! 199: add `'owner_reattributed'` to `memory_entries.origin_class` while preserving existing
 //! `memory_entries`, `memory_evidence`, `observations`, and `memory_revisions` rows and foreign keys.
 
 use rusqlite::Connection;
@@ -7,13 +7,14 @@ use steve_store::testkit::SqliteFixtures;
 use steve_store::{Contacts, NewParty, NoPublisher, PartyPatch, Store, UserRows, db};
 
 #[test]
-fn migration_196_allows_owner_reattributed_and_preserves_memory_fk_children() {
+fn migration_199_allows_owner_reattributed_and_preserves_memory_fk_children() {
     let pos = db::MIGRATIONS
         .iter()
         .position(|sql| sql.contains("'owner_reattributed'"))
-        .expect("196.sql registered");
+        .expect("199.sql registered");
+    assert_eq!(pos, 198, "199.sql must immediately follow 198.sql");
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("steve_196.sqlite3");
+    let path = dir.path().join("steve_199.sqlite3");
     db::testkit::migrate_to(&path, pos).unwrap();
 
     let (pre_cols, pre_triggers) = {
@@ -148,17 +149,17 @@ fn migration_196_allows_owner_reattributed_and_preserves_memory_fk_children() {
                 .prepare("SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('memory_entries') ORDER BY cid")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
                 .collect::<Result<_, _>>()?;
-            assert_eq!(post_cols, pre_cols, "memory_entries columns must match 195.sql exactly");
+            assert_eq!(post_cols, pre_cols, "memory_entries columns must match 198.sql exactly");
             let post_triggers: Vec<(String, String)> = c
                 .prepare("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name='memory_entries' ORDER BY name")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_, _>>()?;
-            assert_eq!(post_triggers, pre_triggers, "memory_entries triggers must match 195.sql exactly");
+            assert_eq!(post_triggers, pre_triggers, "memory_entries triggers must match 198.sql exactly");
             let fk_issues: i64 =
                 c.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
                     r.get(0)
                 })?;
-            assert_eq!(fk_issues, 0, "foreign_key_check must be clean after 196.sql");
+            assert_eq!(fk_issues, 0, "foreign_key_check must be clean after 199.sql");
             for (mg_id, expected) in [
                 ("mg_rel_approved", "true"),
                 ("mg_aud_approved", "true"),

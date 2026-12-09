@@ -57,7 +57,7 @@ pub use steve_types::devices::{
 pub use steve_types::gateway::{GatewayFailure, TimeoutPhase};
 pub use steve_types::{
     Code, EffortMapping, EffortMode, EffortStrategy, Error, ReasoningEffort, Retry,
-    devices::{NodeReason, SessionOpenReason},
+    devices::{NodeReason, RootCategory, SessionOpenReason, VolumeLocation, VolumeVitals},
 };
 pub use stop::*;
 pub use tools::*;

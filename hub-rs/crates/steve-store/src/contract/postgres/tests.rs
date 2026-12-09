@@ -407,6 +407,7 @@ fn domain_round_trips(f: &mut Fixture) -> Result<()> {
     profile_round_trip(f)?;
     goals_round_trip(f)?;
     preauth_and_plugin_install_effects_round_trip(f)?;
+    postgres_contract_conversation_scopes(f)?;
     Ok(())
 }
 
@@ -994,6 +995,131 @@ fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
         )
         .map_err(|e| StoreError::Storage(e.to_string()))?;
     assert_eq!(excl_count, 1);
+
+    // Verify PostgreSQL dialect rendering for row-level `FOR NO KEY UPDATE` locking and atomic `record_turn_send`.
+    let scope_h = "a".repeat(64);
+    let (ws_lock_sql, ws_lock_vals) = Dialect::Postgres.render(
+        &super::super::lock_row_exclusive_query("workspaces", None, "id", "w"),
+    )?;
+    assert_eq!(
+        ws_lock_sql,
+        r#"SELECT "id" FROM "workspaces" WHERE "id" = $1 FOR NO KEY UPDATE"#
+    );
+    assert_eq!(ws_lock_vals.0.len(), 1);
+    for value in &ws_lock_vals.0 {
+        super::Param::try_from(value)?;
+    }
+    let (scope_lock_sql, scope_lock_vals) =
+        Dialect::Postgres.render(&super::super::lock_row_exclusive_query(
+            "conversation_scopes",
+            Some(("workspace_id", "w")),
+            "scope_hash",
+            &scope_h,
+        ))?;
+    assert_eq!(
+        scope_lock_sql,
+        r#"SELECT "scope_hash" FROM "conversation_scopes" WHERE "workspace_id" = $1 AND "scope_hash" = $2 FOR NO KEY UPDATE"#
+    );
+    assert_eq!(scope_lock_vals.0.len(), 2);
+    for value in &scope_lock_vals.0 {
+        super::Param::try_from(value)?;
+    }
+    for (is_milestone, is_final, ts) in [(true, false, None), (false, true, Some(42_i64))] {
+        let (send_sql, send_vals) =
+            Dialect::Postgres.render(&crate::conversation_scopes::record_turn_send_query(
+                "w",
+                "cst_pg",
+                is_milestone,
+                is_final,
+                ts,
+            ))?;
+        assert!(
+            !send_sql.contains("SELECT $"),
+            "untyped SELECT literal: {send_sql}"
+        );
+        for value in &send_vals.0 {
+            super::Param::try_from(value)?;
+        }
+    }
+
+    // Verify Postgres 001.sql portable LIKE CHECK constraints on `conversation_scopes.suffix`
+    // and `conversation_scope_tasks.workspace_key`.
+    check_conn
+        .execute(
+            "INSERT INTO items (id, workspace_id) VALUES ('it_cs_1', 'w')",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    for bad_suffix in [
+        "2-550e8400-e29b-41d4-a716-446655440000",
+        "1-",
+        "1-   ",
+        "not-prefixed",
+    ] {
+        let res = check_conn.execute(
+            "INSERT INTO conversation_scopes (
+                scope_hash, workspace_id, surface, container_id, scope_kind, scope_key,
+                owner_user_id, generation, suffix, last_activity_at, created_at, updated_at
+             ) VALUES (?1, 'w', 'web', 'steve', 'topic', 'bad_sfx', 'u1', 1, ?2, 1, 1, 1)",
+            rusqlite::params![scope_h, bad_suffix],
+        );
+        assert!(
+            res.is_err(),
+            "001.sql must reject invalid generation=1 suffix {bad_suffix:?}"
+        );
+    }
+    check_conn
+        .execute(
+            "INSERT INTO conversation_scopes (
+                scope_hash, workspace_id, surface, container_id, scope_kind, scope_key,
+                owner_user_id, generation, suffix, last_activity_at, created_at, updated_at
+             ) VALUES (?1, 'w', 'web', 'steve', 'topic', 'ok_sfx', 'u1', 1, '1-550e8400-e29b-41d4-a716-446655440000', 1, 1, 1)",
+            rusqlite::params![scope_h],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    for bad_wk in ["nocolon", ":/repo/a", "nod_1:"] {
+        let res = check_conn.execute(
+            "INSERT INTO conversation_scope_tasks (
+                id, scope_hash, generation, task_kind, item_id, ref_code, origin,
+                workspace_key, trigger_message_id, created_at, updated_at
+             ) VALUES ('csk_bad', ?1, 1, 'item', 'it_cs_1', 'abcdef123456', 'auto', ?2, 'cm_1', 1, 1)",
+            rusqlite::params![scope_h, bad_wk],
+        );
+        assert!(
+            res.is_err(),
+            "001.sql must reject invalid workspace_key {bad_wk:?}"
+        );
+    }
+
+    // Verify Postgres 001.sql `projects` includes `build_artifact_paths` defaulting to '[]'.
+    check_conn
+        .execute(
+            "INSERT INTO projects (id, workspace_id) VALUES ('prj_default', 'w')",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    let default_paths: String = check_conn
+        .query_row(
+            "SELECT build_artifact_paths FROM projects WHERE id = 'prj_default'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    assert_eq!(default_paths, "[]");
+    check_conn
+        .execute(
+            "INSERT INTO projects (id, workspace_id, build_artifact_paths) VALUES ('prj_custom', 'w', '[\"dist\",\"out\"]')",
+            [],
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    let custom_paths: String = check_conn
+        .query_row(
+            "SELECT build_artifact_paths FROM projects WHERE id = 'prj_custom'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    assert_eq!(custom_paths, "[\"dist\",\"out\"]");
     Ok(())
 }
 
@@ -1401,6 +1527,262 @@ fn goals_round_trip(f: &mut Fixture) -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires an isolated PostgreSQL server"]
+fn postgres_contract_proposals() -> Result<()> {
+    use steve_types::{
+        CreateProposalFilterRuleRequest, CreateProposalRequest, ProjectId, ProposalAuditAction,
+        ProposalExternalProvider, ProposalExternalRemoteState, ProposalExternalSyncStatus,
+        ProposalFilterRuleKind, ProposalIngestOutcome, ProposalSourceKind, ProposalStatus,
+        ProposalWakeKind, ProposalWeeklyCapMode, UpdateProposalRequest,
+        UpdateProposalSettingsRequest,
+    };
+    let url = std::env::var("STEVE_TEST_POSTGRES_URL").expect("isolated PostgreSQL URL");
+    let mut f = Fixture::open(&url)?;
+    migrate(&mut f.pg)?;
+    f.write(|w| {
+        w.db().batch(
+            "INSERT INTO workspaces (id, name, created) VALUES ('default','Default',0);
+             INSERT INTO projects (id, workspace_id, name, kind, path, archived, device_id)
+             VALUES ('proj-pg', 'default', 'PG Project', 'general', '/tmp/pg', 0, 'hub');
+             INSERT INTO items (id, workspace_id, bot_id, title)
+             VALUES ('ST-PG', 'default', 'bot-1', 'PG parent');
+             INSERT INTO chan_messages (id, workspace_id, space_id, direction, sender_party_id, status, created)
+             VALUES ('cm-pg-1', 'default', 'sp-pg', 'in', 'pty-pg', 'received', 1);",
+        )
+    })?;
+    let mk = |title: &str, project: Option<&str>, is_auto: bool| CreateProposalRequest {
+        title: title.into(),
+        source_kind: ProposalSourceKind::Manual,
+        source_quote: "quote".into(),
+        source_link: "#/".into(),
+        source_thread_key: None,
+        source_external_ref: None,
+        project_id: project.map(ProjectId::from),
+        project_assign_mode: None,
+        tags: vec!["pg".into()],
+        suggested_tag: None,
+        proposer_party_id: None,
+        proposer_name: "Alice".into(),
+        beneficiary_party_id: None,
+        beneficiary_name: String::new(),
+        owner_party_id: None,
+        owner_name: "Steve".into(),
+        conclusion: String::new(),
+        known_context: String::new(),
+        options: Vec::new(),
+        recommendation: String::new(),
+        why_parked: "later".into(),
+        capability_kind: None,
+        capability_hint: String::new(),
+        capability_connect_target: None,
+        wake_kind: Some(ProposalWakeKind::None),
+        wake_at: None,
+        wake_lead_ms: None,
+        wake_condition_label: String::new(),
+        wake_target_ref: None,
+        link_reason: String::new(),
+        related_item_id: None,
+        related_proposal_id: None,
+        origin_offer_message_id: None,
+        origin_offer_id: None,
+        is_auto,
+        is_maintenance: false,
+        maintenance_reason: String::new(),
+    };
+    let now = 10_000_000_i64;
+    let res = f.write(|w| {
+        crate::proposals::ingest_proposal(
+            w,
+            "default",
+            "owner",
+            &mk("PG proposal check", Some("proj-pg"), false),
+            now,
+        )
+    })?;
+    assert_eq!(res.outcome, ProposalIngestOutcome::CreatedResting);
+    assert_eq!(res.audit.action, ProposalAuditAction::Recorded);
+    let pid = res.proposal.unwrap().id;
+    let list = f.read(|r| crate::proposals::list_proposals(r, "default", now))?;
+    assert_eq!(list.resting.len(), 1);
+    assert_eq!(list.weekly_auto_used, 0);
+
+    let cleared = f.write(|w| {
+        crate::proposals::update_proposal(
+            w,
+            "default",
+            pid.as_str(),
+            &UpdateProposalRequest {
+                project_id: Some(None),
+                wake_at: Some(None),
+                wake_condition_label: Some(None),
+                ..Default::default()
+            },
+            now + 1,
+        )
+    })?;
+    assert!(cleared.project_id.is_none());
+
+    let assigned = f.write(|w| {
+        crate::proposals::batch_assign_project(
+            w,
+            "default",
+            std::slice::from_ref(&pid),
+            "proj-pg",
+            now + 2,
+        )
+    })?;
+    assert_eq!(assigned, 1);
+
+    let p2 = f
+        .write(|w| {
+            crate::proposals::ingest_proposal(
+                w,
+                "default",
+                "owner",
+                &mk("PG merge source", Some("proj-pg"), true),
+                now + 3,
+            )
+        })?
+        .proposal
+        .unwrap()
+        .id;
+    let p3 = f
+        .write(|w| {
+            crate::proposals::ingest_proposal(
+                w,
+                "default",
+                "owner",
+                &mk("PG synth sibling", Some("proj-pg"), true),
+                now + 4,
+            )
+        })?
+        .proposal
+        .unwrap()
+        .id;
+    let merged = f.write(|w| {
+        crate::proposals::merge_into(
+            w,
+            "default",
+            "owner",
+            p2.as_str(),
+            pid.as_str(),
+            "dup",
+            now + 5,
+        )
+    })?;
+    assert_eq!(merged.occurrences, 2);
+
+    let synth = f.write(|w| {
+        crate::proposals::mark_started_parent_synthesis(
+            w,
+            "default",
+            "owner",
+            &[pid.clone(), p3.clone()],
+            "ST-PG",
+            now + 6,
+        )
+    })?;
+    assert_eq!(synth.len(), 2);
+    let for_item = f.read(|r| crate::proposals::proposals_for_item(r, "default", "ST-PG"))?;
+    assert!(for_item.is_parent_synthesis);
+    assert_eq!(for_item.active_count, 2);
+
+    let returned = f.write(|w| {
+        crate::proposals::return_from_parent(
+            w,
+            "default",
+            "owner",
+            p3.as_str(),
+            Some("ST-PG"),
+            "defer",
+            now + 7,
+        )
+    })?;
+    assert_eq!(returned.status, ProposalStatus::Resting);
+
+    let (settings, settings_audit) = f.write(|w| {
+        crate::proposals::update_settings(
+            w,
+            "default",
+            "owner",
+            &UpdateProposalSettingsRequest {
+                weekly_cap_mode: ProposalWeeklyCapMode::Unlimited,
+                weekly_cap_limit: 35,
+                weekly_digest_enabled: false,
+                auto_archive_days: Some(7),
+                repetition_wake_threshold: None,
+                expected_revision: Some(0),
+            },
+            now + 8,
+        )
+    })?;
+    assert_eq!(settings.weekly_cap_mode, ProposalWeeklyCapMode::Unlimited);
+    f.write(|w| crate::proposals::mark_digest_sent(w, "default", now + 9))?;
+    let after_digest = f.read(|r| crate::proposals::get_settings(r, "default"))?;
+    assert_eq!(after_digest.revision, settings.revision);
+    assert_eq!(after_digest.last_digest_sent_at, Some(now + 9));
+
+    let rule = f.write(|w| {
+        crate::proposals::upsert_filter_rule(
+            w,
+            "default",
+            &CreateProposalFilterRuleRequest {
+                rule_kind: ProposalFilterRuleKind::ExcludeMaintenanceReview,
+                target_value: String::new(),
+                reason: "skip maintenance".into(),
+            },
+            now + 10,
+        )
+    })?;
+    assert_eq!(rule.target_value, "");
+
+    let ext = f.write(|w| {
+        crate::proposals::upsert_external_link(
+            w,
+            "default",
+            pid.as_str(),
+            ProposalExternalProvider::GithubIssue,
+            "acme/app#7",
+            "https://github.com/acme/app/issues/7",
+            ProposalExternalRemoteState::Open,
+            ProposalExternalSyncStatus::Synced,
+            "",
+            now + 11,
+        )
+    })?;
+    assert_eq!(ext.external_id, "acme/app#7");
+
+    let wake_targets =
+        f.read(|r| crate::proposals::chan_message_wake_targets(r, "default", "cm-pg-1"))?;
+    assert!(wake_targets.contains(&"pty-pg".to_owned()));
+    assert!(wake_targets.contains(&"sp-pg".to_owned()));
+
+    let archived =
+        f.write(|w| crate::proposals::auto_archive_stale(w, "default", now + 10 * 86_400_000))?;
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].id, p3);
+
+    let settings_audit_id = settings_audit.unwrap().id;
+    let undone = f.write(|w| {
+        crate::proposals::undo_audit(w, "default", "owner", &settings_audit_id, now + 12)
+    })?;
+    assert!(undone.undone_at.is_some());
+    assert!(matches!(
+        f.write(|w| crate::proposals::undo_audit(
+            w,
+            "default",
+            "owner",
+            &settings_audit_id,
+            now + 13
+        )),
+        Err(crate::StoreError::Conflict(_))
+    ));
+    let after_undo = f.read(|r| crate::proposals::get_settings(r, "default"))?;
+    assert_eq!(after_undo.last_digest_sent_at, Some(now + 9));
+    Ok(())
+}
+
 fn preauth_and_plugin_install_effects_round_trip(f: &mut Fixture) -> Result<()> {
     use crate::{approval, plugin_install_effects as fx};
 
@@ -1451,6 +1833,286 @@ fn preauth_and_plugin_install_effects_round_trip(f: &mut Fixture) -> Result<()> 
             fx::get_status(r, &dec_id)?,
             Some((fx::STATE_DONE.into(), 2, None))
         );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn postgres_contract_conversation_scopes(f: &mut Fixture) -> Result<()> {
+    use steve_types::{ConversationScopeRef, Level, ScopeKnowledgeRecord, mutation_hash};
+
+    use crate::conversation_scopes::{
+        self, NewScopeTask, NewScopeTurn, OpenScope, RecordKnowledgeOutcome, RecordMutationOutcome,
+        ResetGeneration, ResetGenerationOutcome, ScopeTaskKind, ScopeTaskOrigin, ScopeTaskStatus,
+        TurnRouteKind, TurnStatus,
+    };
+
+    const WS: &str = "w";
+    const UUID_G1: &str = "550e8400-e29b-41d4-a716-446655440101";
+    const UUID_G2: &str = "550e8400-e29b-41d4-a716-446655440102";
+    let at = 4_000_000_600_i64;
+    let ref_a = ConversationScopeRef::web_topic(WS, "pg_scope_a");
+    let ref_b = ConversationScopeRef::web_topic(WS, "pg_scope_b");
+
+    let (sh_a, sh_b, turn_id, task_id) = f.write(|w| {
+        w.db().batch(
+            "INSERT INTO items (id, workspace_id) VALUES ('it_pg_scope', 'w') ON CONFLICT DO NOTHING;
+             INSERT INTO sessions (id, workspace_id) VALUES ('sess_pg_scope', 'w') ON CONFLICT DO NOTHING;",
+        )?;
+        let a = conversation_scopes::open_or_get(
+            w,
+            &OpenScope {
+                scope_ref: &ref_a,
+                title: Some("PG Scope A"),
+                connection_id: None,
+                owner_user_id: "usr_owner",
+                parent_scope_hash: None,
+                tool_scope: None,
+                now_ms: at,
+            },
+        )?;
+        assert!(a.created);
+        let b = conversation_scopes::open_or_get(
+            w,
+            &OpenScope {
+                scope_ref: &ref_b,
+                title: Some("PG Scope B"),
+                connection_id: None,
+                owner_user_id: "usr_owner",
+                parent_scope_hash: None,
+                tool_scope: None,
+                now_ms: at + 1,
+            },
+        )?;
+        let sh_a = a.scope.scope_hash;
+        let sh_b = b.scope.scope_hash;
+
+        let mh_mut = mutation_hash(&sh_a, "pg_mut_1").unwrap();
+        assert_eq!(
+            conversation_scopes::record_mutation(w, WS, &sh_a, &mh_mut, at + 2)?,
+            RecordMutationOutcome::Inserted { seq: 1 }
+        );
+        assert_eq!(
+            conversation_scopes::record_mutation(w, WS, &sh_a, &mh_mut, at + 3)?,
+            RecordMutationOutcome::Duplicate
+        );
+
+        let turn0 = conversation_scopes::enqueue_turn(
+            w,
+            WS,
+            &NewScopeTurn {
+                scope_hash: &sh_a,
+                generation: 0,
+                turn_seq: None,
+                trigger_message_id: "pg_msg_0",
+                trigger_external_id: None,
+                route_kind: TurnRouteKind::Answer,
+                target_item_id: Some("it_pg_scope"),
+                reaction_emoji: None,
+                now_ms: at + 4,
+            },
+        )?;
+        assert!(matches!(
+            conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &sh_a,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: "pg_msg_0",
+                    trigger_external_id: None,
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: at + 5,
+                },
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+
+        let mh_reset = mutation_hash(&sh_a, "pg_reset_1").unwrap();
+        assert!(matches!(
+            conversation_scopes::reset_generation(
+                w,
+                WS,
+                &ResetGeneration {
+                    scope_hash: &sh_a,
+                    mutation_hash: &mh_reset,
+                    suffix_tail: UUID_G1,
+                    now_ms: at + 6,
+                },
+            )?,
+            ResetGenerationOutcome::Reset {
+                previous_generation: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            conversation_scopes::reset_generation(
+                w,
+                WS,
+                &ResetGeneration {
+                    scope_hash: &sh_a,
+                    mutation_hash: &mh_reset,
+                    suffix_tail: UUID_G2,
+                    now_ms: at + 7,
+                },
+            )?,
+            ResetGenerationOutcome::Duplicate { .. }
+        ));
+        assert_eq!(
+            conversation_scopes::get_turn(w, WS, &turn0.id)?
+                .unwrap()
+                .status,
+            TurnStatus::Cancelled
+        );
+        assert!(matches!(
+            conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &sh_a,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: "pg_msg_stale",
+                    trigger_external_id: None,
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: at + 8,
+                },
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+
+        let turn1 = conversation_scopes::enqueue_turn(
+            w,
+            WS,
+            &NewScopeTurn {
+                scope_hash: &sh_a,
+                generation: 1,
+                turn_seq: None,
+                trigger_message_id: "pg_msg_1",
+                trigger_external_id: None,
+                route_kind: TurnRouteKind::Research,
+                target_item_id: None,
+                reaction_emoji: None,
+                now_ms: at + 9,
+            },
+        )?;
+        assert!(conversation_scopes::record_turn_send(
+            w,
+            WS,
+            &turn1.id,
+            true,
+            true,
+            Some(at + 10)
+        )?);
+        assert!(conversation_scopes::record_turn_send(
+            w,
+            WS,
+            &turn1.id,
+            false,
+            false,
+            None
+        )?);
+
+        let rec_fg = ScopeKnowledgeRecord {
+            source_type: "tool".into(),
+            source_id: "pg_1".into(),
+            source_label: "Doc".into(),
+            level: Level::Conclusion,
+            visibility: "private".into(),
+            text: "fg fact".into(),
+            seq: None,
+        };
+        assert!(matches!(
+            conversation_scopes::record_foreground_knowledge(w, WS, &sh_a, 0, &rec_fg, at + 11),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            conversation_scopes::record_foreground_knowledge(w, WS, &sh_a, 1, &rec_fg, at + 12)?,
+            RecordKnowledgeOutcome::Inserted { .. }
+        ));
+        assert!(matches!(
+            conversation_scopes::record_foreground_knowledge(w, WS, &sh_a, 1, &rec_fg, at + 13)?,
+            RecordKnowledgeOutcome::Duplicate { .. }
+        ));
+
+        let task = conversation_scopes::create_task(
+            w,
+            WS,
+            &NewScopeTask {
+                scope_hash: &sh_a,
+                generation: 1,
+                task_kind: ScopeTaskKind::Research,
+                item_id: None,
+                session_id: Some("sess_pg_scope"),
+                ref_code: "pgtaskref001",
+                origin: ScopeTaskOrigin::Promoted,
+                title: "PG research task",
+                workspace_key: None,
+                trigger_message_id: "pg_msg_1",
+                trigger_external_id: None,
+                now_ms: at + 14,
+            },
+        )?;
+        assert!(conversation_scopes::increment_task_milestone(
+            w,
+            WS,
+            &task.id,
+            at + 15
+        )?);
+        assert!(conversation_scopes::update_task_status(
+            w,
+            WS,
+            &task.id,
+            ScopeTaskStatus::Completed,
+            Some(at + 16),
+            at + 16,
+        )?);
+        assert!(matches!(
+            conversation_scopes::record_task_knowledge(w, WS, &task.id, &rec_fg, at + 17)?,
+            RecordKnowledgeOutcome::Inserted { .. }
+        ));
+        assert!(matches!(
+            conversation_scopes::record_task_knowledge(w, WS, &task.id, &rec_fg, at + 18)?,
+            RecordKnowledgeOutcome::Duplicate { .. }
+        ));
+
+        assert!(conversation_scopes::merge_into(w, WS, &sh_a, &sh_b, at + 19)?);
+        assert!(matches!(
+            conversation_scopes::merge_into(w, WS, &sh_b, &sh_a, at + 20),
+            Err(StoreError::Rejected(_))
+        ));
+        Ok((sh_a, sh_b, turn1.id, task.id))
+    })?;
+
+    f.read(|r| {
+        assert_eq!(
+            conversation_scopes::get_by_ref(r, &ref_a)?
+                .unwrap()
+                .scope_hash,
+            sh_a
+        );
+        assert_eq!(conversation_scopes::get(r, "other_ws", &sh_b)?, None);
+        let turn1 = conversation_scopes::get_turn(r, WS, &turn_id)?.unwrap();
+        assert_eq!(turn1.sent_message_count, 2);
+        assert_eq!(turn1.milestone_count, 1);
+        assert!(turn1.final_sent);
+        let queued = conversation_scopes::list_turns_by_scope_status(
+            r,
+            WS,
+            &sh_a,
+            TurnStatus::Queued,
+            Some(1),
+            10,
+        )?;
+        assert_eq!(queued.len(), 1);
+        let bundle = conversation_scopes::list_effective_task_knowledge(r, WS, &task_id)?;
+        assert_eq!(bundle.records.len(), 1);
+        assert!(!bundle.truncated);
         Ok(())
     })?;
     Ok(())

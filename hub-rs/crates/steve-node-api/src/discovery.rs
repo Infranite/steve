@@ -395,6 +395,9 @@ pub struct NodeVitals {
     pub mem_available: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<RootVitals>,
+    /// Physical volumes with deduplicated capacity and aggregated location occupancy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<crate::VolumeVitals>,
     /// Sessions this Node is running now.
     #[serde(default)]
     pub sessions: u32,
@@ -510,6 +513,12 @@ pub struct RootVitals {
     /// Stable filesystem volume identifier (`dev:<st_dev>`) for per-volume disk health deduplication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_point: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<crate::RootCategory>,
 }
 
 impl Capabilities {
@@ -571,6 +580,10 @@ impl Capabilities {
     pub fn supports_project_ops(&self) -> bool {
         self.has_feature(FEATURE_COLOCATED_HOST) || self.has_feature(FEATURE_REMOTE_PROJECT_OPS)
     }
+
+    pub fn supports_exec_readonly_sandbox(&self) -> bool {
+        self.has_feature(FEATURE_EXEC_READONLY_SANDBOX)
+    }
 }
 
 /// The Node writes a secret to a temporary file for a command ([`crate::SecretDelivery::File`]).
@@ -605,6 +618,8 @@ pub const FEATURE_EXEC_POLICY_CONTRACT: &str = "exec-policy-contract-v1";
 /// The Node implements deterministic per-Node repository/directory access verification
 /// (`workspace.check_repo_access`).
 pub const FEATURE_REPO_ACCESS_CHECK: &str = "repo-access-check-v1";
+/// The Node enforces fail-closed read-only OS confinement for `exec` (`fs-readonly`).
+pub const FEATURE_EXEC_READONLY_SANDBOX: &str = "exec-readonly-sandbox-v1";
 /// The Node supports `PrepareKind::RemoteGit` standalone mirror-backed Git checkouts.
 pub const FEATURE_REMOTE_GIT_WORKSPACE: &str = "remote-git-workspace-v1";
 /// Stage a release on the Node (H→N upgrade-v1 `upgrade_stage`), under `operation`: the Node pulls the archive

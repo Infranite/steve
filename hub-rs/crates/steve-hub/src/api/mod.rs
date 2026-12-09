@@ -18,12 +18,13 @@ mod items;
 pub(crate) mod misc;
 mod node_context;
 mod node_env;
-mod node_harnesses;
+pub(crate) mod node_harnesses;
 pub(crate) mod node_tags;
 pub(crate) mod outputs;
 mod profile;
 mod project_setup;
 pub(crate) mod projects;
+pub(crate) mod proposals;
 mod sessions;
 pub mod slim;
 pub mod stats;
@@ -77,6 +78,8 @@ pub struct Inner {
     pub optional_modules: steve_types::integrations::OptionalModules,
     /// Remote Nodes (enabled by default): pairing, the `/node/ws` listener, their coordinators.
     pub nodes: Option<Arc<crate::nodes::NodeService>>,
+    /// Unified Node-channel operations (direct reads, sandboxed exec, harness maintenance).
+    pub node_ops: Option<Arc<crate::nodes::ops::NodeOpsService>>,
     /// The colocated local Node's coordinator, for `/healthz`.
     pub node: Option<Arc<crate::wire::node_runtime::NodeRuntime>>,
     /// Local history discovery, independent of whether agent sessions run here.
@@ -155,6 +158,7 @@ impl AppState {
             modules: None,
             optional_modules: Default::default(),
             nodes: None,
+            node_ops: None,
             node: None,
             history: None,
             workspaces: None,
@@ -260,6 +264,19 @@ impl AppState {
                     }));
                 }
                 inner.nodes = nodes;
+                AppState(Arc::new(inner))
+            }
+            Err(shared) => AppState(shared),
+        }
+    }
+
+    pub fn with_node_ops(self, ops: Option<Arc<crate::nodes::ops::NodeOpsService>>) -> Self {
+        match Arc::try_unwrap(self.0) {
+            Ok(mut inner) => {
+                if let Some(svc) = &ops {
+                    svc.bind_caches(inner.node_harnesses.clone(), inner.runtimes.clone());
+                }
+                inner.node_ops = ops;
                 AppState(Arc::new(inner))
             }
             Err(shared) => AppState(shared),
@@ -676,6 +693,7 @@ pub fn router(st: AppState, modules: Router) -> Router {
         bots::routes,
         projects::routes,
         project_setup::routes,
+        proposals::routes,
         hub_metadata::routes,
         node_context::routes,
         node_tags::routes,

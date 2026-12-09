@@ -247,6 +247,9 @@ pub struct Storage {
     /// Tests: the free bytes where worktrees go, instead of asking the filesystem.
     #[doc(hidden)]
     pub worktree_free: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    /// Maximum concurrently existing non-main worktrees per repository before refusing new
+    /// worktree creation (`Code::Exhausted`). Defaults to [`MAX_CONCURRENT_WORKTREES_PER_REPO`].
+    pub max_worktrees_per_repo: usize,
     /// How long a running attempt's harness may wait for the Node to take any of its output (the
     /// data queue full, not one slot freed) before the attempt is stopped: a journal or disk that is
     /// stuck, not one that is slow. Being behind for less only slows the harness down (it blocks on
@@ -263,6 +266,7 @@ impl Default for Storage {
             free_space: None,
             worktree_floor: 0,
             worktree_free: None,
+            max_worktrees_per_repo: MAX_CONCURRENT_WORKTREES_PER_REPO,
             ingress_stall: Duration::from_secs(300),
         }
     }
@@ -748,6 +752,7 @@ impl Inner {
                 display: r.display,
                 path: canon,
                 access: RootAccess::ReadWrite,
+                category: r.category,
             });
         }
         Arc::new(merged)
@@ -2423,6 +2428,65 @@ impl LocalNode {
             .map_err(|e| Error::new(Code::Unsupported, e))
     }
 
+    fn check_exec_policy(&self, p: &ExecutionPolicy) -> ApiResult<bool> {
+        self.0.ceiling().check(p)?;
+        if p.network != NetworkScope::Unrestricted {
+            return Err(Error::new(
+                Code::Unsupported,
+                "this node cannot restrict a command's network",
+            ));
+        }
+        if !p.readable.is_empty() {
+            return Err(Error::new(
+                Code::Unsupported,
+                "this node cannot confine extra readable paths for commands",
+            ));
+        }
+        let all_readonly = |g: &[String]| g.iter().all(|item| item == SANDBOX_FS_READONLY);
+        match &p.sandbox {
+            SandboxRequirement::None => Ok(false),
+            SandboxRequirement::Required { guarantees } => {
+                if guarantees.is_empty() {
+                    Ok(false)
+                } else if all_readonly(guarantees) {
+                    if self.0.confine.has_readonly_backend() {
+                        Ok(true)
+                    } else {
+                        Err(Error::new(
+                            Code::Unsupported,
+                            "read-only exec sandbox unavailable on this host",
+                        ))
+                    }
+                } else {
+                    Err(Error::new(
+                        Code::Unsupported,
+                        "this node supports only fs-readonly sandbox for commands",
+                    ))
+                }
+            }
+            SandboxRequirement::AllowFallback {
+                preferred,
+                acceptable,
+            } => {
+                if !preferred.is_empty()
+                    && all_readonly(preferred)
+                    && self.0.confine.has_readonly_backend()
+                {
+                    Ok(true)
+                } else if acceptable.is_empty() {
+                    Ok(false)
+                } else if all_readonly(acceptable) && self.0.confine.has_readonly_backend() {
+                    Ok(true)
+                } else {
+                    Err(Error::new(
+                        Code::Unsupported,
+                        "this node cannot satisfy the requested exec sandbox guarantees",
+                    ))
+                }
+            }
+        }
+    }
+
     fn check_limits(l: &Limits) -> ApiResult<()> {
         if l.max_tokens.is_some() || l.max_cost.is_some() {
             return Err(Error::new(
@@ -3798,10 +3862,19 @@ impl WorkspaceExecutor for LocalNode {
                 PrepareKind::Existing { dir } => {
                     workspace::resolve(&self.0.roots(), dir, true)?;
                 }
-                PrepareKind::Worktree { repository, at, .. } => {
+                PrepareKind::Worktree {
+                    repository,
+                    at,
+                    review,
+                    ..
+                } => {
                     workspace::resolve(&self.0.roots(), repository, true)?;
                     if let Some(at) = at {
-                        workspace::target(&self.0.roots(), at)?;
+                        if *review {
+                            workspace::target_with_parents(&self.0.roots(), at)?;
+                        } else {
+                            workspace::target(&self.0.roots(), at)?;
+                        }
                     }
                 }
                 PrepareKind::RemoteGit {
@@ -3841,31 +3914,59 @@ impl WorkspaceExecutor for LocalNode {
                     branch,
                     base,
                     at,
+                    review,
                 } => {
-                    let place = match at {
-                        Some(at) => workspace::target(&me.0.roots(), at),
-                        None => Ok(home.join("worktrees").join(&name)),
+                    let repo_res = workspace::resolve(&me.0.roots(), repository, true);
+                    let place = match (at, &repo_res) {
+                        (Some(at), _) if *review => {
+                            workspace::target_with_parents(&me.0.roots(), at)
+                        }
+                        (Some(at), _) => workspace::target(&me.0.roots(), at),
+                        (None, Ok(repo)) if *review => Ok(workspace::review_checkout_dir(
+                            &home.join("worktrees"),
+                            repo,
+                        )),
+                        (None, _) => Ok(home.join("worktrees").join(&name)),
                     };
-                    match (workspace::resolve(&me.0.roots(), repository, true), place) {
+                    match (repo_res, place) {
                         (Ok(repo), Ok(p)) => {
                             let lock = me.repo_lock(&repo);
                             let _g = lock.lock().await;
-                            let (r2, p2, b2, base2) =
-                                (repo.clone(), p.clone(), branch.clone(), base.clone());
+                            let (r2, p2, b2, base2, is_review) = (
+                                repo.clone(),
+                                p.clone(),
+                                branch.clone(),
+                                base.clone(),
+                                *review,
+                            );
                             let commands = workspace::Commands {
                                 inner: me.0.clone(),
                                 op: op.clone(),
                             };
                             let floor = me.worktree_floor(&p);
+                            let max_worktrees = me.0.cfg.storage.max_worktrees_per_repo;
                             tokio::task::spawn_blocking(move || {
-                                workspace::add_worktree_above(
-                                    &commands,
-                                    &r2,
-                                    &p2,
-                                    &b2,
-                                    base2.as_deref(),
-                                    floor,
-                                )
+                                if is_review {
+                                    workspace::prepare_review_worktree(
+                                        &commands,
+                                        &r2,
+                                        &p2,
+                                        &b2,
+                                        base2.as_deref(),
+                                        floor,
+                                        max_worktrees,
+                                    )
+                                } else {
+                                    workspace::add_worktree_above(
+                                        &commands,
+                                        &r2,
+                                        &p2,
+                                        &b2,
+                                        base2.as_deref(),
+                                        floor,
+                                        max_worktrees,
+                                    )
+                                }
                             })
                             .await
                             .map_err(|e| Error::new(Code::Internal, e.to_string()))
@@ -4288,7 +4389,6 @@ impl WorkspaceExecutor for LocalNode {
         }
         secrets::check(&c.body.secrets, &c.body.env)
             .map_err(|e| e.with_param("operation", c.id.to_string()))?;
-        self.check_policy(&c.body.policy)?;
         if c.body.unsandboxed
             && (c.body.policy.sandbox != SandboxRequirement::None
                 || c.body.policy.permissions != PermissionMode::FullAccess
@@ -4300,6 +4400,7 @@ impl WorkspaceExecutor for LocalNode {
             )
             .with_param("operation", c.id.to_string()));
         }
+        let readonly = self.check_exec_policy(&c.body.policy)?;
         Self::check_limits(&c.body.limits)?;
         if c.body.command.trim().is_empty() || c.body.command.contains('\0') {
             return Err(
@@ -4357,6 +4458,7 @@ impl WorkspaceExecutor for LocalNode {
             secret_env: vec![],
             stdin: None,
             confined: !c.body.unsandboxed,
+            readonly,
             env_mode: c.body.env_mode,
             readable: vec![],
         };
@@ -4798,6 +4900,7 @@ impl WorkspaceExecutor for LocalNode {
                         display: display.clone(),
                         path: canon,
                         access: RootAccess::ReadWrite,
+                        category: None,
                     };
                     let mut guard = inner.project_roots.lock().unwrap();
                     let mut next = guard.clone();
@@ -5565,6 +5668,9 @@ impl Discovery for LocalNode {
                     FEATURE_EXEC_POLICY_CONTRACT.into(),
                     FEATURE_REPO_ACCESS_CHECK.into(),
                 ];
+                if self.0.confine.has_readonly_backend() {
+                    f.push(FEATURE_EXEC_READONLY_SANDBOX.into());
+                }
                 if self.0.policy.is_configurable() {
                     f.push(FEATURE_POLICY_CONTROL.into());
                 }
@@ -6263,11 +6369,7 @@ mod fit_tests {
             remote
                 .disk_reclaim(DiskReclaimRequest {
                     worktrees_root: dir.path().to_string_lossy().into_owned(),
-                    git_projects: vec![],
-                    closed_worktrees: vec![],
-                    idle_worktrees: vec![],
-                    ended_scratch: vec![],
-                    low_bytes: 0,
+                    ..Default::default()
                 })
                 .await
                 .unwrap_err()
@@ -6369,11 +6471,7 @@ mod fit_tests {
             no_exec
                 .disk_reclaim(DiskReclaimRequest {
                     worktrees_root: dir.path().to_string_lossy().into_owned(),
-                    git_projects: vec![],
-                    closed_worktrees: vec![],
-                    idle_worktrees: vec![],
-                    ended_scratch: vec![],
-                    low_bytes: 0,
+                    ..Default::default()
                 })
                 .await
                 .unwrap_err()

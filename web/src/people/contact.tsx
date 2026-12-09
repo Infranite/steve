@@ -18,6 +18,8 @@ import { date } from "@/i18n/format"
 import { go, Page, Row, Meta, Empty, Tags, ItemNo, Status, Panel, Segmented } from "@/ui"
 import { AskSteve, type Ctx } from "@/config-ui"
 import { nameOf, people, type AccountBrief, type Attr, type Contact, type Level, type Mem, type ProfileField } from "@/api/people"
+import { proposalsApi } from "@/api/proposals"
+import { statusLabel } from "@/proposals/shared"
 import { channelsApi } from "@/api/channels"
 import { fetchSharedPersonas } from "@/data/personas"
 import { matchesConfigSpaceEvent } from "@/channels/space-events"
@@ -76,6 +78,10 @@ function ContactBody({ c, reload }: { c: Contact; reload: () => void }) {
   const [tab, setTab] = useState<"profile" | "assets" | "activity">("profile")
   const [inspectKey, setInspectKey] = useState<string | null>(null)
   useEffect(() => { setTab("profile"); setInspectKey(null) }, [c.id])
+  const partyProposals = useHubQuery(["party-proposals", c.id], (sig) => proposalsApi.forParty(c.id, sig), {
+    enabled: tab === "activity" && !c.is_me,
+    events: ["proposal"],
+  })
   const orgId = c.org?.id
   const items = useHubQuery(["people", "items", c.id], () => people.items(c.id), {
     enabled: tab === "activity",
@@ -186,6 +192,10 @@ function ContactBody({ c, reload }: { c: Contact; reload: () => void }) {
             {!!items.data?.length && <Section label={t("people:shared.relatedItems", { n: items.data.length })}>
               <Panel>{items.data.map((x) => { const i = getItem(x.item_id); return (
                 <Row key={x.item_id + x.role} title={<span><ItemNo id={x.item_id} className="mr-2" />{i?.t ?? x.title ?? ""}</span>} sub={<Meta inline><span>{label("itemRole", x.role)}</span>{x.confidence < 1 && <span>{t("people:shared.inferred")}</span>}</Meta>} onClick={() => go("#/items/" + x.item_id)} data-party-item={x.item_id}>{i && <Status s={itemDisplayStatus(i)} />}</Row>) })}</Panel>
+            </Section>}
+            {!!partyProposals.data?.proposals?.length && <Section label={t("people:contact.proposals", { n: partyProposals.data.proposals.length })}>
+              <Panel>{partyProposals.data.proposals.map((p) => (
+                <Row key={p.id} title={<span><span className="mr-2 font-mono type-footnote text-muted-foreground">{p.code}</span>{p.title}</span>} sub={<Meta inline><span>{statusLabel(p.status, t)}</span></Meta>} onClick={() => go(`#/proposals/${encodeURIComponent(p.id)}`)} data-party-proposal={p.id}><ChevronRightIcon className="size-4 text-tertiary" /></Row>))}</Panel>
             </Section>}
             {!!tl.data?.length && <Section label={t("people:contact.touches")}>
               <div className="flex flex-col" data-touches>{tl.data.map((x, n) => { const I = TOUCH_I[x.kind] ?? ZapIcon; return (

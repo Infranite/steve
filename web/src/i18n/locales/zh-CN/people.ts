@@ -82,6 +82,7 @@ export default {
     tabProfile: "概览与资料",
     tabAssets: "关联账号与资产",
     tabActivity: "互动记录与待办",
+    proposals: "关联提议（{{n}}）",
     notFound: "联系人不存在",
     loadFailed: "联系人载入失败",
     goneSub: "可能已经被删除或合并。",

@@ -180,6 +180,57 @@ impl User {
     }
 }
 
+/// Maximum number of custom reclaimable build artifact paths configurable per project.
+pub const MAX_PROJECT_ARTIFACT_PATHS: usize = 32;
+/// Maximum byte length of one project-configured relative artifact path.
+pub const MAX_ARTIFACT_PATH_LEN: usize = 128;
+
+/// Normalizes and validates per-project custom reclaimable build artifact relative paths.
+pub fn validate_build_artifact_paths(
+    paths: &[String],
+) -> std::result::Result<Vec<String>, &'static str> {
+    if paths.len() > MAX_PROJECT_ARTIFACT_PATHS {
+        return Err("too many build_artifact_paths (max 32)");
+    }
+    let mut out: Vec<String> = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let s = raw.trim().trim_end_matches('/');
+        if s.is_empty() || s.len() > MAX_ARTIFACT_PATH_LEN {
+            return Err("invalid build_artifact_paths entry length");
+        }
+        if s.starts_with('/')
+            || s.contains('\\')
+            || s.chars().any(char::is_control)
+            || s.as_bytes().get(1) == Some(&b':')
+        {
+            return Err("build_artifact_paths entries must be safe relative paths");
+        }
+        let mut first_seg = None;
+        for seg in s.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err("build_artifact_paths cannot contain empty, '.' or '..' segments");
+            }
+            if seg.eq_ignore_ascii_case(".git") {
+                return Err("build_artifact_paths cannot target .git directories");
+            }
+            if first_seg.is_none() {
+                first_seg = Some(seg);
+            }
+        }
+        if first_seg.is_some_and(|seg| {
+            seg.eq_ignore_ascii_case("outputs") || seg.eq_ignore_ascii_case(".steve")
+        }) {
+            return Err(
+                "build_artifact_paths cannot target protected directories (.git, outputs, .steve)",
+            );
+        }
+        if !out.iter().any(|existing| existing == s) {
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Project {
     pub id: String,
@@ -201,6 +252,8 @@ pub struct Project {
     pub default_branch: Option<String>,
     pub review_skill_id: Option<String>,
     pub pre_merge_checks: Vec<steve_types::PreMergeCheckRule>,
+    #[serde(default)]
+    pub build_artifact_paths: Vec<String>,
 }
 
 impl Project {
@@ -223,6 +276,7 @@ impl Project {
             default_branch: r.get("default_branch")?,
             review_skill_id: r.get("review_skill_id")?,
             pre_merge_checks: json_col(r, "pre_merge_checks", Vec::new())?,
+            build_artifact_paths: json_col(r, "build_artifact_paths", Vec::new())?,
         })
     }
 
@@ -846,5 +900,126 @@ impl FileRow {
             mime: self.mime.clone(),
             size: self.size,
         }
+    }
+}
+
+#[cfg(test)]
+mod artifact_path_tests {
+    use super::*;
+
+    #[test]
+    fn validate_build_artifact_paths_normalizes_and_rejects_unsafe_entries() {
+        let valid = vec![
+            " dist/ ".to_string(),
+            ".next".to_string(),
+            "sub/out/".to_string(),
+            "dist".to_string(),
+        ];
+        assert_eq!(
+            validate_build_artifact_paths(&valid).unwrap(),
+            vec!["dist", ".next", "sub/out"]
+        );
+
+        for bad in [
+            vec!["".to_string()],
+            vec!["   /  ".to_string()],
+            vec!["/abs/path".to_string()],
+            vec!["../escape".to_string()],
+            vec!["a/../b".to_string()],
+            vec![".".to_string()],
+            vec!["a\\b".to_string()],
+            vec![".git".to_string()],
+            vec![".GIT".to_string()],
+            vec![".git/objects".to_string()],
+            vec!["sub/.git".to_string()],
+            vec!["sub/.GIT/hooks".to_string()],
+            vec!["outputs".to_string()],
+            vec!["OUTPUTS".to_string()],
+            vec!["outputs/sub".to_string()],
+            vec!["Outputs/deliverable".to_string()],
+            vec![".steve".to_string()],
+            vec![".STEVE/build".to_string()],
+            vec!["a//b".to_string()],
+            vec!["C:target".to_string()],
+            vec!["bad\0path".to_string()],
+            vec!["x".repeat(MAX_ARTIFACT_PATH_LEN + 1)],
+        ] {
+            assert!(validate_build_artifact_paths(&bad).is_err(), "{bad:?}");
+        }
+
+        let too_many: Vec<String> = (0..=MAX_PROJECT_ARTIFACT_PATHS)
+            .map(|i| format!("dir_{i}"))
+            .collect();
+        assert!(validate_build_artifact_paths(&too_many).is_err());
+    }
+
+    #[test]
+    fn contract_projects_create_and_patch_round_trip_and_revalidate_artifact_paths() {
+        use crate::{NewProject, ProjectPatch};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(dir.path().join("s.sqlite3"), crate::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let bad_create = store.projects().create(
+            crate::WS,
+            &NewProject {
+                name: "Bad".into(),
+                path: "/srv/dev/bad".into(),
+                kind: "dir".into(),
+                device_id: "hub".into(),
+                build_artifact_paths: vec![".GIT".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(bad_create, Err(crate::StoreError::Rejected(_))));
+
+        let created = store
+            .projects()
+            .create(
+                crate::WS,
+                &NewProject {
+                    name: "Good".into(),
+                    path: "/srv/dev/good".into(),
+                    kind: "dir".into(),
+                    device_id: "hub".into(),
+                    build_artifact_paths: vec![" dist/ ".into(), "sub/out".into(), "dist".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(created.build_artifact_paths, vec!["dist", "sub/out"]);
+
+        for bad in [".GIT", "OUTPUTS", "sub/.git", ".steve/build", "a//b"] {
+            let err = store.projects().patch(
+                &created.id,
+                &ProjectPatch {
+                    build_artifact_paths: Some(vec![bad.into()]),
+                    ..Default::default()
+                },
+                "u",
+            );
+            assert!(
+                matches!(err, Err(crate::StoreError::Rejected(_))),
+                "expected Rejected for {bad}, got {err:?}"
+            );
+        }
+
+        let updated = store
+            .projects()
+            .patch(
+                &created.id,
+                &ProjectPatch {
+                    build_artifact_paths: Some(vec!["cache/ ".into()]),
+                    ..Default::default()
+                },
+                "u",
+            )
+            .unwrap();
+        assert_eq!(updated.build_artifact_paths, vec!["cache"]);
+        let fetched = store
+            .read(|r| crate::contract::projects::get(r, &created.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.build_artifact_paths, vec!["cache"]);
     }
 }

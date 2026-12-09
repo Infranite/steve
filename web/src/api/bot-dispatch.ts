@@ -26,7 +26,7 @@ export const botDispatchApi = {
     modReq("PUT", `/bots/${encodeURIComponent(bot)}/execution-nodes`, { nodes }, undefined, scope),
   confirmProposal: (
     proposalId: string,
-    body: { expected_revision: number; name: string; role: string; specialties: string[]; harness: string; model: string | null },
+    body: { expected_revision: number; name: string; role: string; specialties: string[]; harness: string; model: string | null; perm_mode?: string | null },
     scope?: ModuleScope,
   ) => modReq<{ id: string }>("POST", `/bot-proposals/${encodeURIComponent(proposalId)}/confirm`, body, undefined, scope),
 }

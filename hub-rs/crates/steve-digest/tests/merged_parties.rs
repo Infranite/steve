@@ -158,6 +158,7 @@ fn channel_message_from_party_merged_into_me_is_mine() {
                         external_id: ext_id,
                         thread_key: None,
                         reply_to: None,
+                        root_id: None,
                         sender_account_id,
                         sender_party_id,
                         text: ext_id,

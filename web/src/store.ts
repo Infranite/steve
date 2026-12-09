@@ -72,6 +72,7 @@ export type Item = {
   rel?: Rel
   dependencyWait?: RItemDetail["dependency_wait"]
   dispatch?: RItemDetail["dispatch"]
+  diskUsage?: RItemDetail["disk_usage"]
   dispatching?: boolean
   waitingSubtasks?: boolean
   placement?: PlacementExplanation
@@ -493,8 +494,12 @@ function choiceLabel(d: DecisionView) {
   if (optionKey(d.subject_type, r.choice)) return optionLabel(d.subject_type, r.choice)
   if (d.subject_type === "no_executor") {
     if (r.choice === "later") return t("core:choice.noExecutorLater")
+    if (r.choice === "join_bot") return t("core:choice.noExecutorJoin", { bot: botName(r.bot ?? null) })
     if (r.choice === "confirm_proposal") return t("core:choice.noExecutorProposal", { bot: botName(r.bot ?? null) })
     if (r.choice === "assign_bot") return t("core:choice.noExecutorAssign", { bot: botName(r.bot ?? null) })
+  }
+  if (d.subject_type === "disk_low") {
+    return r.choice === "reclaim_all" ? t("core:choice.diskLowReclaimAll") : t("core:choice.diskLowLater")
   }
   if (d.kind === "ask") return d.card?.options.find((opt) => opt.id === r.answer)?.label ?? String(r.answer ?? "")
   if (d.subject_type === "party_merge") return r.choice === "merge" ? t("core:choice.merge") : t("core:choice.notSame")
@@ -637,6 +642,7 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
     rounds: (det?.planRounds ?? []).map((r) => ({ n: r.round, steps: steps(r.steps), end: r.end, at: tm(r.created) })),
     dependencyWait: det?.dependency_wait,
     dispatch: det?.dispatch,
+    diskUsage: det?.disk_usage,
     awaitingDecision: !!i.waits?.includes("decision"),
     dispatching: !!i.waits?.includes("dispatching"),
     hasQueued: !!i.waits?.includes("queued"),
@@ -958,7 +964,7 @@ export async function loadItem(id: string, force = false) {
 }
 /* The module SSE types (steve-modules `sse::MODULE_TYPES`, plus `kb`): ids only, scoped to the workspace; the module
  * pages refetch what they show. */
-export const MODULE_EVENTS = ["party", "mm", "changeset", "account", "account_config", "steward", "connection", "vault", "vault_config", "signal", "flow", "run", "space", "space_cleanup", "chan_message", "persona", "digest", "channel", "gh", "gh_config", "mail", "mail_config", "calendar", "kb", "approval_policy", "delegated_approval_policy", "stats"] as const
+export const MODULE_EVENTS = ["party", "mm", "changeset", "account", "account_config", "steward", "connection", "vault", "vault_config", "signal", "flow", "run", "space", "space_cleanup", "chan_message", "persona", "digest", "channel", "gh", "gh_config", "mail", "mail_config", "calendar", "kb", "approval_policy", "delegated_approval_policy", "stats", "proposal"] as const
 export type ModuleEvent = Extract<HubEvent, { type: (typeof MODULE_EVENTS)[number] }> | { type: "resync"; id: string }
 const moduleTypes = new Set<string>(MODULE_EVENTS)
 /** every stream event, for pages that keep their own data (contacts, knowledge, accounts, vault, signals, flows, GitHub …) */
@@ -1454,7 +1460,14 @@ export async function takeOffer(
   if (!m.id) return
   try {
     const r = await api.offer(m.id, body)
-    if (r.items && r.items.length > 1) {
+    if (r.proposal_ids && r.proposal_ids.length > 0) {
+      const targetIds = new Set(body.items?.map((x) => x.offer_id) ?? (body.offer_id ? [body.offer_id] : []))
+      const parkedTitle =
+        m.offers?.find((o) => targetIds.has(o.id))?.title ??
+        m.offers?.[0]?.title ??
+        `${r.proposal_ids.length}`
+      toast(t("thread:offer.parked", { title: parkedTitle }))
+    } else if (r.items && r.items.length > 1) {
       toast(t("core:toast.madeItems", { count: r.items.length, ids: r.items.map((x) => x.id).join(", ") }))
     } else if (r.item) {
       toast(t("core:toast.madeItem", { id: r.item.id }))
@@ -1569,7 +1582,8 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
   mem: ["yes", "no"],
   party_merge: ["merge", "not_same"],
   release: ["no"],
-  no_executor: ["assign_bot", "confirm_proposal", "later"],
+  no_executor: ["assign_bot", "join_bot", "confirm_proposal", "later"],
+  disk_low: ["reclaim_all", "later"],
   health_alert: ["reclaim_disk", "recheck", "dismiss"],
   chan_message: OPTION_IDS.chan_message,
   wf_run: OPTION_IDS.wf_run,
@@ -1653,7 +1667,7 @@ export async function decide(id: string, c: string, text?: string, decision?: st
       }
     }
     if (result && c === "pass") cue("success")
-    if (result && w.subject === "no_executor" && (c === "later" || c === "confirm_proposal")) void refresh()
+    if (result && w.subject === "no_executor" && (c === "later" || c === "join_bot" || c === "confirm_proposal")) void refresh()
   } finally { st.pendingActions.delete(key); emit() }
 }
 /** a reply drafted in an IM conversation, closed in that conversation: not sent, for good (undo from 已处理);

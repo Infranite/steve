@@ -387,6 +387,8 @@ pub(super) struct Registration {
     description: String,
     worktree: Option<bool>,
     default_bot: Option<String>,
+    #[serde(default)]
+    build_artifact_paths: Vec<String>,
 }
 
 pub(super) struct SaveProjectTarget {
@@ -406,9 +408,38 @@ impl Registration {
         if !check_len(&self.description, 0, MAX_PROJECT_DESC_LEN) {
             bad.push("description".into());
         }
+        if steve_store::validate_build_artifact_paths(&self.build_artifact_paths).is_err() {
+            bad.push("build_artifact_paths".into());
+        }
     }
 
     pub(super) async fn validate(&self, st: &AppState, c: &Ctx) -> Result<(), ApiError> {
+        if !self.build_artifact_paths.is_empty() {
+            if steve_store::base::Viewer::bare(&c.ws, &c.me).is_service() || !super::is_hub_admin(c)
+            {
+                return Err(ApiError::Json(
+                    403,
+                    steve_i18n::t!("hub.project.release_owner_only"),
+                ));
+            }
+            let ws = c.ws.clone();
+            let me = c.me.clone();
+            let allowed = st
+                .read(move |r| {
+                    let out: Result<bool, steve_store::StoreError> = r.0.read(|tx| {
+                        Ok(steve_store::approval::release_owner(tx, &ws, &me)?
+                            && super::is_hub_admin_in_db(tx, &me)?)
+                    });
+                    out.map_err(ApiError::from)
+                })
+                .await?;
+            if !allowed {
+                return Err(ApiError::Json(
+                    403,
+                    steve_i18n::t!("hub.project.release_owner_only"),
+                ));
+            }
+        }
         if let Some(bot) = self.default_bot.clone().filter(|b| !b.is_empty()) {
             let ws = c.ws.clone();
             st.read(move |r| Ok(own_bot(r, &bot, &ws)?)).await?;
@@ -427,7 +458,11 @@ impl Registration {
             description,
             worktree,
             default_bot,
+            build_artifact_paths,
         } = self;
+        let build_artifact_paths =
+            steve_store::validate_build_artifact_paths(&build_artifact_paths)
+                .map_err(|_| ApiError::Invalid(vec!["build_artifact_paths".into()]))?;
         let SaveProjectTarget {
             device_id,
             node_id,
@@ -460,6 +495,18 @@ impl Registration {
                     Some(nid) => {
                         check_remote_project_node_auth(tx, &c.ws, &c.me, nid)?;
                     }
+                }
+                if !build_artifact_paths.is_empty()
+                    && (steve_store::base::Viewer::bare(&c.ws, &c.me).is_service()
+                        || !super::is_hub_admin(&c)
+                        || !steve_store::approval::release_owner(tx, &c.ws, &c.me)?
+                        || !super::is_hub_admin_in_db(tx, &c.me)?)
+                {
+                    return Err(ApiError::Json(
+                        403,
+                        steve_i18n::t!("hub.project.release_owner_only"),
+                    )
+                    .into());
                 }
                 if let Some(bot) = default_bot.as_deref().filter(|b| !b.is_empty())
                     && !steve_store::BotRows(tx).serves(&c.ws, bot)?
@@ -494,6 +541,7 @@ impl Registration {
                         default_branch,
                         review_skill_id: None,
                         pre_merge_checks: Vec::new(),
+                        build_artifact_paths,
                     },
                 )?;
                 if let Some(nid) = node_id.as_deref()
@@ -573,6 +621,7 @@ struct PatchBody {
     archived: Option<bool>,
     #[serde(default)]
     release: Patch<Value>,
+    build_artifact_paths: Option<Vec<String>>,
     #[serde(default)]
     remote_url: Patch<String>,
     #[serde(default)]
@@ -875,7 +924,8 @@ pub async fn patch_one(
     };
     let review_config_changed =
         !matches!(req.review_skill_id, Patch::Missing) || req.pre_merge_checks.is_some();
-    let owner_gated = release_action.is_some() || review_config_changed;
+    let artifact_paths_changed = req.build_artifact_paths.is_some();
+    let owner_gated = release_action.is_some() || review_config_changed || artifact_paths_changed;
     let (before, is_owner, has_live_local, is_hub_admin) = st
         .read(move |r| {
             let out: Result<_, BindingWriteError> = r.0.read(|tx| {
@@ -988,6 +1038,14 @@ pub async fn patch_one(
     }
     if let Some(x) = req.archived {
         patch.archived = Some(x);
+    }
+    if let Some(paths) = req.build_artifact_paths {
+        match steve_store::validate_build_artifact_paths(&paths) {
+            Ok(cleaned) => {
+                patch.build_artifact_paths = Some(cleaned);
+            }
+            Err(_) => bad.push("build_artifact_paths".into()),
+        }
     }
     let mut release_audit: Option<(&'static str, Value)> = None;
     match req.release {
@@ -1204,7 +1262,10 @@ pub async fn patch_one(
                         )
                         .into());
                     }
-                    if owner_gated && !steve_store::approval::release_owner(tx, &c.ws, &c.me)? {
+                    if owner_gated
+                        && (!steve_store::approval::release_owner(tx, &c.ws, &c.me)?
+                            || !super::is_hub_admin_in_db(tx, &c.me)?)
+                    {
                         if let Some(action) = release_action {
                             record_release_config_metric(action, "forbidden");
                         }

@@ -97,10 +97,11 @@ pub use workflow_run::{
 };
 pub use workspace::{
     ClosedUnsubmittedEntry, ClosedUnsubmittedPr, ClosedUnsubmittedReason, ClosedUnsubmittedReport,
+    ItemDiskUsage, ReclaimTrigger,
 };
 pub use worktrees::{
-    CLOSED_WORKTREE_BACKFILL_KEY, WorkspaceFailure, WorktreeBackfillReport,
-    render_worktree_timeline,
+    ArtifactBackfillReport, CLOSED_ARTIFACTS_BACKFILL_KEY, CLOSED_WORKTREE_BACKFILL_KEY,
+    WorkspaceFailure, WorktreeBackfillReport, render_worktree_timeline,
 };
 
 use repo::Db;
@@ -129,6 +130,8 @@ pub(crate) struct Inner {
     reclaiming: std::sync::atomic::AtomicBool,
     /// Last observed free bytes on the worktrees volume (reported by Node housekeeping; `u64::MAX` = unknown).
     last_free_bytes: std::sync::atomic::AtomicU64,
+    /// Per-item cached workspace/scratch disk usage populated by `disk_report` and updated on reclaim.
+    item_disk_usage: Mutex<HashMap<String, workspace::ItemDiskUsage>>,
     /// The way to items' Nodes, once wired (`node_git`).
     node_git: OnceLock<Arc<dyn node_git::NodeGit>>,
     /// Workspace disk inspection and reclamation on the colocated Node (`workspace`).
@@ -267,6 +270,7 @@ impl Core {
             steve_notes: Default::default(),
             reclaiming: Default::default(),
             last_free_bytes: std::sync::atomic::AtomicU64::new(u64::MAX),
+            item_disk_usage: Default::default(),
             node_git: OnceLock::new(),
             housekeeping: OnceLock::new(),
             housekeeping_inspect_timeout_ms: std::sync::atomic::AtomicU64::new(inspect_ms),

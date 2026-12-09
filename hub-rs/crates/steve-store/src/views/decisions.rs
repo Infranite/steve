@@ -72,7 +72,11 @@ fn is_decide_kind(d: &DecisionView) -> bool {
     }
     match d.subject_type.as_str() {
         // Permission approvals
-        "tool_call" | "secret_use" | "connection" | "plugin_install" => true,
+        "tool_call"
+        | "secret_use"
+        | "connection"
+        | "plugin_install"
+        | steve_types::NODE_ACTION_SUBJECT => true,
         // Outbound approvals & channel handoff asks
         ABOUT_CHAT_MESSAGE => d.kind == "ask",
         "mail_draft"
@@ -106,6 +110,8 @@ fn is_decide_kind(d: &DecisionView) -> bool {
         "stall" | "turn_stall" | "session_start" | steve_types::HEALTH_ALERT => true,
         // High-risk flow approvals & run budget/recovery gates
         "flow_step" | "flow_run" => true,
+        // Low-disk cleanup alerts requiring owner action
+        steve_types::DISK_LOW => true,
         _ => false,
     }
 }
@@ -638,6 +644,7 @@ mod tests {
             ("fail", "anything"),
             ("approve", "flow_step"),
             ("ask", "flow_run"),
+            ("ask", steve_types::DISK_LOW),
             ("ask", ABOUT_CHAT_MESSAGE),
         ] {
             let view = sample(kind, subject);

@@ -428,6 +428,7 @@ pub(crate) fn validate_decision_choice(d: &Decision, choice: &str) -> Result<()>
     if (d.kind != "ask"
         || d.subject_type == steve_types::NO_EXECUTOR
         || d.subject_type == steve_types::HEALTH_ALERT
+        || d.subject_type == steve_types::DISK_LOW
         || d.subject_type == crate::workflow_run::WF_RUN_SUBJECT
         || d.subject_type == steve_types::UNPUSHED_COMMITS)
         && !d.options.is_empty()
@@ -1070,8 +1071,10 @@ impl Core {
                 | steve_types::orchestration::TURN_STALL
                 | steve_types::NO_EXECUTOR
                 | steve_types::HEALTH_ALERT
+                | steve_types::DISK_LOW
                 | crate::workflow_run::WF_RUN_SUBJECT
                 | steve_types::UNPUSHED_COMMITS
+                | steve_types::NODE_ACTION_SUBJECT
                 | steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
                 | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT
         ) && !self
@@ -1186,6 +1189,9 @@ impl Core {
                 {
                     return Ok(decisions::resolve(m, caller, id, revision, "no", "")?);
                 }
+                DecisionCommand::Dismiss if d.subject_type == steve_types::NODE_ACTION_SUBJECT => {
+                    return Ok(decisions::resolve(m, caller, id, revision, "no", "")?);
+                }
                 DecisionCommand::Dismiss
                     if is_channel_fail
                         && d.options.iter().any(|o| o == "discard")
@@ -1235,6 +1241,7 @@ impl Core {
                 | steve_types::orchestration::TURN_STALL
                 | steve_types::NO_EXECUTOR
                 | steve_types::HEALTH_ALERT
+                | steve_types::DISK_LOW
                 | steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
                 | crate::workflow_run::WF_RUN_SUBJECT
                 | steve_types::UNPUSHED_COMMITS
@@ -1483,6 +1490,19 @@ impl Core {
         delegated: Option<crate::DelegatedPermissionSettlement<'_>>,
         gather_git: bool,
     ) -> Result<Decision> {
+        if delegated.is_none()
+            && let Ok(Some(d)) = self.store().decision(id)
+            && d.revision == revision
+            && d.status == steve_types::DecisionStatus::Open
+            && d.subject_type == steve_types::DISK_LOW
+            && !self
+                .store()
+                .store()
+                .read(|r| steve_modules::decisions::replay(r, &d, revision, actor, choice, text))
+                .unwrap_or(false)
+        {
+            return self.resolve_disk_low_decision(&d, revision, choice, text, actor);
+        }
         /* an acceptance (or a release, or a failure's choice about the result) decides on an
          * item's result: on a Node, on what its Node says now. The gathering is one or two git
          * reads on the Node and the answer waits for it, so only those wait: a permission card
@@ -1498,6 +1518,91 @@ impl Core {
         self.tx()
             .resolve_at_with_delegated(id, revision, choice, text, actor, delegated)
     }
+
+    fn resolve_disk_low_decision(
+        &self,
+        d: &Decision,
+        revision: i64,
+        choice: &str,
+        text: &str,
+        actor: &str,
+    ) -> Result<Decision> {
+        validate_decision_choice(d, choice)?;
+        let result = if choice == "reclaim_all" {
+            let item_ids: Vec<String> = match d.question_template.as_ref() {
+                Some(steve_types::DecisionPrompt::DiskLow { items, .. }) => items
+                    .iter()
+                    .map(|i| i.item_id.as_str().to_string())
+                    .collect(),
+                _ => vec![],
+            };
+            // Never fall back to an unscoped instance-wide reclaim when `items` is empty, and
+            // always scope targeted reclaim strictly to this decision's `workspace_id`.
+            let (freed_bytes, removed_count) = if item_ids.is_empty() {
+                (0_u64, 0_usize)
+            } else {
+                let reclaimed = self.reclaim_workspaces_as(
+                    crate::workspace::ReclaimTrigger::AlertCard,
+                    actor,
+                    Some(&d.workspace_id),
+                    Some(item_ids.as_slice()),
+                    false,
+                )?;
+                if reclaimed.skipped {
+                    return Err(CoreError::Status(
+                        409,
+                        steve_i18n::t!("core.workspace.reclaim_in_progress"),
+                    ));
+                }
+                (reclaimed.freed_bytes(), reclaimed.removed.len())
+            };
+            json!({
+                "choice": "reclaim_all",
+                "freed_bytes": freed_bytes,
+                "removed_count": removed_count,
+                "text": text,
+            })
+        } else {
+            json!({ "choice": choice, "text": text })
+        };
+        let tx = self.tx();
+        let db = tx.db();
+        let current = db
+            .decision(&d.id)?
+            .filter(|cur| {
+                cur.revision == revision && cur.status == steve_types::DecisionStatus::Open
+            })
+            .ok_or_else(|| {
+                if choice == "reclaim_all" {
+                    tracing::warn!(
+                        decision = %d.id,
+                        expected_revision = revision,
+                        actor,
+                        "disk_low reclaim completed before decision changed concurrently"
+                    );
+                }
+                CoreError::Status(409, steve_i18n::t!("core.decision.handled"))
+            })?;
+        let cx = steve_modules::decisions::DecisionCx {
+            ws: &current.workspace_id,
+            actor,
+            choice,
+            text,
+        };
+        db.store().write::<_, CoreError>(|w| {
+            settle_answer_in(
+                w,
+                &current,
+                &cx,
+                result,
+                DecisionChange::Resolve,
+                None,
+                None,
+            )
+        })?;
+        db.decision(&d.id)?
+            .ok_or_else(|| CoreError::Status(409, steve_i18n::t!("core.decision.handled")))
+    }
     pub fn undo_decision(&self, id: &str, actor: &str) -> Result<Decision> {
         let d = self
             .store()
@@ -1510,6 +1615,18 @@ impl Core {
             .store()
             .decision(id)?
             .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))?;
+        if d.subject_type == steve_types::NODE_ACTION_SUBJECT
+            && let Some(m) = self.modules()
+            && m.registry.handles_decision(&d.subject_type)
+        {
+            let caller = steve_modules::Caller {
+                ws: d.workspace_id.clone(),
+                me: actor.to_string(),
+            };
+            return Ok(steve_modules::decisions::resolve(
+                m, &caller, id, d.revision, "no", "",
+            )?);
+        }
         self.tx().dismiss_decision_at(id, d.revision, actor)
     }
     /// Expire an open non-module decision whose `WaitContract` has reached its deadline.
@@ -1962,7 +2079,7 @@ impl Core {
         &self,
         item_id: &str,
     ) -> Result<crate::worktrees::TidyOutcome> {
-        use crate::worktrees::TidyPrep;
+        use crate::worktrees::{TidyOutcome, TidyPrep};
 
         let started = std::time::Instant::now();
         let plan = match self.tx().prepare_tidy_branch(item_id)? {
@@ -1970,35 +2087,71 @@ impl Core {
             TidyPrep::Proceed(plan) => plan,
         };
 
+        let Some(ref wt_identity) = plan.identity else {
+            let Some(scratch_target) = plan.scratch_target.clone() else {
+                return Ok(TidyOutcome::Noop);
+            };
+            let resp = self.reclaim_single_closed(None, Some(scratch_target))?;
+            return self
+                .tx()
+                .apply_tidy_scratch_only_response(item_id, &plan, &resp);
+        };
+
         if plan.backend_owned {
-            let keep_branch = match (
-                plan.identity.repo.is_empty(),
-                plan.identity.branch.as_deref(),
-            ) {
+            let keep_branch = match (wt_identity.repo.is_empty(), wt_identity.branch.as_deref()) {
                 (false, Some(b)) => !self
-                    .inspect_branch(&plan.identity.repo, b)
+                    .inspect_branch(&wt_identity.repo, b)
                     .is_some_and(|(merged, _)| merged),
                 _ => true,
             };
-            if let Some(outcome) =
+            // Bind the result before `if let` so the temporary `Tx` guard is dropped before any
+            // off-lock housekeeping RPC or follow-up `self.tx()` call (avoids self-deadlock).
+            let dispatched =
                 self.tx()
-                    .dispatch_tidy_by_backend(item_id, &plan, keep_branch, started)?
-            {
+                    .dispatch_tidy_by_backend(item_id, &plan, keep_branch, started)?;
+            if let Some(outcome) = dispatched {
+                if outcome == TidyOutcome::Dispatched
+                    && let Some(scratch_target) = plan.scratch_target.clone()
+                {
+                    match self.reclaim_single_closed(None, Some(scratch_target)) {
+                        Ok(scratch_resp) => {
+                            self.tx().apply_tidy_scratch_only_response(
+                                item_id,
+                                &plan,
+                                &scratch_resp,
+                            )?;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                item = item_id,
+                                error = %err,
+                                "backend worktree tidy dispatched, but follow-up scratch artifact reclaim failed"
+                            );
+                        }
+                    }
+                }
                 return Ok(outcome);
             }
         }
         if !plan.local_reclaimable {
+            if let Some(scratch_target) = plan.scratch_target.clone() {
+                let resp = self.reclaim_single_closed(None, Some(scratch_target))?;
+                return self
+                    .tx()
+                    .apply_tidy_scratch_only_response(item_id, &plan, &resp);
+            }
             return Ok(crate::worktrees::TidyOutcome::Noop);
         }
 
         let target = steve_node_api::ReclaimClosedTarget {
-            item: plan.identity.item_id.clone(),
-            path: plan.identity.cwd.clone(),
-            repo: plan.identity.repo.clone(),
-            branch: plan.identity.branch.clone().unwrap_or_default(),
+            item: wt_identity.item_id.clone(),
+            path: wt_identity.cwd.clone(),
+            repo: wt_identity.repo.clone(),
+            branch: wt_identity.branch.clone().unwrap_or_default(),
             keep_unmerged: false,
+            extra_artifact_paths: plan.extra_artifact_paths.clone(),
         };
-        let resp = self.reclaim_single_closed(target)?;
+        let resp = self.reclaim_single_closed(Some(target), plan.scratch_target.clone())?;
         self.tx()
             .apply_tidy_reclaim_response(item_id, &plan, resp, started)
     }
@@ -2007,7 +2160,7 @@ impl Core {
         &self,
         item_id: &str,
     ) -> Result<crate::worktrees::TidyOutcome> {
-        use crate::worktrees::TidyPrep;
+        use crate::worktrees::{TidyOutcome, TidyPrep};
 
         let started = std::time::Instant::now();
         let this = self.clone();
@@ -2022,13 +2175,28 @@ impl Core {
             TidyPrep::Proceed(plan) => plan,
         };
 
+        if plan.identity.is_none() {
+            let Some(scratch_target) = plan.scratch_target.clone() else {
+                return Ok(TidyOutcome::Noop);
+            };
+            let resp = self
+                .reclaim_single_closed_async(None, Some(scratch_target))
+                .await?;
+            let this = self.clone();
+            let item_owned = item_id.to_string();
+            return tokio::task::spawn_blocking(steve_i18n::carry(move || {
+                this.tx()
+                    .apply_tidy_scratch_only_response(&item_owned, &plan, &resp)
+            }))
+            .await
+            .map_err(|e| CoreError::Msg(format!("tidy_branch scratch apply task: {e}")))?;
+        }
+
         let plan = if plan.backend_owned {
-            let keep_branch = match (
-                plan.identity.repo.is_empty(),
-                plan.identity.branch.as_deref(),
-            ) {
+            let wt_identity = plan.identity.as_ref().expect("checked");
+            let keep_branch = match (wt_identity.repo.is_empty(), wt_identity.branch.as_deref()) {
                 (false, Some(b)) => !self
-                    .inspect_branch_async(&plan.identity.repo, b)
+                    .inspect_branch_async(&wt_identity.repo, b)
                     .await
                     .is_some_and(|(merged, _)| merged),
                 _ => true,
@@ -2044,6 +2212,39 @@ impl Core {
             .await
             .map_err(|e| CoreError::Msg(format!("tidy_branch dispatch task: {e}")))??;
             if let Some(outcome) = outcome {
+                if outcome == TidyOutcome::Dispatched
+                    && let Some(scratch_target) = plan.scratch_target.clone()
+                {
+                    match self
+                        .reclaim_single_closed_async(None, Some(scratch_target))
+                        .await
+                    {
+                        Ok(scratch_resp) => {
+                            let this = self.clone();
+                            let item_owned = item_id.to_string();
+                            tokio::task::spawn_blocking(steve_i18n::carry(move || {
+                                this.tx().apply_tidy_scratch_only_response(
+                                    &item_owned,
+                                    &plan,
+                                    &scratch_resp,
+                                )
+                            }))
+                            .await
+                            .map_err(|e| {
+                                CoreError::Msg(format!(
+                                    "tidy_branch backend scratch apply task: {e}"
+                                ))
+                            })??;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                item = item_id,
+                                error = %err,
+                                "backend worktree tidy dispatched, but follow-up scratch artifact reclaim failed"
+                            );
+                        }
+                    }
+                }
                 return Ok(outcome);
             }
             plan
@@ -2051,17 +2252,34 @@ impl Core {
             plan
         };
         if !plan.local_reclaimable {
+            if let Some(scratch_target) = plan.scratch_target.clone() {
+                let resp = self
+                    .reclaim_single_closed_async(None, Some(scratch_target))
+                    .await?;
+                let this = self.clone();
+                let item_owned = item_id.to_string();
+                return tokio::task::spawn_blocking(steve_i18n::carry(move || {
+                    this.tx()
+                        .apply_tidy_scratch_only_response(&item_owned, &plan, &resp)
+                }))
+                .await
+                .map_err(|e| CoreError::Msg(format!("tidy_branch scratch apply task: {e}")))?;
+            }
             return Ok(crate::worktrees::TidyOutcome::Noop);
         }
 
+        let wt_identity = plan.identity.as_ref().expect("checked");
         let target = steve_node_api::ReclaimClosedTarget {
-            item: plan.identity.item_id.clone(),
-            path: plan.identity.cwd.clone(),
-            repo: plan.identity.repo.clone(),
-            branch: plan.identity.branch.clone().unwrap_or_default(),
+            item: wt_identity.item_id.clone(),
+            path: wt_identity.cwd.clone(),
+            repo: wt_identity.repo.clone(),
+            branch: wt_identity.branch.clone().unwrap_or_default(),
             keep_unmerged: false,
+            extra_artifact_paths: plan.extra_artifact_paths.clone(),
         };
-        let resp = self.reclaim_single_closed_async(target).await?;
+        let resp = self
+            .reclaim_single_closed_async(Some(target), plan.scratch_target.clone())
+            .await?;
         let this = self.clone();
         let item_owned = item_id.to_string();
         tokio::task::spawn_blocking(steve_i18n::carry(move || {
@@ -3365,6 +3583,7 @@ impl Tx<'_> {
 
     fn build_no_executor_prompt(
         r: &mut impl steve_store::Read,
+        rt: &dyn crate::AgentRuntime,
         ws: &str,
         waits: &[steve_store::bot_dispatch::PlacementWait],
     ) -> Result<(steve_types::DecisionPrompt, Vec<String>)> {
@@ -3412,7 +3631,94 @@ impl Tx<'_> {
                 break;
             }
         }
+        let mut distinct_req_nodes: Vec<&str> = Vec::new();
+        for req_node in waits
+            .iter()
+            .filter_map(|w| w.constraints.required_node.as_deref())
+        {
+            if !distinct_req_nodes.contains(&req_node) {
+                distinct_req_nodes.push(req_node);
+            }
+        }
+        let target_node: Option<steve_types::NodeId> = if distinct_req_nodes.len() == 1 {
+            Some(distinct_req_nodes[0].to_owned().into())
+        } else if let Some(ref draft) = proposal
+            && draft.node.as_str() != "local"
+        {
+            Some(draft.node.clone())
+        } else {
+            None
+        };
+        let target_node_name = if let Some(ref node_id) = target_node
+            && node_id.as_str() != "local"
+        {
+            steve_store::node_directory::name(r, node_id.as_str())?
+        } else {
+            None
+        };
+        let mut joinable_bots: Vec<steve_types::JoinableBotCandidate> = Vec::new();
+        if let Some(owner_id) = steve_store::Members::new(r).owner(ws)? {
+            let rows = steve_store::bot_dispatch::joinable_bots_for_workspace(r, ws, &owner_id)?;
+            let mut eligible_rows = Vec::new();
+            for row in rows {
+                let choice = steve_node_api::HarnessChoice {
+                    harness: row.bot.harness.clone(),
+                    model: row.bot.model.clone(),
+                    effort: steve_types::ReasoningEffort::non_default(row.bot.reasoning_effort),
+                };
+                let check_nodes: Vec<&str> = if let Some(ref tn) = target_node {
+                    vec![tn.as_str()]
+                } else if !row.bound_nodes.is_empty() {
+                    row.bound_nodes.iter().map(String::as_str).collect()
+                } else {
+                    vec!["local"]
+                };
+                let mut compatible = false;
+                for check_node in check_nodes {
+                    if rt
+                        .assess_placement_node(ws, None, check_node, &choice, &row.bot.perm_mode)?
+                        .is_none()
+                    {
+                        compatible = true;
+                        break;
+                    }
+                }
+                if compatible {
+                    eligible_rows.push(row);
+                }
+            }
+            if let Some(ref tn) = target_node {
+                eligible_rows.sort_by(|a, b| {
+                    let a_bound = a.bound_nodes.iter().any(|n| n == tn.as_str());
+                    let b_bound = b.bound_nodes.iter().any(|n| n == tn.as_str());
+                    b_bound
+                        .cmp(&a_bound)
+                        .then_with(|| a.bot.name.cmp(&b.bot.name))
+                        .then_with(|| a.bot.id.cmp(&b.bot.id))
+                });
+            }
+            joinable_bots = eligible_rows
+                .into_iter()
+                .map(|row| steve_types::JoinableBotCandidate {
+                    id: row.bot.id.into(),
+                    name: row.bot.name,
+                    role: row.bot.role,
+                    harness: row.bot.harness,
+                    model: row.bot.model,
+                    perm_mode: row.bot.perm_mode,
+                    workspaces: row
+                        .workspaces
+                        .into_iter()
+                        .map(|(id, name)| if name.is_empty() { id } else { name })
+                        .collect(),
+                    bound_nodes: row.bound_nodes.into_iter().map(Into::into).collect(),
+                })
+                .collect();
+        }
         let mut options = vec!["assign_bot".to_string()];
+        if !joinable_bots.is_empty() {
+            options.push("join_bot".to_string());
+        }
         if proposal.is_some() {
             options.push("confirm_proposal".to_string());
         }
@@ -3427,6 +3733,9 @@ impl Tx<'_> {
                 reason,
                 team,
                 proposal,
+                target_node,
+                target_node_name,
+                joinable_bots,
             },
             options,
         ))
@@ -3434,6 +3743,7 @@ impl Tx<'_> {
 
     pub(crate) fn open_or_update_no_executor_card(&mut self, ws: &str) -> Result<Option<Decision>> {
         let db = self.db().clone();
+        let rt = self.rt();
         let (decision, inserted, superseded) = db.store().write::<_, CoreError>(|w| {
             let waits = steve_store::bot_dispatch::waiting_items(w, ws)?;
             if waits.is_empty() {
@@ -3450,7 +3760,7 @@ impl Tx<'_> {
                 }
                 return Ok((None, false, false));
             }
-            let (prompt, options) = Self::build_no_executor_prompt(w, ws, &waits)?;
+            let (prompt, options) = Self::build_no_executor_prompt(w, rt, ws, &waits)?;
             let epoch = steve_store::decision_repo::settled_count(
                 w,
                 ws,
@@ -3512,6 +3822,7 @@ impl Tx<'_> {
 
     pub(crate) fn reconcile_no_executor_card(&mut self, ws: &str) -> Result<()> {
         let db = self.db().clone();
+        let rt = self.rt();
         let superseded = db.store().write::<_, CoreError>(|w| {
             let Some(open) =
                 steve_store::DecisionRows(w).open_for(ws, steve_types::NO_EXECUTOR, ws)?
@@ -3527,7 +3838,7 @@ impl Tx<'_> {
                     None,
                 )?);
             }
-            let (prompt, options) = Self::build_no_executor_prompt(w, ws, &waits)?;
+            let (prompt, options) = Self::build_no_executor_prompt(w, rt, ws, &waits)?;
             steve_store::DecisionRows(w).update_template(&open.id, &prompt, &options)?;
             Ok(false)
         })?;
@@ -3661,6 +3972,90 @@ impl Tx<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_no_executor_bot_in(
+        &self,
+        w: &mut steve_store::W<'_>,
+        d: &Decision,
+        cx: &steve_modules::decisions::DecisionCx<'_>,
+        bot: &Bot,
+        allow_main: bool,
+        snapshot_team_id: Option<&str>,
+        choice_name: &str,
+        extra_proposal_id: Option<&str>,
+        timeline_note: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let db = self.db();
+        let ws = cx.ws;
+        let default_model = |rt_id: &str| self.c.models().agent_model(ws, rt_id);
+        let waits = steve_store::bot_dispatch::waiting_items(w, ws)?;
+        let mut planned = Vec::with_capacity(waits.len());
+        for wait in &waits {
+            if let Some(team_id) = snapshot_team_id {
+                steve_store::bot_dispatch::add_member_to_snapshot(
+                    w,
+                    &wait.item_id,
+                    team_id,
+                    &bot.id,
+                )?;
+            }
+            let item = self.item(&wait.item_id)?;
+            let (team, _goal, _tags, required_nodes) = Self::item_placement_inputs(w, db, &item)?;
+            let (wf_node, _, wf_excluded_bots) =
+                Self::wf_child_dispatch_constraints_in(w, &item.id)?;
+            let req_node = wait.constraints.required_node.clone().or(wf_node);
+            let project_opt = Some(item.project_id.clone());
+            let (placement, _) = crate::placement::validate(
+                db,
+                self.rt(),
+                &crate::placement::DispatchRequest {
+                    workspace: ws,
+                    bot: Some(&bot.id),
+                    harness: None,
+                    model: None,
+                    effort: None,
+                    team: team.as_ref(),
+                    project: &project_opt,
+                    required_specialties: &[],
+                    node: req_node.as_deref(),
+                    required_nodes: required_nodes.as_deref(),
+                    excluded_bots: &wf_excluded_bots,
+                    allow_main,
+                },
+                default_model,
+                steve_types::PlacementReason::Explicit,
+                None,
+            )?;
+            self.rt().can_run(&item.id, &bot.id, &bot.harness)?;
+            planned.push((item.id, placement));
+        }
+        let item_ids: Vec<&str> = planned.iter().map(|(id, _)| id.as_str()).collect();
+        let mut answer = json!({"choice": choice_name, "bot": bot.id, "items": item_ids});
+        if let Some(pid) = extra_proposal_id
+            && let Some(obj) = answer.as_object_mut()
+        {
+            obj.insert("proposal".into(), json!(pid));
+        }
+        settle_answer(w, d, cx, answer, DecisionChange::Resolve, None)?;
+        let mut wakeups = Vec::new();
+        for (item_id, placement) in &planned {
+            if steve_store::bot_dispatch::initial(w, item_id)?.is_none() {
+                steve_store::bot_dispatch::record(w, ws, item_id, None, Ok(placement))?;
+            }
+            db.item_patch(item_id, patch![bot_id: bot.id.as_str()])?;
+            steve_store::bot_dispatch::clear_wait(w, item_id)?;
+            let _ = steve_store::bot_dispatch::cancel_dispatch(w, ws, item_id)?;
+            if let Some(run_id) = Self::promote_wf_blocked_child_in(w, item_id, placement)? {
+                wakeups.push(run_id);
+            }
+            db.timeline_add(item_id, cx.actor, "sys", timeline_note, None)?;
+        }
+        Ok((
+            planned.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            wakeups,
+        ))
+    }
+
     fn resolve_no_executor(
         &mut self,
         d: &Decision,
@@ -3687,81 +4082,133 @@ impl Tx<'_> {
                                 b.enabled && db.bot_in_workspace(&b.id, ws).unwrap_or(false)
                             })
                             .ok_or_else(|| msg(steve_i18n::t!("core.bot.not_in_workspace")))?;
-                        let waits = steve_store::bot_dispatch::waiting_items(w, ws)?;
-                        let mut planned = Vec::with_capacity(waits.len());
-                        for wait in &waits {
-                            let item = self.item(&wait.item_id)?;
-                            let (team, _goal, _tags, required_nodes) =
-                                Self::item_placement_inputs(w, &db, &item)?;
-                            let (wf_node, _, wf_excluded_bots) =
-                                Self::wf_child_dispatch_constraints_in(w, &item.id)?;
-                            let req_node = wait.constraints.required_node.clone().or(wf_node);
-                            let project_opt = Some(item.project_id.clone());
-                            let (placement, _) = crate::placement::validate(
-                                &db,
-                                self.rt(),
-                                &crate::placement::DispatchRequest {
-                                    workspace: ws,
-                                    bot: Some(&bot.id),
-                                    harness: None,
-                                    model: None,
-                                    effort: None,
-                                    team: team.as_ref(),
-                                    project: &project_opt,
-                                    required_specialties: &[],
-                                    node: req_node.as_deref(),
-                                    required_nodes: required_nodes.as_deref(),
-                                    excluded_bots: &wf_excluded_bots,
-                                    allow_main: true,
-                                },
-                                default_model,
-                                steve_types::PlacementReason::Explicit,
-                                None,
-                            )?;
-                            self.rt().can_run(&item.id, &bot.id, &bot.harness)?;
-                            planned.push((item.id, placement));
-                        }
-                        let item_ids: Vec<&str> =
-                            planned.iter().map(|(id, _)| id.as_str()).collect();
-                        settle_answer(
+                        self.apply_no_executor_bot_in(
                             w,
                             d,
                             cx,
-                            json!({"choice": "assign_bot", "bot": bot.id, "items": item_ids}),
-                            DecisionChange::Resolve,
+                            &bot,
+                            true,
                             None,
+                            "assign_bot",
+                            None,
+                            &format!("指定由 {} 执行", bot.display()),
+                        )
+                    })?;
+                    let cancelled = started.clone();
+                    (started, cancelled, wakeups, false, false, false)
+                }
+                "join_bot" => {
+                    let bot_id = cx.text.trim();
+                    if bot_id.is_empty() {
+                        return Err(steve_modules::ApiError::invalid("text").into());
+                    }
+                    let (started, wakeups) = store.write::<_, CoreError>(|w| {
+                        let is_ws_owner = steve_store::Members::new(w).is_owner(ws, cx.actor)?;
+                        if !is_ws_owner
+                            || !steve_store::bot_dispatch::bot_owned_by(w, bot_id, cx.actor)?
+                        {
+                            return Err(CoreError::Status(
+                                403,
+                                steve_i18n::t!("core.bot.not_owned_for_join"),
+                            ));
+                        }
+                        if db.bot_in_workspace(bot_id, ws)? {
+                            return Err(CoreError::Status(
+                                409,
+                                steve_i18n::t!("core.bot.already_in_workspace"),
+                            ));
+                        }
+                        let bot = db
+                            .bot(bot_id)?
+                            .filter(|b| b.enabled && !b.main)
+                            .ok_or_else(|| msg(steve_i18n::t!("core.bot.not_found")))?;
+                        let waits = steve_store::bot_dispatch::waiting_items(w, ws)?;
+                        let mut join_nodes: Vec<String> = Vec::new();
+                        for wait in &waits {
+                            let wf_node =
+                                Self::wf_child_dispatch_constraints_in(w, &wait.item_id)?.0;
+                            if let Some(req_node) =
+                                wait.constraints.required_node.clone().or(wf_node)
+                                && !join_nodes.contains(&req_node)
+                            {
+                                join_nodes.push(req_node);
+                            }
+                        }
+                        if join_nodes.is_empty()
+                            && let Some(steve_types::DecisionPrompt::NoExecutor {
+                                target_node: Some(tn),
+                                ..
+                            }) = &d.question_template
+                        {
+                            join_nodes.push(tn.as_str().to_owned());
+                        }
+                        if join_nodes.is_empty()
+                            && let Some(existing) =
+                                steve_store::bot_dispatch::joinable_bots_for_workspace(
+                                    w, ws, cx.actor,
+                                )?
+                                .into_iter()
+                                .find(|row| row.bot.id == bot.id)
+                        {
+                            join_nodes = existing.bound_nodes;
+                        }
+                        if join_nodes.is_empty() {
+                            join_nodes.push("local".to_string());
+                        }
+                        steve_store::bot_dispatch::join_bot_to_workspace(
+                            w,
+                            ws,
+                            &bot.id,
+                            &join_nodes,
                         )?;
-                        let mut wakeups = Vec::new();
-                        for (item_id, placement) in &planned {
-                            if steve_store::bot_dispatch::initial(w, item_id)?.is_none() {
-                                steve_store::bot_dispatch::record(
+                        w.emit(steve_types::ConfigEvent::Bot {
+                            id: bot.id.clone().into(),
+                            ws: ws.into(),
+                        });
+                        let card_team_id = match &d.question_template {
+                            Some(steve_types::DecisionPrompt::NoExecutor {
+                                team: Some(t), ..
+                            }) => Some(t.id.as_str()),
+                            _ => None,
+                        };
+                        let active_team = if let Some(tid) = card_team_id {
+                            steve_store::bot_dispatch::selected(w, ws, Some(tid))?
+                        } else {
+                            steve_store::bot_dispatch::selected(w, ws, None)?
+                        };
+                        let snapshot_team_id = if let Some(mut team) = active_team {
+                            if !team.members.iter().any(|m| m.bot == bot.id) {
+                                team.members.push(steve_store::bot_dispatch::Member {
+                                    bot: bot.id.clone(),
+                                    nodes: None,
+                                });
+                                steve_store::bot_admin::save(
                                     w,
                                     ws,
-                                    item_id,
-                                    None,
-                                    Ok(placement),
+                                    Some(&team.id),
+                                    &team.name,
+                                    &team.members,
                                 )?;
+                                w.emit(steve_types::ConfigEvent::Settings {
+                                    id: ws.into(),
+                                    ws: ws.into(),
+                                });
                             }
-                            db.item_patch(item_id, patch![bot_id: bot.id.as_str()])?;
-                            steve_store::bot_dispatch::clear_wait(w, item_id)?;
-                            let _ = steve_store::bot_dispatch::cancel_dispatch(w, ws, item_id)?;
-                            if let Some(run_id) =
-                                Self::promote_wf_blocked_child_in(w, item_id, placement)?
-                            {
-                                wakeups.push(run_id);
-                            }
-                            db.timeline_add(
-                                item_id,
-                                cx.actor,
-                                "sys",
-                                &format!("指定由 {} 执行", bot.display()),
-                                None,
-                            )?;
-                        }
-                        Ok((
-                            planned.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
-                            wakeups,
-                        ))
+                            Some(team.id)
+                        } else {
+                            None
+                        };
+                        self.apply_no_executor_bot_in(
+                            w,
+                            d,
+                            cx,
+                            &bot,
+                            false,
+                            snapshot_team_id.as_deref(),
+                            "join_bot",
+                            None,
+                            &format!("将已有 Bot {} 加入当前工作空间并执行", bot.display()),
+                        )
                     })?;
                     let cancelled = started.clone();
                     (started, cancelled, wakeups, false, false, false)
@@ -3782,6 +4229,7 @@ impl Tx<'_> {
                             specialties: draft.specialties.clone(),
                             harness: draft.harness.clone(),
                             model: draft.model.clone(),
+                            perm_mode: draft.perm_mode.clone(),
                         }
                     } else {
                         serde_json::from_str(cx.text)
@@ -3794,82 +4242,17 @@ impl Tx<'_> {
                         let bot = db
                             .bot(&bot_id)?
                             .ok_or(steve_store::StoreError::NotFound("Bot"))?;
-                        let waits = steve_store::bot_dispatch::waiting_items(w, ws)?;
-                        let mut planned = Vec::with_capacity(waits.len());
-                        for wait in &waits {
-                            if let Some(team) = &draft.team {
-                                steve_store::bot_dispatch::add_member_to_snapshot(
-                                    w,
-                                    &wait.item_id,
-                                    &team.id,
-                                    &bot.id,
-                                )?;
-                            }
-                            let item = self.item(&wait.item_id)?;
-                            let (team, _goal, _tags, required_nodes) =
-                                Self::item_placement_inputs(w, &db, &item)?;
-                            let (wf_node, _, wf_excluded_bots) =
-                                Self::wf_child_dispatch_constraints_in(w, &item.id)?;
-                            let req_node = wait.constraints.required_node.clone().or(wf_node);
-                            let project_opt = Some(item.project_id.clone());
-                            let (placement, _) = crate::placement::validate(
-                                &db,
-                                self.rt(),
-                                &crate::placement::DispatchRequest {
-                                    workspace: ws,
-                                    bot: Some(&bot.id),
-                                    harness: None,
-                                    model: None,
-                                    effort: None,
-                                    team: team.as_ref(),
-                                    project: &project_opt,
-                                    required_specialties: &[],
-                                    node: req_node.as_deref(),
-                                    required_nodes: required_nodes.as_deref(),
-                                    excluded_bots: &wf_excluded_bots,
-                                    allow_main: false,
-                                },
-                                default_model,
-                                steve_types::PlacementReason::Explicit,
-                                None,
-                            )?;
-                            self.rt().can_run(&item.id, &bot.id, &bot.harness)?;
-                            planned.push((item.id, placement));
-                        }
-                        let item_ids: Vec<&str> = planned.iter().map(|(id, _)| id.as_str()).collect();
-                        settle_answer(
+                        self.apply_no_executor_bot_in(
                             w,
                             d,
                             cx,
-                            json!({"choice": "confirm_proposal", "bot": bot.id, "proposal": draft.id, "items": item_ids}),
-                            DecisionChange::Resolve,
-                            None,
-                        )?;
-                        let mut wakeups = Vec::new();
-                        for (item_id, placement) in &planned {
-                            if steve_store::bot_dispatch::initial(w, item_id)?.is_none() {
-                                steve_store::bot_dispatch::record(w, ws, item_id, None, Ok(placement))?;
-                            }
-                            db.item_patch(item_id, patch![bot_id: bot.id.as_str()])?;
-                            steve_store::bot_dispatch::clear_wait(w, item_id)?;
-                            let _ = steve_store::bot_dispatch::cancel_dispatch(w, ws, item_id)?;
-                            if let Some(run_id) =
-                                Self::promote_wf_blocked_child_in(w, item_id, placement)?
-                            {
-                                wakeups.push(run_id);
-                            }
-                            db.timeline_add(
-                                item_id,
-                                cx.actor,
-                                "sys",
-                                &format!("新建并由 {} 执行", bot.display()),
-                                None,
-                            )?;
-                        }
-                        Ok((
-                            planned.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
-                            wakeups,
-                        ))
+                            &bot,
+                            false,
+                            draft.team.as_ref().map(|t| t.id.as_str()),
+                            "confirm_proposal",
+                            Some(&draft.id),
+                            &format!("新建并由 {} 执行", bot.display()),
+                        )
                     })?;
                     let cancelled = started.clone();
                     (started, cancelled, wakeups, false, false, false)
@@ -5939,17 +6322,38 @@ impl Tx<'_> {
         if !i.is_closed() {
             return Ok(TidyPrep::Immediate(TidyOutcome::Noop));
         }
-        let local_id = self.item_worktree_identity(&i)?;
+        // Shared review checkouts keep their working copy directory (`local_reclaimable = false`),
+        // but preserve `backend_id` so Node `remove(review: true)` still detaches (when on the
+        // item's branch) and deletes the merged review branch.
+        let local_id = self
+            .item_worktree_identity(&i)?
+            .filter(|id| !self.is_review_checkout(&id.cwd));
         let local_reclaimable = local_id.as_ref().is_some_and(|id| {
             self.under_worktrees(&id.cwd) && (i.project_id.is_none() || !id.repo.is_empty())
         });
         let backend_id = self.backend_tidy_identity(&i)?;
-        if backend_id.is_none() && !local_reclaimable {
+        let ss = self.db().sessions_of_item(item_id)?;
+        let remote_only_sessions = !ss.is_empty()
+            && self.db().store().read(|r| {
+                for s in &ss {
+                    let ps = steve_store::node_sessions::principal_state(r, &s.id)?;
+                    if !ps.is_some_and(|st| !st.node.is_empty() && st.node != "local") {
+                        return Ok::<_, steve_store::StoreError>(false);
+                    }
+                }
+                Ok(true)
+            })?;
+        let had_local_execution = i.cwd.as_deref().is_some_and(|c| !c.is_empty()) || !ss.is_empty();
+        let has_local_scratch = had_local_execution
+            && !remote_only_sessions
+            && (i.project_id.is_none()
+                || !self.local_project_repo(i.project_id.as_deref())?.is_empty()
+                || i.cwd.as_deref().is_some_and(|c| self.under_root(c)));
+        if backend_id.is_none() && !local_reclaimable && !has_local_scratch {
             return Ok(TidyPrep::Immediate(TidyOutcome::Noop));
         }
-        /* only once no harness can be in the worktree any more: a release on its way (a Node's) is
-         * asked about again later */
-        let ss = self.db().sessions_of_item(item_id)?;
+        /* only once no harness can be in the worktree or scratch any more: a release on its way
+         * (a Node's) is asked about again later */
         if ss.iter().any(|s| self.busy(&s.id)) {
             return Ok(TidyPrep::Immediate(TidyOutcome::Busy));
         }
@@ -5961,16 +6365,55 @@ impl Tx<'_> {
             return Ok(TidyPrep::Immediate(TidyOutcome::Busy));
         }
 
+        let extra_artifact_paths = self.project_artifact_paths(i.project_id.as_deref())?;
+        let scratch_target = has_local_scratch.then(|| steve_node_api::ReclaimCacheTarget {
+            item: item_id.to_string(),
+            path: self
+                .cfg()
+                .scratch
+                .join(item_id)
+                .to_string_lossy()
+                .into_owned(),
+            extra_artifact_paths: extra_artifact_paths.clone(),
+        });
+
         let backend_owned = backend_id.is_some();
         let local_matches_backend = backend_id.is_none() || backend_id == local_id;
-        let Some(identity) = backend_id.or(local_id) else {
-            return Ok(TidyPrep::Immediate(TidyOutcome::Noop));
-        };
+        let identity = backend_id.or(local_id);
         Ok(TidyPrep::Proceed(TidyPlan {
+            cycle: i.cycle,
             identity,
             backend_owned,
+            extra_artifact_paths,
+            scratch_target,
             local_reclaimable: local_reclaimable && local_matches_backend,
         }))
+    }
+
+    pub(crate) fn apply_tidy_scratch_only_response(
+        &mut self,
+        item_id: &str,
+        plan: &crate::worktrees::TidyPlan,
+        resp: &steve_node_api::DiskReclaimResponse,
+    ) -> Result<crate::worktrees::TidyOutcome> {
+        use crate::worktrees::TidyOutcome;
+
+        let identity_matches = self
+            .db()
+            .item(item_id)?
+            .is_some_and(|i| i.is_closed() && i.cycle == plan.cycle);
+        if identity_matches {
+            self.note_freed(&resp.freed)?;
+            self.record_disk_reclaim_audit(
+                crate::workspace::ReclaimTrigger::ItemClose,
+                "system",
+                resp,
+            )?;
+            if resp.freed.iter().any(|f| f.bytes > 0) {
+                return Ok(TidyOutcome::Cleaned);
+            }
+        }
+        Ok(TidyOutcome::Noop)
     }
 
     /// Phase 3a of [`Core::tidy_branch_outcome`]: re-validates that the item is still closed with
@@ -5987,23 +6430,26 @@ impl Tx<'_> {
     ) -> Result<Option<crate::worktrees::TidyOutcome>> {
         use crate::worktrees::TidyOutcome;
 
+        let Some(ref expected_identity) = plan.identity else {
+            return Ok(Some(TidyOutcome::Noop));
+        };
         let Some(i) = self.db().item(item_id)? else {
             return Ok(Some(TidyOutcome::Noop));
         };
         let current = self
             .backend_tidy_identity(&i)?
             .or(self.item_worktree_identity(&i)?);
-        if !i.is_closed() || current.as_ref() != Some(&plan.identity) {
+        if !i.is_closed() || current.as_ref() != Some(expected_identity) {
             tracing::info!(
                 item = item_id,
-                expected_cycle = plan.identity.cycle,
+                expected_cycle = expected_identity.cycle,
                 current_cycle = i.cycle,
                 current_phase = %i.phase.as_str(),
-                expected_branch = ?plan.identity.branch,
+                expected_branch = ?expected_identity.branch,
                 current_branch = ?current.as_ref().and_then(|c| c.branch.as_deref()),
-                expected_cwd = %plan.identity.cwd,
+                expected_cwd = %expected_identity.cwd,
                 current_cwd = ?current.as_ref().map(|c| c.cwd.as_str()),
-                expected_repo = %plan.identity.repo,
+                expected_repo = %expected_identity.repo,
                 current_repo = ?current.as_ref().map(|c| c.repo.as_str()),
                 "aborting stale tidy_branch backend dispatch after item identity changed"
             );
@@ -6022,8 +6468,8 @@ impl Tx<'_> {
         }
         if self.tidy_by_backend_with_branch(
             &i,
-            plan.identity.branch.as_deref(),
-            &plan.identity.cwd,
+            expected_identity.branch.as_deref(),
+            &expected_identity.cwd,
             keep_branch,
         )? {
             metrics::histogram!("steve_worktree_cleanup_duration_seconds", "backend" => "node")
@@ -6045,24 +6491,27 @@ impl Tx<'_> {
     ) -> Result<crate::worktrees::TidyOutcome> {
         use crate::worktrees::TidyOutcome;
 
+        let Some(ref expected_identity) = plan.identity else {
+            return self.apply_tidy_scratch_only_response(item_id, plan, &resp);
+        };
         let elapsed = started.elapsed().as_secs_f64();
-        let cwd = &plan.identity.cwd;
-        let branch = plan.identity.branch.as_deref();
+        let cwd = &expected_identity.cwd;
+        let branch = expected_identity.branch.as_deref();
         let identity_matches = match self.db().item(item_id)? {
             Some(ref i) => {
                 let current = self.item_worktree_identity(i)?;
-                let matches = i.is_closed() && current.as_ref() == Some(&plan.identity);
+                let matches = i.is_closed() && current.as_ref() == Some(expected_identity);
                 if !matches {
                     tracing::info!(
                         item = item_id,
-                        expected_cycle = plan.identity.cycle,
+                        expected_cycle = expected_identity.cycle,
                         current_cycle = i.cycle,
                         current_phase = %i.phase.as_str(),
-                        expected_branch = ?plan.identity.branch,
+                        expected_branch = ?expected_identity.branch,
                         current_branch = ?current.as_ref().and_then(|c| c.branch.as_deref()),
-                        expected_cwd = %plan.identity.cwd,
+                        expected_cwd = %expected_identity.cwd,
                         current_cwd = ?current.as_ref().map(|c| c.cwd.as_str()),
-                        expected_repo = %plan.identity.repo,
+                        expected_repo = %expected_identity.repo,
                         current_repo = ?current.as_ref().map(|c| c.repo.as_str()),
                         "skipping stale tidy_branch timeline notes after item identity changed"
                     );
@@ -6071,8 +6520,14 @@ impl Tx<'_> {
             }
             None => false,
         };
+        let freed_any = resp.freed.iter().any(|f| f.bytes > 0);
         if identity_matches {
             self.note_freed(&resp.freed)?;
+            self.record_disk_reclaim_audit(
+                crate::workspace::ReclaimTrigger::ItemClose,
+                "system",
+                &resp,
+            )?;
         }
 
         if let Some(kept) = resp.kept.into_iter().find(|k| k.item == item_id) {
@@ -6225,6 +6680,8 @@ impl Tx<'_> {
                 error: err,
             };
             ("failed", "delete_failed", Some(note), TidyOutcome::Failed)
+        } else if freed_any && identity_matches {
+            return Ok(TidyOutcome::Cleaned);
         } else {
             return Ok(TidyOutcome::Noop);
         };

@@ -216,7 +216,7 @@ const InboxDecision = memo(function InboxDecision({
       data-decision-focused={focused ? "true" : undefined}
       className={cn("scroll-mt-6 rounded-[calc(var(--radius)+4px)] transition-shadow duration-300", focused && FOCUSED_CARD_RING_CLS)}
     >
-      <DecisionCard i={i} w={w} />
+      <DecisionCard key={w.decision} i={i} w={w} />
     </div>
   )
 })
@@ -284,7 +284,7 @@ function FoldedRow({
         data-decision-focused={focused ? "true" : undefined}
         className={cn("mx-2 mb-3 scroll-mt-6 rounded-[calc(var(--radius)+4px)] transition-shadow duration-300", focused && FOCUSED_CARD_RING_CLS)}
       >
-        <DecisionCard i={c.i} w={c.w} />
+        <DecisionCard key={c.w.decision} i={c.i} w={c.w} />
       </div>
     )}
   </div>

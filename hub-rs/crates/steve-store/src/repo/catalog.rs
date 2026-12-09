@@ -43,6 +43,8 @@ pub struct NewProject {
     #[serde(default)]
     pub default_branch: Option<String>,
     #[serde(default)]
+    pub build_artifact_paths: Vec<String>,
+    #[serde(default)]
     pub review_skill_id: Option<String>,
     #[serde(default)]
     pub pre_merge_checks: Vec<steve_types::PreMergeCheckRule>,
@@ -75,6 +77,8 @@ pub struct ProjectPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub release: Option<Option<Release>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_artifact_paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
     #[serde(

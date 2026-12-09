@@ -5,6 +5,15 @@ import type { Said } from "../gen/Said.ts"
 import i18n from "i18next"
 import { t } from "./index.ts"
 
+function fmtAlertBytes(bytes: number): string {
+  const kib = 1024, mib = kib * 1024, gib = mib * 1024, tib = gib * 1024
+  if (bytes >= tib) return (bytes / tib).toFixed(1).replace(/\.0$/, "") + " TB"
+  if (bytes >= gib) return (bytes / gib).toFixed(1).replace(/\.0$/, "") + " GB"
+  if (bytes >= mib) return (bytes / mib).toFixed(1).replace(/\.0$/, "") + " MB"
+  if (bytes >= kib) return (bytes / kib).toFixed(1).replace(/\.0$/, "") + " KB"
+  return `${Math.round(bytes)} B`
+}
+
 const CI_HEADLINE_MAX_CHECKS = 3
 
 /**
@@ -172,6 +181,11 @@ export function decisionText(said: Said): string {
     case "workflow_budget_exhausted": return t("views:decision.workflowBudgetExhausted", { scope: prompt.scope, used: prompt.used, limit: prompt.limit })
     case "workflow_review_blocked": return t("views:decision.workflowReviewBlocked", { reason: prompt.reason })
     case "workflow_single_session_override": return t("views:decision.workflowSingleSessionOverride")
+    case "disk_low": return t("views:decision.diskLow", {
+      volume: prompt.volume || prompt.mount_point,
+      free: fmtAlertBytes(prompt.free_bytes),
+      reclaimable: fmtAlertBytes(prompt.reclaimable_total_bytes),
+    })
     case "unpushed_commits": return t("views:decision.unpushedCommits", {
       branch: prompt.branch,
       count: prompt.unpushed_commits,

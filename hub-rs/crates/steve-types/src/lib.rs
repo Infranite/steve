@@ -38,6 +38,7 @@ pub mod card;
 pub mod change_request;
 pub mod channels;
 pub mod config;
+pub mod conversation_scope;
 pub mod devices;
 pub mod effort;
 pub mod error;
@@ -56,6 +57,7 @@ pub mod people;
 pub mod placement;
 pub mod profile;
 pub mod projects;
+pub mod proposals;
 pub mod raw;
 pub mod routes;
 pub mod settings;
@@ -114,12 +116,14 @@ pub use stream::StreamControl;
 pub use view::{
     ById, CiFailedCheck, CiFailureCategory, CiFailureIdentity, CiFailureProposalData,
     CiFailureTarget, CiSuggestedAction, CloseKind, ClosedBy, DecisionPrompt, DecisionStatus,
-    DecisionTier, DecisionView, FoldReason, GH_CI_RERUN, ItemOutcome, ItemParent, ItemPhase,
-    ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView, ItemWait, MessageView, Op,
-    OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag,
-    PullRequestBaseSource, ReleaseOutcome, ReleaseTargetKind, Said, SessionLiveVitals, SessionView,
-    SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
+    DecisionTier, DecisionView, DiskReclaimCandidate, FoldReason, GH_CI_RERUN, ItemOutcome,
+    ItemParent, ItemPhase, ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView,
+    ItemWait, MessageView, Op, OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp,
+    PatchTag, PullRequestBaseSource, ReleaseOutcome, ReleaseTargetKind, Said, SessionLiveVitals,
+    SessionView, SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
 };
+/// Subject type for owner-actionable low-disk reclaim decision cards in Inbox ("需要处理").
+pub const DISK_LOW: &str = "disk_low";
 pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction};
 
 #[cfg(test)]
@@ -175,9 +179,19 @@ pub use change_request::{
 };
 pub use channels::{ChannelsEvent, SpaceEventKind};
 pub use config::{ConfigEvent, ConfigReason};
+pub use conversation_scope::{
+    CommandBoundary, CommandToolScope, CommandToolTier, ConversationScopeRef, IM_DM_SCOPE_KEY,
+    MAX_KNOWLEDGE_RECORDS_PER_GENERATION, MAX_SCOPE_MERGE_HOPS, MAX_SCOPE_MUTATION_HASHES,
+    ReactionIntent, SCOPE_HASH_DOMAIN, SCOPE_KNOWLEDGE_HASH_DOMAIN, SCOPE_MUTATION_HASH_DOMAIN,
+    SCOPE_REF_CODE_LEN, SHA256_HEX_LEN, ScopeKind, ScopeKnowledgeRecord, ScopeSurface,
+    ScopeValidationError, WEB_MAIN_CONTAINER_ID, WEB_UNCLASSIFIED_SCOPE_KEY,
+    format_generation_suffix, format_workspace_key, mutation_hash, scope_hash, validate_sha256_hex,
+    validate_workspace_key, validated_scope_part,
+};
 pub use devices::{
     AdminNodeAction, AdminNodeLifecycle, AdminNodeOwnerKind, AdminNodePauseReason, AdminNodeView,
-    AdminNodesResponse, DevicesEvent, NodeReason, SessionOpenReason,
+    AdminNodesResponse, DevicesEvent, NODE_ACTION_SUBJECT, NodeReason, RootCategory,
+    SessionOpenReason, VolumeLocation, VolumeVitals,
 };
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
 pub use goals::{
@@ -195,12 +209,13 @@ pub use item_workbench::{
     ItemWorkflowReviewGateFailure, ItemWorkflowRun, ItemWorkflowRunStatus, SessionSubtaskMoney,
     SessionSubtaskOrigin, SessionSubtaskStatus, SessionSubtaskSummary, SessionSubtaskUsage,
 };
-pub use knowledge::KnowledgeEvent;
+pub use knowledge::{KnowledgeEvent, Level};
 pub use people::{
     AvatarRef, MemberIdentity, MergePartyCard, MergeProposalReason, PartyMergePrompt, PeopleEvent,
     TimezoneSource, UserTimezone,
 };
 pub use profile::*;
+pub use proposals::*;
 pub use stats::StatsEvent;
 pub use thread_routing::{
     ItemRelation, ItemRelationDirection, ItemRelationInput, ItemRelationKind, MAX_ITEM_RELATIONS,

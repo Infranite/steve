@@ -364,6 +364,10 @@ impl NodeHousekeeping for ControlledHousekeeping {
             entries: vec![],
             scratch: vec![],
             orphans: vec![],
+            volume_id: None,
+            mount_point: None,
+            volume_name: None,
+            volumes: vec![],
         })
     }
 

@@ -298,6 +298,7 @@ impl T {
                 path: root.join("work"),
                 display: "~/work".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 4,
@@ -1442,12 +1443,14 @@ async fn roots_change_without_a_restart_and_a_read_only_root_takes_no_workspace(
             path: t.root.join("later"),
             display: "~/later".into(),
             access: RootAccess::ReadWrite,
+            category: None,
         },
         Root {
             id: RootId::new("kb").unwrap(),
             path: t.root.join("kb"),
             display: "~/kb".into(),
             access: RootAccess::ReadOnly,
+            category: None,
         },
     ]);
     // a root added after open: prepared with no restart
@@ -3202,6 +3205,7 @@ async fn worktree_git_is_registered_before_effects_and_reaped_after() {
             branch: "topic".into(),
             base: None,
             at: None,
+            review: false,
         },
     };
     n.prepare_workspace(now_cmd("git_rejected", prepare.clone()))
@@ -3909,6 +3913,7 @@ fn worktree_at(resource: &str, branch: &str, rel: &str) -> Prepare {
                 root: RootId::new("work").unwrap(),
                 rel: RelPath::new(rel).unwrap(),
             }),
+            review: false,
         },
     }
 }
@@ -4194,6 +4199,7 @@ fn with_kb(t: &T, n: &LocalNode) -> PathBuf {
         path: kb.clone(),
         display: "~/kb".into(),
         access: RootAccess::ReadOnly,
+        category: None,
     });
     n.set_roots(roots);
     kb.canonicalize().unwrap()
