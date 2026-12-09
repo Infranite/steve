@@ -169,9 +169,10 @@ pub use integrations::IntegrationsEvent;
 pub use item_workbench::{
     ItemGitCommit, ItemGitDiffFile, ItemGitFileDiffResponse, ItemGitFileDiffStatus,
     ItemGitFileStatus, ItemGitResponse, ItemGitStatus, ItemWorkflowAttempt,
-    ItemWorkflowAttemptStatus, ItemWorkflowCall, ItemWorkflowCallStatus, ItemWorkflowPauseReason,
-    ItemWorkflowResponse, ItemWorkflowReviewGate, ItemWorkflowReviewGateFailure, ItemWorkflowRun,
-    ItemWorkflowRunStatus,
+    ItemWorkflowAttemptStatus, ItemWorkflowCall, ItemWorkflowCallStatus, ItemWorkflowChildSession,
+    ItemWorkflowPauseReason, ItemWorkflowResponse, ItemWorkflowReviewGate,
+    ItemWorkflowReviewGateFailure, ItemWorkflowRun, ItemWorkflowRunStatus, SessionSubtaskMoney,
+    SessionSubtaskOrigin, SessionSubtaskStatus, SessionSubtaskSummary, SessionSubtaskUsage,
 };
 pub use knowledge::KnowledgeEvent;
 pub use people::{

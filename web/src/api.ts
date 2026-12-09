@@ -52,6 +52,7 @@ import type {
   Reason,
   ReasoningEffort,
   ResumeCapability,
+  SessionSubtaskSummary,
   SetNodeBotBinding,
   SetNodeHarnessState,
   SubagentCapability,
@@ -126,7 +127,9 @@ export type RItemDetail = { id: string; source?: [string, string]; cwd?: string 
   thread?: { follow: boolean; origin_msg: string } | null
   origin_view?: import("@/gen").ItemOriginView | null
   digest_rollup?: import("@/gen").DigestRollup | null
-  digest_batch?: import("@/gen").DigestBatchSummary | null }
+  digest_batch?: import("@/gen").DigestBatchSummary | null
+  /** session-layer subagents / background tasks grouped by session id */
+  sessionSubtasks?: Record<string, SessionSubtaskSummary[]> }
 /** a message waiting for the session's next turn */
 export type RQueued = { id: string; session_id?: string; text: string; via: string; created: number; files?: RFile[] }
 export type SendNowResult = { result: "interrupted" | "sent" | "waiting"; reason?: string }

@@ -90,7 +90,7 @@ See **[docs/architecture.md](docs/architecture.md)** for protocol, storage, proj
   <img src="docs/assets/screenshots/session.webp" alt="Steve session view displaying nested subagents, background tasks, live cancel controls, context bar, usage cost, and resume command" width="100%">
 </picture>
 
-- **Subagents & background tasks**: Child tool calls nest under each subagent with live status, cost, and per-subagent **Cancel** where supported.
+- **Subagents & background tasks**: Child tool calls nest under each subagent with per-subagent **Cancel** where supported, and item pages connect both layers (`Parent item -> Workflow child items -> Child session subagents`, unified status dots, folding completed entries past 3, and hover-only per-subagent usage when reported without estimation).
 - **Same-Bot handoff**: On quota limits, repeated provider errors, or your request, Steve keeps the same Bot and switches only to its fallback `harness + model + effort`.
 - **Full transparency**: Inspect context usage, estimated vs reported cost, changed files, message queues, and the exact local CLI resume command ([details](docs/concepts.md#deterministic-session-handoff)).
 
@@ -125,19 +125,21 @@ See **[docs/architecture.md](docs/architecture.md)** for protocol, storage, proj
 | **Antigravity CLI** | `antigravity` | `PATH` (`agy`) | Pending #610 | Verified — subagents, bg tasks, workflows, `agy update` |
 | **Kimi Code** | `kimi-code` | npm (`@moonshot-ai/kimi-code`) | — / `auto` | Verified — subagents, bg tasks, CLI updates |
 | **Pi** | `pi` | npm (`@openma/pi-acp` + `@earendil-works/pi-coding-agent`) | — / Full-access only | Verified — optional `pi-subagents`, CLI updates |
-| **Gemini CLI** | `gemini` | npm (`@google/gemini-cli`) | — / Supported | Generic ACP |
-| **GitHub Copilot CLI** | `github-copilot-cli` | npm (`@github/copilot`) | — / `autopilot` | Generic ACP |
-| **OpenCode** | `opencode` | npm (`@opencode/cli`) | — / — | Generic ACP |
-| **Qwen Code** | `qwen-code` | npm (`@qwen-code/qwen-code`) | — / Supported | Generic ACP |
-| **goose** | `goose` | npm (`@aaif/goose-acp`) | `smart_approve` / `auto` | Generic ACP |
-| **Grok Build** | `grok-build` | npm (`@xai-official/grok`) | — / Supported | Generic ACP |
-| **Kilo Code** | `kilo` | npm (`@kilocode/cli`) | — / — | Generic ACP |
-| **Factory Droid** | `factory-droid` | npm (`droid`) | — / `auto-high` | Generic ACP |
-| **CodeBuddy Code** | `codebuddy-code` | npm (`@tencent-ai/codebuddy-code`) | — / `fullAccess` | Generic ACP |
-| **Cursor** | `cursor` | `PATH` (`cursor-agent`) | — / — | Generic ACP |
-| **Kiro CLI** | `kiro` | `PATH` (`kiro-cli`) | — / — | Generic ACP |
-| **Mistral Vibe** | `mistral-vibe` | `PATH` (`vibe-acp`) | `smart-approve` / `auto-approve` | Generic ACP |
-| **Qoder CLI** | `qoder` | `PATH` (`qodercli`) | — / Supported | Generic ACP |
+| **Gemini CLI** | `gemini` | npm (`@google/gemini-cli`) | — / Supported | Generic ACP (subagents not shown yet) |
+| **GitHub Copilot CLI** | `github-copilot-cli` | npm (`@github/copilot`) | — / `autopilot` | Generic ACP (subagents not shown yet) |
+| **OpenCode** | `opencode` | npm (`@opencode/cli`) | — / — | Generic ACP (subagents not shown yet) |
+| **Qwen Code** | `qwen-code` | npm (`@qwen-code/qwen-code`) | — / Supported | Generic ACP (subagents not shown yet) |
+| **goose** | `goose` | npm (`@aaif/goose-acp`) | `smart_approve` / `auto` | Generic ACP (subagents not shown yet) |
+| **Grok Build** | `grok-build` | npm (`@xai-official/grok`) | — / Supported | Generic ACP (subagents not shown yet) |
+| **Kilo Code** | `kilo` | npm (`@kilocode/cli`) | — / — | Generic ACP (subagents not shown yet) |
+| **Factory Droid** | `factory-droid` | npm (`droid`) | — / `auto-high` | Generic ACP (subagents not shown yet) |
+| **CodeBuddy Code** | `codebuddy-code` | npm (`@tencent-ai/codebuddy-code`) | — / `fullAccess` | Generic ACP (subagents not shown yet) |
+| **Cursor** | `cursor` | `PATH` (`cursor-agent`) | — / — | Generic ACP (subagents not shown yet) |
+| **Kiro CLI** | `kiro` | `PATH` (`kiro-cli`) | — / — | Generic ACP (subagents not shown yet) |
+| **Mistral Vibe** | `mistral-vibe` | `PATH` (`vibe-acp`) | `smart-approve` / `auto-approve` | Generic ACP (subagents not shown yet) |
+| **Qoder CLI** | `qoder` | `PATH` (`qodercli`) | — / Supported | Generic ACP (subagents not shown yet) |
+
+> Note: Harnesses without a verified subagent adapter (**Cursor**, **Gemini CLI**, **GitHub Copilot CLI**, and other generic ACP runtimes) do **not** show subagents yet (**Subagents are not shown yet** / 暂不展示子代理) — Steve never guesses subagents from arbitrary tool names.
 
 ## Quick start
 

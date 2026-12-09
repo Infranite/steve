@@ -893,7 +893,7 @@ export function ItemView({ id }: { id: string }) {
   ])
   const shownName = (act: ReturnType<typeof actorOf>) => formatActorName(act.name, timelineDisambig.get(act.id ?? act.name), (n, extra) => t("common:actor.disambiguated", { name: n, extra }))
   const entry = ({ e, n }: { e: any[]; n: number }) => {
-    if (e[0] === "sess") return <SessionBlock key={e[1]} k={e[1]} defaultOpen={false} replies={replies} />
+    if (e[0] === "sess") return <SessionBlock key={e[1]} k={e[1]} defaultOpen={false} replies={replies} subtasks={i.sessionSubtasks?.[e[1]]} />
     if (e[0] === "reply") return <ReplyBlock key={"reply:" + e[1].s + ":" + e[1].turn} r={e[1]} />
     const actor = actorOf(e)
     const extra = timelineDisambig.get(actor.id ?? actor.name)

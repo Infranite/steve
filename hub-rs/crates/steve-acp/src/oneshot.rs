@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::AcpConfig;
+use crate::adapter::TurnEndOutcome;
 use crate::normalize::{Fact, Normalizer};
 use crate::permission;
 use crate::rpc::{Conn, Incoming, RpcError, Spawn};
@@ -431,9 +432,24 @@ where
     result.map_err(failed)
 }
 
+#[derive(Debug)]
+enum PromptStop {
+    Cancelled,
+    Error(OneShotError),
+}
+
+fn prompt_result_outcome(end: &Value) -> TurnEndOutcome {
+    if end["stopReason"].as_str() == Some("cancelled") {
+        TurnEndOutcome::Cancelled
+    } else {
+        TurnEndOutcome::Succeeded
+    }
+}
+
 /// Streams updates until `prompting` resolves, then drains any updates already queued on `rx`
 /// and seals `norm` before inspecting `Ok` vs `Err`—so usage/cost updates emitted right before
 /// a JSON-RPC error response are never dropped when `prompting` wins a `select!` poll.
+#[allow(clippy::too_many_arguments)]
 async fn drive_prompt<F, C>(
     conn: &Conn,
     rx: &mut mpsc::UnboundedReceiver<Incoming>,
@@ -444,8 +460,9 @@ async fn drive_prompt<F, C>(
     req: &Request<'_>,
     on_event: &(dyn Fn(EventBody) + Send + Sync),
     progress: &Progress,
+    limit_hit: &AtomicBool,
     mut cancel: std::pin::Pin<&mut C>,
-) -> Result<Value, OneShotError>
+) -> Result<Value, PromptStop>
 where
     F: std::future::Future<Output = Result<Value, RpcError>>,
     C: std::future::Future<Output = ()>,
@@ -455,8 +472,11 @@ where
     let result = loop {
         tokio::select! {
             biased;
-            _ = &mut cancel => return Err(failed("cancelled")),
-            Some(inc) = rx.recv() => incoming(conn, inc, norm, out, req, on_event, progress)?,
+            _ = &mut cancel => return Err(PromptStop::Cancelled),
+            Some(inc) = rx.recv() => {
+                incoming(conn, inc, norm, out, req, on_event, progress)
+                    .map_err(PromptStop::Error)?;
+            }
             result = &mut prompting => break result,
             _ = tick.tick() => out.events(sampler.poll().await, on_event, true, false),
         }
@@ -464,8 +484,11 @@ where
     while let Ok(inc) = rx.try_recv() {
         tokio::select! {
             biased;
-            _ = &mut cancel => return Err(failed("cancelled")),
-            _ = std::future::ready(()) => incoming(conn, inc, norm, out, req, on_event, progress)?,
+            _ = &mut cancel => return Err(PromptStop::Cancelled),
+            _ = std::future::ready(()) => {
+                incoming(conn, inc, norm, out, req, on_event, progress)
+                    .map_err(PromptStop::Error)?;
+            }
         }
     }
     if result.is_ok() || result.as_ref().is_err_and(|e| e.data.is_some()) {
@@ -473,13 +496,22 @@ where
         // A local read/write error has no JSON-RPC response and is not evidence of one.
         progress.advance(GatewayPhase::Responding, on_event);
     }
-    out.events(norm.finish(), on_event, true, req.emit_thoughts);
+    let outcome = match &result {
+        Ok(end) if !limit_hit.load(Ordering::Relaxed) => prompt_result_outcome(end),
+        _ => TurnEndOutcome::Failed,
+    };
+    out.events(
+        norm.finish_with_outcome(outcome),
+        on_event,
+        true,
+        req.emit_thoughts,
+    );
     result.map_err(|e| {
-        if e.data.is_some() {
+        PromptStop::Error(if e.data.is_some() {
             harness_error(e)
         } else {
             failed(e)
-        }
+        })
     })
 }
 
@@ -516,13 +548,14 @@ pub async fn run_cancellable(
     let mut inbox = None;
     let limit_hit = Arc::new(AtomicBool::new(false));
     let admitted_limit = limit_hit.clone();
+    let mut cancelled = false;
     // Keep the sampler and process owner outside the timed future: a timeout must still stop
     // the producer, settle usage and call on_event before returning its error.
     let result = {
         let work = async {
             // Ready cancellation must not even spawn. Repeat the checkpoint before prompting,
             // because on_session can request a stop while the opening future is resolving.
-            tokio::select! { biased; _ = &mut cancel => return Err(failed("cancelled")), _ = std::future::ready(()) => {} }
+            tokio::select! { biased; _ = &mut cancel => { cancelled = true; return Err(failed("cancelled")); } _ = std::future::ready(()) => {} }
             if tokio::time::Instant::now() >= deadline {
                 return Err(progress.timeout());
             }
@@ -532,7 +565,7 @@ pub async fn run_cancellable(
             let mut prior_tokens = None;
             let opened = tokio::select! {
                 biased;
-                _ = &mut cancel => return Err(failed("cancelled")),
+                _ = &mut cancel => { cancelled = true; return Err(failed("cancelled")); }
                 result = open_job_session(&conn, &req, rx, &mut prior_tokens) => result?,
             };
             if properties.usage_prompt_cumulative {
@@ -549,10 +582,10 @@ pub async fn run_cancellable(
             norm.set_root_session(&opened.acp_id);
             sampler = Some(tokio::select! {
                 biased;
-                _ = &mut cancel => return Err(failed("cancelled")),
+                _ = &mut cancel => { cancelled = true; return Err(failed("cancelled")); }
                 source = Sampler::start_source(home, &opened.acp_id, req.prefix, meter) => source,
             });
-            tokio::select! { biased; _ = &mut cancel => return Err(failed("cancelled")), _ = std::future::ready(()) => {} }
+            tokio::select! { biased; _ = &mut cancel => { cancelled = true; return Err(failed("cancelled")); } _ = std::future::ready(()) => {} }
             if tokio::time::Instant::now() >= deadline {
                 return Err(progress.timeout());
             }
@@ -566,7 +599,7 @@ pub async fn run_cancellable(
                 )
                 .await
             };
-            let end = drive_prompt(
+            let end = match drive_prompt(
                 &conn,
                 rx,
                 prompting,
@@ -576,9 +609,18 @@ pub async fn run_cancellable(
                 &req,
                 on_event,
                 &progress,
+                &limit_hit,
                 cancel.as_mut(),
             )
-            .await?;
+            .await
+            {
+                Ok(end) => end,
+                Err(PromptStop::Cancelled) => {
+                    cancelled = true;
+                    return Err(failed("cancelled"));
+                }
+                Err(PromptStop::Error(e)) => return Err(e),
+            };
             Ok((opened.acp_id, end))
         };
         tokio::time::timeout_at(deadline, work)
@@ -606,7 +648,22 @@ pub async fn run_cancellable(
             .ok()
             .map(|(_, end)| norm.prompt_response(end))
             .unwrap_or_default();
-        out.events(norm.finish(), on_event, true, req.emit_thoughts);
+        let turn_outcome = if over_limit {
+            TurnEndOutcome::Failed
+        } else if cancelled {
+            TurnEndOutcome::Cancelled
+        } else {
+            match &result {
+                Ok((_, end)) => prompt_result_outcome(end),
+                Err(_) => TurnEndOutcome::Failed,
+            }
+        };
+        out.events(
+            norm.finish_with_outcome(turn_outcome),
+            on_event,
+            true,
+            req.emit_thoughts,
+        );
         out.events(
             sampler
                 .finish_oneshot(native, req.tools_off, result.is_ok())
@@ -1325,6 +1382,7 @@ for line in sys.stdin:
                     std::task::Poll::Pending
                 });
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                let limit_hit = AtomicBool::new(false);
                 let mut cancel = std::pin::pin!(std::future::pending());
                 let work = drive_prompt(
                     &conn,
@@ -1336,6 +1394,7 @@ for line in sys.stdin:
                     &req,
                     &on_event,
                     &progress,
+                    &limit_hit,
                     cancel.as_mut(),
                 );
                 let (result, ()) = tokio::join!(tokio::time::timeout_at(deadline, work), async {
@@ -1414,6 +1473,7 @@ for line in sys.stdin:
             Sampler::start_source(None, "s1", "test", Epoch::new("test").unwrap()).await;
         let progress = Progress::default();
         progress.advance(GatewayPhase::Submitted, &on_event);
+        let limit_hit = AtomicBool::new(false);
         let err = drive_prompt(
             &conn,
             &mut rx,
@@ -1424,11 +1484,15 @@ for line in sys.stdin:
             &req,
             &on_event,
             &progress,
+            &limit_hit,
             std::pin::pin!(std::future::pending()).as_mut(),
         )
         .await
         .expect_err("prompt failed with 503");
-        assert!(err.transient(), "{err:?}");
+        assert!(
+            matches!(&err, PromptStop::Error(e) if e.transient()),
+            "{err:?}"
+        );
         let usage = seen.lock().unwrap();
         assert_eq!(
             usage.len(),
@@ -1952,6 +2016,154 @@ for line in sys.stdin:
                 "protected_deny must be preserved alongside allow: {meta}"
             );
             assert_eq!(meta.pointer("/claudeCode/options/tools"), Some(&json!([])));
+        }
+    }
+
+    #[tokio::test]
+    async fn oneshot_settles_open_subtasks_according_to_turn_outcome() {
+        use steve_node_api::SubtaskStatus;
+
+        let launch_subagent = r#"        update({'sessionUpdate':'tool_call','toolCallId':'call-sub','name':'invoke_subagent','kind':'other','title':'Run invoke_subagent','status':'completed','rawInput':{'TypeName':'research','Role':'Worker','Prompt':'Check'}})"#;
+
+        let agy_cfg = |root: &Path, body: &str| {
+            let mut cfg = adapter(root, body, true);
+            let peer = cfg.adapters["neutral-test"].clone();
+            cfg.adapters.insert("antigravity".into(), peer);
+            cfg
+        };
+
+        let last_status = |events: &[EventBody]| -> Option<SubtaskStatus> {
+            events.iter().rev().find_map(|ev| match ev {
+                EventBody::SubtaskChanged { subtask } => Some(subtask.status),
+                _ => None,
+            })
+        };
+
+        // 1. Succeeded prompt settles open subagent to Done.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = agy_cfg(tmp.path(), launch_subagent);
+            let mut req = request(&cfg, tmp.path());
+            req.harness = "antigravity";
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let res = run(req, &|_| true, &move |ev| sink.lock().unwrap().push(ev)).await;
+            assert!(res.is_ok(), "expected Ok, got {:?}", res.err());
+            assert_eq!(
+                last_status(&events.lock().unwrap()),
+                Some(SubtaskStatus::Done)
+            );
+        }
+
+        // 2. JSON-RPC error response settles open subagent to Failed (not Done).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{launch_subagent}\n        send({{'jsonrpc':'2.0','id':msg['id'],'error':{{'code':-32000,'message':'boom'}}}})\n        continue"
+            );
+            let cfg = agy_cfg(tmp.path(), &body);
+            let mut req = request(&cfg, tmp.path());
+            req.harness = "antigravity";
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let res = run(req, &|_| true, &move |ev| sink.lock().unwrap().push(ev)).await;
+            assert!(matches!(res, Err(OneShotError::Harness { .. })));
+            assert_eq!(
+                last_status(&events.lock().unwrap()),
+                Some(SubtaskStatus::Failed)
+            );
+        }
+
+        // 3. External cancellation settles open subagent to Cancelled (not Done).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let body = format!("{launch_subagent}\n        time.sleep(5)");
+            let cfg = agy_cfg(tmp.path(), &body);
+            let mut req = request(&cfg, tmp.path());
+            req.harness = "antigravity";
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let notify_tx = notify.clone();
+            let res = run_cancellable(
+                req,
+                &|_| true,
+                &move |ev| {
+                    let is_running_sub = matches!(
+                        &ev,
+                        EventBody::SubtaskChanged { subtask }
+                            if subtask.status == SubtaskStatus::Running
+                    );
+                    sink.lock().unwrap().push(ev);
+                    if is_running_sub {
+                        notify_tx.notify_one();
+                    }
+                },
+                notify.notified(),
+            )
+            .await;
+            assert!(matches!(res, Err(OneShotError::Failed(ref s)) if s == "cancelled"));
+            assert_eq!(
+                last_status(&events.lock().unwrap()),
+                Some(SubtaskStatus::Cancelled)
+            );
+        }
+
+        // 4. Timeout settles open subagent to Failed (not Done).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let body = format!("{launch_subagent}\n        time.sleep(5)");
+            let cfg = agy_cfg(tmp.path(), &body);
+            let mut req = request(&cfg, tmp.path());
+            req.harness = "antigravity";
+            req.timeout = Duration::from_millis(600);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let res = run(req, &|_| true, &move |ev| sink.lock().unwrap().push(ev)).await;
+            assert!(matches!(res, Err(OneShotError::Timeout { .. })));
+            assert_eq!(
+                last_status(&events.lock().unwrap()),
+                Some(SubtaskStatus::Failed)
+            );
+        }
+
+        // 5. ToolRefused settles open subagent to Failed (not Done).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{launch_subagent}\n        send({{'jsonrpc':'2.0','id':'p1','method':'session/request_permission','params':{{'sessionId':'acp-session','toolCall':{{'toolCallId':'tc','name':'Read','kind':'read','status':'pending','rawInput':{{'file_path':'a.txt'}}}},'options':[{{'optionId':'no','kind':'reject_once'}}]}}}})\n        time.sleep(5)"
+            );
+            let cfg = agy_cfg(tmp.path(), &body);
+            let mut req = request(&cfg, tmp.path());
+            req.harness = "antigravity";
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let res = run(req, &|_| true, &move |ev| sink.lock().unwrap().push(ev)).await;
+            assert!(matches!(res, Err(OneShotError::ToolRefused)));
+            assert_eq!(
+                last_status(&events.lock().unwrap()),
+                Some(SubtaskStatus::Failed)
+            );
+        }
+
+        // 6. OutputLimit settles open subagent to Failed even when prompt returns end_turn.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{launch_subagent}\n        for _ in range(8):\n            chunk('x' * 512)"
+            );
+            let cfg = agy_cfg(tmp.path(), &body);
+            let mut req = request(&cfg, tmp.path());
+            req.harness = "antigravity";
+            req.max_output_bytes = 2048;
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let res = run(req, &|_| true, &move |ev| sink.lock().unwrap().push(ev)).await;
+            assert!(matches!(res, Err(OneShotError::OutputLimit)));
+            assert_eq!(
+                last_status(&events.lock().unwrap()),
+                Some(SubtaskStatus::Failed)
+            );
         }
     }
 }
