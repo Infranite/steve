@@ -2177,7 +2177,14 @@ mod tests {
         store
             .write(|tx| {
                 let policy = steve_store::approval::policy(tx, steve_store::WS)?;
-                steve_store::approval::set(tx, steve_store::WS, owner_id, policy.revision, mode)
+                steve_store::approval::set(
+                    tx,
+                    steve_store::WS,
+                    owner_id,
+                    policy.revision,
+                    mode,
+                    policy.preauthorized,
+                )
             })
             .unwrap();
     }
