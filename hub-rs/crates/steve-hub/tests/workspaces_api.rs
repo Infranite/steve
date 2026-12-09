@@ -448,3 +448,149 @@ async fn unsubmitted_inventory_endpoint_requires_auth_and_returns_report_for_own
         .expect("non-admin request");
     assert_eq!(member_resp.status().as_u16(), 403);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_create_gates_build_artifact_paths_to_hub_admin_release_owner() {
+    let e = start(true).await;
+    let ws_owner_token = "tok_ws_owner_non_admin_r3";
+    let ws_owner_id = steve_store::testkit::hub::api::seed_member_session(
+        &e.store,
+        "sub_ws_owner_non_admin_r3",
+        "WsOwnerNonAdmin",
+        &[],
+        ws_owner_token,
+    )
+    .expect("seed non-hub-admin user");
+    let ws = e
+        .store
+        .workspaces()
+        .create(
+            &steve_store::NewWorkspace {
+                name: "NonAdminCreateWS".into(),
+                description: None,
+                item_prefix: Some("NA".into()),
+            },
+            &ws_owner_id,
+        )
+        .expect("create owned workspace");
+    let ws_owner_cookie = format!("steve_session={ws_owner_token}; steve_ws={}", ws.id);
+
+    // Non-hub-admin workspace owner cannot set non-empty `build_artifact_paths` on portable create.
+    let blocked = e
+        .http
+        .post(format!("{}/api/projects", e.base))
+        .header("cookie", &ws_owner_cookie)
+        .json(&serde_json::json!({
+            "name": "blocked-artifacts",
+            "remote_url": "https://github.com/example/r3-blocked.git",
+            "build_artifact_paths": ["dist"],
+        }))
+        .send()
+        .await
+        .expect("blocked portable create");
+    assert_eq!(blocked.status().as_u16(), 403);
+    assert!(
+        e.store
+            .projects()
+            .list(&ws.id, true)
+            .expect("list ws projects")
+            .is_empty(),
+        "rejected portable create must not persist a project"
+    );
+
+    // Same non-hub-admin workspace owner CAN create portable projects when omitted or empty.
+    for (name, payload) in [
+        (
+            "portable-omitted",
+            serde_json::json!({
+                "name": "portable-omitted",
+                "remote_url": "https://github.com/example/r3-omitted.git",
+            }),
+        ),
+        (
+            "portable-empty",
+            serde_json::json!({
+                "name": "portable-empty",
+                "remote_url": "https://github.com/example/r3-empty.git",
+                "build_artifact_paths": [],
+            }),
+        ),
+    ] {
+        let resp = e
+            .http
+            .post(format!("{}/api/projects", e.base))
+            .header("cookie", &ws_owner_cookie)
+            .json(&payload)
+            .send()
+            .await
+            .expect("allowed portable create");
+        let status = resp.status().as_u16();
+        let body: Value = resp.json().await.expect("json body");
+        assert_eq!(status, 200, "{name}: {body}");
+        assert_eq!(
+            body["build_artifact_paths"],
+            serde_json::json!([]),
+            "{body}"
+        );
+    }
+
+    // Hub admin who is a non-owner member of `ws` also gets 403 on `POST /api/projects/setup`
+    // before any filesystem directory setup happens.
+    let (s, me) = e.call("GET", "/api/me", None).await;
+    assert_eq!(s, 200, "{me}");
+    let admin_id = me["user"]["id"]
+        .as_str()
+        .expect("admin user id")
+        .to_string();
+    e.store
+        .write::<_, steve_store::StoreError>(|tx| {
+            steve_store::Members::new(tx).add(&ws.id, &admin_id, "member", 0)?;
+            Ok(())
+        })
+        .expect("add hub admin as workspace member");
+    let setup_parent = tempfile::tempdir().expect("setup parent");
+    let setup_preview = setup_parent.path().join("should-not-exist");
+    let setup_cookie = format!("{}; steve_ws={}", e.cookie, ws.id);
+    let setup_blocked = e
+        .http
+        .post(format!("{}/api/projects/setup", e.base))
+        .header("cookie", &setup_cookie)
+        .json(&serde_json::json!({
+            "mode": "empty",
+            "node": "hub",
+            "parent": setup_parent.path().display().to_string(),
+            "directory": "should-not-exist",
+            "preview": setup_preview.display().to_string(),
+            "name": "setup-blocked",
+            "build_artifact_paths": ["dist"],
+        }))
+        .send()
+        .await
+        .expect("blocked setup create");
+    let setup_status = setup_blocked.status().as_u16();
+    let setup_body = setup_blocked.text().await.unwrap_or_default();
+    assert_eq!(setup_status, 403, "{setup_body}");
+    assert!(
+        !setup_preview.exists(),
+        "rejected setup must fail before creating target directory"
+    );
+
+    // Hub admin + workspace owner (`default` workspace) CAN create with non-empty `build_artifact_paths`.
+    let (s, created) = e
+        .call(
+            "POST",
+            "/api/projects",
+            Some(serde_json::json!({
+                "name": "admin-artifacts",
+                "remote_url": "https://github.com/example/r3-admin.git",
+                "build_artifact_paths": ["dist-cache"],
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{created}");
+    assert_eq!(
+        created["build_artifact_paths"],
+        serde_json::json!(["dist-cache"]),
+        "{created}"
+    );
+}

@@ -414,6 +414,32 @@ impl Registration {
     }
 
     pub(super) async fn validate(&self, st: &AppState, c: &Ctx) -> Result<(), ApiError> {
+        if !self.build_artifact_paths.is_empty() {
+            if steve_store::base::Viewer::bare(&c.ws, &c.me).is_service() || !super::is_hub_admin(c)
+            {
+                return Err(ApiError::Json(
+                    403,
+                    steve_i18n::t!("hub.project.release_owner_only"),
+                ));
+            }
+            let ws = c.ws.clone();
+            let me = c.me.clone();
+            let allowed = st
+                .read(move |r| {
+                    let out: Result<bool, steve_store::StoreError> = r.0.read(|tx| {
+                        Ok(steve_store::approval::release_owner(tx, &ws, &me)?
+                            && super::is_hub_admin_in_db(tx, &me)?)
+                    });
+                    out.map_err(ApiError::from)
+                })
+                .await?;
+            if !allowed {
+                return Err(ApiError::Json(
+                    403,
+                    steve_i18n::t!("hub.project.release_owner_only"),
+                ));
+            }
+        }
         if let Some(bot) = self.default_bot.clone().filter(|b| !b.is_empty()) {
             let ws = c.ws.clone();
             st.read(move |r| Ok(own_bot(r, &bot, &ws)?)).await?;
@@ -469,6 +495,18 @@ impl Registration {
                     Some(nid) => {
                         check_remote_project_node_auth(tx, &c.ws, &c.me, nid)?;
                     }
+                }
+                if !build_artifact_paths.is_empty()
+                    && (steve_store::base::Viewer::bare(&c.ws, &c.me).is_service()
+                        || !super::is_hub_admin(&c)
+                        || !steve_store::approval::release_owner(tx, &c.ws, &c.me)?
+                        || !super::is_hub_admin_in_db(tx, &c.me)?)
+                {
+                    return Err(ApiError::Json(
+                        403,
+                        steve_i18n::t!("hub.project.release_owner_only"),
+                    )
+                    .into());
                 }
                 if let Some(bot) = default_bot.as_deref().filter(|b| !b.is_empty())
                     && !steve_store::BotRows(tx).serves(&c.ws, bot)?

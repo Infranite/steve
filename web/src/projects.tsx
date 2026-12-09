@@ -942,6 +942,7 @@ export function NewProjectDialog() {
       setSeenGit(r.git)
     } catch (e) { toast((e as Error).message) } finally { setDrafting(false) }
   }
+  const canEditArtifactPaths = st.owner && wsOwner
   const showNoDirAdminHint = wsOwner && !st.owner && !firstSelectableRemote
   const ready = !!n.trim() && !urlHasCreds && (
     portable
@@ -952,7 +953,7 @@ export function NewProjectDialog() {
     if (locked.current || !ready) return
     locked.current = true
     setSubmitting(true); setProgress(null); setError("")
-    const buildArtifactPaths = artifacts.length ? artifacts : undefined
+    const buildArtifactPaths = canEditArtifactPaths && artifacts.length ? artifacts : undefined
     try {
       let id: string | undefined
       if (portable) {
@@ -1110,26 +1111,28 @@ export function NewProjectDialog() {
           <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("pages:projects.defaultBot")}</FieldLabel>
             <Select align="end" value={bot} onChange={setBot} options={[{ v: "none", l: t("pages:projects.bySteve") }, ...Object.keys(st.bots).filter((k) => st.bots[k].on).map((k) => ({ v: k, l: <BotName k={k} /> }))]} /></Field>
           {git && <Field orientation="horizontal" className="justify-between"><div><FieldLabel>{t("pages:projects.worktree")}</FieldLabel>{existing && <FieldDescription className="type-footnote">{t("pages:projects.gitDetected")}</FieldDescription>}</div><Switch checked={wt} onCheckedChange={setWt} /></Field>}
-          <Field className="gap-1.5">
-            <TagInput
-              value={artifacts}
-              onChange={setArtifacts}
-              max={MAX_PROJECT_ARTIFACT_PATHS}
-              label={t("pages:projects.artifactPaths")}
-              hint={t("pages:projects.artifactPathsSub")}
-              placeholder={t("pages:projects.artifactPathsPh")}
-              optional
-              normalize={(tag) => tag.trim().replace(/\/+$/, "")}
-              validate={(tag) => validateBuildArtifactPath(tag, t)}
-              labels={{
-                optional: t("pages:projects.artifactPathsOptional"),
-                more: t("pages:projects.artifactPathsMore"),
-                remove: (tag) => t("pages:projects.artifactPathsRemove", { path: tag }),
-                max: (n) => t("pages:projects.artifactPathsMax", { count: n }),
-                added: (tags) => t("pages:projects.artifactPathsAdded", { paths: tags.join(", ") }),
-              }}
-            />
-          </Field>
+          {canEditArtifactPaths && (
+            <Field className="gap-1.5">
+              <TagInput
+                value={artifacts}
+                onChange={setArtifacts}
+                max={MAX_PROJECT_ARTIFACT_PATHS}
+                label={t("pages:projects.artifactPaths")}
+                hint={t("pages:projects.artifactPathsSub")}
+                placeholder={t("pages:projects.artifactPathsPh")}
+                optional
+                normalize={(tag) => tag.trim().replace(/\/+$/, "")}
+                validate={(tag) => validateBuildArtifactPath(tag, t)}
+                labels={{
+                  optional: t("pages:projects.artifactPathsOptional"),
+                  more: t("pages:projects.artifactPathsMore"),
+                  remove: (tag) => t("pages:projects.artifactPathsRemove", { path: tag }),
+                  max: (n) => t("pages:projects.artifactPathsMax", { count: n }),
+                  added: (tags) => t("pages:projects.artifactPathsAdded", { paths: tags.join(", ") }),
+                }}
+              />
+            </Field>
+          )}
         </FieldGroup>
         {error && <p className="rounded-lg border border-border p-3 type-callout text-destructive" role="alert" data-project-setup-error>{error}</p>}
         {submitting && <div role="status" className="flex items-center gap-2 type-callout text-muted-foreground" data-project-progress>

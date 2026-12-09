@@ -303,8 +303,10 @@ fn resolve_extra_artifact_paths(
             };
             let git_rel_str = git_rel.to_string_lossy();
             // Fail-closed inside git repos: refuse to delete custom paths with tracked files
-            // or when read-only git inspection fails.
-            let tracked_empty = git_read(&git_root, &["ls-files", "--", &git_rel_str], ctx)
+            // or when read-only git inspection fails. Quote with `:(literal)` so directory names
+            // containing glob metacharacters (e.g. `foo[1]`) cannot bypass tracked-file checks.
+            let pathspec = format!(":(literal){git_rel_str}");
+            let tracked_empty = git_read(&git_root, &["ls-files", "--", &pathspec], ctx)
                 .is_ok_and(|o| o.trim().is_empty());
             if !tracked_empty {
                 tracing::warn!(
@@ -1089,6 +1091,18 @@ fn fstatat_nofollow(parent_fd: libc::c_int, name: &CStr) -> io::Result<libc::sta
     }
 }
 
+fn fstat_fd(fd: libc::c_int) -> io::Result<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is a live open descriptor and `st` is initialized by `fstat` on `0` return.
+    let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+    if rc != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: `fstat` returned `0` and populated `st`.
+        Ok(unsafe { st.assume_init() })
+    }
+}
+
 /// Walks `rel` under `root` one segment at a time with `O_NOFOLLOW | O_DIRECTORY`, returning the
 /// verified parent directory fd and final leaf name (confirmed to be a non-symlink directory).
 fn open_parent_dir_nofollow(root: &Path, rel: &Path) -> io::Result<(OwnedFd, CString)> {
@@ -1187,7 +1201,7 @@ fn remove_dir_nofollow_at(root_parent_fd: libc::c_int, leaf: &CStr) -> io::Resul
     }
 
     let first_fd = open_dir_nofollow(root_parent_fd, leaf)?;
-    let first_st = fstatat_nofollow(root_parent_fd, leaf)?;
+    let first_st = fstat_fd(first_fd.as_raw_fd())?;
     let first_children = read_dir_names_fd(first_fd.as_raw_fd())?;
     let mut stack = vec![Frame {
         dir_fd: first_fd,
@@ -4347,10 +4361,13 @@ mod tests {
         );
         assert!(scratch.join("ok_dist/bundle.js").exists());
 
-        // 2. Git repo: extra_paths with tracked files are refused; untracked extra_paths are allowed.
+        // 2. Git repo: extra_paths with tracked files (including glob metacharacter names)
+        //    are refused; untracked extra_paths are allowed.
         let repo = tmp.path().join("repo");
         fs::create_dir_all(repo.join("src")).unwrap();
         fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        fs::create_dir_all(repo.join("foo[1]")).unwrap();
+        fs::write(repo.join("foo[1]/tracked.rs"), "pub fn lit() {}\n").unwrap();
         run_git_checked(&repo, &["init", "-q", "-b", "main"]);
         run_git_checked(&repo, &["config", "user.email", "t@example.com"]);
         run_git_checked(&repo, &["config", "user.name", "t"]);
@@ -4360,7 +4377,12 @@ mod tests {
         fs::write(repo.join("untracked_out/a.bin"), vec![2u8; 8192]).unwrap();
         let git_found = reclaimable_dirs_in(
             &repo,
-            &["src".into(), ".GIT".into(), "untracked_out".into()],
+            &[
+                "src".into(),
+                "foo[1]".into(),
+                ".GIT".into(),
+                "untracked_out".into(),
+            ],
             ctx,
         );
         assert_eq!(
