@@ -814,7 +814,13 @@ CREATE TABLE conversation_scopes (
     CHECK ((surface = 'web' AND connection_id IS NULL) OR surface = 'channel'),
     CHECK (
         (generation = 0 AND suffix IS NULL)
-        OR (generation >= 1 AND suffix IS NOT NULL AND length(trim(suffix)) > 0)
+        OR (
+            generation >= 1
+            AND suffix IS NOT NULL
+            AND length(trim(suffix)) > 0
+            AND suffix LIKE CAST(generation AS TEXT) || '-%'
+            AND length(trim(substr(suffix, length(CAST(generation AS TEXT)) + 2))) > 0
+        )
     ),
     CHECK (merged_into_scope_hash IS NULL OR (state = 'merged' AND merged_into_scope_hash <> scope_hash)),
     CHECK (parent_scope_hash IS NULL OR parent_scope_hash <> scope_hash)
@@ -912,7 +918,15 @@ CREATE TABLE conversation_scope_tasks (
         (task_kind = 'item' AND item_id IS NOT NULL)
         OR (task_kind = 'research' AND item_id IS NULL AND workspace_key IS NULL)
     ),
-    CHECK (workspace_key IS NULL OR length(trim(workspace_key)) > 0)
+    CHECK (
+        workspace_key IS NULL
+        OR (
+            workspace_key LIKE '%:%'
+            AND trim(workspace_key) NOT LIKE ':%'
+            AND trim(workspace_key) NOT LIKE '%:'
+            AND length(trim(workspace_key)) > 0
+        )
+    )
 );
 
 CREATE INDEX conversation_scope_tasks_scope_status

@@ -531,6 +531,51 @@ impl sealed::Q for W<'_> {
 }
 impl Read for W<'_> {}
 
+#[cfg(test)]
+pub(crate) fn lock_row_exclusive_query(
+    table: &'static str,
+    scope: Option<(&'static str, &str)>,
+    key_col: &'static str,
+    key_val: &str,
+) -> sea_query::SelectStatement {
+    use sea_query::ExprTrait as _;
+    let mut q = sea_query::Query::select();
+    q.column(key_col).from(table);
+    if let Some((ws_col, ws_val)) = scope {
+        q.and_where(sea_query::Expr::col(ws_col).eq(ws_val));
+    }
+    q.and_where(sea_query::Expr::col(key_col).eq(key_val))
+        .lock_exclusive();
+    q
+}
+
+impl W<'_> {
+    /// Acquires a row-level exclusive lock (`SELECT <key_col> FROM <table> WHERE ... FOR UPDATE`)
+    /// on MVCC backends (`Dialect::Postgres`, where transactions run at `READ COMMITTED`).
+    /// SQLite write transactions already serialize globally under `BEGIN IMMEDIATE` and reject
+    /// `FOR UPDATE` syntax, so SQLite returns `Ok(())` without emitting an extra statement.
+    pub(crate) fn lock_row_exclusive(
+        &mut self,
+        table: &'static str,
+        scope: Option<(&'static str, &str)>,
+        key_col: &'static str,
+        key_val: &str,
+    ) -> Result<()> {
+        match sealed::Q::db(self).dialect() {
+            Dialect::Sqlite => {
+                let _ = (table, scope, key_col, key_val);
+                Ok(())
+            }
+            #[cfg(test)]
+            Dialect::Postgres => {
+                let q = lock_row_exclusive_query(table, scope, key_col, key_val);
+                let _: Option<String> = self.one(&q, |row| row.get(0))?;
+                Ok(())
+            }
+        }
+    }
+}
+
 pub mod node_jobs;
 pub mod node_write;
 pub mod state_batches;

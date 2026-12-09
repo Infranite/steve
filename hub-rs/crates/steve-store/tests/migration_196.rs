@@ -407,7 +407,7 @@ fn n2_5_polish_mutation_seq_unique_and_reclassified_turn_reentry() {
     let mh1 = mutation_hash(&sh, "m_1").expect("mh1");
     let mh2 = mutation_hash(&sh, "m_2").expect("mh2");
     store
-        .write(|w| conversation_scopes::record_mutation(w, &sh, &mh1, 101))
+        .write(|w| conversation_scopes::record_mutation(w, "default", &sh, &mh1, 101))
         .expect("record mh1");
 
     {
@@ -427,6 +427,7 @@ fn n2_5_polish_mutation_seq_unique_and_reclassified_turn_reentry() {
         .write(|w| {
             conversation_scopes::enqueue_turn(
                 w,
+                "default",
                 &NewScopeTurn {
                     scope_hash: &sh,
                     generation: 0,
@@ -445,6 +446,7 @@ fn n2_5_polish_mutation_seq_unique_and_reclassified_turn_reentry() {
     let active_dup = store.write(|w| {
         conversation_scopes::enqueue_turn(
             w,
+            "default",
             &NewScopeTurn {
                 scope_hash: &sh,
                 generation: 0,
@@ -459,14 +461,15 @@ fn n2_5_polish_mutation_seq_unique_and_reclassified_turn_reentry() {
         )
     });
     assert!(
-        matches!(active_dup, Err(StoreError::Rejected(_))),
-        "active turn must enforce unique (scope_hash, trigger_message_id)"
+        matches!(active_dup, Err(StoreError::Conflict(_))),
+        "active turn must return Conflict on duplicate (scope_hash, trigger_message_id), got {active_dup:?}"
     );
 
     store
         .write(|w| {
             conversation_scopes::update_turn_status(
                 w,
+                "default",
                 &first_turn.id,
                 TurnStatus::Reclassified,
                 None,
@@ -477,7 +480,12 @@ fn n2_5_polish_mutation_seq_unique_and_reclassified_turn_reentry() {
 
     assert!(
         store
-            .read(|r| conversation_scopes::get_active_turn_by_trigger(r, &sh, "msg_reclass_1"))
+            .read(|r| conversation_scopes::get_active_turn_by_trigger(
+                r,
+                "default",
+                &sh,
+                "msg_reclass_1"
+            ))
             .expect("read")
             .is_none()
     );
@@ -486,6 +494,7 @@ fn n2_5_polish_mutation_seq_unique_and_reclassified_turn_reentry() {
         .write(|w| {
             conversation_scopes::enqueue_turn(
                 w,
+                "default",
                 &NewScopeTurn {
                     scope_hash: &sh,
                     generation: 0,
@@ -550,13 +559,20 @@ fn fk_x_check_cascade_deletes_stay_clean() {
     let ws_key = format_workspace_key("node-fk", "/tmp/work").expect("ws key");
     let (turn, research_task, item_task) = store
         .write(|w| {
-            conversation_scopes::set_active_session(w, &src.scope_hash, Some("sess_1"), 102)?;
-            conversation_scopes::set_active_item(w, &src.scope_hash, Some("it_1"), 103)?;
+            conversation_scopes::set_active_session(
+                w,
+                "default",
+                &src.scope_hash,
+                Some("sess_1"),
+                102,
+            )?;
+            conversation_scopes::set_active_item(w, "default", &src.scope_hash, Some("it_1"), 103)?;
             let mh = mutation_hash(&src.scope_hash, "mk_fk")
                 .map_err(|e| StoreError::Rejected(e.to_string()))?;
-            conversation_scopes::record_mutation(w, &src.scope_hash, &mh, 104)?;
+            conversation_scopes::record_mutation(w, "default", &src.scope_hash, &mh, 104)?;
             let turn = conversation_scopes::enqueue_turn(
                 w,
+                "default",
                 &NewScopeTurn {
                     scope_hash: &src.scope_hash,
                     generation: 0,
@@ -571,6 +587,7 @@ fn fk_x_check_cascade_deletes_stay_clean() {
             )?;
             let research_task = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &src.scope_hash,
                     generation: 0,
@@ -588,6 +605,7 @@ fn fk_x_check_cascade_deletes_stay_clean() {
             )?;
             let item_task = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &src.scope_hash,
                     generation: 0,
@@ -605,6 +623,7 @@ fn fk_x_check_cascade_deletes_stay_clean() {
             )?;
             conversation_scopes::record_task_knowledge(
                 w,
+                "default",
                 &item_task.id,
                 &mk_knowledge(1, Level::Conclusion, "private", None),
                 108,
@@ -631,10 +650,11 @@ fn fk_x_check_cascade_deletes_stay_clean() {
 
     let after_item_del = store
         .read(|r| {
-            let s = conversation_scopes::get(r, &src.scope_hash)?.expect("src");
-            let t = conversation_scopes::get_turn(r, &turn.id)?.expect("turn");
-            let rt = conversation_scopes::get_task(r, &research_task.id)?.expect("research_task");
-            let it_gone = conversation_scopes::get_task(r, &item_task.id)?;
+            let s = conversation_scopes::get(r, "default", &src.scope_hash)?.expect("src");
+            let t = conversation_scopes::get_turn(r, "default", &turn.id)?.expect("turn");
+            let rt = conversation_scopes::get_task(r, "default", &research_task.id)?
+                .expect("research_task");
+            let it_gone = conversation_scopes::get_task(r, "default", &item_task.id)?;
             Ok::<_, StoreError>((s, t, rt, it_gone))
         })
         .expect("read post item delete");
@@ -647,14 +667,16 @@ fn fk_x_check_cascade_deletes_stay_clean() {
 
     // 4) Merge tgt -> src, then delete src -> merged_into_scope_hash becomes NULL and effective_state == Closed.
     store
-        .write(|w| conversation_scopes::merge_into(w, &tgt.scope_hash, &src.scope_hash, 200))
+        .write(|w| {
+            conversation_scopes::merge_into(w, "default", &tgt.scope_hash, &src.scope_hash, 200)
+        })
         .expect("merge tgt into src");
     store
-        .write(|w| conversation_scopes::delete(w, &src.scope_hash))
+        .write(|w| conversation_scopes::delete(w, "default", &src.scope_hash))
         .expect("delete src scope cascades children and sets merged_into NULL");
 
     let tgt_after = store
-        .read(|r| conversation_scopes::get(r, &tgt.scope_hash))
+        .read(|r| conversation_scopes::get(r, "default", &tgt.scope_hash))
         .expect("read tgt")
         .expect("tgt still present");
     assert_eq!(tgt_after.parent_scope_hash, None);
@@ -680,7 +702,7 @@ fn fk_x_check_cascade_deletes_stay_clean() {
 
     assert_eq!(
         store
-            .read(|r| conversation_scopes::get(r, &tgt.scope_hash))
+            .read(|r| conversation_scopes::get(r, "default", &tgt.scope_hash))
             .expect("read"),
         None
     );
@@ -777,7 +799,8 @@ fn mutation_fifo_trims_at_1024_and_reset_generation_is_atomic() {
     store
         .write(|w| {
             for (i, mh) in hashes.iter().enumerate() {
-                let out = conversation_scopes::record_mutation(w, &sh, mh, 1_000 + i as i64)?;
+                let out =
+                    conversation_scopes::record_mutation(w, "default", &sh, mh, 1_000 + i as i64)?;
                 assert_eq!(
                     out,
                     RecordMutationOutcome::Inserted {
@@ -792,9 +815,9 @@ fn mutation_fifo_trims_at_1024_and_reset_generation_is_atomic() {
     let (count, list, scope_after_trim) = store
         .read(|r| {
             Ok::<_, StoreError>((
-                conversation_scopes::count_mutations(r, &sh)?,
-                conversation_scopes::list_mutations(r, &sh)?,
-                conversation_scopes::get(r, &sh)?.expect("scope"),
+                conversation_scopes::count_mutations(r, "default", &sh)?,
+                conversation_scopes::list_mutations(r, "default", &sh)?,
+                conversation_scopes::get(r, "default", &sh)?.expect("scope"),
             ))
         })
         .expect("inspect ring");
@@ -807,12 +830,12 @@ fn mutation_fifo_trims_at_1024_and_reset_generation_is_atomic() {
 
     // Oldest 6 were evicted; newest 1024 remain -> replay of #1030 returns Duplicate cleanly.
     let replay_newest = store
-        .write(|w| conversation_scopes::record_mutation(w, &sh, &hashes[1029], 3000))
+        .write(|w| conversation_scopes::record_mutation(w, "default", &sh, &hashes[1029], 3000))
         .expect("replay check");
     assert_eq!(replay_newest, RecordMutationOutcome::Duplicate);
     assert_eq!(
         store
-            .read(|r| conversation_scopes::get(r, &sh))
+            .read(|r| conversation_scopes::get(r, "default", &sh))
             .unwrap()
             .unwrap()
             .mutation_seq,
@@ -822,9 +845,10 @@ fn mutation_fifo_trims_at_1024_and_reset_generation_is_atomic() {
     // Prepare active_session_id, knowledge_truncated=1, and a running background task before /new.
     let task = store
         .write(|w| {
-            conversation_scopes::set_active_session(w, &sh, Some("sess_1"), 3100)?;
+            conversation_scopes::set_active_session(w, "default", &sh, Some("sess_1"), 3100)?;
             let task = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &sh,
                     generation: 0,
@@ -843,6 +867,7 @@ fn mutation_fifo_trims_at_1024_and_reset_generation_is_atomic() {
             for k in 0..=MAX_KNOWLEDGE_RECORDS_PER_GENERATION {
                 conversation_scopes::record_foreground_knowledge(
                     w,
+                    "default",
                     &sh,
                     0,
                     &mk_knowledge(k, Level::Never, "private", None),
@@ -858,10 +883,11 @@ fn mutation_fifo_trims_at_1024_and_reset_generation_is_atomic() {
         .write(|w| {
             conversation_scopes::reset_generation(
                 w,
+                "default",
                 &ResetGeneration {
                     scope_hash: &sh,
                     mutation_hash: &m_new_1,
-                    suffix_tail: "uuid-gen-1",
+                    suffix_tail: "550e8400-e29b-41d4-a716-446655440001",
                     now_ms: 4000,
                 },
             )
@@ -876,7 +902,10 @@ fn mutation_fifo_trims_at_1024_and_reset_generation_is_atomic() {
             assert_eq!(previous_generation, 0);
             assert_eq!(previous_session_id.as_deref(), Some("sess_1"));
             assert_eq!(scope.generation, 1);
-            assert_eq!(scope.suffix.as_deref(), Some("1-uuid-gen-1"));
+            assert_eq!(
+                scope.suffix.as_deref(),
+                Some("1-550e8400-e29b-41d4-a716-446655440001")
+            );
             assert_eq!(scope.active_session_id, None);
             assert!(!scope.knowledge_truncated);
         }
@@ -888,10 +917,11 @@ fn mutation_fifo_trims_at_1024_and_reset_generation_is_atomic() {
         .write(|w| {
             conversation_scopes::reset_generation(
                 w,
+                "default",
                 &ResetGeneration {
                     scope_hash: &sh,
                     mutation_hash: &m_new_1,
-                    suffix_tail: "uuid-gen-1-dup",
+                    suffix_tail: "550e8400-e29b-41d4-a716-446655440002",
                     now_ms: 4001,
                 },
             )
@@ -908,10 +938,11 @@ fn mutation_fifo_trims_at_1024_and_reset_generation_is_atomic() {
         .write(|w| {
             conversation_scopes::reset_generation(
                 w,
+                "default",
                 &ResetGeneration {
                     scope_hash: &sh,
                     mutation_hash: &m_new_2,
-                    suffix_tail: "uuid-gen-2",
+                    suffix_tail: "550e8400-e29b-41d4-a716-446655440003",
                     now_ms: 4002,
                 },
             )
@@ -919,11 +950,11 @@ fn mutation_fifo_trims_at_1024_and_reset_generation_is_atomic() {
         .expect("second /new");
     assert!(matches!(
         r2,
-        ResetGenerationOutcome::Reset { scope, previous_generation: 1, .. } if scope.generation == 2 && scope.suffix.as_deref() == Some("2-uuid-gen-2")
+        ResetGenerationOutcome::Reset { scope, previous_generation: 1, .. } if scope.generation == 2 && scope.suffix.as_deref() == Some("2-550e8400-e29b-41d4-a716-446655440003")
     ));
 
     let running_after_resets = store
-        .read(|r| conversation_scopes::get_task(r, &task.id))
+        .read(|r| conversation_scopes::get_task(r, "default", &task.id))
         .unwrap()
         .unwrap();
     assert_eq!(running_after_resets.status, ScopeTaskStatus::Running);
@@ -963,11 +994,15 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
                 } else {
                     mk_knowledge(idx, Level::Reasoning, "team:t1", Some(idx as i64))
                 };
-                let out = conversation_scopes::record_foreground_knowledge(w, &sh, 0, &rec, 200)?;
+                let out = conversation_scopes::record_foreground_knowledge(
+                    w, "default", &sh, 0, &rec, 200,
+                )?;
                 assert!(matches!(out, RecordKnowledgeOutcome::Inserted { .. }));
             }
             // Same shared entry in gen=0 dedups cleanly even at count == 256!
-            let dup = conversation_scopes::record_foreground_knowledge(w, &sh, 0, &shared, 201)?;
+            let dup = conversation_scopes::record_foreground_knowledge(
+                w, "default", &sh, 0, &shared, 201,
+            )?;
             assert_eq!(
                 dup,
                 RecordKnowledgeOutcome::Duplicate {
@@ -975,7 +1010,7 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
                 }
             );
             assert!(
-                !conversation_scopes::get(w, &sh)?
+                !conversation_scopes::get(w, "default", &sh)?
                     .unwrap()
                     .knowledge_truncated,
                 "exact 256 entries must not flip knowledge_truncated"
@@ -984,6 +1019,7 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
             // Spawn task_exact_clean while gen=0 has 256 non-truncated records.
             let t_clean = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &sh,
                     generation: 0,
@@ -1001,13 +1037,20 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
             )?;
             // Inserting same `shared` entry into task must succeed (split partial unique index!).
             assert!(matches!(
-                conversation_scopes::record_task_knowledge(w, &t_clean.id, &shared, 206)?,
+                conversation_scopes::record_task_knowledge(
+                    w,
+                    "default",
+                    &t_clean.id,
+                    &shared,
+                    206
+                )?,
                 RecordKnowledgeOutcome::Inserted { .. }
             ));
 
             // Spawn a second task at gen=0 (`task_overflow`), then overflow gen=0 foreground on 257th record.
             let t_over = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &sh,
                     generation: 0,
@@ -1025,10 +1068,11 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
             )?;
             // Same `shared` allowed independently in t_over vs t_clean.
             assert!(matches!(
-                conversation_scopes::record_task_knowledge(w, &t_over.id, &shared, 208)?,
+                conversation_scopes::record_task_knowledge(w, "default", &t_over.id, &shared, 208)?,
                 RecordKnowledgeOutcome::Inserted { .. }
             ));
-            let dup_task = conversation_scopes::record_task_knowledge(w, &t_over.id, &shared, 209)?;
+            let dup_task =
+                conversation_scopes::record_task_knowledge(w, "default", &t_over.id, &shared, 209)?;
             assert_eq!(
                 dup_task,
                 RecordKnowledgeOutcome::Duplicate {
@@ -1039,6 +1083,7 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
             // Now overflow foreground gen=0 on 257th unique record!
             let overflow_res = conversation_scopes::record_foreground_knowledge(
                 w,
+                "default",
                 &sh,
                 0,
                 &mk_knowledge(7777, Level::Never, "private", None),
@@ -1046,7 +1091,7 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
             )?;
             assert_eq!(overflow_res, RecordKnowledgeOutcome::Truncated);
             assert!(
-                conversation_scopes::get(w, &sh)?
+                conversation_scopes::get(w, "default", &sh)?
                     .unwrap()
                     .knowledge_truncated
             );
@@ -1055,16 +1100,19 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
             let mh = mutation_hash(&sh, "cmd_new_k").unwrap();
             conversation_scopes::reset_generation(
                 w,
+                "default",
                 &ResetGeneration {
                     scope_hash: &sh,
                     mutation_hash: &mh,
-                    suffix_tail: "k-gen-1",
+                    suffix_tail: "550e8400-e29b-41d4-a716-446655440004",
                     now_ms: 300,
                 },
             )?;
             let gen1_only = mk_knowledge(8888, Level::Conclusion, "private", None);
             assert!(matches!(
-                conversation_scopes::record_foreground_knowledge(w, &sh, 1, &gen1_only, 301)?,
+                conversation_scopes::record_foreground_knowledge(
+                    w, "default", &sh, 1, &gen1_only, 301
+                )?,
                 RecordKnowledgeOutcome::Inserted { .. }
             ));
             Ok::<_, StoreError>((t_over, t_clean))
@@ -1075,7 +1123,9 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
     // tasks spawned in generation 0 MUST still union gen=0 foreground knowledge, keep truncated=true,
     // and NOT accidentally read gen=1 foreground knowledge!
     let bundle = store
-        .read(|r| conversation_scopes::list_effective_task_knowledge(r, &task_overflow.id))
+        .read(|r| {
+            conversation_scopes::list_effective_task_knowledge(r, "default", &task_overflow.id)
+        })
         .expect("effective bundle");
     assert_eq!(bundle.records.len(), MAX_KNOWLEDGE_RECORDS_PER_GENERATION);
     assert!(
@@ -1094,6 +1144,7 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
             for idx in 1..MAX_KNOWLEDGE_RECORDS_PER_GENERATION {
                 let res = conversation_scopes::record_task_knowledge(
                     w,
+                    "default",
                     &task_exact_clean.id,
                     &mk_knowledge(10_000 + idx, Level::Public, "workspace", None),
                     400 + idx as i64,
@@ -1102,6 +1153,7 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
             }
             let over = conversation_scopes::record_task_knowledge(
                 w,
+                "default",
                 &task_exact_clean.id,
                 &mk_knowledge(20_000, Level::Public, "workspace", None),
                 700,
@@ -1112,7 +1164,7 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
         .expect("task own cap");
     assert!(
         store
-            .read(|r| conversation_scopes::get_task(r, &task_exact_clean.id))
+            .read(|r| conversation_scopes::get_task(r, "default", &task_exact_clean.id))
             .unwrap()
             .unwrap()
             .knowledge_truncated
@@ -1139,9 +1191,12 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
                     now_ms: 800,
                 },
             )?;
-            conversation_scopes::record_foreground_knowledge(w, &sh_clean, 0, &fg0_rec, 801)?;
+            conversation_scopes::record_foreground_knowledge(
+                w, "default", &sh_clean, 0, &fg0_rec, 801,
+            )?;
             let task = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &sh_clean,
                     generation: 0,
@@ -1157,23 +1212,26 @@ fn knowledge_split_unique_indexes_cap_and_cross_generation_task_union() {
                     now_ms: 802,
                 },
             )?;
-            conversation_scopes::record_task_knowledge(w, &task.id, &t_own_rec, 803)?;
+            conversation_scopes::record_task_knowledge(w, "default", &task.id, &t_own_rec, 803)?;
             let mh = mutation_hash(&sh_clean, "cmd_new_clean").unwrap();
             conversation_scopes::reset_generation(
                 w,
+                "default",
                 &ResetGeneration {
                     scope_hash: &sh_clean,
                     mutation_hash: &mh,
-                    suffix_tail: "clean-1",
+                    suffix_tail: "550e8400-e29b-41d4-a716-446655440005",
                     now_ms: 804,
                 },
             )?;
-            conversation_scopes::record_foreground_knowledge(w, &sh_clean, 1, &fg1_rec, 805)?;
+            conversation_scopes::record_foreground_knowledge(
+                w, "default", &sh_clean, 1, &fg1_rec, 805,
+            )?;
             Ok::<_, StoreError>(task)
         })
         .expect("seed clean cross-gen scenario");
     let clean_bundle = store
-        .read(|r| conversation_scopes::list_effective_task_knowledge(r, &clean_task.id))
+        .read(|r| conversation_scopes::list_effective_task_knowledge(r, "default", &clean_task.id))
         .expect("read clean cross-gen bundle");
     assert!(!clean_bundle.truncated);
     assert_eq!(clean_bundle.records.len(), 2);
@@ -1278,6 +1336,7 @@ fn web_dual_topic_isolation_with_null_connection_id_and_merge_hops() {
             )?;
             conversation_scopes::enqueue_turn(
                 w,
+                "default",
                 &NewScopeTurn {
                     scope_hash: &sa.scope.scope_hash,
                     generation: 0,
@@ -1292,6 +1351,7 @@ fn web_dual_topic_isolation_with_null_connection_id_and_merge_hops() {
             )?;
             conversation_scopes::enqueue_turn(
                 w,
+                "default",
                 &NewScopeTurn {
                     scope_hash: &sb.scope.scope_hash,
                     generation: 0,
@@ -1314,7 +1374,9 @@ fn web_dual_topic_isolation_with_null_connection_id_and_merge_hops() {
     assert_eq!(su.scope_kind, ScopeKind::Container);
 
     let turns_for_shared = store
-        .read(|r| conversation_scopes::list_turns_by_trigger_message(r, "web_msg_shared"))
+        .read(|r| {
+            conversation_scopes::list_turns_by_trigger_message(r, "default", "web_msg_shared", 50)
+        })
         .unwrap();
     assert_eq!(turns_for_shared.len(), 2);
 
@@ -1338,16 +1400,46 @@ fn web_dual_topic_isolation_with_null_connection_id_and_merge_hops() {
                 )?;
                 chain_hashes.push(opened.scope.scope_hash);
             }
-            for i in 0..=MAX_SCOPE_MERGE_HOPS {
-                conversation_scopes::merge_into(w, &chain_hashes[i], &chain_hashes[i + 1], 210)?;
+            for i in 0..MAX_SCOPE_MERGE_HOPS {
+                conversation_scopes::merge_into(
+                    w,
+                    "default",
+                    &chain_hashes[i],
+                    &chain_hashes[i + 1],
+                    210,
+                )?;
             }
+            // Extending the tail to a 9th hop via the repository helper is rejected (P0-1).
+            let err = conversation_scopes::merge_into(
+                w,
+                "default",
+                &chain_hashes[MAX_SCOPE_MERGE_HOPS],
+                &chain_hashes[MAX_SCOPE_MERGE_HOPS + 1],
+                210,
+            )
+            .expect_err("tail-ward 9th merge hop must be rejected");
+            assert!(matches!(err, StoreError::Rejected(_)), "got {err:?}");
             Ok::<_, StoreError>(())
         })
         .expect("build merge chain");
 
+    // Seed the 9th hop directly in SQL (mirroring the synthetic cycle check below) to exercise
+    // `resolve_merge_target`'s defensive `hop_limit_reached` guard.
+    {
+        let conn = open_fk_conn(&path);
+        conn.execute(
+            "UPDATE conversation_scopes SET state = 'merged', merged_into_scope_hash = ?1 WHERE scope_hash = ?2",
+            params![
+                chain_hashes[MAX_SCOPE_MERGE_HOPS + 1],
+                chain_hashes[MAX_SCOPE_MERGE_HOPS]
+            ],
+        )
+        .expect("seed 9th merge hop");
+    }
+
     // Starting at index 1 reaches index 9 in 8 hops.
     let resolved_ok = store
-        .read(|r| conversation_scopes::resolve_merge_target(r, &chain_hashes[1]))
+        .read(|r| conversation_scopes::resolve_merge_target(r, "default", &chain_hashes[1]))
         .unwrap();
     assert_eq!(resolved_ok.hops, MAX_SCOPE_MERGE_HOPS);
     assert!(!resolved_ok.hop_limit_reached);
@@ -1358,14 +1450,16 @@ fn web_dual_topic_isolation_with_null_connection_id_and_merge_hops() {
 
     // Starting at index 0 requires 9 hops -> stopped at MAX_SCOPE_MERGE_HOPS.
     let resolved_limit = store
-        .read(|r| conversation_scopes::resolve_merge_target(r, &chain_hashes[0]))
+        .read(|r| conversation_scopes::resolve_merge_target(r, "default", &chain_hashes[0]))
         .unwrap();
     assert!(resolved_limit.hop_limit_reached);
     assert_eq!(resolved_limit.terminal, None);
 
     // 2-node cycle A <-> B detected cleanly.
     store
-        .write(|w| conversation_scopes::merge_into(w, &sa.scope_hash, &sb.scope_hash, 300))
+        .write(|w| {
+            conversation_scopes::merge_into(w, "default", &sa.scope_hash, &sb.scope_hash, 300)
+        })
         .unwrap();
     {
         let conn = open_fk_conn(&path);
@@ -1376,7 +1470,7 @@ fn web_dual_topic_isolation_with_null_connection_id_and_merge_hops() {
         .expect("create 2-node merge cycle");
     }
     let cyc = store
-        .read(|r| conversation_scopes::resolve_merge_target(r, &sa.scope_hash))
+        .read(|r| conversation_scopes::resolve_merge_target(r, "default", &sa.scope_hash))
         .unwrap();
     assert!(cyc.cycle_detected);
     assert_eq!(cyc.terminal, None);
@@ -1605,8 +1699,14 @@ fn explain_query_plan_all_new_queries_use_indexes() {
                     now_ms: 1000,
                 },
             )?;
-            conversation_scopes::set_active_session(w, &target_hash, Some("sess_1"), 1001)?;
-            conversation_scopes::set_active_item(w, &target_hash, Some("it_1"), 1002)?;
+            conversation_scopes::set_active_session(
+                w,
+                "default",
+                &target_hash,
+                Some("sess_1"),
+                1001,
+            )?;
+            conversation_scopes::set_active_item(w, "default", &target_hash, Some("it_1"), 1002)?;
 
             let mut merged_noise_hash = String::new();
             let mut open_noise_hash = String::new();
@@ -1628,12 +1728,24 @@ fn explain_query_plan_all_new_queries_use_indexes() {
                 .scope
                 .scope_hash;
                 if i < 5 {
-                    conversation_scopes::merge_into(w, &nh, &merge_hash, 600 + i as i64)?;
+                    conversation_scopes::merge_into(
+                        w,
+                        "default",
+                        &nh,
+                        &merge_hash,
+                        600 + i as i64,
+                    )?;
                     if i == 0 {
                         merged_noise_hash = nh;
                     }
                 } else if i < 20 {
-                    conversation_scopes::set_state(w, &nh, ScopeState::Closed, 600 + i as i64)?;
+                    conversation_scopes::set_state(
+                        w,
+                        "default",
+                        &nh,
+                        ScopeState::Closed,
+                        600 + i as i64,
+                    )?;
                 } else if i == 20 {
                     open_noise_hash = nh;
                 }
@@ -1641,14 +1753,27 @@ fn explain_query_plan_all_new_queries_use_indexes() {
 
             for i in 0..MAX_SCOPE_MUTATION_HASHES {
                 let mh = mutation_hash(&trim_hash, &format!("mh_trim_{i}")).unwrap();
-                conversation_scopes::record_mutation(w, &trim_hash, &mh, 700 + i as i64)?;
+                conversation_scopes::record_mutation(
+                    w,
+                    "default",
+                    &trim_hash,
+                    &mh,
+                    700 + i as i64,
+                )?;
             }
 
             for i in 0..45usize {
                 let mh = mutation_hash(&target_hash, &format!("mh_noise_{i}")).unwrap();
-                conversation_scopes::record_mutation(w, &target_hash, &mh, 700 + i as i64)?;
+                conversation_scopes::record_mutation(
+                    w,
+                    "default",
+                    &target_hash,
+                    &mh,
+                    700 + i as i64,
+                )?;
                 conversation_scopes::record_foreground_knowledge(
                     w,
+                    "default",
                     &target_hash,
                     0,
                     &mk_knowledge(i, Level::Conclusion, "private", Some(i as i64)),
@@ -1660,6 +1785,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
             for i in 0..500usize {
                 let turn = conversation_scopes::enqueue_turn(
                     w,
+                    "default",
                     &NewScopeTurn {
                         scope_hash: &target_hash,
                         generation: 0,
@@ -1677,6 +1803,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
                 } else if (3..=5).contains(&i) {
                     conversation_scopes::update_turn_status(
                         w,
+                        "default",
                         &turn.id,
                         TurnStatus::Running,
                         None,
@@ -1685,6 +1812,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
                 } else if i > 5 {
                     conversation_scopes::update_turn_status(
                         w,
+                        "default",
                         &turn.id,
                         TurnStatus::Delivered,
                         None,
@@ -1697,6 +1825,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
             for i in 0..60usize {
                 let nt = conversation_scopes::create_task(
                     w,
+                    "default",
                     &NewScopeTask {
                         scope_hash: &target_hash,
                         generation: 0,
@@ -1717,6 +1846,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
                 } else if i >= 3 {
                     conversation_scopes::update_task_status(
                         w,
+                        "default",
                         &nt.id,
                         ScopeTaskStatus::Completed,
                         Some(970 + i as i64),
@@ -1727,6 +1857,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
 
             let t1 = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &target_hash,
                     generation: 0,
@@ -1744,6 +1875,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
             )?;
             conversation_scopes::record_task_knowledge(
                 w,
+                "default",
                 &t1.id,
                 &mk_knowledge(999, Level::Never, "private", None),
                 1101,
@@ -1751,6 +1883,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
 
             conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &overflow_hash,
                     generation: 0,
@@ -1768,6 +1901,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
             )?;
             let overflow_task = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &overflow_hash,
                     generation: 0,
@@ -1786,6 +1920,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
             for k in 0..MAX_KNOWLEDGE_RECORDS_PER_GENERATION {
                 conversation_scopes::record_foreground_knowledge(
                     w,
+                    "default",
                     &overflow_hash,
                     0,
                     &mk_knowledge(10_000 + k, Level::Never, "private", None),
@@ -1793,6 +1928,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
                 )?;
                 conversation_scopes::record_task_knowledge(
                     w,
+                    "default",
                     &overflow_task.id,
                     &mk_knowledge(20_000 + k, Level::Never, "private", None),
                     1500 + k as i64,
@@ -1889,19 +2025,21 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     };
 
     let mh_existing = mutation_hash(&target_hash, "mh_noise_0").unwrap();
-    let (_, plans) =
-        explain_read(&path, |r| conversation_scopes::get(r, &target_hash)).expect("scopes.get");
+    let (_, plans) = explain_read(&path, |r| {
+        conversation_scopes::get(r, "default", &target_hash)
+    })
+    .expect("scopes.get");
     record_plans("scopes.get", plans);
     let (_, plans) = explain_read(&path, |r| conversation_scopes::get_by_ref(r, &target_ref))
         .expect("scopes.get_by_ref");
     record_plans("scopes.get_by_ref", plans);
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::get_by_active_session(r, "sess_1")
+        conversation_scopes::get_by_active_session(r, "default", "sess_1")
     })
     .expect("scopes.get_by_active_session");
     record_plans("scopes.get_by_active_session", plans);
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::get_by_active_item(r, "it_1")
+        conversation_scopes::get_by_active_item(r, "default", "it_1")
     })
     .expect("scopes.get_by_active_item");
     record_plans("scopes.get_by_active_item", plans);
@@ -1911,38 +2049,40 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     .expect("scopes.list_idle_open");
     record_plans("scopes.list_idle_open", plans);
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::list_merged_into(r, &merge_hash)
+        conversation_scopes::list_merged_into(r, "default", &merge_hash, 50)
     })
     .expect("scopes.list_merged_into");
     record_plans("scopes.list_merged_into", plans);
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::resolve_merge_target(r, &merged_noise_hash)
+        conversation_scopes::resolve_merge_target(r, "default", &merged_noise_hash)
     })
     .expect("scopes.resolve_merge_target");
     record_plans("scopes.resolve_merge_target", plans);
 
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::has_mutation(r, &target_hash, &mh_existing)
+        conversation_scopes::has_mutation(r, "default", &target_hash, &mh_existing)
     })
     .expect("mutations.has_mutation");
     record_plans("mutations.has_mutation", plans);
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::list_mutations(r, &target_hash)
+        conversation_scopes::list_mutations(r, "default", &target_hash)
     })
     .expect("mutations.list_mutations");
     record_plans("mutations.list_mutations", plans);
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::count_mutations(r, &target_hash)
+        conversation_scopes::count_mutations(r, "default", &target_hash)
     })
     .expect("mutations.count_mutations");
     record_plans("mutations.count_mutations", plans);
 
-    let (_, plans) = explain_read(&path, |r| conversation_scopes::get_turn(r, &queued_turn_id))
-        .expect("turns.get_turn");
+    let (_, plans) = explain_read(&path, |r| {
+        conversation_scopes::get_turn(r, "default", &queued_turn_id)
+    })
+    .expect("turns.get_turn");
     record_plans("turns.get_turn", plans);
 
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::get_active_turn_by_trigger(r, &target_hash, "trig_noise_0")
+        conversation_scopes::get_active_turn_by_trigger(r, "default", &target_hash, "trig_noise_0")
     })
     .expect("turns.get_active_turn_by_trigger");
     if let Some(p) = plans.first() {
@@ -1955,7 +2095,14 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     record_plans("turns.get_active_turn_by_trigger", plans);
 
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::list_turns_by_scope_status(r, &target_hash, TurnStatus::Queued)
+        conversation_scopes::list_turns_by_scope_status(
+            r,
+            "default",
+            &target_hash,
+            TurnStatus::Queued,
+            None,
+            50,
+        )
     })
     .expect("turns.list_turns_by_scope_status");
     record_plans("turns.list_turns_by_scope_status", plans);
@@ -1972,25 +2119,29 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     record_plans("turns.list_pending_turns", plans);
 
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::list_turns_by_trigger_message(r, "trig_noise_0")
+        conversation_scopes::list_turns_by_trigger_message(r, "default", "trig_noise_0", 50)
     })
     .expect("turns.list_turns_by_trigger_message");
     record_plans("turns.list_turns_by_trigger_message", plans);
 
-    let (_, plans) =
-        explain_read(&path, |r| conversation_scopes::get_task(r, &t1_id)).expect("tasks.get_task");
+    let (_, plans) = explain_read(&path, |r| {
+        conversation_scopes::get_task(r, "default", &t1_id)
+    })
+    .expect("tasks.get_task");
     record_plans("tasks.get_task", plans);
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::get_task_by_ref(r, &target_hash, "explaintask1")
+        conversation_scopes::get_task_by_ref(r, "default", &target_hash, "explaintask1")
     })
     .expect("tasks.get_task_by_ref");
     record_plans("tasks.get_task_by_ref", plans);
-    let (_, plans) = explain_read(&path, |r| conversation_scopes::get_task_by_item(r, "it_1"))
-        .expect("tasks.get_task_by_item");
+    let (_, plans) = explain_read(&path, |r| {
+        conversation_scopes::get_task_by_item(r, "default", "it_1")
+    })
+    .expect("tasks.get_task_by_item");
     record_plans("tasks.get_task_by_item", plans);
 
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::get_running_task_by_workspace_key(r, "node-e:/srv/e")
+        conversation_scopes::get_running_task_by_workspace_key(r, "default", "node-e:/srv/e")
     })
     .expect("tasks.get_running_by_workspace_key");
     if let Some(p) = plans.first() {
@@ -2003,12 +2154,18 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     record_plans("tasks.get_running_by_workspace_key", plans);
 
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::list_tasks_by_scope_status(r, &target_hash, ScopeTaskStatus::Running)
+        conversation_scopes::list_tasks_by_scope_status(
+            r,
+            "default",
+            &target_hash,
+            ScopeTaskStatus::Running,
+            50,
+        )
     })
     .expect("tasks.list_tasks_by_scope_status");
     record_plans("tasks.list_tasks_by_scope_status", plans);
 
-    let (_, plans) = explain_read(&path, |r| conversation_scopes::list_running_tasks(r))
+    let (_, plans) = explain_read(&path, |r| conversation_scopes::list_running_tasks(r, 50))
         .expect("tasks.list_running_tasks");
     if let Some(p) = plans.first() {
         partial_index_sqls.push((
@@ -2020,17 +2177,17 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     record_plans("tasks.list_running_tasks", plans);
 
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::list_foreground_knowledge(r, &target_hash, 0)
+        conversation_scopes::list_foreground_knowledge(r, "default", &target_hash, 0)
     })
     .expect("knowledge.list_foreground");
     record_plans("knowledge.list_foreground", plans);
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::list_task_knowledge(r, &t1_id)
+        conversation_scopes::list_task_knowledge(r, "default", &t1_id)
     })
     .expect("knowledge.list_task");
     record_plans("knowledge.list_task", plans);
     let (_, plans) = explain_read(&path, |r| {
-        conversation_scopes::list_effective_task_knowledge(r, &t1_id)
+        conversation_scopes::list_effective_task_knowledge(r, "default", &t1_id)
     })
     .expect("knowledge.list_effective_task");
     record_plans("knowledge.list_effective_task", plans);
@@ -2063,44 +2220,44 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     record_plans("scopes.open_or_get_existing", plans);
 
     let (_, plans) = explain_write_rollback(&store, |w| {
-        conversation_scopes::touch_activity(w, &target_hash, 2001)
+        conversation_scopes::touch_activity(w, "default", &target_hash, 2001)
     })
     .expect("scopes.touch_activity");
     record_plans("scopes.touch_activity", plans);
 
     let (_, plans) = explain_write_rollback(&store, |w| {
-        conversation_scopes::set_active_session(w, &target_hash, Some("sess_2"), 2002)
+        conversation_scopes::set_active_session(w, "default", &target_hash, Some("sess_2"), 2002)
     })
     .expect("scopes.set_active_session");
     record_plans("scopes.set_active_session", plans);
 
     let (_, plans) = explain_write_rollback(&store, |w| {
-        conversation_scopes::set_active_item(w, &target_hash, Some("it_2"), 2003)
+        conversation_scopes::set_active_item(w, "default", &target_hash, Some("it_2"), 2003)
     })
     .expect("scopes.set_active_item");
     record_plans("scopes.set_active_item", plans);
 
     let (_, plans) = explain_write_rollback(&store, |w| {
-        conversation_scopes::set_tool_scope(w, &target_hash, None, 2004)
+        conversation_scopes::set_tool_scope(w, "default", &target_hash, None, 2004)
     })
     .expect("scopes.set_tool_scope");
     record_plans("scopes.set_tool_scope", plans);
 
     let (_, plans) = explain_write_rollback(&store, |w| {
-        conversation_scopes::set_state(w, &target_hash, ScopeState::Closed, 2005)
+        conversation_scopes::set_state(w, "default", &target_hash, ScopeState::Closed, 2005)
     })
     .expect("scopes.set_state");
     record_plans("scopes.set_state", plans);
 
     let (_, plans) = explain_write_rollback(&store, |w| {
-        conversation_scopes::merge_into(w, &open_noise_hash, &merge_hash, 2006)
+        conversation_scopes::merge_into(w, "default", &open_noise_hash, &merge_hash, 2006)
     })
     .expect("scopes.merge_into");
     record_plans("scopes.merge_into", plans);
 
     let mh_trim_new = mutation_hash(&trim_hash, "mh_trim_new").unwrap();
     let (_, plans) = explain_write_rollback(&store, |w| {
-        conversation_scopes::record_mutation(w, &trim_hash, &mh_trim_new, 2007)
+        conversation_scopes::record_mutation(w, "default", &trim_hash, &mh_trim_new, 2007)
     })
     .expect("mutations.record_mutation_trim");
     record_plans("mutations.record_mutation_trim", plans);
@@ -2109,10 +2266,11 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     let (_, plans) = explain_write_rollback(&store, |w| {
         conversation_scopes::reset_generation(
             w,
+            "default",
             &ResetGeneration {
                 scope_hash: &target_hash,
                 mutation_hash: &mh_reset,
-                suffix_tail: "explain-gen1",
+                suffix_tail: "550e8400-e29b-41d4-a716-446655440006",
                 now_ms: 2008,
             },
         )
@@ -2123,6 +2281,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     let (_, plans) = explain_write_rollback(&store, |w| {
         conversation_scopes::enqueue_turn(
             w,
+            "default",
             &NewScopeTurn {
                 scope_hash: &target_hash,
                 generation: 0,
@@ -2140,19 +2299,33 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     record_plans("turns.enqueue_turn_auto_seq", plans);
 
     let (_, plans) = explain_write_rollback(&store, |w| {
-        conversation_scopes::update_turn_status(w, &queued_turn_id, TurnStatus::Running, None, None)
+        conversation_scopes::update_turn_status(
+            w,
+            "default",
+            &queued_turn_id,
+            TurnStatus::Running,
+            None,
+            None,
+        )
     })
     .expect("turns.update_turn_status");
     record_plans("turns.update_turn_status", plans);
 
     let (_, plans) = explain_write_rollback(&store, |w| {
-        conversation_scopes::record_turn_send(w, &queued_turn_id, true, false, Some(2010))
+        conversation_scopes::record_turn_send(
+            w,
+            "default",
+            &queued_turn_id,
+            true,
+            false,
+            Some(2010),
+        )
     })
     .expect("turns.record_turn_send");
     record_plans("turns.record_turn_send", plans);
 
     let (_, plans) = explain_write_rollback(&store, |w| {
-        conversation_scopes::set_turn_reaction(w, &queued_turn_id, Some("👀"))
+        conversation_scopes::set_turn_reaction(w, "default", &queued_turn_id, Some("👀"))
     })
     .expect("turns.set_turn_reaction");
     record_plans("turns.set_turn_reaction", plans);
@@ -2160,6 +2333,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     let (_, plans) = explain_write_rollback(&store, |w| {
         conversation_scopes::update_task_status(
             w,
+            "default",
             &running_task_id,
             ScopeTaskStatus::Completed,
             Some(2011),
@@ -2170,7 +2344,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     record_plans("tasks.update_task_status", plans);
 
     let (_, plans) = explain_write_rollback(&store, |w| {
-        conversation_scopes::increment_task_milestone(w, &running_task_id, 2012)
+        conversation_scopes::increment_task_milestone(w, "default", &running_task_id, 2012)
     })
     .expect("tasks.increment_task_milestone");
     record_plans("tasks.increment_task_milestone", plans);
@@ -2178,6 +2352,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     let (_, plans) = explain_write_rollback(&store, |w| {
         conversation_scopes::record_foreground_knowledge(
             w,
+            "default",
             &target_hash,
             0,
             &mk_knowledge(30_000, Level::Conclusion, "private", None),
@@ -2190,6 +2365,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     let (_, plans) = explain_write_rollback(&store, |w| {
         conversation_scopes::record_foreground_knowledge(
             w,
+            "default",
             &overflow_hash,
             0,
             &mk_knowledge(30_001, Level::Never, "private", None),
@@ -2202,6 +2378,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     let (_, plans) = explain_write_rollback(&store, |w| {
         conversation_scopes::record_task_knowledge(
             w,
+            "default",
             &t1_id,
             &mk_knowledge(30_002, Level::Never, "private", None),
             2015,
@@ -2213,6 +2390,7 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     let (_, plans) = explain_write_rollback(&store, |w| {
         conversation_scopes::record_task_knowledge(
             w,
+            "default",
             &overflow_task_id,
             &mk_knowledge(30_003, Level::Never, "private", None),
             2016,
@@ -2221,9 +2399,10 @@ fn explain_query_plan_all_new_queries_use_indexes() {
     .expect("knowledge.record_task_overflow");
     record_plans("knowledge.record_task_overflow", plans);
 
-    let (_, plans) =
-        explain_write_rollback(&store, |w| conversation_scopes::delete(w, &target_hash))
-            .expect("scopes.delete");
+    let (_, plans) = explain_write_rollback(&store, |w| {
+        conversation_scopes::delete(w, "default", &target_hash)
+    })
+    .expect("scopes.delete");
     record_plans("scopes.delete", plans);
 
     for (name, sql, expected_literal) in &partial_index_sqls {
@@ -2274,6 +2453,7 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
         .write(|w| {
             let err_research_no_sess = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &sh,
                     generation: 0,
@@ -2296,6 +2476,7 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
 
             let err_research_with_item = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &sh,
                     generation: 0,
@@ -2318,6 +2499,7 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
 
             let err_research_with_ws = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &sh,
                     generation: 0,
@@ -2340,6 +2522,7 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
 
             let err_item_no_id = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &sh,
                     generation: 0,
@@ -2362,6 +2545,7 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
 
             let missing_update = conversation_scopes::update_task_status(
                 w,
+                "default",
                 "csk_missing",
                 ScopeTaskStatus::Running,
                 None,
@@ -2374,6 +2558,7 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
 
             let rt_orphan = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &sh,
                     generation: 0,
@@ -2391,6 +2576,7 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
             )?;
             let rt_keep = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &sh,
                     generation: 0,
@@ -2408,6 +2594,7 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
             )?;
             let it_task = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &sh,
                     generation: 0,
@@ -2436,7 +2623,7 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
     store
         .write(|w| {
             let orphaned = conversation_scopes::update_task_status(
-                w,
+                w, "default",
                 &rt_orphan.id,
                 ScopeTaskStatus::Orphaned,
                 None,
@@ -2445,7 +2632,7 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
             assert!(orphaned, "marking research task Orphaned must succeed");
 
             let reactivate_err = conversation_scopes::update_task_status(
-                w,
+                w, "default",
                 &rt_orphan.id,
                 ScopeTaskStatus::Running,
                 None,
@@ -2456,13 +2643,13 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
                 "reactivating session-less research task to Running must be Rejected, got {reactivate_err:?}"
             );
 
-            let still_orphaned = conversation_scopes::get_task(w, &rt_orphan.id)?
+            let still_orphaned = conversation_scopes::get_task(w, "default", &rt_orphan.id)?
                 .expect("rt_orphan still present");
             assert_eq!(still_orphaned.status, ScopeTaskStatus::Orphaned);
             assert_eq!(still_orphaned.session_id, None);
 
             assert!(conversation_scopes::update_task_status(
-                w,
+                w, "default",
                 &rt_keep.id,
                 ScopeTaskStatus::Failed,
                 None,
@@ -2470,7 +2657,7 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
             )?);
             assert!(
                 conversation_scopes::update_task_status(
-                    w,
+                    w, "default",
                     &rt_keep.id,
                     ScopeTaskStatus::Running,
                     None,
@@ -2480,7 +2667,7 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
             );
 
             assert!(conversation_scopes::update_task_status(
-                w,
+                w, "default",
                 &it_task.id,
                 ScopeTaskStatus::Failed,
                 None,
@@ -2488,7 +2675,7 @@ fn m1_create_task_and_update_task_status_enforce_research_invariants() {
             )?);
             assert!(
                 conversation_scopes::update_task_status(
-                    w,
+                    w, "default",
                     &it_task.id,
                     ScopeTaskStatus::Running,
                     None,
@@ -2608,7 +2795,7 @@ fn m2_workspace_key_check_and_create_task_validation() {
         .write(|w| {
             for (idx, bad_key) in bad_keys_api.iter().enumerate() {
                 let err = conversation_scopes::create_task(
-                    w,
+                    w, "default",
                     &NewScopeTask {
                         scope_hash: &sh,
                         generation: 0,
@@ -2631,7 +2818,7 @@ fn m2_workspace_key_check_and_create_task_validation() {
             }
 
             let created = conversation_scopes::create_task(
-                w,
+                w, "default",
                 &NewScopeTask {
                     scope_hash: &sh,
                     generation: 0,
@@ -2655,7 +2842,7 @@ fn m2_workspace_key_check_and_create_task_validation() {
 
 #[test]
 fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
-    let (_dir, _path, store) = setup_store_with_seed();
+    let (_dir, path, store) = setup_store_with_seed();
     let src_ref = ConversationScopeRef::web_topic("default", "m3_src");
     let tgt_ref = ConversationScopeRef::web_topic("default", "m3_tgt");
     let other_ref = ConversationScopeRef::web_topic("default", "m3_other");
@@ -2731,15 +2918,17 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
         .write(|w| {
             conversation_scopes::reset_generation(
                 w,
+                "default",
                 &ResetGeneration {
                     scope_hash: &src_hash,
                     mutation_hash: &m_before_merge,
-                    suffix_tail: "src-gen1",
+                    suffix_tail: "550e8400-e29b-41d4-a716-446655440007",
                     now_ms: 110,
                 },
             )?;
             let turn = conversation_scopes::enqueue_turn(
                 w,
+                "default",
                 &NewScopeTurn {
                     scope_hash: &src_hash,
                     generation: 1,
@@ -2752,7 +2941,7 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
                     now_ms: 111,
                 },
             )?;
-            conversation_scopes::merge_into(w, &src_hash, &tgt_hash, 120)?;
+            conversation_scopes::merge_into(w, "default", &src_hash, &tgt_hash, 120)?;
             Ok::<_, StoreError>(turn)
         })
         .expect("seed merged src with queued turn");
@@ -2760,11 +2949,11 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
     store
         .write(|w| {
             let blocked_res = conversation_scopes::reset_generation(
-                w,
+                w, "default",
                 &ResetGeneration {
                     scope_hash: &src_hash,
                     mutation_hash: &m_blocked,
-                    suffix_tail: "src-blocked",
+                    suffix_tail: "550e8400-e29b-41d4-a716-446655440008",
                     now_ms: 130,
                 },
             );
@@ -2773,7 +2962,7 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
                 "reset_generation on active merged scope must be Rejected, got {blocked_res:?}"
             );
 
-            let src_now = conversation_scopes::get(w, &src_hash)?.expect("src");
+            let src_now = conversation_scopes::get(w, "default", &src_hash)?.expect("src");
             assert_eq!(src_now.state, ScopeState::Merged);
             assert_eq!(src_now.effective_state(), ScopeState::Merged);
             assert_eq!(
@@ -2782,21 +2971,21 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
             );
             assert_eq!(src_now.generation, 1);
             assert!(!conversation_scopes::has_mutation(
-                w, &src_hash, &m_blocked
+                w, "default", &src_hash, &m_blocked
             )?);
             assert_eq!(
-                conversation_scopes::get_turn(w, &t_src_q.id)?
+                conversation_scopes::get_turn(w, "default", &t_src_q.id)?
                     .expect("t_src_q")
                     .status,
                 TurnStatus::Queued
             );
 
             let replay_res = conversation_scopes::reset_generation(
-                w,
+                w, "default",
                 &ResetGeneration {
                     scope_hash: &src_hash,
                     mutation_hash: &m_before_merge,
-                    suffix_tail: "src-replay",
+                    suffix_tail: "550e8400-e29b-41d4-a716-446655440009",
                     now_ms: 131,
                 },
             )?;
@@ -2810,13 +2999,13 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
                 "replaying pre-merge mutation_hash must still return Duplicate without mutating merged state, got {replay_res:?}"
             );
 
-            assert!(conversation_scopes::delete(w, &tgt_hash)?);
+            assert!(conversation_scopes::delete(w, "default", &tgt_hash)?);
             let reopened = conversation_scopes::reset_generation(
-                w,
+                w, "default",
                 &ResetGeneration {
                     scope_hash: &src_hash,
                     mutation_hash: &m_reopen,
-                    suffix_tail: "src-reopen",
+                    suffix_tail: "550e8400-e29b-41d4-a716-44665544000a",
                     now_ms: 140,
                 },
             )?;
@@ -2834,7 +3023,7 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
                 other => panic!("expected Reset after merge target deleted, got {other:?}"),
             }
             assert_eq!(
-                conversation_scopes::get_turn(w, &t_src_q.id)?
+                conversation_scopes::get_turn(w, "default", &t_src_q.id)?
                     .expect("t_src_q after reopen")
                     .status,
                 TurnStatus::Cancelled
@@ -2847,19 +3036,58 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
     let m_other_bad = mutation_hash(&other_hash, "m3_other_bad").unwrap();
     let m_other_2 = mutation_hash(&other_hash, "m3_other_2").unwrap();
 
-    let (t_sib_q, t_old_gen0_q, t_gen1_q1, t_gen1_q2, t_gen1_run, t_gen1_deliv, task_gen1) = store
+    store
         .write(|w| {
             conversation_scopes::reset_generation(
                 w,
+                "default",
                 &ResetGeneration {
                     scope_hash: &other_hash,
                     mutation_hash: &m_other_1,
-                    suffix_tail: "other-gen1",
+                    suffix_tail: "550e8400-e29b-41d4-a716-44665544000b",
                     now_ms: 200,
                 },
             )?;
+            // Stale-generation enqueue_turn must fail closed with Conflict.
+            assert!(matches!(
+                conversation_scopes::enqueue_turn(
+                    w,
+                    "default",
+                    &NewScopeTurn {
+                        scope_hash: &other_hash,
+                        generation: 0,
+                        turn_seq: None,
+                        trigger_message_id: "cm_m3_old0",
+                        trigger_external_id: None,
+                        route_kind: TurnRouteKind::Answer,
+                        target_item_id: None,
+                        reaction_emoji: None,
+                        now_ms: 202,
+                    },
+                ),
+                Err(StoreError::Conflict(_))
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .expect("reset other_hash to gen 1");
+    let t_old_gen0_id = "cst_m3_legacy_old0".to_owned();
+    {
+        let conn = open_fk_conn(&path);
+        conn.execute(
+            "INSERT INTO conversation_scope_turns (
+                id, scope_hash, generation, turn_seq, trigger_message_id,
+                route_kind, status, created_at
+             ) VALUES (?1, ?2, 0, 1, 'cm_m3_old0', 'answer', 'queued', 202)",
+            params![t_old_gen0_id, other_hash],
+        )
+        .expect("seed legacy gen-0 turn");
+    }
+
+    let (t_sib_q, t_old_gen0_q, t_gen1_q1, t_gen1_q2, t_gen1_run, t_gen1_deliv, task_gen1) = store
+        .write(|w| {
             let t_sib_q = conversation_scopes::enqueue_turn(
                 w,
+                "default",
                 &NewScopeTurn {
                     scope_hash: &sib_hash,
                     generation: 0,
@@ -2872,22 +3100,11 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
                     now_ms: 201,
                 },
             )?;
-            let t_old_gen0_q = conversation_scopes::enqueue_turn(
-                w,
-                &NewScopeTurn {
-                    scope_hash: &other_hash,
-                    generation: 0,
-                    turn_seq: None,
-                    trigger_message_id: "cm_m3_old0",
-                    trigger_external_id: None,
-                    route_kind: TurnRouteKind::Answer,
-                    target_item_id: None,
-                    reaction_emoji: None,
-                    now_ms: 202,
-                },
-            )?;
+            let t_old_gen0_q = conversation_scopes::get_turn(w, "default", &t_old_gen0_id)?
+                .expect("seeded legacy gen-0 turn");
             let t_gen1_q1 = conversation_scopes::enqueue_turn(
                 w,
+                "default",
                 &NewScopeTurn {
                     scope_hash: &other_hash,
                     generation: 1,
@@ -2902,6 +3119,7 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
             )?;
             let t_gen1_q2 = conversation_scopes::enqueue_turn(
                 w,
+                "default",
                 &NewScopeTurn {
                     scope_hash: &other_hash,
                     generation: 1,
@@ -2916,6 +3134,7 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
             )?;
             let t_gen1_run = conversation_scopes::enqueue_turn(
                 w,
+                "default",
                 &NewScopeTurn {
                     scope_hash: &other_hash,
                     generation: 1,
@@ -2930,6 +3149,7 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
             )?;
             conversation_scopes::update_turn_status(
                 w,
+                "default",
                 &t_gen1_run.id,
                 TurnStatus::Running,
                 None,
@@ -2937,6 +3157,7 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
             )?;
             let t_gen1_deliv = conversation_scopes::enqueue_turn(
                 w,
+                "default",
                 &NewScopeTurn {
                     scope_hash: &other_hash,
                     generation: 1,
@@ -2951,6 +3172,7 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
             )?;
             conversation_scopes::update_turn_status(
                 w,
+                "default",
                 &t_gen1_deliv.id,
                 TurnStatus::Delivered,
                 None,
@@ -2958,6 +3180,7 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
             )?;
             let task_gen1 = conversation_scopes::create_task(
                 w,
+                "default",
                 &NewScopeTask {
                     scope_hash: &other_hash,
                     generation: 1,
@@ -2989,6 +3212,7 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
         .write(|w| {
             let bad_suffix = conversation_scopes::reset_generation(
                 w,
+                "default",
                 &ResetGeneration {
                     scope_hash: &other_hash,
                     mutation_hash: &m_other_bad,
@@ -3001,7 +3225,7 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
                 "blank suffix_tail must be Rejected, got {bad_suffix:?}"
             );
             assert_eq!(
-                conversation_scopes::get_turn(w, &t_gen1_q1.id)?
+                conversation_scopes::get_turn(w, "default", &t_gen1_q1.id)?
                     .expect("t_gen1_q1")
                     .status,
                 TurnStatus::Queued
@@ -3009,10 +3233,11 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
 
             let res2 = conversation_scopes::reset_generation(
                 w,
+                "default",
                 &ResetGeneration {
                     scope_hash: &other_hash,
                     mutation_hash: &m_other_2,
-                    suffix_tail: "other-gen2",
+                    suffix_tail: "550e8400-e29b-41d4-a716-44665544000c",
                     now_ms: 230,
                 },
             )?;
@@ -3025,43 +3250,43 @@ fn m3_reset_generation_rejects_active_merged_and_cancels_old_queued_turns() {
             ));
 
             assert_eq!(
-                conversation_scopes::get_turn(w, &t_old_gen0_q.id)?
+                conversation_scopes::get_turn(w, "default", &t_old_gen0_q.id)?
                     .expect("t_old_gen0_q")
                     .status,
                 TurnStatus::Cancelled
             );
             assert_eq!(
-                conversation_scopes::get_turn(w, &t_gen1_q1.id)?
+                conversation_scopes::get_turn(w, "default", &t_gen1_q1.id)?
                     .expect("t_gen1_q1")
                     .status,
                 TurnStatus::Cancelled
             );
             assert_eq!(
-                conversation_scopes::get_turn(w, &t_gen1_q2.id)?
+                conversation_scopes::get_turn(w, "default", &t_gen1_q2.id)?
                     .expect("t_gen1_q2")
                     .status,
                 TurnStatus::Cancelled
             );
             assert_eq!(
-                conversation_scopes::get_turn(w, &t_gen1_run.id)?
+                conversation_scopes::get_turn(w, "default", &t_gen1_run.id)?
                     .expect("t_gen1_run")
                     .status,
                 TurnStatus::Running
             );
             assert_eq!(
-                conversation_scopes::get_turn(w, &t_gen1_deliv.id)?
+                conversation_scopes::get_turn(w, "default", &t_gen1_deliv.id)?
                     .expect("t_gen1_deliv")
                     .status,
                 TurnStatus::Delivered
             );
             assert_eq!(
-                conversation_scopes::get_turn(w, &t_sib_q.id)?
+                conversation_scopes::get_turn(w, "default", &t_sib_q.id)?
                     .expect("t_sib_q")
                     .status,
                 TurnStatus::Queued
             );
             assert_eq!(
-                conversation_scopes::get_task(w, &task_gen1.id)?
+                conversation_scopes::get_task(w, "default", &task_gen1.id)?
                     .expect("task_gen1")
                     .status,
                 ScopeTaskStatus::Running
@@ -3122,7 +3347,7 @@ fn m4_merge_into_validates_existence_workspace_surface_and_cycles() {
             )?
             .scope
             .scope_hash;
-            conversation_scopes::set_active_session(w, &a, Some("sess_1"), 108)?;
+            conversation_scopes::set_active_session(w, "default", &a, Some("sess_1"), 108)?;
             Ok::<_, StoreError>((a, b, c, x, y, z, ws2_scope, chan_scope))
         })
         .expect("open m4 scopes");
@@ -3130,63 +3355,63 @@ fn m4_merge_into_validates_existence_workspace_surface_and_cycles() {
     let missing = "a".repeat(64);
     store
         .write(|w| {
-            let err_self = conversation_scopes::merge_into(w, &a, &a, 200);
+            let err_self = conversation_scopes::merge_into(w, "default", &a, &a, 200);
             assert!(matches!(err_self, Err(StoreError::Rejected(_))));
 
-            let err_missing_src = conversation_scopes::merge_into(w, &missing, &b, 201);
+            let err_missing_src = conversation_scopes::merge_into(w, "default", &missing, &b, 201);
             assert!(
                 matches!(err_missing_src, Err(StoreError::NotFound(_))),
                 "missing source must return NotFound, got {err_missing_src:?}"
             );
 
-            let err_missing_tgt = conversation_scopes::merge_into(w, &a, &missing, 202);
+            let err_missing_tgt = conversation_scopes::merge_into(w, "default", &a, &missing, 202);
             assert!(
                 matches!(err_missing_tgt, Err(StoreError::NotFound(_))),
                 "missing target must return NotFound, got {err_missing_tgt:?}"
             );
 
-            let err_cross_ws = conversation_scopes::merge_into(w, &a, &ws2_scope, 203);
+            let err_cross_ws = conversation_scopes::merge_into(w, "default", &a, &ws2_scope, 203);
             assert!(
-                matches!(err_cross_ws, Err(StoreError::Rejected(_))),
-                "cross-workspace merge must be Rejected, got {err_cross_ws:?}"
+                matches!(err_cross_ws, Err(StoreError::NotFound(_))),
+                "cross-workspace merge must return NotFound, got {err_cross_ws:?}"
             );
 
-            let err_cross_surface = conversation_scopes::merge_into(w, &a, &chan_scope, 204);
+            let err_cross_surface = conversation_scopes::merge_into(w, "default", &a, &chan_scope, 204);
             assert!(
                 matches!(err_cross_surface, Err(StoreError::Rejected(_))),
                 "cross-surface merge must be Rejected, got {err_cross_surface:?}"
             );
 
-            let a_row = conversation_scopes::get(w, &a)?.expect("a");
+            let a_row = conversation_scopes::get(w, "default", &a)?.expect("a");
             assert_eq!(a_row.state, ScopeState::Open);
             assert_eq!(a_row.merged_into_scope_hash, None);
             assert_eq!(a_row.active_session_id.as_deref(), Some("sess_1"));
 
             // 2-node cycle guard.
-            assert!(conversation_scopes::merge_into(w, &a, &b, 210)?);
-            let err_2node = conversation_scopes::merge_into(w, &b, &a, 211);
+            assert!(conversation_scopes::merge_into(w, "default", &a, &b, 210)?);
+            let err_2node = conversation_scopes::merge_into(w, "default", &b, &a, 211);
             assert!(
                 matches!(err_2node, Err(StoreError::Rejected(_))),
                 "2-node cycle b -> a must be Rejected, got {err_2node:?}"
             );
-            assert_eq!(conversation_scopes::get(w, &b)?.expect("b").state, ScopeState::Open);
+            assert_eq!(conversation_scopes::get(w, "default", &b)?.expect("b").state, ScopeState::Open);
 
             // 3-node cycle & intermediate re-point cycle guard (a -> b -> c, reject c -> a and b -> a).
-            assert!(conversation_scopes::merge_into(w, &b, &c, 212)?);
-            let err_3node = conversation_scopes::merge_into(w, &c, &a, 213);
+            assert!(conversation_scopes::merge_into(w, "default", &b, &c, 212)?);
+            let err_3node = conversation_scopes::merge_into(w, "default", &c, &a, 213);
             assert!(
                 matches!(err_3node, Err(StoreError::Rejected(_))),
                 "3-node cycle c -> a must be Rejected, got {err_3node:?}"
             );
-            assert_eq!(conversation_scopes::get(w, &c)?.expect("c").state, ScopeState::Open);
+            assert_eq!(conversation_scopes::get(w, "default", &c)?.expect("c").state, ScopeState::Open);
 
-            let err_repoint_cycle = conversation_scopes::merge_into(w, &b, &a, 214);
+            let err_repoint_cycle = conversation_scopes::merge_into(w, "default", &b, &a, 214);
             assert!(
                 matches!(err_repoint_cycle, Err(StoreError::Rejected(_))),
                 "intermediate re-point b -> a (when a -> b -> c) must be Rejected, got {err_repoint_cycle:?}"
             );
             assert_eq!(
-                conversation_scopes::get(w, &b)?
+                conversation_scopes::get(w, "default", &b)?
                     .expect("b")
                     .merged_into_scope_hash
                     .as_deref(),
@@ -3194,9 +3419,9 @@ fn m4_merge_into_validates_existence_workspace_surface_and_cycles() {
             );
 
             // Valid flattening: a -> c while a -> b -> c.
-            assert!(conversation_scopes::merge_into(w, &a, &c, 215)?);
+            assert!(conversation_scopes::merge_into(w, "default", &a, &c, 215)?);
             assert_eq!(
-                conversation_scopes::get(w, &a)?
+                conversation_scopes::get(w, "default", &a)?
                     .expect("a")
                     .merged_into_scope_hash
                     .as_deref(),
@@ -3208,7 +3433,7 @@ fn m4_merge_into_validates_existence_workspace_surface_and_cycles() {
 
     // Pre-existing raw-SQL cycle x <-> y rejects merge_into(z, x).
     store
-        .write(|w| conversation_scopes::merge_into(w, &x, &y, 300))
+        .write(|w| conversation_scopes::merge_into(w, "default", &x, &y, 300))
         .expect("merge x -> y");
     {
         let conn = open_fk_conn(&path);
@@ -3220,13 +3445,15 @@ fn m4_merge_into_validates_existence_workspace_surface_and_cycles() {
     }
     store
         .write(|w| {
-            let err_existing_cycle = conversation_scopes::merge_into(w, &z, &x, 301);
+            let err_existing_cycle = conversation_scopes::merge_into(w, "default", &z, &x, 301);
             assert!(
                 matches!(err_existing_cycle, Err(StoreError::Rejected(_))),
                 "merging into pre-existing cycle must be Rejected, got {err_existing_cycle:?}"
             );
             assert_eq!(
-                conversation_scopes::get(w, &z)?.expect("z").state,
+                conversation_scopes::get(w, "default", &z)?
+                    .expect("z")
+                    .state,
                 ScopeState::Open
             );
             Ok::<_, StoreError>(())
@@ -3255,21 +3482,32 @@ fn m4_merge_into_validates_existence_workspace_surface_and_cycles() {
                 .scope_hash;
                 chain.push(h);
             }
-            for i in 0..=MAX_SCOPE_MERGE_HOPS {
+            for i in 0..MAX_SCOPE_MERGE_HOPS {
                 assert!(conversation_scopes::merge_into(
-                    w,
+                    w, "default",
                     &chain[i],
                     &chain[i + 1],
                     450 + i as i64
                 )?);
             }
+            let err_hop_extend_tail = conversation_scopes::merge_into(
+                w,
+                "default",
+                &chain[MAX_SCOPE_MERGE_HOPS],
+                &chain[MAX_SCOPE_MERGE_HOPS + 1],
+                479,
+            );
+            assert!(
+                matches!(err_hop_extend_tail, Err(StoreError::Rejected(_))),
+                "extending 8-hop chain at tail to 9 hops must be Rejected, got {err_hop_extend_tail:?}"
+            );
             let err_hop_tail =
-                conversation_scopes::merge_into(w, &chain[MAX_SCOPE_MERGE_HOPS + 1], &chain[0], 480);
+                conversation_scopes::merge_into(w, "default", &chain[MAX_SCOPE_MERGE_HOPS], &chain[0], 480);
             assert!(
                 matches!(err_hop_tail, Err(StoreError::Rejected(_))),
                 "merging h9 into h0 past MAX_SCOPE_MERGE_HOPS must be Rejected, got {err_hop_tail:?}"
             );
-            let err_hop_new = conversation_scopes::merge_into(w, &z, &chain[0], 481);
+            let err_hop_new = conversation_scopes::merge_into(w, "default", &z, &chain[0], 481);
             assert!(
                 matches!(err_hop_new, Err(StoreError::Rejected(_))),
                 "merging z into h0 past MAX_SCOPE_MERGE_HOPS must be Rejected, got {err_hop_new:?}"
@@ -3351,8 +3589,8 @@ fn s7_exported_repository_helpers_and_s5_validations() {
                 },
             );
             assert!(
-                matches!(err_cross_ws_parent, Err(StoreError::Rejected(_))),
-                "cross-workspace parent_scope_hash must return Rejected, got {err_cross_ws_parent:?}"
+                matches!(err_cross_ws_parent, Err(StoreError::NotFound(_))),
+                "cross-workspace parent_scope_hash must return NotFound, got {err_cross_ws_parent:?}"
             );
 
             // Same-workspace parent succeeds.
@@ -3377,7 +3615,7 @@ fn s7_exported_repository_helpers_and_s5_validations() {
             // S5: create_task rejects whitespace / control chars in ref_code.
             for bad_ref in ["            ", "abc def12345", "abc\ndef12345"] {
                 let err_ref = conversation_scopes::create_task(
-                    w,
+                    w, "default",
                     &NewScopeTask {
                         scope_hash: &ws1_scope.scope_hash,
                         generation: 0,
@@ -3427,31 +3665,31 @@ fn s7_exported_repository_helpers_and_s5_validations() {
             .scope;
 
             assert!(conversation_scopes::set_active_session(
-                w,
+                w, "default",
                 &ws1_scope.scope_hash,
                 Some("sess_1"),
                 115
             )?);
             assert!(conversation_scopes::set_active_item(
-                w,
+                w, "default",
                 &ws1_scope.scope_hash,
                 Some("it_1"),
                 116
             )?);
             assert!(conversation_scopes::touch_activity(
-                w,
+                w, "default",
                 &ws1_scope.scope_hash,
                 500
             )?);
             let tool = sample_tool_scope("spc_1");
             assert!(conversation_scopes::set_tool_scope(
-                w,
+                w, "default",
                 &ws1_scope.scope_hash,
                 Some(&tool),
                 501
             )?);
             assert!(conversation_scopes::merge_into(
-                w,
+                w, "default",
                 &idle_scope.scope_hash,
                 &target_scope.scope_hash,
                 120
@@ -3460,20 +3698,20 @@ fn s7_exported_repository_helpers_and_s5_validations() {
             let mh1 = mutation_hash(&ws1_scope.scope_hash, "s7_m1").unwrap();
             let mh2 = mutation_hash(&ws1_scope.scope_hash, "s7_m2").unwrap();
             assert!(matches!(
-                conversation_scopes::record_mutation(w, &ws1_scope.scope_hash, &mh1, 130)?,
+                conversation_scopes::record_mutation(w, "default", &ws1_scope.scope_hash, &mh1, 130)?,
                 RecordMutationOutcome::Inserted { seq: 1 }
             ));
             assert!(matches!(
-                conversation_scopes::record_mutation(w, &ws1_scope.scope_hash, &mh2, 131)?,
+                conversation_scopes::record_mutation(w, "default", &ws1_scope.scope_hash, &mh2, 131)?,
                 RecordMutationOutcome::Inserted { seq: 2 }
             ));
             assert_eq!(
-                conversation_scopes::count_mutations(w, &ws1_scope.scope_hash)?,
+                conversation_scopes::count_mutations(w, "default", &ws1_scope.scope_hash)?,
                 2
             );
 
             let t_q = conversation_scopes::enqueue_turn(
-                w,
+                w, "default",
                 &NewScopeTurn {
                     scope_hash: &ws1_scope.scope_hash,
                     generation: 0,
@@ -3487,26 +3725,26 @@ fn s7_exported_repository_helpers_and_s5_validations() {
                 },
             )?;
             assert!(conversation_scopes::set_turn_reaction(
-                w,
+                w, "default",
                 &t_q.id,
                 Some("👌")
             )?);
             assert!(conversation_scopes::record_turn_send(
-                w,
+                w, "default",
                 &t_q.id,
                 true,
                 false,
                 Some(141)
             )?);
             assert!(conversation_scopes::record_turn_send(
-                w,
+                w, "default",
                 &t_q.id,
                 false,
                 true,
                 Some(145)
             )?);
             assert!(!conversation_scopes::record_turn_send(
-                w,
+                w, "default",
                 "cst_missing",
                 false,
                 false,
@@ -3514,7 +3752,7 @@ fn s7_exported_repository_helpers_and_s5_validations() {
             )?);
 
             let task_item = conversation_scopes::create_task(
-                w,
+                w, "default",
                 &NewScopeTask {
                     scope_hash: &ws1_scope.scope_hash,
                     generation: 0,
@@ -3531,7 +3769,7 @@ fn s7_exported_repository_helpers_and_s5_validations() {
                 },
             )?;
             let task_res = conversation_scopes::create_task(
-                w,
+                w, "default",
                 &NewScopeTask {
                     scope_hash: &ws1_scope.scope_hash,
                     generation: 0,
@@ -3548,17 +3786,17 @@ fn s7_exported_repository_helpers_and_s5_validations() {
                 },
             )?;
             assert!(conversation_scopes::increment_task_milestone(
-                w,
+                w, "default",
                 &task_item.id,
                 160
             )?);
             assert!(!conversation_scopes::increment_task_milestone(
-                w,
+                w, "default",
                 "csk_missing",
                 161
             )?);
             assert!(conversation_scopes::update_task_status(
-                w,
+                w, "default",
                 &task_res.id,
                 ScopeTaskStatus::Completed,
                 Some(165),
@@ -3585,11 +3823,13 @@ fn s7_exported_repository_helpers_and_s5_validations() {
             assert!(by_ref.tool_scope.is_some());
 
             assert_eq!(
-                conversation_scopes::get_by_active_session(r, "sess_1")?.map(|s| s.scope_hash),
+                conversation_scopes::get_by_active_session(r, "default", "sess_1")?
+                    .map(|s| s.scope_hash),
                 Some(ws1_scope.scope_hash.clone())
             );
             assert_eq!(
-                conversation_scopes::get_by_active_item(r, "it_1")?.map(|s| s.scope_hash),
+                conversation_scopes::get_by_active_item(r, "default", "it_1")?
+                    .map(|s| s.scope_hash),
                 Some(ws1_scope.scope_hash.clone())
             );
             assert!(
@@ -3608,14 +3848,21 @@ fn s7_exported_repository_helpers_and_s5_validations() {
                 ]
             );
 
-            let merged =
-                conversation_scopes::list_merged_into(r, &target_ref.scope_hash().unwrap())?;
+            let merged = conversation_scopes::list_merged_into(
+                r,
+                "default",
+                &target_ref.scope_hash().unwrap(),
+                50,
+            )?;
             assert_eq!(merged.len(), 1);
 
             let queued = conversation_scopes::list_turns_by_scope_status(
                 r,
+                "default",
                 &ws1_scope.scope_hash,
                 TurnStatus::Queued,
+                None,
+                50,
             )?;
             assert_eq!(queued.len(), 1);
             assert_eq!(queued[0].reaction_emoji.as_deref(), Some("👌"));
@@ -3628,30 +3875,838 @@ fn s7_exported_repository_helpers_and_s5_validations() {
             assert_eq!(pending.len(), 1);
             assert_eq!(pending[0].id, t_q.id);
 
-            let by_task_ref =
-                conversation_scopes::get_task_by_ref(r, &ws1_scope.scope_hash, "s7itemtask01")?
-                    .expect("get_task_by_ref");
+            let by_task_ref = conversation_scopes::get_task_by_ref(
+                r,
+                "default",
+                &ws1_scope.scope_hash,
+                "s7itemtask01",
+            )?
+            .expect("get_task_by_ref");
             assert_eq!(by_task_ref.milestone_count, 1);
             assert_eq!(
-                conversation_scopes::get_task_by_item(r, "it_1")?.map(|t| t.id),
+                conversation_scopes::get_task_by_item(r, "default", "it_1")?.map(|t| t.id),
                 Some(task_item.id.clone())
             );
             assert_eq!(
-                conversation_scopes::get_running_task_by_workspace_key(r, "node-s7:/srv/s7")?
-                    .map(|t| t.id),
+                conversation_scopes::get_running_task_by_workspace_key(
+                    r,
+                    "default",
+                    "node-s7:/srv/s7"
+                )?
+                .map(|t| t.id),
                 Some(task_item.id.clone())
             );
-            let running = conversation_scopes::list_running_tasks(r)?;
+            let running = conversation_scopes::list_running_tasks(r, 50)?;
             assert_eq!(running.len(), 1);
             assert_eq!(running[0].id, task_item.id);
             let completed = conversation_scopes::list_tasks_by_scope_status(
                 r,
+                "default",
                 &ws1_scope.scope_hash,
                 ScopeTaskStatus::Completed,
+                50,
             )?;
             assert_eq!(completed.len(), 1);
             assert_eq!(completed[0].id, task_res.id);
             Ok::<_, StoreError>(())
         })
         .expect("exercise s7 read helpers");
+}
+
+#[test]
+fn r2_security_concurrency_bounds_and_isolation_regressions() {
+    const WS1: &str = "default";
+    const WS2: &str = "ws_2";
+    const UUID_1: &str = "550e8400-e29b-41d4-a716-446655440201";
+    const UUID_2: &str = "550e8400-e29b-41d4-a716-446655440202";
+
+    let (_dir, path, store) = setup_store_with_seed();
+    {
+        let conn = open_fk_conn(&path);
+        conn.execute_batch(
+            "INSERT INTO items(id, workspace_id, no, kind, title, phase, created, updated) VALUES
+                ('it_ws1_3', 'default', 3, 'task', 'Item 3', 'active', 1, 1),
+                ('it_ws2_1', 'ws_2', 1, 'task', 'WS2 Item', 'active', 1, 1);
+             INSERT INTO sessions(id, workspace_id, item_id, no, harness, cwd, status, created, updated) VALUES
+                ('sess_ws1_3', 'default', NULL, 3, 'claude', '/tmp/c', 'idle', 1, 1),
+                ('sess_ws2_1', 'ws_2', NULL, 1, 'claude', '/tmp/d', 'idle', 1, 1);",
+        )
+        .expect("seed cross-workspace fixtures");
+    }
+
+    let ref_a = ConversationScopeRef::web_topic(WS1, "r2_scope_a");
+    let ref_b = ConversationScopeRef::web_topic(WS1, "r2_scope_b");
+    let ref_ws2 = ConversationScopeRef::web_topic(WS2, "r2_scope_ws2");
+    let (sh_a, sh_b, sh_ws2) = store
+        .write(|w| {
+            // Cross-workspace connection_id and tool_scope.ws rejected as NotFound.
+            let bad_conn_ref = ConversationScopeRef::im_topic(WS1, "spc_1", "r2_bad_conn");
+            assert!(matches!(
+                conversation_scopes::open_or_get(
+                    w,
+                    &OpenScope {
+                        scope_ref: &bad_conn_ref,
+                        title: None,
+                        connection_id: Some("conn_2"),
+                        owner_user_id: "u_owner",
+                        parent_scope_hash: None,
+                        tool_scope: None,
+                        now_ms: 10,
+                    },
+                ),
+                Err(StoreError::NotFound(_))
+            ));
+            let mut wrong_ts = sample_tool_scope("spc_1");
+            wrong_ts.ws = WS2.to_owned();
+            assert!(matches!(
+                conversation_scopes::open_or_get(
+                    w,
+                    &OpenScope {
+                        scope_ref: &ref_a,
+                        title: None,
+                        connection_id: None,
+                        owner_user_id: "u_owner",
+                        parent_scope_hash: None,
+                        tool_scope: Some(&wrong_ts),
+                        now_ms: 11,
+                    },
+                ),
+                Err(StoreError::NotFound(_))
+            ));
+
+            let a = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &ref_a,
+                    title: Some("R2 A"),
+                    connection_id: None,
+                    owner_user_id: "u_owner",
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 12,
+                },
+            )?
+            .scope
+            .scope_hash;
+            let b = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &ref_b,
+                    title: Some("R2 B"),
+                    connection_id: None,
+                    owner_user_id: "u_owner",
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 13,
+                },
+            )?
+            .scope
+            .scope_hash;
+            let s2 = conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &ref_ws2,
+                    title: Some("R2 WS2"),
+                    connection_id: None,
+                    owner_user_id: "u_owner_2",
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: 14,
+                },
+            )?
+            .scope
+            .scope_hash;
+
+            // Cross-workspace setter rejections.
+            assert!(matches!(
+                conversation_scopes::set_tool_scope(w, WS1, &a, Some(&wrong_ts), 15),
+                Err(StoreError::NotFound(_))
+            ));
+            assert!(matches!(
+                conversation_scopes::set_active_session(w, WS1, &a, Some("sess_ws2_1"), 16),
+                Err(StoreError::NotFound(_))
+            ));
+            assert!(matches!(
+                conversation_scopes::set_active_item(w, WS1, &a, Some("it_ws2_1"), 17),
+                Err(StoreError::NotFound(_))
+            ));
+            assert!(matches!(
+                conversation_scopes::enqueue_turn(
+                    w,
+                    WS1,
+                    &NewScopeTurn {
+                        scope_hash: &a,
+                        generation: 0,
+                        turn_seq: None,
+                        trigger_message_id: "r2_bad_item",
+                        trigger_external_id: None,
+                        route_kind: TurnRouteKind::Item,
+                        target_item_id: Some("it_ws2_1"),
+                        reaction_emoji: None,
+                        now_ms: 18,
+                    },
+                ),
+                Err(StoreError::NotFound(_))
+            ));
+            assert!(matches!(
+                conversation_scopes::create_task(
+                    w,
+                    WS1,
+                    &NewScopeTask {
+                        scope_hash: &a,
+                        generation: 0,
+                        task_kind: ScopeTaskKind::Item,
+                        item_id: Some("it_ws2_1"),
+                        session_id: None,
+                        ref_code: "r2baditem001",
+                        origin: ScopeTaskOrigin::Auto,
+                        title: "cross-ws item",
+                        workspace_key: None,
+                        trigger_message_id: "r2_t",
+                        trigger_external_id: None,
+                        now_ms: 19,
+                    },
+                ),
+                Err(StoreError::NotFound(_))
+            ));
+            assert!(matches!(
+                conversation_scopes::create_task(
+                    w,
+                    WS1,
+                    &NewScopeTask {
+                        scope_hash: &a,
+                        generation: 0,
+                        task_kind: ScopeTaskKind::Research,
+                        item_id: None,
+                        session_id: Some("sess_ws2_1"),
+                        ref_code: "r2badsess001",
+                        origin: ScopeTaskOrigin::Auto,
+                        title: "cross-ws sess",
+                        workspace_key: None,
+                        trigger_message_id: "r2_t",
+                        trigger_external_id: None,
+                        now_ms: 20,
+                    },
+                ),
+                Err(StoreError::NotFound(_))
+            ));
+            // Non-canonical workspace_key rejected on create_task.
+            for bad_wk in [
+                "nod_1:relative/dir",
+                "nod_1:/repo/dir/",
+                "nod_1:/repo/../other",
+                "nod_1:/repo//dir",
+                " nod_1:/repo/dir",
+                "nod_1:C:\\repo/dir",
+            ] {
+                assert!(
+                    matches!(
+                        conversation_scopes::create_task(
+                            w,
+                            WS1,
+                            &NewScopeTask {
+                                scope_hash: &a,
+                                generation: 0,
+                                task_kind: ScopeTaskKind::Item,
+                                item_id: Some("it_1"),
+                                session_id: None,
+                                ref_code: "r2badwk00001",
+                                origin: ScopeTaskOrigin::Explicit,
+                                title: "bad wk",
+                                workspace_key: Some(bad_wk),
+                                trigger_message_id: "r2_t",
+                                trigger_external_id: None,
+                                now_ms: 21,
+                            },
+                        ),
+                        Err(StoreError::Rejected(_))
+                    ),
+                    "expected create_task to reject non-canonical workspace_key {bad_wk:?}"
+                );
+            }
+            Ok::<_, StoreError>((a, b, s2))
+        })
+        .expect("cross-workspace and workspace_key setup");
+
+    // Monotonic final_sent on record_turn_send + generation ordering in list_turns_by_scope_status.
+    let (t_g0_1, t_g0_2, t_g1_1) = store
+        .write(|w| {
+            let t0_1 = conversation_scopes::enqueue_turn(
+                w,
+                WS1,
+                &NewScopeTurn {
+                    scope_hash: &sh_a,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: "r2_msg_0_1",
+                    trigger_external_id: None,
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: 30,
+                },
+            )?;
+            let t0_2 = conversation_scopes::enqueue_turn(
+                w,
+                WS1,
+                &NewScopeTurn {
+                    scope_hash: &sh_a,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: "r2_msg_0_2",
+                    trigger_external_id: None,
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: 31,
+                },
+            )?;
+            assert!(conversation_scopes::record_turn_send(
+                w,
+                WS1,
+                &t0_1.id,
+                true,
+                true,
+                Some(32)
+            )?);
+            // Subsequent non-final send must not clear final_sent back to false.
+            assert!(conversation_scopes::record_turn_send(
+                w,
+                WS1,
+                &t0_1.id,
+                false,
+                false,
+                Some(99)
+            )?);
+            assert!(!conversation_scopes::record_turn_send(
+                w,
+                WS2,
+                &t0_1.id,
+                true,
+                true,
+                Some(100)
+            )?);
+            assert!(matches!(
+                conversation_scopes::update_turn_status(
+                    w,
+                    WS1,
+                    &t0_1.id,
+                    TurnStatus::Delivered,
+                    Some("it_ws2_1"),
+                    Some(33),
+                ),
+                Err(StoreError::NotFound(_))
+            ));
+            assert!(conversation_scopes::update_turn_status(
+                w,
+                WS1,
+                &t0_1.id,
+                TurnStatus::Delivered,
+                None,
+                Some(33),
+            )?);
+            assert!(conversation_scopes::update_turn_status(
+                w,
+                WS1,
+                &t0_2.id,
+                TurnStatus::Delivered,
+                None,
+                Some(34),
+            )?);
+
+            // Reset generation rejects non-UUIDv4 suffix tail.
+            let mh_r1 = mutation_hash(&sh_a, "r2_reset_1").unwrap();
+            assert!(matches!(
+                conversation_scopes::reset_generation(
+                    w,
+                    WS1,
+                    &ResetGeneration {
+                        scope_hash: &sh_a,
+                        mutation_hash: &mh_r1,
+                        suffix_tail: "not-a-uuid",
+                        now_ms: 35,
+                    },
+                ),
+                Err(StoreError::Rejected(_))
+            ));
+            assert!(matches!(
+                conversation_scopes::reset_generation(
+                    w,
+                    WS1,
+                    &ResetGeneration {
+                        scope_hash: &sh_a,
+                        mutation_hash: &mh_r1,
+                        suffix_tail: UUID_1,
+                        now_ms: 36,
+                    },
+                )?,
+                ResetGenerationOutcome::Reset {
+                    previous_generation: 0,
+                    ..
+                }
+            ));
+            // Replay returns Duplicate.
+            assert!(matches!(
+                conversation_scopes::reset_generation(
+                    w,
+                    WS1,
+                    &ResetGeneration {
+                        scope_hash: &sh_a,
+                        mutation_hash: &mh_r1,
+                        suffix_tail: UUID_2,
+                        now_ms: 37,
+                    },
+                )?,
+                ResetGenerationOutcome::Duplicate { .. }
+            ));
+
+            let t1_1 = conversation_scopes::enqueue_turn(
+                w,
+                WS1,
+                &NewScopeTurn {
+                    scope_hash: &sh_a,
+                    generation: 1,
+                    turn_seq: None,
+                    trigger_message_id: "r2_msg_1_1",
+                    trigger_external_id: None,
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: 38,
+                },
+            )?;
+            assert!(conversation_scopes::update_turn_status(
+                w,
+                WS1,
+                &t1_1.id,
+                TurnStatus::Delivered,
+                None,
+                Some(39),
+            )?);
+
+            // Stale-generation foreground knowledge write fails closed with Conflict.
+            assert!(matches!(
+                conversation_scopes::record_foreground_knowledge(
+                    w,
+                    WS1,
+                    &sh_a,
+                    0,
+                    &mk_knowledge(90_000, Level::Never, "private", None),
+                    40,
+                ),
+                Err(StoreError::Conflict(_))
+            ));
+            Ok::<_, StoreError>((t0_1.id, t0_2.id, t1_1.id))
+        })
+        .expect("turn send monotonic + gen reset + stale knowledge");
+
+    // Verify monotonic final_sent, non-interleaved generation order, limit == 0, and cross-ws isolation.
+    store
+        .read(|r| {
+            let t0 = conversation_scopes::get_turn(r, WS1, &t_g0_1)?.unwrap();
+            assert_eq!(t0.sent_message_count, 2);
+            assert_eq!(t0.milestone_count, 1);
+            assert!(t0.final_sent);
+            assert_eq!(t0.delivered_at, Some(33));
+
+            let all_deliv = conversation_scopes::list_turns_by_scope_status(
+                r,
+                WS1,
+                &sh_a,
+                TurnStatus::Delivered,
+                None,
+                10,
+            )?;
+            let ids: Vec<&str> = all_deliv.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(ids, vec![t_g0_1.as_str(), t_g0_2.as_str(), t_g1_1.as_str()]);
+
+            let gen1_only = conversation_scopes::list_turns_by_scope_status(
+                r,
+                WS1,
+                &sh_a,
+                TurnStatus::Delivered,
+                Some(1),
+                10,
+            )?;
+            assert_eq!(gen1_only.len(), 1);
+            assert_eq!(gen1_only[0].id, t_g1_1);
+
+            // limit == 0 short-circuits to empty across list APIs.
+            assert!(conversation_scopes::list_idle_open(r, WS1, i64::MAX, 0)?.is_empty());
+            assert!(conversation_scopes::list_merged_into(r, WS1, &sh_b, 0)?.is_empty());
+            assert!(
+                conversation_scopes::list_turns_by_scope_status(
+                    r,
+                    WS1,
+                    &sh_a,
+                    TurnStatus::Delivered,
+                    None,
+                    0,
+                )?
+                .is_empty()
+            );
+            assert!(conversation_scopes::list_pending_turns(r, 0)?.is_empty());
+            assert!(
+                conversation_scopes::list_turns_by_trigger_message(r, WS1, "r2_msg_0_1", 0)?
+                    .is_empty()
+            );
+            assert!(
+                conversation_scopes::list_tasks_by_scope_status(
+                    r,
+                    WS1,
+                    &sh_a,
+                    ScopeTaskStatus::Running,
+                    0,
+                )?
+                .is_empty()
+            );
+            assert!(conversation_scopes::list_running_tasks(r, 0)?.is_empty());
+
+            // Cross-workspace reads return None / empty / 0 / false.
+            assert!(conversation_scopes::get(r, WS2, &sh_a)?.is_none());
+            assert!(conversation_scopes::get(r, WS1, &sh_ws2)?.is_none());
+            assert!(conversation_scopes::get_turn(r, WS2, &t_g0_1)?.is_none());
+            assert!(
+                conversation_scopes::get_active_turn_by_trigger(r, WS2, &sh_a, "r2_msg_0_1")?
+                    .is_none()
+            );
+            assert!(
+                conversation_scopes::list_turns_by_scope_status(
+                    r,
+                    WS2,
+                    &sh_a,
+                    TurnStatus::Delivered,
+                    None,
+                    10,
+                )?
+                .is_empty()
+            );
+            assert!(
+                conversation_scopes::list_turns_by_trigger_message(r, WS2, "r2_msg_0_1", 10)?
+                    .is_empty()
+            );
+            assert!(conversation_scopes::list_mutations(r, WS2, &sh_a)?.is_empty());
+            assert_eq!(conversation_scopes::count_mutations(r, WS2, &sh_a)?, 0);
+            Ok::<_, StoreError>(())
+        })
+        .expect("verify ordering, limit==0, and cross-ws read isolation");
+
+    // P0-3: foreground truncation propagates to completed-but-undelivered tasks (not delivered ones)
+    // and persists even after a subsequent reset_generation.
+    let (t_undeliv, t_deliv) = store
+        .write(|w| {
+            for k in 0..MAX_KNOWLEDGE_RECORDS_PER_GENERATION {
+                conversation_scopes::record_foreground_knowledge(
+                    w,
+                    WS1,
+                    &sh_b,
+                    0,
+                    &mk_knowledge(91_000 + k, Level::Never, "private", None),
+                    50,
+                )?;
+            }
+            let undeliv = conversation_scopes::create_task(
+                w,
+                WS1,
+                &NewScopeTask {
+                    scope_hash: &sh_b,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Item,
+                    item_id: Some("it_1"),
+                    session_id: None,
+                    ref_code: "r2undeliv001",
+                    origin: ScopeTaskOrigin::Auto,
+                    title: "Completed undelivered",
+                    workspace_key: None,
+                    trigger_message_id: "r2_b_1",
+                    trigger_external_id: None,
+                    now_ms: 51,
+                },
+            )?;
+            let deliv = conversation_scopes::create_task(
+                w,
+                WS1,
+                &NewScopeTask {
+                    scope_hash: &sh_b,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Item,
+                    item_id: Some("it_2"),
+                    session_id: None,
+                    ref_code: "r2deliv00001",
+                    origin: ScopeTaskOrigin::Auto,
+                    title: "Already delivered",
+                    workspace_key: None,
+                    trigger_message_id: "r2_b_2",
+                    trigger_external_id: None,
+                    now_ms: 52,
+                },
+            )?;
+            // Mark undeliv Completed with result_delivered_at = NULL; mark deliv Completed with timestamp.
+            assert!(conversation_scopes::update_task_status(
+                w,
+                WS1,
+                &undeliv.id,
+                ScopeTaskStatus::Completed,
+                None,
+                53,
+            )?);
+            assert!(conversation_scopes::update_task_status(
+                w,
+                WS1,
+                &deliv.id,
+                ScopeTaskStatus::Completed,
+                Some(54),
+                54,
+            )?);
+            // Overflow foreground gen=0 on sh_b.
+            assert_eq!(
+                conversation_scopes::record_foreground_knowledge(
+                    w,
+                    WS1,
+                    &sh_b,
+                    0,
+                    &mk_knowledge(99_999, Level::Never, "private", None),
+                    55,
+                )?,
+                RecordKnowledgeOutcome::Truncated
+            );
+            // Reset sh_b gen 0 -> 1 to clear scope.knowledge_truncated.
+            let mh_b = mutation_hash(&sh_b, "r2_reset_b").unwrap();
+            conversation_scopes::reset_generation(
+                w,
+                WS1,
+                &ResetGeneration {
+                    scope_hash: &sh_b,
+                    mutation_hash: &mh_b,
+                    suffix_tail: UUID_1,
+                    now_ms: 56,
+                },
+            )?;
+            Ok::<_, StoreError>((undeliv.id, deliv.id))
+        })
+        .expect("completed-undelivered truncation propagation");
+
+    store
+        .read(|r| {
+            assert!(
+                conversation_scopes::list_effective_task_knowledge(r, WS1, &t_undeliv)?.truncated,
+                "completed-but-undelivered same-gen task must inherit knowledge_truncated=true"
+            );
+            assert!(
+                !conversation_scopes::list_effective_task_knowledge(r, WS1, &t_deliv)?.truncated,
+                "already-delivered same-gen task must remain knowledge_truncated=false"
+            );
+            assert!(matches!(
+                conversation_scopes::list_effective_task_knowledge(r, WS2, &t_undeliv),
+                Err(StoreError::NotFound(_))
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .expect("verify effective task truncation");
+
+    // P0-2: enqueue_turn rejected on merged scope.
+    // P1-1: middle-join merge exceeding MAX_SCOPE_MERGE_HOPS rejected.
+    store
+        .write(|w| {
+            assert!(conversation_scopes::merge_into(w, WS1, &sh_a, &sh_b, 60)?);
+            assert!(matches!(
+                conversation_scopes::enqueue_turn(
+                    w,
+                    WS1,
+                    &NewScopeTurn {
+                        scope_hash: &sh_a,
+                        generation: 1,
+                        turn_seq: None,
+                        trigger_message_id: "r2_on_merged",
+                        trigger_external_id: None,
+                        route_kind: TurnRouteKind::Answer,
+                        target_item_id: None,
+                        reaction_emoji: None,
+                        now_ms: 61,
+                    },
+                ),
+                Err(StoreError::Conflict(_))
+            ));
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            for i in 0..5 {
+                left.push(
+                    conversation_scopes::open_or_get(
+                        w,
+                        &OpenScope {
+                            scope_ref: &ConversationScopeRef::web_topic(WS1, format!("r2_l_{i}")),
+                            title: None,
+                            connection_id: None,
+                            owner_user_id: "u_owner",
+                            parent_scope_hash: None,
+                            tool_scope: None,
+                            now_ms: 70 + i,
+                        },
+                    )?
+                    .scope
+                    .scope_hash,
+                );
+                right.push(
+                    conversation_scopes::open_or_get(
+                        w,
+                        &OpenScope {
+                            scope_ref: &ConversationScopeRef::web_topic(WS1, format!("r2_r_{i}")),
+                            title: None,
+                            connection_id: None,
+                            owner_user_id: "u_owner",
+                            parent_scope_hash: None,
+                            tool_scope: None,
+                            now_ms: 80 + i,
+                        },
+                    )?
+                    .scope
+                    .scope_hash,
+                );
+            }
+            for i in 0..4 {
+                assert!(conversation_scopes::merge_into(
+                    w,
+                    WS1,
+                    &left[i],
+                    &left[i + 1],
+                    90 + i as i64
+                )?);
+                assert!(conversation_scopes::merge_into(
+                    w,
+                    WS1,
+                    &right[i],
+                    &right[i + 1],
+                    95 + i as i64
+                )?);
+            }
+            // Joining two 4-hop chains creates 4 + 1 + 4 = 9 > MAX_SCOPE_MERGE_HOPS (8) -> Rejected.
+            assert!(matches!(
+                conversation_scopes::merge_into(w, WS1, &left[4], &right[0], 100),
+                Err(StoreError::Rejected(_))
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .expect("merged enqueue guard and middle-join hop guard");
+
+    // P2-10: ingress trims root_id, maps whitespace-only to None, filters purged IS NULL, and ties by id ASC.
+    let empty = serde_json::json!([]);
+    let (id_trim_a, id_trim_b, id_blank, id_purged) = store
+        .write(|w| {
+            let a = ingress::insert(
+                w,
+                &NewInbound {
+                    ws: WS1,
+                    space_id: "spc_1",
+                    external_id: "ext_r2_a",
+                    thread_key: None,
+                    reply_to: None,
+                    root_id: Some("  om_r2_trim  "),
+                    sender_account_id: None,
+                    sender_party_id: None,
+                    text: "a",
+                    attachments: &empty,
+                    mentions: &empty,
+                    created: 500,
+                    content_key: None,
+                    fallback_from: None,
+                    history: None,
+                    seen_by: 0,
+                },
+            )?
+            .unwrap();
+            let b = ingress::insert(
+                w,
+                &NewInbound {
+                    ws: WS1,
+                    space_id: "spc_1",
+                    external_id: "ext_r2_b",
+                    thread_key: None,
+                    reply_to: None,
+                    root_id: Some("om_r2_trim"),
+                    sender_account_id: None,
+                    sender_party_id: None,
+                    text: "b",
+                    attachments: &empty,
+                    mentions: &empty,
+                    created: 500,
+                    content_key: None,
+                    fallback_from: None,
+                    history: None,
+                    seen_by: 0,
+                },
+            )?
+            .unwrap();
+            let blank = ingress::insert(
+                w,
+                &NewInbound {
+                    ws: WS1,
+                    space_id: "spc_1",
+                    external_id: "ext_r2_blank",
+                    thread_key: None,
+                    reply_to: None,
+                    root_id: Some("   \t  "),
+                    sender_account_id: None,
+                    sender_party_id: None,
+                    text: "blank",
+                    attachments: &empty,
+                    mentions: &empty,
+                    created: 501,
+                    content_key: None,
+                    fallback_from: None,
+                    history: None,
+                    seen_by: 0,
+                },
+            )?
+            .unwrap();
+            let purged = ingress::insert(
+                w,
+                &NewInbound {
+                    ws: WS1,
+                    space_id: "spc_1",
+                    external_id: "ext_r2_purged",
+                    thread_key: None,
+                    reply_to: None,
+                    root_id: Some("om_r2_trim"),
+                    sender_account_id: None,
+                    sender_party_id: None,
+                    text: "purged",
+                    attachments: &empty,
+                    mentions: &empty,
+                    created: 502,
+                    content_key: None,
+                    fallback_from: None,
+                    history: None,
+                    seen_by: 0,
+                },
+            )?
+            .unwrap();
+            Ok::<_, StoreError>((a, b, blank, purged))
+        })
+        .expect("insert ingress root_id regression rows");
+    {
+        let conn = open_fk_conn(&path);
+        conn.execute(
+            "UPDATE chan_messages SET purged = 600 WHERE id = ?1",
+            params![id_purged],
+        )
+        .expect("mark message purged");
+    }
+    store
+        .read(|r| {
+            assert_eq!(
+                ingress::root_id_of(r, "spc_1", &id_trim_a)?.as_deref(),
+                Some("om_r2_trim")
+            );
+            assert_eq!(ingress::root_id_of(r, "spc_1", &id_blank)?, None);
+            let mut expected = vec![id_trim_a.clone(), id_trim_b.clone()];
+            expected.sort();
+            assert_eq!(
+                ingress::list_ids_by_root(r, "spc_1", "  om_r2_trim ", 10)?,
+                expected
+            );
+            assert!(ingress::list_ids_by_root(r, "spc_1", "om_r2_trim", 0)?.is_empty());
+            assert!(ingress::list_ids_by_root(r, "spc_1", "   ", 10)?.is_empty());
+            Ok::<_, StoreError>(())
+        })
+        .expect("verify ingress root_id trimming, purged filter, and id tie-break");
 }

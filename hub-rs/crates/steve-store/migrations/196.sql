@@ -151,7 +151,7 @@ CREATE TABLE IF NOT EXISTS conversation_scope_tasks (
         (task_kind = 'item' AND item_id IS NOT NULL)
         OR (task_kind = 'research' AND item_id IS NULL AND workspace_key IS NULL)
     ),
-    -- Enforce non-blank '<node_id>:<canonical_cwd>' lock key format (N2.4).
+    -- Enforce non-blank '<node_id>:<canonical_cwd>' lock key format (#1262).
     CHECK (
         workspace_key IS NULL
         OR (

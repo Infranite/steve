@@ -43,6 +43,8 @@ pub enum ScopeValidationError {
     InvalidHashHex { field: &'static str },
     InvalidNodeId { field: &'static str },
     InvalidWorkspaceKey { field: &'static str },
+    InvalidGeneration,
+    InvalidGenerationSuffix { field: &'static str },
 }
 
 impl fmt::Display for ScopeValidationError {
@@ -65,9 +67,23 @@ impl fmt::Display for ScopeValidationError {
                     "{field} must be lowercase {SHA256_HEX_LEN}-char sha256 hex"
                 )
             }
-            Self::InvalidNodeId { field } => write!(f, "{field} must not contain ':'"),
+            Self::InvalidNodeId { field } => {
+                write!(f, "{field} must not contain ':' or whitespace")
+            }
             Self::InvalidWorkspaceKey { field } => {
-                write!(f, "{field} must have '<node_id>:<canonical_cwd>' format")
+                write!(
+                    f,
+                    "{field} must use canonical '<node_id>:<canonical_cwd>' with an absolute normalized path"
+                )
+            }
+            Self::InvalidGeneration => {
+                write!(
+                    f,
+                    "generation suffix requires generation >= 1 (generation 0 uses NULL)"
+                )
+            }
+            Self::InvalidGenerationSuffix { field } => {
+                write!(f, "{field} must be a canonical lowercase UUIDv4 string")
             }
         }
     }
@@ -292,22 +308,142 @@ pub fn mutation_hash(scope_hash_hex: &str, msg_key: &str) -> Result<String, Scop
     Ok(sha256_hex(&buf))
 }
 
+fn is_canonical_lowercase_uuid_v4(value: &str) -> bool {
+    const UUID_LEN: usize = 36;
+    let bytes = value.as_bytes();
+    if bytes.len() != UUID_LEN {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        match idx {
+            8 | 13 | 18 | 23 => {
+                if b != b'-' {
+                    return false;
+                }
+            }
+            14 => {
+                if b != b'4' {
+                    return false;
+                }
+            }
+            19 => {
+                if !matches!(b, b'8' | b'9' | b'a' | b'b') {
+                    return false;
+                }
+            }
+            _ => {
+                if !matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Formats `<generation>-<uuid_v4>` for `conversation_scopes.suffix` when `generation >= 1`.
+/// Requires `tail` to be a canonical hyphenated lowercase RFC 4122 UUIDv4 string.
+pub fn format_generation_suffix(
+    generation: i64,
+    tail: &str,
+) -> Result<String, ScopeValidationError> {
+    if generation < 1 {
+        return Err(ScopeValidationError::InvalidGeneration);
+    }
+    validated_scope_part("suffix_tail", tail)?;
+    if !is_canonical_lowercase_uuid_v4(tail) {
+        return Err(ScopeValidationError::InvalidGenerationSuffix {
+            field: "suffix_tail",
+        });
+    }
+    Ok(format!("{generation}-{tail}"))
+}
+
+fn validate_workspace_node_id(node_id: &str) -> Result<&str, ScopeValidationError> {
+    let nid = validated_scope_part("node_id", node_id)?;
+    if nid.contains(':') || nid.chars().any(char::is_whitespace) {
+        return Err(ScopeValidationError::InvalidNodeId { field: "node_id" });
+    }
+    Ok(nid)
+}
+
+fn has_valid_canonical_segments(rest: &str, sep: char) -> bool {
+    !rest
+        .split(sep)
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+fn validate_canonical_cwd(canonical_cwd: &str) -> Result<&str, ScopeValidationError> {
+    let cwd = validated_scope_part("canonical_cwd", canonical_cwd)?;
+    let invalid = || ScopeValidationError::InvalidWorkspaceKey {
+        field: "canonical_cwd",
+    };
+    if cwd.trim() != cwd {
+        return Err(invalid());
+    }
+    let bytes = cwd.as_bytes();
+    if bytes.first() == Some(&b'/') {
+        if cwd == "/" {
+            return Ok(cwd);
+        }
+        if cwd.ends_with('/') || !has_valid_canonical_segments(&cwd[1..], '/') {
+            return Err(invalid());
+        }
+        return Ok(cwd);
+    }
+    if bytes.get(..2) == Some(b"\\\\") {
+        if cwd.contains('/') || cwd.ends_with('\\') {
+            return Err(invalid());
+        }
+        let rest = &cwd[2..];
+        let mut parts = rest.split('\\');
+        let (Some(server), Some(share)) = (parts.next(), parts.next()) else {
+            return Err(invalid());
+        };
+        if server.is_empty()
+            || server == "."
+            || server == ".."
+            || server.chars().any(char::is_whitespace)
+            || share.is_empty()
+            || share == "."
+            || share == ".."
+            || share.trim() != share
+        {
+            return Err(invalid());
+        }
+        if parts.any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+            return Err(invalid());
+        }
+        return Ok(cwd);
+    }
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        if cwd.contains('/') {
+            return Err(invalid());
+        }
+        if cwd.len() == 3 {
+            return Ok(cwd);
+        }
+        if cwd.ends_with('\\') || !has_valid_canonical_segments(&cwd[3..], '\\') {
+            return Err(invalid());
+        }
+        return Ok(cwd);
+    }
+    Err(invalid())
+}
+
 /// Formats a node-qualified `workspace_key` (`<node_id>:<canonical_cwd>`) for `worktree = 0` mutual exclusion.
 pub fn format_workspace_key(
     node_id: &str,
     canonical_cwd: &str,
 ) -> Result<String, ScopeValidationError> {
-    let nid = validated_scope_part("node_id", node_id)?;
-    if nid.contains(':') {
-        return Err(ScopeValidationError::InvalidNodeId { field: "node_id" });
-    }
-    let cwd = validated_scope_part("canonical_cwd", canonical_cwd)?;
+    let nid = validate_workspace_node_id(node_id)?;
+    let cwd = validate_canonical_cwd(canonical_cwd)?;
     Ok(format!("{nid}:{cwd}"))
 }
 
 /// Validates a node-qualified `workspace_key` (`<node_id>:<canonical_cwd>`), returning
 /// `(node_id, canonical_cwd)` on success. Splits on the first `':'` to mirror
-/// [`format_workspace_key`] while allowing `':'` inside `canonical_cwd`.
+/// [`format_workspace_key`] while allowing `':'` inside Windows drive paths.
 pub fn validate_workspace_key(value: &str) -> Result<(&str, &str), ScopeValidationError> {
     validated_scope_part("workspace_key", value)?;
     let Some((node_id, canonical_cwd)) = value.split_once(':') else {
@@ -315,8 +451,8 @@ pub fn validate_workspace_key(value: &str) -> Result<(&str, &str), ScopeValidati
             field: "workspace_key",
         });
     };
-    let nid = validated_scope_part("node_id", node_id)?;
-    let cwd = validated_scope_part("canonical_cwd", canonical_cwd)?;
+    let nid = validate_workspace_node_id(node_id)?;
+    let cwd = validate_canonical_cwd(canonical_cwd)?;
     Ok((nid, cwd))
 }
 
@@ -450,7 +586,7 @@ impl ReactionIntent {
         Self::ALL.into_iter().find(|i| i.as_str() == raw)
     }
 
-    /// Standard Unicode emoji corresponding to UX F1 (`👀 👌 🤔 👍 🙏 👋`).
+    /// Standard Unicode emoji set for deterministic instant acknowledgment reactions (#1262).
     pub const fn emoji(self) -> &'static str {
         match self {
             Self::Inspect => "👀",
@@ -590,29 +726,128 @@ mod tests {
 
     #[test]
     fn validate_workspace_key_checks_node_and_cwd() {
-        assert_eq!(
-            validate_workspace_key("nod_1:/repo/steve").unwrap(),
-            ("nod_1", "/repo/steve")
-        );
-        assert_eq!(
-            validate_workspace_key("nod_1:C:\\repo\\steve").unwrap(),
-            ("nod_1", "C:\\repo\\steve")
-        );
+        for (raw, expected_node, expected_cwd) in [
+            ("nod_1:/", "nod_1", "/"),
+            ("nod_1:/repo/steve", "nod_1", "/repo/steve"),
+            (
+                "nod_1:/srv/work/项目 空间/steve",
+                "nod_1",
+                "/srv/work/项目 空间/steve",
+            ),
+            ("nod_1:C:\\", "nod_1", "C:\\"),
+            ("nod_1:C:\\repo\\steve", "nod_1", "C:\\repo\\steve"),
+            ("nod_1:D:\\项目\\steve", "nod_1", "D:\\项目\\steve"),
+            (
+                "nod_1:\\\\fileserver\\share",
+                "nod_1",
+                "\\\\fileserver\\share",
+            ),
+            (
+                "nod_1:\\\\fileserver\\share\\repo",
+                "nod_1",
+                "\\\\fileserver\\share\\repo",
+            ),
+        ] {
+            assert_eq!(
+                validate_workspace_key(raw).unwrap(),
+                (expected_node, expected_cwd),
+                "expected valid workspace_key: {raw:?}"
+            );
+            assert_eq!(
+                format_workspace_key(expected_node, expected_cwd).unwrap(),
+                raw
+            );
+        }
         for bad in [
             "",
             "   ",
             "/repo/a",
             ":/repo/a",
             "   :/repo/a",
+            " nod_1:/repo/a",
+            "nod_1 :/repo/a",
+            "nod 1:/repo/a",
             "nod_1:",
             "nod_1:   ",
             "nod_1:\t\n",
+            "nod_1: /repo/a",
+            "nod_1:/repo/a ",
             "nod_1:/repo\na",
             "nod\0_1:/repo",
+            "nod_1:relative/path",
+            "nod_1:./repo",
+            "nod_1:../repo",
+            "nod_1:中文相对路径",
+            "nod_1:/repo/.",
+            "nod_1:/repo/..",
+            "nod_1:/repo/../other",
+            "nod_1:/repo/./sub",
+            "nod_1://repo/a",
+            "nod_1:/repo//a",
+            "nod_1:/repo/a/",
+            "nod_1:C:relative",
+            "nod_1:C:/repo/steve",
+            "nod_1:C:\\repo/steve",
+            "nod_1:C:\\repo\\steve\\",
+            "nod_1:C:\\\\repo\\steve",
+            "nod_1:C:\\repo\\\\steve",
+            "nod_1:C:\\repo\\..\\other",
+            "nod_1:C:\\repo\\.\\sub",
+            "nod_1:\\root-relative",
+            "nod_1:\\\\server",
+            "nod_1:\\\\server\\",
+            "nod_1:\\\\\\share",
+            "nod_1:\\\\server\\\\share",
+            "nod_1:\\\\server\\share\\",
+            "nod_1:\\\\server\\share/sub",
+            "nod_1:\\\\server\\share\\..",
+            "nod_1:\\\\server\\.",
+            "nod_1:\\\\..\\share",
         ] {
             assert!(
                 validate_workspace_key(bad).is_err(),
                 "expected validate_workspace_key({bad:?}) to fail"
+            );
+        }
+        assert!(format_workspace_key("nod_1", "/repo/a/").is_err());
+        assert!(format_workspace_key(" nod_1", "/repo/a").is_err());
+        assert!(format_workspace_key("nod_1", "relative").is_err());
+    }
+
+    #[test]
+    fn format_generation_suffix_requires_positive_gen_and_lowercase_uuid_v4() {
+        let valid = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(
+            format_generation_suffix(1, valid).unwrap(),
+            format!("1-{valid}")
+        );
+        assert_eq!(
+            format_generation_suffix(42, "12345678-1234-4123-8123-123456789abc").unwrap(),
+            "42-12345678-1234-4123-8123-123456789abc"
+        );
+        assert!(matches!(
+            format_generation_suffix(0, valid),
+            Err(ScopeValidationError::InvalidGeneration)
+        ));
+        assert!(matches!(
+            format_generation_suffix(-1, valid),
+            Err(ScopeValidationError::InvalidGeneration)
+        ));
+        for bad in [
+            "",
+            "   ",
+            "uuid-gen-1",
+            "550E8400-E29B-41D4-A716-446655440000", // uppercase hex
+            "550e8400e29b41d4a716446655440000",     // missing hyphens
+            "550e8400-e29b-11d4-a716-446655440000", // version 1, not 4
+            "550e8400-e29b-41d4-7716-446655440000", // non-RFC4122 variant
+            " 550e8400-e29b-41d4-a716-446655440000",
+            "550e8400-e29b-41d4-a716-446655440000 ",
+            "中文后缀",
+        ] {
+            assert!(
+                format_generation_suffix(1, bad).is_err(),
+                "expected format_generation_suffix(1, {bad:?}) to fail"
             );
         }
     }

@@ -334,6 +334,20 @@ impl From<KnowledgeUse> for steve_types::ScopeKnowledgeRecord {
     }
 }
 
+impl From<&steve_types::ScopeKnowledgeRecord> for KnowledgeUse {
+    fn from(r: &steve_types::ScopeKnowledgeRecord) -> Self {
+        Self {
+            source_type: r.source_type.clone(),
+            source_id: r.source_id.clone(),
+            source_label: r.source_label.clone(),
+            level: r.level,
+            visibility: r.visibility.clone(),
+            text: r.text.clone(),
+            seq: r.seq,
+        }
+    }
+}
+
 impl From<steve_types::ScopeKnowledgeRecord> for KnowledgeUse {
     fn from(r: steve_types::ScopeKnowledgeRecord) -> Self {
         Self {
@@ -644,6 +658,8 @@ mod tests {
             seq: Some(4),
         };
         let dto = steve_types::ScopeKnowledgeRecord::from(&ku);
+        let back_ref = KnowledgeUse::from(&dto);
+        assert_eq!(back_ref, ku);
         let back = KnowledgeUse::from(dto.clone());
         assert_eq!(back, ku);
         let moved = steve_types::ScopeKnowledgeRecord::from(ku.clone());

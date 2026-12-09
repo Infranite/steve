@@ -66,7 +66,7 @@ pub fn insert(w: &mut W<'_>, n: &NewInbound<'_>) -> Result<Option<String>> {
                 n.external_id.into(),
                 n.thread_key.into(),
                 n.reply_to.into(),
-                n.root_id.into(),
+                n.root_id.map(str::trim).filter(|s| !s.is_empty()).into(),
                 "in".into(),
                 n.sender_account_id.into(),
                 n.sender_party_id.into(),
@@ -898,14 +898,22 @@ pub fn root_id_of(r: &mut impl Read, space_id: &str, id: &str) -> Result<Option<
     .flatten())
 }
 
-/// List stored child/reply channel message IDs (`root_id IS NOT NULL`) belonging to `root_id`
-/// in `space_id`, oldest first. Does not include the top-level root message itself (`root_id IS NULL`).
+/// List stored non-purged child/reply channel message IDs (`root_id IS NOT NULL`) belonging to
+/// `root_id` in `space_id`, oldest first with `id ASC` tie-breaking. Does not include the
+/// top-level root message itself (`root_id IS NULL`).
 pub fn list_ids_by_root(
     r: &mut impl Read,
     space_id: &str,
     root_id: &str,
     limit: u64,
 ) -> Result<Vec<String>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let root_id = root_id.trim();
+    if root_id.is_empty() {
+        return Ok(Vec::new());
+    }
     r.all(
         Query::select()
             .column("id")
@@ -913,7 +921,9 @@ pub fn list_ids_by_root(
             .and_where(Expr::col("space_id").eq(space_id))
             .and_where(Expr::col("root_id").is_not_null())
             .and_where(Expr::col("root_id").eq(root_id))
+            .and_where(Expr::col("purged").is_null())
             .order_by("created", Order::Asc)
+            .order_by("id", Order::Asc)
             .limit(limit),
         |row| row.get(0),
     )
