@@ -1074,19 +1074,23 @@ fn alarms_p1_6_downtime_past_grace_self_heals_closed_goal_suppressed_and_todo_al
     alarms::claim_due(env.e.store(), &sources, way_late).unwrap();
     env.dispatcher.pump(env.e.store(), way_late).unwrap();
 
-    let tick_after_stale = env
+    let expected_stale_trigger = format!("step_stale:{step}");
+    let pending_triggers = env
         .e
         .store()
         .read(|r| GoalPendingTicks(r).get(WS, &goal_open))
         .unwrap()
-        .expect("stale alarm re-queued coalesced tick after downtime");
+        .map(|t| t.triggers)
+        .unwrap_or_default();
+    let queued_triggers: Vec<String> = queued_goal_ticks(&env)
+        .into_iter()
+        .filter(|(gid, _)| gid == &goal_open)
+        .flat_map(|(_, triggers)| triggers)
+        .collect();
     assert!(
-        tick_after_stale
-            .triggers
-            .iter()
-            .any(|t| t.starts_with("step_stale:")),
-        "expected step_stale trigger, got {:?}",
-        tick_after_stale.triggers
+        pending_triggers.contains(&expected_stale_trigger)
+            || queued_triggers.contains(&expected_stale_trigger),
+        "expected {expected_stale_trigger} in GoalPendingTicks ({pending_triggers:?}) or queued GoalTick tasks ({queued_triggers:?})"
     );
 
     // Closed Steve goal suppresses late item completion watches & GoalPendingTicks.
@@ -1169,7 +1173,6 @@ fn alarms_p1_6_downtime_past_grace_self_heals_closed_goal_suppressed_and_todo_al
         .write(|w| TodoAlarms.plan(w, WS, &reminded_steve_step, way_late + 500))
         .unwrap();
     assert!(wants_steve.is_empty());
-    let _ = step;
 }
 
 #[test]

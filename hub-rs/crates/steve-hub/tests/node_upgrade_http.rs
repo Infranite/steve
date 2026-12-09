@@ -1017,11 +1017,17 @@ async fn leaving_staging_mid_stream_terminates_active_http_response() {
     );
 }
 
+/// 2 MiB paced at 128 KiB/s (~16 s uncancelled, 32 KiB / 250 ms slice) keeps the server-side
+/// stream deterministically mid-flight across `STREAM_PHASE_CHECK_INTERVAL` (1 s) and the
+/// background `spawn_blocking` SQLite phase probe, independent of OS loopback TCP buffer sizes.
+const DB_CANCEL_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+const DB_CANCEL_RATE_BPS: i64 = 128 * 1024;
+
 #[tokio::test]
 async fn db_transition_out_of_staging_without_board_signal_stops_http_stream() {
     let h = Hub::start().await;
     let (id, node) = h.paired("u1").await;
-    let payload = vec![0x24u8; 8 * 1024 * 1024];
+    let payload = vec![0x24u8; DB_CANCEL_PAYLOAD_BYTES];
     seed_upgrade(
         &h.store,
         h.fleet.data_dir(),
@@ -1029,6 +1035,14 @@ async fn db_transition_out_of_staging_without_board_signal_stops_http_stream() {
         node.as_str(),
         "staging",
         &payload,
+    );
+    assert!(
+        h.store
+            .write(|tx| {
+                store_nodes::set_upgrade_rate_limit(tx, node.as_str(), Some(DB_CANCEL_RATE_BPS))
+            })
+            .unwrap(),
+        "paired remote node must accept per-node upgrade rate limit"
     );
     h.svc
         .fleet
@@ -1048,11 +1062,11 @@ async fn db_transition_out_of_staging_without_board_signal_stops_http_stream() {
     let first = stream.next().await.expect("first chunk").expect("chunk ok");
     assert!(!first.is_empty());
 
-    // Update DB phase only (no explicit TransferBoard::finish_staging call) and wait past check interval.
+    // Update DB phase only (no explicit TransferBoard::finish_staging call); server-side pacing
+    // spans the 1 s periodic DB phase check while the client drains chunks without a blind sleep.
     h.store
         .write(|tx| store_nodes::upgrade_phase(tx, "nup_db_cancel", "abandoned", None, None, now()))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(1150)).await;
 
     let mut received = first.len();
     let mut ended_with_error = false;
@@ -1072,8 +1086,8 @@ async fn db_transition_out_of_staging_without_board_signal_stops_http_stream() {
         }
     }
     assert!(
-        ended_with_error || received < payload.len(),
-        "DB transition out of staging must stop active stream (received {received} of {})",
+        ended_with_error && received < payload.len(),
+        "DB transition out of staging must abort active stream early (ended_with_error={ended_with_error}, received {received} of {})",
         payload.len()
     );
 }
