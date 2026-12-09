@@ -825,6 +825,7 @@ async fn all_hub_jobs_are_named_owned_and_stopped_together() {
         "nodes.ops_actions",
         "nodes.vitals",
         "outbox.dispatch",
+        "plugins.decisions",
         "plugins.supervise",
         "prices.sync",
         "profile_facts_refresh",

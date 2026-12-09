@@ -307,6 +307,14 @@ fn old_turn_and_cycle_and_goal_receipts_are_not_current_success() {
                     &id,
                     steve_store::core_fixture::ItemState::BumpCycle,
                 );
+                // Keep the session on the item's new cycle so `turn_ended` does not drop the
+                // late completion as a stale-cycle session (#776); this isolates `#400`'s
+                // receipt cycle guard (`r.cycle == 1 != item.cycle == 2`).
+                steve_store::core_fixture::session(
+                    k.db().store(),
+                    &s.id,
+                    steve_store::core_fixture::SessionState::Cycle(2),
+                );
             }
             "goal" => {
                 k.db().add_goal(&id, "changed goal").unwrap();
@@ -323,6 +331,57 @@ fn old_turn_and_cycle_and_goal_receipts_are_not_current_success() {
             if change == "logical_turn" { "next" } else { &a },
         );
         assert_eq!(k.open_fails(&id).len(), 1, "{change}: fallback must remain");
+    }
+}
+
+#[test]
+fn stale_cycle_session_turn_end_does_not_open_current_cycle_fallback() {
+    let k = Kit::new();
+    let (id, s) = started(&k);
+    let a = k.rt.running(&s.id).unwrap().attempt;
+    logical(&k, &s, "t1", &a, 1, 0);
+    k.core.tool_ask(&s, "Old question", &[]).unwrap();
+    // Bump only items.cycle, leaving sessions.cycle = 1 to simulate a late turn end from a prior cycle.
+    steve_store::core_fixture::item(
+        k.db().store(),
+        &id,
+        steve_store::core_fixture::ItemState::BumpCycle,
+    );
+    detach(&k, &s);
+    let core = k.reopened();
+    assert_eq!(receipt(&core, &s, None), None);
+    crate::lifecycle::supersede(k.db(), &id, &["ask"], "old question retired").unwrap();
+    end(&core, &s, &a);
+    assert!(
+        k.open_fails(&id).is_empty(),
+        "stale cycle-1 session turn end must not open a fallback fail card on cycle 2"
+    );
+    // Diagnostics persist asynchronously; poll with a bounded deadline (matching dependencies.rs).
+    const DIAG_FLUSH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+    const DIAG_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
+    let until = std::time::Instant::now() + DIAG_FLUSH_DEADLINE;
+    loop {
+        let diag = core
+            .store()
+            .store()
+            .diagnostics()
+            .events(
+                WS,
+                &id,
+                steve_store::diagnostics::Filter {
+                    reason_code: Some("stale_cycle".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        if !diag["events"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "expected stale_cycle diagnostic for dropped prior-cycle turn end: {diag}"
+        );
+        std::thread::sleep(DIAG_POLL_INTERVAL);
     }
 }
 

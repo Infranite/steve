@@ -136,6 +136,7 @@ pub enum SessionState<'a> {
     Workspace(&'a str),
     Source(&'a str),
     Device(&'a str),
+    Cycle(i64),
     Readonly,
 }
 
@@ -147,6 +148,7 @@ pub fn session(store: &Store, id: &str, state: SessionState<'_>) {
         SessionState::Workspace(id) => ("workspace_id", Expr::val(id)),
         SessionState::Source(source) => ("source", Expr::val(source)),
         SessionState::Device(id) => ("device_id", Expr::val(id)),
+        SessionState::Cycle(cycle) => ("cycle", Expr::val(cycle)),
         SessionState::Readonly => ("readonly", Expr::val(1_i64)),
     };
     store

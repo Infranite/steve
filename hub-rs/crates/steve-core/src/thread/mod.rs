@@ -87,6 +87,10 @@ pub(crate) fn record_route_split_tasks(count: usize) {
     metrics::histogram!("steve_thread_route_split_tasks").record(count as f64);
 }
 
+pub(crate) fn record_route_override(action: &'static str) {
+    metrics::counter!("steve_thread_route_override_total", "action" => action).increment(1);
+}
+
 static AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^@(\S+)\s*").expect("valid regex"));
 
 /// Maximum number of spaces executing thread tasks concurrently across the Hub.
@@ -1367,13 +1371,27 @@ impl Core {
         mid: &str,
         dispatch_slot: &str,
     ) -> Result<String> {
+        self.tx()
+            .forward_slot(item, text, files, mid, dispatch_slot)
+    }
+}
+
+impl crate::Tx<'_> {
+    pub(crate) fn forward_slot(
+        &mut self,
+        item: &str,
+        text: &str,
+        files: &[FileRef],
+        mid: &str,
+        dispatch_slot: &str,
+    ) -> Result<String> {
         let ws = self
-            .store()
+            .db()
             .item(item)?
             .map(|i| i.workspace_id)
             .unwrap_or_else(|| crate::repo::WS.to_string());
         let from_question = decide::pure_question(text);
-        let claim = self.store().store().write(|w| {
+        let claim = self.db().store().write(|w| {
             thread::claim_dispatch_slot(
                 w,
                 &ws,
@@ -1401,21 +1419,23 @@ impl Core {
             "me",
         ) {
             let _ = self
-                .store()
+                .db()
                 .store()
                 .write(|w| thread::settle_dispatch(w, &disp.id, "rejected", None, None, now()));
             return Err(e);
         }
         let asked = if from_question { "1" } else { "0" };
         let at = now();
-        self.store().store().write(|w| {
+        self.db().store().write(|w| {
             thread::settle_dispatch(w, &disp.id, "applied", Some(item), None, at)?;
             thread::set_forwarded(w, item, &ws, mid, asked, at)?;
             Ok::<_, steve_store::StoreError>(())
         })?;
         Ok(disp.id)
     }
+}
 
+impl Core {
     /// The forwarded message an item's turn answered, once.
     pub(crate) fn forwarded_take(&self, item: &str) -> Option<Forwarded> {
         self.store()

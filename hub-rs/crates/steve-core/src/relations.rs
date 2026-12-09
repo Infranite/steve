@@ -6,8 +6,8 @@ use crate::error::{CoreError, Result};
 use crate::lifecycle::deps_open;
 use crate::{Core, Tx};
 use serde_json::Value;
-use steve_store::{AddBlocksOutcome, RetypeRelationOutcome};
-use steve_types::{ItemRelation, ItemRelationDirection, ItemRelationKind};
+use steve_store::{AddBlocksOutcome, LinkUpsert, RetypeRelationOutcome};
+use steve_types::{ItemRelation, ItemRelationDirection, ItemRelationKind, OfferRelation};
 
 fn bounded_source(source: &str) -> &'static str {
     match source.trim() {
@@ -47,7 +47,7 @@ impl Core {
         actor: &str,
         extra_props: Option<Value>,
     ) -> Result<()> {
-        self.tx().add_item_relation(
+        let _ = self.tx().add_item_relation(
             ws,
             item_id,
             target,
@@ -56,7 +56,8 @@ impl Core {
             source,
             actor,
             extra_props,
-        )
+        )?;
+        Ok(())
     }
 
     /// Removes a typed relation from `item_id` toward `target` (or incoming `dependent -> item_id`).
@@ -100,21 +101,46 @@ impl Core {
 
     /// Applies structured/model typed relations onto a newly created or supplemented item,
     /// skipping self-links and relaxing cyclic `blocks` links to `relates` instead of failing.
+    /// Returns only the relations whose underlying DB rows were newly inserted, with their effective `ItemRelationKind`.
     pub fn apply_item_relations(
         &self,
         ws: &str,
         item_id: &str,
         relations: &[(String, ItemRelationKind, String, String)],
         actor: &str,
-    ) {
+    ) -> Vec<OfferRelation> {
+        self.tx()
+            .apply_item_relations(ws, item_id, relations, actor)
+    }
+}
+
+impl Tx<'_> {
+    /// Same as [`Core::apply_item_relations`], executed inside the caller's already-held `Tx`
+    /// so relation writes and follow-up actions share one lock hold.
+    pub(crate) fn apply_item_relations(
+        &mut self,
+        ws: &str,
+        item_id: &str,
+        relations: &[(String, ItemRelationKind, String, String)],
+        actor: &str,
+    ) -> Vec<OfferRelation> {
+        let mut inserted = Vec::new();
         for (target, kind, reason, source) in relations {
             if target == item_id {
                 continue;
             }
-            if let Err(err) =
-                self.add_item_relation(ws, item_id, target, *kind, reason, source, actor, None)
-            {
-                if matches!(err, CoreError::DepCycle) && *kind == ItemRelationKind::Blocks {
+            let record = |effective_kind: ItemRelationKind| OfferRelation {
+                item_id: target.clone().into(),
+                kind: effective_kind,
+                reason: (!reason.is_empty()).then(|| reason.clone()),
+                source: (!source.is_empty()).then(|| source.clone()),
+            };
+            match self.add_item_relation(ws, item_id, target, *kind, reason, source, actor, None) {
+                Ok(true) => inserted.push(record(*kind)),
+                Ok(false) => {}
+                Err(err)
+                    if matches!(err, CoreError::DepCycle) && *kind == ItemRelationKind::Blocks =>
+                {
                     tracing::warn!(
                         ws,
                         item = item_id,
@@ -122,7 +148,7 @@ impl Core {
                         error = %err,
                         "blocking relation would cycle; relaxing to relates"
                     );
-                    if let Err(rel_err) = self.add_item_relation(
+                    match self.add_item_relation(
                         ws,
                         item_id,
                         target,
@@ -132,15 +158,20 @@ impl Core {
                         actor,
                         None,
                     ) {
-                        tracing::warn!(
-                            ws,
-                            item = item_id,
-                            target,
-                            error = %rel_err,
-                            "failed to attach relaxed relates link"
-                        );
+                        Ok(true) => inserted.push(record(ItemRelationKind::Relates)),
+                        Ok(false) => {}
+                        Err(rel_err) => {
+                            tracing::warn!(
+                                ws,
+                                item = item_id,
+                                target,
+                                error = %rel_err,
+                                "failed to attach relaxed relates link"
+                            );
+                        }
                     }
-                } else {
+                }
+                Err(err) => {
                     tracing::warn!(
                         ws,
                         item = item_id,
@@ -152,10 +183,9 @@ impl Core {
                 }
             }
         }
+        inserted
     }
-}
 
-impl Tx<'_> {
     pub(crate) fn own_task(&self, ws: &str, id: &str) -> Result<crate::repo::Item> {
         let item = self.item(id)?;
         if item.workspace_id != ws || item.kind != "task" {
@@ -189,6 +219,8 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Attaches one typed routing relation and returns `true` only when a brand-new row was inserted
+    /// (never when updating metadata on a pre-existing edge).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_item_relation(
         &mut self,
@@ -200,7 +232,7 @@ impl Tx<'_> {
         source: &str,
         actor: &str,
         extra_props: Option<Value>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let _ = self.own_task(ws, item_id)?;
         let _ = self.own_task(ws, target)?;
         let allows_self_reopen = kind == ItemRelationKind::From
@@ -216,7 +248,7 @@ impl Tx<'_> {
         }
         let db = self.db().clone();
         let source_clean = bounded_source(source);
-        match kind {
+        let inserted = match kind {
             ItemRelationKind::Blocks => {
                 match db.item_relations().add_blocks_checked(
                     ws,
@@ -236,18 +268,21 @@ impl Tx<'_> {
                         )?;
                         record_relation_metric("add", kind, source_clean);
                         self.apply_block_side_effects(item_id)?;
+                        true
                     }
                     AddBlocksOutcome::MetaUpdated => {
                         record_relation_metric("add", kind, source_clean);
                         self.apply_block_side_effects(item_id)?;
+                        false
                     }
                     AddBlocksOutcome::Unchanged => {
                         self.apply_block_side_effects(item_id)?;
+                        false
                     }
                 }
             }
             ItemRelationKind::Relates | ItemRelationKind::From => {
-                let changed = db.item_relations().upsert_link(
+                let outcome = db.item_relations().upsert_link(
                     ws,
                     item_id,
                     target,
@@ -256,7 +291,7 @@ impl Tx<'_> {
                     source_clean,
                     extra_props,
                 )?;
-                if changed {
+                if outcome.is_changed() {
                     if !allows_self_reopen {
                         let msg = if kind == ItemRelationKind::Relates {
                             steve_i18n::t!("core.relation.added_relates", target = target)
@@ -267,9 +302,10 @@ impl Tx<'_> {
                     }
                     record_relation_metric("add", kind, source_clean);
                 }
+                outcome == LinkUpsert::Inserted
             }
-        }
-        Ok(())
+        };
+        Ok(inserted)
     }
 
     pub(crate) fn remove_item_relation(

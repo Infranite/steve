@@ -84,7 +84,7 @@ function fakeSync(snapshot) {
     onViews: (f) => t.subscribeAll(f),
     openDecisions: open,
     resetViews: () => { t.reset(); qc.clear(); scope++ },
-    settle: async (answer) => answer, settled: () => [], viewsCursor: () => cursor,
+    settle: async (answer) => answer, settled: () => snapshot.settled ?? [], viewsCursor: () => cursor,
   }
 }
 
@@ -1153,4 +1153,131 @@ test("Item classifications (waits, projNext, release_status, queued, source) rea
   assert.equal(noWaitItem.projNext, false, "unloaded det must never falsely imply projNext")
   assert.equal(noWaitItem.source, "mcp")
   assert.equal(noWaitItem.rel, undefined)
+})
+
+test("done() labels approved plugin_install and gh_pr_merge choice_result decisions as approve, not deny", async () => {
+  const h = harness()
+  const s = h.store
+  const approveLabel = i18n.default.t("core:choice.approve")
+  const denyLabel = i18n.default.t("core:choice.deny")
+  assert.notEqual(approveLabel, denyLabel)
+  h.snapshot.settled = [
+    {
+      id: "dec_pi_yes",
+      ws: "ws",
+      kind: "approve",
+      item_id: "ST-1",
+      session_id: null,
+      subject_type: "plugin_install",
+      subject_id: "store/echo",
+      question: { kind: "key", template: { code: "install_plugin", store: "store", plugin: "echo", version: "0.2.0" } },
+      draft: '{"store":"store","plugin":"echo","version":"0.2.0"}',
+      options: ["yes", "no"],
+      result: { choice: "yes" },
+      status: "resolved",
+      created: 1,
+      resolved: 2,
+      revision: 2,
+      tier: "decide",
+    },
+    {
+      id: "dec_pi_no",
+      ws: "ws",
+      kind: "approve",
+      item_id: "ST-1",
+      session_id: null,
+      subject_type: "plugin_install",
+      subject_id: "store/echo",
+      question: { kind: "key", template: { code: "install_plugin", store: "store", plugin: "echo", version: "0.2.0" } },
+      draft: '{"store":"store","plugin":"echo","version":"0.2.0"}',
+      options: ["yes", "no"],
+      result: { choice: "no" },
+      status: "resolved",
+      created: 1,
+      resolved: 3,
+      revision: 2,
+      tier: "decide",
+    },
+    {
+      id: "dec_merge_yes",
+      ws: "ws",
+      kind: "approve",
+      item_id: "ST-1",
+      session_id: null,
+      subject_type: "gh_pr_merge",
+      subject_id: "ghp_1",
+      question: { kind: "key", template: { code: "merge_pull_request", number: 7, repo: "example/plugin" } },
+      draft: "abc1234",
+      options: ["yes", "no"],
+      result: { choice: "yes", sha: "abc1234" },
+      status: "resolved",
+      created: 1,
+      resolved: 4,
+      revision: 2,
+      tier: "decide",
+    },
+    {
+      id: "dec_merge_no",
+      ws: "ws",
+      kind: "approve",
+      item_id: "ST-1",
+      session_id: null,
+      subject_type: "gh_pr_merge",
+      subject_id: "ghp_1",
+      question: { kind: "key", template: { code: "merge_pull_request", number: 7, repo: "example/plugin" } },
+      draft: "abc1234",
+      options: ["yes", "no"],
+      result: { choice: "no", sha: "abc1234" },
+      status: "resolved",
+      created: 1,
+      resolved: 5,
+      revision: 2,
+      tier: "decide",
+    },
+    {
+      id: "dec_action_approved",
+      ws: "ws",
+      kind: "approve",
+      item_id: "ST-1",
+      session_id: null,
+      subject_type: "action",
+      subject_id: "ST-1",
+      question: { kind: "raw", text: "Run?" },
+      draft: "",
+      options: ["yes", "no"],
+      result: { approved: true },
+      status: "resolved",
+      created: 1,
+      resolved: 6,
+      revision: 2,
+      tier: "decide",
+    },
+    {
+      id: "dec_action_denied",
+      ws: "ws",
+      kind: "approve",
+      item_id: "ST-1",
+      session_id: null,
+      subject_type: "action",
+      subject_id: "ST-1",
+      question: { kind: "raw", text: "Run?" },
+      draft: "",
+      options: ["yes", "no"],
+      result: { approved: false, choice: "yes" },
+      status: "resolved",
+      created: 1,
+      resolved: 7,
+      revision: 2,
+      tier: "decide",
+    },
+  ]
+  const byId = Object.fromEntries(s.done().map((d) => [d.decision, d.choice]))
+  assert.equal(byId.dec_pi_yes, approveLabel)
+  assert.equal(byId.dec_pi_no, denyLabel)
+  assert.equal(byId.dec_merge_yes, approveLabel)
+  assert.equal(byId.dec_merge_no, denyLabel)
+  assert.equal(byId.dec_action_approved, approveLabel)
+  assert.equal(byId.dec_action_denied, denyLabel)
+  assert.ok(s.STEVE_TOOL.steve_github_merge_pr && s.STEVE_TOOL.steve_github_merge_pr !== "steve_github_merge_pr")
+  assert.ok(s.STEVE_TOOL.steve_plugin_install && s.STEVE_TOOL.steve_plugin_install !== "steve_plugin_install")
 })

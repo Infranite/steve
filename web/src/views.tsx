@@ -27,6 +27,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { Badge } from "@/components/affect/badge-clean"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/affect/resizable-clean"
 import { draftKey, newClientId } from "@/composer-draft"
 import { copyText } from "@/lib/clipboard"
@@ -610,8 +611,8 @@ export function ItemView({ id }: { id: string }) {
   const worklogRows = useMemo<WorklogRow[]>(() => {
     if (!i) return []
     const feed = i.tl.map((e, n) => ({ e, n }))
-    /* the system's bookkeeping folds; a Bot's own account of its progress is what the page is read for and stays open */
-    const days = byDay(foldProcess(feed, (x) => (x.e[0] === "sys" || x.e[0] === "dispatch") && x.e[10] !== "progress" && !queued.byComment.has(x.n)))
+    /* the system's bookkeeping folds; a Bot's progress notes and pre-authorized action traces stay visible */
+    const days = byDay(foldProcess(feed, (x) => (x.e[0] === "sys" || x.e[0] === "dispatch") && x.e[10] !== "progress" && x.e[10] !== "preauthorized" && !queued.byComment.has(x.n)))
     const out: WorklogRow[] = []
     days.forEach(([day, gs], dayIndex) => {
       if (day) out.push({ id: `day:${day}:${dayIndex}`, kind: "day", day, first: dayIndex === 0 })
@@ -867,7 +868,14 @@ export function ItemView({ id }: { id: string }) {
   )
 
   const replies: Reply[] = i.tl.flatMap((e) => e[0] === "reply" && e[1] ? [e[1]] : [])
-  const actorCtx = { me: st.me, members: st.members, bots: st.bots, systemName: t("common:actor.kind.system"), delegatedApprovalName: t("common:actor.delegatedApproval") }
+  const actorCtx = {
+    me: st.me,
+    members: st.members,
+    bots: st.bots,
+    systemName: t("common:actor.kind.system"),
+    delegatedApprovalName: t("common:actor.delegatedApproval"),
+    preauthorizedApprovalName: t("common:actor.preauthorizedApproval"),
+  }
   const actorOf = (e: any[]) => resolveActor(
     typeof e[9] === "string" && e[9] ? e[9] : e[0] === "me" ? "me" : "system",
     actorCtx,
@@ -907,6 +915,22 @@ export function ItemView({ id }: { id: string }) {
         <span className="mt-px">{mark}</span>
         <p className="line-clamp-3 min-w-0 flex-1 break-words type-callout text-foreground/85">{!own && <span className="mr-1.5 font-medium" data-timeline-actor>{shownName(actor)}</span>}{String(e[1] ?? "")}</p>
         <span className="shrink-0 type-footnote tabular-nums text-tertiary">{when(e)}</span>
+      </div>
+    )
+    if (e[10] === "preauthorized") return (
+      <div
+        key={n}
+        className="my-1 flex items-start gap-2 rounded-lg border border-border/70 bg-muted/35 px-3 py-2"
+        data-timeline-preauthorized
+      >
+        <ShieldCheckIcon className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden />
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge tone="success" size="sm" data-timeline-actor>{shownName(actor)}</Badge>
+            <span className="type-footnote tabular-nums text-tertiary">{when(e)}</span>
+          </div>
+          <p className="min-w-0 break-words type-callout text-foreground">{String(e[1] ?? "")}</p>
+        </div>
       </div>
     )
     const sysText = e[0] === "dispatch" ? formatDispatchTimeline(String(e[1] ?? ""), t, dispatchNodes?.nodes) : String(e[1] ?? "")

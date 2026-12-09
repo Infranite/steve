@@ -86,7 +86,7 @@ fn merge_item_relations(
 }
 
 /// Extracts deduplicated, verified `Blocks` targets so new items start blocked before launch.
-fn merge_blocking_deps(
+pub(super) fn merge_blocking_deps(
     ws: &str,
     db: &crate::repo::Db,
     base_deps: &[String],

@@ -5514,6 +5514,7 @@ fn readonly_exec_hides_sensitive_home_dirs_in_seatbelt_and_passes_readable_in_bw
     );
 }
 
+#[cfg(test)]
 #[test]
 fn wrap_readonly_exec_default_dot_steve_home_allows_scratch_and_keeps_secrets_hidden() {
     let dir = tempfile::tempdir().unwrap();
