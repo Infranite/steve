@@ -2078,6 +2078,76 @@ impl Channels {
         }))
     }
 
+    /// Computes the live [`CommandToolScope`] snapshot for an authenticated owner persistent IM
+    /// scope turn or membership-change boundary check (#1267).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_scope_tool_scope(
+        r: &mut impl steve_store::Read,
+        conns: &steve_modules::accounts::connections::Connections,
+        ws: &str,
+        space: &spaces::SpaceRow,
+        conn_id: &str,
+        owner_user: &str,
+        now: i64,
+        allow_tier_c: bool,
+    ) -> ChannelResult<Option<CommandToolScope>> {
+        if space.status != "active"
+            || owner_user.is_empty()
+            || !steve_store::channel_spaces::is_active_connection(r, &space.id, conn_id)?
+        {
+            return Ok(None);
+        }
+        let set = spaces::settings(r, &space.id)?;
+        let level = steve_store::base::Level::parse(&set.disclosure)
+            .unwrap_or(steve_store::base::Level::Reasoning);
+        if set.attention == spaces::Attention::Blocked || level == steve_store::base::Level::Never {
+            return Ok(None);
+        }
+        let boundary = space_boundary(r, Some(space))?;
+        let Some(conn_row) = steve_store::Connections(r).get(conn_id)? else {
+            return Ok(None);
+        };
+        if conn_row.workspace_id != ws || !matches!(conn_row.status.as_str(), "ok" | "error") {
+            return Ok(None);
+        }
+        let Ok(conn_owner) = crate::compose::owner_user(r, ws, conn_id) else {
+            return Ok(None);
+        };
+        if conn_owner != owner_user {
+            return Ok(None);
+        }
+        let (conn_account, _) = bindings::connection_account(r, ws, conn_id)?;
+        let eval =
+            crate::disclosure::evaluate_space_audience(r, space, &conn_account, &conn_owner, now)?;
+        let cmd_boundary = match eval.scope {
+            crate::disclosure::AudienceScope::Private => CommandBoundary::Private,
+            crate::disclosure::AudienceScope::Workspace => CommandBoundary::Internal,
+            crate::disclosure::AudienceScope::SpaceOnly if boundary.confirmed_external => {
+                CommandBoundary::External
+            }
+            crate::disclosure::AudienceScope::SpaceOnly => CommandBoundary::Unknown,
+        };
+        let is_owner_only = eval.scope == crate::disclosure::AudienceScope::Private;
+        let tier = if !cmd_boundary.is_external_or_unknown() || allow_tier_c {
+            CommandToolTier::FullReadOnly
+        } else {
+            CommandToolTier::SpaceOnly
+        };
+        let has_cal_read = conns.has_cap(&conn_row, CAL_READ_CAP);
+        Ok(Some(CommandToolScope {
+            tier,
+            boundary: cmd_boundary,
+            space_disclosure: level,
+            ws: ws.to_string(),
+            space_id: space.id.clone(),
+            connection_id: conn_id.to_string(),
+            user_id: owner_user.to_string(),
+            owner_only: is_owner_only,
+            has_cal_read,
+            external_or_unknown: cmd_boundary.is_external_or_unknown(),
+        }))
+    }
+
     /// Authorizes tiered `/a` command research tools for turn `origin`, re-checking live
     /// workspace, active space status, unified audience boundary
     /// ([`crate::disclosure::evaluate_space_audience`]), attention/disclosure readability, owner

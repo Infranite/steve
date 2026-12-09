@@ -141,9 +141,12 @@ pub fn plan(
     if s.device_id != "hub" || s.source != "Steve" {
         return Err(NotHere);
     }
+    let Some(item_id) = s.item_id.as_deref() else {
+        return plan_scope_session(store, "local", s);
+    };
     let item = store
         .items()
-        .get(s.item_id.as_deref().ok_or(NoItem)?)
+        .get(item_id)
         .map_err(|_| Unreadable)?
         .ok_or(NoItem)?;
     if item.workspace_id != s.workspace_id {
@@ -324,6 +327,65 @@ pub fn plan(
     })
 }
 
+/// Builds an isolated, read-only (`PermissionMode::Plan`, `PrepareKind::Scratch`) Node binding for
+/// an item-less foreground conversation scope session whose immutable `system` binding matches an
+/// open live scope generation. Ordinary item-less sessions remain `Err(Unbound::NoItem)`.
+fn plan_scope_session(
+    store: &Store,
+    node_id: &str,
+    s: steve_store::Session,
+) -> Result<Binding, Unbound> {
+    use Unbound::*;
+    use steve_store::conversation_scopes::{LiveScopeSessionState, validate_live_scope_session};
+
+    let binding =
+        match validate_live_scope_session(store, &s.workspace_id, &s.id).map_err(|_| Unreadable)? {
+            LiveScopeSessionState::NotScope => return Err(NoItem),
+            LiveScopeSessionState::Denied { .. } => return Err(NotHere),
+            LiveScopeSessionState::Active { binding, .. } => binding,
+        };
+    let bot_id = s.bot_id.as_deref().ok_or(Bot)?;
+    let bot = store
+        .bots()
+        .get(bot_id)
+        .map_err(|_| Unreadable)?
+        .ok_or(Bot)?;
+    if !bot.enabled
+        || !store
+            .bots()
+            .in_workspace(&bot.id, &s.workspace_id)
+            .map_err(|_| Unreadable)?
+    {
+        return Err(Bot);
+    }
+    if !bot.perm_mode.is_empty() && PermissionMode::parse(&bot.perm_mode).is_none() {
+        return Err(Mode(bot.perm_mode.clone()));
+    }
+    let prepare = PrepareKind::Scratch;
+    let base_resource = format!("scope:{}:{}", binding.scope_hash, binding.generation);
+    let original = prepared_as_on(store, node_id, &base_resource).map_err(|_| Unreadable)?;
+    let resource =
+        workspace_resource(&base_resource, original.as_ref(), &prepare).map_err(|_| Unreadable)?;
+    Ok(Binding {
+        session: s.id,
+        resource,
+        prepare,
+        choice: HarnessChoice {
+            harness: s.harness,
+            model: s.model,
+            effort: s.reasoning_effort.non_default(),
+        },
+        policy: ExecutionPolicy {
+            revision: Revision::new(format!("host-{}", bot.revision)).map_err(|_| Unreadable)?,
+            permissions: PermissionMode::Plan,
+            sandbox: SandboxRequirement::None,
+            readable: vec![],
+            network: NetworkScope::Unrestricted,
+            tools: GrantId::new("hub").map_err(|_| Unreadable)?,
+        },
+    })
+}
+
 /// The worktree plan of an item working at `cwd` when that is its own worktree in `worktrees`
 /// (`<worktrees>/<item id>`, or `<worktrees>/.review/<repo_bucket>/checkout` for review items,
 /// on its branch, of its git project on the Hub's device).
@@ -434,9 +496,12 @@ pub(super) fn remote_plan(
     if s.source != "Steve" {
         return Err(NotHere);
     }
+    let Some(item_id) = s.item_id.as_deref() else {
+        return plan_scope_session(store, node_id, s);
+    };
     let item = store
         .items()
-        .get(s.item_id.as_deref().ok_or(NoItem)?)
+        .get(item_id)
         .map_err(|_| Unreadable)?
         .ok_or(NoItem)?;
     if item.workspace_id != s.workspace_id {

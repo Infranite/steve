@@ -435,13 +435,19 @@ impl NodeTools {
         name: &str,
         args: Option<&serde_json::Value>,
     ) -> ApiResult<()> {
-        if let Caller::Research(run) = current
-            && !self
-                .service()?
-                .authorize_cached_research(run, name, args)
-                .await
-        {
-            return Err(denied());
+        match current {
+            Caller::Research(run)
+                if !self
+                    .service()?
+                    .authorize_cached_research(run, name, args)
+                    .await =>
+            {
+                return Err(denied());
+            }
+            Caller::Session(s) | Caller::DependencyManagement(s) => {
+                self.ensure_live_scope_session(s).await?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -471,6 +477,25 @@ impl NodeTools {
         };
         self.authorize_cached_row(&current, &row.name, args).await?;
         Ok(Some(row.result))
+    }
+
+    async fn ensure_live_scope_session(&self, s: &Session) -> ApiResult<()> {
+        let (store, ws, sid) = (self.store.clone(), s.workspace_id.clone(), s.id.clone());
+        let state = blocking(move || {
+            steve_store::conversation_scopes::validate_live_scope_session(&store, &ws, &sid)
+                .map_err(|_| Error::new(Code::Forbidden, "scope session validation unavailable"))
+        })
+        .await?;
+        if matches!(
+            state,
+            steve_store::conversation_scopes::LiveScopeSessionState::Denied { .. }
+        ) {
+            return Err(Error::new(
+                Code::Forbidden,
+                "scope session is no longer active",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -517,6 +542,9 @@ impl HubTools for NodeTools {
             )
         })?;
         let session = self.authorized(&q.execution, true).await?;
+        if let Caller::Session(s) | Caller::DependencyManagement(s) = &session {
+            self.ensure_live_scope_session(s).await?;
+        }
         if !session.permits(&q.name) {
             return Err(denied());
         }
@@ -574,7 +602,12 @@ impl HubTools for NodeTools {
             .await?
         };
         if let Some(r) = fenced {
-            if q.name == super::diagnostics::TOOL || matches!(session, Caller::Research(_)) {
+            if q.name == super::diagnostics::TOOL
+                || matches!(
+                    session,
+                    Caller::Research(_) | Caller::Session(_) | Caller::DependencyManagement(_)
+                )
+            {
                 return self
                     .saved(&key, Some(fenced_digest), Some(&q.args))
                     .await?

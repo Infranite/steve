@@ -3539,7 +3539,8 @@ async fn handle_message_created(
         );
     }
 
-    // Owner takeover: manual owner message cancels active Bot live turns on this space.
+    // Owner takeover: manual owner message cancels active Bot streaming `live_turns()` on this
+    // space only; persistent `conversation_scope_turns` stay strictly isolated per `scope_hash`.
     if is_self_manual && !inbound.space_id.is_empty() {
         cancel_and_close_space_turns(ch, Some(conn), &inbound.space_id, now).await;
     }
@@ -3566,6 +3567,23 @@ async fn handle_message_created(
                         timings,
                     )
                     .await;
+                }
+                if !is_backfill
+                    && ch.flow().is_some()
+                    && let Some(scope_rt) = ch.scope_runtime()
+                    && let Some(r) = scope_rt
+                        .try_handle_v2_inbound(ch, ws, conn, &inbound, now)
+                        .await?
+                {
+                    ch.store().write(|tx| {
+                        crate::respond::mark_message_event(tx, &inbound.message_id, &r)
+                    })?;
+                    inbound.response = Some(r);
+                    return Ok(InboundV2Outcome::StoredMessage {
+                        space_id: inbound.space_id,
+                        message_id: inbound.message_id,
+                        duplicate: inbound.duplicate,
+                    });
                 }
                 let t_respond = Instant::now();
                 inbound.response = ch.on_command(ws, conn, &inbound).await?;
@@ -3596,7 +3614,20 @@ async fn handle_message_created(
             )
             .await;
             let t_respond = Instant::now();
-            let r = Box::pin(ch.respond(ws, conn, &inbound)).await?;
+            let r = if !is_backfill
+                && ch.flow().is_some()
+                && let Some(scope_rt) = ch.scope_runtime()
+                && let Some(scope_resp) = scope_rt
+                    .try_handle_v2_inbound(ch, ws, conn, &inbound, now)
+                    .await?
+            {
+                ch.store().write(|tx| {
+                    crate::respond::mark_message_event(tx, &inbound.message_id, &scope_resp)
+                })?;
+                scope_resp
+            } else {
+                Box::pin(ch.respond(ws, conn, &inbound)).await?
+            };
             timings.respond_ms = timings.respond_ms.saturating_add(elapsed_ms(t_respond));
             inbound.response = Some(r);
         }
@@ -4467,6 +4498,19 @@ async fn handle_membership_changed(
     };
 
     ch.space_prefetch().clear_cooldown(conn, space_ext);
+    if ch.flow().is_some()
+        && let Some(scope_rt) = ch.scope_runtime()
+        && let Err(err) = scope_rt
+            .on_membership_changed(ch, ws, conn, &space_id, now)
+            .await
+    {
+        tracing::warn!(
+            ws,
+            conn,
+            space_id = %space_id,
+            "failed to re-evaluate open conversation scopes after membership change: {err}"
+        );
+    }
 
     Ok(InboundV2Outcome::MembershipUpdated { space_id })
 }

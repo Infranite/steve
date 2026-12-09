@@ -542,6 +542,31 @@ impl Core for FakeCore {
         Ok("现在：0 件等你，1 件在进行，今天完成 2 件。".into())
     }
 
+    async fn start_scope_session(
+        &self,
+        _req: crate::ScopeSessionRequest,
+    ) -> Result<String, crate::ScopeSessionError> {
+        Err(crate::ScopeSessionError::Unwired)
+    }
+
+    async fn send_scope_session_message(
+        &self,
+        _ws: &str,
+        _session_id: &str,
+        _text: &str,
+        _actor: &str,
+    ) -> Result<(), crate::ScopeSessionError> {
+        Err(crate::ScopeSessionError::Unwired)
+    }
+
+    async fn end_scope_session(
+        &self,
+        _ws: &str,
+        _session_id: &str,
+    ) -> Result<(), crate::ScopeSessionError> {
+        Err(crate::ScopeSessionError::Unwired)
+    }
+
     async fn supplement(
         &self,
         ws: &str,

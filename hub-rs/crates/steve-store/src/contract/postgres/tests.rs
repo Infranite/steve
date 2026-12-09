@@ -1029,6 +1029,7 @@ fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
             Dialect::Postgres.render(&crate::conversation_scopes::record_turn_send_query(
                 "w",
                 "cst_pg",
+                1,
                 is_milestone,
                 is_final,
                 ts,
@@ -1857,7 +1858,11 @@ fn postgres_contract_conversation_scopes(f: &mut Fixture) -> Result<()> {
     let (sh_a, sh_b, turn_id, task_id) = f.write(|w| {
         w.db().batch(
             "INSERT INTO items (id, workspace_id) VALUES ('it_pg_scope', 'w') ON CONFLICT DO NOTHING;
-             INSERT INTO sessions (id, workspace_id) VALUES ('sess_pg_scope', 'w') ON CONFLICT DO NOTHING;",
+             INSERT INTO sessions (id, workspace_id) VALUES ('sess_pg_scope', 'w') ON CONFLICT DO NOTHING;
+             INSERT INTO sessions (id, workspace_id, item_id) VALUES ('sess_pg_item', 'w', 'it_pg_scope') ON CONFLICT DO NOTHING;
+             INSERT INTO sessions (id, workspace_id, readonly) VALUES ('sess_pg_ro', 'w', 1) ON CONFLICT DO NOTHING;
+             INSERT INTO sessions (id, workspace_id, status) VALUES ('sess_pg_ended', 'w', 'ended') ON CONFLICT DO NOTHING;
+             INSERT INTO sessions (id, workspace_id) VALUES ('sess_pg_bound', 'w') ON CONFLICT DO NOTHING;",
         )?;
         let a = conversation_scopes::open_or_get(
             w,
@@ -2001,21 +2006,14 @@ fn postgres_contract_conversation_scopes(f: &mut Fixture) -> Result<()> {
                 now_ms: at + 9,
             },
         )?;
-        assert!(conversation_scopes::record_turn_send(
+        assert!(!conversation_scopes::record_turn_send(
             w,
             WS,
             &turn1.id,
+            1,
             true,
             true,
             Some(at + 10)
-        )?);
-        assert!(conversation_scopes::record_turn_send(
-            w,
-            WS,
-            &turn1.id,
-            false,
-            false,
-            None
         )?);
 
         let rec_fg = ScopeKnowledgeRecord {
@@ -2081,7 +2079,165 @@ fn postgres_contract_conversation_scopes(f: &mut Fixture) -> Result<()> {
             RecordKnowledgeOutcome::Duplicate { .. }
         ));
 
+        assert!(!conversation_scopes::set_active_session_if_generation(
+            w,
+            WS,
+            &sh_a,
+            0,
+            Some("sess_pg_scope"),
+            at + 18,
+        )?);
+        assert!(conversation_scopes::set_active_session_if_generation(
+            w,
+            WS,
+            &sh_a,
+            1,
+            Some("sess_pg_scope"),
+            at + 18,
+        )?);
+        for bad_sid in ["sess_pg_item", "sess_pg_ro", "sess_pg_ended"] {
+            assert!(
+                matches!(
+                    conversation_scopes::set_active_session_if_generation(
+                        w,
+                        WS,
+                        &sh_a,
+                        1,
+                        Some(bad_sid),
+                        at + 18,
+                    ),
+                    Err(StoreError::Rejected(_))
+                ),
+                "expected set_active_session_if_generation to reject {bad_sid}"
+            );
+        }
+        assert_eq!(
+            conversation_scopes::read_scope_session_binding_in(w, WS, "sess_pg_scope")?,
+            conversation_scopes::ScopeSessionLookup::NotScope
+        );
+        let binding_json = serde_json::json!({
+            "scope_session": true,
+            "scope_hash": sh_a,
+            "generation": 1,
+            "read_only": true,
+            "tool_scope": serde_json::Value::Null,
+        })
+        .to_string();
+        w.exec(
+            sea_query::Query::insert()
+                .into_table("events")
+                .columns(["session_id", "ts", "kind", "data", "format"])
+                .values_panic([
+                    "sess_pg_bound".into(),
+                    (at + 19).into(),
+                    "system".into(),
+                    binding_json.into(),
+                    "steve.v1".into(),
+                ]),
+        )?;
+        assert!(matches!(
+            conversation_scopes::read_scope_session_binding_in(w, WS, "sess_pg_bound")?,
+            conversation_scopes::ScopeSessionLookup::Valid(ref b)
+                if b.scope_hash == sh_a && b.generation == 1 && b.read_only
+        ));
+        assert!(!conversation_scopes::transition_turn_status(
+            w,
+            WS,
+            &turn1.id,
+            TurnStatus::Queued,
+            0,
+            TurnStatus::Running,
+            None,
+            None,
+        )?);
+        assert!(conversation_scopes::transition_turn_status(
+            w,
+            WS,
+            &turn1.id,
+            TurnStatus::Queued,
+            1,
+            TurnStatus::Running,
+            None,
+            None,
+        )?);
+        assert!(conversation_scopes::record_turn_send(
+            w,
+            WS,
+            &turn1.id,
+            1,
+            true,
+            false,
+            None
+        )?);
+        assert!(conversation_scopes::record_turn_send(
+            w,
+            WS,
+            &turn1.id,
+            1,
+            false,
+            true,
+            Some(at + 10)
+        )?);
+        assert!(!conversation_scopes::record_turn_send(
+            w,
+            WS,
+            &turn1.id,
+            1,
+            false,
+            false,
+            None
+        )?);
+        assert!(!conversation_scopes::transition_turn_status(
+            w,
+            WS,
+            &turn1.id,
+            TurnStatus::Queued,
+            1,
+            TurnStatus::Running,
+            None,
+            None,
+        )?);
+        assert_eq!(
+            conversation_scopes::list_pending_turns_in_workspace(w, WS, None, 10)?.len(),
+            1
+        );
+        assert!(
+            conversation_scopes::list_pending_turns_in_workspace(w, "other_ws", None, 10)?
+                .is_empty()
+        );
+        assert!(conversation_scopes::list_running_tasks_in_workspace(w, WS, 10)?.is_empty());
+        assert!(conversation_scopes::transition_turn_status(
+            w,
+            WS,
+            &turn1.id,
+            TurnStatus::Running,
+            1,
+            TurnStatus::Queued,
+            None,
+            None,
+        )?);
+
         assert!(conversation_scopes::merge_into(w, WS, &sh_a, &sh_b, at + 19)?);
+        assert_eq!(
+            conversation_scopes::expire_scope_if_idle(w, WS, &sh_a, at + 10_000, at + 10_000)?,
+            None
+        );
+        assert!(!conversation_scopes::set_active_session_if_generation(
+            w,
+            WS,
+            &sh_a,
+            1,
+            Some("sess_pg_scope"),
+            at + 19,
+        )?);
+        assert_eq!(
+            conversation_scopes::expire_scope_if_idle(w, WS, &sh_b, at + 1, at + 20)?,
+            None
+        );
+        assert!(
+            conversation_scopes::expire_scope_if_idle(w, WS, &sh_b, at + 10_000, at + 10_000)?
+                .is_some()
+        );
         assert!(matches!(
             conversation_scopes::merge_into(w, WS, &sh_b, &sh_a, at + 20),
             Err(StoreError::Rejected(_))

@@ -167,6 +167,35 @@ pub fn source_space(r: &mut impl Read, ws: &str, message: &str) -> Result<Option
     )
 }
 
+/// Returns `true` when `external_id` exists in `(ws, space_id)` and has neither been purged,
+/// deleted, recalled, blocked, failed, nor left as an unsent draft. Used to fail closed when
+/// resolving reply-tree conversation scope roots.
+pub fn is_live_by_external(
+    r: &mut impl Read,
+    ws: &str,
+    space_id: &str,
+    external_id: &str,
+) -> Result<bool> {
+    let external_id = external_id.trim();
+    if external_id.is_empty() {
+        return Ok(false);
+    }
+    let found: Option<String> = r.one(
+        Query::select()
+            .column("id")
+            .from("chan_messages")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("space_id").eq(space_id))
+            .and_where(Expr::col("external_id").eq(external_id))
+            .and_where(Expr::col("purged").is_null())
+            .and_where(Expr::col("deleted_at").is_null())
+            .and_where(Expr::col("status").is_not_in(["recalled", "blocked", "failed", "draft"]))
+            .limit(1),
+        |row| row.get(0),
+    )?;
+    Ok(found.is_some())
+}
+
 pub fn by_external(r: &mut impl Read, space: &str, external: &str) -> Result<Option<String>> {
     r.one(
         Query::select()

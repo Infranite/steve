@@ -154,6 +154,10 @@ struct Inner {
     live_turns: Arc<crate::live_turn::LiveTurnBridge>,
     /// Hub-side coordinator for DelegatedUser (`Mode::Own`) same-thread key-node appends.
     thread_appends: Arc<crate::thread_append::ThreadAppendCoordinator>,
+    /// Hub-side coordinator for persistent IM conversation scopes, serial turns, resets, and
+    /// disclosure (#1267). `None` only when a caller intentionally assembles `Channels` without a
+    /// scope-session runtime (production Hub wiring always supplies `Some`).
+    scope_runtime: Option<Arc<crate::scope_runtime::ScopeRuntime>>,
     /// Single-flight on-demand history sync tracker keyed by `(workspace_id, space_id)`.
     history_sync: crate::history_sync::SpaceHistorySyncTracker,
     /// Single-flight backward remote record pager keyed by `(workspace_id, space_id)`.
@@ -188,6 +192,7 @@ pub struct ChannelsBuilder {
     others: Vec<Arc<dyn OtherEvents>>,
     responder: Arc<dyn Responder>,
     flow: Option<Arc<FlowCx>>,
+    scope_runtime: Option<Arc<crate::scope_runtime::ScopeRuntime>>,
     reactor: Arc<dyn Reactor>,
     thread: Option<Arc<dyn Thread>>,
     profiles: BTreeMap<String, Arc<dyn ProfileAdapter>>,
@@ -291,6 +296,13 @@ impl ChannelsBuilder {
         self
     }
 
+    /// Attaches the persistent IM conversation scope runtime coordinator (#1267). Production Hub
+    /// assembly always attaches this unconditionally alongside [`Self::flow`].
+    pub fn scope_runtime(mut self, rt: Arc<crate::scope_runtime::ScopeRuntime>) -> Self {
+        self.scope_runtime = Some(rt);
+        self
+    }
+
     /// Registers a channel adapter under its `id()` (the `connections.adapter` it serves). The
     /// same object must be registered with `Connections` as a provider.
     pub fn adapter(mut self, a: Arc<dyn ChannelAdapter>) -> Self {
@@ -356,6 +368,7 @@ impl ChannelsBuilder {
             member_sync: crate::inbound_v2::MemberSyncCache::new(),
             live_turns: Arc::new(crate::live_turn::LiveTurnBridge::new()),
             thread_appends,
+            scope_runtime: self.scope_runtime,
             history_sync: crate::history_sync::SpaceHistorySyncTracker::new(),
             older_pager: crate::history_paging::OlderHistoryPager::new(),
             proactive_wake: Arc::new(tokio::sync::Notify::new()),
@@ -380,6 +393,7 @@ impl Channels {
             others: Vec::new(),
             responder: Arc::new(Fallback),
             flow: None,
+            scope_runtime: None,
             reactor: Arc::new(AdapterReactor),
             thread: None,
             profiles: BTreeMap::new(),
@@ -445,6 +459,11 @@ impl Channels {
     /// Hub-side coordinator for DelegatedUser (`Mode::Own`) same-thread key-node appends.
     pub fn thread_appends(&self) -> &Arc<crate::thread_append::ThreadAppendCoordinator> {
         &self.0.thread_appends
+    }
+
+    /// Hub-side coordinator for persistent IM conversation scopes (#1267), when explicitly wired.
+    pub fn scope_runtime(&self) -> Option<&Arc<crate::scope_runtime::ScopeRuntime>> {
+        self.0.scope_runtime.as_ref()
     }
 
     /// Single-flight on-demand history sync coordinator.

@@ -67,6 +67,8 @@ pub struct FakeState {
     pub recovers_itself: HashSet<String>,
     /// Why new sessions cannot run ([`AgentRuntime::refusal`]); `None`: they run.
     pub refuse: Option<String>,
+    /// Synthetic error returned from [`AgentRuntime::prompt`]; `None`: normal prompt delivery.
+    pub prompt_error: Option<String>,
     /// Why no Bot can run an item now ([`AgentRuntime::can_run`], the preflight); `None`: they can.
     pub cannot_run: Option<String>,
     /// Every session's Node has no link, for this reason.
@@ -420,6 +422,9 @@ impl AgentRuntime for FakeRuntime {
     ) -> Result<Prompted> {
         if let Some(why) = self.session_blocker(sid)? {
             return Err(msg(why.code()));
+        }
+        if let Some(err) = self.st().prompt_error.clone() {
+            return Err(msg(err));
         }
         let s = self.store.session(sid)?.ok_or_else(|| msg("no session"))?;
         let mut st = self.st();

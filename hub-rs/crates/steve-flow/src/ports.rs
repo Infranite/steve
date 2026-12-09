@@ -101,6 +101,41 @@ pub struct ItemCandidateRequest {
     pub tier_decide: Option<bool>,
 }
 
+/// Request to open an item-less foreground session bound to a persistent conversation scope (#1267).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeSessionRequest {
+    pub ws: String,
+    pub scope_hash: String,
+    pub generation: i64,
+    pub title: String,
+    pub opening: Option<String>,
+    /// Empty or canonical read-only working directory; relative or parent-traversing paths are rejected.
+    pub cwd: String,
+    pub bot: Option<String>,
+    pub system_context: Option<String>,
+    pub tool_scope: Option<steve_types::CommandToolScope>,
+    pub actor: String,
+}
+
+/// Typed failure returned by [`Core`]'s persistent conversation scope session methods (#1267).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ScopeSessionError {
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    InvalidRequest(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    PlacementBlocked(String),
+    #[error("{0}")]
+    Refused(String),
+    #[error("scope session port is not wired")]
+    Unwired,
+    #[error("{0}")]
+    Other(String),
+}
+
 /// Typed failure returned by [`Core::supplement`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SupplementError {
@@ -175,6 +210,21 @@ pub trait Core: Send + Sync {
     ) -> Result<String, String> {
         Err("升级决策卡还没有接上".into())
     }
+    /// Starts an item-less persistent conversation scope session and returns its `session_id`.
+    async fn start_scope_session(
+        &self,
+        req: ScopeSessionRequest,
+    ) -> Result<String, ScopeSessionError>;
+    /// Sends a single serialized turn message into an active (non-ended) item-less scope session.
+    async fn send_scope_session_message(
+        &self,
+        ws: &str,
+        session_id: &str,
+        text: &str,
+        actor: &str,
+    ) -> Result<(), ScopeSessionError>;
+    /// Ends an item-less conversation scope session (idempotent when already ended).
+    async fn end_scope_session(&self, ws: &str, session_id: &str) -> Result<(), ScopeSessionError>;
 }
 
 /// Snapshot of an existing Steve item for flow inspection (review/rework coordination).

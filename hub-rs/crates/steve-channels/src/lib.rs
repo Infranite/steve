@@ -163,6 +163,7 @@ pub mod reply_eval;
 pub mod respond;
 pub mod rule_suggestions;
 pub mod rules;
+pub mod scope_runtime;
 pub mod seen;
 pub use steve_store::channel_sends as send_state;
 mod service;

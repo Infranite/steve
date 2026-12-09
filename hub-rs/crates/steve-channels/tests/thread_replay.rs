@@ -101,6 +101,28 @@ impl Core for NoopCore {
     async fn digest_text(&self, _ws: &str) -> Result<String, String> {
         Ok(String::new())
     }
+    async fn start_scope_session(
+        &self,
+        _req: steve_flow::ScopeSessionRequest,
+    ) -> Result<String, steve_flow::ScopeSessionError> {
+        Err(steve_flow::ScopeSessionError::Unwired)
+    }
+    async fn send_scope_session_message(
+        &self,
+        _ws: &str,
+        _session_id: &str,
+        _text: &str,
+        _actor: &str,
+    ) -> Result<(), steve_flow::ScopeSessionError> {
+        Err(steve_flow::ScopeSessionError::Unwired)
+    }
+    async fn end_scope_session(
+        &self,
+        _ws: &str,
+        _session_id: &str,
+    ) -> Result<(), steve_flow::ScopeSessionError> {
+        Err(steve_flow::ScopeSessionError::Unwired)
+    }
 }
 
 async fn setup_with(composed: &str) -> H {

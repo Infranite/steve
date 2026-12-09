@@ -294,6 +294,18 @@ pub trait AgentRuntime: Send + Sync {
     ) -> Result<()> {
         self.can_run(item_id, bot_id, &choice.harness)
     }
+    /// Validates that an item-less read-only conversation scope session in workspace `ws` may run
+    /// with `bot_id` and `choice` against the Bot's authorized workspace Nodes, without looking up
+    /// an item row.
+    fn can_run_scope_choice(
+        &self,
+        ws: &str,
+        bot_id: &str,
+        choice: &steve_node_api::HarnessChoice,
+    ) -> Result<()> {
+        let _ = (ws, bot_id, choice);
+        Ok(())
+    }
     /// Whether `harness` declares a native `append_system_context` channel for personal context.
     fn supports_append_system_context(&self, harness: &str) -> bool {
         steve_harness_spec::builtin(harness)

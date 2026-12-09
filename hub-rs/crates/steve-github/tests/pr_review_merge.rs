@@ -1472,6 +1472,30 @@ async fn rework_action_falls_back_to_new_item_when_supplement_returns_item_close
         ) -> Result<String, String> {
             self.0.open_escalation_decision(req).await
         }
+        async fn start_scope_session(
+            &self,
+            req: steve_flow::ScopeSessionRequest,
+        ) -> Result<String, steve_flow::ScopeSessionError> {
+            self.0.start_scope_session(req).await
+        }
+        async fn send_scope_session_message(
+            &self,
+            ws: &str,
+            session_id: &str,
+            text: &str,
+            actor: &str,
+        ) -> Result<(), steve_flow::ScopeSessionError> {
+            self.0
+                .send_scope_session_message(ws, session_id, text, actor)
+                .await
+        }
+        async fn end_scope_session(
+            &self,
+            ws: &str,
+            session_id: &str,
+        ) -> Result<(), steve_flow::ScopeSessionError> {
+            self.0.end_scope_session(ws, session_id).await
+        }
     }
 
     let fake = FakeGitHub::start().await.expect("fake github");

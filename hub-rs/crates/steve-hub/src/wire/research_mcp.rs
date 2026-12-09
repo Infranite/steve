@@ -1301,7 +1301,7 @@ fn refused_source_of(name: &str) -> &'static str {
     }
 }
 
-fn build_tool_knowledge(
+pub(super) fn build_tool_knowledge(
     scope: &steve_channels::conversations::CommandToolScope,
     tool: &str,
     source: &str,
@@ -2161,7 +2161,7 @@ async fn im_conv(
     steve_channels::im_conv_mcp::call(&x.tools.channels, &scope, name, args).await
 }
 
-fn im_descriptors() -> Vec<steve_node_api::ToolDescriptor> {
+pub(super) fn im_descriptors() -> Vec<steve_node_api::ToolDescriptor> {
     steve_channels::im_conv_mcp::tools()
         .into_iter()
         .map(|t| steve_node_api::ToolDescriptor {
