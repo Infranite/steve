@@ -24,7 +24,7 @@ use steve_store::knowledge::{
     RejectedPatterns, RejectionReason, RevisionOp, RevisionStatus, SourceRole, SourceRow,
     SourceTrustTier, WriteMode,
 };
-use steve_store::{R, Read, Result, StoreError, W, sha, uid};
+use steve_store::{R, Read, References, Result, StoreError, W, sha, uid};
 
 use crate::chunk::Chunk;
 use crate::extract_text::{self, Extracted, FrontMatter};
@@ -434,19 +434,35 @@ pub fn safe_slug(raw: &str) -> String {
     }
 }
 
-/// Maps `(subject_type, subject_id)` to a clean, tool-agnostic relative path inside a memory dir.
-pub fn target_rel_path(subject_type: &str, subject_id: &str) -> String {
+/// Maps `(subject_type, subject_id, party_kind)` to a clean, tool-agnostic relative path inside
+/// a memory dir. Organization and team `party` entities stay stored with `subject_type = "party"`
+/// in the database and YAML front matter while residing under `orgs/{slug}.md`.
+pub fn target_rel_path_for_subject(
+    subject_type: &str,
+    subject_id: &str,
+    party_kind: Option<&str>,
+) -> String {
     let clean_id = subject_id
         .strip_prefix(UNRESOLVED_PREFIX)
         .unwrap_or(subject_id);
+    if (subject_type == "party" && matches!(party_kind, Some("org" | "team")))
+        || subject_type == "org"
+    {
+        return format!("orgs/{}.md", safe_slug(clean_id));
+    }
     match subject_type {
         "me" => "me.md".to_string(),
         "party" => format!("people/{}.md", safe_slug(clean_id)),
         "project" => format!("projects/{}.md", safe_slug(clean_id)),
         "repo" => format!("repos/{}.md", safe_slug(clean_id)),
-        "topic" | "org" => format!("topics/{}.md", safe_slug(clean_id)),
+        "topic" => format!("topics/{}.md", safe_slug(clean_id)),
         other => format!("{}/{}.md", safe_slug(other), safe_slug(clean_id)),
     }
+}
+
+/// Maps `(subject_type, subject_id)` to a clean, tool-agnostic relative path inside a memory dir.
+pub fn target_rel_path(subject_type: &str, subject_id: &str) -> String {
+    target_rel_path_for_subject(subject_type, subject_id, None)
 }
 
 /// Determines `(subject_type, subject_id)` from YAML front matter, falling back to directory layout.
@@ -474,6 +490,9 @@ pub fn infer_subject(rel_path: &str, front: &FrontMatter) -> (String, String) {
     if let Some(rest) = norm.strip_prefix("people/") {
         return ("party".to_string(), stem_of(rest));
     }
+    if let Some(rest) = norm.strip_prefix("orgs/") {
+        return ("org".to_string(), stem_of(rest));
+    }
     if let Some(rest) = norm.strip_prefix("projects/") {
         return ("project".to_string(), stem_of(rest));
     }
@@ -484,6 +503,29 @@ pub fn infer_subject(rel_path: &str, front: &FrontMatter) -> (String, String) {
         return ("topic".to_string(), stem_of(rest));
     }
     ("topic".to_string(), stem_of(&norm))
+}
+
+/// Determines `(subject_type, subject_id)` from YAML front matter or directory layout, promoting
+/// front-matter-less `orgs/<party_id>.md` files whose stem matches an `"org"` or `"team"` `party`
+/// in `ws` to `("party", stem)` while preserving `"org"` for standalone files outside `parties`.
+pub fn infer_subject_in_workspace(
+    r: &mut impl Read,
+    ws: &str,
+    rel_path: &str,
+    front: &FrontMatter,
+) -> Result<(String, String)> {
+    let (subject_type, subject_id) = infer_subject(rel_path, front);
+    let has_explicit_type = front.subject_type.as_deref().is_some_and(|s| !s.is_empty());
+    if !has_explicit_type
+        && subject_type == "org"
+        && matches!(
+            References(r).party_kind(ws, &subject_id)?.as_deref(),
+            Some("org" | "team")
+        )
+    {
+        return Ok(("party".to_string(), subject_id));
+    }
+    Ok((subject_type, subject_id))
 }
 
 fn stem_of(path: &str) -> String {
@@ -807,6 +849,8 @@ fn reconcile_parsed(
     doc_sha: &str,
     now: i64,
 ) -> Result<ReconcileReport> {
+    let (resolved_subject_type, resolved_subject_id) =
+        infer_subject_in_workspace(tx, &src.workspace_id, &doc.r#ref, &parsed.front)?;
     let existing: Vec<MemoryEntryRow> = MemoryEntries(tx)
         .by_source_path(&src.id, &doc.r#ref)?
         .into_iter()
@@ -1099,8 +1143,8 @@ fn reconcile_parsed(
                     simhash: blk.simhash,
                     bigram_fingerprint: &blk.bigram_fingerprint,
                     kind: blk.kind,
-                    subject_type: &parsed.subject_type,
-                    subject_id: &parsed.subject_id,
+                    subject_type: &resolved_subject_type,
+                    subject_id: &resolved_subject_id,
                     confidence_tier,
                     origin_class,
                     correction_count,
@@ -1133,8 +1177,8 @@ fn reconcile_parsed(
                 simhash: blk.simhash,
                 bigram_fingerprint: &blk.bigram_fingerprint,
                 kind: blk.kind,
-                subject_type: &parsed.subject_type,
-                subject_id: &parsed.subject_id,
+                subject_type: &resolved_subject_type,
+                subject_id: &resolved_subject_id,
                 scope_hint: "",
                 confidence_tier: ConfidenceTier::Verified,
                 origin_class: OriginClass::OwnerFile,
@@ -1248,7 +1292,7 @@ pub fn index_memory_entry_chunk(
 
 // ---------------------------------------------------------------- Disk I/O & Atomic Writes
 
-fn validate_rel_path(rel_path: &str) -> ApiResult<PathBuf> {
+pub(crate) fn validate_rel_path(rel_path: &str) -> ApiResult<PathBuf> {
     let p = Path::new(rel_path);
     if rel_path.trim().is_empty()
         || p.is_absolute()
@@ -1259,18 +1303,136 @@ fn validate_rel_path(rel_path: &str) -> ApiResult<PathBuf> {
     Ok(p.to_path_buf())
 }
 
-/// Reads a memory file from disk under `src`'s root (safe path containment check).
-pub fn read_memory_file_from_disk(src: &SourceRow, rel_path: &str) -> ApiResult<Option<String>> {
-    let Some(root) = folder_root(src) else {
+fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
+fn symlink_meta(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    std::fs::symlink_metadata(path)
+}
+
+fn remove_file_raw(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+/// Validates that `rel_path` stays strictly within `root` without crossing any symlinked ancestor
+/// directory or operating on a symlink leaf file. Returns `Ok(None)` when `allow_missing_root` is
+/// `true` and `root` (or an ancestor segment of `rel_path`) does not exist on disk.
+fn resolve_contained_memory_path(
+    root: &Path,
+    rel_path: &str,
+    allow_missing_root: bool,
+) -> ApiResult<Option<(PathBuf, PathBuf)>> {
+    let rel = validate_rel_path(rel_path)?;
+    let root = root.components().as_path();
+    match symlink_meta(root) {
+        Ok(meta) if meta.file_type().is_symlink() => return Err(ApiError::invalid("rel_path")),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if allow_missing_root {
+                return Ok(None);
+            }
+            std::fs::create_dir_all(root)
+                .map_err(|err| ApiError::Internal(format!("create memory dir failed: {err}")))?;
+        }
+        Err(e) => {
+            return Err(ApiError::Internal(format!(
+                "inspect memory root failed: {e}"
+            )));
+        }
+    }
+    let canon_root = match canonicalize_path(root) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing_root => {
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(ApiError::Internal(format!(
+                "canonicalize memory root failed: {e}"
+            )));
+        }
+    };
+    let components: Vec<_> = rel.components().collect();
+    let mut cur = canon_root.clone();
+    let mut missing_ancestor = false;
+    for comp in &components[..components.len().saturating_sub(1)] {
+        cur.push(comp);
+        match symlink_meta(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ApiError::invalid("rel_path"));
+                }
+                let canon_dir = canonicalize_path(&cur).map_err(|e| {
+                    ApiError::Internal(format!("canonicalize memory dir failed: {e}"))
+                })?;
+                if !canon_dir.starts_with(&canon_root) {
+                    return Err(ApiError::invalid("rel_path"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing_ancestor = true;
+                break;
+            }
+            Err(e) => {
+                return Err(ApiError::Internal(format!(
+                    "inspect memory dir failed: {e}"
+                )));
+            }
+        }
+    }
+    if missing_ancestor && allow_missing_root {
+        return Ok(None);
+    }
+    let full = canon_root.join(&rel);
+    if !missing_ancestor {
+        match symlink_meta(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ApiError::invalid("rel_path"));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(ApiError::Internal(format!(
+                    "inspect memory file failed: {e}"
+                )));
+            }
+        }
+    }
+    Ok(Some((canon_root, full)))
+}
+
+pub(crate) fn read_memory_file_at_root(root: &Path, rel_path: &str) -> ApiResult<Option<String>> {
+    let Some((_, full)) = resolve_contained_memory_path(root, rel_path, true)? else {
         return Ok(None);
     };
-    let rel = validate_rel_path(rel_path)?;
-    let full = root.join(rel);
     match std::fs::read_to_string(&full) {
         Ok(s) => Ok(Some(s)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(ApiError::Internal(format!("read memory file failed: {e}"))),
     }
+}
+
+/// Removes a memory file under `root` if present (`NotFound` is a no-op).
+pub(crate) fn remove_memory_file_if_exists(root: &Path, rel_path: &str) -> ApiResult<()> {
+    let Some((_, full)) = resolve_contained_memory_path(root, rel_path, true)? else {
+        return Ok(());
+    };
+    match remove_file_raw(&full) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ApiError::Internal(format!(
+            "remove memory file {}: {e}",
+            full.display()
+        ))),
+    }
+}
+
+/// Reads a memory file from disk under `src`'s root (safe path containment check).
+pub fn read_memory_file_from_disk(src: &SourceRow, rel_path: &str) -> ApiResult<Option<String>> {
+    let Some(root) = folder_root(src) else {
+        return Ok(None);
+    };
+    read_memory_file_at_root(&root, rel_path)
 }
 
 /// Finds the parsed Markdown block corresponding to a `memory_entries` row, matching by
@@ -1316,25 +1478,52 @@ pub fn read_entry_text_from_disk(
     Ok(find_parsed_block(&parsed, entry).map(|b| b.text.clone()))
 }
 
-fn atomic_write_file(root: &Path, rel_path: &str, content: &str) -> ApiResult<(i64, i64)> {
-    let rel = validate_rel_path(rel_path)?;
-    let full = root.join(&rel);
-    if let Some(parent) = full.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| ApiError::Internal(format!("create memory dir failed: {e}")))?;
+pub(crate) fn atomic_write_file(
+    root: &Path,
+    rel_path: &str,
+    content: &str,
+) -> ApiResult<(i64, i64)> {
+    let (canon_root, full) = resolve_contained_memory_path(root, rel_path, false)?
+        .ok_or_else(|| ApiError::invalid("rel_path"))?;
+    let parent = full.parent().unwrap_or(&canon_root);
+    std::fs::create_dir_all(parent)
+        .map_err(|e| ApiError::Internal(format!("create memory dir failed: {e}")))?;
+    let canon_parent = canonicalize_path(parent)
+        .map_err(|e| ApiError::Internal(format!("canonicalize memory dir failed: {e}")))?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(ApiError::invalid("rel_path"));
     }
-    let parent = full.parent().unwrap_or(root);
-    let tmp = parent.join(format!(".steve.tmp.{}", uid("mf")));
-    {
-        let mut f = std::fs::File::create(&tmp)
-            .map_err(|e| ApiError::Internal(format!("create temp memory file failed: {e}")))?;
-        f.write_all(content.as_bytes())
-            .and_then(|_| f.sync_all())
-            .map_err(|e| ApiError::Internal(format!("write temp memory file failed: {e}")))?;
+    let file_name = full
+        .file_name()
+        .ok_or_else(|| ApiError::invalid("rel_path"))?;
+    let target_path = canon_parent.join(file_name);
+    let tmp = canon_parent.join(format!(".steve.tmp.{}", uid("mf")));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
+        if let Err(rm_err) = remove_file_raw(&tmp)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %tmp.display(), error = %rm_err, "failed to clean up temp memory file after write error");
+        }
+        return Err(ApiError::Internal(format!(
+            "write temp memory file failed: {e}"
+        )));
     }
-    std::fs::rename(&tmp, &full)
-        .map_err(|e| ApiError::Internal(format!("atomic rename memory file failed: {e}")))?;
-    let meta = std::fs::metadata(&full)
+    if let Err(e) = std::fs::rename(&tmp, &target_path) {
+        if let Err(rm_err) = remove_file_raw(&tmp)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %tmp.display(), error = %rm_err, "failed to clean up temp memory file after rename error");
+        }
+        return Err(ApiError::Internal(format!(
+            "atomic rename memory file failed: {e}"
+        )));
+    }
+    let meta = std::fs::metadata(&target_path)
         .map_err(|e| ApiError::Internal(format!("stat memory file failed: {e}")))?;
     let mtime = meta
         .modified()
@@ -1681,7 +1870,7 @@ pub fn render_remove_block(
     (joined, removed)
 }
 
-fn make_diff_preview(before: &str, after: &str) -> String {
+pub(crate) fn make_diff_preview(before: &str, after: &str) -> String {
     let mut out = String::new();
     if !before.trim().is_empty() {
         for l in before.lines() {
@@ -2025,11 +2214,13 @@ pub fn apply_overview_refresh(
     if before_overview.trim() == clean_overview {
         return Ok(None);
     }
+    let (before_subject_type, before_subject_id) =
+        infer_subject_in_workspace(tx, &source.workspace_id, rel_path, &parsed_before.front)?;
     if matches_tombstone(
         tx,
         &source.workspace_id,
-        &parsed_before.subject_type,
-        &parsed_before.subject_id,
+        &before_subject_type,
+        &before_subject_id,
         clean_overview,
     )? {
         metrics::counter!(
@@ -2299,13 +2490,19 @@ pub fn apply_proposed_revision(
             "knowledge.proposal.already_handled"
         )));
     }
+    if rev.reason == crate::party_memory::REASON_PARTY_MERGE_MOVE
+        || rev.reason == crate::party_memory::REASON_SELF_PARTY_MOVE
+    {
+        return crate::party_memory::apply_proposed_party_move(tx, ws, &rev, actor, now);
+    }
     let src = Documents(tx)
         .source(&rev.source_id)?
         .ok_or_else(|| ApiError::not_found(folder::NOUN_SOURCE))?;
     let root =
         folder_root(&src).ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
     let existing_raw = read_memory_file_from_disk(&src, &rev.rel_path)?;
-    let (subject_type, subject_id) = infer_subject(&rev.rel_path, &FrontMatter::default());
+    let (subject_type, subject_id) =
+        infer_subject_in_workspace(tx, ws, &rev.rel_path, &FrontMatter::default())?;
     let updated_md = if rev.reason == REASON_MIGRATE_SPLIT_RULES_PREFS {
         match existing_raw.as_deref() {
             Some(cur) if cur == rev.before_block => rev.after_block.clone(),
@@ -2475,7 +2672,8 @@ pub fn write_owner_overview(
     }
     let root = folder_root(source)
         .ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
-    let (subject_type, subject_id) = infer_subject(rel_path, &FrontMatter::default());
+    let (subject_type, subject_id) =
+        infer_subject_in_workspace(tx, &source.workspace_id, rel_path, &FrontMatter::default())?;
     let updated_md = match read_memory_file_from_disk(source, rel_path)? {
         Some(raw) if !raw.trim().is_empty() => render_replace_overview(&raw, clean),
         _ => render_new_memory_doc(
@@ -3750,5 +3948,122 @@ subject_id: me
         assert_eq!(a, decoded);
         assert!(bigram_dice_similarity(&a, &b) >= 0.80);
         assert!(bigram_dice_similarity(&a, &c) < 0.25);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_file_helpers_reject_directory_and_leaf_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let secret = outside_dir.path().join("secret.md");
+        std::fs::write(&secret, "outside secret").unwrap();
+
+        // Directory symlink escape.
+        let link_dir = root_dir.path().join("people");
+        symlink(outside_dir.path(), &link_dir).unwrap();
+        assert!(matches!(
+            read_memory_file_at_root(root_dir.path(), "people/secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            atomic_write_file(root_dir.path(), "people/secret.md", "overwrite"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            remove_memory_file_if_exists(root_dir.path(), "people/secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "outside secret");
+
+        // Leaf file symlink (live and dangling).
+        let real_sub = root_dir.path().join("notes");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        let leaf_link = real_sub.join("escape.md");
+        symlink(&secret, &leaf_link).unwrap();
+        assert!(matches!(
+            read_memory_file_at_root(root_dir.path(), "notes/escape.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            atomic_write_file(root_dir.path(), "notes/escape.md", "overwrite"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            remove_memory_file_if_exists(root_dir.path(), "notes/escape.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "outside secret");
+
+        let dangling_target = outside_dir.path().join("new_outside.md");
+        let dangling_link = real_sub.join("dangling.md");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        assert!(matches!(
+            atomic_write_file(root_dir.path(), "notes/dangling.md", "escape"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(!dangling_target.exists());
+
+        // Symlinked root with a trailing slash must still be rejected rather than dereferenced.
+        let root_link = root_dir.path().join("root_link");
+        symlink(outside_dir.path(), &root_link).unwrap();
+        let root_link_slash = PathBuf::from(format!("{}/", root_link.display()));
+        assert!(matches!(
+            read_memory_file_at_root(&root_link_slash, "secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+
+        // Pre-seeded `orgs` directory symlink pointing outside root must be rejected before write.
+        let orgs_link = root_dir.path().join("orgs");
+        symlink(outside_dir.path(), &orgs_link).unwrap();
+        assert!(matches!(
+            atomic_write_file(root_dir.path(), "orgs/team-alpha.md", "escape"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            read_memory_file_at_root(root_dir.path(), "orgs/secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            remove_memory_file_if_exists(root_dir.path(), "orgs/secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(!outside_dir.path().join("team-alpha.md").exists());
+    }
+
+    #[test]
+    fn target_rel_path_for_subject_routes_orgs_and_infers_orgs_dir() {
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_team_1", Some("team")),
+            "orgs/pt_team_1.md"
+        );
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_org_1", Some("org")),
+            "orgs/pt_org_1.md"
+        );
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_person_1", Some("contact")),
+            "people/pt_person_1.md"
+        );
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_person_1", None),
+            "people/pt_person_1.md"
+        );
+        assert_eq!(target_rel_path("org", "acme"), "orgs/acme.md");
+        assert_eq!(target_rel_path("project", "prj_1"), "projects/prj_1.md");
+        assert_eq!(
+            infer_subject("orgs/acme.md", &FrontMatter::default()),
+            ("org".to_string(), "acme".to_string())
+        );
+        let party_front = FrontMatter {
+            subject_type: Some("party".to_string()),
+            subject_id: Some("pt_team_1".to_string()),
+            ..FrontMatter::default()
+        };
+        assert_eq!(
+            infer_subject("orgs/pt_team_1.md", &party_front),
+            ("party".to_string(), "pt_team_1".to_string())
+        );
     }
 }

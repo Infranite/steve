@@ -511,7 +511,7 @@ fn mem_json_with(c: &mut impl Read, viewer: Option<&Viewer>, m: &Mem) -> Value {
         .map(|a| {
             let name = match viewer {
                 Some(v) => References(c).in_workspace(v, a),
-                None => References(c).name(a),
+                None => References(c).name_in_workspace(&m.workspace_id, a),
             }
             .ok()
             .flatten()

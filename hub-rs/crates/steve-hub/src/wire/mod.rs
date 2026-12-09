@@ -121,6 +121,9 @@ pub struct Wired {
     pub lifecycle: Option<steve_channels::lifecycle::ConnectionRuntime>,
     /// Unified deterministic health watch & silent-failure alert engine (B-24).
     pub health_watch: Option<Arc<crate::health_watch::HealthWatch>>,
+    /// Shared contacts `Ports` assembled once in `domain::accounts` (exposed for wiring verification).
+    #[doc(hidden)]
+    pub ports: steve_modules::contacts::Ports,
     /// Steve's tools as a Node reaches them (in-crate tests drive the bridge with them).
     #[cfg(test)]
     pub(crate) tool_service: Arc<tool_service::ToolService>,

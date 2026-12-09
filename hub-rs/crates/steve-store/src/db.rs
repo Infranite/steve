@@ -413,6 +413,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/197.sql"),
     // 198: platform-neutral conversation scopes, turns, tasks, mutations, knowledge, and chan_messages.root_id (#1262).
     include_str!("../migrations/198.sql"),
+    // 199: allow `'owner_reattributed'` in `memory_entries.origin_class` for self-merge/me-party reattribution (#1261).
+    include_str!("../migrations/199.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

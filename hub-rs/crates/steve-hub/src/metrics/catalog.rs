@@ -815,6 +815,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Digest Bot binding rejections. Label: reason (outside_team).",
     ),
     MetricSpec::counter(
+        "steve_digest_memory_subject_rejected_total",
+        Count,
+        "Digest memory entries rejected during explicit subject validation. Label: reason (existing_memory, empty_id, not_in_candidates, invalid_target).",
+    ),
+    MetricSpec::counter(
+        "steve_digest_memory_subject_total",
+        Count,
+        "Digest memory entries accepted into ingestion by resolved subject attribution (covers both explicit about targets and inferred span attribution). Labels: subject_type (me, party, project), via (participant, space_team, connection_org, item_project, matter_project, matter_item_project, inferred).",
+    ),
+    MetricSpec::counter(
         "steve_digest_parent_summary_updates_total",
         Count,
         "Recomputations of daily digest parent summary progress. Label: trigger (batch_started, batch_lease, batch_closed, packet_finish, packet_failed, chunk).",
@@ -1452,10 +1462,40 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Per-member workspace setting updates. Labels: setting (away_hours, notify_seen), source (api, draft, undo).",
     ),
+    MetricSpec::counter(
+        "steve_memory_non_primary_member_parties_total",
+        Count,
+        "Verified non-primary member or secondary co-owner parties retained in per-party memory files.",
+    ),
     MetricSpec::gauge(
         "steve_memory_observations_pending",
         Count,
         "Pending memory observations awaiting corroboration across workspaces.",
+    ),
+    MetricSpec::counter(
+        "steve_memory_party_move_rollbacks_total",
+        Count,
+        "Filesystem rollbacks triggered when a transactional party-memory move failed to commit.",
+    ),
+    MetricSpec::counter(
+        "steve_memory_party_moves_total",
+        Count,
+        "Party memory entries handled across contact merges or self-reattribution. Labels: mode (read_only, propose, direct_write), result (skipped, proposed, moved).",
+    ),
+    MetricSpec::counter(
+        "steve_memory_party_splits_total",
+        Count,
+        "Contact split operations that restored previously moved party memory records.",
+    ),
+    MetricSpec::counter(
+        "steve_memory_party_sweep_entries_total",
+        Count,
+        "Party memory entries reconciled during background workspace party-memory sweeps.",
+    ),
+    MetricSpec::counter(
+        "steve_memory_party_sweep_runs_total",
+        Count,
+        "Workspace party-memory consistency reconciliation sweeps started.",
     ),
     MetricSpec::counter(
         "steve_memory_reconcile_total",
@@ -1481,6 +1521,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_memory_synthesis_tokens_total",
         Count,
         "Model tokens consumed by event-driven memory overview synthesis. Labels: kind, direction (input, output).",
+    ),
+    MetricSpec::counter(
+        "steve_memory_unverified_me_parties_total",
+        Count,
+        "Active parties with user_id set but no structural me proof flagged during workspace reconciliation.",
     ),
     MetricSpec::counter(
         "steve_memory_uses_total",
@@ -2367,6 +2412,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_scope_lifecycle_total",
         Count,
         "Persistent conversation scope lifecycle transitions and skips. Labels: surface, scope_kind, action.",
+    ),
+    MetricSpec::counter(
+        "steve_scope_reaction_total",
+        Count,
+        "Deterministic instant acknowledgment and append-only terminal channel reactions. Labels: surface (channel, web), intent (inspect, action, questioning, approve, thanks, greeting, done, failed, cleared), outcome (sent, appended_done, appended_failed, fallback_ack, skipped, silent_guard).",
     ),
     MetricSpec::histogram(
         "steve_scope_turn_duration_seconds",

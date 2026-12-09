@@ -23,8 +23,8 @@ pub use memory_files::{
     MemoryKind, MemoryRevisionRow, MemoryRevisions, NewMemoryEntry, NewMemoryEvidence,
     NewMemoryRevision, NewObservation, NewRejectedPattern, ObservationEvidenceRef, ObservationRow,
     ObservationStatus, Observations, OriginClass, ReconcileUpdate, RejectedPatternRow,
-    RejectedPatterns, RejectionReason, RevisionOp, RevisionStatus, SourceRole, SourceTrustTier,
-    WriteMode,
+    RejectedPatterns, RejectionReason, RelocateEntry, RevisionOp, RevisionStatus, SourceRole,
+    SourceTrustTier, WriteMode,
 };
 pub use proposals::{NewProjectProposal, ProjectProposal, ProjectProposals};
 pub use records::{ChatRecord, ItemRecord, RecordSearch};

@@ -158,7 +158,9 @@ pub(super) const PARTY_COLUMNS: [&str; 21] = [
     "updated",
 ];
 
-fn parties() -> SelectStatement {
+pub const CANONICAL_PARTY_MAX_HOPS: usize = 32;
+
+pub(super) fn parties() -> SelectStatement {
     Query::select()
         .from("parties")
         .columns(PARTY_COLUMNS)
@@ -614,7 +616,7 @@ impl<C: Read> Contacts<'_, C> {
 
     pub fn current_party(&mut self, id: &str) -> Result<Option<Party>> {
         let mut party = self.party(id)?;
-        for _ in 0..32 {
+        for _ in 0..CANONICAL_PARTY_MAX_HOPS {
             let Some(next) = party
                 .as_ref()
                 .filter(|p| p.status == "merged")

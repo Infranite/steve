@@ -2603,14 +2603,19 @@ async fn e2e_delegated_user_same_thread_append_owner_example_http_finish_and_wit
         "Chinese thread must remain strictly Chinese"
     );
 
+    let expected_initial = EmojiRef::unicode(
+        steve_channels::fast_reaction::pick("排查发布流水线为什么没有在 13:37 触发自动构建")
+            .emoji(),
+    );
     eventually_sync(
-        "delegated trigger replaces Ack with Done reaction over UDS",
+        "delegated trigger preserves initial intent reaction and appends Done over UDS",
         || {
             e.delegated_fake
                 .stored_message(&trigger_loc)
                 .is_some_and(|m| {
-                    m.reactions.len() == 1
-                        && m.reactions[0].2
+                    m.reactions.len() == 2
+                        && m.reactions[0].2 == expected_initial
+                        && m.reactions[1].2
                             == EmojiRef::unicode(SemanticReaction::Done.default_unicode())
                 })
         },
@@ -4084,6 +4089,7 @@ async fn scenario_g0_bot_notice_and_propose_silent_through_lifecycle() {
                 participation_mode: steve_types::ParticipationMode::Active,
                 trigger: None,
                 burst_message_ids: Vec::new(),
+                instant_intent: None,
             },
             "me",
         )

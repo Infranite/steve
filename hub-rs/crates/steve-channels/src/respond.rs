@@ -163,6 +163,9 @@ pub struct Plan {
     /// All inbound message ids belonging to the same burst turn (populated by [`crate::Replies`]
     /// when a burst spans multiple messages, so multimodal prep covers the whole burst; #268/#278).
     pub burst_message_ids: Vec<String>,
+    /// Deterministic instant emoji reaction intent populated solely for accepted owner commands so
+    /// reaction dispatch happens once immediately after `begin_handoff`.
+    pub instant_intent: Option<steve_types::ReactionIntent>,
 }
 
 /// Structured compose & delivery provenance captured by a C4 [`Responder`] when a turn bypasses
@@ -557,7 +560,7 @@ impl Channels {
         // `Act::CreateItem` checks space intake policy and only places `👀` if it materializes an
         // item directly for a human requester inside `Replies`.
         if !uses_bot_live_card && plan.act != Act::CreateItem {
-            self.react_ack(&plan.message_id).await;
+            self.react_for_plan(plan).await;
         }
         let command = plan.trigger.is_some();
         // why a trigger word got no answer, in the words of what failed

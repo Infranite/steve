@@ -192,6 +192,19 @@ pub fn compute_confidence(input: &ConfidenceInput) -> ConfidenceTier {
     if input.has_conflict {
         return ConfidenceTier::Contested;
     }
+    // Check `OwnerReattributed` before `correction_count > 0`: memories carried from a merged or
+    // swept `party` row into `me.md` must stay below `Verified` until the owner explicitly
+    // edits or verifies them inside `me.md`.
+    if input.origin_class == OriginClass::OwnerReattributed {
+        if input.source_tier == SourceTrustTier::Tier3External {
+            return ConfidenceTier::Contested;
+        }
+        return if input.episode_count >= input.promote_min_episodes.max(1) {
+            ConfidenceTier::Corroborated
+        } else {
+            ConfidenceTier::Provisional
+        };
+    }
     if input.correction_count > 0 {
         return ConfidenceTier::Verified;
     }
@@ -220,6 +233,59 @@ pub fn compute_confidence(input: &ConfidenceInput) -> ConfidenceTier {
                 ConfidenceTier::Provisional
             }
         }
+        OriginClass::OwnerReattributed => unreachable!("handled above"),
+    }
+}
+
+/// Reason a non-`me` party entry is collapsing into `me.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReattributionCause {
+    /// Confirmed merge (`from -> into`) into the verified primary owner's `me` party.
+    ConfirmedSelfMerge,
+    /// Startup reconciliation collapsed the verified primary owner's `people/<me>.md` entries into `me.md`.
+    VerifiedSelfPartySweep,
+}
+
+/// Target provenance and trust ceiling when reattributing a non-`me` party entry into `me.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReattributionPlan {
+    pub origin_class: OriginClass,
+    pub source_tier: SourceTrustTier,
+    pub confidence_tier: ConfidenceTier,
+    pub verified_at: Option<i64>,
+}
+
+/// Computes target provenance and confidence when an entry from a `party` subject collapses into
+/// the verified primary owner's `me.md` (`me:me`).
+///
+/// Reattributed entries receive [`SourceTrustTier::Tier1Owner`] so [`is_external_blocked`] allows
+/// `me.md` storage, and [`OriginClass::OwnerReattributed`] so [`compute_confidence`] never promotes
+/// them to [`ConfidenceTier::Verified`] without an explicit owner edit or verification.
+pub fn reattribute_on_self_merge(
+    cause: ReattributionCause,
+    old_origin: OriginClass,
+    old_tier: SourceTrustTier,
+    old_has_conflict: bool,
+    episode_count: i64,
+    promote_min_episodes: i64,
+) -> ReattributionPlan {
+    let _ = (cause, old_origin, old_tier);
+    let origin_class = OriginClass::OwnerReattributed;
+    let source_tier = SourceTrustTier::Tier1Owner;
+    let confidence_tier = compute_confidence(&ConfidenceInput {
+        origin_class,
+        source_tier,
+        episode_count,
+        correction_count: 0,
+        has_conflict: old_has_conflict,
+        is_explicit_rule: false,
+        promote_min_episodes,
+    });
+    ReattributionPlan {
+        origin_class,
+        source_tier,
+        confidence_tier,
+        verified_at: None,
     }
 }
 
@@ -372,5 +438,65 @@ mod tests {
             enforce_disclosure_ceiling(Level::Public, false),
             Level::Public
         );
+    }
+
+    #[test]
+    fn owner_reattributed_never_auto_verifies() {
+        let base = ConfidenceInput {
+            origin_class: OriginClass::OwnerReattributed,
+            source_tier: SourceTrustTier::Tier1Owner,
+            episode_count: 1,
+            correction_count: 3,
+            has_conflict: false,
+            is_explicit_rule: true,
+            promote_min_episodes: PROMOTE_MIN_EPISODES,
+        };
+        assert_eq!(compute_confidence(&base), ConfidenceTier::Provisional);
+        assert_eq!(
+            compute_confidence(&ConfidenceInput {
+                episode_count: 2,
+                ..base
+            }),
+            ConfidenceTier::Corroborated
+        );
+        assert_eq!(
+            compute_confidence(&ConfidenceInput {
+                has_conflict: true,
+                ..base
+            }),
+            ConfidenceTier::Contested
+        );
+        assert_eq!(
+            compute_confidence(&ConfidenceInput {
+                source_tier: SourceTrustTier::Tier3External,
+                episode_count: 5,
+                ..base
+            }),
+            ConfidenceTier::Contested
+        );
+
+        let from_external = reattribute_on_self_merge(
+            ReattributionCause::ConfirmedSelfMerge,
+            OriginClass::ExternalEntity,
+            SourceTrustTier::Tier3External,
+            false,
+            2,
+            PROMOTE_MIN_EPISODES,
+        );
+        assert_eq!(from_external.origin_class, OriginClass::OwnerReattributed);
+        assert_eq!(from_external.source_tier, SourceTrustTier::Tier1Owner);
+        assert_eq!(from_external.confidence_tier, ConfidenceTier::Corroborated);
+        assert_eq!(from_external.verified_at, None);
+
+        let conflicted = reattribute_on_self_merge(
+            ReattributionCause::VerifiedSelfPartySweep,
+            OriginClass::OwnerExplicit,
+            SourceTrustTier::Tier1Owner,
+            true,
+            5,
+            PROMOTE_MIN_EPISODES,
+        );
+        assert_eq!(conflicted.confidence_tier, ConfidenceTier::Contested);
+        assert_eq!(conflicted.verified_at, None);
     }
 }

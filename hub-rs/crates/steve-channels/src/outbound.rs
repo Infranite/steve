@@ -2130,7 +2130,7 @@ struct SendBody {
     fresh_first_attempt: bool,
 }
 
-fn is_owner_trigger_source(
+pub(crate) fn is_owner_trigger_source(
     r: &mut impl steve_store::Read,
     ws: &str,
     space: &SpaceRow,
@@ -2594,7 +2594,7 @@ impl SendAttempt<'_> {
             }
             DeferDecision::Expired => {
                 let r = self.outbox.failed(ch, row, self.auth, error, None, claim);
-                ch.react_answered(&row.id, false).await;
+                self.react_failed_if_terminal(&r).await;
                 r
             }
         }
@@ -2631,7 +2631,7 @@ impl SendAttempt<'_> {
         Ok(None)
     }
 
-    fn connection(
+    async fn connection(
         &self,
     ) -> ChannelResult<Result<steve_modules::accounts::connections::ConnCx, SendOutcome>> {
         let ch = self.ch;
@@ -2646,8 +2646,18 @@ impl SendAttempt<'_> {
                     self.outbox
                         .unknown(ch, row, &error.to_string(), self.claim)?
                 } else {
-                    self.outbox
-                        .failed(ch, row, self.auth, &error.to_string(), None, self.claim)?
+                    let r = self.outbox.failed(
+                        ch,
+                        row,
+                        self.auth,
+                        &error.to_string(),
+                        None,
+                        self.claim,
+                    );
+                    if self.is_owner_trigger_attempt() {
+                        self.react_failed_if_terminal(&r).await;
+                    }
+                    r?
                 };
                 Ok(Err(outcome))
             }
@@ -2709,41 +2719,7 @@ impl SendAttempt<'_> {
         let in_thread = self.prepared.in_thread;
         let text = &body.text;
         let at = body.at.clone();
-        let needs_owner_trigger_check = mode == Mode::Own
-            && match self.auth {
-                Auth::Trigger { .. } => true,
-                Auth::Decision { .. } => row.on_behalf == "proxy",
-                _ => false,
-            };
-        let owner_command = if needs_owner_trigger_check {
-            ch.store()
-                .read(|r| -> ChannelResult<bool> {
-                    match self.auth {
-                        Auth::Trigger { source } => {
-                            is_owner_trigger_source(r, &row.ws, space, source)
-                        }
-                        Auth::Decision { .. } => {
-                            let bound = message_repo::bound_sources(r, row)?;
-                            if !bound.is_empty() {
-                                for src_id in &bound {
-                                    if !is_owner_trigger_source(r, &row.ws, space, src_id)? {
-                                        return Ok(false);
-                                    }
-                                }
-                                Ok(true)
-                            } else if let Some((src_id, _)) = source_of_row(r, row)? {
-                                is_owner_trigger_source(r, &row.ws, space, &src_id)
-                            } else {
-                                Ok(false)
-                            }
-                        }
-                        _ => Ok(false),
-                    }
-                })
-                .unwrap_or(false)
-        } else {
-            false
-        };
+        let owner_command = self.is_owner_trigger_attempt();
         match (mode, self.outbox.as_user.get(adapter)) {
             (Mode::Own, Some(u)) => {
                 let to = match &row.reply_to {
@@ -2797,6 +2773,58 @@ impl SendAttempt<'_> {
         }
     }
 
+    fn is_owner_trigger_attempt(&self) -> bool {
+        let row = self.row;
+        let space = &self.prepared.space;
+        let needs_check = self.prepared.mode == Mode::Own
+            && match self.auth {
+                Auth::Trigger { .. } => true,
+                Auth::Decision { .. } => row.on_behalf == "proxy",
+                _ => false,
+            };
+        if !needs_check {
+            return false;
+        }
+        self.ch
+            .store()
+            .read(|r| -> ChannelResult<bool> {
+                match self.auth {
+                    Auth::Trigger { source } => is_owner_trigger_source(r, &row.ws, space, source),
+                    Auth::Decision { .. } => {
+                        let bound = message_repo::bound_sources(r, row)?;
+                        if !bound.is_empty() {
+                            for src_id in &bound {
+                                if !is_owner_trigger_source(r, &row.ws, space, src_id)? {
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(true)
+                        } else if let Some((src_id, _)) = source_of_row(r, row)? {
+                            is_owner_trigger_source(r, &row.ws, space, &src_id)
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                    _ => Ok(false),
+                }
+            })
+            .unwrap_or(false)
+    }
+
+    async fn react_failed_if_terminal(&self, outcome: &ChannelResult<SendOutcome>) {
+        if !matches!(
+            outcome,
+            Ok(SendOutcome::Failed { .. } | SendOutcome::Blocked { .. })
+        ) {
+            return;
+        }
+        if self.is_owner_trigger_attempt() {
+            self.ch.react_inline_failed(&self.row.id).await;
+        } else {
+            self.ch.react_answered(&self.row.id, false).await;
+        }
+    }
+
     async fn sent(&self, out: Sent, text: &str) -> ChannelResult<SendOutcome> {
         let ch = self.ch;
         let row = self.row;
@@ -2839,7 +2867,11 @@ impl SendAttempt<'_> {
             return Ok(SendOutcome::Skipped);
         }
         self.outbox.clear_row_backoff(&row.id);
-        ch.react_answered(&row.id, true).await;
+        if self.is_owner_trigger_attempt() {
+            ch.react_inline_answered(&row.id).await;
+        } else {
+            ch.react_answered(&row.id, true).await;
+        }
         Ok(SendOutcome::Sent { external_id: ext })
     }
 
@@ -2887,7 +2919,7 @@ impl SendAttempt<'_> {
                 let r = self
                     .outbox
                     .failed(ch, &row, auth, &e.to_string(), block, claim);
-                ch.react_answered(&row.id, false).await;
+                self.react_failed_if_terminal(&r).await;
                 r
             }
         }
@@ -3883,7 +3915,7 @@ impl Outbox {
         if let Some(outcome) = attempt.waits_for_connection().await? {
             return Ok(outcome);
         }
-        let cx = match attempt.connection()? {
+        let cx = match attempt.connection().await? {
             Ok(cx) => cx,
             Err(outcome) => return Ok(outcome),
         };
@@ -5293,6 +5325,26 @@ impl ReturnToSource {
     }
 }
 
+fn is_thread_append_bound(ch: &Channels, ws: &str, item_id: &str) -> bool {
+    match ch
+        .store()
+        .read(|r| steve_store::channel_task_bindings::get(r, ws, item_id))
+    {
+        Ok(Some(binding)) => {
+            binding.reporting_mode
+                == steve_store::channel_task_bindings::TaskReportingMode::ThreadAppend
+        }
+        Ok(None) => false,
+        Err(err) => {
+            tracing::warn!(
+                item = item_id,
+                "failed to inspect channel_task_bindings before react_item_ended: {err}"
+            );
+            true
+        }
+    }
+}
+
 #[async_trait]
 impl ItemHooks for ReturnToSource {
     fn name(&self) -> &'static str {
@@ -5309,6 +5361,9 @@ impl ItemHooks for ReturnToSource {
             if let Err(e) = outbox.on_item_finished(&ch, &item).await {
                 tracing::warn!(item = %item.id, "back to the chat failed: {e}");
             }
+            if is_thread_append_bound(&ch, &item.workspace_id, &item.id) {
+                return;
+            }
             // the item ended: the message it came from is answered
             ch.react_item_ended(&item.workspace_id, &item.id, true)
                 .await;
@@ -5321,6 +5376,9 @@ impl ItemHooks for ReturnToSource {
         };
         let item = item.clone();
         tokio::spawn(async move {
+            if is_thread_append_bound(&ch, &item.workspace_id, &item.id) {
+                return;
+            }
             ch.react_item_ended(&item.workspace_id, &item.id, false)
                 .await;
         });
@@ -6851,5 +6909,287 @@ impl steve_runtime::due::DueSource for QueueDue {
             .await
             .map(|_| ())
             .map_err(|e| steve_runtime::due::DueError(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod reaction_r2_tests {
+    use super::*;
+    use crate::fake::channel::FakeChannel;
+    use crate::reactions::tests::setup_harness;
+    use steve_channel_api::{ReactionOp, ReactionValue, SemanticReaction};
+    use steve_modules::testkit::WS;
+    use steve_store::NewItem;
+    use steve_store::base::ObjRef;
+    use steve_store::base::links::{self, NewLink};
+    use steve_store::channel_message_repo::reactions as rx_repo;
+    use steve_store::channel_task_bindings::{BindTaskChannel, TaskReportingMode};
+    use steve_types::ReactionIntent;
+
+    #[tokio::test]
+    async fn return_to_source_skips_thread_append_bound_items_on_finish_and_drop() {
+        let h = setup_harness().await;
+        let now = h.ch.now();
+        let inbound =
+            h.ch.on_message(
+                WS,
+                &h.bot_conn,
+                FakeChannel::message("C_OPS", "m_ta_hook", "ulilei", "修一下构建"),
+            )
+            .await
+            .expect("ingest");
+        h.ch.react_instant_intent(&inbound.message_id, ReactionIntent::Action)
+            .await;
+        h.ch.react_settled(&inbound.message_id).await;
+        assert_eq!(h.bot_driver.recorded().len(), 1);
+
+        let item = h
+            .env
+            .store()
+            .items()
+            .create(
+                WS,
+                &NewItem {
+                    title: "修一下构建".into(),
+                    goal: "修复失败".into(),
+                    bot_id: String::new(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: Vec::new(),
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
+                },
+            )
+            .expect("create item")
+            .expect("item row");
+        let item_id = item.id.clone();
+        h.env
+            .store()
+            .write(|w| {
+                let mut links = links::Links(w);
+                links.add(
+                    WS,
+                    &NewLink::new(
+                        ObjRef::new("item", &item_id),
+                        "from",
+                        ObjRef::new("chan_message", &inbound.message_id),
+                        crate::replies::LINK_SOURCE,
+                    ),
+                )?;
+                steve_store::channel_message_repo::ingress::link_item(
+                    w,
+                    &inbound.message_id,
+                    &item_id,
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .expect("link item");
+
+        assert!(!is_thread_append_bound(&h.ch, WS, &item_id));
+        h.env
+            .store()
+            .write(|w| {
+                steve_store::channel_task_bindings::bind(
+                    w,
+                    &BindTaskChannel {
+                        task_id: &item_id,
+                        workspace_id: WS,
+                        connection_id: &h.bot_conn,
+                        space_id: &inbound.space_id,
+                        thread_key: Some("th_1"),
+                        root_message_id: Some(&inbound.message_id),
+                        status_message_id: None,
+                        reporting_mode: TaskReportingMode::ThreadAppend,
+                        requester_principal_id: Some("ulilei"),
+                        requester_name: Some("李雷"),
+                        now_ms: now,
+                    },
+                )
+            })
+            .expect("bind thread append");
+        assert!(is_thread_append_bound(&h.ch, WS, &item_id));
+
+        let item = h.env.store().items().get(&item_id).unwrap().unwrap();
+        let late = LateChannels::new();
+        late.set(&h.ch);
+        let outbox = Arc::new(Outbox::new(OutLink::new()));
+        let hooks = ReturnToSource::new(outbox, late);
+        hooks.on_finished(&item).await;
+        hooks.on_dropped(&item).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        h.ch.react_settled(&inbound.message_id).await;
+
+        assert_eq!(
+            h.bot_driver.recorded().len(),
+            1,
+            "ReturnToSource must not remove or double-append reactions for ThreadAppend items"
+        );
+        let row = h
+            .env
+            .store()
+            .read(|r| rx_repo::get(r, &inbound.message_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "ack");
+    }
+
+    #[tokio::test]
+    async fn owner_trigger_attempt_covers_decision_proxy_and_skipped_failed_does_not_append() {
+        let h = setup_harness().await;
+        let inbound =
+            h.ch.on_message(
+                WS,
+                &h.self_conn,
+                FakeChannel::message("C_SELF", "m_dec_owner", "upx", "/bot 帮我发通知"),
+            )
+            .await
+            .expect("ingest owner cmd");
+        let out_msg =
+            h.ch.on_message(
+                WS,
+                &h.self_conn,
+                FakeChannel::message("C_SELF", "m_dec_out", "upx", "outbound row"),
+            )
+            .await
+            .expect("ingest out placeholder");
+        steve_store::testkit::channels::seed::connections::set_channel_trigger(
+            h.env.store(),
+            &serde_json::json!({
+                "on": true,
+                "words": ["/bot"],
+                "where": [inbound.space_id],
+                "mark": true
+            })
+            .to_string(),
+            &h.self_conn,
+        )
+        .expect("trigger");
+
+        h.ch.react_instant_intent(&inbound.message_id, ReactionIntent::Action)
+            .await;
+        h.ch.react_settled(&inbound.message_id).await;
+        h.env
+            .store()
+            .write(|w| rx_repo::expect_answer(w, &inbound.message_id, &out_msg.message_id))
+            .expect("bind answer");
+
+        let space = h
+            .env
+            .store()
+            .read(|r| steve_store::channel_spaces::rows::get_in_workspace(r, WS, &inbound.space_id))
+            .unwrap()
+            .unwrap();
+        let outbox = Outbox::new(OutLink::new());
+        let auth = Auth::Decision {
+            id: "dec_owner".into(),
+        };
+        let make_row = |on_behalf: &str| OutRow {
+            id: out_msg.message_id.clone(),
+            ws: WS.into(),
+            space_id: inbound.space_id.clone(),
+            text: "通知内容".into(),
+            reply_to: Some("m_dec_owner".into()),
+            thread_key: None,
+            sender_account_id: None,
+            persona_id: None,
+            on_behalf: on_behalf.into(),
+            status: "pending".into(),
+            decision_id: Some("dec_owner".into()),
+            sent: None,
+        };
+        let prepared_own = PreparedSend {
+            space: space.clone(),
+            mode: Mode::Own,
+            adapter: FakeChannel::ID.into(),
+            text: "通知内容".into(),
+            at: Vec::new(),
+            in_thread: false,
+        };
+        let prepared_bot = PreparedSend {
+            space,
+            mode: Mode::Bot,
+            adapter: FakeChannel::ID.into(),
+            text: "通知内容".into(),
+            at: Vec::new(),
+            in_thread: false,
+        };
+
+        let proxy_row = make_row("proxy");
+        let self_attempt = SendAttempt {
+            outbox: &outbox,
+            ch: &h.ch,
+            row: &proxy_row,
+            auth: &auth,
+            prepared: &prepared_own,
+            claim: 1,
+            again: false,
+        };
+        assert!(self_attempt.is_owner_trigger_attempt());
+
+        let non_proxy_row = make_row("assistant");
+        let non_proxy_attempt = SendAttempt {
+            outbox: &outbox,
+            ch: &h.ch,
+            row: &non_proxy_row,
+            auth: &auth,
+            prepared: &prepared_own,
+            claim: 1,
+            again: false,
+        };
+        assert!(!non_proxy_attempt.is_owner_trigger_attempt());
+
+        let bot_attempt = SendAttempt {
+            outbox: &outbox,
+            ch: &h.ch,
+            row: &proxy_row,
+            auth: &auth,
+            prepared: &prepared_bot,
+            claim: 1,
+            again: false,
+        };
+        assert!(!bot_attempt.is_owner_trigger_attempt());
+
+        // Claim-loss / discarded draft returning `SendOutcome::Skipped` must not append Failed.
+        self_attempt
+            .react_failed_if_terminal(&Ok(SendOutcome::Skipped))
+            .await;
+        assert_eq!(h.self_driver.recorded().len(), 1);
+        let row_after_skip = h
+            .env
+            .store()
+            .read(|r| rx_repo::get(r, &inbound.message_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_after_skip.state, "ack");
+
+        // Terminal `SendOutcome::Failed` appends Failed without removing the initial emoji.
+        self_attempt
+            .react_failed_if_terminal(&Ok(SendOutcome::Failed {
+                error: "rejected".into(),
+                decision_id: "dec_fail".into(),
+            }))
+            .await;
+        let calls = h.self_driver.recorded();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|c| c.op == ReactionOp::Add));
+        assert_eq!(
+            calls[1].reaction,
+            ReactionValue::Semantic {
+                semantic: SemanticReaction::Failed,
+            }
+        );
+        let row_after_fail = h
+            .env
+            .store()
+            .read(|r| rx_repo::get(r, &inbound.message_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_after_fail.state, "failed");
     }
 }

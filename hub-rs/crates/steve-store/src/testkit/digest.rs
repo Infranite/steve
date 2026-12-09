@@ -546,6 +546,90 @@ pub fn acknowledge_counted(w: &mut W<'_>, ws: &str, conv: &str, ids: &[String]) 
     Ok(count.load(Ordering::SeqCst))
 }
 
+pub fn ensure_test_workspace(w: &mut W<'_>, ws: &str, name: &str) -> Result<()> {
+    w.conn.execute(
+        "INSERT OR IGNORE INTO workspaces(id, name, created) VALUES (?1, ?2, 1)",
+        params![ws, name],
+    )?;
+    Ok(())
+}
+
+pub fn seed_project(w: &mut W<'_>, ws: &str, id: &str, name: &str, archived: bool) -> Result<()> {
+    w.conn.execute(
+        "INSERT INTO projects(id, workspace_id, name, path, kind, archived, created, updated)
+         VALUES (?1, ?2, ?3, ?4, 'dir', ?5, 1, 1)",
+        params![id, ws, name, format!("/tmp/{id}"), i64::from(archived)],
+    )?;
+    Ok(())
+}
+
+pub fn seed_team_space(w: &mut W<'_>, ws: &str, party_id: &str, space_id: &str) -> Result<()> {
+    w.conn.execute(
+        "INSERT INTO team_details(party_id, workspace_id, kind, space_id)
+         VALUES (?1, ?2, 'team', ?3)",
+        params![party_id, ws, space_id],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn seed_space_connection(
+    w: &mut W<'_>,
+    conn_ws: &str,
+    identity_ws: &str,
+    space_id: &str,
+    conn_id: &str,
+    org_party_id: &str,
+    status: &str,
+    tenant_kind: &str,
+    ordinal: i64,
+    left_at: Option<i64>,
+    actor: &str,
+) -> Result<()> {
+    let acc_id = format!("acc_{conn_id}");
+    w.conn.execute(
+        "INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, source, created, updated)
+         VALUES (?1, ?2, 'test', 'im', ?3, 'bot', ?1, ?1, 'connect', 1, 1)",
+        params![acc_id, conn_ws, org_party_id],
+    )?;
+    w.conn.execute(
+        "INSERT INTO connections(id, workspace_id, account_id, adapter, auth, status, tenant_kind, org_party_id, created_by, created, updated)
+         VALUES (?1, ?2, ?3, 'feishu', 'oauth', ?4, ?5, ?6, ?7, 1, 1)",
+        params![conn_id, conn_ws, acc_id, status, tenant_kind, org_party_id, actor],
+    )?;
+    w.conn.execute(
+        "INSERT INTO space_identities(space_id, connection_id, workspace_id, joined, ordinal, left_at)
+         VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+        params![space_id, conn_id, identity_ws, ordinal, left_at],
+    )?;
+    Ok(())
+}
+
+pub fn seed_item_with_project(
+    w: &mut W<'_>,
+    ws: &str,
+    id: &str,
+    no: i64,
+    title: &str,
+    project_id: &str,
+) -> Result<()> {
+    w.conn.execute(
+        "INSERT INTO items(id, workspace_id, no, title, phase, project_id, created, updated)
+         VALUES (?1, ?2, ?3, ?4, 'active', ?5, 1, 1)",
+        params![id, ws, no, title, project_id],
+    )?;
+    Ok(())
+}
+
+pub fn set_message_owner_sender(w: &mut W<'_>, msg_id: &str, party_id: &str) -> Result<()> {
+    w.conn.execute(
+        "UPDATE chan_messages SET direction = 'out', sender_party_id = ?1 WHERE id = ?2",
+        params![party_id, msg_id],
+    )?;
+    digest::sync_message(w.conn, Source::ChanMessage, msg_id, None)?;
+    Ok(())
+}
+
 pub struct Audit(pub Store);
 
 impl Drop for Audit {

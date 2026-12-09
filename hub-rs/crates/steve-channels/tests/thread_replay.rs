@@ -813,7 +813,7 @@ async fn w34_thread_replay_channels_out_14_converse_web_fallback_zero_outbound()
     let react_done =
         inspect::messages::chan_reaction_state_by_message(h.env.store(), &a.message_id).unwrap()
             == json!("done");
-    let saw_done_reaction = h.fake.reactions_on("d_w1").contains(&ReactionKind::Done);
+    let kept_ack_only = h.fake.reactions_on("d_w1") == vec![ReactionKind::Ack];
     report.case(
         "chan.out.14_converse_web_fallback_zero_outbound",
         &[
@@ -822,7 +822,7 @@ async fn w34_thread_replay_channels_out_14_converse_web_fallback_zero_outbound()
                 "zero_provider_sends",
                 h.fake.send_calls.lock().unwrap().is_empty(),
             ),
-            ("reaction_finished_done", react_done && saw_done_reaction),
+            ("reaction_finished_done", react_done && kept_ack_only),
         ],
         &[],
     );
