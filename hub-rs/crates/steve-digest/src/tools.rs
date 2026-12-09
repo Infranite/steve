@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use steve_modules::contacts::mcp::McpCx;
 use steve_modules::{ApiError, ApiResult, Caller, Modules};
 use steve_store::auto_outputs::{self, AutoOutputError};
+use steve_store::base::ObjRef;
 use steve_store::digest::{NewChange, NewSummary};
 use steve_store::{StoreError, W};
 use steve_types::{
@@ -73,7 +74,10 @@ pub fn tools() -> Vec<Value> {
                     "headline": {"type": "string", "minLength": 1, "maxLength": 300}, "positions": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1}}}, "required": ["headline", "positions"]}},
                 "memories": {"type": "array", "maxItems": 10, "items": {"type": "object", "additionalProperties": false, "properties": {
                     "id": {"type": "string"}, "text": {"type": "string", "minLength": 1, "maxLength": 2000}, "kind": {"type": "string", "enum": ["fact", "decision", "preference", "rule", "event"]},
-                    "first": {"type": "integer", "minimum": 1}, "last": {"type": "integer", "minimum": 1}, "matter": {"type": "string"}, "matter_at": {"type": "integer", "minimum": 1}, "supersedes": {"type": "string"}}, "required": ["first", "last"]}}
+                    "first": {"type": "integer", "minimum": 1}, "last": {"type": "integer", "minimum": 1}, "matter": {"type": "string"}, "matter_at": {"type": "integer", "minimum": 1}, "supersedes": {"type": "string"},
+                    "about": {"type": "object", "additionalProperties": false, "properties": {
+                        "type": {"type": "string", "enum": ["party", "project"]},
+                        "id": {"type": "string", "minLength": 1}}, "required": ["type", "id"]}}, "required": ["first", "last"]}}
             })),
             &["packet", "batch", "chunk", "segments"],
         ),
@@ -468,6 +472,12 @@ struct Exposure {
     positions: Vec<i64>,
 }
 #[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum DigestSubjectInput {
+    Party { id: String },
+    Project { id: String },
+}
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Memory {
     id: Option<String>,
@@ -478,6 +488,7 @@ struct Memory {
     matter: Option<String>,
     matter_at: Option<i64>,
     supersedes: Option<String>,
+    about: Option<DigestSubjectInput>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1014,13 +1025,60 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
             .map_err(auto_out_err)?;
             out["exposures"].as_array_mut().unwrap().push(json!(ao_id));
         }
+        let mut base_subject_candidates: std::collections::HashMap<
+            (String, String),
+            (u8, &'static str),
+        > = std::collections::HashMap::new();
+        if let Some(arr) = p.facts.get("subjects").and_then(Value::as_array) {
+            for raw in arr {
+                let Ok(cand) =
+                    serde_json::from_value::<crate::facts::CandidateSubject>(raw.clone())
+                else {
+                    continue;
+                };
+                let Some((rank, via)) = crate::facts::parse_subject_via(&cand.via) else {
+                    continue;
+                };
+                let norm_id = if cand.kind == "party" {
+                    steve_store::Contacts::new(w).canonical_party_id(&cx.ws, &cand.id)?
+                } else if cand.kind == "project" {
+                    cand.id
+                } else {
+                    continue;
+                };
+                let key = (cand.kind, norm_id);
+                match base_subject_candidates.get(&key) {
+                    Some((prev_rank, _)) if *prev_rank <= rank => {}
+                    _ => {
+                        base_subject_candidates.insert(key, (rank, via));
+                    }
+                }
+            }
+        }
+        let owner_me_party = if !user.is_empty() {
+            match steve_store::Contacts::new(w).user_party(&cx.ws, user)? {
+                Some(pid) => Some(steve_store::Contacts::new(w).canonical_party_id(&cx.ws, &pid)?),
+                None => None,
+            }
+        } else {
+            None
+        };
         for mm in a.memories {
             check_range(mm.first, mm.last)?;
             let r = range(&p, mm.first, mm.last)?;
             let range_msgs = messages(&p, mm.first, mm.last)?;
             let people = parties(&range_msgs);
+            let target = target_at(mm.matter, mm.matter_at)?;
             let (id, should_link) = match mm.id {
                 Some(id) => {
+                    if mm.about.is_some() {
+                        metrics::counter!(
+                            "steve_digest_memory_subject_rejected_total",
+                            "reason" => "existing_memory"
+                        )
+                        .increment(1);
+                        return Err(bad("existing memory index cannot rewrite subject"));
+                    }
                     if mm.supersedes.is_some() || mm.text.is_some() || mm.kind.is_some() {
                         return Err(bad("existing memory index cannot rewrite memory"));
                     }
@@ -1035,7 +1093,8 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                 }
                 None => {
                     use steve_knowledge::ingest::{
-                        IngestOutcome, fallback_policy_for_store, ingest_digest_memory_in,
+                        DigestSubject, IngestOutcome, fallback_policy_for_store,
+                        ingest_digest_memory_in,
                     };
                     use steve_store::knowledge::{MemoryKind, OriginClass, SourceTrustTier};
                     let text = mm
@@ -1061,6 +1120,78 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                             .filter(|status| status == "confirmed")
                             .ok_or_else(|| bad("superseded memory not visible or confirmed"))?;
                     }
+                    let (explicit_ref, metric_subject_type, metric_via): (
+                        Option<ObjRef>,
+                        &'static str,
+                        &'static str,
+                    ) = match mm.about {
+                        Some(input) => {
+                            let (kind, raw_id) = match input {
+                                DigestSubjectInput::Party { id } => ("party", id),
+                                DigestSubjectInput::Project { id } => ("project", id),
+                            };
+                            if raw_id.trim().is_empty() || raw_id != raw_id.trim() {
+                                metrics::counter!(
+                                    "steve_digest_memory_subject_rejected_total",
+                                    "reason" => "empty_id"
+                                )
+                                .increment(1);
+                                return Err(bad("memory subject id must not be empty"));
+                            }
+                            let norm_id = if kind == "party" {
+                                steve_store::Contacts::new(w).canonical_party_id(&cx.ws, &raw_id)?
+                            } else {
+                                raw_id
+                            };
+                            let key = (kind.to_string(), norm_id.clone());
+                            let mut matched = base_subject_candidates.get(&key).copied();
+                            if kind == "project"
+                                && let Some(ref mid) = target
+                            {
+                                for (pid, rank, via) in
+                                    crate::facts::collect_matter_projects(w, &cx.ws, mid)?
+                                {
+                                    if pid == norm_id && matched.is_none_or(|(prev, _)| rank < prev)
+                                    {
+                                        matched = Some((rank, via));
+                                    }
+                                }
+                            }
+                            let Some((_, via)) = matched else {
+                                metrics::counter!(
+                                    "steve_digest_memory_subject_rejected_total",
+                                    "reason" => "not_in_candidates"
+                                )
+                                .increment(1);
+                                return Err(bad("memory subject not in packet candidates"));
+                            };
+                            let subject_label = if kind == "party"
+                                && owner_me_party.as_deref() == Some(norm_id.as_str())
+                            {
+                                "me"
+                            } else {
+                                kind
+                            };
+                            (Some(ObjRef::new(kind, &norm_id)), subject_label, via)
+                        }
+                        None => {
+                            let mut has_other_party = false;
+                            for pid in &people {
+                                let cid = steve_store::Contacts::new(w)
+                                    .canonical_party_id(&cx.ws, pid)?;
+                                if owner_me_party.as_deref() != Some(cid.as_str()) {
+                                    has_other_party = true;
+                                    break;
+                                }
+                            }
+                            let subject_label = if has_other_party { "party" } else { "me" };
+                            (None, subject_label, crate::facts::SUBJECT_VIA_INFERRED)
+                        }
+                    };
+                    let subject = match explicit_ref.as_ref() {
+                        Some(obj_ref) => DigestSubject::Explicit(obj_ref),
+                        None => DigestSubject::InferFromParties(&people),
+                    };
                     // Determine trust provenance strictly from message authorship:
                     // ONLY spans where EVERY cited message is owner-authored (`all_mine`) qualify
                     // for `(Tier1Owner, OwnerExplicit)` fast-path writes. Any mixed or purely
@@ -1076,7 +1207,7 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                     };
                     let policy = fallback_policy_for_store(&m.store);
                     let evidence = format!("{} {}–{}", p.conv, r.first_id, r.last_id);
-                    let outcome = ingest_digest_memory_in(
+                    let outcome = match ingest_digest_memory_in(
                         w,
                         &policy,
                         &cx.ws,
@@ -1087,11 +1218,31 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                         mem_kind,
                         &text,
                         &evidence,
-                        &people,
+                        subject,
                         source_tier,
                         origin_class,
                         now,
-                    )?;
+                    ) {
+                        Ok(outcome) => {
+                            metrics::counter!(
+                                "steve_digest_memory_subject_total",
+                                "subject_type" => metric_subject_type,
+                                "via" => metric_via
+                            )
+                            .increment(1);
+                            outcome
+                        }
+                        Err(err) => {
+                            if explicit_ref.is_some() {
+                                metrics::counter!(
+                                    "steve_digest_memory_subject_rejected_total",
+                                    "reason" => "invalid_target"
+                                )
+                                .increment(1);
+                            }
+                            return Err(err);
+                        }
+                    };
                     let (id, status, should_link) = match &outcome {
                         IngestOutcome::Written { entry, .. } => (entry.id.clone(), "written", true),
                         IngestOutcome::Buffered { observation } => {
@@ -1156,7 +1307,6 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
             if id.is_empty() {
                 continue;
             }
-            let target = target_at(mm.matter, mm.matter_at)?;
             if should_link {
                 let added = memindex::link(
                     w,

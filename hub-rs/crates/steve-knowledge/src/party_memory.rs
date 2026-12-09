@@ -36,7 +36,7 @@ use crate::memory_file::{
     atomic_write_file, find_duplicate_active_entry, find_parsed_block, heading_for_kind,
     index_memory_entry_chunk, make_diff_preview, parse_memory_file, read_memory_file_at_root,
     read_memory_file_from_disk, reconcile_memory_file, remove_memory_file_if_exists,
-    render_append_block, render_remove_entry_block, target_rel_path, validate_rel_path,
+    render_append_block, render_remove_entry_block, target_rel_path_for_subject, validate_rel_path,
 };
 use crate::policy::{
     PROMOTE_MIN_EPISODES, ReattributionCause, compute_confidence, reattribute_on_self_merge,
@@ -630,7 +630,7 @@ fn determine_target_placement(
         return Ok(TargetPlacement {
             subject_type: "party".to_string(),
             subject_id: into_party_id.to_string(),
-            rel_path: target_rel_path("party", into_party_id),
+            rel_path: target_rel_path_for_subject("party", into_party_id, Some("contact")),
             doc_title: String::new(),
             reattribute: false,
             reattribution_cause: None,
@@ -643,15 +643,22 @@ fn determine_target_placement(
         .unverified_owner_parties
         .iter()
         .any(|p| p.id == into_party_id);
-    let doc_title = Contacts::new(tx)
+    let into_party = Contacts::new(tx)
         .party(into_party_id)?
+        .filter(|p| p.workspace_id == ws);
+    let into_rel_path = target_rel_path_for_subject(
+        "party",
+        into_party_id,
+        into_party.as_ref().map(|p| p.kind.as_str()),
+    );
+    let doc_title = into_party
         .map(|p| p.name)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| folder::default_title(&target_rel_path("party", into_party_id)));
+        .unwrap_or_else(|| folder::default_title(&into_rel_path));
     Ok(TargetPlacement {
         subject_type: "party".to_string(),
         subject_id: into_party_id.to_string(),
-        rel_path: target_rel_path("party", into_party_id),
+        rel_path: into_rel_path,
         doc_title,
         reattribute: false,
         reattribution_cause: None,

@@ -392,7 +392,7 @@ pub fn anchor_mems(
     let mut hits = Vec::new();
     let mut used_chars = 0usize;
     for m in Memories(c).anchors(viewer, anchors, now, query)? {
-        let names = about_names(c, &m.about)?;
+        let names = about_names(c, &viewer.ws, &m.about)?;
         let label = sync::mem_label(&m.kind, &names);
         let mut text = if names.is_empty() {
             m.text

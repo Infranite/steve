@@ -32,6 +32,19 @@ impl<C: Read> ProjectRows<'_, C> {
             |row| row.get(0),
         )
     }
+
+    /// Returns the name of an unarchived project belonging to `ws`.
+    pub fn active_name(&mut self, ws: &str, id: &str) -> Result<Option<String>> {
+        self.0.one(
+            Query::select()
+                .from("projects")
+                .column("name")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("id").eq(id))
+                .and_where(Expr::col("archived").eq(0_i64)),
+            |row| row.get(0),
+        )
+    }
 }
 
 impl<C: Read> TagRows<'_, C> {

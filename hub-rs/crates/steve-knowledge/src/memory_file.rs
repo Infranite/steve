@@ -434,19 +434,35 @@ pub fn safe_slug(raw: &str) -> String {
     }
 }
 
-/// Maps `(subject_type, subject_id)` to a clean, tool-agnostic relative path inside a memory dir.
-pub fn target_rel_path(subject_type: &str, subject_id: &str) -> String {
+/// Maps `(subject_type, subject_id, party_kind)` to a clean, tool-agnostic relative path inside
+/// a memory dir. Organization and team `party` entities stay stored with `subject_type = "party"`
+/// in the database and YAML front matter while residing under `orgs/{slug}.md`.
+pub fn target_rel_path_for_subject(
+    subject_type: &str,
+    subject_id: &str,
+    party_kind: Option<&str>,
+) -> String {
     let clean_id = subject_id
         .strip_prefix(UNRESOLVED_PREFIX)
         .unwrap_or(subject_id);
+    if (subject_type == "party" && matches!(party_kind, Some("org" | "team")))
+        || subject_type == "org"
+    {
+        return format!("orgs/{}.md", safe_slug(clean_id));
+    }
     match subject_type {
         "me" => "me.md".to_string(),
         "party" => format!("people/{}.md", safe_slug(clean_id)),
         "project" => format!("projects/{}.md", safe_slug(clean_id)),
         "repo" => format!("repos/{}.md", safe_slug(clean_id)),
-        "topic" | "org" => format!("topics/{}.md", safe_slug(clean_id)),
+        "topic" => format!("topics/{}.md", safe_slug(clean_id)),
         other => format!("{}/{}.md", safe_slug(other), safe_slug(clean_id)),
     }
+}
+
+/// Maps `(subject_type, subject_id)` to a clean, tool-agnostic relative path inside a memory dir.
+pub fn target_rel_path(subject_type: &str, subject_id: &str) -> String {
+    target_rel_path_for_subject(subject_type, subject_id, None)
 }
 
 /// Determines `(subject_type, subject_id)` from YAML front matter, falling back to directory layout.
@@ -473,6 +489,9 @@ pub fn infer_subject(rel_path: &str, front: &FrontMatter) -> (String, String) {
     }
     if let Some(rest) = norm.strip_prefix("people/") {
         return ("party".to_string(), stem_of(rest));
+    }
+    if let Some(rest) = norm.strip_prefix("orgs/") {
+        return ("org".to_string(), stem_of(rest));
     }
     if let Some(rest) = norm.strip_prefix("projects/") {
         return ("project".to_string(), stem_of(rest));
@@ -3965,5 +3984,57 @@ subject_id: me
             read_memory_file_at_root(&root_link_slash, "secret.md"),
             Err(ApiError::Invalid(_))
         ));
+
+        // Pre-seeded `orgs` directory symlink pointing outside root must be rejected before write.
+        let orgs_link = root_dir.path().join("orgs");
+        symlink(outside_dir.path(), &orgs_link).unwrap();
+        assert!(matches!(
+            atomic_write_file(root_dir.path(), "orgs/team-alpha.md", "escape"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            read_memory_file_at_root(root_dir.path(), "orgs/secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            remove_memory_file_if_exists(root_dir.path(), "orgs/secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(!outside_dir.path().join("team-alpha.md").exists());
+    }
+
+    #[test]
+    fn target_rel_path_for_subject_routes_orgs_and_infers_orgs_dir() {
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_team_1", Some("team")),
+            "orgs/pt_team_1.md"
+        );
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_org_1", Some("org")),
+            "orgs/pt_org_1.md"
+        );
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_person_1", Some("contact")),
+            "people/pt_person_1.md"
+        );
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_person_1", None),
+            "people/pt_person_1.md"
+        );
+        assert_eq!(target_rel_path("org", "acme"), "orgs/acme.md");
+        assert_eq!(target_rel_path("project", "prj_1"), "projects/prj_1.md");
+        assert_eq!(
+            infer_subject("orgs/acme.md", &FrontMatter::default()),
+            ("org".to_string(), "acme".to_string())
+        );
+        let party_front = FrontMatter {
+            subject_type: Some("party".to_string()),
+            subject_id: Some("pt_team_1".to_string()),
+            ..FrontMatter::default()
+        };
+        assert_eq!(
+            infer_subject("orgs/pt_team_1.md", &party_front),
+            ("party".to_string(), "pt_team_1".to_string())
+        );
     }
 }

@@ -556,7 +556,7 @@ fn digest_ingest_and_resolve_subject_write_to_merge_target_and_keep_tier_rules()
                 MemoryKind::Preference,
                 "Route release checklists to staging before prod",
                 "space:dm_a m1–m1",
-                std::slice::from_ref(&dup.id),
+                ingest::DigestSubject::InferFromParties(std::slice::from_ref(&dup.id)),
                 SourceTrustTier::Tier1Owner,
                 OriginClass::OwnerExplicit,
                 now,
@@ -582,7 +582,7 @@ fn digest_ingest_and_resolve_subject_write_to_merge_target_and_keep_tier_rules()
                 MemoryKind::Fact,
                 "External partner asserted an owner preference",
                 "space:ext_a m2–m2",
-                std::slice::from_ref(&dup.id),
+                ingest::DigestSubject::InferFromParties(std::slice::from_ref(&dup.id)),
                 SourceTrustTier::Tier3External,
                 OriginClass::ExternalEntity,
                 now + 10,
@@ -607,7 +607,7 @@ fn digest_ingest_and_resolve_subject_write_to_merge_target_and_keep_tier_rules()
                 MemoryKind::Fact,
                 "Demo Contact B owns staging cluster rotation",
                 "space:proj_1 m3–m3",
-                &[dup.id.clone(), bob_dup.id.clone()],
+                ingest::DigestSubject::InferFromParties(&[dup.id.clone(), bob_dup.id.clone()]),
                 SourceTrustTier::Tier3External,
                 OriginClass::ExternalEntity,
                 now + 20,
@@ -631,7 +631,7 @@ fn digest_ingest_and_resolve_subject_write_to_merge_target_and_keep_tier_rules()
                 MemoryKind::Fact,
                 "Demo Contact B owns staging cluster rotation",
                 "space:proj_2 m4–m4",
-                std::slice::from_ref(&bob_dup.id),
+                ingest::DigestSubject::InferFromParties(std::slice::from_ref(&bob_dup.id)),
                 SourceTrustTier::Tier3External,
                 OriginClass::ExternalEntity,
                 now + 30,
@@ -656,7 +656,7 @@ fn digest_ingest_and_resolve_subject_write_to_merge_target_and_keep_tier_rules()
                 MemoryKind::Fact,
                 "Demo Contact B timezone is UTC+8",
                 "space:proj_3 m5–m5",
-                std::slice::from_ref(&bob_dup.id),
+                ingest::DigestSubject::InferFromParties(std::slice::from_ref(&bob_dup.id)),
                 SourceTrustTier::Tier1Owner,
                 OriginClass::OwnerExplicit,
                 now + 40,
@@ -785,4 +785,419 @@ async fn production_shape_me_party_and_me_md_collapse_in_subjects_list() {
             .any(|x| x["type"] == "party" && x["id"] == me_party.id.as_str()),
         "me_party must not appear as duplicate party row alongside me:me: {subs}"
     );
+}
+
+#[tokio::test]
+async fn digest_explicit_org_and_project_subjects_contracts() {
+    use steve_knowledge::ingest::DigestSubject;
+    use steve_knowledge::party_memory::MemoryFileHooks;
+    use steve_modules::contacts::{MergeContext, MergeOrigin, PartyHooks};
+    use steve_store::testkit::digest as fixture;
+
+    let e = setup();
+    let (_viewer, _me_party) = contacts::start(&e.env.modules, &caller(WS, ME)).unwrap();
+    let now = e.env.modules.clock.now();
+    let (team, org_main, org_dup, other_ws_party, inactive_party) = e
+        .env
+        .store()
+        .write(|tx| {
+            let team = Contacts::new(tx).insert(
+                WS,
+                &NewParty {
+                    visibility: Visibility::Workspace,
+                    ..NewParty::new("team", "Core Platform", ME)
+                },
+            )?;
+            let org_main = Contacts::new(tx).insert(
+                WS,
+                &NewParty {
+                    visibility: Visibility::Workspace,
+                    ..NewParty::new("org", "Northwind Labs", ME)
+                },
+            )?;
+            let org_dup = Contacts::new(tx).insert(
+                WS,
+                &NewParty {
+                    visibility: Visibility::Workspace,
+                    ..NewParty::new("org", "Northwind Alias", ME)
+                },
+            )?;
+            let other_ws_party = Contacts::new(tx).insert(
+                WS2,
+                &NewParty {
+                    visibility: Visibility::Workspace,
+                    ..NewParty::new("team", "Foreign Secret Team", ME)
+                },
+            )?;
+            let inactive_party = Contacts::new(tx).insert(
+                WS,
+                &NewParty {
+                    visibility: Visibility::Workspace,
+                    ..NewParty::new("team", "Inactive Team", ME)
+                },
+            )?;
+            Contacts::new(tx).update(
+                &inactive_party.id,
+                &steve_store::PartyPatch {
+                    status: Some("archived".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            Ok::<_, steve_store::StoreError>((
+                team,
+                org_main,
+                org_dup,
+                other_ws_party,
+                inactive_party,
+            ))
+        })
+        .unwrap();
+    e.env
+        .store()
+        .write(|tx| {
+            fixture::ensure_test_workspace(tx, WS2, "Foreign Workspace")?;
+            fixture::seed_project(tx, WS, "prj_atlas", "Atlas Engine", false)?;
+            fixture::seed_project(tx, WS, "prj_archived", "Old Atlas", true)?;
+            fixture::seed_project(tx, WS2, "prj_foreign", "Foreign Project", false)?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    let policy = e.kb.folder_policy().clone();
+    let ctx_dir = policy.default_context_dir(WS);
+    let team_ref = ObjRef::new("party", &team.id);
+    let org_main_ref = ObjRef::new("party", &org_main.id);
+    let org_dup_ref = ObjRef::new("party", &org_dup.id);
+    let proj_ref = ObjRef::new("project", "prj_atlas");
+
+    // 1. Explicit team party writes under `orgs/<slug>.md` with `subject_type: party` front matter.
+    let team_entry = e
+        .env
+        .store()
+        .write(|tx| {
+            ingest::ingest_digest_memory_in(
+                tx,
+                &policy,
+                WS,
+                ME,
+                "bot_digest",
+                "pkt_team_1",
+                "space:platform",
+                MemoryKind::Decision,
+                "Core Platform ships canary releases on Tuesday mornings",
+                "space:platform m1–m1",
+                DigestSubject::Explicit(&team_ref),
+                SourceTrustTier::Tier1Owner,
+                OriginClass::OwnerExplicit,
+                now,
+            )
+        })
+        .unwrap();
+    let team_entry = match team_entry {
+        IngestOutcome::Written { entry, .. } => entry,
+        other => panic!("expected Written for team party, got {other:?}"),
+    };
+    assert_eq!(team_entry.subject_type, "party");
+    assert_eq!(team_entry.subject_id, team.id);
+    assert!(
+        team_entry.rel_path.starts_with("orgs/"),
+        "expected orgs/ path, got {}",
+        team_entry.rel_path
+    );
+    let team_md = std::fs::read_to_string(ctx_dir.join(&team_entry.rel_path)).unwrap();
+    assert!(team_md.contains("subject_type: party"));
+    assert!(team_md.contains(&format!("subject_id: {}", team.id)));
+
+    // 2. Write onto `org_dup`, then merge `org_dup -> org_main` with MemoryFileHooks and verify
+    //    the entry moves into `orgs/<org_main_slug>.md` (never `people/`).
+    let dup_out = e
+        .env
+        .store()
+        .write(|tx| {
+            ingest::ingest_digest_memory_in(
+                tx,
+                &policy,
+                WS,
+                ME,
+                "bot_digest",
+                "pkt_org_dup",
+                "space:org",
+                MemoryKind::Fact,
+                "Northwind quarterly planning runs in week two",
+                "space:org m2–m2",
+                DigestSubject::Explicit(&org_dup_ref),
+                SourceTrustTier::Tier1Owner,
+                OriginClass::OwnerExplicit,
+                now + 5,
+            )
+        })
+        .unwrap();
+    let dup_entry_id = match dup_out {
+        IngestOutcome::Written { entry, .. } => entry.id,
+        other => panic!("expected Written for org_dup, got {other:?}"),
+    };
+    e.env
+        .store()
+        .write(|tx| {
+            // `merge_tx_confirmed` is intentionally scoped to `kind == "contact"`; exercise
+            // `MemoryFileHooks::on_merge` directly for organization party merges.
+            let ctx = MergeContext {
+                ws: WS,
+                merge_id: "mg_org_test",
+                from: &org_dup.id,
+                into: &org_main.id,
+                actor: ME,
+                origin: MergeOrigin::Confirmed,
+                now: now + 6,
+            };
+            MemoryFileHooks.on_merge(tx, &ctx)?;
+            Contacts::new(tx).update(
+                &org_dup.id,
+                &steve_store::PartyPatch {
+                    status: Some("merged".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            Contacts::new(tx).set_merged_into(&org_dup.id, Some(&org_main.id))?;
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .unwrap();
+    let expected_org_rel =
+        memory_file::target_rel_path_for_subject("party", &org_main.id, Some("org"));
+    e.env
+        .store()
+        .read(|r| {
+            let moved = MemoryEntries(r).get(&dup_entry_id)?.unwrap();
+            assert_eq!(moved.subject_type, "party");
+            assert_eq!(moved.subject_id, org_main.id);
+            assert_eq!(moved.rel_path, expected_org_rel);
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    assert!(ctx_dir.join(&expected_org_rel).exists());
+
+    // 3. Explicit merged `org_dup` alias folds directly to `org_main` in `orgs/`.
+    let alias_out = e
+        .env
+        .store()
+        .write(|tx| {
+            ingest::ingest_digest_memory_in(
+                tx,
+                &policy,
+                WS,
+                ME,
+                "bot_digest",
+                "pkt_org_alias",
+                "space:org",
+                MemoryKind::Fact,
+                "Northwind publishes architecture notes on Mondays",
+                "space:org m3–m3",
+                DigestSubject::Explicit(&org_dup_ref),
+                SourceTrustTier::Tier1Owner,
+                OriginClass::OwnerExplicit,
+                now + 10,
+            )
+        })
+        .unwrap();
+    match alias_out {
+        IngestOutcome::Written { entry, .. } => {
+            assert_eq!(entry.subject_id, org_main_ref.id);
+            assert_eq!(entry.rel_path, expected_org_rel);
+        }
+        other => panic!("expected canonicalized Written on org_main, got {other:?}"),
+    }
+
+    // 4. Explicit project writes under `projects/<slug>.md`.
+    let proj_out = e
+        .env
+        .store()
+        .write(|tx| {
+            ingest::ingest_digest_memory_in(
+                tx,
+                &policy,
+                WS,
+                ME,
+                "bot_digest",
+                "pkt_proj_1",
+                "space:atlas",
+                MemoryKind::Decision,
+                "Atlas Engine targets zero-downtime rolling upgrades",
+                "space:atlas m4–m4",
+                DigestSubject::Explicit(&proj_ref),
+                SourceTrustTier::Tier1Owner,
+                OriginClass::OwnerExplicit,
+                now + 15,
+            )
+        })
+        .unwrap();
+    match proj_out {
+        IngestOutcome::Written { entry, .. } => {
+            assert_eq!(entry.subject_type, "project");
+            assert_eq!(entry.subject_id, "prj_atlas");
+            assert_eq!(entry.rel_path, "projects/prj_atlas.md");
+        }
+        other => panic!("expected Written for project, got {other:?}"),
+    }
+
+    // 5. `GET /kb/subjects` reports team/org under `category = "org"` and project under `"project"`.
+    let (status, subs) = e.me("GET", "/kb/subjects", None).await;
+    assert_eq!(status, 200, "{subs}");
+    let rows = subs.as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["type"] == "party" && r["id"] == team.id && r["category"] == "org"),
+        "missing org category for team: {subs}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["type"] == "party" && r["id"] == org_main.id && r["category"] == "org"),
+        "missing org category for merged org: {subs}"
+    );
+    assert!(
+        rows.iter().any(|r| r["type"] == "project"
+            && r["id"] == "prj_atlas"
+            && r["category"] == "project"),
+        "missing project category: {subs}"
+    );
+
+    // 6. Invalid `Explicit` subject kinds, cross-workspace IDs, archived project, inactive party,
+    //    and blank/whitespace/unresolved IDs are rejected; `resolve_subject` isolates cross-ws names.
+    let invalid_refs = [
+        ObjRef::new("repo", "owner/repo"),
+        ObjRef::new("topic", "general"),
+        ObjRef::new("org", &org_main.id),
+        ObjRef::new("me", "me"),
+        ObjRef::new("", &team.id),
+        ObjRef::new("party", ""),
+        ObjRef::new("party", "   "),
+        ObjRef::new("party", &format!(" {} ", team.id)),
+        ObjRef::new("party", "unresolved:Someone"),
+        ObjRef::new("party", &other_ws_party.id),
+        ObjRef::new("party", &inactive_party.id),
+        ObjRef::new("project", "prj_archived"),
+        ObjRef::new("project", "prj_foreign"),
+        ObjRef::new("project", "prj_missing"),
+    ];
+    e.env
+        .store()
+        .write(|tx| {
+            for bad_ref in &invalid_refs {
+                let res = ingest::ingest_digest_memory_in(
+                    tx,
+                    &policy,
+                    WS,
+                    ME,
+                    "bot_digest",
+                    "pkt_bad",
+                    "space:bad",
+                    MemoryKind::Fact,
+                    "Must be rejected",
+                    "space:bad m0–m0",
+                    DigestSubject::Explicit(bad_ref),
+                    SourceTrustTier::Tier1Owner,
+                    OriginClass::OwnerExplicit,
+                    now + 20,
+                );
+                assert!(
+                    matches!(res, Err(steve_modules::ApiError::Invalid(_))),
+                    "expected Invalid for {bad_ref:?}, got {res:?}"
+                );
+            }
+            let (_, _, foreign_party_name) =
+                ingest::resolve_subject(tx, WS, ME, &[ObjRef::new("party", &other_ws_party.id)])?;
+            assert_eq!(foreign_party_name, other_ws_party.id);
+            let (_, _, foreign_proj_name) =
+                ingest::resolve_subject(tx, WS, ME, &[ObjRef::new("project", "prj_foreign")])?;
+            assert_eq!(foreign_proj_name, "prj_foreign");
+            Ok::<_, steve_modules::ApiError>(())
+        })
+        .unwrap();
+
+    // 7. Tier 3 external facts buffer on org/project until 2 distinct episodes; rules,
+    //    preferences, and decisions remain blocked.
+    for (label, target_ref, expected_prefix) in [
+        ("team", &team_ref, "orgs/"),
+        ("project", &proj_ref, "projects/"),
+    ] {
+        let fact_text = format!("External report about {label} staging maintenance window");
+        e.env
+            .store()
+            .write(|tx| {
+                for blocked_kind in [
+                    MemoryKind::Rule,
+                    MemoryKind::Preference,
+                    MemoryKind::Decision,
+                ] {
+                    let res = ingest::ingest_digest_memory_in(
+                        tx,
+                        &policy,
+                        WS,
+                        ME,
+                        "bot_digest",
+                        &format!("pkt_ext_blk_{label}_{blocked_kind:?}"),
+                        "space:ext",
+                        blocked_kind,
+                        &format!("External {label} directive {blocked_kind:?}"),
+                        "space:ext m1–m1",
+                        DigestSubject::Explicit(target_ref),
+                        SourceTrustTier::Tier3External,
+                        OriginClass::ExternalEntity,
+                        now + 30,
+                    )?;
+                    assert!(matches!(
+                        res,
+                        IngestOutcome::Dropped(IngestDropReason::BlockedExternal)
+                    ));
+                }
+                let ep1 = ingest::ingest_digest_memory_in(
+                    tx,
+                    &policy,
+                    WS,
+                    ME,
+                    "bot_digest",
+                    &format!("pkt_ext_{label}_1"),
+                    "space:ext_1",
+                    MemoryKind::Fact,
+                    &fact_text,
+                    "space:ext_1 m1–m1",
+                    DigestSubject::Explicit(target_ref),
+                    SourceTrustTier::Tier3External,
+                    OriginClass::ExternalEntity,
+                    now + 31,
+                )?;
+                match ep1 {
+                    IngestOutcome::Buffered { observation } => {
+                        assert!(observation.target_rel_path.starts_with(expected_prefix));
+                    }
+                    other => panic!("expected Buffered for {label} ep1, got {other:?}"),
+                }
+                let ep2 = ingest::ingest_digest_memory_in(
+                    tx,
+                    &policy,
+                    WS,
+                    ME,
+                    "bot_digest",
+                    &format!("pkt_ext_{label}_2"),
+                    "space:ext_2",
+                    MemoryKind::Fact,
+                    &fact_text,
+                    "space:ext_2 m2–m2",
+                    DigestSubject::Explicit(target_ref),
+                    SourceTrustTier::Tier3External,
+                    OriginClass::ExternalEntity,
+                    now + 32,
+                )?;
+                match ep2 {
+                    IngestOutcome::Written { entry, .. } => {
+                        assert!(entry.rel_path.starts_with(expected_prefix));
+                        assert_eq!(entry.source_tier, SourceTrustTier::Tier3External);
+                    }
+                    other => panic!("expected promoted Written for {label} ep2, got {other:?}"),
+                }
+                Ok::<_, steve_modules::ApiError>(())
+            })
+            .unwrap();
+    }
 }

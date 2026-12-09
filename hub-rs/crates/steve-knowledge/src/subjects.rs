@@ -89,21 +89,6 @@ fn subject_category(
     }
 }
 
-pub(crate) fn canonical_party_id(
-    c: &mut impl Read,
-    ws: &str,
-    id: &str,
-) -> Result<String, StoreError> {
-    if memory_file::is_unresolved_subject(id) {
-        return Ok(id.to_string());
-    }
-    let resolved = Contacts::new(c).canonical_party_id(ws, id)?;
-    if resolved != id {
-        tracing::debug!(ws, from = id, into = %resolved, "resolved merged party subject");
-    }
-    Ok(resolved)
-}
-
 struct Canonicalizer<'a> {
     ws: &'a str,
     user: &'a str,
@@ -127,7 +112,11 @@ impl<'a> Canonicalizer<'a> {
                 if let Some(cached) = self.party_cache.get(&r.id) {
                     return Ok(cached.clone());
                 }
-                let resolved_id = canonical_party_id(c, self.ws, &r.id)?;
+                let resolved_id = if memory_file::is_unresolved_subject(&r.id) {
+                    r.id.clone()
+                } else {
+                    Contacts::new(c).canonical_party_id(self.ws, &r.id)?
+                };
                 let target = if self.me_party == Some(resolved_id.as_str()) {
                     ObjRef::new("me", "me")
                 } else {
@@ -205,7 +194,7 @@ fn seen(c: &mut impl Read, viewer: &Viewer) -> Result<Seen, StoreError> {
     let project_of = ItemEvidence(c).projects(&viewer.ws)?.into_iter().collect();
     let me_party = if !viewer.user.is_empty() {
         match Contacts::new(c).user_party(&viewer.ws, &viewer.user)? {
-            Some(id) => Some(canonical_party_id(c, &viewer.ws, &id)?),
+            Some(id) => Some(Contacts::new(c).canonical_party_id(&viewer.ws, &id)?),
             None => None,
         }
     } else {

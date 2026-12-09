@@ -1455,11 +1455,14 @@ pub(crate) async fn prepare(
         let project_labels: BTreeMap<String, String> = if project_ids.is_empty() {
             BTreeMap::new()
         } else {
+            let ws_labels = ws.clone();
             m.blocking(move |m| {
                 crate::read_api(&m.store, |c| {
                     let mut labels = BTreeMap::new();
                     for pid in project_ids {
-                        if let Some(name) = References(c).name(&ObjRef::new("project", &pid))? {
+                        if let Some(name) = References(c)
+                            .name_in_workspace(&ws_labels, &ObjRef::new("project", &pid))?
+                        {
                             labels.insert(pid, name);
                         }
                     }

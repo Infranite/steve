@@ -114,19 +114,11 @@ pub struct Msg {
     pub subject: Option<String>,
 }
 
-fn canonical_party_id(c: &mut impl Read, ws: &str, id: &str) -> Result<String> {
-    let resolved = Contacts::new(c).canonical_party_id(ws, id)?;
-    if resolved != id {
-        tracing::debug!(ws, from = id, into = %resolved, "resolved merged party in conversation");
-    }
-    Ok(resolved)
-}
-
 /// The party of the workspace owner, if Steve has one.
 pub fn my_party(c: &mut impl Read, ws: &str) -> Result<Option<String>> {
     for user in Members::new(c).owners(ws)? {
         if let Some(party) = Contacts::new(c).user_party(ws, &user)? {
-            return Ok(Some(canonical_party_id(c, ws, &party)?));
+            return Ok(Some(Contacts::new(c).canonical_party_id(ws, &party)?));
         }
     }
     Ok(None)
@@ -238,12 +230,16 @@ impl People {
         let mut canonical_parties = HashMap::new();
         for id in party_ids {
             if !canonical_parties.contains_key(id) {
-                canonical_parties.insert(id.to_owned(), canonical_party_id(c, ws, id)?);
+                canonical_parties
+                    .insert(id.to_owned(), Contacts::new(c).canonical_party_id(ws, id)?);
             }
         }
         for acc in accounts.values() {
             if !canonical_parties.contains_key(&acc.party) {
-                canonical_parties.insert(acc.party.clone(), canonical_party_id(c, ws, &acc.party)?);
+                canonical_parties.insert(
+                    acc.party.clone(),
+                    Contacts::new(c).canonical_party_id(ws, &acc.party)?,
+                );
             }
         }
         Ok(Self {
