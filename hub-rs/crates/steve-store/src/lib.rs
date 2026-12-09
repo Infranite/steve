@@ -131,10 +131,10 @@ pub use contract::{
     ItemEvidence, ItemProposalRow, MAX_BLOCKED_GROUPS, MemberSettings, Members, MemoryIndex,
     MemoryIndexData, MemoryRange, MessageEvidence, NewCorrection, NewFlowRow, NewItemProposal,
     NewRun, NewSignal, NewStep, NewTrigger, NewWait, PendingChatOrigin, PendingLinkSpec,
-    ProjectRef, ProjectRows, ProposalStatus, R, Read, References, ReplyBot, Revisions,
+    ProjectRef, ProjectRows, ProposalStatus, R, Read, References, ReplyBot, RepoRef, Revisions,
     RunOutcomeMeta, RunRow, RunRows, RunStep, SchedulePatch, SessionEvidence, SignalFilter,
     SignalListRows, SignalRow, SignalRows, SignalTriage, SourceConfig, StartupRecord,
-    StoredProposalCandidate, TagRows, W, WorkspaceSettings, Workspaces,
+    StoredProposalCandidate, TagRows, W, WorkspaceSettings, Workspaces, match_repo_ref,
 };
 pub use contract::{
     ActiveHumanNameIndex, NameMatch, accounts, attention_intake, bots, connections,

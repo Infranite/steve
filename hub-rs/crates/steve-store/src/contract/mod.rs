@@ -142,7 +142,8 @@ pub use item_proposals::{
     StoredProposalCandidate,
 };
 pub use knowledge_references::{
-    FileInfo, FileReads, ItemEvidence, MessageEvidence, ProjectRef, References, SessionEvidence,
+    FileInfo, FileReads, ItemEvidence, MessageEvidence, ProjectRef, References, RepoRef,
+    SessionEvidence, match_repo_ref,
 };
 pub use match_rules::{MatchRule, MatchRules, PrefixConfig};
 pub use member_settings::MemberSettings;
