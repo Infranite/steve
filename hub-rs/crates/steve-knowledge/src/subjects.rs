@@ -17,7 +17,7 @@ use steve_store::knowledge::{
     DocFilter, DocRow, Documents, Memories, MemoryEntries, MemoryEntryRow, MemoryKind,
     ProjectProposals, SourceRow,
 };
-use steve_store::{Contacts, ItemEvidence, Read, References, StoreError};
+use steve_store::{Contacts, ItemEvidence, Read, References, RepoRef, StoreError, match_repo_ref};
 
 use crate::memory_file;
 use crate::proposals::proposal_out;
@@ -63,29 +63,35 @@ pub fn subject_href(r: &ObjRef) -> String {
     }
 }
 
-/// Classifies a subject into the knowledge page sections: `person`, `org`, `project`, `bot`, `other`.
+/// Classifies a subject into the knowledge page sections: `person`, `org`, `project`, `bot`, `other`,
+/// returning `(category, party_kind, project_id)`.
 fn subject_category(
     c: &mut impl Read,
     ws: &str,
     r: &ObjRef,
-) -> Result<(&'static str, Option<String>), StoreError> {
+    matched_repo: Option<&RepoRef>,
+) -> Result<(&'static str, Option<String>, Option<String>), StoreError> {
     match r.kind.as_str() {
-        "project" => Ok(("project", None)),
-        "org" => Ok(("org", Some("org".into()))),
+        "project" => Ok(("project", None, None)),
+        "org" => Ok(("org", Some("org".into()), None)),
         "party" => {
             if memory_file::is_unresolved_subject(&r.id) {
-                return Ok(("person", Some("contact".into())));
+                return Ok(("person", Some("contact".into()), None));
             }
             let pk = References(c).party_kind(ws, &r.id)?;
             let cat = match pk.as_deref() {
                 Some("org" | "team") => "org",
                 _ => "person",
             };
-            Ok((cat, pk))
+            Ok((cat, pk, None))
         }
-        "me" => Ok(("person", Some("contact".into()))),
-        "bot" => Ok(("bot", None)),
-        _ => Ok(("other", None)),
+        "repo" => match matched_repo.and_then(|repo| repo.project_id.clone()) {
+            Some(pid) => Ok(("project", None, Some(pid))),
+            None => Ok(("other", None, None)),
+        },
+        "me" => Ok(("person", Some("contact".into()), None)),
+        "bot" => Ok(("bot", None, None)),
+        _ => Ok(("other", None, None)),
     }
 }
 
@@ -237,8 +243,9 @@ struct Tally {
     last: i64,
 }
 
-/// `GET /kb/subjects`: `[{type, id, name, category, party_kind, href, mems, candidates, docs,
-/// proposals, last}]`, most known first.
+/// `GET /kb/subjects`: `[{type, id, name, category, party_kind, project_id, href, mems,
+/// candidates, docs, proposals, last}]`, most known first. `project_id` is populated when a `repo`
+/// subject matches a repository linked to a project in the same workspace, and `null` otherwise.
 pub fn list(m: &Modules, who: &Caller) -> ApiResult<Value> {
     prepare(m, who)?;
     let viewer = m.viewer(who)?;
@@ -297,11 +304,32 @@ pub fn list(m: &Modules, who: &Caller) -> ApiResult<Value> {
                 });
             }
         }
+        let workspace_repos = if order
+            .iter()
+            .any(|r| r.kind == "repo" && !memory_file::is_unresolved_subject(&r.id))
+        {
+            References(c).repos_in_workspace(&viewer.ws)?
+        } else {
+            Vec::new()
+        };
         let mut out = Vec::new();
         for r in order {
             let t = &tally[&r];
-            let (category, party_kind) = subject_category(c, &viewer.ws, &r)?;
-            let name = match References(c).in_workspace(&viewer, &r)? {
+            let matched_repo = if r.kind == "repo" && !memory_file::is_unresolved_subject(&r.id) {
+                match_repo_ref(&workspace_repos, &r.id)
+            } else {
+                None
+            };
+            let (category, party_kind, project_id) =
+                subject_category(c, &viewer.ws, &r, matched_repo)?;
+            let resolved_name = if let Some(repo) = matched_repo {
+                Some(repo.full_name.clone())
+            } else if r.kind == "repo" {
+                None
+            } else {
+                References(c).in_workspace(&viewer, &r)?
+            };
+            let name = match resolved_name {
                 Some(n) if !n.trim().is_empty() => n,
                 _ => memory_subject_name(
                     c,
@@ -317,6 +345,7 @@ pub fn list(m: &Modules, who: &Caller) -> ApiResult<Value> {
                 "name": name,
                 "category": category,
                 "party_kind": party_kind,
+                "project_id": project_id,
                 "href": subject_href(&r),
                 "mems": t.mems,
                 "candidates": t.candidates,
@@ -347,8 +376,10 @@ fn entry_matches_subject(
     Ok(&canon.canonical(c, &ObjRef::new(&e.subject_type, &e.subject_id))? == target)
 }
 
-/// `GET /kb/subjects/{type}/{id}`: `{type, id, name, category, party_kind, href, mems: [Mem…],
-/// docs: [DocBrief…], proposals: [ProposalOut…], uses: […]}`.
+/// `GET /kb/subjects/{type}/{id}`: `{type, id, name, category, party_kind, project_id, href,
+/// mems: [Mem…], docs: [DocBrief…], proposals: [ProposalOut…], uses: […]}`. `project_id` is set
+/// when a `repo` subject matches a repository linked to a project in the same workspace, and
+/// `null` otherwise.
 pub fn one(m: &Modules, who: &Caller, r: &ObjRef) -> ApiResult<Value> {
     prepare(m, who)?;
     let viewer = m.viewer(who)?;
@@ -362,17 +393,27 @@ pub fn one(m: &Modules, who: &Caller, r: &ObjRef) -> ApiResult<Value> {
                 matching_entries.push(e);
             }
         }
-        let ref_name = References(c).in_workspace(&viewer, &target)?;
+        let ref_name = if target.kind == "repo" && memory_file::is_unresolved_subject(&target.id) {
+            None
+        } else {
+            References(c).in_workspace(&viewer, &target)?
+        };
         if ref_name.is_none() && target.kind != "me" && matching_entries.is_empty() {
             return Err(ApiError::not_found("对象"));
         }
+        let matched_repo = if target.kind == "repo" && ref_name.is_some() {
+            References(c).repo_in_workspace(&viewer.ws, &target.id)?
+        } else {
+            None
+        };
         let name = ref_name
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| {
                 let doc_id = matching_entries.iter().find_map(|e| e.doc_id.as_deref());
                 memory_subject_name(c, &viewer, &target.kind, &target.id, doc_id)
             });
-        let (category, party_kind) = subject_category(c, &viewer.ws, &target)?;
+        let (category, party_kind, project_id) =
+            subject_category(c, &viewer.ws, &target, matched_repo.as_ref())?;
         let mem_uses = use_counts(c, &who.ws, "mem")?;
         let doc_uses = use_counts(c, &who.ws, "chunk")?;
         let mut objs = Vec::new();
@@ -420,6 +461,7 @@ pub fn one(m: &Modules, who: &Caller, r: &ObjRef) -> ApiResult<Value> {
             "name": name,
             "category": category,
             "party_kind": party_kind,
+            "project_id": project_id,
             "href": subject_href(&target),
             "mems": mems_out,
             "docs": docs_out,
