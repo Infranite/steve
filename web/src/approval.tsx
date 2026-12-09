@@ -18,6 +18,8 @@ import type {
   DelegatedApprovalCategory,
   DelegatedApprovalOutcome,
   PermissionHarnessSupport,
+  PreauthorizedActionClass,
+  RoutinePreauthorizations,
 } from "@/gen"
 import { useT } from "@/i18n"
 import { toast, useHubEvents } from "@/store"
@@ -79,6 +81,82 @@ function HarnessMatrix({ harnesses }: { harnesses: PermissionHarnessSupport[] })
   )
 }
 
+const ROUTINE_PREAUTHORIZED_CLASSES: readonly PreauthorizedActionClass[] = [
+  "public_repo_push",
+  "plugin_repo_merge",
+  "plugin_install",
+]
+
+function RoutinePreauthorizationsPanel({
+  preauthorized,
+  editable,
+  pending,
+  onToggle,
+}: {
+  preauthorized: RoutinePreauthorizations
+  editable: boolean
+  pending: boolean
+  onToggle: (next: RoutinePreauthorizations) => void
+}) {
+  const t = useT()
+  const enabledCount = ROUTINE_PREAUTHORIZED_CLASSES.filter((cls) => preauthorized[cls]).length
+  const totalCount = ROUTINE_PREAUTHORIZED_CLASSES.length
+  const statusTone: BadgeTone =
+    enabledCount === totalCount ? "success" : enabledCount > 0 ? "warning" : "neutral"
+  return (
+    <div
+      className="flex flex-col gap-3 rounded-lg border border-border/60 bg-card p-3.5"
+      data-routine-preauthorizations={`${enabledCount}/${totalCount}`}
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="type-callout font-medium text-foreground">
+              {t("core:approval.preauthorized.title")}
+            </span>
+            <Badge tone={statusTone} dot>
+              {t("core:approval.preauthorized.statusCount", { enabled: enabledCount, total: totalCount })}
+            </Badge>
+          </div>
+          <p className="type-footnote text-muted-foreground">
+            {t("core:approval.preauthorized.subtitle")}
+            {!editable && ` ${t("core:approval.ownerOnly")}`}
+          </p>
+        </div>
+      </div>
+
+      <div className="divide-y divide-border/50 border-t border-border/50">
+        {ROUTINE_PREAUTHORIZED_CLASSES.map((cls) => (
+          <div key={cls} className="py-2.5 first:pt-3 last:pb-0.5">
+            <Switch
+              checked={preauthorized[cls]}
+              disabled={!editable || pending}
+              placement="end"
+              label={t(`core:approval.preauthorized.classes.${cls}.name`)}
+              description={t(`core:approval.preauthorized.classes.${cls}.desc`)}
+              data-preauth-switch={cls}
+              onChange={(e) => onToggle({ ...preauthorized, [cls]: e.target.checked })}
+            />
+          </div>
+        ))}
+      </div>
+
+      <div
+        className="flex items-start gap-2 rounded-md border border-border/50 bg-muted/30 px-3 py-2 type-caption text-muted-foreground"
+        data-preauth-guardrail
+      >
+        <ShieldCheckIcon className="mt-0.5 size-3.5 shrink-0 text-foreground" aria-hidden />
+        <div>
+          <span className="font-medium text-foreground">
+            {t("core:approval.preauthorized.guardrailTitle")}:{" "}
+          </span>
+          <span>{t("core:approval.preauthorized.guardrailSummary")}</span>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export function PermissionPolicyPanel() {
   const t = useT()
   const [confirmOpen, setConfirmOpen] = useState(false)
@@ -98,15 +176,31 @@ export function PermissionPolicyPanel() {
       void policy.reload()
     },
   }, qc)
+  const updatePreauthorized = useMutation({
+    mutationFn: ({ preauthorized, revision }: { preauthorized: RoutinePreauthorizations; revision: number }) =>
+      approvalApi.setPreauthorized(preauthorized, revision),
+    onSuccess: (value) => {
+      policy.set(value)
+    },
+    onError: (error) => {
+      toast(error.message)
+      void policy.reload()
+    },
+  }, qc)
   if (!policy.data) return null
   const data = policy.data
+  const busy = update.isPending || updatePreauthorized.isPending
   const select = (next: ApprovalMode) => {
-    if (!data.editable || update.isPending || next === data.policy.mode) return
+    if (!data.editable || busy || next === data.policy.mode) return
     if (next === "full_access") {
       setConfirmOpen(true)
       return
     }
     update.mutate({ mode: next, revision: data.policy.revision })
+  }
+  const togglePreauthorized = (next: RoutinePreauthorizations) => {
+    if (!data.editable || busy) return
+    updatePreauthorized.mutate({ preauthorized: next, revision: data.policy.revision })
   }
   const unconfinedNames = data.unconfined_harnesses.join(t("shell:list.sep"))
   const outsideSandboxBullet = unconfinedNames
@@ -118,7 +212,7 @@ export function PermissionPolicyPanel() {
         testId="permission-policy"
         label={t("core:approval.title")}
         value={data.policy.mode}
-        disabled={!data.editable || update.isPending}
+        disabled={!data.editable || busy}
         onChange={select}
         options={[
           {
@@ -151,6 +245,12 @@ export function PermissionPolicyPanel() {
         }
       />
       <HarnessMatrix harnesses={data.harnesses} />
+      <RoutinePreauthorizationsPanel
+        preauthorized={data.policy.preauthorized}
+        editable={data.editable}
+        pending={busy}
+        onToggle={togglePreauthorized}
+      />
       <DelegatedApprovalPanel />
       <AlertDialog
         open={confirmOpen}

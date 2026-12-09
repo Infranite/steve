@@ -59,6 +59,7 @@ pub mod audit;
 pub mod companion;
 pub mod index;
 mod install;
+pub mod mcp;
 pub mod run;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

@@ -69,7 +69,7 @@ fn is_decide_kind(d: &DecisionView) -> bool {
     }
     match d.subject_type.as_str() {
         // Permission approvals
-        "tool_call" | "secret_use" | "connection" => true,
+        "tool_call" | "secret_use" | "connection" | "plugin_install" => true,
         // Outbound approvals & channel handoff asks
         ABOUT_CHAT_MESSAGE => d.kind == "ask",
         "mail_draft"
@@ -562,6 +562,7 @@ mod tests {
             ("approve", "tool_call"),
             ("approve", "secret_use"),
             ("approve", "connection"),
+            ("approve", "plugin_install"),
             ("approve", "mail_draft"),
             ("approve", "gh_pr_open"),
             ("approve", "gh_issue_open"),

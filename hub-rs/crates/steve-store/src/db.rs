@@ -399,6 +399,8 @@ pub const MIGRATIONS: &[&str] = &[
     // 192: Steve's goals (#1206): todos.assignee, todo_waits, goal_proposals, goal_pending_ticks,
     // thread_reply_tasks.turn_cause, goal time_alarms kinds, and dirty-subject triggers.
     include_str!("../migrations/192.sql"),
+    // 193: routine Bot action pre-authorization switches and durable plugin_install decision effects (#946).
+    include_str!("../migrations/193.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).
