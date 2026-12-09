@@ -1270,6 +1270,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Typed item relationship mutations. Labels: action (add, remove, retype), kind (blocks, relates, from), source (structured, model, manual).",
     ),
     MetricSpec::counter(
+        "steve_item_session_subtasks_queries_total",
+        Count,
+        "Item-page session-layer subtask batch lookups by outcome (ok, empty).",
+    ),
+    MetricSpec::histogram(
+        "steve_item_session_subtasks_read_seconds",
+        Seconds,
+        Buckets::Default,
+        "Latency of batch reading persisted session-layer subtasks for an item view. Labels: outcome (ok, empty).",
+    ),
+    MetricSpec::counter(
         "steve_item_stale_delivery_total",
         Count,
         "Delivery verification rejected because its item cycle or scope changed.",
@@ -2043,6 +2054,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_plugin_upstream_requests_total",
         Count,
         "Upstream requests reported by a plugin via metrics.report. Labels: plugin.",
+    ),
+    MetricSpec::counter(
+        "steve_preauthorized_actions_total",
+        Count,
+        "Routine Bot actions evaluated against workspace pre-authorizations. Labels: class (public_repo_push, plugin_repo_merge, plugin_install), outcome (executed, failed, approval_card, partial_push_pr_failed).",
+    ),
+    MetricSpec::counter(
+        "steve_preauthorized_policy_updates_total",
+        Count,
+        "Owner updates to workspace routine Bot pre-authorization switches.",
     ),
     MetricSpec::gauge(
         "steve_process_cpu_seconds",

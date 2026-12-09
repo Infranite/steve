@@ -84,6 +84,13 @@ try {
     assert.match(f[0], /^思考了 6 秒/, JSON.stringify(f))
     assert.match(f.at(-1), /^完成/, JSON.stringify(f))
     assert.equal(await fin.locator('[data-plan-step="run"]').count(), 0)
+    await fin.locator('[data-subtask-id="sub-brand"]').hover()
+    const usageTip = page.locator('[data-subtask-usage-hover="sub-brand"]')
+    await usageTip.waitFor()
+    const tipText = await usageTip.innerText()
+    assert.ok(tipText.includes("1.8K") && tipText.includes("420") && tipText.includes("$0.01"), `hover tooltip must show reported usage: ${tipText}`)
+    await fin.locator('[data-subtask-id="bg-report-check"]').hover()
+    assert.equal(await page.locator('[data-subtask-usage-hover="bg-report-check"]').count(), 0, "unreported usage must not show tooltip")
     await fin.locator('[data-step-kind="th"] button').click()
     await fin.locator("[data-thought-body]").waitFor()
     /* expanded Bash Tool Call Card preserves full .steve path and multiline heredoc syntax without folding or flattening */

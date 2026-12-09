@@ -540,6 +540,55 @@ pub async fn get_one(
         if let Some(batch) = digest_batch {
             out.insert("digest_batch".into(), json!(batch));
         }
+        let session_ids: Vec<String> = out
+            .get("sessionIds")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let t0 = std::time::Instant::now();
+        let session_subtasks = match r.session_subtasks_summaries(&c.ws, &session_ids) {
+            Ok(map) => {
+                let outcome = if map.values().any(|list| !list.is_empty()) {
+                    "ok"
+                } else {
+                    "empty"
+                };
+                metrics::histogram!(
+                    "steve_item_session_subtasks_read_seconds",
+                    "outcome" => outcome
+                )
+                .record(t0.elapsed().as_secs_f64());
+                metrics::counter!(
+                    "steve_item_session_subtasks_queries_total",
+                    "outcome" => outcome
+                )
+                .increment(1);
+                map
+            }
+            Err(err) => {
+                metrics::histogram!(
+                    "steve_item_session_subtasks_read_seconds",
+                    "outcome" => "error"
+                )
+                .record(t0.elapsed().as_secs_f64());
+                metrics::counter!(
+                    "steve_item_session_subtasks_queries_total",
+                    "outcome" => "error"
+                )
+                .increment(1);
+                return Err(err.into());
+            }
+        };
+        out.insert(
+            "sessionSubtasks".into(),
+            serde_json::to_value(&session_subtasks)
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+        );
         ok(Value::Object(out))
     })
     .await
@@ -1111,6 +1160,55 @@ fn render_hub_timeline(code: &str, params: &Value) -> Option<String> {
         }
         "hub.item.timeline.snooze_set" => {
             steve_i18n::t!("hub.item.timeline.snooze_set", l = s("l"))
+        }
+        "hub.item.timeline.plugin_install.approved" => steve_i18n::t!(
+            "hub.item.timeline.plugin_install.approved",
+            store = s("store"),
+            plugin = s("plugin"),
+            version = s("version"),
+        ),
+        "hub.item.timeline.plugin_install.failed" => steve_i18n::t!(
+            "hub.item.timeline.plugin_install.failed",
+            store = s("store"),
+            plugin = s("plugin"),
+            detail = s("detail"),
+        ),
+        code if steve_types::PreauthorizedActionClass::from_trace_code(code).is_some() => {
+            match steve_types::PreauthorizedActionClass::from_trace_code(code)
+                .expect("checked above")
+            {
+                steve_types::PreauthorizedActionClass::PublicRepoPush => {
+                    if s("action") == "push_branch_pr_open_failed" {
+                        steve_i18n::t!(
+                            "hub.item.timeline.preauthorized.public_repo_push_pr_failed",
+                            repo = s("repo"),
+                            branch = s("branch"),
+                            sha = s("head_sha_short"),
+                            error = s("error"),
+                        )
+                    } else {
+                        steve_i18n::t!(
+                            "hub.item.timeline.preauthorized.public_repo_push",
+                            repo = s("repo"),
+                            branch = s("branch"),
+                            pr = params.get("pr_number").and_then(Value::as_i64).unwrap_or(0),
+                            url = s("pr_url"),
+                        )
+                    }
+                }
+                steve_types::PreauthorizedActionClass::PluginRepoMerge => steve_i18n::t!(
+                    "hub.item.timeline.preauthorized.plugin_repo_merge",
+                    repo = s("repo"),
+                    pr = params.get("pr_number").and_then(Value::as_i64).unwrap_or(0),
+                    sha = s("head_sha_short"),
+                ),
+                steve_types::PreauthorizedActionClass::PluginInstall => steve_i18n::t!(
+                    "hub.item.timeline.preauthorized.plugin_install",
+                    store = s("store"),
+                    plugin = s("plugin"),
+                    version = s("version"),
+                ),
+            }
         }
         "hub.session.linked_existing" => steve_i18n::t!("hub.session.linked_existing"),
         _ => return None,
@@ -1903,6 +2001,9 @@ fn map_wf_snapshot(
                 error_message: a.error_message,
                 created_at: a.created_at,
                 settled_at: a.settled_at,
+                child_sessions: child
+                    .map(|ch| ch.child_sessions.clone())
+                    .unwrap_or_default(),
             }
         })
         .collect();

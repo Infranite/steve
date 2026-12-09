@@ -1,7 +1,13 @@
-import { useMemo } from "react"
+import { useMemo, useState } from "react"
 import { cn } from "cn"
-import { ArrowUpRightIcon, CheckCircle2Icon, WorkflowIcon } from "lucide-react"
+import { ArrowUpRightIcon, CheckCircle2Icon, ChevronDownIcon, ChevronUpIcon, WorkflowIcon } from "lucide-react"
 import { ParallelAttempts, type Attempt, type PacLabels } from "@/components/affect/parallel-attempts-clean"
+import { SessionSubtasks } from "@/components/session-subtasks"
+import {
+  COMPLETED_SUBTASKS_VISIBLE_MAX,
+  partitionFoldableSubtasks,
+  SUBTASK_STATUS_DOT,
+} from "@/components/subtask-display"
 import { useTick } from "@/components/work-trail"
 import { useViewKinds } from "@/data/sync"
 import type { ItemWorkflowRun } from "@/gen"
@@ -16,13 +22,13 @@ const MS_TEN_SECONDS = 10_000
 const fmtTime = (ms: number) => (ms < MS_TEN_SECONDS ? msDur(Math.max(0, ms)) : clockDur(Math.max(0, ms)))
 
 const STATUS_DOT: Record<WorkflowSubtaskStatus, string> = {
-  running: "bg-blue",
-  done: "bg-success",
-  waiting: "bg-attention",
-  rejected: "bg-attention",
-  failed: "bg-destructive",
-  queued: "bg-muted-foreground/45",
-  stopped: "bg-muted-foreground/45",
+  running: SUBTASK_STATUS_DOT.running,
+  done: SUBTASK_STATUS_DOT.done,
+  waiting: SUBTASK_STATUS_DOT.waiting,
+  rejected: SUBTASK_STATUS_DOT.waiting,
+  failed: SUBTASK_STATUS_DOT.failed,
+  queued: SUBTASK_STATUS_DOT.queued,
+  stopped: SUBTASK_STATUS_DOT.cancelled,
 }
 
 /**
@@ -44,6 +50,7 @@ export function WorkflowSubtasks({
 }) {
   const t = useT()
   const viewEpoch = useViewKinds(["item"])
+  const [expanded, setExpanded] = useState(false)
   const anyActive = run.calls.some((c) => c.status === "dispatched")
   const now = useTick(anyActive)
 
@@ -115,7 +122,12 @@ export function WorkflowSubtasks({
     [t],
   )
 
-  const attempts: Attempt[] = models.map((m) => {
+  const { visible: visibleModels, hiddenCount, totalFoldable } = useMemo(
+    () => partitionFoldableSubtasks(models, (m) => m.status, expanded, COMPLETED_SUBTASKS_VISIBLE_MAX),
+    [expanded, models],
+  )
+
+  const attempts: Attempt[] = visibleModels.map((m) => {
     const durText = m.durationMs !== undefined ? fmtTime(m.durationMs) : ""
     const statusText = m.status === "waiting"
       ? labels.waitingStatus
@@ -140,6 +152,31 @@ export function WorkflowSubtasks({
         <ArrowUpRightIcon className="size-3 shrink-0" aria-hidden />
       </a>
     ) : undefined
+    const childRowKeys = new Map<object, string>()
+    const seenRowKeys = new Set<string>()
+    const childSubtasks = (m.childSessions ?? []).flatMap((cs) =>
+      (cs.subtasks ?? []).map((subtask, idx) => {
+        const entry = { ...subtask }
+        const baseKey = `${cs.session_id}:${subtask.id}`
+        const uniqueKey = seenRowKeys.has(baseKey) ? `${baseKey}:${idx}` : baseKey
+        seenRowKeys.add(uniqueKey)
+        childRowKeys.set(entry, uniqueKey)
+        return entry
+      }),
+    )
+    const childLive = (m.childSessions ?? []).some(
+      (cs) => cs.status === "starting" || cs.status === "running" || cs.status === "waiting",
+    ) || m.status === "running"
+    const nestedChildren = childSubtasks.length > 0 ? (
+      <div data-wf-subtask-sessions={m.childItemId ?? m.callId}>
+        <SessionSubtasks
+          subtasks={childSubtasks}
+          live={childLive}
+          nested
+          rowKey={(subtask) => childRowKeys.get(subtask) ?? subtask.id}
+        />
+      </div>
+    ) : undefined
 
     return {
       id: m.callId,
@@ -152,6 +189,7 @@ export function WorkflowSubtasks({
       note: m.noteText,
       figures: [statusFig, durText],
       action: linkAction,
+      children: nestedChildren,
       attrs: {
         "data-wf-subtask": m.callId,
         "data-wf-subtask-status": m.callStatus,
@@ -165,6 +203,26 @@ export function WorkflowSubtasks({
 
   const doneCount = models.filter((m) => m.status === "done").length
   const hasAnyChildLink = childByCall.size > 0
+  const foldFooter = hiddenCount > 0 || (expanded && totalFoldable > COMPLETED_SUBTASKS_VISIBLE_MAX) ? (
+    <button
+      type="button"
+      data-wf-subtasks-fold={expanded ? "expanded" : "collapsed"}
+      onClick={() => setExpanded((v) => !v)}
+      className="mt-0.5 inline-flex cursor-pointer items-center gap-1 px-2 py-0.5 type-footnote text-muted-foreground transition-colors hover:text-foreground"
+    >
+      {expanded ? (
+        <>
+          <ChevronUpIcon className="size-3.5" aria-hidden />
+          <span>{t("core:subtask.collapseCompleted")}</span>
+        </>
+      ) : (
+        <>
+          <ChevronDownIcon className="size-3.5" aria-hidden />
+          <span>{t("core:subtask.moreCompleted", { count: hiddenCount })}</span>
+        </>
+      )}
+    </button>
+  ) : undefined
   const gateDot =
     run.review_gate.status === "verified"
       ? "bg-success"
@@ -238,6 +296,7 @@ export function WorkflowSubtasks({
           header={null}
           attempts={attempts}
           labels={pacLabels}
+          footer={foldFooter}
           onSelect={(a) => {
             const target = childByCall.get(a.id)
             if (target) go(`#/items/${target}`)

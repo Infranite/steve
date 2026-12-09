@@ -5,7 +5,7 @@ import { getItems, getItem } from "@/store"
  * The filters (by who) and the search work on the pages read so far. An action this page has
  * no words for goes by its code. */
 import { useEffect, useMemo, useState } from "react"
-import { BotIcon, BrainIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, HistoryIcon, KeyRoundIcon, ListTodoIcon, LockIcon, PlugIcon, SettingsIcon, SparklesIcon, WorkflowIcon } from "lucide-react"
+import { BotIcon, BrainIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, HistoryIcon, KeyRoundIcon, ListTodoIcon, LockIcon, PlugIcon, SettingsIcon, ShieldCheckIcon, SparklesIcon, WorkflowIcon } from "lucide-react"
 import { api, HubError } from "@/api"
 import { modelsApi } from "@/api/models"
 import { systemApi } from "@/api/system"
@@ -36,7 +36,7 @@ function dayOf(ts: number) {
 }
 
 /** what kind of thing an action is about, as the row's glyph */
-const MARKS: [RegExp, typeof HistoryIcon][] = [[/^decision\./, CircleCheckIcon], [/^workflow\.|^flow\.|^run\./, WorkflowIcon], [/^item\./, ListTodoIcon], [/^project\./, FolderIcon], [/^bot\./, BotIcon], [/^mm\./, BrainIcon], [/^(pair|client|token|passkey|oidc|user)\./, KeyRoundIcon], [/^(party|team|steward)\./, ContactRoundIcon], [/^vault\./, LockIcon], [/^plugin\./, PlugIcon], [/^onboard\./, SparklesIcon], [/^(settings|config|workspace)\./, SettingsIcon]]
+const MARKS: [RegExp, typeof HistoryIcon][] = [[/^decision\./, CircleCheckIcon], [/^preauthorized\.|^permission_policy\./, ShieldCheckIcon], [/^workflow\.|^flow\.|^run\./, WorkflowIcon], [/^item\./, ListTodoIcon], [/^project\./, FolderIcon], [/^bot\./, BotIcon], [/^mm\./, BrainIcon], [/^(pair|client|token|passkey|oidc|user)\./, KeyRoundIcon], [/^(party|team|steward)\./, ContactRoundIcon], [/^vault\./, LockIcon], [/^plugin\./, PlugIcon], [/^onboard\./, SparklesIcon], [/^(settings|config|workspace)\./, SettingsIcon]]
 const markOf = (action: string) => { const I = MARKS.find(([r]) => r.test(action))?.[1] ?? HistoryIcon; return <I /> }
 
 /** who did it: you, another member, a Bot on its own, or the Hub itself. The Hub writes its
@@ -85,25 +85,40 @@ export function AuditSettingsPane() {
   const items = useMemo(() => {
     if (!page) return []
     const meId = st.me?.user_id ?? me
-    const ctx = { me: st.me, members: st.members, bots: st.bots, names: w.names, systemName: tr("manage:audit.by.hub"), delegatedApprovalName: tr("common:actor.delegatedApproval") }
+    const ctx = {
+      me: st.me,
+      members: st.members,
+      bots: st.bots,
+      names: w.names,
+      systemName: tr("manage:audit.by.hub"),
+      delegatedApprovalName: tr("common:actor.delegatedApproval"),
+      preauthorizedApprovalName: tr("common:actor.preauthorizedApproval"),
+    }
+    const actorRawOf = (e: AuditEntry, by: Who) =>
+      e.actor === "steve:preauthorized" || e.actor === "steve:delegated_approval"
+        ? e.actor
+        : by === "hub" ? "system" : e.actor
     const disambig = disambiguateActors([
       ...st.members.map((m) => { const a = resolveActor(m.user_id, ctx); return { key: a.id ?? m.user_id, name: a.name, subtitle: a.subtitle, fallbackId: m.user_id } }),
       ...page.entries.map((e) => {
         const by = whoOf(e, meId)
-        const a = resolveActor(by === "hub" ? "system" : e.actor, ctx)
+        const a = resolveActor(actorRawOf(e, by), ctx)
         return { key: a.id ?? e.actor, name: a.name, subtitle: a.subtitle, fallbackId: a.id }
       }),
     ])
     const one = (e: AuditEntry): ActivityItem => {
       const by = whoOf(e, meId)
-      const actor = resolveActor(by === "hub" ? "system" : e.actor, ctx)
+      const specialSystemActor = e.actor === "steve:preauthorized" || e.actor === "steve:delegated_approval"
+      const actor = resolveActor(actorRawOf(e, by), ctx)
       const extra = disambig.get(actor.id ?? e.actor)
-      const name = by === "hub" ? tr("manage:audit.by.hub") : formatActorName(actor.name, extra, (n, ex) => tr("common:actor.disambiguated", { name: n, extra: ex }))
+      const name = by === "hub" && !specialSystemActor
+        ? tr("manage:audit.by.hub")
+        : formatActorName(actor.name, extra, (n, ex) => tr("common:actor.disambiguated", { name: n, extra: ex }))
       const item = getItem(e.target)
       return {
         id: String(e.id), at: e.ts, mark: markOf(e.action), text: auditTitle(e, w), task: auditSummary(e, w) || undefined, by,
-        /* you and the Hub go by the filter's words; a Bot or another member by its name when it has one */
-        byName: by === "me" || by === "hub" ? undefined : name,
+        /* you and generic Hub entries go by the filter's words; Bots, other members, and named system actors (pre-authorized / delegated) keep their label */
+        byName: by === "me" || (by === "hub" && !specialSystemActor) ? undefined : name,
         byAvatar: <ActorAvatar actor={actor} disambiguator={extra} size={16} tooltip={false} />,
         open: item ? { label: tr("manage:audit.openItem", { id: item.id }), run: () => go("#/items/" + item.id) } : undefined,
         details: [

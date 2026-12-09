@@ -2,6 +2,7 @@ use crate::contract::{Json, Q};
 use crate::{Read, Result, W};
 use sea_query::{Expr, ExprTrait, Func, Order, Query};
 use std::collections::{HashMap, HashSet};
+use steve_types::{ItemWorkflowChildSession, SessionSubtaskSummary, SessionSubtaskUsage};
 
 /// `(title, phase)` of an item in a workspace.
 pub fn item_brief(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<(String, String)>> {
@@ -95,9 +96,88 @@ pub fn add_timeline(c: &mut W<'_>, item: &str, text: &str, now: i64) -> Result<(
     store_timeline(c, item, "steve", "sys", text, None, None, now)
 }
 
+/// A coded system timeline line (`steve sys`) that emits `WorkEvent::Item` and renders through
+/// Hub i18n in the viewer's language.
+#[allow(clippy::too_many_arguments)]
+pub fn add_sys_timeline_coded(
+    w: &mut W<'_>,
+    ws: &str,
+    item: &str,
+    session: Option<&str>,
+    code: &str,
+    params: &serde_json::Value,
+    fallback: &str,
+    now: i64,
+) -> Result<()> {
+    let params_str = serde_json::to_string(params)?;
+    store_timeline_coded(
+        w,
+        item,
+        "steve",
+        "sys",
+        fallback,
+        session,
+        None,
+        Some(code),
+        Some(&params_str),
+        now,
+    )?;
+    w.emit(steve_types::DomainEvent::from(
+        steve_types::WorkEvent::Item {
+            ws: ws.into(),
+            id: steve_types::ItemId::from(item.to_owned()),
+        },
+    ));
+    Ok(())
+}
+
 /// A progress report supplied by the item executor.
 pub fn add_progress(w: &mut W<'_>, item: &str, actor: &str, text: &str, at: i64) -> Result<()> {
     store_timeline(w, item, actor, "progress", text, None, None, at)
+}
+
+/// Records a visible, non-folded pre-authorized action trace on an item's timeline, emits
+/// `WorkEvent::Item`, and writes an audit record so nothing executed under pre-authorization is
+/// ever invisible.
+#[allow(clippy::too_many_arguments)]
+pub fn add_preauthorized_trace(
+    w: &mut W<'_>,
+    ws: &str,
+    item: &str,
+    session: Option<&str>,
+    class: steve_types::PreauthorizedActionClass,
+    summary: &str,
+    params: &serde_json::Value,
+    at: i64,
+) -> Result<()> {
+    let code = class.trace_code();
+    let params_str = serde_json::to_string(params)?;
+    store_timeline_coded(
+        w,
+        item,
+        steve_types::PREAUTHORIZED_APPROVAL_ACTOR,
+        steve_types::PREAUTHORIZED_TIMELINE_KIND,
+        summary,
+        session,
+        None,
+        Some(code),
+        Some(&params_str),
+        at,
+    )?;
+    w.emit(steve_types::DomainEvent::from(
+        steve_types::WorkEvent::Item {
+            ws: ws.into(),
+            id: steve_types::ItemId::from(item.to_owned()),
+        },
+    ));
+    w.audit(
+        ws,
+        steve_types::PREAUTHORIZED_APPROVAL_ACTOR,
+        code,
+        item,
+        params,
+    )?;
+    Ok(())
 }
 
 /// Latest `kind='progress'` line on `item`, if any.
@@ -483,9 +563,193 @@ pub struct WorkflowChildSummary {
     pub progress: Option<String>,
     pub plan_done: Option<u32>,
     pub plan_total: Option<u32>,
+    pub child_sessions: Vec<ItemWorkflowChildSession>,
 }
 
-/// Batch read-only summary of workflow child items scoped to `ws` using two queries (zero writes).
+#[derive(serde::Deserialize)]
+struct StoredSubtaskEvent {
+    #[serde(default)]
+    subtask: Option<StoredSubtask>,
+}
+
+#[derive(serde::Deserialize)]
+struct StoredSubtask {
+    id: String,
+    origin: steve_types::SessionSubtaskOrigin,
+    status: steve_types::SessionSubtaskStatus,
+    title: String,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    progress: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    can_cancel: bool,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    #[serde(default)]
+    usage: Option<SessionSubtaskUsage>,
+}
+
+fn non_empty_usage(mut u: SessionSubtaskUsage) -> Option<SessionSubtaskUsage> {
+    u.cost = u.cost.filter(|c| !c.decimal.trim().is_empty());
+    let has_any = u.input.is_some()
+        || u.output.is_some()
+        || u.cache_read.is_some()
+        || u.cache_write.is_some()
+        || u.reasoning.is_some()
+        || u.total_tokens.is_some()
+        || u.context_used.is_some()
+        || u.context_limit.is_some()
+        || u.cost.is_some();
+    has_any.then_some(u)
+}
+
+fn merge_subtask_usage(
+    prev: Option<SessionSubtaskUsage>,
+    next: Option<SessionSubtaskUsage>,
+) -> Option<SessionSubtaskUsage> {
+    match (
+        prev.and_then(non_empty_usage),
+        next.and_then(non_empty_usage),
+    ) {
+        (None, n) => n,
+        (p, None) => p,
+        (Some(p), Some(n)) => non_empty_usage(SessionSubtaskUsage {
+            input: n.input.or(p.input),
+            output: n.output.or(p.output),
+            cache_read: n.cache_read.or(p.cache_read),
+            cache_write: n.cache_write.or(p.cache_write),
+            reasoning: n.reasoning.or(p.reasoning),
+            total_tokens: n.total_tokens.or(p.total_tokens),
+            context_used: n.context_used.or(p.context_used),
+            context_limit: n.context_limit.or(p.context_limit),
+            cost: n.cost.or(p.cost),
+        }),
+    }
+}
+
+/// Batch read-only summary of persisted session-layer subtasks per session id within `ws` (zero writes).
+///
+/// Reduces chronological `kind = 'subtask'` events to each subtask's latest snapshot while
+/// retaining first-observed `started_at`, latest `updated_at`, and explicitly reported
+/// `UsageScope::Subtask` metrics without estimating missing usage.
+pub fn session_subtasks_summaries(
+    r: &mut impl Read,
+    ws: &str,
+    session_ids: &[String],
+) -> Result<HashMap<String, Vec<SessionSubtaskSummary>>> {
+    let mut seen = HashSet::new();
+    let mut unique_ids = Vec::with_capacity(session_ids.len());
+    for id in session_ids {
+        if !id.is_empty() && seen.insert(id.as_str()) {
+            unique_ids.push(id.clone());
+        }
+    }
+    if unique_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let id_array = r.db().dialect().text_array(&unique_ids)?;
+    let rows: Vec<(String, i64, String)> = r.all(
+        Query::select()
+            .column(("events", "session_id"))
+            .column(("events", "ts"))
+            .column(("events", "data"))
+            .from("events")
+            .inner_join(
+                "sessions",
+                Expr::col(("sessions", "id")).equals(("events", "session_id")),
+            )
+            .and_where(Expr::col(("sessions", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("events", "kind")).eq("subtask"))
+            .and_where(Expr::col(("events", "session_id")).in_subquery(id_array))
+            .order_by(("events", "session_id"), Order::Asc)
+            .order_by(("events", "seq"), Order::Asc),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+
+    let mut out: HashMap<String, Vec<SessionSubtaskSummary>> = HashMap::new();
+    let mut index: HashMap<(String, String), usize> = HashMap::new();
+    for (session_id, ts, raw) in rows {
+        let parsed: StoredSubtaskEvent = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(error) => {
+                tracing::warn!(session_id, %error, "ignoring unreadable subtask event payload");
+                continue;
+            }
+        };
+        let Some(sub) = parsed.subtask else {
+            continue;
+        };
+        if sub.id.is_empty() {
+            continue;
+        }
+        let usage = sub.usage.and_then(non_empty_usage);
+        let key = (session_id.clone(), sub.id.clone());
+        let list = out.entry(session_id).or_default();
+        if let Some(&idx) = index.get(&key) {
+            let prev = &mut list[idx];
+            let started_at = prev.started_at.or(Some(ts));
+            let merged_usage = merge_subtask_usage(prev.usage.take(), usage);
+            let title = if (sub.title.is_empty() || sub.title == "Subagent")
+                && !prev.title.is_empty()
+                && prev.title != "Subagent"
+            {
+                std::mem::take(&mut prev.title)
+            } else {
+                sub.title
+            };
+            let duration_ms = match (sub.duration_ms, prev.duration_ms) {
+                (Some(0) | None, Some(prev_d)) if prev_d > 0 => Some(prev_d),
+                (Some(d), _) => Some(d),
+                (None, prev_d) => prev_d,
+            };
+            *prev = SessionSubtaskSummary {
+                id: sub.id,
+                origin: sub.origin,
+                status: sub.status,
+                title,
+                actor: sub.actor.or_else(|| prev.actor.take()),
+                model: sub.model.or_else(|| prev.model.take()),
+                progress: sub.progress.or_else(|| prev.progress.take()),
+                summary: sub.summary.or_else(|| prev.summary.take()),
+                error: sub.error.or_else(|| prev.error.take()),
+                can_cancel: sub.can_cancel,
+                duration_ms,
+                started_at,
+                updated_at: Some(ts),
+                usage: merged_usage,
+            };
+        } else {
+            let idx = list.len();
+            index.insert(key, idx);
+            list.push(SessionSubtaskSummary {
+                id: sub.id,
+                origin: sub.origin,
+                status: sub.status,
+                title: sub.title,
+                actor: sub.actor,
+                model: sub.model,
+                progress: sub.progress,
+                summary: sub.summary,
+                error: sub.error,
+                can_cancel: sub.can_cancel,
+                duration_ms: sub.duration_ms,
+                started_at: Some(ts),
+                updated_at: Some(ts),
+                usage,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Batch read-only summary of workflow child items scoped to `ws` (zero writes).
 pub fn workflow_child_summaries(
     r: &mut impl Read,
     ws: &str,
@@ -559,6 +823,35 @@ pub fn workflow_child_summaries(
         }
     }
 
+    let child_sess_array = r.db().dialect().text_array(&scoped_ids)?;
+    let sess_rows: Vec<(String, String, String)> = r.all(
+        Query::select()
+            .columns(["id", "item_id", "status"])
+            .from("sessions")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("item_id").in_subquery(child_sess_array))
+            .order_by("no", Order::Asc)
+            .order_by("created", Order::Asc),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let sess_ids: Vec<String> = sess_rows.iter().map(|(sid, _, _)| sid.clone()).collect();
+    let mut subtasks_by_sess = session_subtasks_summaries(r, ws, &sess_ids)?;
+    let mut sessions_by_item: HashMap<String, Vec<ItemWorkflowChildSession>> = HashMap::new();
+    for (session_id, item_id, status) in sess_rows {
+        if let Some(subtasks) = subtasks_by_sess.remove(&session_id)
+            && !subtasks.is_empty()
+        {
+            sessions_by_item
+                .entry(item_id)
+                .or_default()
+                .push(ItemWorkflowChildSession {
+                    session_id,
+                    status,
+                    subtasks,
+                });
+        }
+    }
+
     let mut out = HashMap::with_capacity(items.len());
     for item in items {
         let (plan_done, plan_total) = if item.plan.is_empty() {
@@ -580,6 +873,7 @@ pub fn workflow_child_summaries(
         } else {
             latest_progress
         };
+        let child_sessions = sessions_by_item.remove(&item.id).unwrap_or_default();
         out.insert(
             item.id,
             WorkflowChildSummary {
@@ -587,6 +881,7 @@ pub fn workflow_child_summaries(
                 progress,
                 plan_done,
                 plan_total,
+                child_sessions,
             },
         );
     }

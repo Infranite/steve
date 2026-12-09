@@ -657,3 +657,27 @@ CREATE TABLE goal_pending_ticks (
     PRIMARY KEY (workspace_id, goal_id)
 );
 CREATE INDEX goal_pending_ticks_due ON goal_pending_ticks(fire_at);
+
+CREATE TABLE approval_policies (
+    workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id),
+    mode TEXT NOT NULL CHECK (mode IN ('ask', 'auto', 'full_access')),
+    revision BIGINT NOT NULL CHECK (revision > 0),
+    actor TEXT NOT NULL,
+    preauth_public_repo_push BIGINT NOT NULL DEFAULT 1 CHECK (preauth_public_repo_push IN (0, 1)),
+    preauth_plugin_repo_merge BIGINT NOT NULL DEFAULT 1 CHECK (preauth_plugin_repo_merge IN (0, 1)),
+    preauth_plugin_install BIGINT NOT NULL DEFAULT 1 CHECK (preauth_plugin_install IN (0, 1))
+);
+
+CREATE TABLE plugin_install_effects (
+    decision_id TEXT PRIMARY KEY REFERENCES decisions(id) ON DELETE CASCADE,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    choice TEXT NOT NULL CHECK (choice IN ('yes', 'no')),
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'running', 'done', 'failed')),
+    attempts BIGINT NOT NULL DEFAULT 0,
+    error TEXT,
+    created BIGINT NOT NULL,
+    updated BIGINT NOT NULL
+);
+
+CREATE INDEX idx_plugin_install_effects_state
+    ON plugin_install_effects (state, created);

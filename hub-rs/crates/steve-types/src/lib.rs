@@ -133,12 +133,15 @@ pub use automation::{
     SignalStats,
 };
 pub use autonomy::{
-    ApprovalMode, ApprovalPolicy, AutonomyEvent, DEFAULT_DELEGATED_CONSECUTIVE_ERRORS_LIMIT,
-    DEFAULT_DELEGATED_MIN_CONFIDENCE_PCT, DELEGATED_APPROVAL_ACTOR, DelegatedApprovalBreaker,
-    DelegatedApprovalCategories, DelegatedApprovalCategory, DelegatedApprovalOutcome,
-    DelegatedApprovalPolicy, DelegatedApprovalRecord, DelegatedApprovalStats,
-    DelegatedApprovalView, MAX_DELEGATED_CONFIDENCE_PCT, MIN_DELEGATED_CONFIDENCE_PCT,
-    PermissionHarnessSupport, PermissionPolicyView, SessionPermissionStatus, SessionPermissionView,
+    ApprovalMode, ApprovalPolicy, AutonomyEvent, BotActionKind,
+    DEFAULT_DELEGATED_CONSECUTIVE_ERRORS_LIMIT, DEFAULT_DELEGATED_MIN_CONFIDENCE_PCT,
+    DELEGATED_APPROVAL_ACTOR, DelegatedApprovalBreaker, DelegatedApprovalCategories,
+    DelegatedApprovalCategory, DelegatedApprovalOutcome, DelegatedApprovalPolicy,
+    DelegatedApprovalRecord, DelegatedApprovalStats, DelegatedApprovalView,
+    MAX_DELEGATED_CONFIDENCE_PCT, MIN_DELEGATED_CONFIDENCE_PCT, PREAUTHORIZED_APPROVAL_ACTOR,
+    PREAUTHORIZED_TIMELINE_KIND, PermissionHarnessSupport, PermissionPolicyView,
+    PreauthorizationVerdict, PreauthorizedActionClass, RoutinePreauthorizations,
+    SessionPermissionStatus, SessionPermissionView,
 };
 pub use bot_accessory::BotAccessory;
 pub use change_request::{
@@ -163,9 +166,10 @@ pub use integrations::IntegrationsEvent;
 pub use item_workbench::{
     ItemGitCommit, ItemGitDiffFile, ItemGitFileDiffResponse, ItemGitFileDiffStatus,
     ItemGitFileStatus, ItemGitResponse, ItemGitStatus, ItemWorkflowAttempt,
-    ItemWorkflowAttemptStatus, ItemWorkflowCall, ItemWorkflowCallStatus, ItemWorkflowPauseReason,
-    ItemWorkflowResponse, ItemWorkflowReviewGate, ItemWorkflowReviewGateFailure, ItemWorkflowRun,
-    ItemWorkflowRunStatus,
+    ItemWorkflowAttemptStatus, ItemWorkflowCall, ItemWorkflowCallStatus, ItemWorkflowChildSession,
+    ItemWorkflowPauseReason, ItemWorkflowResponse, ItemWorkflowReviewGate,
+    ItemWorkflowReviewGateFailure, ItemWorkflowRun, ItemWorkflowRunStatus, SessionSubtaskMoney,
+    SessionSubtaskOrigin, SessionSubtaskStatus, SessionSubtaskSummary, SessionSubtaskUsage,
 };
 pub use knowledge::KnowledgeEvent;
 pub use people::{
