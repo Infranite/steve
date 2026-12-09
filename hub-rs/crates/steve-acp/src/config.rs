@@ -347,11 +347,21 @@ impl AcpConfig {
         harness: &str,
         mode: Option<steve_node_api::PermissionMode>,
     ) -> Result<(std::path::PathBuf, Vec<std::ffi::OsString>), String> {
+        self.adapter_command_for_call(harness, mode, false)
+    }
+
+    /// [`Self::adapter_command`] with per-mode (`mode_args`) and `tools_off_args` flags appended.
+    pub fn adapter_command_for_call(
+        &self,
+        harness: &str,
+        mode: Option<steve_node_api::PermissionMode>,
+        tools_off: bool,
+    ) -> Result<(std::path::PathBuf, Vec<std::ffi::OsString>), String> {
         let cmd = self
             .adapters
             .get(harness)
             .ok_or_else(|| format!("no adapter for harness {harness}"))?;
-        let extra = self.launch_args(harness, mode);
+        let extra = self.launch_args(harness, mode, tools_off);
         Ok(if is_node_script(cmd) {
             (
                 self.node.clone(),

@@ -8528,3 +8528,233 @@ async fn open_item_with_live_session_defers_blocked_route_supplements_and_consum
         );
     }
 }
+
+#[tokio::test]
+async fn router_needs_tools_retries_once_and_surfaces_route_needs_tools_without_research() {
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. NeedsTools on attempt #1 retries once with explicit no-tools reminder and succeeds on #2.
+    let k = Kit::new();
+    let seen_prompts: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(vec![]));
+    let sp = seen_prompts.clone();
+    let router_calls = Arc::new(AtomicUsize::new(0));
+    let rc = router_calls.clone();
+    k.gw.set(move |p, _| {
+        if p.starts_with("You are the router") {
+            sp.lock().unwrap().push(p.to_string());
+            let n = rc.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err(crate::gateway::GatewayError::NeedsTools.into())
+            } else {
+                Ok(json!({"kind": "answer", "confidence": 0.9, "signals": []}).to_string())
+            }
+        } else {
+            Ok(json!({"thought": "", "answer": "ok"}).to_string())
+        }
+    });
+    let mid = k.core.say(WS, "帮我看看这个方案", &[]).unwrap();
+    let ms = settle(&k, 2).await;
+    assert_eq!(router_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(ms[1].text, "ok");
+    assert_eq!(route_log(&k, &mid).outcome, "answered");
+    assert!(
+        !seen_prompts.lock().unwrap()[0].contains("REMINDER: ALL tools are disabled"),
+        "initial prompt must not carry retry reminder"
+    );
+    assert!(
+        seen_prompts.lock().unwrap()[1].contains("REMINDER: ALL tools are disabled"),
+        "retry prompt must append explicit tool-ban reminder: {}",
+        seen_prompts.lock().unwrap()[1]
+    );
+
+    // 2. Persistent NeedsTools stops after 1 retry, never falls back to research, and surfaces route_needs_tools.
+    let before_items = items(&k);
+    let persistent_calls = Arc::new(AtomicUsize::new(0));
+    let pc = persistent_calls.clone();
+    k.gw.set(move |p, _| {
+        if p.starts_with("You are the router") {
+            pc.fetch_add(1, Ordering::SeqCst);
+            Err(crate::gateway::GatewayError::NeedsTools.into())
+        } else {
+            panic!("NeedsTools must never fall back to research/answer: {p}");
+        }
+    });
+    let mid2 = k.core.say(WS, "再来问一次", &[]).unwrap();
+    eventually_sync(
+        "persistent NeedsTools router failure surfaces actionable route_needs_tools reply",
+        || route_opt(&k, &mid2).is_some_and(|l| l.reply_message_id.is_some()),
+    )
+    .await;
+    assert_eq!(persistent_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(items(&k), before_items);
+    let l = route_log(&k, &mid2);
+    assert_eq!(l.outcome, "failed");
+    assert_eq!(l.error_code.as_deref(), Some("route_needs_tools"));
+    let reply = k
+        .db()
+        .message(l.reply_message_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.meta["error"], json!(true));
+    assert_eq!(reply.meta["error_code"], json!("route_needs_tools"));
+    assert_eq!(reply.meta["origin"], json!(mid2));
+    assert_eq!(
+        reply.text,
+        steve_i18n::t!("core.thread.route_failed_needs_tools")
+    );
+}
+
+#[tokio::test]
+async fn router_needs_tools_retry_switches_to_fallback_model_when_configured() {
+    use async_trait::async_trait;
+    use std::sync::Mutex as StdMutex;
+
+    struct ScriptOneModel {
+        calls: Arc<StdMutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait]
+    impl crate::gateway::OneModel for ScriptOneModel {
+        async fn once(
+            &self,
+            call: &crate::gateway::OneCall<'_>,
+            model: &str,
+            _effort: Option<steve_types::ReasoningEffort>,
+            _on_text: Option<crate::gateway::OnText<'_>>,
+        ) -> crate::gateway::Tried {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((call.harness.to_string(), model.to_string()));
+            if call.prompt.starts_with("You are the router") {
+                if model == "gemini-flash-lite" {
+                    crate::gateway::Tried::of(
+                        Err(crate::gateway::OneShotError::ToolRefused),
+                        vec![],
+                    )
+                } else {
+                    crate::gateway::Tried::of(
+                        Ok((
+                            json!({"kind": "answer", "confidence": 0.9, "signals": []}).to_string(),
+                            None,
+                        )),
+                        vec![],
+                    )
+                }
+            } else {
+                crate::gateway::Tried::of(
+                    Ok((
+                        json!({"thought": "", "answer": "fallback ok"}).to_string(),
+                        None,
+                    )),
+                    vec![],
+                )
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::CoreConfig::for_home(dir.path());
+    cfg.resume_delay = Duration::from_secs(3600);
+    cfg.takeover_continues = 0;
+    cfg.gh = "/nonexistent/gh".into();
+    cfg.disk = crate::workspace::DiskPolicy {
+        floor: 0,
+        low: 0,
+        idle_ms: i64::MAX,
+        alert_bytes: Some(0),
+        item_warn_bytes: u64::MAX,
+    };
+    for d in [&cfg.worktrees, &cfg.scratch] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let raw = steve_store::Store::open(
+        dir.path().join("data/steve.sqlite3"),
+        steve_store::NoPublisher,
+    )
+    .unwrap();
+    let store = crate::repo::Db::new(raw.clone());
+    let rt = Arc::new(crate::testkit::FakeRuntime {
+        store: store.clone(),
+        s: StdMutex::new(crate::testkit::FakeState::default()),
+        flushed: tokio::sync::Notify::new(),
+        stopped: tokio::sync::Notify::new(),
+        stop_gate: std::sync::RwLock::new(()),
+    });
+    let models = crate::models::Models::new(raw, crate::models::Defaults::of(&cfg));
+    models.set_harnesses(Arc::new(|| {
+        let mut list = crate::harnesses::builtin();
+        for h in list.iter_mut().filter(|h| h.id == "antigravity") {
+            h.ready = Some(true);
+            h.models = ["gemini-flash-lite", "gemini-flash"]
+                .into_iter()
+                .map(|m| crate::harnesses::HarnessModel {
+                    id: m.into(),
+                    name: None,
+                    description: None,
+                    efforts: None,
+                })
+                .collect();
+        }
+        list
+    }));
+
+    let calls = Arc::new(StdMutex::new(vec![]));
+    let gw = Arc::new(crate::gateway::SingleModelGateway {
+        one: ScriptOneModel {
+            calls: calls.clone(),
+        },
+        fast: vec![],
+        smart: vec![],
+        models: Some(models.clone()),
+    });
+    let core = crate::Core::new(store, rt, gw, cfg);
+    core.seed().unwrap();
+    core.store()
+        .bot_seed(
+            "dev",
+            false,
+            crate::orchestrator::dev_bot(None),
+            crate::repo::WS,
+        )
+        .unwrap();
+    models
+        .apply(
+            WS,
+            &json!({
+                "purposes": {
+                    "route": {
+                        "harness": "antigravity",
+                        "models": ["gemini-flash-lite", "gemini-flash"]
+                    }
+                }
+            }),
+            "me",
+        )
+        .unwrap();
+
+    let mid = core.say(WS, "帮我看看这个方案", &[]).unwrap();
+    eventually_sync("fallback model router completes reply", || {
+        core.store()
+            .store()
+            .read(|r| steve_store::thread::receipt_by_origin(r, &mid))
+            .unwrap()
+            .is_some_and(|l| l.reply_message_id.is_some())
+    })
+    .await;
+
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        recorded.len() >= 2,
+        "expected NeedsTools retry on fallback model, recorded={recorded:?}"
+    );
+    assert_eq!(
+        &recorded[..2],
+        &[
+            ("antigravity".to_string(), "gemini-flash-lite".to_string()),
+            ("antigravity".to_string(), "gemini-flash".to_string()),
+        ]
+    );
+}
