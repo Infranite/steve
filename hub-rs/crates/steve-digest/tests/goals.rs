@@ -1064,9 +1064,20 @@ fn alarms_p1_6_downtime_past_grace_self_heals_closed_goal_suppressed_and_todo_al
 
     // Overdue GoalTick was clamped and fired instead of deadlocking on PAST_GRACE_MS.
     assert_eq!(env.sink.take_wakes(), vec![WS.to_owned()]);
-    assert_eq!(queued_goal_ticks(&env).len(), 1);
+    let expected_stale_trigger = format!("step_stale:{step}");
+    let ticks_before = queued_goal_ticks(&env);
+    assert_eq!(ticks_before.len(), 1);
+    assert!(!ticks_before[0].1.contains(&expected_stale_trigger));
+    let pending_before = env
+        .e
+        .store()
+        .read(|r| GoalPendingTicks(r).get(WS, &goal_open))
+        .unwrap()
+        .map(|t| t.triggers)
+        .unwrap_or_default();
+    assert!(!pending_before.contains(&expected_stale_trigger));
 
-    // Jump past stale window + PAST_GRACE_MS: overdue goal_stale still schedules and fires.
+    // Jump past stale window + PAST_GRACE_MS: overdue goal_stale still fires.
     let way_late = due_time + STEP_STALE_DEFAULT_MS + PAST_GRACE_MS + 60_000;
     env.e.clock.set(way_late);
     env.dispatcher.pump(env.e.store(), way_late).unwrap();
@@ -1074,7 +1085,6 @@ fn alarms_p1_6_downtime_past_grace_self_heals_closed_goal_suppressed_and_todo_al
     alarms::claim_due(env.e.store(), &sources, way_late).unwrap();
     env.dispatcher.pump(env.e.store(), way_late).unwrap();
 
-    let expected_stale_trigger = format!("step_stale:{step}");
     let pending_triggers = env
         .e
         .store()
@@ -1082,16 +1092,21 @@ fn alarms_p1_6_downtime_past_grace_self_heals_closed_goal_suppressed_and_todo_al
         .unwrap()
         .map(|t| t.triggers)
         .unwrap_or_default();
-    let queued_triggers: Vec<String> = queued_goal_ticks(&env)
+    let new_queued_triggers: Vec<String> = queued_goal_ticks(&env)
         .into_iter()
+        .skip(ticks_before.len())
         .filter(|(gid, _)| gid == &goal_open)
         .flat_map(|(_, triggers)| triggers)
         .collect();
+    let in_pending = pending_triggers.contains(&expected_stale_trigger);
+    let in_new_queued = new_queued_triggers.contains(&expected_stale_trigger);
     assert!(
-        pending_triggers.contains(&expected_stale_trigger)
-            || queued_triggers.contains(&expected_stale_trigger),
-        "expected {expected_stale_trigger} in GoalPendingTicks ({pending_triggers:?}) or queued GoalTick tasks ({queued_triggers:?})"
+        in_pending ^ in_new_queued,
+        "expected {expected_stale_trigger} exclusively in GoalPendingTicks ({pending_triggers:?}) or new queued GoalTick tasks ({new_queued_triggers:?})"
     );
+    if in_new_queued {
+        assert_eq!(env.sink.take_wakes(), vec![WS.to_owned()]);
+    }
 
     // Closed Steve goal suppresses late item completion watches & GoalPendingTicks.
     let closed_goal = env.create_steve_goal(ME, "Already closed goal");
