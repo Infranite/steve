@@ -774,11 +774,10 @@ async fn start_one(
                         owner: &me_w,
                         text: &title,
                         due: wake_at,
-                        source: "steve",
                         writer: "Steve",
                         parties,
                         kind: "todo",
-                        ..Default::default()
+                        ..NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                     },
                     now,
                 )?;

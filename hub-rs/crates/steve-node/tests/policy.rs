@@ -85,6 +85,7 @@ impl TestEnv {
                 path: self.root.join("work"),
                 display: "~/work".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 4,

@@ -492,6 +492,12 @@ export default {
     scratchSubEnded_one: "{{count}} item without a project, cache {{cache}}; {{ended}} of ended items reclaimed when the disk runs low",
     scratchSubEnded_other: "{{count}} items without a project, cache {{cache}}; {{ended}} of ended items reclaimed when the disk runs low",
     scratchPolicy: "Items without a project work in a scratch folder: once the item ends, only cache folders such as node_modules and target are reclaimed there, and only when the disk runs low; other files stay. ",
+    volumeSummaryTitle: "Disk volume",
+    alertThreshold: "Inbox alert below {{bytes}}",
+    volumeCount_one: "{{count}} volume",
+    volumeCount_other: "{{count}} volumes",
+    openDevices: "View on Devices page",
+    openAudit: "View activity log",
   },
   /* health-settings.tsx & health.ts: Settings · About summary & Devices · Monitor (the Hub's /api/system/health) */
   health: {

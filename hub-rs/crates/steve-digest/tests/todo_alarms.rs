@@ -43,9 +43,8 @@ impl Env {
                     ws: WS,
                     owner,
                     text,
-                    source: "you",
                     writer: owner,
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                 };
                 f(&mut t);
                 todo::create(tx, &t, NOW)

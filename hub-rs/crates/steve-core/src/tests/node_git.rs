@@ -95,6 +95,7 @@ impl OnNode {
                 path: root.clone(),
                 display: "~".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 0,

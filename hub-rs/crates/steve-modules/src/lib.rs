@@ -33,6 +33,7 @@
 steve_i18n::init!();
 
 pub mod accounts;
+pub mod attention;
 pub mod caps;
 pub mod card_author;
 pub mod changes;
@@ -307,6 +308,25 @@ impl Registry {
             .iter()
             .find(|provider| provider.supports(source))
             .map(Box::as_ref)
+    }
+
+    /// Returns the registered provider with exact id `id`, if any.
+    pub fn item_source_by_id(&self, id: &str) -> Option<&dyn item_sources::ItemSourceProvider> {
+        self.item_sources
+            .iter()
+            .find(|provider| provider.id() == id)
+            .map(Box::as_ref)
+    }
+
+    /// Returns all declared [`steve_types::AttentionSpec`] entries in deterministic order.
+    pub fn attention_specs(&self) -> Vec<steve_types::AttentionSpec> {
+        let mut specs: Vec<_> = self
+            .item_sources
+            .iter()
+            .filter_map(|provider| provider.attention_spec())
+            .collect();
+        specs.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+        specs
     }
 
     /// Registers an optional external sync adapter for the Proposal Pool.

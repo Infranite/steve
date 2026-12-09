@@ -10,6 +10,8 @@ import type { InferredTodoKind } from "../gen/InferredTodoKind.ts"
 import type { StepState } from "../gen/StepState.ts"
 import type { StepWaitRow } from "../gen/StepWaitRow.ts"
 import type { TodoAssignee } from "../gen/TodoAssignee.ts"
+import type { TodoOrigin } from "../gen/TodoOrigin.ts"
+import type { UpstreamState } from "../gen/UpstreamState.ts"
 
 export type TodoState = "open" | "done" | "dropped" | "handed"
 /** a goal's progress as the Hub counts it: `pct` is null when nothing counts (not split yet, or all dropped) */
@@ -18,8 +20,17 @@ export type Todo = {
   id: string; text: string; state: TodoState; item_id: string | null
   matter: { id: string; title: string | null } | null
   due: number | null; due_quote: string | null; due_kind: "time" | "date" | null; due_date: string | null
-  source: "steve" | "you" | "agent"; writer: string; created: number; updated: number; closed: number | null
+  origin: TodoOrigin; writer: string; created: number; updated: number; closed: number | null
   inferred_kind?: InferredTodoKind | null
+  source_connection?: string | null
+  source_dedupe_key?: string | null
+  candidate_type?: string | null
+  source_link?: string | null
+  source_link_label?: string | null
+  source_closed_label?: string | null
+  upstream_state?: UpstreamState | null
+  sync_detached?: boolean
+  requester?: string | null
   kind: "todo" | "goal"; parent: { id: string; text: string | null } | null; target_date: string | null
   remind_at: number | null; snooze_until: number | null; block_event: string | null
   pri: number; star: boolean; recur: string | null; progress: Progress | null
@@ -34,6 +45,39 @@ export type Todo = {
   }[]
   people: { id: string; name: string | null }[]
 }
+
+/** True when a to-do was inferred automatically by a source or digest. */
+export const isInferredTodo = (t: Pick<Todo, "origin">): boolean =>
+  t.origin.kind === "inferred"
+
+/** True when the workspace member explicitly asked for or wrote this to-do themselves. */
+export const isOwnerRequestedTodo = (t: Pick<Todo, "origin">): boolean =>
+  t.origin.kind === "requested" && t.origin.by === "owner"
+
+/** True when an agent wrote this to-do in a session (or derived it under a parent goal). */
+export const isAgentRequestedTodo = (t: Pick<Todo, "origin">): boolean =>
+  (t.origin.kind === "requested" && t.origin.by === "agent") || t.origin.kind === "derived"
+
+/** True when the to-do was closed by an upstream source (`writer = "source:<connection>"`). */
+export const isClosedBySource = (t: Pick<Todo, "writer">): boolean =>
+  t.writer.startsWith("source:")
+
+/** Validates and normalizes a safe navigation URL (`https:`, `http:`, or in-app `#/` route). */
+export function safeTodoLink(raw?: string | null): string | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (trimmed.startsWith("#/")) return trimmed
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null
+  } catch {
+    return null
+  }
+}
+
+/** Whether `href` opens an external website (`http:` / `https:`). */
+export const isExternalTodoLink = (href: string): boolean =>
+  href.startsWith("https://") || href.startsWith("http://")
 /** the send key (`client_id`) of the item a todo is handed to: the same while the todo is unchanged, so the Hub answers
  *  a repeat with the item it already made; once the todo changes (handed, then put back by 撤销) a new hand is new */
 export const handClientId = (x: Pick<Todo, "id" | "updated">) => `todo-hand:${x.id}:${x.updated}`

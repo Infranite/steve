@@ -643,12 +643,14 @@ async fn remote_project_ops_boundary_control_plane_and_live_policy() {
             display: "Work".into(),
             path: rw_root.clone(),
             access: RootAccess::ReadWrite,
+            category: None,
         },
         Root {
             id: RootId::new("docs").unwrap(),
             display: "Docs".into(),
             path: ro_root.clone(),
             access: RootAccess::ReadOnly,
+            category: None,
         },
     ];
     let node = LocalNode::open(make_node_config(
@@ -1041,6 +1043,7 @@ fn submodule_rce_split_index_subdir_head_and_staging_shadow_regressions() {
         display: "root".into(),
         path: root.clone(),
         access: RootAccess::ReadWrite,
+        category: None,
     }];
     let head = workspace::untrusted_head_of_within(
         &sub_pkg,
@@ -1059,6 +1062,7 @@ fn submodule_rce_split_index_subdir_head_and_staging_shadow_regressions() {
         display: "app".into(),
         path: sub_pkg.clone(),
         access: RootAccess::ReadWrite,
+        category: None,
     }];
     let bounded_head = workspace::untrusted_head_of_within(
         &sub_pkg,
@@ -1244,6 +1248,7 @@ async fn commands_read_and_housekeeping_block_filter_clean_rce() {
             display: "root".into(),
             path: root.clone(),
             access: RootAccess::ReadWrite,
+            category: None,
         }],
         capacity: Capacity {
             sessions: 1,
@@ -1417,6 +1422,7 @@ async fn commands_read_and_housekeeping_block_filter_clean_rce() {
                     repo: repo.to_string_lossy().into_owned(),
                     branch: "steve/test-b3".into(),
                     keep_unmerged: true,
+                    ..Default::default()
                 },
                 ReclaimClosedTarget {
                     item: "item-b3-clean".into(),
@@ -1424,10 +1430,10 @@ async fn commands_read_and_housekeeping_block_filter_clean_rce() {
                     repo: repo.to_string_lossy().into_owned(),
                     branch: "steve/test-b3-clean".into(),
                     keep_unmerged: true,
+                    ..Default::default()
                 },
             ],
-            idle_worktrees: vec![],
-            ended_scratch: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1605,16 +1611,15 @@ fn host_git_runs_unconfined_when_backend_is_off_and_records_metric() {
             &DiskReclaimRequest {
                 worktrees_root: worktrees_root.to_string_lossy().into_owned(),
                 low_bytes: 0,
-                git_projects: vec![],
                 closed_worktrees: vec![ReclaimClosedTarget {
                     item: "item-b1".into(),
                     path: wt_clean.to_string_lossy().into_owned(),
                     repo: repo.to_string_lossy().into_owned(),
                     branch: "steve/test-b1-clean".into(),
                     keep_unmerged: false,
+                    ..Default::default()
                 }],
-                idle_worktrees: vec![],
-                ended_scratch: vec![],
+                ..Default::default()
             },
             steve_node::housekeeping::HostGitContext {
                 confine: &off_confine,
@@ -1756,6 +1761,7 @@ async fn worktree_rebase_fetch_and_remote_tags_block_poisoned_config_and_ext_rem
             path: root.clone(),
             display: "root".into(),
             access: RootAccess::ReadWrite,
+            category: None,
         }],
         capacity: Capacity {
             sessions: 1,
@@ -1954,6 +1960,7 @@ async fn worktree_rebase_fetch_and_remote_tags_block_poisoned_config_and_ext_rem
                 root: RootId::new("r1").unwrap(),
                 rel: RelPath::new("wt-b2").unwrap(),
             }),
+            review: false,
         },
     )
     .await;
@@ -2098,16 +2105,15 @@ async fn worktree_rebase_fetch_and_remote_tags_block_poisoned_config_and_ext_rem
         .disk_reclaim(DiskReclaimRequest {
             worktrees_root: node_home.join("worktrees").to_string_lossy().into_owned(),
             low_bytes: 0,
-            git_projects: vec![],
             closed_worktrees: vec![ReclaimClosedTarget {
                 item: wt_id,
                 path: wt_path.to_string_lossy().into_owned(),
                 repo: repo.to_string_lossy().into_owned(),
                 branch: "steve/b2-wt".into(),
                 keep_unmerged: false,
+                ..Default::default()
             }],
-            idle_worktrees: vec![],
-            ended_scratch: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2265,6 +2271,7 @@ async fn forged_cross_repo_and_steve_home_dot_git_pointers_are_refused() {
             path: workspace_root.clone(),
             display: "projects".into(),
             access: RootAccess::ReadWrite,
+            category: None,
         }],
         PolicyCeiling::unlimited(),
     ))
@@ -2542,6 +2549,7 @@ async fn repo_access_check_does_not_mutate_git_working_tree_and_rejects_readonly
             display: "RW".into(),
             path: rw_root.clone(),
             access: RootAccess::ReadWrite,
+            category: None,
         }],
         PolicyCeiling::unlimited(),
     );
@@ -2695,12 +2703,14 @@ async fn repo_access_check_enforces_roots_git_sandbox_and_remote_policy() {
                 display: "RW".into(),
                 path: rw_root.clone(),
                 access: RootAccess::ReadWrite,
+                category: None,
             },
             Root {
                 id: RootId::new("ro").unwrap(),
                 display: "RO".into(),
                 path: ro_root.clone(),
                 access: RootAccess::ReadOnly,
+                category: None,
             },
         ],
         PolicyCeiling {

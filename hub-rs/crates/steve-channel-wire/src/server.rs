@@ -495,6 +495,7 @@ fn envelope_space_id(payload: &InboundEvent) -> Option<RemoteSpaceId> {
     match payload {
         InboundEvent::MessageCreated(e) => Some(e.locator.space_id.clone()),
         InboundEvent::MessageEdited(e) => Some(e.target.space_id.clone()),
+        InboundEvent::MessageContentUpdated(e) => Some(e.target.space_id.clone()),
         InboundEvent::MessageDeleted(e) => Some(e.target.space_id.clone()),
         InboundEvent::ReactionChanged(e) => Some(e.target.space_id.clone()),
         InboundEvent::ReadUpdated(e) => Some(e.space_id.clone()),
@@ -1013,5 +1014,89 @@ mod tests {
         drop(srv);
         assert!(!sock.exists(), "Drop must unlink own socket");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_updated_passes_through_wire_and_scopes_oversized_stream_gap() {
+        let ts = TimestampMs::new(1_796_455_745_121);
+        let small = InboundEnvelope {
+            event_id: EventId::from("ev_cu_direct"),
+            cursor: Some(SyncCursor::from("cur_cu_1")),
+            occurred_at: ts,
+            time_precision_ms: 1,
+            received_at: ts,
+            payload: InboundEvent::MessageContentUpdated(
+                steve_channel_api::MessageContentUpdatedEvent {
+                    target: MessageLocator::from_source(RemoteSpaceId::from("sp_s8"), "m_1"),
+                    updated_at: ts,
+                    revision: Some(2),
+                    actor: Some(PrincipalRef::human("u_card_bot", "Card Bot")),
+                    actor_origin: ActorOrigin::Peer,
+                    new_content: MessageContent::plain("Card snapshot"),
+                },
+            ),
+        };
+        let frames = encode_changes_batch_frames(
+            InboundBatch {
+                subscription: SubscriptionId::from("sub_s8"),
+                seq: 1,
+                cursor: SyncCursor::from("cur_cu_1"),
+                events: vec![small],
+            },
+            MAX_FRAME_BYTES_CEILING,
+        );
+        assert_eq!(frames.len(), 1);
+        let ServerOut::Text(raw) = &frames[0] else {
+            panic!("expected single text frame");
+        };
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            v["params"]["events"][0]["payload"]["type"].as_str(),
+            Some("message_content_updated")
+        );
+        assert_eq!(
+            v["params"]["events"][0]["payload"]["data"]["updated_at"].as_i64(),
+            Some(ts.as_i64())
+        );
+
+        let oversized = InboundEnvelope {
+            event_id: EventId::from("ev_cu_big"),
+            cursor: Some(SyncCursor::from("cur_cu_2")),
+            occurred_at: ts,
+            time_precision_ms: 1,
+            received_at: ts,
+            payload: InboundEvent::MessageContentUpdated(
+                steve_channel_api::MessageContentUpdatedEvent {
+                    target: MessageLocator::from_source(RemoteSpaceId::from("sp_s8"), "m_2"),
+                    updated_at: ts,
+                    revision: None,
+                    actor: None,
+                    actor_origin: ActorOrigin::Peer,
+                    new_content: MessageContent::plain("x".repeat(4096)),
+                },
+            ),
+        };
+        let gap_frames = encode_changes_batch_frames(
+            InboundBatch {
+                subscription: SubscriptionId::from("sub_s8"),
+                seq: 2,
+                cursor: SyncCursor::from("cur_cu_2"),
+                events: vec![oversized],
+            },
+            1024,
+        );
+        assert_eq!(gap_frames.len(), 1);
+        let ServerOut::Text(gap_raw) = &gap_frames[0] else {
+            panic!("expected gap frame");
+        };
+        let gv: serde_json::Value = serde_json::from_str(gap_raw).unwrap();
+        assert_eq!(
+            gv["params"]["events"][0]["payload"]["type"].as_str(),
+            Some("stream_gap")
+        );
+        assert_eq!(
+            gv["params"]["events"][0]["payload"]["data"]["affected_spaces"],
+            serde_json::json!({ "kind": "list", "spaces": ["sp_s8"] })
+        );
     }
 }

@@ -1318,6 +1318,7 @@ pub async fn run(asm: Assembly) -> anyhow::Result<()> {
     let st = crate::api::AppState::new(cfg.clone(), w.backend, w.domain, bus)
         .with_oidc(w.oidc.clone())
         .with_nodes(w.nodes)
+        .with_node_ops(w.node_ops)
         .with_node(w.node)
         .with_modules(w.modules)
         .with_optional_modules(asm.optional_modules())
@@ -1331,6 +1332,51 @@ pub async fn run(asm: Assembly) -> anyhow::Result<()> {
 
     for job in w.jobs {
         job.start(&st.jobs);
+    }
+    if !st.cfg.diagnostic() {
+        /// Maximum time the post-boot artifact backfill waits for the colocated Node link before
+        /// yielding to the periodic `core.workspaces` fallback.
+        const ARTIFACTS_BACKFILL_NODE_WAIT: std::time::Duration =
+            std::time::Duration::from_secs(60);
+        /// Poll interval while waiting for the colocated Node to attach after startup.
+        const ARTIFACTS_BACKFILL_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+        let backfill_st = st.clone();
+        Job::new("hub.artifacts_backfill", async move {
+            if let Some(svc) = backfill_st.nodes.as_ref() {
+                let deadline = tokio::time::Instant::now() + ARTIFACTS_BACKFILL_NODE_WAIT;
+                let wake = svc.local_status.notifier();
+                loop {
+                    let notified = wake.notified();
+                    if svc
+                        .registry
+                        .conn(crate::wire::local_service::NODE_ID)
+                        .is_some_and(|c| !c.is_closed() && !c.is_upgrade())
+                    {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = tokio::time::sleep(ARTIFACTS_BACKFILL_POLL) => {}
+                    }
+                }
+            }
+            match backfill_st.domain.backfill_closed_artifacts().await {
+                Ok(report) if report.skipped => {}
+                Ok(report) => tracing::info!(
+                    scanned = report.scanned,
+                    cleaned_items = report.cleaned_items,
+                    freed_bytes = report.freed_bytes,
+                    "one-time closed artifacts backfill finished at boot"
+                ),
+                Err(e) => {
+                    tracing::warn!("one-time closed artifacts backfill skipped or failed: {e}")
+                }
+            }
+        })
+        .start(&st.jobs);
     }
     let upgrade_cfg = (*cfg).clone();
     Job::task("upgrades.check", move || {

@@ -28,6 +28,7 @@ pub use item_delivery::{
     PullProof, UNPUSHED_COMMITS, UnpushedCommitsChoice,
 };
 pub mod attention;
+pub mod attention_intake;
 pub mod auto_output;
 pub mod automation;
 pub mod autonomy;
@@ -114,12 +115,14 @@ pub use stream::StreamControl;
 pub use view::{
     ById, CiFailedCheck, CiFailureCategory, CiFailureIdentity, CiFailureProposalData,
     CiFailureTarget, CiSuggestedAction, CloseKind, ClosedBy, DecisionPrompt, DecisionStatus,
-    DecisionTier, DecisionView, FoldReason, GH_CI_RERUN, ItemOutcome, ItemParent, ItemPhase,
-    ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView, ItemWait, MessageView, Op,
-    OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp, PatchTag,
-    PullRequestBaseSource, ReleaseOutcome, ReleaseTargetKind, Said, SessionLiveVitals, SessionView,
-    SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
+    DecisionTier, DecisionView, DiskReclaimCandidate, FoldReason, GH_CI_RERUN, ItemOutcome,
+    ItemParent, ItemPhase, ItemReleaseStatus, ItemSnooze, ItemSourceKind, ItemState, ItemView,
+    ItemWait, MessageView, Op, OperationBlocker, OutboundDisclosureWarning, PageOf, Patch, PatchOp,
+    PatchTag, PullRequestBaseSource, ReleaseOutcome, ReleaseTargetKind, Said, SessionLiveVitals,
+    SessionView, SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
 };
+/// Subject type for owner-actionable low-disk reclaim decision cards in Inbox ("需要处理").
+pub const DISK_LOW: &str = "disk_low";
 pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction};
 
 #[cfg(test)]
@@ -128,6 +131,16 @@ mod r#gen;
 pub use attention::{
     AWAY_SUMMARY_MIN_GAP_MS, AttentionSeenResponse, AttentionSinceResponse, DigestState,
     TodoDropReason,
+};
+pub use attention_intake::{
+    ATTENTION_TYPE_REVIEW_CHOICE_DISABLE, ATTENTION_TYPE_REVIEW_CHOICE_KEEP,
+    ATTENTION_TYPE_REVIEW_SUBJECT_TYPE, AUTO_OUTPUT_MIN_ACT_RATE, AUTO_OUTPUT_MIN_ACT_RATE_PCT,
+    AUTO_OUTPUT_REVIEW_MIN_SAMPLES, AUTO_OUTPUT_REVIEW_WINDOW_DAYS, AUTO_OUTPUT_REVIEW_WINDOW_MS,
+    AttentionCandidate, AttentionCandidateTypeSetting, AttentionNotedBucket, AttentionNotedEntry,
+    AttentionRecordReason, AttentionSourceSettingView, AttentionSpec, AttentionSubmitOutcome,
+    AttentionTypeReviewPrompt, CandidateKind, CandidateType, CandidateTypeId,
+    INFERRED_TODO_PER_SOURCE_PER_HOUR, INFERRED_TODO_RATE_WINDOW_MS, TodoDue, TodoOrigin,
+    TodoRequester, UpstreamState,
 };
 pub use automation::{
     AutomationEvent, BlockedSignalGroup, CalendarReason, ConnectorRunStatus, FlowSignalCounts,
@@ -167,7 +180,8 @@ pub use channels::{ChannelsEvent, SpaceEventKind};
 pub use config::{ConfigEvent, ConfigReason};
 pub use devices::{
     AdminNodeAction, AdminNodeLifecycle, AdminNodeOwnerKind, AdminNodePauseReason, AdminNodeView,
-    AdminNodesResponse, DevicesEvent, NodeReason, SessionOpenReason,
+    AdminNodesResponse, DevicesEvent, NODE_ACTION_SUBJECT, NodeReason, RootCategory,
+    SessionOpenReason, VolumeLocation, VolumeVitals,
 };
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
 pub use goals::{

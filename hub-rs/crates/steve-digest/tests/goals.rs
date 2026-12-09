@@ -199,9 +199,8 @@ impl Env {
                         text,
                         kind: "goal",
                         assignee: TodoAssignee::Steve,
-                        source: "you",
                         writer: owner,
-                        ..Default::default()
+                        ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                     },
                     self.t0,
                 )
@@ -230,9 +229,8 @@ impl Env {
                         assignee: TodoAssignee::Steve,
                         waits,
                         parent: Some(goal_id),
-                        source: "agent",
                         writer: "steve",
-                        ..Default::default()
+                        ..todo::NewTodo::with_origin(steve_types::TodoOrigin::derived(goal_id))
                     },
                     self.t0,
                 )?;
@@ -731,10 +729,11 @@ fn pure_step_state_covers_all_9_states_and_p90_stale() {
                         parent: Some(goal.clone()),
                         ..Default::default()
                     },
-                    source: "agent",
+                    origin: steve_types::TodoOrigin::derived(&goal),
                     writer: "steve",
                     packet: None,
                     inferred_kind: None,
+                    sync: Default::default(),
                     now: env.t0,
                 })?;
                 Todos(w).add_wait(&tid, "time", "0", env.t0)?;
@@ -1064,9 +1063,20 @@ fn alarms_p1_6_downtime_past_grace_self_heals_closed_goal_suppressed_and_todo_al
 
     // Overdue GoalTick was clamped and fired instead of deadlocking on PAST_GRACE_MS.
     assert_eq!(env.sink.take_wakes(), vec![WS.to_owned()]);
-    assert_eq!(queued_goal_ticks(&env).len(), 1);
+    let expected_stale_trigger = format!("step_stale:{step}");
+    let ticks_before = queued_goal_ticks(&env);
+    assert_eq!(ticks_before.len(), 1);
+    assert!(!ticks_before[0].1.contains(&expected_stale_trigger));
+    let pending_before = env
+        .e
+        .store()
+        .read(|r| GoalPendingTicks(r).get(WS, &goal_open))
+        .unwrap()
+        .map(|t| t.triggers)
+        .unwrap_or_default();
+    assert!(!pending_before.contains(&expected_stale_trigger));
 
-    // Jump past stale window + PAST_GRACE_MS: overdue goal_stale still schedules and fires.
+    // Jump past stale window + PAST_GRACE_MS: overdue goal_stale still fires.
     let way_late = due_time + STEP_STALE_DEFAULT_MS + PAST_GRACE_MS + 60_000;
     env.e.clock.set(way_late);
     env.dispatcher.pump(env.e.store(), way_late).unwrap();
@@ -1074,20 +1084,28 @@ fn alarms_p1_6_downtime_past_grace_self_heals_closed_goal_suppressed_and_todo_al
     alarms::claim_due(env.e.store(), &sources, way_late).unwrap();
     env.dispatcher.pump(env.e.store(), way_late).unwrap();
 
-    let tick_after_stale = env
+    let pending_triggers = env
         .e
         .store()
         .read(|r| GoalPendingTicks(r).get(WS, &goal_open))
         .unwrap()
-        .expect("stale alarm re-queued coalesced tick after downtime");
+        .map(|t| t.triggers)
+        .unwrap_or_default();
+    let new_queued_triggers: Vec<String> = queued_goal_ticks(&env)
+        .into_iter()
+        .skip(ticks_before.len())
+        .filter(|(gid, _)| gid == &goal_open)
+        .flat_map(|(_, triggers)| triggers)
+        .collect();
+    let in_pending = pending_triggers.contains(&expected_stale_trigger);
+    let in_new_queued = new_queued_triggers.contains(&expected_stale_trigger);
     assert!(
-        tick_after_stale
-            .triggers
-            .iter()
-            .any(|t| t.starts_with("step_stale:")),
-        "expected step_stale trigger, got {:?}",
-        tick_after_stale.triggers
+        in_pending ^ in_new_queued,
+        "expected {expected_stale_trigger} exclusively in GoalPendingTicks ({pending_triggers:?}) or new queued GoalTick tasks ({new_queued_triggers:?})"
     );
+    if in_new_queued {
+        assert_eq!(env.sink.take_wakes(), vec![WS.to_owned()]);
+    }
 
     // Closed Steve goal suppresses late item completion watches & GoalPendingTicks.
     let closed_goal = env.create_steve_goal(ME, "Already closed goal");
@@ -1153,10 +1171,11 @@ fn alarms_p1_6_downtime_past_grace_self_heals_closed_goal_suppressed_and_todo_al
                     remind_at: Some(way_late + 500),
                     ..Default::default()
                 },
-                source: "agent",
+                origin: steve_types::TodoOrigin::derived(&goal_open),
                 writer: "steve",
                 packet: None,
                 inferred_kind: None,
+                sync: Default::default(),
                 now: way_late,
             })?;
             steve_store::Alarms(w).mark(WS, &format!("todo:{td_steve}"))?;
@@ -1169,7 +1188,6 @@ fn alarms_p1_6_downtime_past_grace_self_heals_closed_goal_suppressed_and_todo_al
         .write(|w| TodoAlarms.plan(w, WS, &reminded_steve_step, way_late + 500))
         .unwrap();
     assert!(wants_steve.is_empty());
-    let _ = step;
 }
 
 #[test]
@@ -1187,9 +1205,8 @@ fn goal_tick_todo_update_limits_assignee_parity_and_personal_handed() {
                     ws: WS,
                     owner: ME,
                     text: "Normal todo",
-                    source: "you",
                     writer: ME,
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                 },
                 env.t0,
             )
@@ -1207,9 +1224,8 @@ fn goal_tick_todo_update_limits_assignee_parity_and_personal_handed() {
                     text: "Owner personal goal",
                     kind: "goal",
                     assignee: TodoAssignee::Owner,
-                    source: "you",
                     writer: ME,
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                 },
                 env.t0,
             )
@@ -1261,9 +1277,8 @@ fn goal_tick_todo_update_limits_assignee_parity_and_personal_handed() {
                     text: "Replacement Steve goal",
                     kind: "goal",
                     assignee: TodoAssignee::Steve,
-                    source: "you",
                     writer: ME,
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                 },
                 env.t0 + 2,
             )?;
@@ -1315,9 +1330,8 @@ fn goal_tick_todo_update_limits_assignee_parity_and_personal_handed() {
                     owner: ME,
                     text: "Loose Steve todo",
                     assignee: TodoAssignee::Steve,
-                    source: "agent",
                     writer: "steve",
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_agent())
                 },
                 env.t0 + 5,
             )
@@ -1373,9 +1387,8 @@ fn goal_tick_todo_update_limits_assignee_parity_and_personal_handed() {
                     owner: ME,
                     text: "Delegate draft review",
                     assignee: TodoAssignee::Owner,
-                    source: "you",
                     writer: ME,
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                 },
                 env.t0 + 8,
             )?;

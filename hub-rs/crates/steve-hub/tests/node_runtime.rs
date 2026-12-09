@@ -5210,8 +5210,11 @@ async fn immediate_cancel_upgrades_pending_after_prompt_cancel() {
         .refuse("start_turn", Some(Error::later(Code::Busy, "hold")));
     h1.rt.prompt(S, "one", "user", &[]).unwrap();
     let op_a = node_checks::command_operation_id_by_method(&h1.store, "start_turn").unwrap();
-    eventually_sync("refused once", || {
+    eventually_sync("refused once with send backoff", || {
         node_checks::command_lease_generation_by_method(&h1.store, "start_turn").unwrap() >= 1
+            && node_checks::command_retry_at_by_operation(&h1.store, &op_a).unwrap()
+                > h1.clock().now()
+            && h1.cmd_state(&op_a) == "pending"
     })
     .await;
     let retry_before = node_checks::command_retry_at_by_operation(&h1.store, &op_a).unwrap();
@@ -5539,8 +5542,10 @@ async fn after_prompt_preserves_node_send_level_backoff() {
         .refuse("start_turn", Some(Error::later(Code::Exhausted, "budget")));
     h.rt.prompt(S, "one", "user", &[]).unwrap();
     let op = node_checks::command_operation_id_by_method(&h.store, "start_turn").unwrap();
-    eventually_sync("refused once", || {
+    eventually_sync("refused once with send backoff", || {
         node_checks::command_lease_generation_by_method(&h.store, "start_turn").unwrap() >= 1
+            && node_checks::command_retry_at_by_operation(&h.store, &op).unwrap() > h.clock().now()
+            && h.cmd_state(&op) == "pending"
     })
     .await;
 

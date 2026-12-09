@@ -51,6 +51,7 @@ export const todosApi = {
     return modReq<{ ok: true; change: string; next: string | null }>("POST", `/digest/todos/${enc(id)}`, body)
   },
   link: (id: string, item: string, linked = true) => modReq<{ changed: boolean; change: string | null }>("POST", `/digest/todos/${enc(id)}/items`, { item, linked }),
+  keep: (id: string) => modReq<{ ok: true }>("POST", `/digest/todos/${enc(id)}/keep`, {}),
   undo: (change: string) => modReq<unknown>("POST", `/digest/changes/${enc(change)}/undo`, {}),
 }
 
@@ -72,6 +73,8 @@ export function applyOptimisticTodoState(id: string, state: TodoState, now = Dat
     return {
       ...td,
       state,
+      writer: td.writer.startsWith("source:") ? (st.me?.user_id ?? "you") : td.writer,
+      source_closed_label: null,
       closed: state === "done" ? now : state === "open" ? null : td.closed,
       updated: now,
     }

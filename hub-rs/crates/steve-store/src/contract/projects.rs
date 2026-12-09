@@ -85,7 +85,7 @@ pub struct UpsertProjectNodeBinding<'a> {
     pub decision_id: Option<&'a str>,
 }
 
-const PROJECT_COLUMNS: [&str; 17] = [
+const PROJECT_COLUMNS: [&str; 18] = [
     "id",
     "workspace_id",
     "name",
@@ -103,6 +103,7 @@ const PROJECT_COLUMNS: [&str; 17] = [
     "default_branch",
     "review_skill_id",
     "pre_merge_checks",
+    "build_artifact_paths",
 ];
 
 fn project_from_row(r: &super::Row<'_>) -> Result<Project> {
@@ -116,6 +117,13 @@ fn project_from_row(r: &super::Row<'_>) -> Result<Project> {
         None | Some("") => Vec::new(),
         Some(raw) => serde_json::from_str(raw).map_err(|e| {
             StoreError::Storage(format!("corrupt project pre_merge_checks JSON: {e}"))
+        })?,
+    };
+    let artifact_raw: Option<String> = r.get(17)?;
+    let build_artifact_paths = match artifact_raw.as_deref().map(str::trim) {
+        None | Some("") => Vec::new(),
+        Some(raw) => serde_json::from_str(raw).map_err(|e| {
+            StoreError::Storage(format!("corrupt project build_artifact_paths JSON: {e}"))
         })?,
     };
     Ok(Project {
@@ -136,6 +144,7 @@ fn project_from_row(r: &super::Row<'_>) -> Result<Project> {
         default_branch: r.get(14)?,
         review_skill_id: r.get(15)?,
         pre_merge_checks,
+        build_artifact_paths,
     })
 }
 
@@ -171,6 +180,9 @@ pub fn create_in(w: &mut W<'_>, ws: &str, p: &NewProject) -> Result<Project> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let pre_merge_checks = crate::repo::to_json(&p.pre_merge_checks)?;
+    let validated_artifact_paths = crate::validate_build_artifact_paths(&p.build_artifact_paths)
+        .map_err(|msg| StoreError::Rejected(msg.to_string()))?;
+    let build_artifact_paths = crate::repo::to_json(&validated_artifact_paths)?;
     w.exec(
         Query::insert()
             .into_table("projects")
@@ -189,6 +201,7 @@ pub fn create_in(w: &mut W<'_>, ws: &str, p: &NewProject) -> Result<Project> {
                 "default_branch",
                 "review_skill_id",
                 "pre_merge_checks",
+                "build_artifact_paths",
                 "created",
                 "updated",
             ])
@@ -207,6 +220,7 @@ pub fn create_in(w: &mut W<'_>, ws: &str, p: &NewProject) -> Result<Project> {
                 default_branch.into(),
                 review_skill_id.into(),
                 pre_merge_checks.as_str().into(),
+                build_artifact_paths.as_str().into(),
                 t.into(),
                 t.into(),
             ]),
@@ -278,6 +292,14 @@ pub fn patch_in(w: &mut W<'_>, id: &str, p: &ProjectPatch, author: &str) -> Resu
         .as_ref()
         .map(crate::repo::to_json)
         .transpose()?;
+    let build_artifact_paths = match &p.build_artifact_paths {
+        None => None,
+        Some(paths) => {
+            let validated = crate::validate_build_artifact_paths(paths)
+                .map_err(|msg| StoreError::Rejected(msg.to_string()))?;
+            Some(crate::repo::to_json(&validated)?)
+        }
+    };
     let ts = now();
     let mut upd = Query::update();
     upd.table("projects");
@@ -332,6 +354,10 @@ pub fn patch_in(w: &mut W<'_>, id: &str, p: &ProjectPatch, author: &str) -> Resu
     }
     if let Some(v) = &pre_merge_checks {
         upd.value("pre_merge_checks", v.as_str());
+        has_changes = true;
+    }
+    if let Some(v) = &build_artifact_paths {
+        upd.value("build_artifact_paths", v.as_str());
         has_changes = true;
     }
     let mut cleared_node_id: Option<String> = None;

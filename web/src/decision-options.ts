@@ -9,6 +9,7 @@ export const OPTION_IDS = {
   project_node_access_alert: ["recheck", "unbind"],
   project_node_binding_proposal: ["confirm", "reject"],
   unpushed_commits: ["open_pr", "discard"],
+  attention_type_review: ["disable", "keep"],
 } as const satisfies Record<string, readonly string[]>
 
 /** the subject's options are ids with labels of their own */

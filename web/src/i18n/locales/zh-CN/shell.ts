@@ -478,6 +478,11 @@ export default {
     scratchSub_other: "{{count}} 个没有项目的事项，缓存 {{cache}}",
     scratchSubEnded_other: "{{count}} 个没有项目的事项，缓存 {{cache}}，其中已结束事项的 {{ended}} 在磁盘紧张时回收",
     scratchPolicy: "没有项目的事项在临时目录里工作：事项结束后，只在磁盘紧张时回收其中的 node_modules、target 这类缓存目录，其他文件不动。",
+    volumeSummaryTitle: "所在磁盘卷",
+    alertThreshold: "待我决定告警阈值 {{bytes}}",
+    volumeCount_other: "共 {{count}} 块卷",
+    openDevices: "在设备页查看",
+    openAudit: "查看操作记录",
   },
   /* health-settings.tsx & health.ts: 设置 · 关于摘要与设备 · 监控 (the Hub's /api/system/health) */
   health: {

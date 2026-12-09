@@ -62,9 +62,9 @@ Configuration mistakes fail instead of silently keeping defaults. `STEVE_PORT` m
 accept only `0` or `1` (unset means off). `STEVE_BACKUP` accepts `on` or `off` (unset or empty
 means on, ignoring case and surrounding whitespace). Takeover counters must be unsigned
 32-bit integers, and `STEVE_IDLE_RELEASE_MS` must be a nonnegative integer in range.
-`STEVE_DISK_FLOOR_GB`, `STEVE_DISK_LOW_GB` and `STEVE_WORKTREE_IDLE_HOURS` must be finite,
-nonnegative numbers within their byte/millisecond ranges. An explicitly configured disk
-low-water mark must not be below the floor. Unified Hub health-watch thresholds
+`STEVE_DISK_FLOOR_GB`, `STEVE_DISK_LOW_GB`, `STEVE_DISK_ALERT_GB`, `STEVE_ITEM_DISK_WARN_GB` and
+`STEVE_WORKTREE_IDLE_HOURS` must be finite, nonnegative numbers within their byte/millisecond
+ranges. An explicitly configured disk low-water mark must not be below the floor. Unified Hub health-watch thresholds
 (`STEVE_HEALTH_WATCH_INTERVAL_SECS`, `STEVE_HEALTH_CHANNEL_SILENCE_HOURS`,
 `STEVE_HEALTH_CHANNEL_GRACE_HOURS`, `STEVE_HEALTH_CHANNEL_OUTBOUND_FAILS`,
 `STEVE_HEALTH_CHANNEL_OUTBOUND_WINDOW_HOURS`, `STEVE_HEALTH_DISK_HYSTERESIS_GB`,
@@ -2163,3 +2163,13 @@ weighted allocation sampled every 15 seconds. Startup and `--check-config` rejec
 With `STEVE_CACHE=off`, direct diagnostic probes still return their responses, but no runtime
 report is retained for synchronous model/dispatch readers. Those readers conservatively
 report unknown; use `memory` for normal operation.
+
+## Attention to-do sources and origin contract
+
+External sources and built-in modules declare their attention candidate types through `AttentionSpec` and route candidates through the shared intake gate alongside inferred item proposals:
+
+- **Typed provenance (breaking contract change):** `todos.source` (`"steve" | "you" | "agent"`) is removed from both the database schema and `/api/digest/todos` JSON payloads and replaced by `origin` (`{"kind":"requested","by":"owner"|"agent"}`, `{"kind":"inferred","source":<SourceRef>}`, or `{"kind":"derived","parent":"<todo_id>"}`). Database triggers reject rows lacking valid origin fields or inferred rows missing `SourceRef`. Existing rows are backfilled automatically on startup.
+- **Deduplication and upstream completion sync:** inferred to-dos carry `(source_connection, source_dedupe_key)` and close automatically with `writer = "source:<connection>"` when the upstream system reports `done` or `cancelled`. Reopening a source-closed to-do sets `sync_detached = true` so subsequent upstream completion events leave the owner's to-do open. Checking off a to-do in Steve writes completion back upstream only when the source declares `supports_complete_upstream = true` and the member enables it under **Settings → Notifications → To-do sources**.
+- **Burst cap, tombstones, and act-rate review:** each source connection may create at most `5` inferred owner to-dos per rolling hour (`INFERRED_TODO_PER_SOURCE_PER_HOUR`); excess candidates fold into `GET /api/me/attention/noted` (dismissed via `POST /api/me/attention/noted/dismiss`). Dismissing an inferred to-do with `reason = "not_mine"` records a tombstone on `(scope_key, candidate_type)` so subsequent matching candidates are recorded without creating a to-do. Candidate types with fewer than `10%` acted-on outputs over `14` days (`AUTO_OUTPUT_MIN_ACT_RATE`, `AUTO_OUTPUT_REVIEW_WINDOW_DAYS`) open one owner-only `attention_type_review` decision card proposing to disable that type.
+- **Per-member source endpoints:** `GET /api/me/attention/sources` lists all declared `AttentionSpec` switches and 14-day act-rate counts; `PUT /api/me/attention/sources/{source_id}/types/{candidate_type}` updates `enabled` and opt-in `complete_upstream`; `POST /api/digest/todos/{id}/keep` marks an opened to-do as acted on while keeping `GET` strictly read-only.
+- **Metrics:** `steve_attention_candidates_total{connection,type,kind,outcome}`, `steve_attention_upstream_sync_total{state}`, `steve_todo_created_total{origin,assignee,source_kind}`, `steve_todo_closed_total{by,state}`, `steve_todo_inferred_removed_total{source_kind}`, and `steve_auto_output_acted_total{producer}`.

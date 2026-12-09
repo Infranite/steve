@@ -161,6 +161,7 @@ impl Home {
                     display: e.display.unwrap_or_else(|| e.path.display().to_string()),
                     path: e.path,
                     access: e.access,
+                    category: None,
                 })
             })
             .collect()

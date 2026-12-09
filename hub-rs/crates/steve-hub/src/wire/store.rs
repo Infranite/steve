@@ -15,7 +15,7 @@ use crate::files::NewFile;
 pub type Obj = Map<String, Value>;
 pub type ItemExtras = steve_store::state_batches::ItemExtras;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NewProject {
     pub name: String,
     pub description: String,
@@ -26,6 +26,7 @@ pub struct NewProject {
     pub worktree: bool,
     pub default_bot: Option<String>,
     pub release: Option<Value>,
+    pub build_artifact_paths: Vec<String>,
     pub remote_url: Option<String>,
     pub default_branch: Option<String>,
 }
@@ -495,6 +496,7 @@ impl StoreBackend {
             default_branch: p.default_branch.clone(),
             review_skill_id: None,
             pre_merge_checks: Vec::new(),
+            build_artifact_paths: p.build_artifact_paths.clone(),
         };
         obj(self.0.projects().create(ws, &np).map_err(err)?)
     }

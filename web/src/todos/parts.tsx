@@ -2,7 +2,7 @@ import { getItem } from "@/store"
 /* The pieces the todo, goal and calendar pages share: quick add, a todo's row, a goal's card and progress, a deadline
  * in words, and the actions on a todo (done, snooze, hand to a Bot, drop). */
 import { useMemo, useRef, useState, type ReactNode } from "react"
-import { BotIcon, CalendarClockIcon, ChevronDownIcon, CircleSlashIcon, MoreHorizontalIcon, PlusIcon, RepeatIcon, SparklesIcon, StarIcon, TargetIcon, UndoIcon, XIcon } from "lucide-react"
+import { BotIcon, CalendarClockIcon, ChevronDownIcon, CircleSlashIcon, ExternalLinkIcon, MoreHorizontalIcon, PlusIcon, RepeatIcon, SparklesIcon, StarIcon, TargetIcon, UndoIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 import { inferredTodoBadgeLabel } from "@/digest/digest-rollup-card"
 import { Button } from "@/components/ui/button"
@@ -14,7 +14,8 @@ import { monthDayShort, weekday } from "@/i18n/format"
 import { emit, newItem, st, toast } from "@/store"
 import { Card, go, Status } from "@/ui"
 import { applyOptimisticTodoState, change, loadTodos, todosApi } from "./data"
-import { dateOf, dayOf, dueWhen, handClientId, isSnoozed, parseQuick, snoozeChoices, type Goal, type Todo, type Token } from "./model"
+import { dateOf, dayOf, dueWhen, handClientId, isClosedBySource, isExternalTodoLink, isInferredTodo, isOwnerRequestedTodo, isSnoozed, parseQuick, safeTodoLink, snoozeChoices, type Goal, type Todo, type Token } from "./model"
+import { formatClosedByLabel } from "./noted"
 
 /* ───────── a deadline in words ───────── */
 /** "18:00", "明天", "周五 18:00", "11-20": the deadline relative to today, red once it has passed */
@@ -166,32 +167,36 @@ export function TodoMenu({ x, now }: { x: Todo; now: number }) {
 /** where a todo came from, when Steve or an agent wrote it down: "Steve 记的 · 来自 邮件", the source's words on hover */
 function Origin({ x }: { x: Todo }) {
   const t = useT()
-  if (x.source === "you") return null
-  const s = x.sources[0], label = inferredTodoBadgeLabel(t, x.inferred_kind, x.source)
+  if (isOwnerRequestedTodo(x)) return null
+  const s = x.sources[0]
+  const label = inferredTodoBadgeLabel(t, x.inferred_kind, x.origin)
+  const linkHref = safeTodoLink(x.source_link) ?? safeTodoLink(s?.href)
+  const linkLabel = x.source_link_label?.trim() || s?.name || (linkHref ? t("views:digest.sourceFallback") : null)
+  const external = linkHref ? isExternalTodoLink(linkHref) : false
   return (
-    <span className="relative z-[1] inline-flex min-h-5 max-w-full flex-wrap items-center gap-x-1 gap-y-0.5 rounded-md bg-muted/70 px-1.5 py-0.5 type-label text-muted-foreground" title={x.due_quote ?? s?.excerpt ?? undefined} data-todo-origin={x.source} data-todo-inferred={x.inferred_kind ?? undefined}>
+    <span className="relative z-[1] inline-flex min-h-5 max-w-full flex-wrap items-center gap-x-1 gap-y-0.5 rounded-md bg-muted/70 px-1.5 py-0.5 type-label text-muted-foreground" title={x.due_quote ?? s?.excerpt ?? undefined} data-todo-origin={x.origin.kind} data-todo-inferred={x.inferred_kind ?? x.candidate_type ?? undefined}>
       <span className="inline-flex min-w-0 max-w-full items-center gap-1">
         <SparklesIcon className="size-3 shrink-0" aria-hidden />
         <span className="truncate">{label}</span>
       </span>
-      {s?.name && (
+      {linkLabel && (
         <span className="inline-flex min-w-0 max-w-full items-center gap-1">
           <span aria-hidden>·</span>
-          {s.href ? (
-            <a href={s.href} onClick={(e) => e.stopPropagation()} className="min-w-0 max-w-full truncate hover:text-foreground hover:underline" data-todo-source-link>
-              {s.name}
+          {linkHref ? (
+            <a
+              href={linkHref}
+              target={external ? "_blank" : undefined}
+              rel={external ? "noopener noreferrer" : undefined}
+              onClick={(e) => e.stopPropagation()}
+              className="inline-flex min-w-0 max-w-full items-center gap-0.5 truncate hover:text-foreground hover:underline"
+              data-todo-source-link
+            >
+              <span className="truncate">{linkLabel}</span>
+              {external && <ExternalLinkIcon className="size-2.5 shrink-0" aria-hidden />}
             </a>
           ) : (
-            <span className="min-w-0 max-w-full truncate">{s.name}</span>
+            <span className="min-w-0 max-w-full truncate">{linkLabel}</span>
           )}
-        </span>
-      )}
-      {!s?.name && s?.href && (
-        <span className="inline-flex min-w-0 max-w-full items-center gap-1">
-          <span aria-hidden>·</span>
-          <a href={s.href} onClick={(e) => e.stopPropagation()} className="min-w-0 max-w-full truncate hover:text-foreground hover:underline" data-todo-source-link>
-            {t("views:digest.sourceFallback")}
-          </a>
         </span>
       )}
     </span>
@@ -222,6 +227,8 @@ export function TodoRow({ x, now, showGoal = true }: { x: Todo; now: number; sho
     </div>
   )
   const closed = x.state === "done" || x.state === "dropped"
+  const closedBy = x.state === "done" && isClosedBySource(x) ? formatClosedByLabel(t, x.source_closed_label) : null
+  const showMeta = (x.parent && showGoal) || x.matter || !isOwnerRequestedTodo(x) || x.people.length || x.recur || x.pri || closedBy || x.sync_detached || x.requester
   return (
     <div role="listitem" className="group/todo relative flex min-h-12 items-start gap-3 rounded-lg px-3 py-2.5 transition-colors duration-120 hover:bg-accent focus-within:bg-accent" data-todo={x.id} data-todo-state={x.state}>
       <span className="relative z-[1] pt-0.5">
@@ -233,11 +240,14 @@ export function TodoRow({ x, now, showGoal = true }: { x: Todo; now: number; sho
         <a href={"#/todos/" + x.id} className={cn("block type-body outline-none after:absolute after:inset-0 after:rounded-[inherit]", closed && "text-muted-foreground line-through decoration-tertiary")} data-todo-open>
           {x.star && <StarIcon className="-mt-0.5 mr-1 inline size-3.5 fill-current text-attention" aria-label={t("todos:row.starred")} />}{x.text}
         </a>
-        {(x.parent && showGoal) || x.matter || x.source !== "you" || x.people.length || x.recur || x.pri ? (
+        {showMeta ? (
           <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5">
             {x.parent && showGoal && <GoalChip goal={x.parent} />}
             {x.matter && <span className="inline-flex h-5 max-w-56 items-center truncate rounded-md bg-muted/70 px-1.5 type-label text-muted-foreground" data-todo-matter>{x.matter.title ?? t("todos:row.matter")}</span>}
             <Origin x={x} />
+            {closedBy && <span className="inline-flex h-5 items-center rounded-md bg-success/12 px-1.5 type-label text-success" data-todo-closed-by>✓ {closedBy}</span>}
+            {x.state === "open" && x.sync_detached && <span className="inline-flex h-5 items-center rounded-md bg-muted/70 px-1.5 type-label text-muted-foreground" data-todo-detached>{t("todos:row.detached")}</span>}
+            {x.requester && <span className="type-label text-muted-foreground" data-todo-requester>{x.requester}</span>}
             {x.people.filter((p) => p.name).map((p) => <span key={p.id} className="type-label text-muted-foreground">{p.name}</span>)}
             {x.recur && <span className="inline-flex items-center gap-1 type-label text-muted-foreground" data-todo-recur><RepeatIcon className="size-3" aria-hidden />{t(`todos:recur.${recurKey(x.recur)}`)}</span>}
             {x.pri > 0 && <span className="type-label text-muted-foreground" data-todo-pri={x.pri}>{t("todos:quick.pri", { pri: t(`todos:pri.${x.pri as 1 | 2 | 3}`) })}</span>}
@@ -249,7 +259,7 @@ export function TodoRow({ x, now, showGoal = true }: { x: Todo; now: number; sho
         <Button size="sm" variant="outline" className="h-7 gap-1 px-2" disabled={handing(x)} onClick={() => void handToBot(x)} data-todo-hand><BotIcon className="size-3.5" />{t("todos:action.hand")}</Button>
         <SnoozeMenu x={x} now={now} />
       </div>}
-      {x.state === "open" && x.source === "steve" && (
+      {x.state === "open" && isInferredTodo(x) && (
         <Button
           type="button"
           size="icon-sm"
@@ -258,7 +268,7 @@ export function TodoRow({ x, now, showGoal = true }: { x: Todo; now: number; sho
           aria-label={t("todos:action.removeInferred")}
           title={t("todos:action.removeInferred")}
           data-todo-remove={x.id}
-          onClick={(e) => { e.stopPropagation(); void drop(x) }}
+          onClick={(e) => { e.stopPropagation(); void dropNotMine(x) }}
         >
           <XIcon className="size-3.5" />
         </Button>

@@ -1,218 +1,280 @@
--- 195: Proposal Pool (ST-270) — independent proposals ledger, links, mentions, settings, audit logs, filter rules, and external sync links.
+-- 195: Attention P3 (#1207): replace untyped `todos.source` with typed `TodoOrigin`,
+-- add external candidate sync/dedupe metadata, extend `todo_waits` with `source`,
+-- and create per-type settings, Not-mine tombstones, candidate ledger, and act-rate review tables.
 
-CREATE TABLE proposals (
-    id TEXT PRIMARY KEY,
+ALTER TABLE todos
+    ADD COLUMN origin_kind TEXT NOT NULL DEFAULT 'requested'
+    CHECK (origin_kind IN ('requested', 'inferred', 'derived'));
+ALTER TABLE todos
+    ADD COLUMN origin_by TEXT
+    CHECK (origin_by IS NULL OR origin_by IN ('owner', 'agent'));
+ALTER TABLE todos ADD COLUMN origin_source_ref TEXT;
+ALTER TABLE todos ADD COLUMN origin_parent_id TEXT;
+ALTER TABLE todos ADD COLUMN source_connection TEXT;
+ALTER TABLE todos ADD COLUMN source_dedupe_key TEXT;
+ALTER TABLE todos ADD COLUMN source_candidate_type TEXT;
+ALTER TABLE todos ADD COLUMN source_link TEXT;
+ALTER TABLE todos ADD COLUMN source_link_label TEXT;
+ALTER TABLE todos ADD COLUMN source_closed_label TEXT;
+ALTER TABLE todos
+    ADD COLUMN upstream_state TEXT
+    CHECK (upstream_state IS NULL OR upstream_state IN ('open', 'done', 'cancelled'));
+ALTER TABLE todos
+    ADD COLUMN sync_detached INTEGER NOT NULL DEFAULT 0
+    CHECK (sync_detached IN (0, 1));
+ALTER TABLE todos ADD COLUMN requester TEXT;
+
+-- Backfill existing rows deterministically per #1207 cutover rules:
+--   you   -> Requested { by: Owner }
+--   agent -> Requested { by: Agent }
+--   steve -> Inferred { source: SourceRef of first todo_refs row (or flow_source fallback when none) }
+UPDATE todos
+   SET origin_kind = 'requested',
+       origin_by = 'owner',
+       origin_source_ref = NULL,
+       origin_parent_id = NULL
+ WHERE source = 'you';
+
+UPDATE todos
+   SET origin_kind = 'requested',
+       origin_by = 'agent',
+       origin_source_ref = NULL,
+       origin_parent_id = NULL
+ WHERE source = 'agent';
+
+UPDATE todos
+   SET origin_kind = 'inferred',
+       origin_by = NULL,
+       origin_parent_id = NULL,
+       origin_source_ref = CASE
+           WHEN (SELECT r.conv FROM todo_refs r WHERE r.todo_id = todos.id ORDER BY r.rowid ASC LIMIT 1) LIKE 'space:%'
+           THEN COALESCE(
+               (
+                   SELECT json_object(
+                       'kind', 'channel_space',
+                       'connection_id', COALESCE(NULLIF(trim(s.connection_id), ''), 'channel'),
+                       'adapter', COALESCE(NULLIF(trim(c.adapter), ''), 'channel'),
+                       'space_id', substr(r.conv, 7)
+                   )
+                   FROM todo_refs r
+                   LEFT JOIN spaces s ON s.id = substr(r.conv, 7)
+                   LEFT JOIN connections c ON c.id = s.connection_id
+                   WHERE r.todo_id = todos.id
+                   ORDER BY r.rowid ASC
+                   LIMIT 1
+               ),
+               json_object('kind', 'flow_source', 'source', 'digest', 'scope_ext_id', todos.id)
+           )
+           WHEN (SELECT r.conv FROM todo_refs r WHERE r.todo_id = todos.id ORDER BY r.rowid ASC LIMIT 1) LIKE 'mail_thread:%'
+           THEN COALESCE(
+               (
+                   SELECT json_object(
+                       'kind', 'mail_folder',
+                       'connection_id', COALESCE(NULLIF(trim(mt.connection_id), ''), 'mail'),
+                       'adapter', COALESCE(NULLIF(trim(c.adapter), ''), 'mail'),
+                       'folder_ext_id', 'inbox',
+                       'thread_id', substr(r.conv, 13)
+                   )
+                   FROM todo_refs r
+                   LEFT JOIN mail_threads mt ON mt.id = substr(r.conv, 13)
+                   LEFT JOIN connections c ON c.id = mt.connection_id
+                   WHERE r.todo_id = todos.id
+                   ORDER BY r.rowid ASC
+                   LIMIT 1
+               ),
+               json_object('kind', 'flow_source', 'source', 'digest', 'scope_ext_id', todos.id)
+           )
+           ELSE json_object(
+               'kind', 'flow_source',
+               'source', 'digest',
+               'scope_ext_id', COALESCE(
+                   NULLIF(trim((SELECT r.conv FROM todo_refs r WHERE r.todo_id = todos.id ORDER BY r.rowid ASC LIMIT 1)), ''),
+                   NULLIF(trim(packet_id), ''),
+                   id
+               )
+           )
+       END,
+       source_candidate_type = CASE
+           WHEN inferred_kind = 'request_to_owner' THEN 'asked_me'
+           ELSE inferred_kind
+       END
+ WHERE source NOT IN ('you', 'agent');
+
+UPDATE todos
+   SET source_connection = COALESCE(
+       NULLIF(trim(json_extract(origin_source_ref, '$.connection_id')), ''),
+       NULLIF(trim(json_extract(origin_source_ref, '$.source')), '')
+   )
+ WHERE origin_kind = 'inferred' AND source_connection IS NULL;
+
+ALTER TABLE todos DROP COLUMN source;
+
+CREATE UNIQUE INDEX todos_source_dedupe
+    ON todos(workspace_id, owner, source_connection, source_dedupe_key)
+    WHERE source_connection IS NOT NULL AND source_dedupe_key IS NOT NULL;
+
+CREATE INDEX todos_origin_kind
+    ON todos(workspace_id, owner, origin_kind, state, created);
+
+CREATE TRIGGER todos_require_valid_origin_insert
+BEFORE INSERT ON todos
+WHEN COALESCE((
+    (NEW.origin_kind = 'requested'
+        AND NEW.origin_by IS NOT NULL
+        AND NEW.origin_by IN ('owner', 'agent')
+        AND NEW.origin_source_ref IS NULL
+        AND NEW.origin_parent_id IS NULL)
+    OR (NEW.origin_kind = 'inferred'
+        AND NEW.origin_by IS NULL
+        AND NEW.origin_parent_id IS NULL
+        AND NEW.origin_source_ref IS NOT NULL
+        AND length(trim(NEW.origin_source_ref)) > 0
+        AND json_valid(NEW.origin_source_ref)
+        AND json_extract(NEW.origin_source_ref, '$.kind') IS NOT NULL
+        AND json_extract(NEW.origin_source_ref, '$.kind') IN ('channel_space', 'mail_folder', 'github_repo', 'flow_source'))
+    OR (NEW.origin_kind = 'derived'
+        AND NEW.origin_by IS NULL
+        AND NEW.origin_source_ref IS NULL
+        AND NEW.origin_parent_id IS NOT NULL
+        AND length(trim(NEW.origin_parent_id)) > 0)
+), 0) = 0
+BEGIN
+    SELECT RAISE(ABORT, 'todo requires a valid typed origin (requested, inferred with SourceRef, or derived with parent)');
+END;
+
+CREATE TRIGGER todos_require_valid_origin_update
+BEFORE UPDATE OF origin_kind, origin_by, origin_source_ref, origin_parent_id ON todos
+WHEN COALESCE((
+    (NEW.origin_kind = 'requested'
+        AND NEW.origin_by IS NOT NULL
+        AND NEW.origin_by IN ('owner', 'agent')
+        AND NEW.origin_source_ref IS NULL
+        AND NEW.origin_parent_id IS NULL)
+    OR (NEW.origin_kind = 'inferred'
+        AND NEW.origin_by IS NULL
+        AND NEW.origin_parent_id IS NULL
+        AND NEW.origin_source_ref IS NOT NULL
+        AND length(trim(NEW.origin_source_ref)) > 0
+        AND json_valid(NEW.origin_source_ref)
+        AND json_extract(NEW.origin_source_ref, '$.kind') IS NOT NULL
+        AND json_extract(NEW.origin_source_ref, '$.kind') IN ('channel_space', 'mail_folder', 'github_repo', 'flow_source'))
+    OR (NEW.origin_kind = 'derived'
+        AND NEW.origin_by IS NULL
+        AND NEW.origin_source_ref IS NULL
+        AND NEW.origin_parent_id IS NOT NULL
+        AND length(trim(NEW.origin_parent_id)) > 0)
+), 0) = 0
+BEGIN
+    SELECT RAISE(ABORT, 'todo requires a valid typed origin (requested, inferred with SourceRef, or derived with parent)');
+END;
+
+-- Extend `todo_waits.kind` to allow `source` (`StepWait::Source(SourceRef)`).
+CREATE TABLE todo_waits_new (
+    todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('item', 'decision', 'time', 'party', 'source')),
+    ref TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    PRIMARY KEY (todo_id, kind, ref)
+);
+INSERT INTO todo_waits_new (todo_id, kind, ref, since)
+SELECT todo_id, kind, ref, since FROM todo_waits;
+DROP TABLE todo_waits;
+PRAGMA legacy_alter_table=ON;
+ALTER TABLE todo_waits_new RENAME TO todo_waits;
+PRAGMA legacy_alter_table=OFF;
+CREATE INDEX todo_waits_lookup ON todo_waits(kind, ref);
+
+CREATE TRIGGER goal_wait_alarms_insert AFTER INSERT ON todo_waits BEGIN
+    INSERT INTO time_alarm_dirty(workspace_id, subject)
+    SELECT t.workspace_id, 'goal_step:' || NEW.todo_id
+    FROM todos t WHERE t.id = NEW.todo_id
+    ON CONFLICT DO NOTHING;
+END;
+
+CREATE TRIGGER goal_wait_alarms_delete AFTER DELETE ON todo_waits BEGIN
+    INSERT INTO time_alarm_dirty(workspace_id, subject)
+    SELECT t.workspace_id, 'goal_step:' || OLD.todo_id
+    FROM todos t WHERE t.id = OLD.todo_id
+    ON CONFLICT DO NOTHING;
+END;
+
+CREATE INDEX IF NOT EXISTS todo_refs_conv
+    ON todo_refs(conv, todo_id);
+
+-- Per-owner switches generated directly from declared `AttentionSpec.candidate_types`.
+CREATE TABLE attention_type_settings (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    no INTEGER NOT NULL,
-    title TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'resting'
-        CHECK (status IN ('observing', 'resting', 'started', 'done', 'dismissed', 'merged', 'archived')),
-    source_kind TEXT NOT NULL
-        CHECK (source_kind IN ('chat_offer', 'item_delivery', 'channel_msg', 'mail', 'feedback', 'review', 'flow', 'steve_found', 'manual', 'import')),
-    source_quote TEXT NOT NULL DEFAULT '',
-    source_link TEXT NOT NULL DEFAULT '',
-    source_thread_key TEXT,
-    source_external_ref TEXT,
-    project_id TEXT,
-    project_assign_mode TEXT NOT NULL DEFAULT 'unassigned'
-        CHECK (project_assign_mode IN ('deterministic', 'model', 'manual', 'unassigned')),
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    suggested_tag TEXT,
-    proposer_party_id TEXT,
-    proposer_name TEXT NOT NULL DEFAULT '',
-    beneficiary_party_id TEXT,
-    beneficiary_name TEXT NOT NULL DEFAULT '',
-    owner_party_id TEXT,
-    owner_name TEXT NOT NULL DEFAULT '',
-    conclusion TEXT NOT NULL DEFAULT '',
-    known_context TEXT NOT NULL DEFAULT '',
-    options_json TEXT NOT NULL DEFAULT '[]',
-    recommendation TEXT NOT NULL DEFAULT '',
-    why_parked TEXT NOT NULL DEFAULT '',
-    capability_kind TEXT NOT NULL DEFAULT 'can_do'
-        CHECK (capability_kind IN ('can_do', 'need_connect', 'owner_only')),
-    capability_hint TEXT NOT NULL DEFAULT '',
-    capability_connect_target TEXT,
-    wake_kind TEXT NOT NULL DEFAULT 'none'
-        CHECK (wake_kind IN ('none', 'date', 'calendar_day', 'person_reply', 'doc_change', 'item_done', 'mention_again')),
-    wake_at INTEGER,
-    wake_lead_ms INTEGER NOT NULL DEFAULT 0,
-    wake_condition_label TEXT NOT NULL DEFAULT '',
-    wake_target_ref TEXT,
-    wake_triggered_at INTEGER,
-    wake_trigger_note TEXT NOT NULL DEFAULT '',
-    snooze_until INTEGER,
-    occurrences INTEGER NOT NULL DEFAULT 1,
-    first_seen_at INTEGER NOT NULL,
-    last_mentioned_at INTEGER NOT NULL,
-    started_item_id TEXT,
-    started_mode TEXT
-        CHECK (started_mode IS NULL OR started_mode IN ('single', 'parent_synthesis', 'owner_todo')),
-    started_at INTEGER,
-    done_at INTEGER,
-    dismissed_at INTEGER,
-    dismiss_reason TEXT,
-    archived_at INTEGER,
-    merged_into_id TEXT,
-    parent_synthesis_reason TEXT,
-    link_reason TEXT NOT NULL DEFAULT '',
-    origin_offer_message_id TEXT,
-    origin_offer_id TEXT,
-    created_by TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL,
+    owner TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    candidate_type TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    complete_upstream INTEGER NOT NULL DEFAULT 0 CHECK (complete_upstream IN (0, 1)),
     updated_at INTEGER NOT NULL,
-    UNIQUE (workspace_id, no)
+    PRIMARY KEY (workspace_id, owner, source_id, candidate_type)
 );
 
-CREATE INDEX idx_proposals_ws_status
-    ON proposals(workspace_id, status, updated_at DESC);
-CREATE INDEX idx_proposals_ws_project
-    ON proposals(workspace_id, project_id, status);
-CREATE INDEX idx_proposals_thread_key
-    ON proposals(workspace_id, source_thread_key)
-    WHERE source_thread_key IS NOT NULL;
-CREATE INDEX idx_proposals_ext_ref
-    ON proposals(workspace_id, source_external_ref)
-    WHERE source_external_ref IS NOT NULL;
-CREATE INDEX idx_proposals_started_item
-    ON proposals(started_item_id)
-    WHERE started_item_id IS NOT NULL;
-CREATE INDEX idx_proposals_wake
-    ON proposals(workspace_id, status, wake_at)
-    WHERE wake_at IS NOT NULL;
-CREATE INDEX idx_proposals_proposer
-    ON proposals(workspace_id, proposer_party_id)
-    WHERE proposer_party_id IS NOT NULL;
-
-CREATE TABLE proposal_links (
-    id TEXT PRIMARY KEY,
+-- "Not mine" tombstones suppressing future inferred to-do creation for (scope_key, candidate_type).
+CREATE TABLE attention_tombstones (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    proposal_id TEXT NOT NULL REFERENCES proposals(id) ON DELETE CASCADE,
-    target_kind TEXT NOT NULL
-        CHECK (target_kind IN ('proposal', 'item', 'party', 'project', 'deliverable', 'review', 'external')),
-    target_id TEXT NOT NULL,
-    target_label TEXT NOT NULL DEFAULT '',
-    link_role TEXT NOT NULL
-        CHECK (link_role IN ('related', 'merged_from', 'parent_item', 'returned_from', 'mention_source', 'follows')),
-    match_mode TEXT NOT NULL
-        CHECK (match_mode IN ('deterministic', 'model', 'manual')),
-    reason TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    candidate_type TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    UNIQUE (proposal_id, target_kind, target_id, link_role)
+    PRIMARY KEY (workspace_id, owner, scope_key, candidate_type)
 );
 
-CREATE INDEX idx_proposal_links_target
-    ON proposal_links(workspace_id, target_kind, target_id);
-
-CREATE TABLE proposal_mentions (
+-- Durable ledger of incoming attention candidates backing hourly caps, folded "noted n" rows,
+-- and 14-day act-rate reviews.
+CREATE TABLE attention_candidates_log (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    proposal_id TEXT NOT NULL REFERENCES proposals(id) ON DELETE CASCADE,
+    owner TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_connection TEXT NOT NULL,
     source_kind TEXT NOT NULL,
-    source_quote TEXT NOT NULL DEFAULT '',
-    source_link TEXT NOT NULL DEFAULT '',
-    source_external_ref TEXT,
-    actor_party_id TEXT,
-    actor_name TEXT NOT NULL DEFAULT '',
-    note TEXT NOT NULL DEFAULT '',
-    mentioned_at INTEGER NOT NULL
+    source_label TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    candidate_type TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('owner_todo', 'item_candidate', 'fyi')),
+    dedupe_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    link TEXT,
+    outcome TEXT NOT NULL CHECK (outcome IN ('created', 'deduped', 'capped', 'recorded')),
+    reason TEXT,
+    todo_id TEXT,
+    created_at INTEGER NOT NULL,
+    acted_at INTEGER,
+    dismissed_at INTEGER
 );
+CREATE INDEX attention_candidates_rate
+    ON attention_candidates_log(workspace_id, owner, source_connection, outcome, created_at);
+CREATE INDEX attention_candidates_folded
+    ON attention_candidates_log(workspace_id, owner, outcome, dismissed_at, created_at);
+CREATE INDEX attention_candidates_act_rate
+    ON attention_candidates_log(workspace_id, owner, source_id, candidate_type, created_at);
+CREATE INDEX attention_candidates_todo
+    ON attention_candidates_log(workspace_id, todo_id)
+    WHERE todo_id IS NOT NULL;
+CREATE UNIQUE INDEX attention_candidates_active_capped
+    ON attention_candidates_log(workspace_id, owner, source_connection, dedupe_key)
+    WHERE outcome = 'capped' AND dismissed_at IS NULL;
+CREATE INDEX attention_candidates_prune
+    ON attention_candidates_log(workspace_id, created_at);
 
-CREATE INDEX idx_proposal_mentions_proposal
-    ON proposal_mentions(proposal_id, mentioned_at DESC);
-
-CREATE TABLE proposal_settings (
-    workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
-    weekly_cap_mode TEXT NOT NULL DEFAULT 'limit'
-        CHECK (weekly_cap_mode IN ('unlimited', 'limit')),
-    weekly_cap_limit INTEGER NOT NULL DEFAULT 35
-        CHECK (weekly_cap_limit BETWEEN 5 AND 200),
-    weekly_digest_enabled INTEGER NOT NULL DEFAULT 1
-        CHECK (weekly_digest_enabled IN (0, 1)),
-    auto_archive_days INTEGER NOT NULL DEFAULT 90
-        CHECK (auto_archive_days BETWEEN 7 AND 365),
-    repetition_wake_threshold INTEGER NOT NULL DEFAULT 3
-        CHECK (repetition_wake_threshold BETWEEN 2 AND 20),
-    last_digest_sent_at INTEGER,
-    next_no INTEGER NOT NULL DEFAULT 1,
-    revision INTEGER NOT NULL DEFAULT 1,
-    updated_by TEXT NOT NULL DEFAULT '',
+-- Tracks low act-rate review decision cards so Steve opens at most one per type per window.
+CREATE TABLE attention_type_reviews (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    owner TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    candidate_type TEXT NOT NULL,
+    decision_id TEXT UNIQUE,
+    state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'disabled', 'kept', 'expired')),
+    acted_count INTEGER NOT NULL,
+    total_count INTEGER NOT NULL,
+    window_start INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
-
-CREATE TABLE proposal_audit_logs (
-    id TEXT PRIMARY KEY,
-    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    proposal_id TEXT,
-    item_id TEXT,
-    action TEXT NOT NULL
-        CHECK (action IN (
-            'auto_ingested',
-            'recorded',
-            'skipped_maintenance',
-            'overflow_observing',
-            'promoted_from_observing',
-            'auto_archived',
-            'merged_occurrence',
-            'woken',
-            'started',
-            'parent_synthesized',
-            'returned_from_parent',
-            'dismissed',
-            'restored',
-            'batch_cleanup',
-            'settings_updated',
-            'external_synced'
-        )),
-    title TEXT NOT NULL DEFAULT '',
-    summary TEXT NOT NULL DEFAULT '',
-    reason TEXT NOT NULL DEFAULT '',
-    source_kind TEXT NOT NULL DEFAULT '',
-    source_link TEXT NOT NULL DEFAULT '',
-    actor TEXT NOT NULL DEFAULT '',
-    undo_kind TEXT,
-    undo_payload_json TEXT,
-    undone_at INTEGER,
-    created_at INTEGER NOT NULL
-);
-
-CREATE INDEX idx_proposal_audit_ws_created
-    ON proposal_audit_logs(workspace_id, created_at DESC);
-
-CREATE TABLE proposal_filter_rules (
-    id TEXT PRIMARY KEY,
-    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    rule_kind TEXT NOT NULL
-        CHECK (rule_kind IN (
-            'exclude_source_kind',
-            'exclude_project',
-            'exclude_proposer',
-            'exclude_maintenance_review',
-            'auto_archive_tag'
-        )),
-    target_value TEXT NOT NULL DEFAULT '',
-    reason TEXT NOT NULL DEFAULT '',
-    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-    created_at INTEGER NOT NULL,
-    UNIQUE (workspace_id, rule_kind, target_value)
-);
-
-CREATE TABLE proposal_external_links (
-    id TEXT PRIMARY KEY,
-    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    proposal_id TEXT NOT NULL REFERENCES proposals(id) ON DELETE CASCADE,
-    provider TEXT NOT NULL
-        CHECK (provider IN ('github_issue', 'feishu_task', 'feishu_bitable', 'custom')),
-    external_id TEXT NOT NULL,
-    external_url TEXT NOT NULL DEFAULT '',
-    remote_state TEXT NOT NULL DEFAULT 'open'
-        CHECK (remote_state IN ('open', 'closed', 'unknown')),
-    sync_status TEXT NOT NULL DEFAULT 'synced'
-        CHECK (sync_status IN ('synced', 'pending', 'error')),
-    last_error TEXT NOT NULL DEFAULT '',
-    last_synced_at INTEGER NOT NULL,
-    UNIQUE (proposal_id, provider, external_id)
-);
-
-CREATE INDEX idx_proposal_ext_lookup
-    ON proposal_external_links(workspace_id, provider, external_id);
+CREATE INDEX attention_type_reviews_lookup
+    ON attention_type_reviews(workspace_id, owner, source_id, candidate_type, state);

@@ -21,6 +21,7 @@ import { CardOptionEffects, StructuredCardBody, cardOptionById, mapCardOptions }
 import { SendRecovery } from "@/channels/send-recovery"
 import { outContext, type ROutContext } from "@/api/channels"
 import { t as tr, useT } from "@/i18n"
+import { attentionSpecText } from "@/i18n/decision"
 import { inboxDecisionHref } from "@/inbox-link"
 import { FLOW_SUBJECTS, hasOptionIds, isModuleCard, isPeopleDecision, optionKey, WITH_WORDS, WORDS_OPTIONS } from "@/decision-options"
 import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
@@ -37,7 +38,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react"
 const FAIL_ORDER = ["wait", "retry", "release_live", "release_retry", "release_waive", "delivered", "tosteve", "drop", "look", "continue"]
 
 /** a decision whose subject draws its own body (Steve's card keeps it); every `approve` decision uses affectUI's Approval Card */
-export const hasOwnBody = (w: Wait) => FLOW_SUBJECTS.includes(w.subject) || isPeopleDecision(w) || w.subject === "mail_draft" || w.subject === "no_executor" || isModuleCard(w.subject)
+export const hasOwnBody = (w: Wait) => FLOW_SUBJECTS.includes(w.subject) || isPeopleDecision(w) || w.subject === "mail_draft" || w.subject === "no_executor" || w.subject === "disk_low" || isModuleCard(w.subject)
 export const isToolCall = (w: Wait) => w.type === "approve" && w.subject === "tool_call"
 export const isChannelApproval = (w: Wait) => w.type === "approve" && w.subject === "chan_message"
 export const isPlainApproval = (w: Wait) => w.type === "approve" && !isToolCall(w) && !isChannelApproval(w)
@@ -46,7 +47,7 @@ const toolOptions = (w: Wait) => {
   const opts = w.options.map((o) => { const [id, name, kind] = o.split("|"); return { id, name, kind } })
   return { always: opts.find((o) => o.kind === "allow_always"), once: opts.find((o) => o.kind === "allow_once") }
 }
-const kindLabel = (w: Wait) => (w.subject === "tool_call" ? tr("core:wait.tool") : w.subject === "release" ? tr("core:wait.release") : w.subject === "no_executor" ? tr("core:wait.noExecutor") : w.subject === GITHUB_PR_MERGE ? tr("core:wait.prMerge") : WT[w.type])
+const kindLabel = (w: Wait) => (w.subject === "tool_call" ? tr("core:wait.tool") : w.subject === "release" ? tr("core:wait.release") : w.subject === "no_executor" ? tr("core:wait.noExecutor") : w.subject === "disk_low" ? tr("core:wait.diskLow") : w.subject === GITHUB_PR_MERGE ? tr("core:wait.prMerge") : WT[w.type])
 export const submittingOf = (w: Wait) => st.pendingActions.has("decision:" + w.decision) || st.submittedChannelDecisions.has(w.decision) || !!channelAnswer(w)
 export const busyOf = (w: Wait) => submittingOf(w) || st.inactiveChannelDecisions.has(w.decision)
 
@@ -137,6 +138,23 @@ function Detail({ w, extra, reply = false, hideBody = false, ownChannelLinks = f
           ? <><ProjectNodeBindingProposalDetail prompt={w.prompt} />{w.card ? <StructuredCardBody card={w.card} hideBody extra={extra} /> : extra}</>
           : w.prompt?.code === "project_node_access_alert"
             ? <><ProjectNodeAccessAlertDetail prompt={w.prompt} />{w.card ? <StructuredCardBody card={w.card} hideBody extra={extra} /> : extra}</>
+            : w.prompt?.code === "attention_type_review"
+              ? <>
+                  <div className="flex flex-col gap-1 rounded-lg bg-muted/55 px-3 py-2 type-footnote text-muted-foreground" data-attention-type-review>
+                    <div className="font-medium text-foreground">
+                      {attentionSpecText("attentionSourceLabels", w.prompt.source_id, w.prompt.source_label)} · {attentionSpecText("attentionTypeLabels", w.prompt.candidate_type, w.prompt.candidate_type_label, w.prompt.source_id)}
+                    </div>
+                    <div>
+                      {t("views:decision.attentionTypeReviewDetail", {
+                        acted: Number(w.prompt.acted_count),
+                        total: Number(w.prompt.total_count),
+                        days: Number(w.prompt.window_days),
+                        threshold: Number(w.prompt.min_act_rate_pct),
+                      })}
+                    </div>
+                  </div>
+                  {w.card ? <StructuredCardBody card={w.card} hideBody extra={extra} /> : extra}
+                </>
             : w.prompt?.code === "install_plugin" || w.subject === "plugin_install"
               ? (w.card ? <StructuredCardBody card={w.card} hideBody extra={extra} /> : extra)
               : <>

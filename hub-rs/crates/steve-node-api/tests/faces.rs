@@ -448,6 +448,7 @@ async fn a_readonly_root_refuses_prepare_exec_and_git_apply() {
             branch: "steve/b".into(),
             base: None,
             at: None,
+            review: false,
         },
     };
     assert_eq!(

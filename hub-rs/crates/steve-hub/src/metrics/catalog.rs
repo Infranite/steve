@@ -110,6 +110,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Session ACP permission requests received by Steve, by resolver and ingress outcome.",
     ),
+    MetricSpec::counter(
+        "steve_attention_candidates_total",
+        Count,
+        "Attention candidates processed through the shared intake gate. Labels: connection, type, kind (owner_todo, item_candidate, fyi), outcome (created, deduped, capped, recorded).",
+    ),
     MetricSpec::gauge(
         "steve_attention_rows",
         Count,
@@ -122,9 +127,19 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Latency of GET /api/me/attention/since.",
     ),
     MetricSpec::counter(
+        "steve_attention_upstream_sync_total",
+        Count,
+        "Upstream completion/cancellation sync updates applied to inferred owner to-dos. Labels: state (done, cancelled, detached).",
+    ),
+    MetricSpec::counter(
         "steve_auto_accept_blocked_total",
         Count,
         "Automatic acceptances blocked or converted to manual review by deterministic branch/PR verification. Labels: reason (unpushed_without_pr, unpushed_ahead_of_pr, verification_unavailable).",
+    ),
+    MetricSpec::counter(
+        "steve_auto_output_acted_total",
+        Count,
+        "Automated producer outputs acted on by the owner. Labels: producer (digest, schedule, flow, module).",
     ),
     MetricSpec::counter(
         "steve_auto_output_total",
@@ -800,6 +815,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Recomputations of daily digest parent summary progress. Label: trigger (batch_started, batch_lease, batch_closed, packet_finish, packet_failed, chunk).",
     ),
     MetricSpec::counter(
+        "steve_disk_backfill_freed_bytes_total",
+        Bytes,
+        "Bytes of closed-item build artifacts freed by the one-time closed-artifacts backfill maintenance pass.",
+    ),
+    MetricSpec::counter(
         "steve_dispatch_invalid_choice_total",
         Count,
         "Bot choices proposed by Steve that failed hard validation. Labels: source (offer, job), reason.",
@@ -1144,6 +1164,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_hub_node_maintenance_log_reads_total",
         Count,
         "Owner reads of the merged Node maintenance log. Label: outcome (ok, forbidden, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_hub_node_ops_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of direct Node-channel coordinator and HTTP operations. Label: op.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_ops_total",
+        Count,
+        "Direct Node-channel coordinator and HTTP operations by op and outcome. Labels: op, outcome.",
     ),
     MetricSpec::counter(
         "steve_hub_node_policy_requests_total",
@@ -1495,7 +1526,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_no_executor_decisions_settled_total",
         Count,
-        "Workspace-scoped no-executor decision cards settled. Label: choice (assign_bot, confirm_proposal, retry_dispatch, later, dismiss, supersede).",
+        "Workspace-scoped no-executor decision cards settled. Label: choice (assign_bot, join_bot, confirm_proposal, retry_dispatch, later, dismiss, supersede).",
     ),
     MetricSpec::gauge(
         "steve_node_adapter_cpu_seconds",
@@ -1541,6 +1572,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::unitless_gauge(
         "steve_node_cpu_load_ratio",
         "One-minute machine load per logical CPU. Label: node.",
+    ),
+    MetricSpec::counter(
+        "steve_node_disk_cache_requests_total",
+        Count,
+        "Incremental Node disk size cache lookups. Label: result (hit, miss).",
+    ),
+    MetricSpec::histogram(
+        "steve_node_disk_inspect_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of a Node workspace disk inspection pass. Label: mode (full, branch, presence).",
+    ),
+    MetricSpec::counter(
+        "steve_node_disk_reclaim_bytes_total",
+        Bytes,
+        "Bytes of rebuildable build artifacts and trash reclaimed by the Node.",
     ),
     MetricSpec::gauge(
         "steve_node_disk_written_bytes",
@@ -1899,7 +1946,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_permission_refused_total",
         Count,
-        "One-shot ACP permission requests refused without interactive approval. Labels: surface, harness, category.",
+        "One-shot ACP permission requests refused without interactive approval and auto-approved session/update tool-call aborts under tools_off. Labels: surface, harness, category.",
     ),
     MetricSpec::gauge(
         "steve_permission_sessions",
@@ -2299,12 +2346,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_router_failures_total",
         Count,
-        "Thread router calls that failed without producing a valid route. Label: reason (model_call, local_node_updating, unusable_output).",
+        "Thread router calls that failed without producing a valid route. Label: reason (model_call, local_node_updating, needs_tools, unusable_output).",
     ),
     MetricSpec::counter(
         "steve_router_retries_total",
         Count,
-        "Thread router calls retried after unusable output. Label: reason (unusable_output).",
+        "Thread router calls retried after unusable output or tool refusal under tools_off. Label: reason (unusable_output, needs_tools).",
+    ),
+    MetricSpec::counter(
+        "steve_router_tool_refused_total",
+        Count,
+        "Thread router calls aborted because the model attempted tool use with tools_off. Labels: harness, model.",
     ),
     MetricSpec::counter(
         "steve_security_refusals_total",
@@ -2510,17 +2562,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_todo_closed_total",
         Count,
-        "Personal todos transitioned to done or dropped. Labels: by (you, agent), state (done, dropped).",
+        "Personal todos transitioned to done or dropped. Labels: by (you, agent, source), state (done, dropped).",
     ),
     MetricSpec::counter(
         "steve_todo_created_total",
         Count,
-        "Todos and goals created. Labels: assignee (owner, steve), origin (steve, you, agent, other), source_kind.",
+        "Todos and goals created. Labels: assignee (owner, steve), origin (requested, inferred, derived), source_kind (owner, agent, derived, chat, mail, github, flow).",
     ),
     MetricSpec::counter(
         "steve_todo_inferred_removed_total",
         Count,
-        "Inferred todos dismissed with reason not_mine. Labels: source_kind (chat, mail, calendar, other).",
+        "Inferred todos dropped or removed before completion. Labels: source_kind (chat, mail, github, flow).",
     ),
     MetricSpec::counter(
         "steve_tool_journal_resets_total",

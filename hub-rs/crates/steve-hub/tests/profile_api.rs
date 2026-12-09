@@ -1188,10 +1188,11 @@ async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
                     text: "Owner Active Goal".into(),
                     ..Default::default()
                 },
-                source: "you",
+                origin: steve_types::TodoOrigin::requested_owner(),
                 writer: "you",
                 packet: None,
                 inferred_kind: None,
+                sync: Default::default(),
                 now,
             })?;
             let _m2_open_goal = Todos(w).insert(TodoInput {
@@ -1202,10 +1203,11 @@ async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
                     text: "Member2 Secret Open Goal".into(),
                     ..Default::default()
                 },
-                source: "you",
+                origin: steve_types::TodoOrigin::requested_owner(),
                 writer: "you",
                 packet: None,
                 inferred_kind: None,
+                sync: Default::default(),
                 now,
             })?;
             let owner_done_goal = Todos(w).insert(TodoInput {
@@ -1216,10 +1218,11 @@ async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
                     text: "Owner Completed Goal".into(),
                     ..Default::default()
                 },
-                source: "you",
+                origin: steve_types::TodoOrigin::requested_owner(),
                 writer: "you",
                 packet: None,
                 inferred_kind: None,
+                sync: Default::default(),
                 now,
             })?;
             Todos(w).set_state(WS, &owner_done_goal, "done", None, now)?;
@@ -1231,10 +1234,11 @@ async fn multi_member_privacy_isolates_activity_mail_focus_and_results() {
                     text: "Member2 Secret Completed Goal".into(),
                     ..Default::default()
                 },
-                source: "you",
+                origin: steve_types::TodoOrigin::requested_owner(),
                 writer: "you",
                 packet: None,
                 inferred_kind: None,
+                sync: Default::default(),
                 now,
             })?;
             Todos(w).set_state(WS, &m2_done_goal, "done", None, now)?;

@@ -567,14 +567,19 @@ pub struct DecisionView {
 
 impl DecisionView {
     /// Whether this decision is scoped to a single workspace member.
-    /// Includes `goal_proposal` unconditionally so orphaned rows (missing ledger row) fail closed.
+    /// Includes `goal_proposal` and `attention_type_review` unconditionally so orphaned rows
+    /// (missing ledger row) fail closed.
     pub fn is_member_scoped(&self) -> bool {
-        self.owner_user.is_some() || self.subject_type == crate::GOAL_PROPOSAL_SUBJECT_TYPE
+        self.owner_user.is_some()
+            || self.subject_type == crate::GOAL_PROPOSAL_SUBJECT_TYPE
+            || self.subject_type == crate::ATTENTION_TYPE_REVIEW_SUBJECT_TYPE
     }
 
-    /// Whether `user` may observe this decision view (fail-closed for `goal_proposal`).
+    /// Whether `user` may observe this decision view (fail-closed for member-scoped proposals).
     pub fn is_visible_to(&self, user: Option<&str>) -> bool {
-        if self.subject_type == crate::GOAL_PROPOSAL_SUBJECT_TYPE {
+        if self.subject_type == crate::GOAL_PROPOSAL_SUBJECT_TYPE
+            || self.subject_type == crate::ATTENTION_TYPE_REVIEW_SUBJECT_TYPE
+        {
             user.is_some() && self.owner_user.as_deref() == user
         } else {
             self.owner_user.as_deref().is_none_or(|u| Some(u) == user)
@@ -701,6 +706,21 @@ pub enum OutboundDisclosureWarning {
     Unchecked,
 }
 
+/// Per-item reclaimable build artifacts summarized on [`DecisionPrompt::DiskLow`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DiskReclaimCandidate {
+    pub item_id: ItemId,
+    pub title: String,
+    pub phase: String,
+    /// `"worktree"`, `"scratch"`, or `"both"`.
+    pub location: String,
+    pub reclaimable_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub paths: Vec<String>,
+}
+
 /// Source that selected a pull request's target `base` branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -802,6 +822,15 @@ pub enum DecisionPrompt {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         proposal: Option<BotProposal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        target_node: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        target_node_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(test, ts(as = "Option<Vec<JoinableBotCandidate>>", optional))]
+        joinable_bots: Vec<JoinableBotCandidate>,
     },
     WaitTimeout {
         wait_kind: WaitKind,
@@ -876,6 +905,18 @@ pub enum DecisionPrompt {
     /// Contact merge proposal prompt carrying its structured reason and distinguishing party cards
     /// instead of stuffing JSON in `draft`. Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
     PartyMerge(Box<crate::people::PartyMergePrompt>),
+    /// Low act-rate review card proposing to disable an attention candidate type (`#1207`).
+    /// Boxed to keep `DecisionPrompt`, `Said`, and `BusEvent` compact.
+    AttentionTypeReview(Box<crate::AttentionTypeReviewPrompt>),
+    DiskLow {
+        volume: String,
+        mount_point: String,
+        free_bytes: u64,
+        total_bytes: u64,
+        threshold_bytes: u64,
+        reclaimable_total_bytes: u64,
+        items: Vec<DiskReclaimCandidate>,
+    },
 }
 
 /// `decisions.subject_type` for GitHub CI infrastructure rerun proposals (no repair item created).

@@ -121,6 +121,56 @@ pub fn readonly_profile(writable: &[PathBuf]) -> Option<String> {
         ..Default::default()
     })
 }
+fn seatbelt_quotable_path(p: &Path) -> Option<&str> {
+    let path = p.to_str()?;
+    if !p.is_absolute() || path.contains(['"', '\\']) || path.chars().any(char::is_control) {
+        return None;
+    }
+    Some(path)
+}
+
+/// `SENSITIVE_HOME_DIRS` under `user_home`, omitting entries whose canonical path matches the
+/// active `steve_home` or `node_home` already protected by control-plane rules (`control_rules` /
+/// `bwrap_plan`), so default `$HOME/.steve` installs keep scratch/run directories reachable while
+/// `PROTECTED`, `NODE_FILES`, and `NODE_PROTECTED` stay masked.
+pub(super) fn readonly_hidden_home_paths(
+    user_home: &Path,
+    active_homes: Option<(&Path, &Path)>,
+) -> Vec<PathBuf> {
+    let excluded = active_homes.map(|(s, n)| (super::canonical_path(s), super::canonical_path(n)));
+    let mut paths = Vec::with_capacity(super::SENSITIVE_HOME_DIRS.len());
+    for rel in super::SENSITIVE_HOME_DIRS {
+        let p = user_home.join(rel);
+        if let Some((sh, nh)) = &excluded {
+            let c = super::canonical_path(&p);
+            if c == *sh || c == *nh {
+                continue;
+            }
+        }
+        paths.push(p);
+    }
+    paths
+}
+
+pub fn seatbelt_readonly_exec(
+    rules: &str,
+    hidden: &[PathBuf],
+    readable: &[PathBuf],
+    writable: &[PathBuf],
+) -> Option<String> {
+    for p in hidden {
+        seatbelt_quotable_path(p)?;
+        let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        seatbelt_quotable_path(&real)?;
+    }
+    render_seatbelt(SeatbeltPolicy {
+        writes: Writes::ReadOnly(writable),
+        hidden,
+        control: Control::Fragment(rules),
+        readable,
+        ..Default::default()
+    })
+}
 pub fn seatbelt_rules(steve: &Path, node: &Path) -> Option<String> {
     render_seatbelt(SeatbeltPolicy {
         header: Header::None,
@@ -287,23 +337,24 @@ pub(super) fn bwrap_run(
         args,
     )
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn bwrap_readonly(
     plan: Option<&BwrapPlan>,
+    active_homes: Option<(&Path, &Path)>,
     program: PathBuf,
     args: Vec<OsString>,
+    readable: &[PathBuf],
     writable: &[PathBuf],
     cwd: Option<&Path>,
     user_home: &Path,
 ) -> Vec<OsString> {
-    let hidden: Vec<_> = super::SENSITIVE_HOME_DIRS
-        .iter()
-        .map(|p| user_home.join(p))
-        .collect();
+    let hidden = readonly_hidden_home_paths(user_home, active_homes.filter(|_| plan.is_some()));
     render_bwrap(
         BwrapPolicy {
             control: plan,
             readonly_runs: true,
             hidden: &hidden,
+            readable,
             writable,
             cwd,
             require_paths: true,

@@ -31,6 +31,7 @@ pub mod modules;
 pub mod node_binding;
 pub mod node_env;
 pub mod node_files;
+pub mod node_ops_mcp;
 pub mod node_runtime;
 pub mod node_secrets;
 pub mod node_tools;
@@ -106,6 +107,8 @@ pub struct Wired {
     pub tools: modules::Tools,
     /// Remote Nodes (enabled by default): their routes and the coordinators sessions go to.
     pub nodes: Option<Arc<crate::nodes::NodeService>>,
+    /// Owner-only Node-channel operations shared between MCP tools and decisions.
+    pub node_ops: Option<Arc<crate::nodes::ops::NodeOpsService>>,
     /// The colocated service Node's coordinator, for `/healthz`.
     pub node: Option<Arc<node_runtime::NodeRuntime>>,
     /// Local history discovery via the colocated Node.

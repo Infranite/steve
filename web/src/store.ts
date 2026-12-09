@@ -72,6 +72,7 @@ export type Item = {
   rel?: Rel
   dependencyWait?: RItemDetail["dependency_wait"]
   dispatch?: RItemDetail["dispatch"]
+  diskUsage?: RItemDetail["disk_usage"]
   dispatching?: boolean
   waitingSubtasks?: boolean
   placement?: PlacementExplanation
@@ -96,7 +97,7 @@ export type Msg = { id?: string; clientId?: string; k: "me" | "steve" | "thinkin
   /* said while Steve was on a turn: waits in the queue above the composer (editable, withdrawable) until the turn ends;
    * `stopped`: a reply the user stopped */
   held?: boolean; stopped?: boolean
-  update?: Update; updates?: Update[]; rerun?: string
+  update?: Update; updates?: Update[]; rerun?: string; error?: boolean; errorCode?: string
   /** an item's one living card (§5.2): on its announcement, on the acknowledgement of your latest message to it, or on its own
    * message at the bottom when it needs you and the card was far up (`cardOnly`) */
   card?: ItemCardState; cardOnly?: boolean; wasCard?: boolean
@@ -493,8 +494,12 @@ function choiceLabel(d: DecisionView) {
   if (optionKey(d.subject_type, r.choice)) return optionLabel(d.subject_type, r.choice)
   if (d.subject_type === "no_executor") {
     if (r.choice === "later") return t("core:choice.noExecutorLater")
+    if (r.choice === "join_bot") return t("core:choice.noExecutorJoin", { bot: botName(r.bot ?? null) })
     if (r.choice === "confirm_proposal") return t("core:choice.noExecutorProposal", { bot: botName(r.bot ?? null) })
     if (r.choice === "assign_bot") return t("core:choice.noExecutorAssign", { bot: botName(r.bot ?? null) })
+  }
+  if (d.subject_type === "disk_low") {
+    return r.choice === "reclaim_all" ? t("core:choice.diskLowReclaimAll") : t("core:choice.diskLowLater")
   }
   if (d.kind === "ask") return d.card?.options.find((opt) => opt.id === r.answer)?.label ?? String(r.answer ?? "")
   if (d.subject_type === "party_merge") return r.choice === "merge" ? t("core:choice.merge") : t("core:choice.notSame")
@@ -637,6 +642,7 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
     rounds: (det?.planRounds ?? []).map((r) => ({ n: r.round, steps: steps(r.steps), end: r.end, at: tm(r.created) })),
     dependencyWait: det?.dependency_wait,
     dispatch: det?.dispatch,
+    diskUsage: det?.disk_usage,
     awaitingDecision: !!i.waits?.includes("decision"),
     dispatching: !!i.waits?.includes("dispatching"),
     hasQueued: !!i.waits?.includes("queued"),
@@ -669,6 +675,7 @@ export function msgOf(m: ConversationMessage): Msg {
     held: !!x.held || undefined, stopped: !!x.stopped || undefined, meet: x.onboard === true || undefined,
     offers: Array.isArray(x.offers) && x.offers.length ? x.offers : undefined, batchItems: Array.isArray(x.batch_items) ? x.batch_items : undefined, ask: x.ask ?? undefined, queued: x.queued ?? undefined, replyTo: x.reply_to ?? undefined, origin: x.origin ?? undefined, answer: x.answer ?? undefined,
     update: x.update ?? undefined, updates: Array.isArray(x.updates) ? x.updates : undefined, rerun: x.rerun ?? undefined,
+    error: x.error === true || undefined, errorCode: typeof x.error_code === "string" ? x.error_code : undefined,
     card: x.card?.item ? x.card : undefined, cardOnly: !!x.card_only, wasCard: !!x.was_card,
     a2ui: x.a2ui && typeof x.a2ui === "object" ? x.a2ui : undefined, a2uiAction: x.a2ui_action?.name ? x.a2ui_action : undefined,
     refs: Array.isArray(x.refs) && x.refs.length ? x.refs : undefined,
@@ -1575,7 +1582,8 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
   mem: ["yes", "no"],
   party_merge: ["merge", "not_same"],
   release: ["no"],
-  no_executor: ["assign_bot", "confirm_proposal", "later"],
+  no_executor: ["assign_bot", "join_bot", "confirm_proposal", "later"],
+  disk_low: ["reclaim_all", "later"],
   health_alert: ["reclaim_disk", "recheck", "dismiss"],
   chan_message: OPTION_IDS.chan_message,
   wf_run: OPTION_IDS.wf_run,
@@ -1659,7 +1667,7 @@ export async function decide(id: string, c: string, text?: string, decision?: st
       }
     }
     if (result && c === "pass") cue("success")
-    if (result && w.subject === "no_executor" && (c === "later" || c === "confirm_proposal")) void refresh()
+    if (result && w.subject === "no_executor" && (c === "later" || c === "join_bot" || c === "confirm_proposal")) void refresh()
   } finally { st.pendingActions.delete(key); emit() }
 }
 /** a reply drafted in an IM conversation, closed in that conversation: not sent, for good (undo from 已处理);

@@ -4,6 +4,9 @@
 use crate::*;
 use serde::Serialize;
 
+/// `decisions.subject_type` for owner-approved direct Node operations (`exec`, harness install/upgrade).
+pub const NODE_ACTION_SUBJECT: &str = "node_action";
+
 reasons! {
     pub enum NodeReason = "node" {
         Downgrade = downgrade [Invalid] (),
@@ -899,6 +902,9 @@ pub struct NodeVitalsLatest {
     #[cfg_attr(test, ts(optional))]
     pub network: Option<NetworkRate>,
     pub roots: Vec<VitalsRoot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<VolumeVitals>>", optional))]
+    pub volumes: Vec<VolumeVitals>,
     pub sessions: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -908,6 +914,58 @@ pub struct NodeVitalsLatest {
     #[serde(default)]
     pub session_vitals: Vec<NodeSessionVitals>,
     pub rtt_ms: Option<i64>,
+}
+
+/// Logical category of a directory root or aggregated bucket on a physical disk volume.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum RootCategory {
+    Worktrees,
+    Scratch,
+    Project,
+    Knowledge,
+    Trash,
+    #[default]
+    #[cfg_attr(not(test), serde(other))]
+    Other,
+}
+
+/// Aggregated space usage for one category of paths stored on a physical volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct VolumeLocation {
+    pub kind: RootCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub path: Option<String>,
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reclaimable_bytes: Option<u64>,
+}
+
+/// One physical filesystem volume on a Node and the aggregated Steve locations hosted on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct VolumeVitals {
+    pub volume_id: String,
+    pub name: String,
+    pub mount_point: String,
+    pub free: u64,
+    pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub inodes_free: Option<u64>,
+    #[serde(default)]
+    pub is_primary: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<VolumeLocation>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -923,6 +981,15 @@ pub struct VitalsRoot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub volume_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub mount_point: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub volume_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub category: Option<RootCategory>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

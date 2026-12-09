@@ -233,6 +233,21 @@ pub struct MessageEditedEvent {
     pub new_content: MessageContent,
 }
 
+/// An existing message's rendered content changed without constituting a user edit
+/// (for example interactive card updates or streaming chunk snapshots).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct MessageContentUpdatedEvent {
+    pub target: MessageLocator,
+    pub updated_at: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<PrincipalRef>,
+    pub actor_origin: ActorOrigin,
+    pub new_content: MessageContent,
+}
+
 /// An existing message was recalled or deleted.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -467,6 +482,7 @@ pub enum InboundEvent {
     // 1. Message lifecycle
     MessageCreated(MessageCreatedEvent),
     MessageEdited(MessageEditedEvent),
+    MessageContentUpdated(MessageContentUpdatedEvent),
     MessageDeleted(MessageDeletedEvent),
     ReactionChanged(ReactionChangedEvent),
     ReadUpdated(ReadUpdatedEvent),

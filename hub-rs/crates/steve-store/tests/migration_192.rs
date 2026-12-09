@@ -59,10 +59,11 @@ fn migration_192_adds_goal_tables_constraints_and_alarm_triggers() {
                     assignee: "steve".into(),
                     ..Default::default()
                 },
-                source: "you",
+                origin: steve_types::TodoOrigin::requested_owner(),
                 writer: ME,
                 packet: None,
                 inferred_kind: None,
+                sync: Default::default(),
                 now: 200,
             })?;
             let step_id = Todos(w).insert(TodoInput {
@@ -75,10 +76,11 @@ fn migration_192_adds_goal_tables_constraints_and_alarm_triggers() {
                     parent: Some(goal_id.clone()),
                     ..Default::default()
                 },
-                source: "agent",
+                origin: steve_types::TodoOrigin::requested_agent(),
                 writer: "steve",
                 packet: None,
                 inferred_kind: None,
+                sync: Default::default(),
                 now: 201,
             })?;
             assert!(Todos(w).add_wait(&step_id, "time", "999999", 202)?);
@@ -130,7 +132,7 @@ fn migration_192_adds_goal_tables_constraints_and_alarm_triggers() {
     );
     assert!(
         c.execute(
-            "INSERT INTO todo_waits(todo_id, kind, ref, since) VALUES (?1, 'source', 'x', 202)",
+            "INSERT INTO todo_waits(todo_id, kind, ref, since) VALUES (?1, 'bogus', 'x', 202)",
             [&step_id],
         )
         .is_err()

@@ -8,6 +8,7 @@ import { kb, type ProjectProposal } from "@/api/knowledge"
 import { useDispatchNodes } from "@/bot-dispatch"
 import { Button as AffectButton } from "@/components/affect/button-clean"
 import { SegmentedControl } from "@/components/affect/segmented-control-clean"
+import { TagInput } from "@/components/affect/tag-input-clean"
 import { Select as AffectSelect } from "@/components/affect/select-clean"
 import { TextField as AffectTextField } from "@/components/affect/text-field-clean"
 import type { PreMergeCheckRule, ProjectNodeBindingsResponse } from "@/gen"
@@ -53,6 +54,25 @@ import { homeTilde } from "@/lib/path"
 import { useT } from "@/i18n"
 
 export const projectIcon = (kind: string) => (kind === "git" ? FolderGit2Icon : FolderIcon)
+
+const MAX_PROJECT_ARTIFACT_PATHS = 32
+const MAX_ARTIFACT_PATH_LEN = 128
+
+function validateBuildArtifactPath(raw: string, t: ReturnType<typeof useT>): true | string {
+  const s = raw.trim().replace(/\/+$/, "")
+  if (!s || s.length > MAX_ARTIFACT_PATH_LEN) return t("pages:projects.artifactPathInvalid")
+  if (s.startsWith("/") || s.includes("\\") || s.length >= 2 && s[1] === ":" || /[\u0000-\u001f\u007f]/.test(s)) {
+    return t("pages:projects.artifactPathInvalid")
+  }
+  const parts = s.split("/")
+  if (parts.some((seg) => !seg || seg === "." || seg === "..")) return t("pages:projects.artifactPathInvalid")
+  if (parts.some((seg) => seg.toLowerCase() === ".git")) return t("pages:projects.artifactPathReserved")
+  const first = parts[0].toLowerCase()
+  if (first === "outputs" || first === ".steve") {
+    return t("pages:projects.artifactPathReserved")
+  }
+  return true
+}
 export function NewWorkspaceDialog() {
   const t = useT()
   const [n, setN] = useState(""), [d, setD] = useState(""), [p, setP] = useState("")
@@ -154,7 +174,7 @@ export function ProjectView({ id }: { id: string }) {
       <div className="mb-8"><Segmented value={tab} onChange={setTab} label={p.name} options={[["overview", t("pages:projects.tabOverview")], ["settings", t("pages:projects.settings")]] as const} /></div>
       {tab === "overview"
         ? <Overview p={p} gh={gh} ghError={ghError} nodesQuery={nodesQuery} onSettings={() => setTab("settings")} onManageNode={openNodesSettings} />
-        : <Settings p={p} gh={gh} ghError={ghError} onGh={setGh} nodesQuery={nodesQuery} focusNodeId={focusNodeId} onClearFocus={() => setFocusNodeId(null)} />}
+        : <Settings key={p.id} p={p} gh={gh} ghError={ghError} onGh={setGh} nodesQuery={nodesQuery} focusNodeId={focusNodeId} onClearFocus={() => setFocusNodeId(null)} />}
     </Page>
   )
 }
@@ -489,7 +509,9 @@ function Settings({
   const t = useT()
   const wsOwner = isWorkspaceOwner()
   const repo = gh ? projectRepo(gh, p.id) : undefined
-  const [n, setN] = useState(p.name), [d, setD] = useState(p.description)
+  const [n, setN] = useState(p.name), [d, setD] = useState(p.description), [artifacts, setArtifacts] = useState<string[]>(p.build_artifact_paths ?? [])
+  const [artifactSaving, setArtifactSaving] = useState(false)
+  const [artifactErr, setArtifactErr] = useState("")
   const [remoteUrl, setRemoteUrl] = useState(p.remote_url ?? "")
   const [remoteSaving, setRemoteSaving] = useState(false)
   const [remoteErr, setRemoteErr] = useState("")
@@ -497,9 +519,33 @@ function Settings({
   const [branch, setBranch] = useState(p.default_branch ?? "")
   const [branchSaving, setBranchSaving] = useState(false)
   const [branchErr, setBranchErr] = useState("")
-  useEffect(() => { setN(p.name); setD(p.description) }, [p.updated, p.name, p.description])
+  useEffect(() => {
+    setN(p.name)
+    setD(p.description)
+    setArtifacts(p.build_artifact_paths ?? [])
+    setArtifactErr("")
+  }, [p.id, p.updated, p.name, p.description])
   useEffect(() => { setRemoteUrl(p.remote_url ?? ""); setRemoteErr("") }, [p.id, p.remote_url])
   useEffect(() => { setBranch(p.default_branch ?? ""); setBranchErr("") }, [p.id, p.default_branch])
+  const saveArtifacts = async (tags: string[]) => {
+    const prev = artifacts
+    setArtifacts(tags)
+    setArtifactSaving(true)
+    setArtifactErr("")
+    try {
+      const updated = await api.patchProject(p.id, { build_artifact_paths: tags })
+      setArtifacts(updated.build_artifact_paths ?? tags)
+      await refresh()
+      toast(t("common:state.saved"))
+    } catch (e) {
+      setArtifacts(prev)
+      const message = errMsg(e)
+      setArtifactErr(message)
+      toast(message)
+    } finally {
+      setArtifactSaving(false)
+    }
+  }
   const dirty = n.trim() !== p.name || d.trim() !== p.description
   const trimmedRemote = remoteUrl.trim()
   const remoteDirty = trimmedRemote !== (p.remote_url ?? "")
@@ -683,6 +729,27 @@ function Settings({
             </Row>
           )}
         </Panel>
+        <div className="mt-4 px-1" data-proj-artifact-paths>
+          <TagInput
+            key={`artifact-paths:${p.id}`}
+            value={artifacts}
+            onChange={(tags) => { void saveArtifacts(tags) }}
+            disabled={!st.owner || artifactSaving}
+            max={MAX_PROJECT_ARTIFACT_PATHS}
+            error={artifactErr || undefined}
+            label={t("pages:projects.artifactPaths")}
+            hint={t("pages:projects.artifactPathsSub")}
+            placeholder={t("pages:projects.artifactPathsPh")}
+            normalize={(tag) => tag.trim().replace(/\/+$/, "")}
+            validate={(tag) => validateBuildArtifactPath(tag, t)}
+            labels={{
+              more: t("pages:projects.artifactPathsMore"),
+              remove: (tag) => t("pages:projects.artifactPathsRemove", { path: tag }),
+              max: (n) => t("pages:projects.artifactPathsMax", { count: n }),
+              added: (tags) => t("pages:projects.artifactPathsAdded", { paths: tags.join(", ") }),
+            }}
+          />
+        </div>
       </Section>
       {p.kind === "git" && <PreMergeChecksEditor key={`pre-merge:${p.id}`} p={p} />}
       {p.kind === "git" && <Section label="GitHub">
@@ -705,7 +772,7 @@ export function NewProjectDialog() {
   const [selectedNode, setSelectedNode] = useState("hub")
   const [nodePickedByUser, setNodePickedByUser] = useState(false)
   const [modePickedByUser, setModePickedByUser] = useState(false)
-  const [path, setPath] = useState(""), [n, setN] = useState(""), [d, setD] = useState(""), [bot, setBot] = useState("none"), [seenGit, setSeenGit] = useState<boolean | null>(null), [wt, setWt] = useState(true)
+  const [path, setPath] = useState(""), [n, setN] = useState(""), [d, setD] = useState(""), [bot, setBot] = useState("none"), [seenGit, setSeenGit] = useState<boolean | null>(null), [wt, setWt] = useState(true), [artifacts, setArtifacts] = useState<string[]>([])
   const [mode, setMode] = useState<ProjectMode>(() => (st.owner ? "existing" : wsOwner ? "portable" : "existing"))
   const [directory, setDirectory] = useState(""), [remoteUrl, setRemoteUrl] = useState(""), [branch, setBranch] = useState("")
   const [named, setNamed] = useState(false), [drafting, setDrafting] = useState(false), [submitting, setSubmitting] = useState(false)
@@ -875,6 +942,7 @@ export function NewProjectDialog() {
       setSeenGit(r.git)
     } catch (e) { toast((e as Error).message) } finally { setDrafting(false) }
   }
+  const canEditArtifactPaths = st.owner && wsOwner
   const showNoDirAdminHint = wsOwner && !st.owner && !firstSelectableRemote
   const ready = !!n.trim() && !urlHasCreds && (
     portable
@@ -885,6 +953,7 @@ export function NewProjectDialog() {
     if (locked.current || !ready) return
     locked.current = true
     setSubmitting(true); setProgress(null); setError("")
+    const buildArtifactPaths = canEditArtifactPaths && artifacts.length ? artifacts : undefined
     try {
       let id: string | undefined
       if (portable) {
@@ -895,6 +964,7 @@ export function NewProjectDialog() {
           default_bot: bot === "none" ? null : bot,
           remote_url: remoteUrl.trim(),
           default_branch: branch.trim() || undefined,
+          build_artifact_paths: buildArtifactPaths,
         })
         id = created.id
         toast(t("core:toast.projectAdded", { name: created.name }))
@@ -907,6 +977,7 @@ export function NewProjectDialog() {
           default_bot: bot === "none" ? null : bot,
           node: selectedNode,
           path: parent,
+          build_artifact_paths: buildArtifactPaths,
         })
         id = created.id
         toast(t("core:toast.projectAdded", { name: created.name }))
@@ -921,6 +992,7 @@ export function NewProjectDialog() {
           parent,
           directory: dir,
           preview,
+          build_artifact_paths: buildArtifactPaths,
         }
         const result = await api.setupProject(clone
           ? { ...dest, mode: "clone", remote: remoteUrl.trim(), branch: branch.trim() || undefined }
@@ -1039,6 +1111,28 @@ export function NewProjectDialog() {
           <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("pages:projects.defaultBot")}</FieldLabel>
             <Select align="end" value={bot} onChange={setBot} options={[{ v: "none", l: t("pages:projects.bySteve") }, ...Object.keys(st.bots).filter((k) => st.bots[k].on).map((k) => ({ v: k, l: <BotName k={k} /> }))]} /></Field>
           {git && <Field orientation="horizontal" className="justify-between"><div><FieldLabel>{t("pages:projects.worktree")}</FieldLabel>{existing && <FieldDescription className="type-footnote">{t("pages:projects.gitDetected")}</FieldDescription>}</div><Switch checked={wt} onCheckedChange={setWt} /></Field>}
+          {canEditArtifactPaths && (
+            <Field className="gap-1.5">
+              <TagInput
+                value={artifacts}
+                onChange={setArtifacts}
+                max={MAX_PROJECT_ARTIFACT_PATHS}
+                label={t("pages:projects.artifactPaths")}
+                hint={t("pages:projects.artifactPathsSub")}
+                placeholder={t("pages:projects.artifactPathsPh")}
+                optional
+                normalize={(tag) => tag.trim().replace(/\/+$/, "")}
+                validate={(tag) => validateBuildArtifactPath(tag, t)}
+                labels={{
+                  optional: t("pages:projects.artifactPathsOptional"),
+                  more: t("pages:projects.artifactPathsMore"),
+                  remove: (tag) => t("pages:projects.artifactPathsRemove", { path: tag }),
+                  max: (n) => t("pages:projects.artifactPathsMax", { count: n }),
+                  added: (tags) => t("pages:projects.artifactPathsAdded", { paths: tags.join(", ") }),
+                }}
+              />
+            </Field>
+          )}
         </FieldGroup>
         {error && <p className="rounded-lg border border-border p-3 type-callout text-destructive" role="alert" data-project-setup-error>{error}</p>}
         {submitting && <div role="status" className="flex items-center gap-2 type-callout text-muted-foreground" data-project-progress>

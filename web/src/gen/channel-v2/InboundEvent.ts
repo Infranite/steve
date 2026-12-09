@@ -5,6 +5,7 @@ import type { ChannelCapabilities } from "./ChannelCapabilities";
 import type { CommandEvent } from "./CommandEvent";
 import type { InteractionEvent } from "./InteractionEvent";
 import type { MembershipEvent } from "./MembershipEvent";
+import type { MessageContentUpdatedEvent } from "./MessageContentUpdatedEvent";
 import type { MessageCreatedEvent } from "./MessageCreatedEvent";
 import type { MessageDeletedEvent } from "./MessageDeletedEvent";
 import type { MessageEditedEvent } from "./MessageEditedEvent";
@@ -20,4 +21,4 @@ import type { TypingEvent } from "./TypingEvent";
 /**
  * Unified inbound event union across lifecycle, audience, interactivity, and ops.
  */
-export type InboundEvent = { "type": "message_created", "data": MessageCreatedEvent } | { "type": "message_edited", "data": MessageEditedEvent } | { "type": "message_deleted", "data": MessageDeletedEvent } | { "type": "reaction_changed", "data": ReactionChangedEvent } | { "type": "read_updated", "data": ReadUpdatedEvent } | { "type": "pin_changed", "data": PinChangedEvent } | { "type": "space_updated", "data": SpaceUpdatedEvent } | { "type": "membership_changed", "data": MembershipEvent } | { "type": "thread_updated", "data": ThreadUpdatedEvent } | { "type": "system_notice", "data": SystemNoticeEvent } | { "type": "interaction_triggered", "data": InteractionEvent } | { "type": "command_invoked", "data": CommandEvent } | { "type": "typing", "data": TypingEvent } | { "type": "stream_gap", "data": StreamGapEvent } | { "type": "auth_state_changed", "data": AuthStateEvent } | { "type": "capabilities_changed", "data": ChannelCapabilities };
+export type InboundEvent = { "type": "message_created", "data": MessageCreatedEvent } | { "type": "message_edited", "data": MessageEditedEvent } | { "type": "message_content_updated", "data": MessageContentUpdatedEvent } | { "type": "message_deleted", "data": MessageDeletedEvent } | { "type": "reaction_changed", "data": ReactionChangedEvent } | { "type": "read_updated", "data": ReadUpdatedEvent } | { "type": "pin_changed", "data": PinChangedEvent } | { "type": "space_updated", "data": SpaceUpdatedEvent } | { "type": "membership_changed", "data": MembershipEvent } | { "type": "thread_updated", "data": ThreadUpdatedEvent } | { "type": "system_notice", "data": SystemNoticeEvent } | { "type": "interaction_triggered", "data": InteractionEvent } | { "type": "command_invoked", "data": CommandEvent } | { "type": "typing", "data": TypingEvent } | { "type": "stream_gap", "data": StreamGapEvent } | { "type": "auth_state_changed", "data": AuthStateEvent } | { "type": "capabilities_changed", "data": ChannelCapabilities };

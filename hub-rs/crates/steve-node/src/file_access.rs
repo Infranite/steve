@@ -433,6 +433,7 @@ mod tests {
                 path: project,
                 display: "~/Documents/demo".into(),
                 access: steve_node_api::RootAccess::ReadWrite,
+                category: None,
             }],
             acp,
             capacity: steve_node_api::Capacity {

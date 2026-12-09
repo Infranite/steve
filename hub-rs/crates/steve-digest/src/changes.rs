@@ -63,11 +63,12 @@ fn undo_created_todo(tx: &mut W<'_>, ws: &str, after: &Value) -> ApiResult<()> {
         return Err(ApiError::rule(steve_i18n::t!("digest.change.todo_moved")));
     }
     let _ = steve_store::auto_outputs::delete_for_target(tx, ws, "todo", &t)?;
-    if cur["source"] == "steve" {
-        let source_kind = cur["inferred_kind"].as_str().unwrap_or("steve").to_owned();
+    if let Some(row) = steve_store::digest::Todos(tx).get(ws, &t)?
+        && row.origin.is_inferred()
+    {
         metrics::counter!(
             "steve_todo_inferred_removed_total",
-            "source_kind" => source_kind,
+            "source_kind" => row.origin.source_kind(),
         )
         .increment(1);
     }
@@ -100,6 +101,24 @@ fn undo_todo_state(
     let item = before.get("item").and_then(Value::as_str);
     let prev_writer = before.get("writer").and_then(Value::as_str);
     todo::set_state_with_writer(tx, ws, &t, &text(before, "state"), item, prev_writer, now)?;
+    if let Some(prev_detached) = before.get("sync_detached").and_then(Value::as_bool) {
+        steve_store::digest::Todos(tx).set_sync_detached(ws, &t, prev_detached, now)?;
+    }
+    if let Some(tomb) = after.get("tombstone")
+        && let (Some(owner), Some(scope_key), Some(candidate_type)) = (
+            tomb.get("owner").and_then(Value::as_str),
+            tomb.get("scope_key").and_then(Value::as_str),
+            tomb.get("candidate_type").and_then(Value::as_str),
+        )
+    {
+        let _ = steve_store::attention_intake::remove_tombstone(
+            tx,
+            ws,
+            owner,
+            scope_key,
+            candidate_type,
+        )?;
+    }
     Ok(())
 }
 

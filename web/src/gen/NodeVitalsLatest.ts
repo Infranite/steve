@@ -4,8 +4,9 @@ import type { NetworkRate } from "./NetworkRate";
 import type { NodeProcessVitals } from "./NodeProcessVitals";
 import type { NodeSessionVitals } from "./NodeSessionVitals";
 import type { VitalsRoot } from "./VitalsRoot";
+import type { VolumeVitals } from "./VolumeVitals";
 
 /**
  * `at` is the Hub receipt time. `sampled_at` is the Node's local sample time.
  */
-export type NodeVitalsLatest = { at: number, sampled_at: number, cpus?: number, load?: [number, number, number], mem_total?: number, mem_available?: number, network?: NetworkRate, roots: Array<VitalsRoot>, sessions: number, process?: NodeProcessVitals, adapter_disk_written_bytes: number, session_vitals: Array<NodeSessionVitals>, rtt_ms: number | null, };
+export type NodeVitalsLatest = { at: number, sampled_at: number, cpus?: number, load?: [number, number, number], mem_total?: number, mem_available?: number, network?: NetworkRate, roots: Array<VitalsRoot>, volumes?: Array<VolumeVitals>, sessions: number, process?: NodeProcessVitals, adapter_disk_written_bytes: number, session_vitals: Array<NodeSessionVitals>, rtt_ms: number | null, };

@@ -32,6 +32,11 @@ pub enum GoalWatchEvent {
         party_id: String,
         message_id: String,
     },
+    SourceChanged {
+        source_ref: String,
+        candidate_type: String,
+        upstream_state: String,
+    },
 }
 
 fn has_steve_item_watch(w: &mut W<'_>, ws: &str, item_id: &str) -> Result<bool> {
@@ -209,6 +214,63 @@ fn has_steve_party_watch(w: &mut W<'_>, ws: &str, party_id: &str) -> Result<bool
         |_| Ok(()),
     )?
     .is_some())
+}
+
+/// Returns `true` when at least one open Steve goal step in `ws` has a `StepWait::Source`
+/// matching `source_ref_json`.
+pub fn has_steve_source_watch(w: &mut W<'_>, ws: &str, source_ref_json: &str) -> Result<bool> {
+    Ok(w.one(
+        Query::select()
+            .column(("tw", "todo_id"))
+            .from_as("todo_waits", "tw")
+            .join_as(
+                sea_query::JoinType::InnerJoin,
+                "todos",
+                "t",
+                Expr::col(("t", "id")).equals(("tw", "todo_id")),
+            )
+            .join_as(
+                sea_query::JoinType::LeftJoin,
+                "todos",
+                "p",
+                Expr::col(("p", "id")).equals(("t", "parent_id")),
+            )
+            .and_where(Expr::col(("t", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("t", "assignee")).eq("steve"))
+            .and_where(Expr::col(("t", "state")).eq("open"))
+            .and_where(
+                Expr::col(("t", "parent_id"))
+                    .is_null()
+                    .or(Expr::col(("p", "state")).eq("open")),
+            )
+            .and_where(Expr::col(("tw", "kind")).eq("source"))
+            .and_where(Expr::col(("tw", "ref")).eq(source_ref_json))
+            .limit(1),
+        |_| Ok(()),
+    )?
+    .is_some())
+}
+
+/// Conditionally emits [`GoalWatchEvent::SourceChanged`] when an open Steve step waits on
+/// `source_ref` (`StepWait::Source`).
+pub fn maybe_emit_source_watch(
+    w: &mut W<'_>,
+    ws: &str,
+    source_ref: &steve_types::SourceRef,
+    candidate_type: &str,
+    upstream_state: steve_types::UpstreamState,
+) -> Result<bool> {
+    let ref_json = serde_json::to_string(source_ref)?;
+    if !has_steve_source_watch(w, ws, &ref_json)? {
+        return Ok(false);
+    }
+    let payload = serde_json::to_value(GoalWatchEvent::SourceChanged {
+        source_ref: ref_json,
+        candidate_type: candidate_type.to_owned(),
+        upstream_state: upstream_state.as_str().to_owned(),
+    })?;
+    outbox::append(w, ws, GOAL_WATCH_TOPIC, 1, &payload)?;
+    Ok(true)
 }
 
 /// Conditionally emits a [`GoalWatchEvent::ItemChanged`] inside the caller's write transaction when

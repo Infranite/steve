@@ -33,6 +33,7 @@ steve_i18n::init!();
 
 pub mod alerts;
 pub mod api;
+pub mod attention;
 pub mod bot;
 pub mod brief;
 pub mod candidates;

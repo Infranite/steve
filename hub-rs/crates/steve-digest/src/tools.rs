@@ -776,6 +776,137 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
             });
             let first_msg_id = ms.first().and_then(|v| v["id"].as_str());
             let target = target_at(t.matter, t.matter_at)?;
+            let sender_meta = ms
+                .iter()
+                .find(|v| v["mine"].as_bool() != Some(true))
+                .or_else(|| ms.first());
+            let requester_name = sender_meta
+                .and_then(|v| {
+                    v["sender"]["name"]
+                        .as_str()
+                        .or_else(|| v["from"].as_str())
+                        .or_else(|| v["sender"].as_str())
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let sender_id = sender_meta
+                .and_then(|v| {
+                    v["sender"]["account"]
+                        .as_str()
+                        .or_else(|| v["sender"]["party"].as_str())
+                })
+                .map(str::to_owned);
+            let source_ref =
+                crate::attention::conv_source_ref(w, &cx.ws, &conversation, sender_id)?;
+            let party_ids = parties(&ms);
+
+            if inferred_kind == InferredTodoKind::RequestToOwner {
+                let text_trimmed = t.text.trim();
+                if text_trimmed.is_empty() || text_trimmed.chars().count() > todo::TEXT_MAX {
+                    return Err(bad("invalid todo text"));
+                }
+                if t.due.is_some() {
+                    let quote = t
+                        .due_quote
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| bad("todo deadline needs its source words"))?;
+                    let mut found = false;
+                    for (cv_ref, msg_id) in &refs {
+                        found |=
+                            crate::conv::by_ids(w, &cx.ws, cv_ref, std::slice::from_ref(msg_id))?
+                                .iter()
+                                .any(|m| m.text.contains(quote));
+                    }
+                    if !found {
+                        return Err(bad("todo deadline quote not in source messages"));
+                    }
+                }
+                let resolved_matter = match target.as_deref() {
+                    Some(m_ref) => Some(
+                        crate::matter::resolve(w, &cx.ws, m_ref)?
+                            .ok_or_else(|| bad("unknown todo matter"))?
+                            .0,
+                    ),
+                    None => None,
+                };
+                for (cv_ref, msg_id) in &refs {
+                    if !crate::conv::owner_sees(w, &cx.ws, cv_ref)?
+                        || crate::conv::by_ids(w, &cx.ws, cv_ref, std::slice::from_ref(msg_id))?
+                            .len()
+                            != 1
+                    {
+                        return Err(bad("unknown todo message"));
+                    }
+                }
+                let dedupe_key = format!(
+                    "conv:{}:msg:{}:ask:{}",
+                    p.conv,
+                    first_msg_id.unwrap_or(p.id.as_str()),
+                    normalized_ask_hash(text_trimmed),
+                );
+                let candidate = steve_types::AttentionCandidate {
+                    source: source_ref,
+                    dedupe_key,
+                    candidate_type: crate::attention::DIGEST_ASKED_ME_TYPE.to_owned(),
+                    kind: steve_types::CandidateKind::OwnerTodo,
+                    title: text_trimmed.to_owned(),
+                    owner_user_id: user.to_owned(),
+                    requester: requester_name,
+                    due: t.due.map(steve_types::TodoDue::At),
+                    upstream: steve_types::UpstreamState::Open,
+                    link: Some(conv_href.clone()),
+                    link_label: conv_name.clone(),
+                    closed_label: None,
+                    inferred_kind: Some(inferred_kind),
+                };
+                if let steve_types::AttentionSubmitOutcome::Created { todo_id } =
+                    steve_modules::attention::submit_owner_todo_in_tx(
+                        w,
+                        &m.registry,
+                        &cx.ws,
+                        &candidate,
+                        now,
+                    )?
+                {
+                    if (resolved_matter.is_some() || t.due_quote.is_some())
+                        && let Some(existing) =
+                            steve_store::digest::Todos(w).get(&cx.ws, &todo_id)?
+                    {
+                        let mut next_fields = existing.fields;
+                        next_fields.matter = resolved_matter;
+                        next_fields.due_quote = t.due_quote.clone();
+                        steve_store::digest::Todos(w).change_fields(
+                            &cx.ws,
+                            &todo_id,
+                            &next_fields,
+                            now,
+                        )?;
+                    }
+                    let mut todos_repo = steve_store::digest::Todos(w);
+                    for (cv_ref, msg_id) in &refs {
+                        todos_repo.add_source(&todo_id, &cv_ref.key(), msg_id)?;
+                    }
+                    for pid in &party_ids {
+                        todos_repo.add_party(&todo_id, pid)?;
+                    }
+                    w.digest_changes().record(NewChange {
+                        ws: &cx.ws,
+                        run,
+                        writer: &cx.bot_id,
+                        op: "todo",
+                        target: &todo_id,
+                        packet: Some(&p.id),
+                        before: &json!({}),
+                        after: &json!({"todo": todo_id, "updated": now}),
+                        now,
+                    })?;
+                    out["todos"].as_array_mut().unwrap().push(json!(todo_id));
+                }
+                continue;
+            }
+
             let id = todo::create(
                 w,
                 &todo::NewTodo {
@@ -785,13 +916,19 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                     matter: target.as_deref(),
                     due: t.due,
                     due_quote: t.due_quote.as_deref(),
-                    source: "steve",
+                    sync: steve_store::digest::TodoSyncMeta {
+                        candidate_type: Some(inferred_kind.as_str()),
+                        link: Some(&conv_href),
+                        link_label: conv_name.as_deref(),
+                        requester: requester_name.as_deref(),
+                        ..Default::default()
+                    },
                     writer: &cx.bot_id,
                     packet: Some(&p.id),
                     refs,
-                    parties: parties(&ms),
+                    parties: party_ids,
                     inferred_kind: Some(inferred_kind),
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::inferred(source_ref))
                 },
                 now,
             )
@@ -1216,4 +1353,50 @@ fn control(m: &Modules, cx: &McpCx, args: &Value, now: i64) -> ApiResult<Value> 
             _ => Err(bad("unknown lease action")),
         }
     })
+}
+
+/// Deterministic FNV-1a 64-bit digest over Unicode-lowercased, whitespace-collapsed ask text so
+/// multiple distinct `asked_me` requests from the same source message never collapse onto one
+/// `dedupe_key`, while retries of the same ask stay deduplicated.
+fn normalized_ask_hash(text: &str) -> String {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut prev_space = true;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                hash ^= u64::from(b' ');
+                hash = hash.wrapping_mul(FNV_PRIME);
+                prev_space = true;
+            }
+        } else {
+            prev_space = false;
+            for lc in ch.to_lowercase() {
+                let mut buf = [0_u8; 4];
+                for b in lc.encode_utf8(&mut buf).as_bytes() {
+                    hash ^= u64::from(*b);
+                    hash = hash.wrapping_mul(FNV_PRIME);
+                }
+            }
+        }
+    }
+    format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod ask_dedupe_tests {
+    use super::normalized_ask_hash;
+
+    #[test]
+    fn normalized_ask_hash_separates_distinct_asks_and_stabilizes_retries() {
+        assert_eq!(
+            normalized_ask_hash("  Send   the Q4   report  "),
+            normalized_ask_hash("send the q4 report")
+        );
+        assert_ne!(
+            normalized_ask_hash("Send the Q4 report"),
+            normalized_ask_hash("Approve the staging deploy")
+        );
+    }
 }
