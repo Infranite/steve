@@ -4012,7 +4012,10 @@ async fn r3_reconcile_respects_settling_dispatching_early_idle_and_dirty_handoff
         .expect("timed out waiting for worker A disclosure check");
 
     let cursor_during_settle = rt.session_cursor(&sid);
-    assert!(cursor_during_settle > 0);
+    assert_eq!(
+        cursor_during_settle, 0,
+        "cursor must remain unchanged while disclosure settlement is still in flight"
+    );
     // Append an extra thought event so any unguarded extraction would advance `session_cursor`.
     ev.add(
         &sid,
@@ -4073,6 +4076,10 @@ async fn r3_reconcile_respects_settling_dispatching_early_idle_and_dirty_handoff
         TurnStatus::Delivered
     );
     assert_eq!(fx.driver.sent_messages().len(), 1);
+    assert!(
+        rt.session_cursor(&sid) > 0,
+        "cursor must advance once foreground reply settlement persists"
+    );
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let empty = {
@@ -5196,6 +5203,16 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             token: "tok_send_pr4a".into(),
         })
         .unwrap();
+    bind_existing_fg_session(
+        fx.env.store(),
+        &fx.own_conn,
+        &space_id,
+        &scope.scope_hash,
+        0,
+        &sess.id,
+        false,
+        now,
+    );
     let m1 = seed_pr4a_msg(
         &fx,
         crate::fake::v2::DEFAULT_GROUP_SPACE,
@@ -5278,12 +5295,14 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
     let rt_c = rt.clone();
     let ch_c = fx.ch.clone();
     let sh_c = scope.scope_hash.clone();
+    let sid_c = sess.id.clone();
     let inflight = tokio::spawn(async move {
         rt_c.scope_send(
             &ch_c,
             WS,
             &sh_c,
             0,
+            &sid_c,
             ScopeSendRequest {
                 text: "step 1".into(),
                 kind: ScopeSendKind::Milestone,
@@ -5301,6 +5320,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &scope.scope_hash,
             0,
+            &sess.id,
             ScopeSendRequest {
                 text: "step 1b".into(),
                 kind: ScopeSendKind::Milestone,
@@ -5325,6 +5345,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &scope.scope_hash,
             0,
+            &sess.id,
             ScopeSendRequest {
                 text: "step 1".into(),
                 kind: ScopeSendKind::Milestone,
@@ -5342,6 +5363,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &scope.scope_hash,
             0,
+            &sess.id,
             ScopeSendRequest {
                 text: "step 2".into(),
                 kind: ScopeSendKind::Milestone,
@@ -5362,6 +5384,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &scope.scope_hash,
             0,
+            &sess.id,
             ScopeSendRequest {
                 text: "upstream timeout".into(),
                 kind: ScopeSendKind::Notice,
@@ -5380,6 +5403,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &scope.scope_hash,
             0,
+            &sess.id,
             ScopeSendRequest {
                 text: "upstream timeout".into(),
                 kind: ScopeSendKind::Notice,
@@ -5402,6 +5426,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &scope.scope_hash,
             0,
+            &sess.id,
             ScopeSendRequest {
                 text: "deferred step".into(),
                 kind: ScopeSendKind::Milestone,
@@ -5425,6 +5450,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &scope.scope_hash,
             0,
+            &sess.id,
             ScopeSendRequest {
                 text: long_final.clone(),
                 kind: ScopeSendKind::Reply,
@@ -5438,6 +5464,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &scope.scope_hash,
             0,
+            &sess.id,
             ScopeSendRequest {
                 text: long_final,
                 kind: ScopeSendKind::Reply,
@@ -5475,7 +5502,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
         &fx.ch,
         fx.core.clone(),
         WS,
-        &sess.id.into(),
+        &sess.id.clone().into(),
         None,
         now + 402_000,
     )
@@ -5519,6 +5546,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &scope.scope_hash,
             0,
+            &sess.id,
             ScopeSendRequest {
                 text: "CONFIDENTIAL_PAYROLL leak".into(),
                 kind: ScopeSendKind::Milestone,
@@ -5558,6 +5586,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &scope.scope_hash,
             0,
+            &sess.id,
             ScopeSendRequest {
                 text: "CONFIDENTIAL_PAYROLL final".into(),
                 kind: ScopeSendKind::Reply,
@@ -5708,6 +5737,16 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
         })
         .unwrap();
     // Non-human mention is stripped cleanly even when `mention_requester = true`.
+    let dm_sid = seed_bound_fg_session(
+        fx.env.store(),
+        &fx.own_conn,
+        &dm_space_id,
+        &dm_scope.scope_hash,
+        0,
+        "tok_dm_send",
+        true,
+        now + 503,
+    );
     let before_bot_send = fx.driver.sent_messages().len();
     assert!(matches!(
         rt.scope_send(
@@ -5715,6 +5754,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &dm_scope.scope_hash,
             0,
+            &dm_sid,
             ScopeSendRequest {
                 text: "clean private note".into(),
                 kind: ScopeSendKind::Reply,
@@ -5748,6 +5788,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &dm_scope.scope_hash,
             0,
+            &dm_sid,
             ScopeSendRequest {
                 text: "after truncation".into(),
                 kind: ScopeSendKind::Reply,
@@ -5825,6 +5866,16 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             Ok::<_, steve_store::StoreError>(sc)
         })
         .unwrap();
+    let cap_sid = seed_bound_fg_session(
+        fx.env.store(),
+        &fx.own_conn,
+        &cap_space,
+        &cap_scope.scope_hash,
+        0,
+        "tok_cap_send",
+        false,
+        now + 20_001,
+    );
     for i in 1..=5_i64 {
         fx.check.push(CheckAction::Immediate(Verdict::Pass));
         assert!(matches!(
@@ -5833,6 +5884,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
                 WS,
                 &cap_scope.scope_hash,
                 0,
+                &cap_sid,
                 ScopeSendRequest {
                     text: format!("milestone #{i}"),
                     kind: ScopeSendKind::Milestone,
@@ -5852,6 +5904,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &cap_scope.scope_hash,
             0,
+            &cap_sid,
             ScopeSendRequest {
                 text: "milestone #6".into(),
                 kind: ScopeSendKind::Milestone,
@@ -5871,6 +5924,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &cap_scope.scope_hash,
             0,
+            &cap_sid,
             ScopeSendRequest {
                 text: "reply #6".into(),
                 kind: ScopeSendKind::Reply,
@@ -5889,6 +5943,7 @@ async fn pr4a_scope_send_concurrency_limits_budget_disclosure_chunking_and_menti
             WS,
             &cap_scope.scope_hash,
             0,
+            &cap_sid,
             ScopeSendRequest {
                 text: "reply #7".into(),
                 kind: ScopeSendKind::Reply,
@@ -6199,6 +6254,16 @@ async fn pr4a_r2_deferred_quoted_summaries_cap_lock_order_conn_binding_and_p2s()
             token: "tok_r2_cap7".into(),
         })
         .unwrap();
+    bind_existing_fg_session(
+        fx.env.store(),
+        &fx.own_conn,
+        &space_id,
+        &scope_cap.scope_hash,
+        0,
+        &sess_cap.id,
+        false,
+        now + 10,
+    );
     let cap_m1 = seed_pr4a_msg(
         &fx,
         crate::fake::v2::DEFAULT_GROUP_SPACE,
@@ -6284,6 +6349,7 @@ async fn pr4a_r2_deferred_quoted_summaries_cap_lock_order_conn_binding_and_p2s()
                 WS,
                 &scope_cap.scope_hash,
                 0,
+                &sess_cap.id,
                 ScopeSendRequest {
                     text: format!("non-final reply {i}"),
                     kind: ScopeSendKind::Reply,
@@ -6375,6 +6441,7 @@ async fn pr4a_r2_deferred_quoted_summaries_cap_lock_order_conn_binding_and_p2s()
     let rt_send = rt.clone();
     let ch_send = fx.ch.clone();
     let sh_send = scope_cap.scope_hash.clone();
+    let sid_send = sess_cap.id.clone();
     let send_task = tokio::spawn(async move {
         rt_send
             .scope_send(
@@ -6382,6 +6449,7 @@ async fn pr4a_r2_deferred_quoted_summaries_cap_lock_order_conn_binding_and_p2s()
                 WS,
                 &sh_send,
                 0,
+                &sid_send,
                 ScopeSendRequest {
                     text: "turn 2 slow mid-turn".into(),
                     kind: ScopeSendKind::Reply,
@@ -6481,6 +6549,16 @@ async fn pr4a_r2_deferred_quoted_summaries_cap_lock_order_conn_binding_and_p2s()
             Ok::<_, steve_store::StoreError>(sc)
         })
         .unwrap();
+    let n_sid = seed_bound_fg_session(
+        fx.env.store(),
+        &fx.own_conn,
+        &space_id,
+        &scope_n.scope_hash,
+        0,
+        "tok_notice_send",
+        false,
+        now + 60,
+    );
     fx.check.push(CheckAction::Immediate(Verdict::Pass));
     assert!(matches!(
         rt.scope_send(
@@ -6488,6 +6566,7 @@ async fn pr4a_r2_deferred_quoted_summaries_cap_lock_order_conn_binding_and_p2s()
             WS,
             &scope_n.scope_hash,
             0,
+            &n_sid,
             ScopeSendRequest {
                 text: "error A".into(),
                 kind: ScopeSendKind::Notice,
@@ -6507,6 +6586,7 @@ async fn pr4a_r2_deferred_quoted_summaries_cap_lock_order_conn_binding_and_p2s()
             WS,
             &scope_n.scope_hash,
             0,
+            &n_sid,
             ScopeSendRequest {
                 text: "error B".into(),
                 kind: ScopeSendKind::Notice,
@@ -6525,6 +6605,7 @@ async fn pr4a_r2_deferred_quoted_summaries_cap_lock_order_conn_binding_and_p2s()
             WS,
             &scope_n.scope_hash,
             0,
+            &n_sid,
             ScopeSendRequest {
                 text: "error A".into(),
                 kind: ScopeSendKind::Notice,
@@ -8101,6 +8182,8 @@ async fn pr4b_routing_branches_settlement_reconcile_and_membership_cancel() {
             WS,
             &scope.scope_hash,
             &final_task.id,
+            scope.generation + 1,
+            &res_sess_final.id,
             ScopeSendRequest {
                 text: "直接交付的调研终稿".into(),
                 kind: ScopeSendKind::Reply,
@@ -8397,4 +8480,1576 @@ async fn pr4b_routing_branches_settlement_reconcile_and_membership_cancel() {
     );
     assert_eq!(events[1][2], ("origin".into(), "explicit".into()));
     assert_eq!(events[2][2], ("origin".into(), "promoted".into()));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_existing_fg_session(
+    store: &Store,
+    conn_id: &str,
+    space_id: &str,
+    scope_hash: &str,
+    generation: i64,
+    session_id: &str,
+    private_owner_only: bool,
+    now_ms: i64,
+) {
+    let ts = steve_types::CommandToolScope {
+        tier: steve_types::CommandToolTier::FullReadOnly,
+        boundary: if private_owner_only {
+            steve_types::CommandBoundary::Private
+        } else {
+            steve_types::CommandBoundary::Internal
+        },
+        space_disclosure: steve_types::Level::Conclusion,
+        ws: WS.into(),
+        space_id: space_id.into(),
+        connection_id: conn_id.into(),
+        user_id: OWNER_USER.into(),
+        owner_only: private_owner_only,
+        has_cal_read: private_owner_only,
+        external_or_unknown: false,
+    };
+    store
+        .events()
+        .add(
+            session_id,
+            "system",
+            json!({
+                "scope_session": true,
+                "read_only": true,
+                "scope_hash": scope_hash,
+                "generation": generation,
+                "tool_scope": ts,
+            }),
+        )
+        .unwrap();
+    store
+        .write(|w| {
+            conversation_scopes::set_tool_scope(w, WS, scope_hash, Some(&ts), now_ms)?;
+            conversation_scopes::set_active_session(w, WS, scope_hash, Some(session_id), now_ms)?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_bound_fg_session(
+    store: &Store,
+    conn_id: &str,
+    space_id: &str,
+    scope_hash: &str,
+    generation: i64,
+    token: &str,
+    private_owner_only: bool,
+    now_ms: i64,
+) -> String {
+    let sess = store
+        .sessions()
+        .create(&NewSession {
+            workspace_id: WS.into(),
+            item_id: None,
+            cycle: 1,
+            bot_id: None,
+            harness: "claude".into(),
+            model: None,
+            reasoning_effort: Default::default(),
+            cwd: String::new(),
+            title: format!("fg-{token}"),
+            token: token.into(),
+        })
+        .unwrap();
+    bind_existing_fg_session(
+        store,
+        conn_id,
+        space_id,
+        scope_hash,
+        generation,
+        &sess.id,
+        private_owner_only,
+        now_ms,
+    );
+    sess.id
+}
+
+#[tokio::test]
+async fn pr4b_r2_p0_1_promoted_session_scope_send_forwards_and_spawn_forbidden() {
+    #[allow(unused_imports)]
+    use super::send::{ScopeSendKind, ScopeSendOutcome, ScopeSendRequest};
+    #[allow(unused_imports)]
+    use steve_store::conversation_scopes::ScopeTaskStatus;
+    let fx = build_fixture().await;
+    let rt = Arc::new(ScopeRuntime::new());
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let sref = ConversationScopeRef::im_topic(WS, &space_id, "th_r2_p0_1");
+    let scope = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref,
+                    title: Some("P0-1"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+    let sess_1 = seed_bound_fg_session(
+        fx.env.store(),
+        &fx.own_conn,
+        &space_id,
+        &scope.scope_hash,
+        0,
+        "tok_p0_1_s1",
+        false,
+        now,
+    );
+    let m1 = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p0_1_m1",
+        &fx.owner_acc,
+        Some("th_r2_p0_1"),
+        None,
+        "deep research 1",
+        now + 1,
+    );
+    let m2 = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p0_1_m2",
+        &fx.owner_acc,
+        Some("th_r2_p0_1"),
+        None,
+        "foreground turn 2",
+        now + 2,
+    );
+    let (task_1, t2) = fx
+        .env
+        .store()
+        .write(|w| {
+            let t1 = conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &scope.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: &m1,
+                    trigger_external_id: Some("om_p0_1_m1"),
+                    route_kind: TurnRouteKind::Research,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 1,
+                },
+            )?;
+            let t2 = conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &scope.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: &m2,
+                    trigger_external_id: Some("om_p0_1_m2"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 2,
+                },
+            )?;
+            conversation_scopes::transition_turn_status(
+                w,
+                WS,
+                &t1.id,
+                TurnStatus::Queued,
+                0,
+                TurnStatus::Running,
+                None,
+                None,
+            )?;
+            let promoted = conversation_scopes::promote_running_turn_to_research_task(
+                w,
+                WS,
+                &scope.scope_hash,
+                &t1.id,
+                0,
+                "p01task00001",
+                "promoted task 1",
+                4,
+                now + 3,
+            )?;
+            let task = match promoted {
+                conversation_scopes::PromoteTurnOutcome::Promoted { task, .. } => task,
+                other => panic!("expected Promoted, got {other:?}"),
+            };
+            Ok::<_, steve_store::StoreError>((task, t2))
+        })
+        .unwrap();
+
+    // Even before T2 is claimed, `scope_send` with stale foreground role for `sess_1` forwards.
+    fx.check.push(CheckAction::Immediate(Verdict::Pass));
+    assert!(matches!(
+        rt.scope_send(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            0,
+            &sess_1,
+            ScopeSendRequest {
+                text: "milestone before T2".into(),
+                kind: ScopeSendKind::Milestone,
+                is_final: false,
+                mention_requester: false,
+            },
+            now + 4,
+        )
+        .await
+        .unwrap(),
+        ScopeSendOutcome::Sent {
+            is_final: false,
+            ..
+        }
+    ));
+
+    // Bind new foreground session `sess_2` and claim `t2` on the same generation 0.
+    let _sess_2 = seed_bound_fg_session(
+        fx.env.store(),
+        &fx.own_conn,
+        &space_id,
+        &scope.scope_hash,
+        0,
+        "tok_p0_1_s2",
+        false,
+        now + 5,
+    );
+    fx.env
+        .store()
+        .write(|w| {
+            conversation_scopes::transition_turn_status(
+                w,
+                WS,
+                &t2.id,
+                TurnStatus::Queued,
+                0,
+                TurnStatus::Running,
+                None,
+                None,
+            )
+        })
+        .unwrap();
+
+    // Final `scope_send` from `sess_1` forwards cleanly to `task_1` without mutating `t2`.
+    fx.check.push(CheckAction::Immediate(Verdict::Pass));
+    assert!(matches!(
+        rt.scope_send(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            0,
+            &sess_1,
+            ScopeSendRequest {
+                text: "promoted final answer".into(),
+                kind: ScopeSendKind::Reply,
+                is_final: true,
+                mention_requester: false,
+            },
+            now + 6,
+        )
+        .await
+        .unwrap(),
+        ScopeSendOutcome::Sent { is_final: true, .. }
+    ));
+    let (live_task, live_t2) = fx
+        .env
+        .store()
+        .read(|r| {
+            Ok::<_, steve_store::StoreError>((
+                conversation_scopes::get_task(r, WS, &task_1.id)?.unwrap(),
+                conversation_scopes::get_turn(r, WS, &t2.id)?.unwrap(),
+            ))
+        })
+        .unwrap();
+    assert!(live_task.result_delivered_at.is_some());
+    assert_eq!(live_t2.sent_message_count, 0);
+    assert!(!live_t2.final_sent);
+
+    // `scope_spawn_task` from promoted `sess_1` returns `PromotedResearchForbidden` cleanly.
+    let spawn_err = rt
+        .scope_spawn_task(
+            &fx.ch,
+            fx.core.clone(),
+            WS,
+            &scope.scope_hash,
+            0,
+            &sess_1,
+            false,
+            super::tasks::ScopeSpawnTaskRequest {
+                prompt: "spawn child".into(),
+                title: None,
+                bot: None,
+                project: None,
+            },
+            now + 7,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        spawn_err,
+        super::tasks::ScopeSpawnCallError::PromotedResearchForbidden
+    );
+    assert!(fx.core.spawned_tasks.lock().unwrap().is_empty());
+
+    // P2-3: once `result_delivered_at` is set, routing a `supplement` to `task_1` rejects it.
+    fx.env
+        .store()
+        .write(|w| {
+            conversation_scopes::transition_turn_status(
+                w,
+                WS,
+                &t2.id,
+                TurnStatus::Running,
+                0,
+                TurnStatus::Delivered,
+                None,
+                Some(now + 8),
+            )
+        })
+        .unwrap();
+    let m3 = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p0_1_m3",
+        &fx.owner_acc,
+        Some("th_r2_p0_1"),
+        None,
+        "extra note for delivered research",
+        now + 9,
+    );
+    fx.env
+        .store()
+        .write(|w| {
+            conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &scope.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: &m3,
+                    trigger_external_id: Some("om_p0_1_m3"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 9,
+                },
+            )
+        })
+        .unwrap();
+    fx.core.push_route(Ok(steve_flow::ScopeRouteOutcome {
+        kind: steve_flow::ScopeRouteKind::Supplement,
+        target: Some(steve_flow::ScopeRouteTarget::ResearchTask {
+            ref_code: task_1.ref_code.clone(),
+        }),
+        title: String::new(),
+        goal: String::new(),
+        reply: String::new(),
+        project: None,
+        needs_task_clarify: false,
+        used_model: true,
+    }));
+    let sent_before_supp = fx.driver.sent_messages().len();
+    let _ = queue::dispatch_next_turn(&rt, &fx.ch, fx.core.clone(), WS, &scope.scope_hash, now + 9)
+        .await
+        .unwrap();
+    assert!(fx.core.sent.lock().unwrap().is_empty());
+    let supp_reply = format!(
+        "{:?}",
+        fx.driver.sent_messages()[sent_before_supp].0.content
+    );
+    assert!(supp_reply.contains("已交付结果"));
+}
+
+#[tokio::test]
+async fn pr4b_r2_p0_2_ask_disclosure_screen_and_external_item_title_suppression() {
+    #[allow(unused_imports)]
+    use super::send::{ScopeSendKind, ScopeSendOutcome, ScopeSendRequest};
+    #[allow(unused_imports)]
+    use steve_store::conversation_scopes::ScopeTaskStatus;
+    let fx = build_fixture().await;
+    let rt = Arc::new(ScopeRuntime::new());
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let sref = ConversationScopeRef::im_topic(WS, &space_id, "th_r2_p0_2");
+    let ext_ts = steve_types::CommandToolScope {
+        tier: steve_types::CommandToolTier::SpaceOnly,
+        boundary: steve_types::CommandBoundary::External,
+        space_disclosure: steve_types::Level::Conclusion,
+        ws: WS.into(),
+        space_id: space_id.clone(),
+        connection_id: fx.own_conn.clone(),
+        user_id: OWNER_USER.into(),
+        owner_only: false,
+        has_cal_read: false,
+        external_or_unknown: true,
+    };
+    let scope = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref,
+                    title: Some("P0-2"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: Some(&ext_ts),
+                    now_ms: now,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+    let m_ask = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p0_2_ask",
+        &fx.owner_acc,
+        Some("th_r2_p0_2"),
+        None,
+        "ambiguous question",
+        now + 1,
+    );
+    let m_item = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p0_2_item",
+        &fx.owner_acc,
+        Some("th_r2_p0_2"),
+        None,
+        "please run a task",
+        now + 2,
+    );
+    fx.env
+        .store()
+        .write(|w| {
+            for (mid, ext, ts_ms) in [
+                (&m_ask, "om_p0_2_ask", now + 1),
+                (&m_item, "om_p0_2_item", now + 2),
+            ] {
+                conversation_scopes::enqueue_turn(
+                    w,
+                    WS,
+                    &NewScopeTurn {
+                        scope_hash: &scope.scope_hash,
+                        generation: 0,
+                        turn_seq: None,
+                        trigger_message_id: mid,
+                        trigger_external_id: Some(ext),
+                        route_kind: TurnRouteKind::Answer,
+                        target_item_id: None,
+                        reaction_emoji: None,
+                        now_ms: ts_ms,
+                    },
+                )?;
+            }
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    fx.core.push_route(Ok(steve_flow::ScopeRouteOutcome {
+        kind: steve_flow::ScopeRouteKind::Ask,
+        target: None,
+        title: String::new(),
+        goal: String::new(),
+        reply: "SECRET_ROUTER_ASK_LEAK".into(),
+        project: None,
+        needs_task_clarify: false,
+        used_model: true,
+    }));
+    fx.check.push(CheckAction::Immediate(Verdict::Leak));
+    fx.core.push_route(Ok(steve_flow::ScopeRouteOutcome {
+        kind: steve_flow::ScopeRouteKind::Item,
+        target: None,
+        title: "SECRET_MODEL_TITLE".into(),
+        goal: "run task".into(),
+        reply: String::new(),
+        project: None,
+        needs_task_clarify: false,
+        used_model: true,
+    }));
+    let before = fx.driver.sent_messages().len();
+    let _ = queue::dispatch_next_turn(&rt, &fx.ch, fx.core.clone(), WS, &scope.scope_hash, now + 3)
+        .await
+        .unwrap();
+    let reqs = fx.core.route_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs.iter().all(|r| r.isolate_workspace_catalog));
+    let sent_all: String = fx.driver.sent_messages()[before..]
+        .iter()
+        .map(|m| format!("{:?}", m.0.content))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!sent_all.contains("SECRET_ROUTER_ASK_LEAK"));
+    assert!(sent_all.contains("请再补充一下你的具体需求。"));
+    assert!(!sent_all.contains("SECRET_MODEL_TITLE"));
+    assert!(sent_all.contains("已创建待审批任务提议"));
+}
+
+#[tokio::test]
+async fn pr4b_r2_p1_1_live_scope_knowledge_follows_promotion_and_withholds_after_stop() {
+    #[allow(unused_imports)]
+    use super::send::{ScopeSendKind, ScopeSendOutcome, ScopeSendRequest};
+    #[allow(unused_imports)]
+    use steve_store::conversation_scopes::ScopeTaskStatus;
+    let fx = build_fixture().await;
+    let rt = Arc::new(ScopeRuntime::new());
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let sref = ConversationScopeRef::im_topic(WS, &space_id, "th_r2_p1_1");
+    let scope = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref,
+                    title: Some("P1-1"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+    let sess_1 = seed_bound_fg_session(
+        fx.env.store(),
+        &fx.own_conn,
+        &space_id,
+        &scope.scope_hash,
+        0,
+        "tok_p1_1",
+        false,
+        now,
+    );
+    let m1 = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p1_1_m1",
+        &fx.owner_acc,
+        Some("th_r2_p1_1"),
+        None,
+        "research",
+        now + 1,
+    );
+    let task_1 = fx
+        .env
+        .store()
+        .write(|w| {
+            let t1 = conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &scope.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: &m1,
+                    trigger_external_id: Some("om_p1_1_m1"),
+                    route_kind: TurnRouteKind::Research,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 1,
+                },
+            )?;
+            conversation_scopes::transition_turn_status(
+                w,
+                WS,
+                &t1.id,
+                TurnStatus::Queued,
+                0,
+                TurnStatus::Running,
+                None,
+                None,
+            )?;
+            match conversation_scopes::promote_running_turn_to_research_task(
+                w,
+                WS,
+                &scope.scope_hash,
+                &t1.id,
+                0,
+                "p11task00001",
+                "promoted knowledge",
+                4,
+                now + 2,
+            )? {
+                conversation_scopes::PromoteTurnOutcome::Promoted { task, .. } => {
+                    Ok::<_, steve_store::StoreError>(task)
+                }
+                other => panic!("expected Promoted, got {other:?}"),
+            }
+        })
+        .unwrap();
+
+    // Advance foreground generation (0 -> 1) via `/new`.
+    let _ = control::execute_reset_with_tool_scope(
+        &rt,
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &scope.scope_hash,
+        "p1_1_new",
+        ScopeControlCommand::New,
+        None,
+        now + 3,
+    )
+    .await
+    .unwrap();
+
+    let decision = disclosure::record_live_scope_knowledge_entry(
+        fx.env.store(),
+        WS,
+        &sess_1,
+        &sample_knowledge("k_promoted_read", "promoted secret"),
+        now + 4,
+    )
+    .unwrap();
+    assert_eq!(decision, disclosure::LiveScopeKnowledgeDecision::Continue);
+    let (fg_gen1, task_rows) = fx
+        .env
+        .store()
+        .read(|r| {
+            Ok::<_, steve_store::StoreError>((
+                conversation_scopes::list_foreground_knowledge(r, WS, &scope.scope_hash, 1)?,
+                conversation_scopes::list_task_knowledge(r, WS, &task_1.id)?,
+            ))
+        })
+        .unwrap();
+    assert!(fg_gen1.is_empty());
+    assert_eq!(task_rows.len(), 1);
+
+    // Stopping `task_1` withholds subsequent live writes without touching task rows.
+    fx.env
+        .store()
+        .write(|w| {
+            conversation_scopes::transition_task_status(
+                w,
+                WS,
+                &task_1.id,
+                ScopeTaskStatus::Running,
+                ScopeTaskStatus::Cancelled,
+                Some(now + 5),
+                now + 5,
+            )
+        })
+        .unwrap();
+    let after_stop = disclosure::record_live_scope_knowledge_entry(
+        fx.env.store(),
+        WS,
+        &sess_1,
+        &sample_knowledge("k_after_stop", "must be withheld"),
+        now + 6,
+    )
+    .unwrap();
+    assert_eq!(
+        after_stop,
+        disclosure::LiveScopeKnowledgeDecision::Withheld {
+            reason: "scope_task_not_running"
+        }
+    );
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::list_task_knowledge(r, WS, &task_1.id))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pr4b_r2_p1_2_promoted_settlement_preserves_cursor_on_send_fail_and_cold_restart() {
+    #[allow(unused_imports)]
+    use super::send::{ScopeSendKind, ScopeSendOutcome, ScopeSendRequest};
+    #[allow(unused_imports)]
+    use steve_store::conversation_scopes::ScopeTaskStatus;
+    let fx = build_fixture().await;
+    let rt = Arc::new(ScopeRuntime::new());
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let sref = ConversationScopeRef::im_topic(WS, &space_id, "th_r2_p1_2");
+    let scope = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref,
+                    title: Some("P1-2"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+    let sess_retry = seed_bound_fg_session(
+        fx.env.store(),
+        &fx.own_conn,
+        &space_id,
+        &scope.scope_hash,
+        0,
+        "tok_p1_2_retry",
+        false,
+        now,
+    );
+    let m_retry = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p1_2_retry",
+        &fx.owner_acc,
+        Some("th_r2_p1_2"),
+        None,
+        "investigate retry",
+        now + 1,
+    );
+    let task_retry = fx
+        .env
+        .store()
+        .write(|w| {
+            let t = conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &scope.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: &m_retry,
+                    trigger_external_id: Some("om_p1_2_retry"),
+                    route_kind: TurnRouteKind::Research,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 1,
+                },
+            )?;
+            conversation_scopes::transition_turn_status(
+                w,
+                WS,
+                &t.id,
+                TurnStatus::Queued,
+                0,
+                TurnStatus::Running,
+                None,
+                None,
+            )?;
+            match conversation_scopes::promote_running_turn_to_research_task(
+                w,
+                WS,
+                &scope.scope_hash,
+                &t.id,
+                0,
+                "p12retry0001",
+                "retry research",
+                4,
+                now + 2,
+            )? {
+                conversation_scopes::PromoteTurnOutcome::Promoted { task, .. } => {
+                    Ok::<_, steve_store::StoreError>(task)
+                }
+                other => panic!("expected Promoted, got {other:?}"),
+            }
+        })
+        .unwrap();
+    let user_ev = fx
+        .env
+        .store()
+        .events()
+        .add(&sess_retry, "user", json!({"text": "investigate retry"}))
+        .unwrap();
+    rt.advance_session_cursor(&sess_retry, user_ev);
+    fx.env
+        .store()
+        .events()
+        .add(
+            &sess_retry,
+            "text",
+            json!({"role": "assistant", "text": "recovered research tail"}),
+        )
+        .unwrap();
+    set_session_status(fx.env.store(), &sess_retry, "idle");
+
+    // Transient IM failure keeps task running and leaves session cursor untouched for retry.
+    fx.check.push(CheckAction::Immediate(Verdict::Pass));
+    fx.driver
+        .fail_next_send_with(steve_channel_api::ChannelError::rate_limited(Some(100)));
+    super::promote::settle_promoted_research_task(
+        &rt,
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &task_retry.id,
+        &sess_retry,
+        "idle",
+        now + 3,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_task(r, WS, &task_retry.id))
+            .unwrap()
+            .unwrap()
+            .status,
+        ScopeTaskStatus::Running
+    );
+    assert_eq!(rt.session_cursor(&sess_retry), user_ev);
+
+    // Retry delivers the full tail reply and transitions to Completed.
+    let before_retry = fx.driver.sent_messages().len();
+    fx.check.push(CheckAction::Immediate(Verdict::Pass));
+    super::promote::settle_promoted_research_task(
+        &rt,
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &task_retry.id,
+        &sess_retry,
+        "idle",
+        now + 4,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_task(r, WS, &task_retry.id))
+            .unwrap()
+            .unwrap()
+            .status,
+        ScopeTaskStatus::Completed
+    );
+    let retry_text = format!("{:?}", fx.driver.sent_messages()[before_retry].0.content);
+    assert!(retry_text.contains("recovered research tail"));
+
+    // Cold restart with cleared cursor and only prior delivered turn transcript refuses replay.
+    let sref_cold = ConversationScopeRef::im_topic(WS, &space_id, "th_r2_p1_2_cold");
+    let scope_cold = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref_cold,
+                    title: Some("P1-2 cold"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now + 10,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+    let sess_cold = seed_bound_fg_session(
+        fx.env.store(),
+        &fx.own_conn,
+        &space_id,
+        &scope_cold.scope_hash,
+        0,
+        "tok_p1_2_cold",
+        false,
+        now + 10,
+    );
+    let m_prev = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p1_2_prev",
+        &fx.owner_acc,
+        Some("th_r2_p1_2_cold"),
+        None,
+        "earlier delivered prompt",
+        now + 11,
+    );
+    let m_prom = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p1_2_prom",
+        &fx.owner_acc,
+        Some("th_r2_p1_2_cold"),
+        None,
+        "new promoted prompt without transcript yet",
+        now + 12,
+    );
+    let task_cold = fx
+        .env
+        .store()
+        .write(|w| {
+            let t_prev = conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &scope_cold.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: &m_prev,
+                    trigger_external_id: Some("om_p1_2_prev"),
+                    route_kind: TurnRouteKind::Answer,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 11,
+                },
+            )?;
+            conversation_scopes::transition_turn_status(
+                w,
+                WS,
+                &t_prev.id,
+                TurnStatus::Queued,
+                0,
+                TurnStatus::Running,
+                None,
+                None,
+            )?;
+            conversation_scopes::transition_turn_status(
+                w,
+                WS,
+                &t_prev.id,
+                TurnStatus::Running,
+                0,
+                TurnStatus::Delivered,
+                None,
+                Some(now + 11),
+            )?;
+            let t_prom = conversation_scopes::enqueue_turn(
+                w,
+                WS,
+                &NewScopeTurn {
+                    scope_hash: &scope_cold.scope_hash,
+                    generation: 0,
+                    turn_seq: None,
+                    trigger_message_id: &m_prom,
+                    trigger_external_id: Some("om_p1_2_prom"),
+                    route_kind: TurnRouteKind::Research,
+                    target_item_id: None,
+                    reaction_emoji: None,
+                    now_ms: now + 12,
+                },
+            )?;
+            conversation_scopes::transition_turn_status(
+                w,
+                WS,
+                &t_prom.id,
+                TurnStatus::Queued,
+                0,
+                TurnStatus::Running,
+                None,
+                None,
+            )?;
+            match conversation_scopes::promote_running_turn_to_research_task(
+                w,
+                WS,
+                &scope_cold.scope_hash,
+                &t_prom.id,
+                0,
+                "p12cold00001",
+                "cold research",
+                4,
+                now + 13,
+            )? {
+                conversation_scopes::PromoteTurnOutcome::Promoted { task, .. } => {
+                    Ok::<_, steve_store::StoreError>(task)
+                }
+                other => panic!("expected Promoted, got {other:?}"),
+            }
+        })
+        .unwrap();
+    fx.env
+        .store()
+        .events()
+        .add(
+            &sess_cold,
+            "user",
+            json!({"text": "earlier delivered prompt"}),
+        )
+        .unwrap();
+    fx.env
+        .store()
+        .events()
+        .add(
+            &sess_cold,
+            "text",
+            json!({"role": "assistant", "text": "STALE_PRIOR_TURN_REPLY"}),
+        )
+        .unwrap();
+    rt.clear_session_cursor(&sess_cold);
+    let before_cold = fx.driver.sent_messages().len();
+    fx.check.push(CheckAction::Immediate(Verdict::Pass));
+    super::promote::settle_promoted_research_task(
+        &rt,
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &task_cold.id,
+        &sess_cold,
+        "idle",
+        now + 14,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fx.env
+            .store()
+            .read(|r| conversation_scopes::get_task(r, WS, &task_cold.id))
+            .unwrap()
+            .unwrap()
+            .status,
+        ScopeTaskStatus::Failed
+    );
+    let cold_text = format!("{:?}", fx.driver.sent_messages()[before_cold].0.content);
+    assert!(!cold_text.contains("STALE_PRIOR_TURN_REPLY"));
+}
+
+#[tokio::test]
+async fn pr4b_r2_p1_3_dispatch_next_turn_notifies_failed_middle_turn_and_drains_tail() {
+    #[allow(unused_imports)]
+    use super::send::{ScopeSendKind, ScopeSendOutcome, ScopeSendRequest};
+    #[allow(unused_imports)]
+    use steve_store::conversation_scopes::ScopeTaskStatus;
+    let fx = build_fixture().await;
+    let rt = Arc::new(ScopeRuntime::new());
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let sref = ConversationScopeRef::im_topic(WS, &space_id, "th_r2_p1_3");
+    let scope = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref,
+                    title: Some("P1-3"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+    let m1 = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p1_3_m1",
+        &fx.owner_acc,
+        Some("th_r2_p1_3"),
+        None,
+        "ask first",
+        now + 1,
+    );
+    let m2 = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p1_3_m2",
+        &fx.owner_acc,
+        Some("th_r2_p1_3"),
+        None,
+        "fail start second",
+        now + 2,
+    );
+    let m3 = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p1_3_m3",
+        &fx.owner_acc,
+        Some("th_r2_p1_3"),
+        None,
+        "succeed third",
+        now + 3,
+    );
+    let (t1, t2, t3) = fx
+        .env
+        .store()
+        .write(|w| {
+            let mut out = Vec::new();
+            for (mid, ext, ts_ms) in [
+                (&m1, "om_p1_3_m1", now + 1),
+                (&m2, "om_p1_3_m2", now + 2),
+                (&m3, "om_p1_3_m3", now + 3),
+            ] {
+                out.push(conversation_scopes::enqueue_turn(
+                    w,
+                    WS,
+                    &NewScopeTurn {
+                        scope_hash: &scope.scope_hash,
+                        generation: 0,
+                        turn_seq: None,
+                        trigger_message_id: mid,
+                        trigger_external_id: Some(ext),
+                        route_kind: TurnRouteKind::Answer,
+                        target_item_id: None,
+                        reaction_emoji: None,
+                        now_ms: ts_ms,
+                    },
+                )?);
+            }
+            Ok::<_, steve_store::StoreError>((out.remove(0), out.remove(0), out.remove(0)))
+        })
+        .unwrap();
+    fx.core.push_route_kind(steve_flow::ScopeRouteKind::Ask);
+    fx.core.push_route_kind(steve_flow::ScopeRouteKind::Answer);
+    fx.core.push_route_kind(steve_flow::ScopeRouteKind::Answer);
+    *fx.core.fail_next_start.lock().unwrap() = Some("boom".into());
+    let before = fx.driver.sent_messages().len();
+    let _ = queue::dispatch_next_turn(&rt, &fx.ch, fx.core.clone(), WS, &scope.scope_hash, now + 4)
+        .await
+        .unwrap();
+    let statuses = fx
+        .env
+        .store()
+        .read(|r| {
+            Ok::<_, steve_store::StoreError>((
+                conversation_scopes::get_turn(r, WS, &t1.id)?
+                    .unwrap()
+                    .status,
+                conversation_scopes::get_turn(r, WS, &t2.id)?
+                    .unwrap()
+                    .status,
+                conversation_scopes::get_turn(r, WS, &t3.id)?
+                    .unwrap()
+                    .status,
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        statuses,
+        (
+            TurnStatus::Delivered,
+            TurnStatus::Failed,
+            TurnStatus::Running
+        )
+    );
+    let sent_all: String = fx.driver.sent_messages()[before..]
+        .iter()
+        .map(|m| format!("{:?}", m.0.content))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(sent_all.contains("未能启动执行"));
+}
+
+#[tokio::test]
+async fn pr4b_r2_p1_4_promoted_scope_send_final_queues_summary_only_when_delivered_same_gen() {
+    #[allow(unused_imports)]
+    use super::send::{ScopeSendKind, ScopeSendOutcome, ScopeSendRequest};
+    #[allow(unused_imports)]
+    use steve_store::conversation_scopes::ScopeTaskStatus;
+    let fx = build_fixture().await;
+    let rt = Arc::new(ScopeRuntime::new());
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let sref = ConversationScopeRef::im_topic(WS, &space_id, "th_r2_p1_4");
+    let scope = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref,
+                    title: Some("P1-4"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: None,
+                    now_ms: now,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+    let m_orig = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p1_4_orig",
+        &fx.owner_acc,
+        Some("th_r2_p1_4"),
+        None,
+        "research",
+        now + 1,
+    );
+    let make_task = |ref_code: &str, token: &str| {
+        let sess = fx
+            .env
+            .store()
+            .sessions()
+            .create(&NewSession {
+                workspace_id: WS.into(),
+                item_id: None,
+                cycle: 1,
+                bot_id: None,
+                harness: "claude".into(),
+                model: None,
+                reasoning_effort: Default::default(),
+                cwd: String::new(),
+                title: ref_code.into(),
+                token: token.into(),
+            })
+            .unwrap();
+        let task = fx
+            .env
+            .store()
+            .write(|w| {
+                conversation_scopes::create_task(
+                    w,
+                    WS,
+                    &NewScopeTask {
+                        scope_hash: &scope.scope_hash,
+                        generation: 0,
+                        task_kind: ScopeTaskKind::Research,
+                        item_id: None,
+                        session_id: Some(&sess.id),
+                        ref_code,
+                        origin: ScopeTaskOrigin::Promoted,
+                        title: "promoted title",
+                        workspace_key: None,
+                        trigger_message_id: &m_orig,
+                        trigger_external_id: Some("om_p1_4_orig"),
+                        now_ms: now + 2,
+                    },
+                )
+            })
+            .unwrap();
+        (task, sess.id)
+    };
+
+    // 1. Same-generation delivered final send queues quoted pending summary.
+    let (task_ok, sid_ok) = make_task("p14ok0000001", "tok_p1_4_ok");
+    fx.check.push(CheckAction::Immediate(Verdict::Pass));
+    assert!(matches!(
+        rt.scope_send_for_promoted_task(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            &task_ok.id,
+            0,
+            &sid_ok,
+            ScopeSendRequest {
+                text: "promoted final summary".into(),
+                kind: ScopeSendKind::Reply,
+                is_final: true,
+                mention_requester: false,
+            },
+            now + 3,
+        )
+        .await
+        .unwrap(),
+        ScopeSendOutcome::Sent { is_final: true, .. }
+    ));
+    let queued = rt.take_pending_task_summaries(WS, &scope.scope_hash, 0);
+    assert_eq!(queued.len(), 1);
+    assert!(
+        queued[0].contains(&steve_modules::outbound::quote_untrusted(
+            "promoted final summary"
+        ))
+    );
+
+    // 2. Drafted (disclosure leak) final send does NOT queue a summary.
+    let (task_draft, sid_draft) = make_task("p14drf000002", "tok_p1_4_draft");
+    fx.check.push(CheckAction::Immediate(Verdict::Leak));
+    assert!(matches!(
+        rt.scope_send_for_promoted_task(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            &task_draft.id,
+            0,
+            &sid_draft,
+            ScopeSendRequest {
+                text: "leaked final summary".into(),
+                kind: ScopeSendKind::Reply,
+                is_final: true,
+                mention_requester: false,
+            },
+            now + 4,
+        )
+        .await
+        .unwrap(),
+        ScopeSendOutcome::BlockedByDisclosure { .. }
+    ));
+    assert!(
+        rt.take_pending_task_summaries(WS, &scope.scope_hash, 0)
+            .is_empty()
+    );
+
+    // 3. Delivered final send after `/new` (gen 0 -> 1) does NOT queue into gen 0 or gen 1.
+    let (task_cross, sid_cross) = make_task("p14xgn000003", "tok_p1_4_cross");
+    let _ = control::execute_reset_with_tool_scope(
+        &rt,
+        &fx.ch,
+        fx.core.clone(),
+        WS,
+        &scope.scope_hash,
+        "p1_4_new",
+        ScopeControlCommand::New,
+        None,
+        now + 5,
+    )
+    .await
+    .unwrap();
+    fx.check.push(CheckAction::Immediate(Verdict::Pass));
+    assert!(matches!(
+        rt.scope_send_for_promoted_task(
+            &fx.ch,
+            WS,
+            &scope.scope_hash,
+            &task_cross.id,
+            0,
+            &sid_cross,
+            ScopeSendRequest {
+                text: "cross gen summary".into(),
+                kind: ScopeSendKind::Reply,
+                is_final: true,
+                mention_requester: false,
+            },
+            now + 6,
+        )
+        .await
+        .unwrap(),
+        ScopeSendOutcome::Sent { is_final: true, .. }
+    ));
+    assert!(
+        rt.take_pending_task_summaries(WS, &scope.scope_hash, 0)
+            .is_empty()
+    );
+    assert!(
+        rt.take_pending_task_summaries(WS, &scope.scope_hash, 1)
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn pr4b_r2_p1_5_secondary_conn_tightens_with_bound_conn_without_overwriting_conn_id() {
+    #[allow(unused_imports)]
+    use super::send::{ScopeSendKind, ScopeSendOutcome, ScopeSendRequest};
+    #[allow(unused_imports)]
+    use steve_store::conversation_scopes::ScopeTaskStatus;
+    let fx = build_fixture().await;
+    let rt = Arc::new(ScopeRuntime::new());
+    let now = fx.env.clock.now();
+    let space_id = sync_group(&fx, crate::fake::v2::DEFAULT_GROUP_SPACE, now).await;
+    let sref = ConversationScopeRef::im_topic(WS, &space_id, "th_r2_p1_5");
+    let narrow_ts = steve_types::CommandToolScope {
+        tier: steve_types::CommandToolTier::FullReadOnly,
+        boundary: steve_types::CommandBoundary::Private,
+        space_disclosure: steve_types::Level::Conclusion,
+        ws: WS.into(),
+        space_id: space_id.clone(),
+        connection_id: fx.own_conn.clone(),
+        user_id: OWNER_USER.into(),
+        owner_only: true,
+        has_cal_read: true,
+        external_or_unknown: false,
+    };
+    let scope = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::open_or_get(
+                w,
+                &OpenScope {
+                    scope_ref: &sref,
+                    title: Some("P1-5"),
+                    connection_id: Some(&fx.own_conn),
+                    owner_user_id: OWNER_USER,
+                    parent_scope_hash: None,
+                    tool_scope: Some(&narrow_ts),
+                    now_ms: now,
+                },
+            )
+        })
+        .unwrap()
+        .scope;
+    let res_sess = fx
+        .env
+        .store()
+        .sessions()
+        .create(&NewSession {
+            workspace_id: WS.into(),
+            item_id: None,
+            cycle: 1,
+            bot_id: None,
+            harness: "claude".into(),
+            model: None,
+            reasoning_effort: Default::default(),
+            cwd: String::new(),
+            title: "p1-5-res".into(),
+            token: "tok_p1_5_res".into(),
+        })
+        .unwrap();
+    let m_orig = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p1_5_orig",
+        &fx.owner_acc,
+        Some("th_r2_p1_5"),
+        None,
+        "research",
+        now + 1,
+    );
+    let task_res = fx
+        .env
+        .store()
+        .write(|w| {
+            conversation_scopes::create_task(
+                w,
+                WS,
+                &NewScopeTask {
+                    scope_hash: &scope.scope_hash,
+                    generation: 0,
+                    task_kind: ScopeTaskKind::Research,
+                    item_id: None,
+                    session_id: Some(&res_sess.id),
+                    ref_code: "p15res000001",
+                    origin: ScopeTaskOrigin::Promoted,
+                    title: "running research",
+                    workspace_key: None,
+                    trigger_message_id: &m_orig,
+                    trigger_external_id: Some("om_p1_5_orig"),
+                    now_ms: now + 1,
+                },
+            )
+        })
+        .unwrap();
+    fx.env
+        .store()
+        .write(|w| {
+            steve_store::Connections(w).insert(&ConnRow {
+                id: "conn_secondary".into(),
+                workspace_id: WS.into(),
+                account_id: fx.peer_acc.clone(),
+                adapter: ext_ws::SYSTEM.into(),
+                auth: "none".into(),
+                granted_scopes: Vec::new(),
+                caps: vec![
+                    "msg.receive".into(),
+                    "msg.send".into(),
+                    "msg.send_as_user".into(),
+                ],
+                disabled_caps: Vec::new(),
+                credential_item: None,
+                status: "ok".into(),
+                health: HealthState::default(),
+                config: json!({}),
+                last_sync: None,
+                created_by: OWNER_USER.into(),
+                revision: 1,
+                created: now,
+                updated: now,
+            })?;
+            account_settings::initialize(
+                w,
+                WS,
+                "conn_secondary",
+                Mode::Own.code(),
+                &json!([]),
+                now,
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    let m_sec = seed_pr4a_msg(
+        &fx,
+        crate::fake::v2::DEFAULT_GROUP_SPACE,
+        &space_id,
+        "om_p1_5_sec",
+        &fx.owner_acc,
+        Some("th_r2_p1_5"),
+        None,
+        "/a follow up via secondary",
+        now + 2,
+    );
+    let secondary_ts = steve_types::CommandToolScope {
+        connection_id: "conn_secondary".into(),
+        boundary: steve_types::CommandBoundary::External,
+        owner_only: false,
+        external_or_unknown: true,
+        tier: steve_types::CommandToolTier::SpaceOnly,
+        ..narrow_ts.clone()
+    };
+    fx.core.push_route_kind(steve_flow::ScopeRouteKind::Answer);
+    let sent_before = fx.driver.sent_messages().len();
+    let _ = queue::handle_inbound_turn(
+        &rt,
+        &fx.ch,
+        fx.core.clone(),
+        ScopeTurnInput {
+            ws: WS.into(),
+            connection_id: "conn_secondary".into(),
+            space_id: space_id.clone(),
+            space_name: "Grp".into(),
+            message_id: m_sec,
+            external_id: "om_p1_5_sec".into(),
+            thread_key: Some("th_r2_p1_5".into()),
+            scope_ref: sref,
+            owner_user_id: OWNER_USER.into(),
+            tool_scope: Some(secondary_ts),
+            instruction: "follow up via secondary".into(),
+            primary_item_id: None,
+        },
+        now + 2,
+    )
+    .await
+    .unwrap();
+    let (fresh_scope, fresh_task) = fx
+        .env
+        .store()
+        .read(|r| {
+            Ok::<_, steve_store::StoreError>((
+                conversation_scopes::get(r, WS, &scope.scope_hash)?.unwrap(),
+                conversation_scopes::get_task(r, WS, &task_res.id)?.unwrap(),
+            ))
+        })
+        .unwrap();
+    assert_eq!(fresh_scope.generation, 1);
+    assert_eq!(
+        fresh_scope.tool_scope.as_ref().unwrap().connection_id,
+        fx.own_conn,
+        "secondary connection tightening must keep the primary bound connection_id"
+    );
+    assert_eq!(fresh_task.status, ScopeTaskStatus::Cancelled);
+    assert!(fresh_task.result_delivered_at.is_none());
+    assert_eq!(fx.driver.sent_messages().len(), sent_before);
 }

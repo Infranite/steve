@@ -8886,6 +8886,7 @@ async fn route_scope_turn_reuses_tools_off_retry_refs_and_research_task_namespac
             history: vec![],
             active_tasks: vec![],
             refs: vec![],
+            isolate_workspace_catalog: false,
         })
         .await
         .unwrap();
@@ -9004,6 +9005,7 @@ async fn route_scope_turn_reuses_tools_off_retry_refs_and_research_task_namespac
                 relation: None,
                 why: Some("quoted_message".into()),
             }],
+            isolate_workspace_catalog: false,
         })),
     }
     .await
@@ -9057,6 +9059,7 @@ async fn route_scope_turn_reuses_tools_off_retry_refs_and_research_task_namespac
             history: vec![],
             active_tasks: vec![],
             refs: vec![],
+            isolate_workspace_catalog: false,
         })
         .await
         .unwrap_err();
@@ -9083,9 +9086,144 @@ async fn route_scope_turn_reuses_tools_off_retry_refs_and_research_task_namespac
                 origin: "帮我查下网关超时".into(),
             }],
             refs: vec![],
+            isolate_workspace_catalog: false,
         })
         .await
         .unwrap();
     assert_eq!(isolated.target, None);
     assert_eq!(isolated.kind, crate::ScopeRouteKind::Research);
+
+    // 5. P0-2: scope routing drops unrelated workspace recent_items / researching / items allowlist
+    //    unconditionally, and additionally strips projects / bots / tags when
+    //    `isolate_workspace_catalog = true`.
+    let secret_item = core
+        .create_item(crate::CreateItem {
+            ws: WS.into(),
+            goal: "confidential merge plan".into(),
+            title: "SECRET_OTHER_SCOPE_ITEM_TITLE".into(),
+            ..crate::CreateItem::test_me("", "", "")
+        })
+        .unwrap();
+    core.store()
+        .store()
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "SECRET_PROJECT_ALPHA".into(),
+                description: "internal alpha repo".into(),
+                device_id: "hub".into(),
+                path: "/tmp/secret-alpha".into(),
+                kind: "dir".into(),
+                worktree: false,
+                default_bot: None,
+                release: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    core.store()
+        .store()
+        .bots()
+        .seed(
+            "bot_secret_catalog",
+            false,
+            &steve_store::NewBot {
+                name: "SECRET_BOT_BETA".into(),
+                role: Some("internal ops specialist".into()),
+                harness: "fixture".into(),
+                perm_mode: Some("auto".into()),
+                ..Default::default()
+            },
+            WS,
+        )
+        .unwrap();
+    core.store()
+        .store()
+        .tags()
+        .create(
+            WS,
+            &steve_store::NewTag {
+                name: "SECRET_TAG_GAMMA".into(),
+                cat: "domain".into(),
+                description: "internal tag".into(),
+            },
+            "me",
+        )
+        .unwrap();
+
+    calls.lock().unwrap().clear();
+    replies.lock().unwrap().push_back(Ok(json!({
+        "kind": "supplement",
+        "confidence": 0.95,
+        "item": secret_item.id,
+        "signals": []
+    })
+    .to_string()));
+    let internal_routed = core
+        .route_scope_turn(crate::ScopeRouteRequest {
+            ws: WS.into(),
+            text: "补充一下刚才那件事".into(),
+            history: vec![],
+            active_tasks: vec![],
+            refs: vec![],
+            isolate_workspace_catalog: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        internal_routed.target, None,
+        "unrelated workspace item must be excluded from scope allowlist"
+    );
+    {
+        let log = calls.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(
+            !log[0].prompt.contains("SECRET_OTHER_SCOPE_ITEM_TITLE"),
+            "unrelated recent workspace item leaked into scope route prompt"
+        );
+        assert!(
+            !log[0].prompt.contains(&secret_item.id),
+            "unrelated workspace item id leaked into scope route prompt"
+        );
+    }
+
+    calls.lock().unwrap().clear();
+    replies.lock().unwrap().push_back(Ok(json!({
+        "kind": "ask",
+        "confidence": 0.85,
+        "reply": "能具体说明下范围吗？",
+        "signals": []
+    })
+    .to_string()));
+    let _ = core
+        .route_scope_turn(crate::ScopeRouteRequest {
+            ws: WS.into(),
+            text: "帮我看下这个项目".into(),
+            history: vec![],
+            active_tasks: vec![],
+            refs: vec![],
+            isolate_workspace_catalog: true,
+        })
+        .await
+        .unwrap();
+    {
+        let log = calls.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        let prompt = &log[0].prompt;
+        assert!(!prompt.contains("SECRET_OTHER_SCOPE_ITEM_TITLE"));
+        assert!(!prompt.contains(&secret_item.id));
+        assert!(
+            !prompt.contains("SECRET_PROJECT_ALPHA"),
+            "workspace project leaked when isolate_workspace_catalog=true"
+        );
+        assert!(
+            !prompt.contains("SECRET_BOT_BETA"),
+            "workspace bot leaked when isolate_workspace_catalog=true"
+        );
+        assert!(
+            !prompt.contains("SECRET_TAG_GAMMA"),
+            "workspace tag leaked when isolate_workspace_catalog=true"
+        );
+    }
 }

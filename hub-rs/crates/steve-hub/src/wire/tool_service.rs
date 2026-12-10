@@ -555,6 +555,7 @@ impl ToolService {
                                         &s.workspace_id,
                                         &binding.scope_hash,
                                         binding.generation,
+                                        &s.id,
                                         req,
                                         channels.now(),
                                     )
@@ -562,7 +563,7 @@ impl ToolService {
                             }
                             steve_store::conversation_scopes::ScopeSessionRole::PromotedResearch {
                                 task_id,
-                                ..
+                                task_generation,
                             } => {
                                 scope_rt
                                     .scope_send_for_promoted_task(
@@ -570,6 +571,8 @@ impl ToolService {
                                         &s.workspace_id,
                                         &binding.scope_hash,
                                         task_id,
+                                        *task_generation,
+                                        &s.id,
                                         req,
                                         channels.now(),
                                     )
@@ -632,11 +635,24 @@ impl ToolService {
                                 &s.workspace_id,
                                 &binding.scope_hash,
                                 binding.generation,
+                                &s.id,
                                 propose,
                                 req,
                                 channels.now(),
                             )
-                            .await?;
+                            .await
+                            .map_err(|err| match err {
+                                steve_channels::scope_runtime::tasks::ScopeSpawnCallError::PromotedResearchForbidden => {
+                                    metrics::counter!(
+                                        "steve_security_refusals_total",
+                                        "boundary" => "scope_tool",
+                                        "reason" => "promoted_research_spawn_forbidden"
+                                    )
+                                    .increment(1);
+                                    super::research_mcp::REFUSED.to_string()
+                                }
+                                steve_channels::scope_runtime::tasks::ScopeSpawnCallError::Message(msg) => msg,
+                            })?;
                         serde_json::to_string(&out).map_err(|e| format!("{SCOPE_SPAWN_TASK}: {e}"))
                     })
                     .await
@@ -975,112 +991,75 @@ impl ToolService {
         };
         let store = self.extra.store.clone();
         let ws = scope.ws.clone();
-        let scope_hash = binding.scope_hash.clone();
-        let generation = binding.generation;
+        let session_id = s.id.clone();
+        let entered_as_foreground = matches!(
+            role,
+            steve_store::conversation_scopes::ScopeSessionRole::Foreground
+        );
         let now_ms = steve_store::now();
-        match role {
-            steve_store::conversation_scopes::ScopeSessionRole::Foreground => {
-                let recorded = tokio::task::spawn_blocking(move || {
-                    steve_channels::scope_runtime::disclosure::record_foreground_knowledge_entry(
-                        &store,
-                        &ws,
-                        &scope_hash,
-                        generation,
-                        &knowledge,
-                        now_ms,
-                    )
-                })
-                .await;
-                match recorded {
-                    Ok(Ok(
-                        steve_channels::scope_runtime::disclosure::ForegroundKnowledgeDecision::Continue
-                        | steve_channels::scope_runtime::disclosure::ForegroundKnowledgeDecision::Truncated,
-                    )) => {
-                        self.count(s, vec![tool_label], 0, 1);
-                        Ok(output)
-                    }
-                    Ok(Ok(
-                        steve_channels::scope_runtime::disclosure::ForegroundKnowledgeDecision::AbortStaleGeneration,
-                    )) => {
-                        if let Some(scope_rt) = self.extra.tools.channels.scope_runtime() {
-                            scope_rt.abort_stale_generation(
-                                &scope.ws,
-                                &binding.scope_hash,
-                                binding.generation,
-                            );
-                        }
-                        Err("Conversation scope generation changed; tool result withheld.".into())
-                    }
-                    Ok(Err(err)) => {
-                        tracing::warn!(
-                            session = %s.id,
-                            scope_hash = %binding.scope_hash,
-                            tool = %tool_label,
-                            "failed to record foreground scope knowledge: {err}"
-                        );
-                        Err("Failed to record foreground disclosure knowledge; tool result withheld.".into())
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            session = %s.id,
-                            scope_hash = %binding.scope_hash,
-                            tool = %tool_label,
-                            "foreground scope knowledge task failed: {err}"
-                        );
-                        Err("Failed to record foreground disclosure knowledge; tool result withheld.".into())
-                    }
-                }
+        let recorded = tokio::task::spawn_blocking(move || {
+            steve_channels::scope_runtime::disclosure::record_live_scope_knowledge_entry(
+                &store,
+                &ws,
+                &session_id,
+                &knowledge,
+                now_ms,
+            )
+        })
+        .await;
+        match recorded {
+            Ok(Ok(
+                steve_channels::scope_runtime::disclosure::LiveScopeKnowledgeDecision::Continue
+                | steve_channels::scope_runtime::disclosure::LiveScopeKnowledgeDecision::Truncated,
+            )) => {
+                self.count(s, vec![tool_label], 0, 1);
+                Ok(output)
             }
-            steve_store::conversation_scopes::ScopeSessionRole::PromotedResearch {
-                task_id,
-                ..
-            } => {
-                let task_id_owned = task_id.clone();
-                let recorded = tokio::task::spawn_blocking(move || {
-                    steve_channels::scope_runtime::disclosure::record_task_knowledge_entry(
-                        &store,
-                        &ws,
-                        &task_id_owned,
-                        &knowledge,
-                        now_ms,
-                    )
-                })
-                .await;
-                match recorded {
-                    Ok(Ok(
-                        steve_channels::scope_runtime::disclosure::TaskKnowledgeDecision::Continue
-                        | steve_channels::scope_runtime::disclosure::TaskKnowledgeDecision::Truncated,
-                    )) => {
-                        self.count(s, vec![tool_label], 0, 1);
-                        Ok(output)
-                    }
-                    Ok(Ok(
-                        steve_channels::scope_runtime::disclosure::TaskKnowledgeDecision::TaskNotRunning,
-                    )) => Err(
-                        "Promoted scope research task is no longer running; tool result withheld."
-                            .into(),
-                    ),
-                    Ok(Err(err)) => {
-                        tracing::warn!(
-                            session = %s.id,
-                            scope_hash = %binding.scope_hash,
-                            task_id,
-                            tool = %tool_label,
-                            "failed to record task scope knowledge: {err}"
-                        );
-                        Err("Failed to record task disclosure knowledge; tool result withheld.".into())
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            session = %s.id,
-                            scope_hash = %binding.scope_hash,
-                            task_id,
-                            tool = %tool_label,
-                            "task scope knowledge task failed: {err}"
-                        );
-                        Err("Failed to record task disclosure knowledge; tool result withheld.".into())
-                    }
+            Ok(Ok(
+                steve_channels::scope_runtime::disclosure::LiveScopeKnowledgeDecision::StaleForegroundGeneration,
+            )) => {
+                if entered_as_foreground
+                    && let Some(scope_rt) = self.extra.tools.channels.scope_runtime()
+                {
+                    scope_rt.abort_stale_generation(
+                        &scope.ws,
+                        &binding.scope_hash,
+                        binding.generation,
+                    );
                 }
+                Err("Conversation scope generation changed; tool result withheld.".into())
+            }
+            Ok(Ok(
+                steve_channels::scope_runtime::disclosure::LiveScopeKnowledgeDecision::Withheld {
+                    reason,
+                },
+            )) => {
+                tracing::info!(
+                    session = %s.id,
+                    scope_hash = %binding.scope_hash,
+                    tool = %tool_label,
+                    reason,
+                    "scope session knowledge recording withheld tool output"
+                );
+                Err("Scope session is no longer active for this role; tool result withheld.".into())
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    session = %s.id,
+                    scope_hash = %binding.scope_hash,
+                    tool = %tool_label,
+                    "failed to record live scope knowledge: {err}"
+                );
+                Err("Failed to record scope disclosure knowledge; tool result withheld.".into())
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session = %s.id,
+                    scope_hash = %binding.scope_hash,
+                    tool = %tool_label,
+                    "live scope knowledge task failed: {err}"
+                );
+                Err("Failed to record scope disclosure knowledge; tool result withheld.".into())
             }
         }
     }

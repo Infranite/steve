@@ -13,7 +13,7 @@ use std::time::Duration;
 use steve_flow::Core;
 use steve_store::channel_task_bindings::TaskStage;
 use steve_store::conversation_scopes::{
-    self, PromoteTurnOutcome, ScopeState, ScopeTaskKind, ScopeTaskStatus, TurnStatus,
+    self, PromoteTurnOutcome, ScopeState, ScopeTask, ScopeTaskKind, ScopeTaskStatus, TurnStatus,
 };
 use steve_types::DEFAULT_MAX_BACKGROUND_TASKS_PER_SCOPE;
 use tokio::sync::Notify;
@@ -36,6 +36,41 @@ use crate::{ChannelResult, Channels};
 
 const EMPTY_RESEARCH_RESULT_ZH: &str = "后台调研未生成可交付结果，请稍后重试。";
 const INTERRUPTED_RESEARCH_RESULT_ZH: &str = "后台调研执行中断，请稍后重试。";
+
+/// Queues a quoted single-line completion summary for re-injection into the foreground scope
+/// session if the scope is still `Open` at `task.generation`.
+pub(super) fn queue_promoted_task_summary_if_same_gen(
+    rt: &ScopeRuntime,
+    ch: &Channels,
+    ws: &str,
+    task: &ScopeTask,
+    status_word: &str,
+    summary_text: &str,
+) -> ChannelResult<()> {
+    let latest_scope = ch
+        .store()
+        .read(|r| conversation_scopes::get(r, ws, &task.scope_hash))?;
+    if let Some(live) = latest_scope
+        && live.effective_state() == ScopeState::Open
+        && live.generation == task.generation
+    {
+        let brief = truncate_chars(
+            if summary_text.trim().is_empty() {
+                task.title.as_str()
+            } else {
+                summary_text
+            },
+            MAX_REINJECT_BRIEF_CHARS,
+        );
+        let quoted_brief = steve_modules::outbound::quote_untrusted(&brief);
+        let entry = format!(
+            "- [background task {} {}] {}",
+            task.ref_code, status_word, quoted_brief
+        );
+        rt.push_pending_task_summary(ws, &task.scope_hash, task.generation, entry);
+    }
+    Ok(())
+}
 
 enum PromoteStep {
     Done,
@@ -142,7 +177,8 @@ pub(crate) fn spawn_research_promote_watcher_after(
             }
             check_now = false;
             while slot.dispatching.load(Ordering::SeqCst) {
-                let notified = slot.dispatch_done.notified();
+                let mut notified = std::pin::pin!(slot.dispatch_done.notified());
+                notified.as_mut().enable();
                 if !slot.dispatching.load(Ordering::SeqCst) {
                     break;
                 }
@@ -150,7 +186,7 @@ pub(crate) fn spawn_research_promote_watcher_after(
                     biased;
                     _ = slot.cancel.cancelled() => return,
                     _ = slot.done.cancelled() => return,
-                    _ = notified => {}
+                    _ = &mut notified => {}
                 }
             }
             if slot.cancel.is_cancelled() || slot.done.is_cancelled() {
@@ -359,7 +395,6 @@ pub(crate) async fn settle_promoted_research_task(
     };
 
     if task.result_delivered_at.is_some() {
-        let _ = extract_assistant_text_since(rt, ch, ws, &scope, None, session_id);
         let draft_msg_id = operation_message_id(ws, &format!("scope_task:{}:draft", task.id));
         let (was_drafted, is_human, conn_matches) = ch.store().read(|r| {
             let drafted =
@@ -389,6 +424,9 @@ pub(crate) async fn settle_promoted_research_task(
         rt.clear_session_cursor(session_id);
         drop(settling_guard);
         drop(send_guard);
+        if won_cas {
+            rt.notify_incoming(ws, &task.scope_hash);
+        }
         if won_cas && !was_drafted && is_human && conn_matches {
             ch.react_append_finish(&task.trigger_message_id, Finish::Done)
                 .await;
@@ -406,16 +444,46 @@ pub(crate) async fn settle_promoted_research_task(
 
     let (stage, target_status, finish_reaction, status_word, raw_body) = if session_status == "idle"
     {
-        match extract_assistant_text_since(rt, ch, ws, &scope, None, session_id)? {
-            TranscriptExtraction::AwaitingTurnEvents => return Ok(()),
-            TranscriptExtraction::Reply(reply) => (
+        let cold_restart_turn = ch.store().read(|r| {
+            let turns = conversation_scopes::list_turns_by_trigger_message(
+                r,
+                ws,
+                &task.trigger_message_id,
+                SCOPE_LIST_PAGE_SIZE,
+            )?;
+            Ok::<_, steve_store::StoreError>(
+                turns
+                    .iter()
+                    .find(|t| {
+                        t.scope_hash == task.scope_hash
+                            && t.generation == task.generation
+                            && t.status == TurnStatus::Promoted
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        turns.into_iter().find(|t| {
+                            t.scope_hash == task.scope_hash && t.generation == task.generation
+                        })
+                    }),
+            )
+        })?;
+        match extract_assistant_text_since(
+            rt,
+            ch,
+            ws,
+            &scope,
+            cold_restart_turn.as_ref(),
+            session_id,
+        )? {
+            (TranscriptExtraction::AwaitingTurnEvents, _) => return Ok(()),
+            (TranscriptExtraction::Reply(reply), _) => (
                 TaskStage::Completed,
                 ScopeTaskStatus::Completed,
                 Finish::Done,
                 "completed",
                 reply,
             ),
-            TranscriptExtraction::Empty => (
+            (TranscriptExtraction::Empty, _) => (
                 TaskStage::Failed,
                 ScopeTaskStatus::Failed,
                 Finish::Failed,
@@ -487,6 +555,20 @@ pub(crate) async fn settle_promoted_research_task(
             drafted = true;
         }
         DisclosureDecision::Allow => {
+            let still_deliverable = ch.store().read(|r| -> steve_store::Result<bool> {
+                let Some(live_scope) = conversation_scopes::get(r, ws, &task.scope_hash)? else {
+                    return Ok(false);
+                };
+                let Some(live_task) = conversation_scopes::get_task(r, ws, &task.id)? else {
+                    return Ok(false);
+                };
+                Ok(live_scope.effective_state() == ScopeState::Open
+                    && live_task.status == ScopeTaskStatus::Running
+                    && live_task.result_delivered_at.is_none())
+            })?;
+            if !still_deliverable {
+                return Ok(());
+            }
             let idempotency_base = format!("scope_task:{}:terminal", task.id);
             match send_chunked_scope_message(
                 ch,
@@ -555,32 +637,14 @@ pub(crate) async fn settle_promoted_research_task(
     rt.clear_turn_send_state(&task_key);
     rt.clear_session_cursor(session_id);
     if won_cas && !drafted {
-        let latest_scope = ch
-            .store()
-            .read(|r| conversation_scopes::get(r, ws, &task.scope_hash))?;
-        if let Some(live) = latest_scope
-            && live.effective_state() == ScopeState::Open
-            && live.generation == task.generation
-        {
-            let brief = truncate_chars(
-                if raw_body.trim().is_empty() {
-                    task.title.as_str()
-                } else {
-                    raw_body.as_str()
-                },
-                MAX_REINJECT_BRIEF_CHARS,
-            );
-            let quoted_brief = steve_modules::outbound::quote_untrusted(&brief);
-            let entry = format!(
-                "- [background task {} {}] {}",
-                task.ref_code, status_word, quoted_brief
-            );
-            rt.push_pending_task_summary(ws, &task.scope_hash, task.generation, entry);
-        }
+        queue_promoted_task_summary_if_same_gen(rt, ch, ws, &task, status_word, &raw_body)?;
     }
     let conn_matches = space.connection_id == connection_id;
     drop(settling_guard);
     drop(send_guard);
+    if won_cas {
+        rt.notify_incoming(ws, &task.scope_hash);
+    }
 
     if won_cas && !drafted && is_human_requester && conn_matches {
         ch.react_append_finish(&task.trigger_message_id, finish_reaction)

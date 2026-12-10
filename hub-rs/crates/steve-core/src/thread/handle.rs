@@ -1150,6 +1150,8 @@ impl Core {
                             refs: &to.refs,
                             focus_override: None,
                             extra_item_ids: &[],
+                            scope_isolated: false,
+                            strip_workspace_catalog: false,
                         },
                         stop_fut,
                     )

@@ -528,6 +528,7 @@ impl steve_flow::Core for FlowCore {
                 })
                 .collect(),
             refs: req.refs,
+            isolate_workspace_catalog: req.isolate_workspace_catalog,
         };
         let out = self
             .core

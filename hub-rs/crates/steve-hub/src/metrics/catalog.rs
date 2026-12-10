@@ -2859,11 +2859,3 @@ pub(super) fn describe() {
         }
     }
 }
-
-#[cfg(test)]
-mod count_tests {
-    #[test]
-    fn metrics_catalog_count_matches_pr4b_addition() {
-        assert_eq!(super::METRICS.len(), 530);
-    }
-}

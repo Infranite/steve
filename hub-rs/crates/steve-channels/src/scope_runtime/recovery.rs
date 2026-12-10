@@ -309,11 +309,11 @@ pub async fn reconcile_running_tasks(
                     let Some(sid) = task.session_id.as_deref() else {
                         let key = super::tasks::task_settling_key(&task.id);
                         let send_lock = rt.send_lock(&key);
-                        let _send_guard = send_lock.lock().await;
-                        let Some(_guard) = rt.try_begin_settling(&key) else {
+                        let send_guard = send_lock.lock().await;
+                        let Some(guard) = rt.try_begin_settling(&key) else {
                             continue;
                         };
-                        match ch.store().write(|w| {
+                        let closed = match ch.store().write(|w| {
                             conversation_scopes::transition_task_status(
                                 w,
                                 &ws,
@@ -325,15 +325,29 @@ pub async fn reconcile_running_tasks(
                             )
                         }) {
                             Ok(true) if missing_status == ScopeTaskStatus::Completed => {
+                                rt.clear_turn_send_state(&key);
                                 report.settled += 1;
+                                true
                             }
-                            Ok(true) => report.orphaned += 1,
-                            Ok(false) => {}
-                            Err(err) => tracing::warn!(
-                                ws = %ws,
-                                task_id = %task.id,
-                                "failed to close session-less background research task: {err}"
-                            ),
+                            Ok(true) => {
+                                rt.clear_turn_send_state(&key);
+                                report.orphaned += 1;
+                                true
+                            }
+                            Ok(false) => false,
+                            Err(err) => {
+                                tracing::warn!(
+                                    ws = %ws,
+                                    task_id = %task.id,
+                                    "failed to close session-less background research task: {err}"
+                                );
+                                false
+                            }
+                        };
+                        drop(guard);
+                        drop(send_guard);
+                        if closed {
+                            rt.notify_incoming(&ws, &task.scope_hash);
                         }
                         continue;
                     };
@@ -386,11 +400,11 @@ pub async fn reconcile_running_tasks(
                         _ => {
                             let key = super::tasks::task_settling_key(&task.id);
                             let send_lock = rt.send_lock(&key);
-                            let _send_guard = send_lock.lock().await;
-                            let Some(_guard) = rt.try_begin_settling(&key) else {
+                            let send_guard = send_lock.lock().await;
+                            let Some(guard) = rt.try_begin_settling(&key) else {
                                 continue;
                             };
-                            match ch.store().write(|w| {
+                            let closed = match ch.store().write(|w| {
                                 conversation_scopes::transition_task_status(
                                     w,
                                     &ws,
@@ -402,16 +416,32 @@ pub async fn reconcile_running_tasks(
                                 )
                             }) {
                                 Ok(true) if missing_status == ScopeTaskStatus::Completed => {
+                                    rt.clear_turn_send_state(&key);
+                                    rt.clear_session_cursor(sid);
                                     report.settled += 1;
+                                    true
                                 }
-                                Ok(true) => report.orphaned += 1,
-                                Ok(false) => {}
-                                Err(err) => tracing::warn!(
-                                    ws = %ws,
-                                    task_id = %task.id,
-                                    session_id = sid,
-                                    "failed to mark missing background research task orphaned: {err}"
-                                ),
+                                Ok(true) => {
+                                    rt.clear_turn_send_state(&key);
+                                    rt.clear_session_cursor(sid);
+                                    report.orphaned += 1;
+                                    true
+                                }
+                                Ok(false) => false,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        ws = %ws,
+                                        task_id = %task.id,
+                                        session_id = sid,
+                                        "failed to mark missing background research task orphaned: {err}"
+                                    );
+                                    false
+                                }
+                            };
+                            drop(guard);
+                            drop(send_guard);
+                            if closed {
+                                rt.notify_incoming(&ws, &task.scope_hash);
                             }
                         }
                     }

@@ -426,6 +426,9 @@ pub struct ScopeRouteRequest {
     pub history: Vec<ScopeRouteSaid>,
     pub active_tasks: Vec<ScopeRouteTask>,
     pub refs: Vec<ThreadRef>,
+    /// Strips workspace-wide projects, bots, and tags from router context for external/unknown or
+    /// `SpaceOnly` scopes.
+    pub isolate_workspace_catalog: bool,
 }
 
 /// Resolved routing decision returned by [`Core::route_scope_turn`].
@@ -467,6 +470,8 @@ pub(crate) struct RouteTurnContext<'a> {
     pub refs: &'a [ThreadRef],
     pub focus_override: Option<Vec<gateway::FocusItem>>,
     pub extra_item_ids: &'a [String],
+    pub scope_isolated: bool,
+    pub strip_workspace_catalog: bool,
     pub options: gateway::RouteOptions<'a>,
 }
 
@@ -486,6 +491,8 @@ pub(crate) struct RouteRetryParams<'a> {
     pub refs: &'a [ThreadRef],
     pub focus_override: Option<Vec<gateway::FocusItem>>,
     pub extra_item_ids: &'a [String],
+    pub scope_isolated: bool,
+    pub strip_workspace_catalog: bool,
 }
 
 fn text_contains_ascii_ci(haystack: &str, needle: &str) -> bool {
@@ -1787,10 +1794,22 @@ impl Core {
         if let Some(focus) = extra.focus_override {
             c.focus = focus;
         }
+        if extra.scope_isolated {
+            c.recent_items.clear();
+            c.pending.clear();
+            c.researching = false;
+            c.items.clear();
+        }
         for id in extra.extra_item_ids {
             if !c.items.iter().any(|existing| existing == id) {
                 c.items.push(id.clone());
             }
+        }
+        if extra.strip_workspace_catalog {
+            c.projects.clear();
+            c.bots.clear();
+            c.tags.clear();
+            c.steve_project = None;
         }
         Ok(crate::stats::tagged(
             "route",
@@ -1832,6 +1851,8 @@ impl Core {
                         refs: params.refs,
                         focus_override: params.focus_override.clone(),
                         extra_item_ids: params.extra_item_ids,
+                        scope_isolated: params.scope_isolated,
+                        strip_workspace_catalog: params.strip_workspace_catalog,
                         options,
                     },
                 ) => res,
@@ -1970,6 +1991,8 @@ impl Core {
                     refs: &req.refs,
                     focus_override: Some(focus_override),
                     extra_item_ids: &extra_item_ids,
+                    scope_isolated: true,
+                    strip_workspace_catalog: req.isolate_workspace_catalog,
                 },
                 std::future::pending(),
             )

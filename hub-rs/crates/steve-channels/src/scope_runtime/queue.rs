@@ -20,7 +20,7 @@ use steve_store::conversation_scopes::{
     self, ClaimNextTurnOutcome, ConversationScope, NewScopeTurn, OpenScope, ScopeState, ScopeTask,
     ScopeTaskKind, ScopeTaskOrigin, ScopeTaskStatus, ScopeTurn, TurnRouteKind, TurnStatus,
 };
-use steve_types::{CommandBoundary, ScopeKind, ThreadRef};
+use steve_types::{CommandBoundary, CommandToolTier, ScopeKind, ThreadRef};
 
 use super::control::{self, ResetOutcome};
 use super::disclosure::{self, DisclosureDecision};
@@ -52,6 +52,9 @@ const MAX_CHECKPOINT_ENTRY_CHARS: usize = 400;
 const MAX_ROUTE_HISTORY_TURNS: u64 = 6;
 /// Per-turn text preview cap passed in routing history and task origin hints.
 const MAX_ROUTE_HISTORY_ENTRY_CHARS: usize = 240;
+/// Generic clarification prompt returned for `ScopeRouteKind::Ask` when the router returns an
+/// empty reply or when a model-authored reply does not pass cumulative disclosure screening.
+const DEFAULT_ASK_CLARIFY_ZH: &str = "请再补充一下你的具体需求。";
 /// Wire `events.kind` values defined by `steve-transcript` (`steve.v1`).
 const TRANSCRIPT_KIND_TEXT: &str = "text";
 const TRANSCRIPT_KIND_TOOL: &str = "tool";
@@ -95,11 +98,23 @@ pub enum DispatchStep {
     Idle,
     AlreadyRunning,
     Contended,
-    Dispatched { turn_id: String, session_id: String },
-    CompletedInline { turn_id: String },
-    StaleGenerationAborted { turn_id: String },
-    RouteFailed { turn_id: String },
-    Failed { turn_id: String },
+    Dispatched {
+        turn_id: String,
+        session_id: String,
+    },
+    CompletedInline {
+        turn_id: String,
+    },
+    StaleGenerationAborted {
+        turn_id: String,
+    },
+    RouteFailed {
+        turn_id: String,
+    },
+    Failed {
+        turn_id: String,
+        out_message_id: Option<String>,
+    },
 }
 
 /// Outcome of finalizing a running scope turn with an assistant reply candidate.
@@ -205,46 +220,68 @@ pub(crate) async fn enqueue_turn_for_input(
                 }
             }
             ScopeState::Open => {
-                if !created_scope
-                    && scope.connection_id.as_deref() == Some(input.connection_id.as_str())
-                    && let Some(next_ts) = input.tool_scope.as_ref()
-                    && tool_scope_requires_reset(scope.tool_scope.as_ref(), next_ts)
-                {
-                    let mkey = format!(
-                        "tighten:{}:{}",
-                        scope_mutation_key(&input.space_id, &input.external_id),
-                        scope.generation
-                    );
-                    match control::execute_reset_with_tool_scope(
-                        rt,
-                        ch,
-                        core.clone(),
-                        &input.ws,
-                        &scope.scope_hash,
-                        &mkey,
-                        ScopeControlCommand::New,
-                        Some(Some(next_ts)),
-                        now_ms,
-                    )
-                    .await?
-                    {
-                        ResetOutcome::Reset { scope: fresh, .. } => {
-                            super::promote::cancel_running_research_tasks_silently(
-                                rt,
-                                ch,
-                                core.clone(),
+                if !created_scope && let Some(bound_conn) = scope.connection_id.as_deref() {
+                    let effective_next_ts = if bound_conn == input.connection_id.as_str() {
+                        input.tool_scope.clone()
+                    } else {
+                        let allow_tier_c = ch.allow_external_command_cross_source_tools();
+                        ch.store().read(|r| -> ChannelResult<_> {
+                            let Some(space) =
+                                space_rows::get_in_workspace(r, &input.ws, &input.space_id)?
+                            else {
+                                return Ok(None);
+                            };
+                            Channels::compute_scope_tool_scope(
+                                r,
+                                ch.connections(),
                                 &input.ws,
-                                &fresh.scope_hash,
+                                &space,
+                                bound_conn,
+                                &scope.owner_user_id,
                                 now_ms,
+                                allow_tier_c,
                             )
-                            .await?;
-                            scope = fresh;
-                        }
-                        ResetOutcome::Duplicate { scope: fresh } => scope = fresh,
-                        ResetOutcome::UnresolvableMerge => {
-                            return Ok(EnqueueOutcome::UnresolvableMerge {
-                                scope_kind: scope.scope_kind,
-                            });
+                        })?
+                    };
+                    if let Some(next_ts) = effective_next_ts.as_ref()
+                        && tool_scope_requires_reset(scope.tool_scope.as_ref(), next_ts)
+                    {
+                        let mkey = format!(
+                            "tighten:{}:{}",
+                            scope_mutation_key(&input.space_id, &input.external_id),
+                            scope.generation
+                        );
+                        match control::execute_reset_with_tool_scope(
+                            rt,
+                            ch,
+                            core.clone(),
+                            &input.ws,
+                            &scope.scope_hash,
+                            &mkey,
+                            ScopeControlCommand::New,
+                            Some(Some(next_ts)),
+                            now_ms,
+                        )
+                        .await?
+                        {
+                            ResetOutcome::Reset { scope: fresh, .. } => {
+                                super::promote::cancel_running_research_tasks_silently(
+                                    rt,
+                                    ch,
+                                    core.clone(),
+                                    &input.ws,
+                                    &fresh.scope_hash,
+                                    now_ms,
+                                )
+                                .await?;
+                                scope = fresh;
+                            }
+                            ResetOutcome::Duplicate { scope: fresh } => scope = fresh,
+                            ResetOutcome::UnresolvableMerge => {
+                                return Ok(EnqueueOutcome::UnresolvableMerge {
+                                    scope_kind: scope.scope_kind,
+                                });
+                            }
                         }
                     }
                 }
@@ -449,7 +486,7 @@ fn load_routing_inputs(
     scope: &ConversationScope,
     turn: &ScopeTurn,
 ) -> ChannelResult<(Vec<ScopeTask>, Vec<ScopeRouteTask>, Vec<ScopeRouteSaid>)> {
-    let (running_tasks, prior_turns, task_origins, history) = ch.store().read(|r| {
+    let (running_tasks, task_origins, history) = ch.store().read(|r| {
         let running = conversation_scopes::list_tasks_by_scope_status(
             r,
             ws,
@@ -496,9 +533,8 @@ fn load_routing_inputs(
                 });
             }
         }
-        Ok::<_, crate::ChannelError>((running, prior.len(), origins, said))
+        Ok::<_, crate::ChannelError>((running, origins, said))
     })?;
-    let _ = prior_turns;
     let mut active_route_tasks = Vec::with_capacity(running_tasks.len());
     for (task, origin) in running_tasks.iter().zip(task_origins) {
         match task.task_kind {
@@ -654,15 +690,13 @@ async fn emit_inline_turn_reply(
     suffix: &str,
     text: &str,
     now_ms: i64,
-) {
-    let Some(connection_id) = scope.connection_id.as_deref() else {
-        return;
-    };
+) -> Option<String> {
+    let connection_id = scope.connection_id.as_deref()?;
     let ext = trigger_external_id
         .or(turn.trigger_external_id.as_deref())
         .unwrap_or("");
     let idempotency_key = format!("scope_turn:{}:{suffix}", turn.id);
-    let _ = deliver_scope_notice(
+    deliver_scope_notice(
         ch,
         ws,
         connection_id,
@@ -675,7 +709,7 @@ async fn emit_inline_turn_reply(
         text,
         now_ms,
     )
-    .await;
+    .await
 }
 
 fn complete_inline_turn(
@@ -870,6 +904,10 @@ pub async fn dispatch_next_turn(
 
         let (running_scope_tasks, active_route_tasks, route_history) =
             load_routing_inputs(ch, ws, &scope, &turn)?;
+        let isolate_workspace_catalog = scope
+            .tool_scope
+            .as_ref()
+            .is_none_or(|ts| ts.external_or_unknown || ts.tier == CommandToolTier::SpaceOnly);
         let route_res = core
             .route_scope_turn(ScopeRouteRequest {
                 ws: ws.to_string(),
@@ -877,6 +915,7 @@ pub async fn dispatch_next_turn(
                 history: route_history,
                 active_tasks: active_route_tasks,
                 refs,
+                isolate_workspace_catalog,
             })
             .await;
 
@@ -984,17 +1023,22 @@ pub async fn dispatch_next_turn(
                             title,
                         }) => {
                             let display = title.trim();
-                            let msg = if display.is_empty() {
+                            let msg = if isolate_workspace_catalog || display.is_empty() {
                                 format!("已启动后台任务 `{}`。", task.ref_code)
                             } else {
                                 format!("已启动后台任务 `{}`：{display}", task.ref_code)
                             };
                             (msg, Some(item_id))
                         }
-                        Ok(ScopeTaskCreated::Proposed { item_id, title }) => (
-                            format!("已创建待审批任务提议：{}", title.trim()),
-                            Some(item_id),
-                        ),
+                        Ok(ScopeTaskCreated::Proposed { item_id, title }) => {
+                            let display = title.trim();
+                            let msg = if isolate_workspace_catalog || display.is_empty() {
+                                "已创建待审批任务提议，请在确认后启动。".to_string()
+                            } else {
+                                format!("已创建待审批任务提议：{display}")
+                            };
+                            (msg, Some(item_id))
+                        }
                         Err(err) => (super::tasks::format_spawn_error_zh(&err), None),
                     },
                 };
@@ -1052,7 +1096,8 @@ pub async fn dispatch_next_turn(
                         let msg = match found {
                             Some(task)
                                 if task.task_kind == ScopeTaskKind::Research
-                                    && task.status == ScopeTaskStatus::Running =>
+                                    && task.status == ScopeTaskStatus::Running
+                                    && task.result_delivered_at.is_none() =>
                             {
                                 match task.session_id.as_deref() {
                                     Some(sid) => match core
@@ -1075,6 +1120,12 @@ pub async fn dispatch_next_turn(
                                         "后台调研 `{ref_code}` 当前无活跃会话，无法继续补充。"
                                     ),
                                 }
+                            }
+                            Some(task)
+                                if task.task_kind == ScopeTaskKind::Research
+                                    && task.result_delivered_at.is_some() =>
+                            {
+                                format!("后台调研 `{ref_code}` 已交付结果，无法继续补充。")
                             }
                             _ => format!("后台调研 `{ref_code}` 已不在运行中，无法继续补充。"),
                         };
@@ -1103,13 +1154,64 @@ pub async fn dispatch_next_turn(
                 continue;
             }
             ScopeRouteKind::Ask => {
+                let candidate = route_outcome.reply.trim();
                 let reply_text =
                     if route_outcome.needs_task_clarify && running_scope_tasks.len() >= 2 {
                         format_task_clarification_line(&running_scope_tasks)
-                    } else if !route_outcome.reply.trim().is_empty() {
-                        route_outcome.reply.trim().to_string()
+                    } else if candidate.is_empty() {
+                        DEFAULT_ASK_CLARIFY_ZH.to_string()
+                    } else if let Some(connection_id) = scope.connection_id.as_deref() {
+                        let audience_said =
+                            load_scope_surface_target(ch, ws, &scope, &turn.trigger_message_id)?
+                                .and_then(|(_, _, said)| said);
+                        match disclosure::check_cumulative_disclosure(
+                            ch,
+                            ws,
+                            connection_id,
+                            &scope.container_id,
+                            scope_hash,
+                            turn.generation,
+                            candidate,
+                            audience_said,
+                            now_ms,
+                        )
+                        .await
+                        {
+                            DisclosureDecision::Allow => {
+                                if !verify_turn_still_dispatchable(
+                                    rt,
+                                    ch,
+                                    ws,
+                                    scope_hash,
+                                    &turn.id,
+                                    turn.generation,
+                                )? {
+                                    cancel_claimed_turn(rt, ch, ws, scope_hash, &turn, now_ms)?;
+                                    return Ok(first_terminal.unwrap_or(
+                                        DispatchStep::StaleGenerationAborted { turn_id: turn.id },
+                                    ));
+                                }
+                                candidate.to_string()
+                            }
+                            DisclosureDecision::Draft { reason } => {
+                                tracing::info!(
+                                    ws,
+                                    scope_hash,
+                                    turn_id = %turn.id,
+                                    reason,
+                                    "substituted generic ask prompt after disclosure screen"
+                                );
+                                DEFAULT_ASK_CLARIFY_ZH.to_string()
+                            }
+                            DisclosureDecision::AbortStaleGeneration => {
+                                cancel_claimed_turn(rt, ch, ws, scope_hash, &turn, now_ms)?;
+                                return Ok(first_terminal.unwrap_or(
+                                    DispatchStep::StaleGenerationAborted { turn_id: turn.id },
+                                ));
+                            }
+                        }
                     } else {
-                        "请再补充一下你的具体需求。".to_string()
+                        DEFAULT_ASK_CLARIFY_ZH.to_string()
                     };
                 emit_inline_turn_reply(
                     ch,
@@ -1210,8 +1312,24 @@ pub async fn dispatch_next_turn(
             {
                 Ok(()) => {
                     let saw_event = dispatching_guard.finish_and_take_saw_event();
+                    let already_settled = saw_event
+                        && match ch.store().sessions().get(&sid) {
+                            Ok(Some(s)) => {
+                                matches!(s.status.as_str(), "idle" | "ended" | "failed" | "error")
+                            }
+                            Ok(None) => false,
+                            Err(err) => {
+                                tracing::warn!(
+                                    ws,
+                                    scope_hash,
+                                    session_id = %sid,
+                                    "failed to probe reused scope session status: {err}"
+                                );
+                                false
+                            }
+                        };
                     if let Some(rt_arc) = attached_runtime(ch, rt) {
-                        if let Some(incoming_notify) = research_notify {
+                        if !already_settled && let Some(incoming_notify) = research_notify {
                             super::promote::spawn_research_promote_watcher(
                                 rt_arc.clone(),
                                 ch.clone(),
@@ -1259,7 +1377,25 @@ pub async fn dispatch_next_turn(
                         "failed to send turn to active scope session: {err}"
                     );
                     fail_claimed_turn(rt, ch, ws, scope_hash, &turn, now_ms)?;
-                    return Ok(first_terminal.unwrap_or(DispatchStep::Failed { turn_id: turn.id }));
+                    record_lifecycle(scope.scope_kind, "dispatch_failed");
+                    drop(dispatching_guard);
+                    let out_message_id = emit_inline_turn_reply(
+                        ch,
+                        ws,
+                        &scope,
+                        &turn,
+                        trigger_external_id.as_deref(),
+                        thread_key.as_deref(),
+                        "dispatch_failed",
+                        DISPATCH_FAILED_NOTICE_TEXT,
+                        now_ms,
+                    )
+                    .await;
+                    first_terminal.get_or_insert(DispatchStep::Failed {
+                        turn_id: turn.id,
+                        out_message_id,
+                    });
+                    continue;
                 }
             }
         }
@@ -1311,7 +1447,25 @@ pub async fn dispatch_next_turn(
                     "failed to start scope session: {err}"
                 );
                 fail_claimed_turn(rt, ch, ws, scope_hash, &turn, now_ms)?;
-                return Ok(first_terminal.unwrap_or(DispatchStep::Failed { turn_id: turn.id }));
+                record_lifecycle(scope.scope_kind, "dispatch_failed");
+                drop(dispatching_guard);
+                let out_message_id = emit_inline_turn_reply(
+                    ch,
+                    ws,
+                    &scope,
+                    &turn,
+                    trigger_external_id.as_deref(),
+                    thread_key.as_deref(),
+                    "dispatch_failed",
+                    DISPATCH_FAILED_NOTICE_TEXT,
+                    now_ms,
+                )
+                .await;
+                first_terminal.get_or_insert(DispatchStep::Failed {
+                    turn_id: turn.id,
+                    out_message_id,
+                });
+                continue;
             }
         };
 
@@ -1509,23 +1663,7 @@ pub(crate) async fn handle_inbound_turn(
             composer_skip: None,
         });
     }
-    if let DispatchStep::Failed { turn_id } = step {
-        record_lifecycle(scope.scope_kind, "dispatch_failed");
-        let idempotency_key = format!("scope_turn:{turn_id}:dispatch_failed");
-        let out_message_id = deliver_scope_notice(
-            ch,
-            &input.ws,
-            &input.connection_id,
-            &input.space_id,
-            &scope,
-            &input.message_id,
-            &input.external_id,
-            input.thread_key.as_deref(),
-            &idempotency_key,
-            DISPATCH_FAILED_NOTICE_TEXT,
-            now_ms,
-        )
-        .await;
+    if let DispatchStep::Failed { out_message_id, .. } = step {
         return Ok(Response {
             by: By::Trigger {
                 instruction: input.instruction,
@@ -1731,6 +1869,7 @@ pub async fn complete_running_turn_with_reply(
         expected_generation,
         candidate_text,
         now_ms,
+        None,
         send_guard,
         settling_guard,
     )
@@ -1748,6 +1887,7 @@ async fn complete_running_turn_with_reply_guarded(
     expected_generation: i64,
     candidate_text: &str,
     now_ms: i64,
+    advance_cursor: Option<(&str, i64)>,
     send_guard: tokio::sync::OwnedMutexGuard<()>,
     settling_guard: SettlingGuard,
 ) -> ChannelResult<TurnCompletionOutcome> {
@@ -1874,6 +2014,12 @@ async fn complete_running_turn_with_reply_guarded(
                     "driver_unavailable",
                     now_ms,
                 )?;
+                if let Some((sid, seq)) = advance_cursor
+                    && seq > 0
+                    && matches!(res, TurnCompletionOutcome::Drafted { .. })
+                {
+                    rt.advance_session_cursor(sid, seq);
+                }
                 drop(settling_guard);
                 drop(send_guard);
                 let _ = dispatch_next_turn(rt, ch, core, ws, scope_hash, now_ms).await;
@@ -1913,6 +2059,12 @@ async fn complete_running_turn_with_reply_guarded(
                     "write_gate_blocked",
                     now_ms,
                 )?;
+                if let Some((sid, seq)) = advance_cursor
+                    && seq > 0
+                    && matches!(res, TurnCompletionOutcome::Drafted { .. })
+                {
+                    rt.advance_session_cursor(sid, seq);
+                }
                 drop(settling_guard);
                 drop(send_guard);
                 let _ = dispatch_next_turn(rt, ch, core, ws, scope_hash, now_ms).await;
@@ -2036,6 +2188,15 @@ async fn complete_running_turn_with_reply_guarded(
         }
     };
 
+    if let Some((sid, seq)) = advance_cursor
+        && seq > 0
+        && matches!(
+            outcome,
+            TurnCompletionOutcome::Delivered { .. } | TurnCompletionOutcome::Drafted { .. }
+        )
+    {
+        rt.advance_session_cursor(sid, seq);
+    }
     drop(settling_guard);
     drop(send_guard);
     if let Err(err) = dispatch_next_turn(rt, ch, core, ws, scope_hash, now_ms).await {
@@ -2265,10 +2426,13 @@ fn extract_latest_assistant_text(
     scope: &ConversationScope,
     turn: &ScopeTurn,
     session_id: &str,
-) -> ChannelResult<TranscriptExtraction> {
+) -> ChannelResult<(TranscriptExtraction, i64)> {
     extract_assistant_text_since(rt, ch, ws, scope, Some(turn), session_id)
 }
 
+/// Purely inspects transcript events newer than `rt.session_cursor(session_id)` and returns the
+/// extracted turn outcome alongside the highest observed event `seq`. Callers must advance
+/// `rt.session_cursor` only after persisting settlement so transient send/DB errors remain retryable.
 pub(crate) fn extract_assistant_text_since(
     rt: &ScopeRuntime,
     ch: &Channels,
@@ -2276,7 +2440,7 @@ pub(crate) fn extract_assistant_text_since(
     scope: &ConversationScope,
     cold_restart_turn: Option<&ScopeTurn>,
     session_id: &str,
-) -> ChannelResult<TranscriptExtraction> {
+) -> ChannelResult<(TranscriptExtraction, i64)> {
     enum Seen {
         Text(String),
         Tool(Option<String>),
@@ -2338,10 +2502,7 @@ pub(crate) fn extract_assistant_text_since(
     }
 
     if after > 0 && max_seq == after {
-        return Ok(TranscriptExtraction::AwaitingTurnEvents);
-    }
-    if max_seq > after {
-        rt.advance_session_cursor(session_id, max_seq);
+        return Ok((TranscriptExtraction::AwaitingTurnEvents, max_seq));
     }
 
     if after == 0
@@ -2355,7 +2516,7 @@ pub(crate) fn extract_assistant_text_since(
             boundary_user_text.as_deref(),
         )?
     {
-        return Ok(TranscriptExtraction::Empty);
+        return Ok((TranscriptExtraction::Empty, max_seq));
     }
 
     let mut older: HashMap<&str, usize> = HashMap::new();
@@ -2392,15 +2553,18 @@ pub(crate) fn extract_assistant_text_since(
             limit = MAX_TRANSCRIPT_SCAN_EVENTS,
             "scope transcript scan reached event limit before hitting a turn boundary; failing closed"
         );
-        return Ok(TranscriptExtraction::Empty);
+        return Ok((TranscriptExtraction::Empty, max_seq));
     }
     parts.reverse();
     let reply = parts.concat().trim().to_string();
-    Ok(if reply.is_empty() {
-        TranscriptExtraction::Empty
-    } else {
-        TranscriptExtraction::Reply(reply)
-    })
+    Ok((
+        if reply.is_empty() {
+            TranscriptExtraction::Empty
+        } else {
+            TranscriptExtraction::Reply(reply)
+        },
+        max_seq,
+    ))
 }
 
 pub(crate) async fn on_session_event(
@@ -2516,9 +2680,12 @@ pub(crate) async fn on_session_event(
             }
             if fresh_turn.final_sent {
                 // The turn already emitted (or drafted) its monotonic final response via
-                // `steve_scope_send(is_final = true)`; advance the transcript cursor without
-                // re-sending or misclassifying an empty tail transcript as failed.
-                let _ = extract_latest_assistant_text(rt, ch, ws, &scope, &fresh_turn, session_id);
+                // `steve_scope_send(is_final = true)`; capture the tail seq now and advance the
+                // transcript cursor only after persisting the terminal status transition.
+                let extracted_seq =
+                    extract_latest_assistant_text(rt, ch, ws, &scope, &fresh_turn, session_id)
+                        .ok()
+                        .map(|(_, seq)| seq);
                 let final_draft_msg_id =
                     operation_message_id(ws, &format!("scope_turn:{}:draft", fresh_turn.id));
                 let was_drafted = ch.store().read(|r| {
@@ -2553,6 +2720,11 @@ pub(crate) async fn on_session_event(
                     .unwrap_or(fresh_turn.created_at);
                 rt.clear_turn_send_state(&fresh_turn.id);
                 if changed {
+                    if let Some(seq) = extracted_seq
+                        && seq > 0
+                    {
+                        rt.advance_session_cursor(session_id, seq);
+                    }
                     record_turn_terminal(outcome_label, started, now_ms);
                 }
                 drop(settling_guard);
@@ -2561,7 +2733,7 @@ pub(crate) async fn on_session_event(
                 return Ok(());
             }
             match extract_latest_assistant_text(rt, ch, ws, &scope, &fresh_turn, session_id)? {
-                TranscriptExtraction::Reply(reply) => {
+                (TranscriptExtraction::Reply(reply), max_seq) => {
                     let _ = complete_running_turn_with_reply_guarded(
                         rt,
                         ch,
@@ -2572,17 +2744,21 @@ pub(crate) async fn on_session_event(
                         turn.generation,
                         &reply,
                         now_ms,
+                        Some((session_id, max_seq)),
                         send_guard,
                         settling_guard,
                     )
                     .await?;
                 }
-                TranscriptExtraction::AwaitingTurnEvents => {
+                (TranscriptExtraction::AwaitingTurnEvents, _) => {
                     return Ok(());
                 }
-                TranscriptExtraction::Empty => {
+                (TranscriptExtraction::Empty, max_seq) => {
                     // Terminal idle without any assistant output for this turn must not pin `Running`.
                     fail_claimed_turn(rt, ch, ws, &scope.scope_hash, &turn, now_ms)?;
+                    if max_seq > 0 {
+                        rt.advance_session_cursor(session_id, max_seq);
+                    }
                     drop(settling_guard);
                     drop(send_guard);
                     let _ = dispatch_next_turn(rt, ch, core, ws, &scope.scope_hash, now_ms).await?;

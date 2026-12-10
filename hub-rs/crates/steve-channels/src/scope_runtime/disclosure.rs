@@ -11,7 +11,8 @@ use steve_store::Store;
 use steve_store::StoreError;
 use steve_store::channel_spaces::rows as space_rows;
 use steve_store::conversation_scopes::{
-    self, RecordKnowledgeOutcome, ScopeState, ScopeTaskStatus, StoredScopeKnowledge,
+    self, LiveScopeSessionState, RecordKnowledgeOutcome, ScopeSessionRole, ScopeState,
+    ScopeTaskStatus, StoredScopeKnowledge,
 };
 use steve_types::ScopeKnowledgeRecord;
 
@@ -31,17 +32,19 @@ pub enum ForegroundKnowledgeDecision {
     AbortStaleGeneration,
 }
 
-/// Outcome of persisting one task-scoped [`KnowledgeUse`] record for a promoted background
-/// `research` scope task (#1276).
+/// Outcome of atomically re-validating a scope session's live role and persisting one
+/// [`KnowledgeUse`] record inside a single write transaction (#1276).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskKnowledgeDecision {
-    /// Entry inserted or deduplicated within the task's knowledge budget.
+pub enum LiveScopeKnowledgeDecision {
+    /// Entry inserted or deduplicated within the active foreground or promoted research task cap.
     Continue,
-    /// Task knowledge cap reached; subsequent task disclosure checks fail closed to draft.
+    /// Knowledge cap reached; subsequent non-private disclosure checks fail closed to draft.
     Truncated,
-    /// The promoted task no longer exists or is no longer `running`; withhold the read output
-    /// without touching or aborting the active foreground scope generation.
-    TaskNotRunning,
+    /// The scope's foreground generation advanced concurrently before the read completed.
+    StaleForegroundGeneration,
+    /// The session is no longer an active foreground or running promoted research binding;
+    /// withhold the tool output without aborting the live foreground scope generation.
+    Withheld { reason: &'static str },
 }
 
 /// Decision returned by [`check_cumulative_disclosure`] prior to emitting a final scope reply.
@@ -88,41 +91,166 @@ pub fn record_foreground_knowledge_entry(
     }
 }
 
-/// Persists `knowledge` onto a currently `running` promoted background task in `ws`, never writing
-/// to the foreground generation knowledge pool or signalling `AbortStaleGeneration`.
-pub fn record_task_knowledge_entry(
+const TX_ERR_FOREGROUND_STALE: &str = "scope_foreground_stale";
+const TX_ERR_TASK_NOT_RUNNING: &str = "scope_task_not_running";
+const TX_ERR_ROLE_SHIFTED: &str = "scope_session_role_shifted";
+const TX_ERR_SESSION_INACTIVE: &str = "scope_session_inactive";
+const LIVE_KNOWLEDGE_ROLE_RETRY_LIMIT: usize = 2;
+
+/// Re-validates `session_id`'s live scope role and persists `knowledge` into the matching pool
+/// (foreground generation pool or promoted background `research` task pool) inside a single write
+/// transaction. Rolls back and retries once if a concurrent promotion moves the session from
+/// foreground to promoted research before the scope lock is acquired under `READ COMMITTED`.
+pub fn record_live_scope_knowledge_entry(
     store: &Store,
     ws: &str,
-    task_id: &str,
+    session_id: &str,
     knowledge: &KnowledgeUse,
     now_ms: i64,
-) -> ChannelResult<TaskKnowledgeDecision> {
-    let record = ScopeKnowledgeRecord::from(knowledge);
-    let outcome = store.write(|w| {
-        let recorded = conversation_scopes::record_task_knowledge(w, ws, task_id, &record, now_ms)?;
-        // Re-check task status while holding the L2 scope and L3 task locks acquired above so a
-        // concurrent stop/cancellation rolls back the insert and withholds the tool output.
-        let still_running = conversation_scopes::get_task(w, ws, task_id)?
-            .is_some_and(|task| task.status == ScopeTaskStatus::Running);
-        if !still_running {
-            return Err(StoreError::Conflict("scope_task_not_running".into()));
-        }
-        Ok::<_, StoreError>(recorded)
-    });
-    match outcome {
-        Ok(RecordKnowledgeOutcome::Inserted { .. } | RecordKnowledgeOutcome::Duplicate { .. }) => {
-            Ok(TaskKnowledgeDecision::Continue)
-        }
-        Ok(RecordKnowledgeOutcome::Truncated) => {
-            record_disclosure_verdict("task_record", "knowledge_truncated");
-            Ok(TaskKnowledgeDecision::Truncated)
-        }
-        Err(StoreError::NotFound(_) | StoreError::Conflict(_)) => {
-            record_disclosure_verdict("task_record", "task_not_running");
-            Ok(TaskKnowledgeDecision::TaskNotRunning)
-        }
-        Err(err) => Err(err.into()),
+) -> ChannelResult<LiveScopeKnowledgeDecision> {
+    enum TxOutcome {
+        ForegroundContinue,
+        ForegroundTruncated,
+        TaskContinue,
+        TaskTruncated,
+        StaleForeground,
+        Withheld(&'static str),
     }
+
+    let record = ScopeKnowledgeRecord::from(knowledge);
+    for _ in 0..LIVE_KNOWLEDGE_ROLE_RETRY_LIMIT {
+        let outcome = store.write(|w| {
+            match conversation_scopes::validate_live_scope_session_in(w, ws, session_id)? {
+                LiveScopeSessionState::Active {
+                    binding,
+                    role: ScopeSessionRole::Foreground,
+                    ..
+                } => {
+                    let recorded = conversation_scopes::record_foreground_knowledge(
+                        w,
+                        ws,
+                        &binding.scope_hash,
+                        binding.generation,
+                        &record,
+                        now_ms,
+                    )
+                    .map_err(|err| match err {
+                        StoreError::Conflict(_) => {
+                            StoreError::Conflict(TX_ERR_FOREGROUND_STALE.into())
+                        }
+                        other => other,
+                    })?;
+                    // Re-verify while holding the L2 scope row lock acquired above so a promotion
+                    // committing concurrently in the same generation rolls back and retries onto the
+                    // promoted task pool instead of polluting foreground knowledge.
+                    match conversation_scopes::validate_live_scope_session_in(w, ws, session_id)? {
+                        LiveScopeSessionState::Active {
+                            binding: post,
+                            role: ScopeSessionRole::Foreground,
+                            ..
+                        } if post.scope_hash == binding.scope_hash
+                            && post.generation == binding.generation =>
+                        {
+                            Ok(match recorded {
+                                RecordKnowledgeOutcome::Inserted { .. }
+                                | RecordKnowledgeOutcome::Duplicate { .. } => {
+                                    TxOutcome::ForegroundContinue
+                                }
+                                RecordKnowledgeOutcome::Truncated => TxOutcome::ForegroundTruncated,
+                            })
+                        }
+                        LiveScopeSessionState::Active {
+                            role: ScopeSessionRole::PromotedResearch { .. },
+                            ..
+                        } => Err(StoreError::Conflict(TX_ERR_ROLE_SHIFTED.into())),
+                        LiveScopeSessionState::Denied {
+                            reason: "scope_generation_stale",
+                        } => Err(StoreError::Conflict(TX_ERR_FOREGROUND_STALE.into())),
+                        LiveScopeSessionState::Active { .. }
+                        | LiveScopeSessionState::Denied { .. }
+                        | LiveScopeSessionState::NotScope => {
+                            Err(StoreError::Conflict(TX_ERR_SESSION_INACTIVE.into()))
+                        }
+                    }
+                }
+                LiveScopeSessionState::Active {
+                    role: ScopeSessionRole::PromotedResearch { task_id, .. },
+                    ..
+                } => {
+                    let recorded = conversation_scopes::record_task_knowledge(
+                        w, ws, &task_id, &record, now_ms,
+                    )
+                    .map_err(|err| match err {
+                        StoreError::NotFound(_) | StoreError::Conflict(_) => {
+                            StoreError::Conflict(TX_ERR_TASK_NOT_RUNNING.into())
+                        }
+                        other => other,
+                    })?;
+                    // Re-check task status while holding the L2 scope and L3 task locks acquired
+                    // above so a concurrent stop/cancellation rolls back the insert and withholds
+                    // the tool output.
+                    let still_running = conversation_scopes::get_task(w, ws, &task_id)?
+                        .is_some_and(|task| task.status == ScopeTaskStatus::Running);
+                    if !still_running {
+                        return Err(StoreError::Conflict(TX_ERR_TASK_NOT_RUNNING.into()));
+                    }
+                    Ok(match recorded {
+                        RecordKnowledgeOutcome::Inserted { .. }
+                        | RecordKnowledgeOutcome::Duplicate { .. } => TxOutcome::TaskContinue,
+                        RecordKnowledgeOutcome::Truncated => TxOutcome::TaskTruncated,
+                    })
+                }
+                LiveScopeSessionState::Denied {
+                    reason: "scope_generation_stale",
+                } => Ok(TxOutcome::StaleForeground),
+                LiveScopeSessionState::Denied { reason } => Ok(TxOutcome::Withheld(reason)),
+                LiveScopeSessionState::NotScope => Ok(TxOutcome::Withheld("not_scope")),
+            }
+        });
+        match outcome {
+            Ok(TxOutcome::ForegroundContinue | TxOutcome::TaskContinue) => {
+                return Ok(LiveScopeKnowledgeDecision::Continue);
+            }
+            Ok(TxOutcome::ForegroundTruncated) => {
+                record_disclosure_verdict("foreground_record", "knowledge_truncated");
+                return Ok(LiveScopeKnowledgeDecision::Truncated);
+            }
+            Ok(TxOutcome::TaskTruncated) => {
+                record_disclosure_verdict("task_record", "knowledge_truncated");
+                return Ok(LiveScopeKnowledgeDecision::Truncated);
+            }
+            Ok(TxOutcome::StaleForeground) => {
+                record_disclosure_verdict("foreground_record", "stale_generation");
+                return Ok(LiveScopeKnowledgeDecision::StaleForegroundGeneration);
+            }
+            Ok(TxOutcome::Withheld(reason)) => {
+                record_disclosure_verdict("task_record", reason);
+                return Ok(LiveScopeKnowledgeDecision::Withheld { reason });
+            }
+            Err(StoreError::Conflict(ref msg)) if msg == TX_ERR_ROLE_SHIFTED => continue,
+            Err(StoreError::Conflict(ref msg)) if msg == TX_ERR_FOREGROUND_STALE => {
+                record_disclosure_verdict("foreground_record", "stale_generation");
+                return Ok(LiveScopeKnowledgeDecision::StaleForegroundGeneration);
+            }
+            Err(StoreError::Conflict(ref msg)) if msg == TX_ERR_TASK_NOT_RUNNING => {
+                record_disclosure_verdict("task_record", "task_not_running");
+                return Ok(LiveScopeKnowledgeDecision::Withheld {
+                    reason: "scope_task_not_running",
+                });
+            }
+            Err(StoreError::Conflict(ref msg)) if msg == TX_ERR_SESSION_INACTIVE => {
+                record_disclosure_verdict("foreground_record", "session_inactive");
+                return Ok(LiveScopeKnowledgeDecision::Withheld {
+                    reason: "session_inactive",
+                });
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    record_disclosure_verdict("task_record", "role_transition_contended");
+    Ok(LiveScopeKnowledgeDecision::Withheld {
+        reason: "role_transition_contended",
+    })
 }
 
 struct PreparedCheckSnapshot {

@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use steve_store::conversation_scopes::{
-    self, ConversationScope, RecordTurnSendOutcome, ScopeState, ScopeTaskKind, ScopeTaskStatus,
-    ScopeTurn, TurnStatus,
+    self, ConversationScope, LiveScopeSessionState, RecordTurnSendOutcome, ScopeSessionRole,
+    ScopeState, ScopeTaskKind, ScopeTaskStatus, TurnStatus,
 };
 use steve_types::{
     DEFAULT_MAX_APPENDS_PER_TASK, DEFAULT_MAX_MILESTONES_PER_TURN, MAX_MESSAGES_PER_TURN,
@@ -167,31 +167,145 @@ impl Drop for InFlightDisclosureGuard {
     }
 }
 
-fn load_open_running_turn(
+enum InitialSendTarget {
+    ForegroundTurn(String),
+    Promoted {
+        task_id: String,
+        task_generation: i64,
+    },
+    StaleGeneration,
+    NotRunning,
+}
+
+enum ForegroundSessionCheck {
+    ForegroundMatch,
+    Promoted {
+        task_id: String,
+        task_generation: i64,
+    },
+    StaleGeneration,
+    NotRunning,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_foreground_session_in(
+    rt: &ScopeRuntime,
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    scope_hash: &str,
+    expected_generation: i64,
+    turn_id: &str,
+    scope: &ConversationScope,
+    session_id: &str,
+) -> steve_store::Result<ForegroundSessionCheck> {
+    match conversation_scopes::validate_live_scope_session_in(r, ws, session_id)? {
+        LiveScopeSessionState::Active {
+            binding,
+            role:
+                ScopeSessionRole::PromotedResearch {
+                    task_id,
+                    task_generation,
+                },
+            ..
+        } if binding.scope_hash == scope_hash => Ok(ForegroundSessionCheck::Promoted {
+            task_id,
+            task_generation,
+        }),
+        LiveScopeSessionState::Active {
+            binding,
+            role: ScopeSessionRole::Foreground,
+            ..
+        } if binding.scope_hash == scope_hash => {
+            if binding.generation != expected_generation
+                || scope.effective_state() != ScopeState::Open
+                || scope.generation != expected_generation
+            {
+                return Ok(ForegroundSessionCheck::StaleGeneration);
+            }
+            let owns_foreground = scope.active_session_id.as_deref() == Some(session_id)
+                || (scope.active_session_id.is_none()
+                    && rt.is_turn_dispatching(ws, scope_hash, turn_id));
+            if owns_foreground {
+                Ok(ForegroundSessionCheck::ForegroundMatch)
+            } else {
+                Ok(ForegroundSessionCheck::NotRunning)
+            }
+        }
+        LiveScopeSessionState::Denied {
+            reason: "scope_generation_stale",
+        } => Ok(ForegroundSessionCheck::StaleGeneration),
+        LiveScopeSessionState::Active { .. }
+        | LiveScopeSessionState::Denied { .. }
+        | LiveScopeSessionState::NotScope => Ok(ForegroundSessionCheck::NotRunning),
+    }
+}
+
+fn load_initial_scope_send_target(
+    rt: &ScopeRuntime,
     ch: &Channels,
     ws: &str,
     scope_hash: &str,
     expected_generation: i64,
-) -> Result<Option<(ConversationScope, ScopeTurn)>, String> {
+    session_id: &str,
+) -> Result<InitialSendTarget, String> {
     ch.store()
-        .read(|r| -> steve_store::Result<_> {
-            let Some(scope) = conversation_scopes::get(r, ws, scope_hash)? else {
-                return Ok(None);
-            };
-            if scope.effective_state() != ScopeState::Open
-                || scope.generation != expected_generation
-            {
-                return Ok(None);
+        .read(|r| -> steve_store::Result<InitialSendTarget> {
+            match conversation_scopes::validate_live_scope_session_in(r, ws, session_id)? {
+                LiveScopeSessionState::Active {
+                    binding,
+                    role:
+                        ScopeSessionRole::PromotedResearch {
+                            task_id,
+                            task_generation,
+                        },
+                    ..
+                } if binding.scope_hash == scope_hash => Ok(InitialSendTarget::Promoted {
+                    task_id,
+                    task_generation,
+                }),
+                LiveScopeSessionState::Active {
+                    binding,
+                    role: ScopeSessionRole::Foreground,
+                    ..
+                } if binding.scope_hash == scope_hash => {
+                    if binding.generation != expected_generation {
+                        return Ok(InitialSendTarget::StaleGeneration);
+                    }
+                    let Some(scope) = conversation_scopes::get(r, ws, scope_hash)? else {
+                        return Ok(InitialSendTarget::NotRunning);
+                    };
+                    if scope.effective_state() != ScopeState::Open
+                        || scope.generation != expected_generation
+                    {
+                        return Ok(InitialSendTarget::StaleGeneration);
+                    }
+                    let running = conversation_scopes::list_turns_by_scope_status(
+                        r,
+                        ws,
+                        scope_hash,
+                        TurnStatus::Running,
+                        Some(expected_generation),
+                        1,
+                    )?;
+                    let Some(turn) = running.into_iter().next() else {
+                        return Ok(InitialSendTarget::NotRunning);
+                    };
+                    let owns_foreground = scope.active_session_id.as_deref() == Some(session_id)
+                        || (scope.active_session_id.is_none()
+                            && rt.is_turn_dispatching(ws, scope_hash, &turn.id));
+                    if owns_foreground {
+                        Ok(InitialSendTarget::ForegroundTurn(turn.id))
+                    } else {
+                        Ok(InitialSendTarget::NotRunning)
+                    }
+                }
+                LiveScopeSessionState::Denied {
+                    reason: "scope_generation_stale",
+                } => Ok(InitialSendTarget::StaleGeneration),
+                LiveScopeSessionState::Active { .. }
+                | LiveScopeSessionState::Denied { .. }
+                | LiveScopeSessionState::NotScope => Ok(InitialSendTarget::NotRunning),
             }
-            let running = conversation_scopes::list_turns_by_scope_status(
-                r,
-                ws,
-                scope_hash,
-                TurnStatus::Running,
-                Some(expected_generation),
-                1,
-            )?;
-            Ok(running.into_iter().next().map(|turn| (scope, turn)))
         })
         .map_err(|e| format!("Failed to read scope turn state: {e}"))
 }
@@ -286,6 +400,7 @@ impl ScopeRuntime {
         ws: &str,
         scope_hash: &str,
         expected_generation: i64,
+        session_id: &str,
         req: ScopeSendRequest,
         now_ms: i64,
     ) -> Result<ScopeSendOutcome, String> {
@@ -293,12 +408,35 @@ impl ScopeRuntime {
         if text.is_empty() {
             return Err("`text` must not be empty or whitespace.".to_string());
         }
-        let Some((_initial_scope, initial_turn)) =
-            load_open_running_turn(ch, ws, scope_hash, expected_generation)?
-        else {
-            return Ok(ScopeSendOutcome::NotRunning);
+        let turn_id = match load_initial_scope_send_target(
+            self,
+            ch,
+            ws,
+            scope_hash,
+            expected_generation,
+            session_id,
+        )? {
+            InitialSendTarget::ForegroundTurn(turn_id) => turn_id,
+            InitialSendTarget::Promoted {
+                task_id,
+                task_generation,
+            } => {
+                return self
+                    .scope_send_for_promoted_task(
+                        ch,
+                        ws,
+                        scope_hash,
+                        &task_id,
+                        task_generation,
+                        session_id,
+                        req,
+                        now_ms,
+                    )
+                    .await;
+            }
+            InitialSendTarget::StaleGeneration => return Ok(ScopeSendOutcome::StaleGeneration),
+            InitialSendTarget::NotRunning => return Ok(ScopeSendOutcome::NotRunning),
         };
-        let turn_id = initial_turn.id;
 
         // Immediately coalesce non-final milestones while another disclosure check is in flight
         // for this turn instead of queueing behind a potentially slow check.
@@ -310,9 +448,9 @@ impl ScopeRuntime {
         }
 
         let turn_lock = self.send_lock(&turn_id);
-        let _send_guard = turn_lock.lock().await;
+        let send_guard = turn_lock.lock().await;
 
-        let _settling_guard = if req.is_final {
+        let settling_guard = if req.is_final {
             match self.try_begin_settling(&turn_id) {
                 Some(guard) => Some(guard),
                 None => return Ok(ScopeSendOutcome::AlreadyFinal),
@@ -321,18 +459,56 @@ impl ScopeRuntime {
             None
         };
 
-        let (scope, turn) = match ch
+        let (scope, turn, role_check) = ch
             .store()
             .read(|r| -> steve_store::Result<_> {
-                Ok((
-                    conversation_scopes::get(r, ws, scope_hash)?,
-                    conversation_scopes::get_turn(r, ws, &turn_id)?,
-                ))
+                let scope = conversation_scopes::get(r, ws, scope_hash)?;
+                let turn = conversation_scopes::get_turn(r, ws, &turn_id)?;
+                let check = match scope.as_ref() {
+                    Some(scope) => verify_foreground_session_in(
+                        self,
+                        r,
+                        ws,
+                        scope_hash,
+                        expected_generation,
+                        &turn_id,
+                        scope,
+                        session_id,
+                    )?,
+                    None => ForegroundSessionCheck::NotRunning,
+                };
+                Ok((scope, turn, check))
             })
-            .map_err(|e| format!("Failed to reload scope turn state: {e}"))?
-        {
-            (Some(scope), Some(turn)) => (scope, turn),
-            _ => return Ok(ScopeSendOutcome::NotRunning),
+            .map_err(|e| format!("Failed to reload scope turn state: {e}"))?;
+        match role_check {
+            ForegroundSessionCheck::ForegroundMatch => {}
+            ForegroundSessionCheck::Promoted {
+                task_id,
+                task_generation,
+            } => {
+                // Release turn guards strictly in reverse order before acquiring the task lock.
+                drop(settling_guard);
+                drop(send_guard);
+                return self
+                    .scope_send_for_promoted_task(
+                        ch,
+                        ws,
+                        scope_hash,
+                        &task_id,
+                        task_generation,
+                        session_id,
+                        req,
+                        now_ms,
+                    )
+                    .await;
+            }
+            ForegroundSessionCheck::StaleGeneration => {
+                return Ok(ScopeSendOutcome::StaleGeneration);
+            }
+            ForegroundSessionCheck::NotRunning => return Ok(ScopeSendOutcome::NotRunning),
+        }
+        let (Some(scope), Some(turn)) = (scope, turn) else {
+            return Ok(ScopeSendOutcome::NotRunning);
         };
         if scope.effective_state() != ScopeState::Open
             || scope.generation != expected_generation
@@ -472,6 +648,51 @@ impl ScopeRuntime {
             DisclosureDecision::Allow => {}
         }
 
+        let pre_send_role = ch
+            .store()
+            .read(|r| -> steve_store::Result<ForegroundSessionCheck> {
+                let Some(live_scope) = conversation_scopes::get(r, ws, scope_hash)? else {
+                    return Ok(ForegroundSessionCheck::NotRunning);
+                };
+                verify_foreground_session_in(
+                    self,
+                    r,
+                    ws,
+                    scope_hash,
+                    expected_generation,
+                    &turn_id,
+                    &live_scope,
+                    session_id,
+                )
+            })
+            .map_err(|e| format!("Failed to verify scope session role: {e}"))?;
+        match pre_send_role {
+            ForegroundSessionCheck::ForegroundMatch => {}
+            ForegroundSessionCheck::Promoted {
+                task_id,
+                task_generation,
+            } => {
+                // Release turn guards strictly in reverse order before acquiring the task lock.
+                drop(settling_guard);
+                drop(send_guard);
+                return self
+                    .scope_send_for_promoted_task(
+                        ch,
+                        ws,
+                        scope_hash,
+                        &task_id,
+                        task_generation,
+                        session_id,
+                        req,
+                        now_ms,
+                    )
+                    .await;
+            }
+            ForegroundSessionCheck::StaleGeneration => {
+                return Ok(ScopeSendOutcome::StaleGeneration);
+            }
+            ForegroundSessionCheck::NotRunning => return Ok(ScopeSendOutcome::NotRunning),
+        }
         let still_ok =
             verify_turn_still_dispatchable(self, ch, ws, scope_hash, &turn_id, expected_generation)
                 .map_err(|e| format!("Failed to verify scope turn state: {e}"))?;
@@ -641,6 +862,8 @@ impl ScopeRuntime {
         ws: &str,
         scope_hash: &str,
         task_id: &str,
+        expected_task_generation: i64,
+        session_id: &str,
         req: ScopeSendRequest,
         now_ms: i64,
     ) -> Result<ScopeSendOutcome, String> {
@@ -678,10 +901,16 @@ impl ScopeRuntime {
             (Some(scope), Some(task)) => (scope, task),
             _ => return Ok(ScopeSendOutcome::NotRunning),
         };
-        if task.scope_hash != scope_hash || task.task_kind != ScopeTaskKind::Research {
+        if task.scope_hash != scope_hash
+            || task.task_kind != ScopeTaskKind::Research
+            || task.session_id.as_deref() != Some(session_id)
+        {
             return Ok(ScopeSendOutcome::NotRunning);
         }
-        if scope.effective_state() != ScopeState::Open || scope.generation < task.generation {
+        if task.generation != expected_task_generation
+            || scope.effective_state() != ScopeState::Open
+            || scope.generation < task.generation
+        {
             return Ok(ScopeSendOutcome::StaleGeneration);
         }
         if task.result_delivered_at.is_some() {
@@ -819,8 +1048,10 @@ impl ScopeRuntime {
             (Some(s), Some(t))
                 if s.effective_state() == ScopeState::Open
                     && s.generation >= t.generation
+                    && t.generation == expected_task_generation
                     && t.scope_hash == scope_hash
-                    && t.task_kind == ScopeTaskKind::Research =>
+                    && t.task_kind == ScopeTaskKind::Research
+                    && t.session_id.as_deref() == Some(session_id) =>
             {
                 if t.result_delivered_at.is_some() {
                     return Ok(ScopeSendOutcome::AlreadyFinal);
@@ -901,6 +1132,25 @@ impl ScopeRuntime {
             });
         }
         self.record_limiter_sent(&task_key, req.kind, is_milestone, content_hash, now_ms);
+        if req.is_final
+            && let Err(err) = super::promote::queue_promoted_task_summary_if_same_gen(
+                self,
+                ch,
+                ws,
+                &task,
+                "completed",
+                text,
+            )
+        {
+            tracing::warn!(
+                ws,
+                scope_hash,
+                task_id,
+                "failed to queue pending summary after promoted task final send: {err}"
+            );
+        }
+        drop(_settling_guard);
+        drop(_send_guard);
         Ok(ScopeSendOutcome::Sent {
             message_id,
             chunks,

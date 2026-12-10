@@ -11,8 +11,8 @@ use steve_store::StoreError;
 use steve_store::channel_message_repo::ingress;
 use steve_store::channel_task_bindings::{self, BindTaskChannel, TaskReportingMode, TaskStage};
 use steve_store::conversation_scopes::{
-    self, ConversationScope, RecordMutationOutcome, ScopeState, ScopeTask, ScopeTaskKind,
-    ScopeTaskOrigin, ScopeTaskStatus, TurnStatus,
+    self, ConversationScope, LiveScopeSessionState, RecordMutationOutcome, ScopeSessionRole,
+    ScopeState, ScopeTask, ScopeTaskKind, ScopeTaskOrigin, ScopeTaskStatus, TurnStatus,
 };
 use steve_types::{
     DEFAULT_MAX_BACKGROUND_TASKS_PER_SCOPE, MAX_TASK_PROMPT_CHARS, ReactionIntent, ScopeKind,
@@ -76,6 +76,29 @@ pub enum ScopeSpawnTaskOutcome {
         title: String,
     },
 }
+
+/// Typed failure returned by [`ScopeRuntime::scope_spawn_task`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeSpawnCallError {
+    /// The caller's session was promoted to a background `research` task concurrently and may not
+    /// spawn child background items.
+    PromotedResearchForbidden,
+    /// Human-readable rejection or persistence error message.
+    Message(String),
+}
+
+impl std::fmt::Display for ScopeSpawnCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PromotedResearchForbidden => {
+                f.write_str("Promoted background research sessions may not spawn background tasks.")
+            }
+            Self::Message(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ScopeSpawnCallError {}
 
 /// Failure category returned by [`send_chunked_scope_message`].
 #[derive(Debug)]
@@ -722,6 +745,8 @@ pub(crate) async fn handle_task_command(
                                     item_id,
                                     "failed to drop item for /task stop: {err}"
                                 );
+                                drop(settling_guard);
+                                drop(send_guard);
                                 label = LABEL_SCOPE_TASK_FAILED;
                                 let out_message_id = deliver_control_confirmation(
                                     ch,
@@ -775,6 +800,9 @@ pub(crate) async fn handle_task_command(
                     }
                     drop(settling_guard);
                     drop(send_guard);
+                    if stopped {
+                        rt.notify_incoming(&cmd.ws, &scope.scope_hash);
+                    }
                     if stopped && let Some(sid) = stop_research_sid.as_deref() {
                         rt.clear_session_cursor(sid);
                         if let Err(err) = core.end_scope_session(&cmd.ws, sid).await {
@@ -910,7 +938,7 @@ pub(crate) async fn handle_item_event(
         return Ok(());
     }
     let guard_key = task_settling_key(&initial.id);
-    let Some(_settling_guard) = rt.try_begin_settling(&guard_key) else {
+    let Some(settling_guard) = rt.try_begin_settling(&guard_key) else {
         return Ok(());
     };
 
@@ -941,8 +969,8 @@ pub(crate) async fn handle_item_event(
 
     if stage == TaskStage::Cancelled {
         // Silent deactivation: zero outbound message, zero `item.closed_reason`, zero reaction.
-        ch.store().write(|w| {
-            let _ = conversation_scopes::transition_task_status(
+        let cancelled = ch.store().write(|w| {
+            let changed = conversation_scopes::transition_task_status(
                 w,
                 ws,
                 &task.id,
@@ -952,8 +980,12 @@ pub(crate) async fn handle_item_event(
                 now_ms,
             )?;
             let _ = channel_task_bindings::deactivate(w, ws, item_id, now_ms)?;
-            Ok::<_, StoreError>(())
+            Ok::<_, StoreError>(changed)
         })?;
+        drop(settling_guard);
+        if cancelled {
+            rt.notify_incoming(ws, &task.scope_hash);
+        }
         return Ok(());
     }
 
@@ -1029,7 +1061,7 @@ pub(crate) async fn handle_item_event(
                 &candidate_text,
                 now_ms,
             )?;
-            let _ = close_task_and_binding(
+            let won_cas = close_task_and_binding(
                 ch,
                 ws,
                 &task.id,
@@ -1040,6 +1072,10 @@ pub(crate) async fn handle_item_event(
                 diag_seq,
                 now_ms,
             )?;
+            drop(settling_guard);
+            if won_cas {
+                rt.notify_incoming(ws, &task.scope_hash);
+            }
             return Ok(());
         }
         DisclosureDecision::Allow => {}
@@ -1085,7 +1121,7 @@ pub(crate) async fn handle_item_event(
                 &candidate_text,
                 now_ms,
             )?;
-            let _ = close_task_and_binding(
+            let won_cas = close_task_and_binding(
                 ch,
                 ws,
                 &task.id,
@@ -1096,6 +1132,10 @@ pub(crate) async fn handle_item_event(
                 diag_seq,
                 now_ms,
             )?;
+            drop(settling_guard);
+            if won_cas {
+                rt.notify_incoming(ws, &task.scope_hash);
+            }
             return Ok(());
         }
         Err(ChunkSendError::SendFailed(err)) => {
@@ -1163,6 +1203,8 @@ pub(crate) async fn handle_item_event(
         );
         rt.push_pending_task_summary(ws, &task.scope_hash, task.generation, entry);
     }
+    drop(settling_guard);
+    rt.notify_incoming(ws, &task.scope_hash);
     Ok(())
 }
 
@@ -1177,21 +1219,42 @@ impl ScopeRuntime {
         ws: &str,
         scope_hash: &str,
         expected_generation: i64,
+        session_id: &str,
         propose: bool,
         req: ScopeSpawnTaskRequest,
         now_ms: i64,
-    ) -> Result<ScopeSpawnTaskOutcome, String> {
+    ) -> Result<ScopeSpawnTaskOutcome, ScopeSpawnCallError> {
         type LoadedSpawnContext = (ConversationScope, String, Option<String>, Option<String>);
+        enum SpawnLookup {
+            Ready(Box<LoadedSpawnContext>),
+            PromotedResearch,
+            Unavailable,
+        }
         let loaded = ch
             .store()
-            .read(|r| -> steve_store::Result<Option<LoadedSpawnContext>> {
+            .read(|r| -> steve_store::Result<SpawnLookup> {
+                match conversation_scopes::validate_live_scope_session_in(r, ws, session_id)? {
+                    LiveScopeSessionState::Active {
+                        role: ScopeSessionRole::PromotedResearch { .. },
+                        ..
+                    } => return Ok(SpawnLookup::PromotedResearch),
+                    LiveScopeSessionState::Active {
+                        binding,
+                        role: ScopeSessionRole::Foreground,
+                        ..
+                    } if binding.scope_hash == scope_hash
+                        && binding.generation == expected_generation => {}
+                    LiveScopeSessionState::Active { .. }
+                    | LiveScopeSessionState::Denied { .. }
+                    | LiveScopeSessionState::NotScope => return Ok(SpawnLookup::Unavailable),
+                }
                 let Some(scope) = conversation_scopes::get(r, ws, scope_hash)? else {
-                    return Ok(None);
+                    return Ok(SpawnLookup::Unavailable);
                 };
                 if scope.effective_state() != ScopeState::Open
                     || scope.generation != expected_generation
                 {
-                    return Ok(None);
+                    return Ok(SpawnLookup::Unavailable);
                 }
                 let running = conversation_scopes::list_turns_by_scope_status(
                     r,
@@ -1202,25 +1265,45 @@ impl ScopeRuntime {
                     1,
                 )?;
                 let Some(turn) = running.into_iter().next() else {
-                    return Ok(None);
+                    return Ok(SpawnLookup::Unavailable);
                 };
+                let owns_foreground = scope.active_session_id.as_deref() == Some(session_id)
+                    || (scope.active_session_id.is_none()
+                        && self.is_turn_dispatching(ws, scope_hash, &turn.id));
+                if !owns_foreground {
+                    return Ok(SpawnLookup::Unavailable);
+                }
                 let stored = ingress::stored(r, &turn.trigger_message_id)?;
                 let ext = turn
                     .trigger_external_id
                     .or_else(|| stored.as_ref().map(|m| m.external_id.clone()));
                 let reply_to = stored.and_then(|m| m.reply_to_message_id);
-                Ok(Some((scope, turn.trigger_message_id, ext, reply_to)))
+                Ok(SpawnLookup::Ready(Box::new((
+                    scope,
+                    turn.trigger_message_id,
+                    ext,
+                    reply_to,
+                ))))
             })
-            .map_err(|e| format!("Failed to load scope state: {e}"))?;
-        let Some((scope, trigger_message_id, trigger_external_id, reply_to_message_id)) = loaded
-        else {
-            return Err(
-                "Conversation scope is no longer open on this generation or has no running turn."
-                    .to_string(),
-            );
+            .map_err(|e| {
+                ScopeSpawnCallError::Message(format!("Failed to load scope state: {e}"))
+            })?;
+        let (scope, trigger_message_id, trigger_external_id, reply_to_message_id) = match loaded {
+            SpawnLookup::Ready(ctx) => *ctx,
+            SpawnLookup::PromotedResearch => {
+                return Err(ScopeSpawnCallError::PromotedResearchForbidden);
+            }
+            SpawnLookup::Unavailable => {
+                return Err(ScopeSpawnCallError::Message(
+                    "Conversation scope is no longer open on this generation or has no running turn."
+                        .to_string(),
+                ));
+            }
         };
         let Some(connection_id) = scope.connection_id.clone() else {
-            return Err("Conversation scope has no bound channel connection.".to_string());
+            return Err(ScopeSpawnCallError::Message(
+                "Conversation scope has no bound channel connection.".to_string(),
+            ));
         };
         let created = spawn_and_bind_scope_task(
             ch,
@@ -1241,7 +1324,7 @@ impl ScopeRuntime {
             now_ms,
         )
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| ScopeSpawnCallError::Message(err.to_string()))?;
         super::record_route("item", "explicit");
         Ok(match created {
             ScopeTaskCreated::Started {

@@ -309,6 +309,9 @@ pub struct ScopeRouteRequest {
     pub history: Vec<ScopeRouteSaid>,
     pub active_tasks: Vec<ScopeRouteTask>,
     pub refs: Vec<steve_types::ThreadRef>,
+    /// Strips workspace-wide projects, bots, and tags from router context for external/unknown or
+    /// `SpaceOnly` scopes.
+    pub isolate_workspace_catalog: bool,
 }
 
 /// Output payload returned by [`Core::route_scope_turn`].

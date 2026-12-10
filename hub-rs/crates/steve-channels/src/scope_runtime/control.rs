@@ -443,7 +443,7 @@ pub async fn handle_membership_changed(
             .await
             {
                 Ok(ResetOutcome::Reset { .. }) => {
-                    super::promote::cancel_running_research_tasks_silently(
+                    if let Err(err) = super::promote::cancel_running_research_tasks_silently(
                         rt,
                         ch,
                         core.clone(),
@@ -451,7 +451,17 @@ pub async fn handle_membership_changed(
                         &scope.scope_hash,
                         now_ms,
                     )
-                    .await?;
+                    .await
+                    {
+                        failed_count += 1;
+                        tracing::warn!(
+                            ws,
+                            space_id,
+                            scope_hash = %scope.scope_hash,
+                            "failed to cancel running promoted research tasks after membership change: {err}"
+                        );
+                        last_err = Some(err);
+                    }
                     reset_count += 1;
                 }
                 Ok(_) => {}
