@@ -322,7 +322,7 @@ try {
               text: ci.id,
               item_id: ci.id,
               created: now + rev,
-              meta: { origin: originId, card_only: true, card: { item: ci.id, state: "run" } },
+              meta: { origin: originId, reply_to: msgId, card_only: true, card: { item: ci.id, state: "run" } },
             }))
           }
         }

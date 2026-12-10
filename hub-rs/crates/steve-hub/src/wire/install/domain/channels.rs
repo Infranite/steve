@@ -4,6 +4,8 @@ install! { prepare(reg, _cx) [mut registry] => [registry] {
     // C8: the `space`, `persona` and `channel` draft targets; capi: the “新群” card
     steve_channels::drafts::register(&mut registry, Arc::new(steve_modules::SystemClock));
     steve_channels::space_decisions::register(&mut registry);
+    registry.item_source(Box::new(steve_channels::item_source::ChannelItemSourceProvider));
+    steve_channels::proposals::register(&mut registry);
 }}
 
 install! { outbound(reg, _cx) [declared, mut registry] => [declared, disclosure, late, out_link, outbox, registry] {
@@ -64,6 +66,7 @@ install! { install(reg, cx) [conns, declared, directory, flow, kstore, late, mod
         ))
         .party_hooks(ports.hooks.clone())
         .flow(flow.clone())
+        .scope_runtime(Arc::new(steve_channels::scope_runtime::ScopeRuntime::new()))
         .responder(replies)
         .other_events(Arc::new(crate::wire::signals::DirectoryEvents(directory.clone())))
         // “收到 → 完成” reactions, as the bot or (your `/bot`) as you
@@ -73,6 +76,9 @@ install! { install(reg, cx) [conns, declared, directory, flow, kstore, late, mod
         .build();
     outbox.bind_drivers(channels.drivers());
     channels.set_knowledge_store(kstore.clone());
+    channels.set_allow_external_command_cross_source_tools(
+        cx.allow_external_command_cross_source_tools,
+    );
     late.set(&channels);
     core.set_conv_host(Arc::new(crate::wire::chan::ChanConvHost(channels.downgrade())));
     {
@@ -156,6 +162,36 @@ install! { notifications(reg, cx) [channels, mut jobs, outbox] => [channels, job
                 .unwrap_or_else(&tap_work);
             async move {
                 steve_channels::proactive_outbox::run_proactive_outbox_loop(ch, events, wake).await;
+            }
+        }));
+    }
+    {
+        let Env { bus, .. } = cx.clone();
+        let tap_sessions = {
+            let bus = bus.clone();
+            move || {
+                bus.tap(|event| {
+                    matches!(
+                        event.as_domain(),
+                        Some(steve_types::DomainEvent::Work(
+                            steve_types::WorkEvent::Session { .. }
+                                | steve_types::WorkEvent::Item { .. }
+                        ))
+                    )
+                })
+            }
+        };
+        let initial_sessions = std::sync::Arc::new(std::sync::Mutex::new(Some(tap_sessions())));
+        let ch = channels.clone();
+        jobs.push(Job::supervised("scope_idle_expiry", move || {
+            let ch = ch.clone();
+            let events = initial_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_else(&tap_sessions);
+            async move {
+                steve_channels::scope_runtime::run_scope_runtime_job(ch, events).await;
             }
         }));
     }

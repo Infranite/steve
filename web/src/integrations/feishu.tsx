@@ -18,6 +18,7 @@ import { t, useT } from "@/i18n"
 import { useBusy, report } from "@/accounts/load"
 import { accountsApi, type RAdapter, type RDevice, type RFieldDef } from "@/api/accounts"
 import { vaultApi } from "@/api/vault"
+import { fetchSharedPersonas } from "@/data/personas"
 import { channelsApi, FEISHU_APP, type PermissionCheck, type Persona } from "@/api/channels"
 import { FeishuRegistrationPanel } from "./registration"
 import { officialConfirmationUrl } from "./registration-state"
@@ -94,7 +95,7 @@ export function FeishuConnectDialog({ bots, onClose, initial = "bot", side }: { 
   useEffect(() => {
     vaultApi.status().then((s) => setNoVault(!s.initialized), () => {})
     accountsApi.adapters().then((xs: RAdapter[]) => { const f = xs.find((x) => x.id === FEISHU_APP)?.fields; if (f?.length) setFields(f) }, () => {})
-    channelsApi.personas().then((ps) => { setPersonas(ps); setPersona((p) => p || ps.find((x) => x.is_default)?.id || ps[0]?.id || "") }, () => {})
+    fetchSharedPersonas(() => channelsApi.personas()).then((ps) => { setPersonas(ps); setPersona((p) => p || ps.find((x) => x.is_default)?.id || ps[0]?.id || "") }, () => {})
   }, [])
   const val = (f: RFieldDef) => vals[f.key] ?? f.default ?? ""
   const ok = fields.every((f) => !f.required || val(f).trim())
@@ -107,7 +108,7 @@ export function FeishuConnectDialog({ bots, onClose, initial = "bot", side }: { 
   }
   if (noVault) return (
     <Modal title={t("integrations:feishu.connectTitle")} desc={t("integrations:feishu.noVaultDesc")} onClose={onClose} w={440}
-      footer={<><Button variant="outline" onClick={onClose}>{t("common:action.cancel")}</Button><Button onClick={() => { onClose(); go("#/vault") }}>{t("integrations:feishu.vaultGo")}</Button></>}><span hidden /></Modal>
+      footer={<><Button variant="outline" onClick={onClose}>{t("common:action.cancel")}</Button><Button onClick={() => { onClose(); go("#/settings/vault") }}>{t("integrations:feishu.vaultGo")}</Button></>}><span hidden /></Modal>
   )
   if (done) return <Connected d={done} onClose={onClose} side={side} />
   return (

@@ -25,13 +25,14 @@ use steve_store::knowledge::{
     NewMemoryEvidence, NewObservation, ObservationEvidenceRef, ObservationRow, Observations,
     OriginClass, SourceTrustTier,
 };
-use steve_store::{Contacts, Read, References, W, sha};
+use steve_store::{Contacts, Members, Read, References, W, sha};
 
 use crate::extract::Names;
 use crate::memory_file::{
     self, MemoryWriteEvidence, MemoryWriteRequest, WriteOutcome, bigram_dice_similarity,
     bigram_hashes, block_sha256, compute_simhash, encode_bigram_fingerprint,
-    find_duplicate_active_entry, matches_fingerprint, matches_tombstone, target_rel_path,
+    find_duplicate_active_entry, matches_fingerprint, matches_tombstone,
+    target_rel_path_for_subject,
 };
 use crate::policy::{
     ConfidenceInput, DAY_MS, DEFAULT_SILENT_WRITE_LEVEL, DRAFT_DIFF_MAX_SIMILARITY,
@@ -80,6 +81,7 @@ pub enum IngestDropReason {
     InvalidShape,
     NoopNoFutureChange,
     BlockedExternal,
+    ExcludedSource,
     BlockedTombstone,
 }
 
@@ -89,6 +91,7 @@ impl IngestDropReason {
             Self::InvalidShape => "invalid_shape",
             Self::NoopNoFutureChange => "noop",
             Self::BlockedExternal => "blocked_external",
+            Self::ExcludedSource => "excluded_source",
             Self::BlockedTombstone => "blocked_tombstone",
         }
     }
@@ -196,6 +199,36 @@ pub fn ingest_in(
         return Ok(IngestOutcome::Dropped(IngestDropReason::BlockedExternal));
     }
 
+    // Gate 2b: Honor per-source profile exclusions on personal (`me`) memories so disabled IM
+    // spaces, mail accounts, or Steve chat do not feed `me.md`.
+    if item.subject_type == "me"
+        && !matches!(item.origin_kind.as_str(), "profile_ui" | "owner_file")
+    {
+        let target_user = if !item.created_by.trim().is_empty() {
+            Some(item.created_by.clone())
+        } else {
+            Members::new(tx).first(ws)?
+        };
+        if let Some(ref uid) = target_user
+            && crate::profile::is_origin_excluded_for_user(
+                tx,
+                ws,
+                uid,
+                &item.origin_kind,
+                &item.origin_id,
+                Some(&item.origin_label),
+            )?
+        {
+            metrics::counter!(
+                "steve_memory_writes_total",
+                "mode" => "ingest",
+                "result" => "excluded_source"
+            )
+            .increment(1);
+            return Ok(IngestOutcome::Dropped(IngestDropReason::ExcludedSource));
+        }
+    }
+
     // Gate 3: Permanent tombstone check (0% recurrence after owner deletes/reverts).
     if matches_tombstone(tx, ws, &item.subject_type, &item.subject_id, text)? {
         metrics::counter!("steve_memory_writes_total", "mode" => "ingest", "result" => "blocked_tombstone")
@@ -257,7 +290,14 @@ pub fn ingest_in(
         });
     }
 
-    let rel_path = target_rel_path(&item.subject_type, &item.subject_id);
+    let party_kind =
+        if item.subject_type == "party" && !memory_file::is_unresolved_subject(&item.subject_id) {
+            References(tx).party_kind(ws, &item.subject_id)?
+        } else {
+            None
+        };
+    let rel_path =
+        target_rel_path_for_subject(&item.subject_type, &item.subject_id, party_kind.as_deref());
     let doc_title = if item.subject_name.trim().is_empty() {
         if item.subject_type == "me" {
             "Personal Context".to_string()
@@ -494,23 +534,46 @@ pub fn resolve_subject(
     about: &[ObjRef],
 ) -> ApiResult<(String, String, String)> {
     let me_party = if !user.is_empty() {
-        Contacts::new(c).user_party(ws, user)?
+        match Contacts::new(c).user_party(ws, user)? {
+            Some(id) => Some(Contacts::new(c).canonical_party_id(ws, &id)?),
+            None => None,
+        }
     } else {
         None
     };
-    let Some(first) = about.first() else {
-        return Ok(("me".into(), "me".into(), "Personal Context".into()));
+    let resolved = match about.first() {
+        Some(first) if first.kind == "party" => {
+            if memory_file::is_unresolved_subject(&first.id) {
+                first.clone()
+            } else {
+                ObjRef::new(
+                    "party",
+                    &Contacts::new(c).canonical_party_id(ws, &first.id)?,
+                )
+            }
+        }
+        Some(first) => first.clone(),
+        None => return Ok(("me".into(), "me".into(), "Personal Context".into())),
     };
-    if (first.kind == "me" && first.id == "me")
-        || (first.kind == "party" && me_party.as_deref() == Some(first.id.as_str()))
+    resolve_subject_with_me(c, ws, me_party.as_deref(), &resolved)
+}
+
+fn resolve_subject_with_me(
+    c: &mut impl Read,
+    ws: &str,
+    me_party: Option<&str>,
+    resolved: &ObjRef,
+) -> ApiResult<(String, String, String)> {
+    if (resolved.kind == "me" && resolved.id == "me")
+        || (resolved.kind == "party" && me_party == Some(resolved.id.as_str()))
     {
         return Ok(("me".into(), "me".into(), "Personal Context".into()));
     }
     let name = References(c)
-        .name(first)?
+        .name_in_workspace(ws, resolved)?
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| first.id.clone());
-    Ok((first.kind.clone(), first.id.clone(), name))
+        .unwrap_or_else(|| resolved.id.clone());
+    Ok((resolved.kind.clone(), resolved.id.clone(), name))
 }
 
 // ---------------------------------------------------------------- Unified MCP Tool Entry Points
@@ -792,6 +855,16 @@ pub fn remember_contact_tool(
     Ok(format_tool_outcome(&outcome))
 }
 
+/// Target subject selection for [`ingest_digest_memory_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestSubject<'a> {
+    /// Explicit structured reference; only active same-workspace `"party"` rows or unarchived
+    /// same-workspace `"project"` rows are accepted.
+    Explicit(&'a ObjRef),
+    /// Choose the first canonical non-owner party from the span, or `me:me` when absent.
+    InferFromParties(&'a [String]),
+}
+
 /// Unified entry point for `steve-digest` conversation digest chunks inside a write transaction.
 /// Uses the exact same [`ingest_in`] pipeline (zero Inbox confirmation cards, default `Level::Reasoning`).
 /// `source_tier` and `origin_class` are determined deterministically by the caller from message
@@ -809,23 +882,76 @@ pub fn ingest_digest_memory_in(
     kind: MemoryKind,
     text: &str,
     evidence: &str,
-    party_ids: &[String],
+    subject: DigestSubject<'_>,
     source_tier: SourceTrustTier,
     origin_class: OriginClass,
     now: i64,
 ) -> ApiResult<IngestOutcome> {
     let me_party = if !user.is_empty() {
-        Contacts::new(tx).user_party(ws, user)?
+        match Contacts::new(tx).user_party(ws, user)? {
+            Some(id) => Some(Contacts::new(tx).canonical_party_id(ws, &id)?),
+            None => None,
+        }
     } else {
         None
     };
-    let target_party = party_ids
-        .iter()
-        .find(|id| me_party.as_deref() != Some(id.as_str()));
-    let about: Vec<ObjRef> = target_party
-        .map(|id| vec![ObjRef::new("party", id)])
-        .unwrap_or_default();
-    let (subject_type, subject_id, subject_name) = resolve_subject(tx, ws, user, &about)?;
+    let resolved_ref = match subject {
+        DigestSubject::Explicit(obj_ref) => {
+            if obj_ref.id.trim().is_empty() || obj_ref.id != obj_ref.id.trim() {
+                return Err(ApiError::invalid("invalid digest memory subject id"));
+            }
+            match obj_ref.kind.as_str() {
+                "party" => {
+                    if memory_file::is_unresolved_subject(&obj_ref.id) {
+                        return Err(ApiError::invalid(
+                            "digest memory subject party must resolve to an active workspace party",
+                        ));
+                    }
+                    let canonical = Contacts::new(tx).canonical_party_id(ws, &obj_ref.id)?;
+                    let valid = Contacts::new(tx)
+                        .party(&canonical)?
+                        .is_some_and(|p| p.workspace_id == ws && p.status == "active");
+                    if !valid {
+                        return Err(ApiError::invalid(
+                            "digest memory subject party not found or inactive in workspace",
+                        ));
+                    }
+                    ObjRef::new("party", &canonical)
+                }
+                "project" => {
+                    let valid = steve_store::ProjectRows(tx)
+                        .active_name(ws, &obj_ref.id)?
+                        .is_some_and(|name| !name.trim().is_empty());
+                    if !valid {
+                        return Err(ApiError::invalid(
+                            "digest memory subject project not found or archived in workspace",
+                        ));
+                    }
+                    ObjRef::new("project", &obj_ref.id)
+                }
+                _ => {
+                    return Err(ApiError::invalid(
+                        "digest memory subject type must be party or project",
+                    ));
+                }
+            }
+        }
+        DigestSubject::InferFromParties(party_ids) => {
+            let mut target_party = None;
+            for id in party_ids {
+                let resolved = Contacts::new(tx).canonical_party_id(ws, id)?;
+                if me_party.as_deref() != Some(resolved.as_str()) {
+                    target_party = Some(resolved);
+                    break;
+                }
+            }
+            target_party
+                .map(|id| ObjRef::new("party", &id))
+                .unwrap_or_else(|| ObjRef::new("me", "me"))
+        }
+    };
+    let (subject_type, subject_id, subject_name) =
+        resolve_subject_with_me(tx, ws, me_party.as_deref(), &resolved_ref)?;
     let is_explicit =
         source_tier == SourceTrustTier::Tier1Owner && origin_class == OriginClass::OwnerExplicit;
     let item = IngestItem {

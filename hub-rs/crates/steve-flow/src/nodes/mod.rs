@@ -186,6 +186,12 @@ pub struct RunCx<'a> {
     /// `{name, party_id, account_id}` of the event's sender, or `Null`.
     pub sender: Value,
     pub effects: Effects,
+    /// Typed links staged by wrapper actions (e.g. `steve-mail`'s `WithMailLinks`).
+    pub pending_links: Vec<steve_store::PendingLinkSpec>,
+    /// Optional typed source reference staged by domain wrapper actions.
+    pub source_ref_override: Option<steve_types::SourceRef>,
+    /// Optional typed intake path override staged by domain wrapper actions.
+    pub path_override: Option<steve_types::ItemIntakePath>,
 }
 
 impl RunCx<'_> {

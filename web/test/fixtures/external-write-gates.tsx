@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
 import { AccountsRoute } from "../../src/accounts"
@@ -12,9 +12,13 @@ function Fixture() {
     window.addEventListener("hashchange", change)
     return () => window.removeEventListener("hashchange", change)
   }, [])
-  const [, route, id] = hash.split("/")
+  const parts = hash.replace(/^#\/?/, "").split("?")[0].split("/")
+  const isConnections = parts[0] === "settings" && parts[1] === "connections"
+  const isAccount = isConnections && parts[2] === "accounts"
+  const accountId = isAccount ? parts[3] : undefined
+  const providerId = isConnections && !isAccount ? parts[2] : undefined
   return <SidebarProvider><main className="mx-auto h-svh w-full max-w-3xl overflow-hidden">
-    {route === "integrations" ? <IntegrationsRoute id={id} /> : <AccountsRoute route="accounts" id={id} />}
+    {isAccount ? <AccountsRoute route={hash} id={accountId} /> : <IntegrationsRoute id={providerId} />}
   </main></SidebarProvider>
 }
-createRoot(document.getElementById("root")!).render(<Fixture />)
+void mountFixture(<Fixture />)

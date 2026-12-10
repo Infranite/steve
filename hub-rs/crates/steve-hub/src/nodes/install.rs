@@ -43,6 +43,7 @@ use steve_modules::Caller;
 use steve_node_wire::tailcat;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
+use super::transfer::{Progress, RATE_FRESH, compute_rate};
 use super::{NodeService, now};
 use crate::error::json_response;
 
@@ -54,7 +55,6 @@ const ARCHIVE_MAX: u64 = 256 * 1024 * 1024;
 const REMOTE_DIR: &str = "$HOME/.steve-node-install";
 /// How often at most a step's progress is written into the install.
 const TICK: Duration = Duration::from_millis(500);
-const RATE_FRESH: Duration = Duration::from_secs(3);
 const RECEIVED: &str = "steve-install-received";
 /// Installer archives kept for the next install, the most recently used ones.
 pub const CACHE_KEEP: usize = 2;
@@ -153,19 +153,6 @@ fn route_in(line: &str) -> Option<Route> {
         && endpoint.ip().to_string() != "127.3.3.40"
         && mtu.as_bytes().first().is_some_and(u8::is_ascii_digit))
     .then_some(Route::DirectObserved)
-}
-
-/// How far a step is.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Progress {
-    /// fetch: download, cached (a copy fetched before) or verify; send: send or unpack; setup: one of
-    /// [`SETUP_PHASES`]
-    pub phase: &'static str,
-    /// Bytes so far.
-    pub done: u64,
-    pub total: Option<u64>,
-    /// Bytes per second since the phase began.
-    pub rate: Option<u64>,
 }
 
 impl Op {
@@ -316,12 +303,11 @@ impl Meter {
     /// Now, whatever the time since the last write.
     fn put(&mut self, done: u64) {
         self.last = Some(Instant::now());
-        let secs = self.since.elapsed().as_secs_f64();
         let progress = Progress {
             phase: self.phase,
             done,
             total: self.total,
-            rate: (secs >= 1.0 && done > 0).then(|| (done as f64 / secs) as u64),
+            rate: compute_rate(done, self.since.elapsed()),
         };
         if let Some(s) = self.op.lock().unwrap().steps.last_mut() {
             s.progress = Some(progress);
@@ -334,7 +320,7 @@ pub async fn create(State(svc): State<Arc<NodeService>>, caller: Caller) -> Resp
     let Some(installs) = svc.installs.get().cloned() else {
         return err(404, "not available");
     };
-    if !super::tailcat::is_owner(&svc.store, &caller.me).await {
+    if !crate::api::is_hub_admin_async(&svc.store, &caller.me).await {
         return err(403, steve_i18n::t!("hub.nodes.install_owner_only"));
     }
     if tailcat::program().is_none() {
@@ -654,6 +640,7 @@ async fn install(
     let mut meter = Meter::new(op);
     let archive = fetch_installer(
         &installs.version,
+        None,
         target,
         Some(&installs.cache),
         stall,
@@ -1003,12 +990,20 @@ impl Ssh {
 /// Hears a fetch's phase (download, cached, verify), its bytes so far and their total.
 type OnFetch<'a> = &'a mut (dyn FnMut(&'static str, u64, Option<u64>) + Send);
 
-/// The installer archive of `version` for `target`, checked against the release's manifest.
-pub(crate) async fn installer(version: &str, target: &str) -> anyhow::Result<Vec<u8>> {
+/// The installer archive of `version` (and `commit`, when non-empty and declared by the manifest)
+/// for `target`, checked against the release's manifest.
+pub(crate) async fn installer(
+    version: &str,
+    commit: &str,
+    target: &str,
+    cache: Option<&Path>,
+) -> anyhow::Result<Vec<u8>> {
+    let expected_commit = (!commit.trim().is_empty()).then_some(commit.trim());
     fetch_installer(
         version,
+        expected_commit,
         target,
-        None,
+        cache,
         Limits::default().stall,
         &mut |_, _, _| {},
     )
@@ -1118,6 +1113,7 @@ async fn cache_prune(dir: &Path) -> std::io::Result<()> {
 /// and its progress for `on`.
 async fn fetch_installer(
     version: &str,
+    expected_commit: Option<&str>,
     target: &str,
     cache: Option<&Path>,
     stall: Duration,
@@ -1140,12 +1136,13 @@ async fn fetch_installer(
             stall,
         )?,
     };
-    fetch_from(&source, &v, target, cache, stall, on).await
+    fetch_from(&source, &v, expected_commit, target, cache, stall, on).await
 }
 
 async fn fetch_from(
     source: &Source,
     v: &semver::Version,
+    expected_commit: Option<&str>,
     target: &str,
     cache: Option<&Path>,
     stall: Duration,
@@ -1163,6 +1160,17 @@ async fn fetch_from(
         "steve-installer.json is for {}, not {v}",
         manifest["version"]
     );
+    if let Some(want_commit) = expected_commit
+        && let Some(got_commit) = manifest["commit"]
+            .as_str()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+    {
+        anyhow::ensure!(
+            got_commit == want_commit,
+            "steve-installer.json is for commit {got_commit}, not {want_commit}"
+        );
+    }
     let asset = manifest["assets"]
         .as_array()
         .and_then(|a| a.iter().find(|a| a["target"] == target))
@@ -1334,6 +1342,7 @@ mod tests {
         fetch_from(
             &source,
             &v,
+            None,
             target,
             Some(cache),
             Duration::from_secs(5),
@@ -1616,5 +1625,88 @@ mod tests {
         ] {
             assert!(cmd.contains(part), "{part}: {cmd}");
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_from_checks_manifest_commit_for_same_version_rebuilds() {
+        let payload = b"installer archive bytes".to_vec();
+        let target = "aarch64-apple-darwin";
+        let commit_a = "a".repeat(40);
+        let commit_b = "b".repeat(40);
+        let dir = tempfile::tempdir().unwrap();
+        let archive_name = format!("steve-9.9.9-{target}.tar.gz");
+        std::fs::write(dir.path().join(&archive_name), &payload).unwrap();
+        let asset = json!({
+            "target": target,
+            "name": archive_name,
+            "sha256": hex::encode(Sha256::digest(&payload)),
+            "size": payload.len(),
+        });
+        std::fs::write(
+            dir.path().join("steve-installer.json"),
+            json!({"version": "9.9.9", "commit": commit_a, "assets": [asset]}).to_string(),
+        )
+        .unwrap();
+
+        let source = Source::Local(dir.path().to_path_buf());
+        let v = semver::Version::parse("9.9.9").unwrap();
+        let got = fetch_from(
+            &source,
+            &v,
+            Some(&commit_a),
+            target,
+            None,
+            Duration::from_secs(5),
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, payload);
+
+        let err = fetch_from(
+            &source,
+            &v,
+            Some(&commit_b),
+            target,
+            None,
+            Duration::from_secs(5),
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("for commit"), "{err}");
+
+        // Without expected_commit (dev build or fresh SSH install), manifest commit is not rejected.
+        let unrestricted = fetch_from(
+            &source,
+            &v,
+            None,
+            target,
+            None,
+            Duration::from_secs(5),
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(unrestricted, payload);
+
+        // Manifest omitting commit still succeeds (Node verifies inner release.json & binaries).
+        std::fs::write(
+            dir.path().join("steve-installer.json"),
+            json!({"version": "9.9.9", "assets": [asset]}).to_string(),
+        )
+        .unwrap();
+        let omitted = fetch_from(
+            &source,
+            &v,
+            Some(&commit_b),
+            target,
+            None,
+            Duration::from_secs(5),
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(omitted, payload);
     }
 }

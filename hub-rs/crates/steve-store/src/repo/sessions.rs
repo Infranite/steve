@@ -36,6 +36,8 @@ impl Store {
 pub struct NewSession {
     pub workspace_id: String,
     pub item_id: Option<String>,
+    #[serde(default)]
+    pub cycle: i64,
     pub bot_id: Option<String>,
     pub harness: String,
     pub model: Option<String>,
@@ -103,6 +105,10 @@ pub struct SessionPatch {
     pub item_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// A local Claude Code / Codex session copied in read-only (system.ts `importLocal`).
@@ -196,16 +202,28 @@ impl Sessions<'_> {
     pub fn create(&self, p: &NewSession) -> Result<Session> {
         self.0.write_conn(|w| {
             let (id, t) = (uid("ses"), now());
-            let no = match &p.item_id {
+            let (no, cycle) = match &p.item_id {
                 Some(item) => {
-                    let n: i64 = w.c.row("SELECT count(*) FROM sessions WHERE item_id = ?", [item], |r| r.get(0))?;
-                    n + 1
+                    let n: i64 = w.c.row(
+                        "SELECT count(*) FROM sessions WHERE item_id = ?",
+                        [item],
+                        |r| r.get(0),
+                    )?;
+                    let c = if p.cycle > 0 {
+                        p.cycle
+                    } else {
+                        one(w.c, "SELECT cycle FROM items WHERE id = ?", [item], |r| {
+                            r.get::<_, i64>(0)
+                        })?
+                        .unwrap_or(1)
+                    };
+                    (n + 1, c)
                 }
-                None => 1,
+                None => (1, p.cycle.max(1)),
             };
             w.c.run(
-                "INSERT INTO sessions (id, workspace_id, item_id, no, bot_id, harness, model, reasoning_effort, cwd, status, token_hash, title, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?)",
-                params![id, p.workspace_id, p.item_id, no, p.bot_id, p.harness, p.model, p.reasoning_effort.as_str(), p.cwd, sha(&p.token), p.title, t, t],
+                "INSERT INTO sessions (id, workspace_id, item_id, cycle, no, bot_id, harness, model, reasoning_effort, cwd, status, token_hash, title, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?)",
+                params![id, p.workspace_id, p.item_id, cycle, no, p.bot_id, p.harness, p.model, p.reasoning_effort.as_str(), p.cwd, sha(&p.token), p.title, t, t],
             )?;
             w.publish(steve_types::DomainEvent::from(
                 steve_types::WorkEvent::Session {
@@ -245,7 +263,9 @@ impl Sessions<'_> {
                     )
                     .val("title", p.title.clone())
                     .null("item_id", p.item_id.clone())
-                    .val("no", p.no);
+                    .val("no", p.no)
+                    .val("cycle", p.cycle)
+                    .val("cwd", p.cwd.clone());
                 if s.is_empty() {
                     return Ok(());
                 }
@@ -332,7 +352,152 @@ impl Sessions<'_> {
             Ok(())
         })
     }
+}
 
+/// Sentinel cycle assigned to sessions of an undone reopen so they never match any live
+/// item cycle (`items.cycle >= 1`) even if the item later reopens to the same cycle number.
+pub const UNDONE_SESSION_CYCLE: i64 = 0;
+
+/// Permanently isolates every session of `item_id` at or above `min_cycle` by setting
+/// `cycle = UNDONE_SESSION_CYCLE` (`0`) and discarding queued messages inside `w`.
+/// Returns `(session_id, was_not_ended)` so the caller can stop/end/release active runtimes.
+pub fn retire_undone_cycle_sessions_in(
+    w: &mut crate::W<'_>,
+    item_id: &str,
+    min_cycle: i64,
+) -> Result<Vec<(String, bool)>> {
+    use crate::contract::Q;
+    use sea_query::{Expr, ExprTrait, Order, Query};
+
+    let rows: Vec<(String, String, String)> = w.all(
+        Query::select()
+            .columns(["id", "workspace_id", "status"])
+            .from("sessions")
+            .and_where(Expr::col("item_id").eq(item_id))
+            .and_where(Expr::col("cycle").gte(min_cycle))
+            .order_by("no", Order::Asc),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let at = now();
+    w.exec(
+        Query::update()
+            .table("sessions")
+            .value("cycle", UNDONE_SESSION_CYCLE)
+            .value("updated", at)
+            .and_where(Expr::col("item_id").eq(item_id))
+            .and_where(Expr::col("cycle").gte(min_cycle)),
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (sid, ws, status) in rows {
+        let _ = discard_queue_in(w, &sid)?;
+        w.emit(steve_types::DomainEvent::from(
+            steve_types::WorkEvent::Session {
+                ws: ws.into(),
+                id: sid.clone().into(),
+                item_id: Some(Some(item_id.into())),
+            },
+        ));
+        out.push((sid, status != "ended"));
+    }
+    Ok(out)
+}
+
+/// Typed refusal reasons for [`link_session_to_item_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLinkRefusal {
+    SessionNotFound,
+    ItemNotFound,
+    AlreadyBound,
+    Ended,
+    Readonly,
+    ItemNotTask,
+    ItemClosed,
+    ItemClosing,
+}
+
+/// Atomically verifies session & target item preconditions and links an unbound, live, writable
+/// session to an open `task` item's current cycle inside `w`.
+pub fn link_session_to_item_in(
+    w: &mut crate::W<'_>,
+    ws: &str,
+    session_id: &str,
+    item_id: &str,
+) -> Result<std::result::Result<String, SessionLinkRefusal>> {
+    use crate::contract::Q;
+    use sea_query::{Expr, ExprTrait, Func, Query};
+
+    let session: Option<(String, Option<String>, String, i64)> = w.one(
+        Query::select()
+            .columns(["workspace_id", "item_id", "status", "readonly"])
+            .from("sessions")
+            .and_where(Expr::col("id").eq(session_id)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let Some((s_ws, s_item, s_status, s_readonly)) = session.filter(|(s_ws, ..)| s_ws == ws) else {
+        return Ok(Err(SessionLinkRefusal::SessionNotFound));
+    };
+    if s_item.as_deref().is_some_and(|v| !v.is_empty()) {
+        return Ok(Err(SessionLinkRefusal::AlreadyBound));
+    }
+    if s_status == "ended" {
+        return Ok(Err(SessionLinkRefusal::Ended));
+    }
+    if s_readonly != 0 {
+        return Ok(Err(SessionLinkRefusal::Readonly));
+    }
+
+    let item: Option<(String, String, String, String, i64)> = w.one(
+        Query::select()
+            .columns(["id", "workspace_id", "kind", "phase", "cycle"])
+            .from("items")
+            .and_where(Expr::col("id").eq(item_id)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let Some((iid, _, kind, phase, cycle)) = item.filter(|(_, i_ws, ..)| i_ws == ws) else {
+        return Ok(Err(SessionLinkRefusal::ItemNotFound));
+    };
+    if kind != "task" {
+        return Ok(Err(SessionLinkRefusal::ItemNotTask));
+    }
+    if phase == "closed" {
+        return Ok(Err(SessionLinkRefusal::ItemClosed));
+    }
+    if phase == "closing" {
+        return Ok(Err(SessionLinkRefusal::ItemClosing));
+    }
+
+    let count: i64 = w
+        .one(
+            Query::select()
+                .expr(Func::count(Expr::col("id")))
+                .from("sessions")
+                .and_where(Expr::col("item_id").eq(&iid)),
+            |r| r.get(0),
+        )?
+        .unwrap_or(0);
+    w.exec(
+        Query::update()
+            .table("sessions")
+            .value("item_id", iid.as_str())
+            .value("cycle", cycle)
+            .value("no", count + 1)
+            .value("updated", now())
+            .and_where(Expr::col("id").eq(session_id)),
+    )?;
+    w.emit(steve_types::DomainEvent::from(
+        steve_types::WorkEvent::Session {
+            ws: s_ws.into(),
+            id: session_id.into(),
+            item_id: Some(Some(iid.clone().into())),
+        },
+    ));
+    Ok(Ok(iid))
+}
+
+impl Sessions<'_> {
     /// How the session's last turn ended and whether you stopped it (`session_stops`).
     pub fn stop(&self, id: &str) -> Result<Option<SessionStop>> {
         self.0.read_conn(|c| {
@@ -706,6 +871,24 @@ pub fn discard_queue_in(w: &mut crate::W<'_>, session: &str) -> Result<usize> {
     Ok(changed)
 }
 
+fn publish_session_changed(w: &crate::WriteConn<'_>, session_id: &str) -> Result<()> {
+    if let Some((ws, item_id)) = crate::repo::one(
+        w.c,
+        "SELECT workspace_id, item_id FROM sessions WHERE id = ?",
+        [session_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+    )? {
+        w.publish(steve_types::DomainEvent::from(
+            steve_types::WorkEvent::Session {
+                ws: ws.into(),
+                id: session_id.into(),
+                item_id: Some(item_id.map(Into::into)),
+            },
+        ));
+    }
+    Ok(())
+}
+
 pub struct QueuedRepo<'a>(&'a Store);
 
 impl QueuedRepo<'_> {
@@ -727,23 +910,7 @@ impl QueuedRepo<'_> {
                 "INSERT INTO queued (id, session_id, text, via, created, files) VALUES (?, ?, ?, ?, ?, ?)",
                 params![uid("q"), session_id, text, via, now(), super::file_refs(files)?],
             )?;
-            if let Some(ws) = crate::repo::one(
-                w.c,
-                "SELECT workspace_id FROM sessions WHERE id = ?",
-                [session_id],
-                |r| r.get::<_, String>(0),
-            )? {
-                w.publish(steve_types::DomainEvent::from(
-                    steve_types::WorkEvent::Session {
-                        ws: ws.into(),
-                        id: session_id.into(),
-                        item_id: {
-                            let value: Option<Option<String>> = None;
-                            value.map(|value| value.map(Into::into))
-                        },
-                    },
-                ));
-            }
+            publish_session_changed(w, session_id)?;
             Ok(())
         })
     }
@@ -774,23 +941,7 @@ impl QueuedRepo<'_> {
                 "INSERT INTO queued (id, session_id, text, via, created, files) VALUES (?, ?, ?, ?, ?, ?)",
                 params![uid("q"), session_id, text, via, now(), refs],
             )?;
-            if let Some(ws) = crate::repo::one(
-                w.c,
-                "SELECT workspace_id FROM sessions WHERE id = ?",
-                [session_id],
-                |r| r.get::<_, String>(0),
-            )? {
-                w.publish(steve_types::DomainEvent::from(
-                    steve_types::WorkEvent::Session {
-                        ws: ws.into(),
-                        id: session_id.into(),
-                        item_id: {
-                            let value: Option<Option<String>> = None;
-                            value.map(|value| value.map(Into::into))
-                        },
-                    },
-                ));
-            }
+            publish_session_changed(w, session_id)?;
             Ok(true)
         })
     }
@@ -839,23 +990,7 @@ impl QueuedRepo<'_> {
                 text: text.to_owned(),
                 ..before.clone()
             };
-            if let Some(ws) = crate::repo::one(
-                w.c,
-                "SELECT workspace_id FROM sessions WHERE id = ?",
-                [session_id],
-                |r| r.get::<_, String>(0),
-            )? {
-                w.publish(steve_types::DomainEvent::from(
-                    steve_types::WorkEvent::Session {
-                        ws: ws.into(),
-                        id: session_id.into(),
-                        item_id: {
-                            let value: Option<Option<String>> = None;
-                            value.map(|value| value.map(Into::into))
-                        },
-                    },
-                ));
-            }
+            publish_session_changed(w, session_id)?;
             Ok(Some((before, after)))
         })
     }
@@ -870,23 +1005,7 @@ impl QueuedRepo<'_> {
                 Queued::from_row,
             )?;
             if q.is_some() {
-                if let Some(ws) = crate::repo::one(
-                    w.c,
-                    "SELECT workspace_id FROM sessions WHERE id = ?",
-                    [session_id],
-                    |r| r.get::<_, String>(0),
-                )? {
-                    w.publish(steve_types::DomainEvent::from(
-                        steve_types::WorkEvent::Session {
-                            ws: ws.into(),
-                            id: session_id.into(),
-                            item_id: {
-                                let value: Option<Option<String>> = None;
-                                value.map(|value| value.map(Into::into))
-                            },
-                        },
-                    ));
-                }
+                publish_session_changed(w, session_id)?;
             }
             Ok(q)
         })
@@ -905,23 +1024,7 @@ impl QueuedRepo<'_> {
                 Queued::from_row,
             )?;
             if q.is_some() {
-                if let Some(ws) = crate::repo::one(
-                    w.c,
-                    "SELECT workspace_id FROM sessions WHERE id = ?",
-                    [session_id],
-                    |r| r.get::<_, String>(0),
-                )? {
-                    w.publish(steve_types::DomainEvent::from(
-                        steve_types::WorkEvent::Session {
-                            ws: ws.into(),
-                            id: session_id.into(),
-                            item_id: {
-                                let value: Option<Option<String>> = None;
-                                value.map(|value| value.map(Into::into))
-                            },
-                        },
-                    ));
-                }
+                publish_session_changed(w, session_id)?;
                 return Ok(q);
             }
             // already first (or alone), or gone
@@ -943,23 +1046,7 @@ impl QueuedRepo<'_> {
                 |r| r.get(0),
             )?;
             if let Some(s) = s {
-                if let Some(ws) = crate::repo::one(
-                    w.c,
-                    "SELECT workspace_id FROM sessions WHERE id = ?",
-                    [&s],
-                    |r| r.get::<_, String>(0),
-                )? {
-                    w.publish(steve_types::DomainEvent::from(
-                        steve_types::WorkEvent::Session {
-                            ws: ws.into(),
-                            id: s.into(),
-                            item_id: {
-                                let value: Option<Option<String>> = None;
-                                value.map(|value| value.map(Into::into))
-                            },
-                        },
-                    ));
-                }
+                publish_session_changed(w, &s)?;
             }
             Ok(())
         })

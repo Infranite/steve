@@ -300,7 +300,7 @@ pub fn events(store: &Store, ws: &str, args: &Args) -> Result<Value, String> {
         .as_i64()
         .ok_or("Diagnostic snapshot has no cursor.")?;
     page["item_id"] = json!(args.item_id);
-    page["access"] = json!("full");
+    page["access"] = json!(ACCESS_FULL);
     page["next_cursor"] = match page["next_cursor"].as_i64() {
         Some(after) if page["has_more"] == true => json!(
             URL_SAFE_NO_PAD.encode(
@@ -327,7 +327,7 @@ pub fn explain(
     let mut view = store.diagnostics().explain(ws, item).map_err(unavailable)?;
     view["state"] = state;
     view["can_capture"] = json!(can_capture);
-    view["access"] = json!("full");
+    view["access"] = json!(ACCESS_FULL);
     Ok(view)
 }
 
@@ -351,7 +351,7 @@ fn limited(
         return Err("This conversation may read the item's summary, not diagnostic events.".into());
     }
     Ok(Some(json!({
-        "observed_at":steve_store::now(),"access":"summary","can_capture":false,
+        "observed_at":steve_store::now(),"access":ACCESS_SUMMARY,"can_capture":false,
         "item":{"id":item.id,"title":item.title,"phase":item.phase,
             "goal":store.items().goal(&item.id).map_err(unavailable)?},
         "coverage":{"restricted":true,"reason":"conversation_summary_only"}
@@ -425,6 +425,9 @@ fn research_scope(store: &Store, run: &ThreadTask) -> Result<(ThreadTask, ItemSc
     Ok((current, scope))
 }
 
+const ACCESS_FULL: &str = "full";
+const ACCESS_SUMMARY: &str = "summary";
+
 /// Node idempotent results are still disclosures. Recheck their audience on every replay.
 pub(super) fn authorize_cached(
     store: &Store,
@@ -458,7 +461,7 @@ pub(super) fn authorize_cached(
         }
     };
     if !scope.sees(item)
-        || (value["access"] != "summary" && !matches!(scope, ItemScope::All))
+        || (value["access"] != ACCESS_SUMMARY && !matches!(scope, ItemScope::All))
         || store
             .items()
             .get(item)

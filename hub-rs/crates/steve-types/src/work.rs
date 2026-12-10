@@ -221,6 +221,8 @@ pub enum WorkEvent {
         item_id: ItemId,
         ws: WorkspaceId,
     },
+    #[serde(rename = "proposal")]
+    Proposal { id: ProposalId, ws: WorkspaceId },
 }
 
 impl Scoped for WorkEvent {
@@ -231,6 +233,7 @@ impl Scoped for WorkEvent {
             Self::Session { ws, .. } => Scope::Ws(ws.clone()),
             Self::Message { ws, .. } => Scope::Ws(ws.clone()),
             Self::WorkflowRun { ws, .. } => Scope::Ws(ws.clone()),
+            Self::Proposal { ws, .. } => Scope::Ws(ws.clone()),
         }
     }
 }
@@ -255,6 +258,10 @@ pub enum WorkLiveEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         space: Option<String>,
+        /// Optional originating user message ID for exact per-turn correlation (e.g. IM Bot live cards).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        mid: Option<MessageId>,
         #[serde(skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         phase: Option<String>,
@@ -353,6 +360,7 @@ impl WorkEvent {
             Self::Session { .. } => "session",
             Self::Message { .. } => "message",
             Self::WorkflowRun { .. } => "workflow.run",
+            Self::Proposal { .. } => "proposal",
         }
     }
 }
@@ -390,6 +398,7 @@ impl WorkEvent {
             Self::Session { id, .. } => Some(id.as_str()),
             Self::Message { id, .. } => Some(id.as_str()),
             Self::WorkflowRun { id, .. } => Some(id.as_str()),
+            Self::Proposal { id, .. } => Some(id.as_str()),
         }
     }
 }

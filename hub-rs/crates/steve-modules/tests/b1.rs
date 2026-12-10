@@ -53,7 +53,16 @@ fn item(t: &TestEnv) -> Item {
                 title: "修 bug".into(),
                 goal: "g".into(),
                 bot_id: "steve".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -406,6 +415,7 @@ impl OutboundCheck for Check {
             entries: Vec::new(),
             spans: Vec::new(),
             check_model: Some(format!("check-for-{}", cx.actor)),
+            skipped: None,
         }
     }
 }

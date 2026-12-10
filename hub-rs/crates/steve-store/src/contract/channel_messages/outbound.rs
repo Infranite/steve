@@ -279,6 +279,46 @@ pub fn send_row(r: &mut impl Read, id: &str) -> Result<Option<OutRow>> {
     )
 }
 
+/// Statuses of an outbound `chan_messages` row for which an open `fail` decision remains valid.
+pub const ACTIVE_FAIL_STATUSES: &[&str] = &["failed", "unknown"];
+
+/// Expires any open `fail` decisions about outbound message `id` whose underlying fact no longer
+/// holds, optionally exempting `except_decision` while a resolve handler is actively settling it.
+pub fn expire_stale_fail_decisions(
+    w: &mut W<'_>,
+    id: &str,
+    except_decision: Option<&str>,
+    reason: &'static str,
+) -> Result<usize> {
+    let open = crate::decision_repo::open_by_subject_kind(w, "chan_message", id, "fail")?;
+    let mut expired = 0;
+    for d in open {
+        if except_decision == Some(d.id.as_str()) {
+            continue;
+        }
+        let mut result = match d.result.clone() {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        result.insert("expire_reason".into(), serde_json::json!(reason));
+        if crate::DecisionRows(w).apply(
+            &d,
+            crate::decision_repo::DecisionChange::Expire,
+            &Value::Object(result),
+            None,
+        )? {
+            metrics::counter!(
+                "steve_decision_fact_expired_total",
+                "subject_type" => "chan_message",
+                "reason" => reason,
+            )
+            .increment(1);
+            expired += 1;
+        }
+    }
+    Ok(expired)
+}
+
 pub fn link_decision(w: &mut W<'_>, id: &str, decision: &str) -> Result<()> {
     w.exec(
         Query::update()
@@ -286,6 +326,7 @@ pub fn link_decision(w: &mut W<'_>, id: &str, decision: &str) -> Result<()> {
             .value("decision_id", decision)
             .and_where(Expr::col("id").eq(id)),
     )?;
+    expire_stale_fail_decisions(w, id, Some(decision), "chan_message_decision_replaced")?;
     Ok(())
 }
 
@@ -340,6 +381,84 @@ pub fn draft_source(r: &mut impl Read, row: &OutRow) -> Result<Option<String>> {
     )
 }
 
+/// All raw inbound source message IDs bound directly to `row.id` across `chan_messages.answer_to`,
+/// `chan_reply_sources`, and `output_deliveries`, preserving unknown or peer IDs so callers can
+/// enforce fail-closed ownership verification.
+pub fn bound_sources(r: &mut impl Read, row: &OutRow) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut push = |id: Option<String>| {
+        if let Some(id) = id.filter(|s| !s.is_empty())
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    };
+
+    push(
+        r.one(
+            Query::select()
+                .column("answer_to")
+                .from("chan_messages")
+                .and_where(Expr::col("id").eq(row.id.as_str())),
+            |row| row.get::<Option<String>>(0),
+        )?
+        .flatten(),
+    );
+
+    let reply_sources = r.all(
+        Query::select()
+            .column("source_message_id")
+            .from("chan_reply_sources")
+            .and_where(Expr::col("out_message_id").eq(row.id.as_str())),
+        |row| row.get::<Option<String>>(0),
+    )?;
+    for id in reply_sources {
+        push(id);
+    }
+
+    let delivery_sources = r.all(
+        Query::select()
+            .column("source_message_id")
+            .from("output_deliveries")
+            .and_where(Expr::col("message_id").eq(row.id.as_str())),
+        |row| row.get::<Option<String>>(0),
+    )?;
+    for id in delivery_sources {
+        push(id);
+    }
+
+    Ok(ids)
+}
+
+/// Baseline timestamp for bounded pre-dispatch deferral expiry (`max(created, decision.send_at)`).
+pub fn defer_anchor(r: &mut impl Read, id: &str, decision_id: Option<&str>) -> Result<Option<i64>> {
+    let created = r.one(
+        Query::select()
+            .column("created")
+            .from("chan_messages")
+            .and_where(Expr::col("id").eq(id)),
+        |row| row.get::<i64>(0),
+    )?;
+    let send_at = match decision_id {
+        Some(did) => r
+            .one(
+                Query::select()
+                    .expr(Expr::cust("json_extract(result, '$.send_at')"))
+                    .from("decisions")
+                    .and_where(Expr::col("id").eq(did)),
+                |row| row.get::<Option<i64>>(0),
+            )?
+            .flatten(),
+        None => None,
+    };
+    Ok(match (created, send_at) {
+        (Some(c), Some(s)) => Some(std::cmp::max(c, s)),
+        (Some(c), None) => Some(c),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    })
+}
+
 pub fn store_composer_result(w: &mut W<'_>, id: &str, result: &Value) -> Result<()> {
     w.exec(
         Query::update()
@@ -375,6 +494,12 @@ pub fn update_draft_text(w: &mut W<'_>, id: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns the persisted composer provenance JSON for `id`, or `Value::Null` when the row or
+/// `composed` column is SQL `NULL` (or valid JSON `null`).
+///
+/// When a non-`NULL` raw value fails JSON parsing, returns `Value::String(raw)` (non-null,
+/// non-object) instead of collapsing to `Value::Null`, so callers checking provenance fail closed
+/// rather than treating corrupt JSON as absent.
 pub fn composer_result(r: &mut impl Read, id: &str) -> Result<Value> {
     let raw: Option<String> = r
         .one(
@@ -385,9 +510,13 @@ pub fn composer_result(r: &mut impl Read, id: &str) -> Result<Value> {
             |row| row.get(0),
         )?
         .flatten();
-    Ok(raw
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default())
+    Ok(match raw {
+        None => Value::Null,
+        Some(raw) => match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(_) => Value::String(raw),
+        },
+    })
 }
 
 pub fn pending_disclosure(r: &mut impl Read, verdict: &str, limit: u64) -> Result<Vec<String>> {
@@ -716,4 +845,159 @@ pub fn resolved_space_suggestions(
             .limit(20),
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BusEvent, Store, WS};
+    use serde_json::json;
+
+    #[test]
+    fn composer_result_preserves_malformed_raw_json_as_non_null_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel::<BusEvent>(8);
+        let store = Store::open(dir.path().join("steve.db"), tx).unwrap();
+        store.ensure_workspace().unwrap();
+        store
+            .write(|w| {
+                w.conn.execute(
+                    "INSERT INTO spaces(id, workspace_id, system_id, kind, external_id, name, created, updated)
+                     VALUES('spc_composed', ?1, 'feishu', 'group', 'oc_composed', 'Test', 1, 1)",
+                    [WS],
+                )?;
+                for (id, raw) in [
+                    ("cm_null", None),
+                    ("cm_json_null", Some("null")),
+                    ("cm_valid", Some(r#"{"outcome":"reply"}"#)),
+                    ("cm_bad_json", Some("{not valid json")),
+                    ("cm_empty", Some("")),
+                ] {
+                    w.conn.execute(
+                        "INSERT INTO chan_messages(id, workspace_id, space_id, direction, text, status, created, seen_by, composed)
+                         VALUES(?1, ?2, 'spc_composed', 'out', 'hi', 'draft', 1, 0, ?3)",
+                        rusqlite::params![id, WS, raw],
+                    )?;
+                }
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+
+        store
+            .read(|r| {
+                assert_eq!(composer_result(r, "cm_missing")?, Value::Null);
+                assert_eq!(composer_result(r, "cm_null")?, Value::Null);
+                assert_eq!(composer_result(r, "cm_json_null")?, Value::Null);
+                assert_eq!(composer_result(r, "cm_valid")?, json!({"outcome": "reply"}));
+                assert_eq!(
+                    composer_result(r, "cm_bad_json")?,
+                    Value::String("{not valid json".into())
+                );
+                assert_eq!(
+                    composer_result(r, "cm_empty")?,
+                    Value::String(String::new())
+                );
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn fail_decisions_expire_when_message_leaves_fail_state_or_decision_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel::<BusEvent>(8);
+        let store = Store::open(dir.path().join("steve.db"), tx).unwrap();
+        store.ensure_workspace().unwrap();
+
+        let (d_left, d_old, d_new, d_active) = store
+            .write(|w| {
+                w.conn.execute(
+                    "INSERT INTO spaces(id, workspace_id, system_id, kind, external_id, name, created, updated)
+                     VALUES('spc_fail', ?1, 'feishu', 'group', 'oc_fail', 'Test', 1, 1)",
+                    [WS],
+                )?;
+                for (id, status) in [
+                    ("cm_left", "failed"),
+                    ("cm_replaced", "failed"),
+                    ("cm_active", "unknown"),
+                ] {
+                    w.conn.execute(
+                        "INSERT INTO chan_messages(id, workspace_id, space_id, direction, text, status, created, seen_by)
+                         VALUES(?1, ?2, 'spc_fail', 'out', 'hi', ?3, 1, 0)",
+                        rusqlite::params![id, WS, status],
+                    )?;
+                }
+
+                let open_fail = |w: &mut W<'_>, msg_id: &str, rev: &str| -> Result<String> {
+                    let d = crate::DecisionRows(w).open(&crate::NewDecision {
+                        workspace_id: WS.into(),
+                        kind: "fail".into(),
+                        subject_type: "chan_message".into(),
+                        subject_id: msg_id.into(),
+                        question: "failed".into(),
+                        options: Some(vec!["retry".into(), "discard".into()]),
+                        requested_by: "steve".into(),
+                        source: Some(crate::DecisionSource::Revision {
+                            revision: rev.into(),
+                        }),
+                        ..Default::default()
+                    })?;
+                    Ok(d.id)
+                };
+
+                let d_left = open_fail(w, "cm_left", "rev_left")?;
+                link_decision(w, "cm_left", &d_left)?;
+
+                let d_old = open_fail(w, "cm_replaced", "rev_old")?;
+                link_decision(w, "cm_replaced", &d_old)?;
+                let d_new = open_fail(w, "cm_replaced", "rev_new")?;
+                link_decision(w, "cm_replaced", &d_new)?;
+
+                let d_active = open_fail(w, "cm_active", "rev_active")?;
+                link_decision(w, "cm_active", &d_active)?;
+
+                // Leaving failed -> pending expires `d_left` automatically.
+                super::super::delivery::transition(
+                    w,
+                    "cm_left",
+                    &["failed"],
+                    "pending",
+                    super::super::delivery::SentAt::Clear,
+                )?;
+                // Resolve handlers exempt the active decision so `resolve_choice` still settles it.
+                super::super::delivery::transition_for_decision(
+                    w,
+                    "cm_active",
+                    &["unknown"],
+                    "sent",
+                    super::super::delivery::SentAt::Clear,
+                    Some(&d_active),
+                )?;
+
+                Ok::<_, StoreError>((d_left, d_old, d_new, d_active))
+            })
+            .unwrap();
+
+        store
+            .read(|r| {
+                let left = crate::decision_repo::get(r, &d_left)?.unwrap();
+                assert_eq!(left.status, steve_types::DecisionStatus::Expired);
+                assert_eq!(left.result["expire_reason"], "chan_message_left_fail_state");
+
+                let old = crate::decision_repo::get(r, &d_old)?.unwrap();
+                assert_eq!(old.status, steve_types::DecisionStatus::Expired);
+                assert_eq!(
+                    old.result["expire_reason"],
+                    "chan_message_decision_replaced"
+                );
+
+                let current = crate::decision_repo::get(r, &d_new)?.unwrap();
+                assert_eq!(current.status, steve_types::DecisionStatus::Open);
+
+                let active = crate::decision_repo::get(r, &d_active)?.unwrap();
+                assert_eq!(active.status, steve_types::DecisionStatus::Open);
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+    }
 }

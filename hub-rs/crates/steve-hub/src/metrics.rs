@@ -846,7 +846,7 @@ pub(crate) fn health(window: health::HealthWindow) -> Option<health::Health> {
 
 /// The pages a web report may name (a bounded label covering every nav destination plus detail
 /// views); anything else is `other`.
-pub(crate) const WEB_PAGES: [&str; 28] = [
+pub(crate) const WEB_PAGES: [&str; 21] = [
     "chat",
     "inbox",
     "items",
@@ -859,21 +859,14 @@ pub(crate) const WEB_PAGES: [&str; 28] = [
     "mail",
     "contacts",
     "knowledge",
-    "integrations",
     "bots",
     "sessions",
     "session",
     "auto",
-    "capabilities",
-    "signals",
     "stats",
     "me",
-    "devices",
-    "accounts",
-    "vault",
     "settings",
     "publications",
-    "github",
     "other",
 ];
 
@@ -881,6 +874,16 @@ pub(crate) const WEB_PAGES: [&str; 28] = [
 pub(crate) const WEB_ERROR_KINDS: [&str; 2] = ["error", "unhandledrejection"];
 /// Bounded SSE reconnect reasons accepted for `steve_web_sse_reconnects_total`.
 pub(crate) const WEB_SSE_RECONNECT_REASONS: [&str; 3] = ["error", "stale", "wake"];
+/// Bounded attention slots accepted for `steve_attention_rows`.
+pub(crate) const WEB_ATTENTION_SLOTS: [&str; 7] = [
+    "decide",
+    "mine",
+    "running",
+    "idle",
+    "done_today",
+    "overdue",
+    "upcoming",
+];
 
 /// Bounded menu item keys accepted for `steve_web_nav_opens_total` (`POST /api/system/web-perf`).
 pub(crate) const WEB_NAV_ITEMS: &[&str] = &[
@@ -895,20 +898,13 @@ pub(crate) const WEB_NAV_ITEMS: &[&str] = &[
     "mail",
     "contacts",
     "knowledge",
-    "integrations",
     "bots",
     "sessions",
     "auto",
-    "capabilities",
-    "signals",
     "stats",
     "me",
-    "devices",
-    "accounts",
-    "vault",
     "settings",
     "publications",
-    "github",
 ];
 
 /// What a web client measured on `page` since its last report (`POST /api/system/web-perf`): its
@@ -924,7 +920,9 @@ pub(crate) fn web_report(
     patches: &[f64],
     snapshots: &[f64],
     transcripts: &[f64],
+    first_actions: &[f64],
     dom_nodes: Option<u64>,
+    attention_rows: &BTreeMap<String, u32>,
     nav_opens: &BTreeMap<String, u32>,
     errors: &BTreeMap<String, u32>,
     sse_reconnects: &BTreeMap<String, u32>,
@@ -943,12 +941,18 @@ pub(crate) fn web_report(
         ("steve_web_patch_apply_seconds", patches),
         ("steve_web_snapshot_seconds", snapshots),
         ("steve_web_transcript_open_seconds", transcripts),
+        ("steve_web_first_action_seconds", first_actions),
     ] {
         if xs.is_empty() {
             continue;
         }
         let h = metrics::histogram!(name, "page" => page);
         xs.iter().for_each(|s| h.record(*s));
+    }
+    for (slot, &count) in attention_rows {
+        if let Some(&known) = WEB_ATTENTION_SLOTS.iter().find(|k| **k == slot.as_str()) {
+            metrics::gauge!("steve_attention_rows", "slot" => known).set(f64::from(count));
+        }
     }
     let mut accepted = Vec::new();
     for (item, &count) in nav_opens {
@@ -1255,7 +1259,7 @@ async fn scrape(State(st): State<Endpoint>, headers: HeaderMap) -> Response {
     })
     .await;
     match user {
-        Ok(Some((user, _))) if user.role == "owner" => {}
+        Ok(Some((user, _))) if crate::api::is_hub_admin_role(Some(user.role.as_str())) => {}
         Ok(Some(_)) => return StatusCode::FORBIDDEN.into_response(),
         Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -1342,14 +1346,9 @@ impl hyper::body::Body for CountedBody {
 /// The header with the newest bus revision a request committed that can change a view.
 pub const REV_HEADER: &str = "x-steve-rev";
 
-/// Outermost request observation, including CORS/maintenance/auth short responses. Latency
-/// ends at response headers; body bytes count exact sizes without wrapping and stream chunks
-/// without losing trailers or errors.
-pub async fn http(request: Request, next: Next) -> Response {
-    let route = request.extensions().get::<MatchedPath>().cloned();
-    // `mcp_gate` intercepts `/mcp*` ahead of axum's Router, so `MatchedPath` is absent there.
-    let is_mcp = route.is_none() && request.uri().path().starts_with("/mcp");
-    let method = match request.method().as_str() {
+/// Bounded HTTP method label shared across metrics and maintenance gate diagnostics.
+pub(crate) fn method_label(method: &axum::http::Method) -> &'static str {
+    match method.as_str() {
         "GET" => "GET",
         "POST" => "POST",
         "PUT" => "PUT",
@@ -1358,7 +1357,41 @@ pub async fn http(request: Request, next: Next) -> Response {
         "HEAD" => "HEAD",
         "OPTIONS" => "OPTIONS",
         _ => "OTHER",
+    }
+}
+
+/// Bounded route template from `MatchedPath`, falling back to `"/mcp"` for the pre-router MCP
+/// gate or `"unmatched"`. `MatchedPath` never contains entity IDs.
+pub(crate) fn route_template_of<'a>(matched: Option<&'a MatchedPath>, uri_path: &str) -> &'a str {
+    matched.map(MatchedPath::as_str).unwrap_or_else(|| {
+        if uri_path.starts_with("/mcp") {
+            "/mcp"
+        } else {
+            "unmatched"
+        }
+    })
+}
+
+/// Convenience wrapper for middleware reading the route template directly from a `Request`.
+pub(crate) fn request_route_template(request: &Request) -> &str {
+    route_template_of(
+        request.extensions().get::<MatchedPath>(),
+        request.uri().path(),
+    )
+}
+
+/// Outermost request observation, including CORS/maintenance/auth short responses. Latency
+/// ends at response headers; body bytes count exact sizes without wrapping and stream chunks
+/// without losing trailers or errors.
+pub async fn http(request: Request, next: Next) -> Response {
+    let route = request.extensions().get::<MatchedPath>().cloned();
+    // `mcp_gate` intercepts `/mcp*` ahead of axum's Router, so `MatchedPath` is absent there.
+    let mcp_path = if route.is_none() && request.uri().path().starts_with("/mcp") {
+        "/mcp"
+    } else {
+        ""
     };
+    let method = method_label(request.method());
     let start = Instant::now();
     let calls = steve_store::instrumentation::RequestCalls::default();
     let mut response = calls.scope(next.run(request)).await;
@@ -1369,10 +1402,7 @@ pub async fn http(request: Request, next: Next) -> Response {
             .headers_mut()
             .insert(REV_HEADER, axum::http::HeaderValue::from(calls.rev()));
     }
-    let route = route
-        .as_ref()
-        .map(MatchedPath::as_str)
-        .unwrap_or(if is_mcp { "/mcp" } else { "unmatched" });
+    let route = route_template_of(route.as_ref(), mcp_path);
     if response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1923,6 +1953,10 @@ mod tests {
             .auth_sessions()
             .create(&owner, "fixture-session", 60_000)
             .unwrap();
+        let initial_seen = store
+            .read(|r| steve_store::MemberSettings(r).notify_seen_at(steve_store::WS, &owner))
+            .unwrap();
+        assert!(initial_seen > 0);
         let cfg = crate::config::Config::from_vars(|key| match key {
             "STEVE_HOME" | "HOME" => Some(tmp.path().to_string_lossy().into_owned()),
             "STEVE_PORT" => Some("18710".into()),
@@ -1984,17 +2018,23 @@ mod tests {
                     let bytes = response.into_body().collect().await.unwrap().to_bytes();
                     assert_eq!(
                         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                        serde_json::json!({"seen":1})
+                        serde_json::json!({"seen": initial_seen})
                     );
                 }
             })
         });
         assert_eq!(
             store
-                .settings()
-                .get::<u64>(steve_store::WS, "notifySeen", 0)
+                .read(|r| steve_store::MemberSettings(r).notify_seen_at(steve_store::WS, &owner))
                 .unwrap(),
-            1
+            initial_seen
+        );
+        assert!(
+            !store
+                .settings()
+                .all(steve_store::WS)
+                .unwrap()
+                .contains_key("notifySeen")
         );
         let text = handle.render();
         assert!(
@@ -2109,7 +2149,7 @@ mod tests {
             |b: &str| crate::api::misc::record_web_perf(&axum::body::Bytes::from(b.to_string()));
         metrics::with_local_recorder(&recorder, || {
             let first = post(
-                r#"{"page":"calendar","long_tasks":[120,60000],"interactions":[250],"patch_apply":[3],"transcript_open":[50],"nav_opens":{"inbox":2,"chat":5,"unknown_page":9},"errors":{"error":2,"unhandledrejection":1,"custom":4},"sse_reconnects":{"stale":3,"wake":1,"bogus":9}}"#,
+                r#"{"page":"calendar","long_tasks":[120,60000],"interactions":[250],"patch_apply":[3],"transcript_open":[50],"first_action_ms":[1800],"attention_rows":{"decide":2,"overdue":1,"bogus_slot":7},"nav_opens":{"inbox":2,"chat":5,"unknown_page":9},"errors":{"error":2,"unhandledrejection":1,"custom":4},"sse_reconnects":{"stale":3,"wake":1,"bogus":9}}"#,
             )
             .expect("first report");
             assert_eq!(first, vec![("chat", 5), ("inbox", 2)]);
@@ -2126,6 +2166,9 @@ mod tests {
             for bad in [
                 r#"{"long_tasks":[-1]}"#,
                 r#"{"interactions":[60001]}"#,
+                r#"{"first_action_ms":[-1]}"#,
+                r#"{"first_action_ms":[300001]}"#,
+                r#"{"attention_rows":{"decide":10001}}"#,
                 r#"{"long_tasks":"x"}"#,
                 r#"{"nav_opens":{"chat":10001}}"#,
                 r#"{"errors":{"error":10001}}"#,
@@ -2143,6 +2186,10 @@ mod tests {
             "steve_web_interaction_seconds_sum{page=\"calendar\"} 0.25",
             "steve_web_patch_apply_seconds_count{page=\"calendar\"} 1",
             "steve_web_transcript_open_seconds_count{page=\"calendar\"} 1",
+            "steve_web_first_action_seconds_count{page=\"calendar\"} 1",
+            "steve_web_first_action_seconds_sum{page=\"calendar\"} 1.8",
+            "steve_attention_rows{slot=\"decide\"} 2",
+            "steve_attention_rows{slot=\"overdue\"} 1",
             "steve_web_nav_opens_total{item=\"chat\"} 5",
             "steve_web_nav_opens_total{item=\"inbox\"} 3",
             "steve_web_nav_opens_total{item=\"todos\"} 3",
@@ -2153,7 +2200,7 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == line), "{line} in {text}");
         }
-        for unknown in ["unknown_page", "custom", "bogus"] {
+        for unknown in ["unknown_page", "custom", "bogus", "bogus_slot"] {
             assert!(
                 !text.contains(unknown),
                 "unknown keys are never exported as labels ({unknown}): {text}"

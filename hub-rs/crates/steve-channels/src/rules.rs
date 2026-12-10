@@ -1,7 +1,6 @@
 //! Response rules: their shape and validation, evaluation against one
-//! inbound message (first match wins, none = `record`, muted = everything but `handoff` becomes
-//! `record`), the `intent` judgement on the model gateway's fast tier, and the “转成流程” compile
-//! into a `kind=response` flow.
+//! inbound message (first match wins, none = `record`), the `intent` judgement on the model
+//! gateway's fast tier, and the “转成流程” compile into a `kind=response` flow.
 //!
 //! Rules only decide what happens next; nothing here sends anything.
 //!
@@ -111,7 +110,7 @@ pub enum When {
     OtherGroup,
 }
 
-pub use steve_store::channel_sends::{Act, ItemMode};
+pub use steve_store::channel_sends::Act;
 
 /// The labels used by the Chinese signal and conversation formats.
 pub(crate) fn action_label(act: Act) -> &'static str {
@@ -119,15 +118,8 @@ pub(crate) fn action_label(act: Act) -> &'static str {
         Act::Reply => "直接回复",
         Act::Draft => "起草，等你批准",
         Act::Record => "只记录",
-        Act::CreateItem(_) => "建事项",
+        Act::CreateItem => "建事项",
         Act::Handoff => "转给你",
-    }
-}
-
-fn quiet_action(act: Act) -> Act {
-    match act {
-        Act::Handoff => Act::Handoff,
-        _ => Act::Record,
     }
 }
 
@@ -176,11 +168,7 @@ impl Rule {
             When::All => json!({"kind": "all"}),
             When::OtherGroup => json!({"kind": "other_group"}),
         };
-        let mut v = json!({"when": when, "act": self.act.code()});
-        if let Act::CreateItem(m) = self.act {
-            v["mode"] = json!(m.code());
-        }
-        v
+        json!({"when": when, "act": self.act.code()})
     }
 }
 
@@ -336,14 +324,14 @@ pub fn parse(v: &Value, mode: Mode) -> ChannelResult<Vec<Rule>> {
             "draft" => Some(Act::Draft),
             "record" => Some(Act::Record),
             "handoff" => Some(Act::Handoff),
-            "create_item" => match r["mode"].as_str() {
-                None | Some("start") => Some(Act::CreateItem(ItemMode::Start)),
-                Some("propose") => Some(Act::CreateItem(ItemMode::Propose)),
-                Some(_) => {
+            "create_item" => {
+                if !r["mode"].is_null() {
                     c.that(&format!("{field}.mode"), false);
                     None
+                } else {
+                    Some(Act::CreateItem)
                 }
-            },
+            }
             _ => {
                 c.that(&format!("{field}.act"), false);
                 None
@@ -551,26 +539,20 @@ pub fn needs_intent_judge(rules: &[Rule], f: &Facts) -> bool {
 pub struct Verdict {
     /// The index of the rule that matched (`None`: none did, so `record`).
     pub rule: Option<usize>,
-    /// The action, after muting.
+    /// The decided action.
     pub act: Act,
-    /// The matched rule's action was turned into `record` by muting.
-    pub muted: bool,
 }
 
-fn verdict_for(rules: &[Rule], index: usize, muted: bool) -> Verdict {
-    let raw = rules[index].act;
-    let act = if muted { quiet_action(raw) } else { raw };
+fn verdict_for(rules: &[Rule], index: usize) -> Verdict {
     Verdict {
         rule: Some(index),
-        act,
-        muted: act != raw,
+        act: rules[index].act,
     }
 }
 
-/// The first rule that holds decides; none = `record`. Muted: everything but `handoff`
-/// becomes `record`. Reachable `intent` rules before the first deterministic match are
-/// deduplicated and evaluated together in a single `judge_first` call.
-pub async fn evaluate(rules: &[Rule], f: &Facts, muted: bool, judge: &dyn IntentJudge) -> Verdict {
+/// The first rule that holds decides; none = `record`. Reachable `intent` rules before the first
+/// deterministic match are deduplicated and evaluated together in a single `judge_first` call.
+pub async fn evaluate(rules: &[Rule], f: &Facts, judge: &dyn IntentJudge) -> Verdict {
     let mut first_det: Option<usize> = None;
     let mut unique_texts: Vec<&str> = Vec::new();
     let mut text_to_rule: Vec<usize> = Vec::new();
@@ -608,16 +590,15 @@ pub async fn evaluate(rules: &[Rule], f: &Facts, muted: bool, judge: &dyn Intent
         && let Some(pos) = judge.judge_first(&unique_texts).await
         && let Some(&rule_idx) = text_to_rule.get(pos)
     {
-        return verdict_for(rules, rule_idx, muted);
+        return verdict_for(rules, rule_idx);
     }
 
     if let Some(i) = first_det {
-        return verdict_for(rules, i, muted);
+        return verdict_for(rules, i);
     }
     Verdict {
         rule: None,
         act: Act::Record,
-        muted: false,
     }
 }
 
@@ -916,6 +897,64 @@ pub fn strip_leading_mentions<'a>(text: &'a str, names: &[String]) -> &'a str {
     t
 }
 
+static UNICODE_NON_INSTRUCTION_CHAR: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:\p{Cf}|\p{Variation_Selector}|\p{P}|\p{Extended_Pictographic})")
+            .expect("valid Unicode trigger separator regex")
+    });
+
+fn is_trigger_separator(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_whitespace() || c.is_ascii_punctuation();
+    }
+    if c.is_whitespace() || crate::disclosure::is_cjk_punct(c) || crate::decide::is_emoji(c) {
+        return true;
+    }
+    let mut buf = [0u8; 4];
+    UNICODE_NON_INSTRUCTION_CHAR.is_match(c.encode_utf8(&mut buf))
+}
+
+/// Whether the text after a trigger word contains a real instruction.
+///
+/// Whitespace, Unicode format characters (`Cf`, such as soft hyphen `U+00AD`, ZWSP/ZWNJ/ZWJ
+/// `U+200B..=U+200D`, LRM/RLM `U+200E..=U+200F`, bidi controls, word joiner `U+2060`, BOM
+/// `U+FEFF`, and tag characters), variation selectors (`U+FE00..=U+FE0F`, `U+E0100..=U+E01EF`),
+/// ASCII/Unicode/CJK punctuation, standalone Unicode emoji, and `@mentions` targeting only
+/// ourselves (`self_mention_names`) are ignored. Digits (including digit keycap sequences such as
+/// `2️⃣`), mentions of anyone else (e.g. `/a @Alice`), and unrecognised tokens (including
+/// provider-specific text tokens, which Hub must not parse) stay intact as instructions.
+pub fn has_trigger_instruction(instruction: &str, self_mention_names: &[&str]) -> bool {
+    let mut self_names: Vec<&str> = self_mention_names
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    self_names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+
+    let mut rest = instruction;
+    while !rest.is_empty() {
+        if let Some(after_at) = rest.strip_prefix('@').or_else(|| rest.strip_prefix('＠'))
+            && let Some(after_name) = self_names.iter().find_map(|name| {
+                let tail = after_at.strip_prefix(name)?;
+                let boundary = tail.chars().next().is_none_or(is_trigger_separator);
+                boundary.then_some(tail)
+            })
+        {
+            rest = after_name;
+            continue;
+        }
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
+        if is_trigger_separator(c) {
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 impl Trigger {
     pub fn from_value(v: &Value) -> Self {
         let list = |k: &str| -> Vec<String> {
@@ -1076,7 +1115,7 @@ fn act_node(id: String, act: Act, owner: &str) -> Option<Node> {
             "起草，等你批准",
             json!({"action": "reply_as", "generate": true, "approve": true}),
         ),
-        Act::CreateItem(m) => ("建事项", json!({"action": "item.create", "mode": m.code()})),
+        Act::CreateItem => ("建事项", json!({"action": "item.create"})),
         Act::Handoff => (
             "转给你",
             json!({"action": "notify", "text": format!("有人找{owner}：{{{{event.summary}}}}")}),
@@ -1095,9 +1134,8 @@ fn act_node(id: String, act: Act, owner: &str) -> Option<Node> {
 /// Compiles rules into a `kind=response` flow graph: `trigger(message, spaces=[space])`,
 /// then a `filter` per run of ordinary rules (one branch per rule) and a `bot` judgement per
 /// `intent` rule, each falling through to the next; every branch leads to its action node
-/// (`reply_as`, `item.create`, `notify`). Muting is compiled in (the flow replaces the rules, so a
-/// muted space stays quiet); a handoff's “我请…来看。” is sent only when not muted.
-pub fn compile(rules: &[Rule], space_id: &str, muted: bool, owner: &str) -> Graph {
+/// (`reply_as`, `item.create`, `notify`).
+pub fn compile(rules: &[Rule], space_id: &str, owner: &str) -> Graph {
     let mut nodes = vec![Node {
         id: "t".into(),
         kind: "trigger".into(),
@@ -1145,18 +1183,12 @@ pub fn compile(rules: &[Rule], space_id: &str, muted: bool, owner: &str) -> Grap
                     on_fail: (i < rules.len()).then(|| "branch:否".to_string()),
                 });
                 link(&mut edges, &from, &id);
-                let act = if muted {
-                    quiet_action(rules[start].act)
-                } else {
-                    rules[start].act
-                };
                 push_act(
                     &mut nodes,
                     &mut edges,
                     (&id, "是"),
                     start,
-                    act,
-                    muted,
+                    rules[start].act,
                     owner,
                 );
                 open = Some((id, "否".into()));
@@ -1189,9 +1221,8 @@ pub fn compile(rules: &[Rule], space_id: &str, muted: bool, owner: &str) -> Grap
                 });
                 link(&mut edges, &from, &id);
                 for (k, r) in rules.iter().enumerate().take(i).skip(start) {
-                    let act = if muted { quiet_action(r.act) } else { r.act };
                     let label = format!("规则{}", k + 1);
-                    push_act(&mut nodes, &mut edges, (&id, &label), k, act, muted, owner);
+                    push_act(&mut nodes, &mut edges, (&id, &label), k, r.act, owner);
                 }
                 open = Some((id, "都不符合".into()));
             }
@@ -1222,9 +1253,8 @@ pub fn compile(rules: &[Rule], space_id: &str, muted: bool, owner: &str) -> Grap
         });
         link(&mut edges, &from, &id);
         for (k, r) in rules.iter().enumerate().take(i).skip(start) {
-            let act = if muted { quiet_action(r.act) } else { r.act };
             let label = format!("规则{}", k + 1);
-            push_act(&mut nodes, &mut edges, (&id, &label), k, act, muted, owner);
+            push_act(&mut nodes, &mut edges, (&id, &label), k, r.act, owner);
         }
         // an `all` rule ends the chain: nothing after it is reachable
         if tail && !rules[start..i].iter().any(|r| r.when == When::All) {
@@ -1240,7 +1270,6 @@ fn push_act(
     from: (&str, &str),
     k: usize,
     act: Act,
-    muted: bool,
     owner: &str,
 ) {
     let Some(n) = act_node(format!("a{}", k + 1), act, owner) else {
@@ -1253,7 +1282,7 @@ fn push_act(
         to: id.clone(),
         label: from.1.into(),
     });
-    if act == Act::Handoff && !muted {
+    if act == Act::Handoff {
         let ack = format!("k{}", k + 1);
         nodes.push(Node {
             id: ack.clone(),
@@ -1326,7 +1355,7 @@ pub fn to_flow(
         });
     let rules = load(set.rules.as_ref().unwrap_or(&account), mode);
     let owner = crate::personas::owner_name_for_space(w, ws, &s.id)?;
-    let graph = compile(&rules, &s.id, set.muted, &owner);
+    let graph = compile(&rules, &s.id, &owner);
     let graph = match nodes {
         Some(reg) => steve_flow::graph::validate(&graph.to_value(), reg).map_err(ApiError::rule)?,
         None => graph,
@@ -1408,7 +1437,12 @@ fn set_flow(
         space,
         &json!({ "flow_id": flow.or(before.flow_id.as_deref()) }),
     )?;
-    steve_store::channel_spaces::registration::emit(w, &viewer.ws, space);
+    steve_store::channel_spaces::registration::emit(
+        w,
+        &viewer.ws,
+        space,
+        steve_types::SpaceEventKind::Config,
+    );
     Ok(())
 }
 
@@ -1425,7 +1459,7 @@ mod tests {
         let r = rules(json!([
             {"when": {"kind": "mention_or_dm"}, "act": "reply"},
             {"when": {"kind": "keyword", "words": ["告警", " 部署 "]}, "act": "reply"},
-            {"when": {"kind": "intent", "text": "需要动手操作"}, "act": "create_item", "mode": "start"},
+            {"when": {"kind": "intent", "text": "需要动手操作"}, "act": "create_item"},
             {"when": {"kind": "hours", "outside": true}, "act": "handoff"},
             {"when": {"kind": "all"}, "act": "record"}
         ]));
@@ -1440,7 +1474,6 @@ mod tests {
             to_value(&r)[3]["when"],
             json!({"kind": "hours", "outside": true, "start": "09:00", "end": "18:00", "days": [1, 2, 3, 4, 5]})
         );
-        assert_eq!(to_value(&r)[2]["mode"], json!("start"));
     }
 
     #[test]
@@ -1466,6 +1499,10 @@ mod tests {
         assert_eq!(
             bad(json!([{"when": {"kind": "hours", "start": "9点"}, "act": "reply"}])),
             "参数不对：rules.0.when.start"
+        );
+        assert_eq!(
+            bad(json!([{"when": {"kind": "all"}, "act": "create_item", "mode": "propose"}])),
+            "参数不对：rules.0.mode"
         );
         let many: Vec<Value> = (0..21)
             .map(|_| json!({"when": {"kind": "all"}, "act": "record"}))
@@ -1602,6 +1639,70 @@ mod tests {
     }
 
     #[test]
+    fn trigger_instruction_requires_non_separator_content() {
+        let self_names = ["Steve", "Steve Smith", "林知远"];
+        for bare in [
+            "",
+            "   \t\n\u{3000}",
+            "\u{200B}\u{FEFF}",
+            "\u{200C}",
+            "\u{200D}",
+            "\u{200E}\u{200F}",
+            "\u{00AD}",
+            "\u{FE0E}\u{FE0F}",
+            "\u{2066}\u{2069}\u{061C}",
+            "!?...,;:",
+            "！？。，、…—（）「」",
+            "👍",
+            "😀",
+            "🙏",
+            "❤️",
+            "❤\u{FE0F}",
+            "👍🏽",
+            "👨\u{200D}👩\u{200D}👧\u{200D}👦",
+            "🇨🇳",
+            "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+            "#\u{FE0F}\u{20E3}",
+            "*\u{FE0F}\u{20E3}",
+            "@",
+            "@林知远",
+            "＠林知远！",
+            "@林知远👍",
+            "@林知远\u{200D}\u{FE0F}",
+            "@Steve Smith @林知远，？",
+            "@Steve@林知远",
+            "，@Steve\u{200B}！",
+        ] {
+            assert!(
+                !has_trigger_instruction(bare, &self_names),
+                "expected bare instruction for {bare:?}"
+            );
+        }
+
+        for real in [
+            "帮我总结",
+            "ok",
+            "1",
+            "0\u{FE0F}\u{20E3}",
+            "2\u{FE0F}\u{20E3}",
+            "9\u{FE0F}\u{20E3}",
+            "①",
+            "[ThumbsUp]",
+            "👍 帮我看看",
+            "@Alice",
+            "@林知远2",
+            "@林知远 帮我看下",
+            "@Steve，回复他同意",
+            "？总结一下",
+        ] {
+            assert!(
+                has_trigger_instruction(real, &self_names),
+                "expected non-bare instruction for {real:?}"
+            );
+        }
+    }
+
+    #[test]
     fn judgement_answers() {
         assert!(parse_judgement("{\"match\": true}"));
         assert!(!parse_judgement("好的：{\"match\": false}"));
@@ -1723,7 +1824,7 @@ mod tests {
             {"when": {"kind": "mention"}, "act": "handoff"},
             {"when": {"kind": "all"}, "act": "record"}
         ]));
-        let g = compile(&r, "spc_1", false, "Alice");
+        let g = compile(&r, "spc_1", "Alice");
         let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids, ["t", "f1", "a1", "a2", "b3", "a3", "f4", "a4", "k4"]);
         let e: Vec<(&str, &str, &str)> = g
@@ -1747,10 +1848,6 @@ mod tests {
         assert!(e.contains(&("f1", "b3", "其他")));
         assert!(e.contains(&("b3", "f4", "否")));
         assert_eq!(g.trigger().expect("t").config["spaces"], json!(["spc_1"]));
-        // muted: only the handoff is left, without the ack
-        let m = compile(&r, "spc_1", true, "Alice");
-        let ids: Vec<&str> = m.nodes.iter().map(|n| n.id.as_str()).collect();
-        assert_eq!(ids, ["t", "f1", "b3", "f4", "a4"]);
     }
 
     #[test]
@@ -1807,7 +1904,7 @@ mod tests {
             batches: Mutex::new(vec![]),
             reply: Some(0),
         };
-        let v = evaluate(&rs, &urgent, false, &spy).await;
+        let v = evaluate(&rs, &urgent, &spy).await;
         assert_eq!((v.rule, v.act), (Some(0), Act::Handoff));
         assert!(spy.batches.lock().unwrap().is_empty());
 
@@ -1823,7 +1920,7 @@ mod tests {
             batches: Mutex::new(vec![]),
             reply: Some(1),
         };
-        let v = evaluate(&rs, &normal, false, &spy).await;
+        let v = evaluate(&rs, &normal, &spy).await;
         assert_eq!((v.rule, v.act), (Some(3), Act::Draft));
         assert_eq!(
             *spy.batches.lock().unwrap(),
@@ -1835,7 +1932,7 @@ mod tests {
             batches: Mutex::new(vec![]),
             reply: None,
         };
-        let v = evaluate(&rs, &normal, false, &spy).await;
+        let v = evaluate(&rs, &normal, &spy).await;
         assert_eq!((v.rule, v.act), (Some(4), Act::Reply));
     }
 
@@ -1884,7 +1981,7 @@ mod tests {
             {"when": {"kind": "intent", "text": "询问报价"}, "act": "draft"},
             {"when": {"kind": "mention"}, "act": "reply"}
         ]));
-        let g = compile(&r, "spc_1", false, "Alice");
+        let g = compile(&r, "spc_1", "Alice");
         let bot_nodes: Vec<&Node> = g.nodes.iter().filter(|n| n.kind == "bot").collect();
         assert_eq!(
             bot_nodes.len(),

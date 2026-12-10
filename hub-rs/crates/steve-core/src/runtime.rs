@@ -212,9 +212,31 @@ impl Default for NodeLoadSnapshot {
     }
 }
 
+/// Live link, execution policy, and harness readiness snapshot for a non-local remote Node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteNodeSnapshot {
+    pub id: String,
+    pub name: String,
+    pub online: bool,
+    pub paused: bool,
+    pub upgrade_only: bool,
+    pub offline_reason: Option<steve_types::devices::NodeOfflineReason>,
+    pub transport: Option<String>,
+    pub rtt_ms: Option<i64>,
+    pub exec_allowed: Option<bool>,
+    pub confinement: Option<steve_node_api::ConfinementStatus>,
+    pub ready_harnesses: Vec<String>,
+    pub unavailable_harnesses: Vec<String>,
+}
+
 /// Where sessions run (the Hub routes them to their Nodes): per-session harnesses, the prompt
 /// queue, permissions, and the release hold.
 pub trait AgentRuntime: Send + Sync {
+    /// Inspect non-local remote Nodes visible in `workspace` via the Node channel.
+    fn inspect_remote_nodes(&self, _workspace: &str) -> Result<Vec<RemoteNodeSnapshot>> {
+        Ok(vec![])
+    }
+
     /// Assess one authorized binding against the current Node and its capability report.
     fn assess_placement_node(
         &self,
@@ -271,6 +293,18 @@ pub trait AgentRuntime: Send + Sync {
         choice: &steve_node_api::HarnessChoice,
     ) -> Result<()> {
         self.can_run(item_id, bot_id, &choice.harness)
+    }
+    /// Validates that an item-less read-only conversation scope session in workspace `ws` may run
+    /// with `bot_id` and `choice` against the Bot's authorized workspace Nodes, without looking up
+    /// an item row.
+    fn can_run_scope_choice(
+        &self,
+        ws: &str,
+        bot_id: &str,
+        choice: &steve_node_api::HarnessChoice,
+    ) -> Result<()> {
+        let _ = (ws, bot_id, choice);
+        Ok(())
     }
     /// Whether `harness` declares a native `append_system_context` channel for personal context.
     fn supports_append_system_context(&self, harness: &str) -> bool {
@@ -331,10 +365,19 @@ pub trait AgentRuntime: Send + Sync {
     /// Interrupt that turn, only while it is still the one running; [`Stop::NotRunning`] otherwise.
     /// Errors when the backend cannot tell (its store failed, its Node is stopped).
     fn stop(&self, turn: &Running) -> Result<Stop>;
+    /// Interrupt `turn` after ensuring its opening/turn prompt is written before sending cancel.
+    fn stop_after_prompt(&self, turn: &Running) -> Result<Stop>;
     /// Interrupt whatever runs now ([`Self::running`] then [`Self::stop`]).
     fn cancel(&self, session_id: &str) -> Result<Stop> {
         match self.running(session_id) {
             Some(r) => self.stop(&r),
+            None => Ok(Stop::NotRunning),
+        }
+    }
+    /// Interrupt whatever runs now via [`Self::stop_after_prompt`].
+    fn cancel_after_prompt(&self, session_id: &str) -> Result<Stop> {
+        match self.running(session_id) {
+            Some(r) => self.stop_after_prompt(&r),
             None => Ok(Stop::NotRunning),
         }
     }

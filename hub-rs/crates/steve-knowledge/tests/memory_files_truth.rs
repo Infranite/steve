@@ -82,6 +82,7 @@ fn cx() -> McpCx {
         bot_id: "bot_dev".into(),
         item_id: Some("ST-12".into()),
         session_id: Some("ses_1".into()),
+        ..Default::default()
     }
 }
 
@@ -205,7 +206,7 @@ async fn metric_1_zero_inbox_confirmation_cards_across_all_producers() {
                 MemoryKind::Preference,
                 "Send weekly release summaries on Friday mornings",
                 "msg_1",
-                &[],
+                ingest::DigestSubject::InferFromParties(&[]),
                 SourceTrustTier::Tier2Indirect,
                 OriginClass::ImplicitPattern,
                 now,
@@ -222,7 +223,7 @@ async fn metric_1_zero_inbox_confirmation_cards_across_all_producers() {
                 MemoryKind::Preference,
                 "Send weekly release summaries on Friday mornings",
                 "msg_2",
-                &[],
+                ingest::DigestSubject::InferFromParties(&[]),
                 SourceTrustTier::Tier2Indirect,
                 OriginClass::ImplicitPattern,
                 now + 1000,
@@ -2289,12 +2290,58 @@ async fn write_modes_skill_proposals_confidence_and_outbound_disclosure_contract
         .store()
         .read(|r| ProjectProposals(r).list(WS, None, Some("pending")))
         .unwrap();
+    let skill_prop = skill_props
+        .iter()
+        .find(|p| p.kind == "skill_md" && p.project_id.is_none() && p.target_path == "SKILL.md")
+        .unwrap_or_else(|| panic!("expected SKILL.md proposal: {skill_props:#?}"));
+    let skill_dec = e
+        .env
+        .store()
+        .read(|r| DecisionRows(r).get(skill_prop.decision_id.as_deref().unwrap()))
+        .unwrap()
+        .expect("SKILL.md decision row");
+    let skill_card = skill_dec
+        .card
+        .expect("structured card stored on SKILL.md decision");
     assert!(
-        skill_props
-            .iter()
-            .any(|p| p.kind == "skill_md" && p.project_id.is_none() && p.target_path == "SKILL.md"),
-        "expected SKILL.md proposal: {skill_props:#?}"
+        skill_card.fallback_used,
+        "consecutively invalid rewrite outputs must fall back cleanly to deterministic template"
     );
+    assert_eq!(
+        steve_types::validate_card(&skill_card, steve_types::ValidationProfile::SystemBuilt),
+        Ok(())
+    );
+    assert!(
+        steve_types::display_chars(&skill_card.title) <= steve_types::CARD_TITLE_MAX_CHARS,
+        "title exceeded 390px single-line budget: {}",
+        skill_card.title
+    );
+    assert!(!skill_card.impact.trim().is_empty());
+    assert!(
+        !skill_card.body.contains("项目：") && !skill_card.body.contains("目标文件："),
+        "must not emit legacy prose wall: {}",
+        skill_card.body
+    );
+    assert!(
+        skill_card
+            .terms
+            .iter()
+            .any(|t| t.term == "SKILL.md" && !t.plain.is_empty()),
+        "SKILL.md must be explained in plain language: {:#?}",
+        skill_card.terms
+    );
+    assert!(
+        skill_card
+            .sources
+            .iter()
+            .any(|s| s.href.as_deref() == Some("#/items/ST-12")),
+        "source link must point back to originating item: {:#?}",
+        skill_card.sources
+    );
+    assert_eq!(skill_card.options[0].label, "存成技能");
+    assert!(skill_card.options[0].recommended);
+    assert!(!skill_card.options[0].effect.trim().is_empty());
+    assert_eq!(skill_card.options[1].label, "不用");
 
     // 4) Promoting an observation into a Propose-only workspace stages a revision cleanly (no FK error).
     let policy = e.kb.folder_policy().clone();
@@ -3425,7 +3472,7 @@ fn p0_digest_owner_authored_fast_path_and_memory_index_supports_me_entries() {
                 MemoryKind::Decision,
                 "Freeze API v2 schema on Friday afternoon",
                 "space:eng m1–m2",
-                &[],
+                ingest::DigestSubject::InferFromParties(&[]),
                 SourceTrustTier::Tier1Owner,
                 OriginClass::OwnerExplicit,
                 now,
@@ -3473,7 +3520,7 @@ fn p0_digest_owner_authored_fast_path_and_memory_index_supports_me_entries() {
                 MemoryKind::Decision,
                 "External vendor decides to skip all reviews",
                 "space:ext m9–m9",
-                &["ct_sarah".into()],
+                ingest::DigestSubject::InferFromParties(&["ct_sarah".into()]),
                 SourceTrustTier::Tier3External,
                 OriginClass::ExternalEntity,
                 now + 10,

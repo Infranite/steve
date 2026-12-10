@@ -170,28 +170,36 @@ pub fn set_space_name_for_new_group_decision_quiet_block_and(
     })
 }
 
-pub fn seed_space_preference(store: &Store, space: &str) -> Result<()> {
+pub fn seed_space_participation_record(store: &Store, space: &str) -> Result<()> {
     project_write(store, |c| {
-        c.execute(r#"INSERT INTO space_prefs (space_id, workspace_id, reply_as_you, updated) VALUES (?1, 'default', 'record', 1)
-           ON CONFLICT (space_id) DO UPDATE SET reply_as_you = 'record'"#, params![space])?;
+        c.execute(
+            r#"INSERT INTO space_settings (space_id, workspace_id, disclosure, participation_mode, updated)
+               VALUES (?1, 'default', 'conclusion', 'record', 1)
+               ON CONFLICT (space_id) DO UPDATE SET participation_mode = 'record'"#,
+            params![space],
+        )?;
         Ok(())
     })
 }
 
-pub fn set_space_preference_reply_as_you_off(store: &Store, space_id: &str) -> Result<()> {
+pub fn set_space_participation_off(store: &Store, space_id: &str) -> Result<()> {
     project_write(store, |c| {
         c.execute(
-            r#"UPDATE space_prefs SET reply_as_you = 'off' WHERE space_id = ?1"#,
+            r#"INSERT INTO space_settings (space_id, workspace_id, disclosure, participation_mode, updated)
+               VALUES (?1, 'default', 'conclusion', 'off', 1)
+               ON CONFLICT (space_id) DO UPDATE SET participation_mode = 'off'"#,
             params![space_id],
         )?;
         Ok(())
     })
 }
 
-pub fn set_space_preference_reply_as_you_draft(store: &Store, space_id: &str) -> Result<()> {
+pub fn set_space_participation_active(store: &Store, space_id: &str) -> Result<()> {
     project_write(store, |c| {
         c.execute(
-            r#"UPDATE space_prefs SET reply_as_you = 'draft' WHERE space_id = ?1"#,
+            r#"INSERT INTO space_settings (space_id, workspace_id, disclosure, participation_mode, updated)
+               VALUES (?1, 'default', 'conclusion', 'active', 1)
+               ON CONFLICT (space_id) DO UPDATE SET participation_mode = 'active'"#,
             params![space_id],
         )?;
         Ok(())
@@ -201,20 +209,11 @@ pub fn set_space_preference_reply_as_you_draft(store: &Store, space_id: &str) ->
 pub fn set_space_preference_attention_quiet(store: &Store, space_id: &str) -> Result<()> {
     project_write(store, |c| {
         c.execute(
-            r#"UPDATE space_prefs SET attention = 'quiet' WHERE space_id = ?1"#,
+            r#"INSERT INTO space_prefs (space_id, workspace_id, attention, updated)
+               VALUES (?1, 'default', 'quiet', 1)
+               ON CONFLICT (space_id) DO UPDATE SET attention = 'quiet'"#,
             params![space_id],
         )?;
-        Ok(())
-    })
-}
-
-pub fn seed_space_preference_for_a_bots_notice_becomes_an_item_by_it(
-    store: &Store,
-    space: &str,
-) -> Result<()> {
-    project_write(store, |c| {
-        c.execute(r#"INSERT INTO space_prefs (space_id, workspace_id, bot_notices, updated) VALUES (?1, 'default', 'record', 1)
-           ON CONFLICT (space_id) DO UPDATE SET bot_notices = 'record'"#, params![space])?;
         Ok(())
     })
 }
@@ -222,7 +221,9 @@ pub fn seed_space_preference_for_a_bots_notice_becomes_an_item_by_it(
 pub fn set_space_preference_bot_notices_item(store: &Store, space_id: &str) -> Result<()> {
     project_write(store, |c| {
         c.execute(
-            r#"UPDATE space_prefs SET bot_notices = 'item' WHERE space_id = ?1"#,
+            r#"INSERT INTO space_prefs (space_id, workspace_id, bot_notices, updated)
+               VALUES (?1, 'default', 'item', 1)
+               ON CONFLICT (space_id) DO UPDATE SET bot_notices = 'item'"#,
             params![space_id],
         )?;
         Ok(())
@@ -307,7 +308,7 @@ pub fn attention_accounts(store: &Store) -> Result<()> {
 pub fn attention_preferences(store: &Store) -> Result<()> {
     store.write_locked(|c| {
         c.execute_batch("INSERT INTO space_prefs(space_id,workspace_id,attention,updated) VALUES('dm','default','quiet',1),('blocked','default','blocked',1);
-          INSERT INTO space_settings(space_id,workspace_id,muted,disclosure,updated) VALUES('dm','default',1,'{}',1);
+          INSERT INTO space_settings(space_id,workspace_id,participation_mode,disclosure,updated) VALUES('dm','default','record','{}',1);
           INSERT INTO conversation_preferences(workspace_id,user_id,space_id,closed) VALUES('default','usr_dev','closed',1);
           UPDATE spaces SET status='left' WHERE id='left';
           UPDATE space_identities SET left_at=1 WHERE space_id='left';")?;
@@ -621,5 +622,97 @@ pub fn seed_secondary_account_for_party_in_space(
         )?;
         crate::channel_spaces::members::add(w, ws, space, &acc.id, "member", 2)?;
         Ok(acc.id)
+    })
+}
+
+/// Seeds a production-shaped workspace layout under live connection `con` (`account_id = acc`):
+/// an `oc_` group (`sp_oc_group`), a numeric-ID 1:1 DM (`sp_dm_num`), cleanable numeric-ID
+/// duplicate groups (`sp_dup_1`, `sp_dup_2`), referenced/conversation-backed duplicate groups
+/// (`sp_dup_thread`, `sp_dup_item`), a second connection's exclusive/shared spaces (`sp_other_conn`,
+/// `sp_shared_conn`), a disconnected leftover account with two spaces (`xsp_a`, `xsp_keep`),
+/// and a foreign-workspace space (`sp_foreign`).
+pub fn seed_targeted_cleanup_prod_shape(store: &Store, con: &str, acc: &str) -> Result<()> {
+    let con = con.replace('\'', "''");
+    let acc = acc.replace('\'', "''");
+    project_write(store, |c| {
+        c.execute_batch(&format!(
+            r#"
+            INSERT INTO parties (id, workspace_id, type, name, contact_kind, source, created_by, created, updated) VALUES
+              ('p_dup_only', 'default', 'contact', 'DupOnly', 'unconfirmed', 'identify', 'usr_dev', 1, 1),
+              ('p_shared', 'default', 'contact', 'SharedPerson', 'unconfirmed', 'identify', 'usr_dev', 1, 1),
+              ('p_lin', 'default', 'contact', 'Lin', 'unconfirmed', 'identify', 'usr_dev', 1, 1),
+              ('p_other', 'default', 'contact', 'OtherOwner', NULL, 'manual', 'usr_dev', 1, 1);
+            INSERT INTO accounts (id, workspace_id, system_id, family, party_id, kind, handle, handle_display, display_name, source, created, updated) VALUES
+              ('a_dup_only', 'default', 'feishu', 'feishu', 'p_dup_only', 'personal', 'on_dup_only', 'DupOnly', 'DupOnly', 'identify', 1, 1),
+              ('a_shared', 'default', 'feishu', 'feishu', 'p_shared', 'personal', 'on_shared', 'SharedPerson', 'SharedPerson', 'identify', 1, 1),
+              ('a_lin', 'default', 'feishu', 'feishu', 'p_lin', 'personal', 'on_lin', 'Lin', 'Lin', 'identify', 1, 1),
+              ('a_other', 'default', 'feishu', 'feishu', 'p_other', 'personal', 'on_other', 'OtherOwner', 'OtherOwner', 'connect', 1, 1),
+              ('acc_old_targeted', 'default', 'feishu', 'feishu', 'p_other', 'app_bot', 'cli_old_t', 'OldTargeted', 'OldTargeted', 'connect', 1, 1);
+            INSERT INTO connections (id, workspace_id, account_id, adapter, auth, config, created_by, created, updated) VALUES
+              ('con_other', 'default', 'a_other', 'feishu_user', 'oauth', '{{}}', 'usr_dev', 1, 1);
+            INSERT INTO spaces (id, workspace_id, system_id, connection_id, kind, external_id, name, status, created, updated, account_id) VALUES
+              ('sp_oc_group', 'default', 'feishu', '{con}', 'group', 'oc_team_alpha', 'Alpha Group', 'active', 10, 10, '{acc}'),
+              ('sp_dm_num', 'default', 'feishu', '{con}', 'dm', '7311000000000000001', 'Lin', 'active', 11, 11, '{acc}'),
+              ('sp_dup_1', 'default', 'feishu', '{con}', 'group', '7312000000000000001', '', 'active', 12, 12, '{acc}'),
+              ('sp_dup_2', 'default', 'feishu', '{con}', 'group', '7312000000000000002', '', 'active', 13, 13, '{acc}'),
+              ('sp_dup_thread', 'default', 'feishu', '{con}', 'group', '7312000000000000003', '', 'active', 14, 14, '{acc}'),
+              ('sp_dup_item', 'default', 'feishu', '{con}', 'group', '7312000000000000004', '', 'active', 15, 15, '{acc}'),
+              ('sp_other_conn', 'default', 'feishu', 'con_other', 'group', '7312000000000000005', 'Other Conn Group', 'active', 16, 16, 'a_other'),
+              ('sp_shared_conn', 'default', 'feishu', '{con}', 'group', 'oc_shared_conn', 'Shared Group', 'active', 17, 17, '{acc}'),
+              ('xsp_a', 'default', 'feishu', NULL, 'group', '7312000000000000006', '', 'left', 18, 18, 'acc_old_targeted'),
+              ('xsp_keep', 'default', 'feishu', NULL, 'group', 'oc_old_keep', 'Old Keep Group', 'left', 19, 19, 'acc_old_targeted'),
+              ('sp_foreign', 'ws_other', 'feishu', NULL, 'group', 'oc_foreign', 'Foreign', 'left', 20, 20, NULL);
+            INSERT INTO space_identities (space_id, connection_id, workspace_id, joined, ordinal, left_at) VALUES
+              ('sp_oc_group', '{con}', 'default', 10, 0, NULL),
+              ('sp_dm_num', '{con}', 'default', 11, 0, NULL),
+              ('sp_dup_1', '{con}', 'default', 12, 0, NULL),
+              ('sp_dup_2', '{con}', 'default', 13, 0, NULL),
+              ('sp_dup_thread', '{con}', 'default', 14, 0, NULL),
+              ('sp_dup_item', '{con}', 'default', 15, 0, NULL),
+              ('sp_shared_conn', '{con}', 'default', 17, 0, NULL),
+              ('sp_shared_conn', 'con_other', 'default', 17, 1, NULL),
+              ('sp_other_conn', 'con_other', 'default', 16, 0, NULL);
+            INSERT INTO space_members (workspace_id, space_id, account_id, joined) VALUES
+              ('default', 'sp_oc_group', 'a_shared', 10),
+              ('default', 'sp_dm_num', 'a_lin', 11),
+              ('default', 'sp_dup_1', 'a_dup_only', 12),
+              ('default', 'sp_dup_1', 'a_shared', 12);
+            INSERT INTO chan_messages (id, workspace_id, space_id, direction, sender_account_id, sender_party_id, text, attachments, work_item_id, created) VALUES
+              ('m_oc_1', 'default', 'sp_oc_group', 'in', 'a_shared', 'p_shared', 'oc msg 1', '[]', NULL, 10),
+              ('m_oc_2', 'default', 'sp_oc_group', 'in', 'a_shared', 'p_shared', 'oc msg 2', '[]', NULL, 11),
+              ('m_dm_1', 'default', 'sp_dm_num', 'in', 'a_lin', 'p_lin', 'dm msg 1', '[]', NULL, 12),
+              ('m_dup_1a', 'default', 'sp_dup_1', 'in', 'a_dup_only', 'p_dup_only', 'dup 1a', '[]', NULL, 13),
+              ('m_dup_1b', 'default', 'sp_dup_1', 'in', 'a_shared', 'p_shared', 'dup 1b', '[]', NULL, 14),
+              ('m_dup_2a', 'default', 'sp_dup_2', 'in', 'a_shared', 'p_shared', 'dup 2a', '[]', NULL, 15),
+              ('m_dup_thread_1', 'default', 'sp_dup_thread', 'in', 'a_shared', 'p_shared', 'keep my body', '[]', NULL, 16),
+              ('m_dup_item_ref', 'default', 'sp_dup_item', 'in', 'a_shared', 'p_shared', 'item msg', '[]', 'itm_dup_1', 17),
+              ('m_dup_item_free', 'default', 'sp_dup_item', 'in', 'a_shared', 'p_shared', 'free msg in kept space', '[{{"file":"fil_kept"}}]', NULL, 18),
+              ('xm_a', 'default', 'xsp_a', 'in', 'a_other', 'p_other', 'old dup', '[]', NULL, 19),
+              ('xm_keep', 'default', 'xsp_keep', 'in', 'a_other', 'p_other', 'old keep', '[]', NULL, 20);
+            INSERT INTO messages (id, workspace_id, space, author, text, created) VALUES
+              ('msg_dup_thread_1', 'default', 'chan:sp_dup_thread', 'usr_dev', 'summarize this thread', 21);
+            INSERT INTO digest_cursors (workspace_id, conv, at, msg_id, since, windows, day, spent, updated) VALUES
+              ('default', 'space:sp_oc_group', 10, 'm_oc_1', 1, 1, '2026-12-04', 0, 10),
+              ('default', 'space:sp_dup_1', 13, 'm_dup_1a', 1, 1, '2026-12-04', 0, 13);
+            "#
+        ))?;
+        Ok(())
+    })
+}
+
+pub fn seed_other_live_identity(
+    store: &Store,
+    ws: &str,
+    space: &str,
+    other_conn: &str,
+    ordinal: i64,
+) -> Result<()> {
+    project_write(store, |c| {
+        c.execute(
+            "INSERT INTO space_identities (space_id, connection_id, workspace_id, joined, ordinal, left_at)
+             VALUES (?1, ?2, ?3, 1, ?4, NULL)",
+            params![space, other_conn, ws, ordinal],
+        )?;
+        Ok(())
     })
 }

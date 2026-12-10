@@ -186,6 +186,8 @@ pub struct Layers {
     /// Owner-voice cross-context reasoning hits (#275), passed into disclosure auditing without
     /// duplicating Layer 6 anchors in Layer 7.
     pub cross_hits: Vec<Hit>,
+    /// Typed provenance markers for prompt inputs that forbid skipping step 3 disclosure review.
+    pub untracked_inputs: Vec<crate::deliver::UntrackedInput>,
     /// Layer 7 was found without the meaning search (the knowledge store's semantic pass failed).
     pub kb_semantic_down: bool,
     /// Where and why ([`H_OCCASION`]), rendered; empty: no such block.
@@ -526,11 +528,7 @@ fn is_owner_trigger(r: &mut impl steve_store::Read, plan: &Plan) -> ChannelResul
         return Ok(false);
     }
     let owner_uid = owner_user(r, &plan.ws, &plan.connection_id)?;
-    if steve_store::Members::new(r)
-        .role(&plan.ws, &owner_uid)?
-        .as_deref()
-        != Some("owner")
-    {
+    if !steve_store::Members::new(r).is_owner(&plan.ws, &owner_uid)? {
         return Ok(false);
     }
     let (conn_account, _) = bindings::connection_account(r, &plan.ws, &plan.connection_id)?;
@@ -666,6 +664,7 @@ fn gather_from_snapshot(
         lines: mut anchors,
         ids: mut anchor_ids,
         objects: objs,
+        mut untracked_inputs,
     } = gather_anchors(r, &viewer, plan, &space, internal_name, now)?;
 
     // the conversation and the message
@@ -677,6 +676,11 @@ fn gather_from_snapshot(
         opts.history.unwrap_or(HISTORY),
         now,
     )?;
+    if !talk.pending.is_empty()
+        && !untracked_inputs.contains(&crate::deliver::UntrackedInput::PendingDraft)
+    {
+        untracked_inputs.push(crate::deliver::UntrackedInput::PendingDraft);
+    }
     let recent = talk.conversation.texts.clone();
 
     // 6b (#275): on Mode::Own, assemble cross-context (reusing #573's `owner_personal_mems` plus
@@ -692,12 +696,22 @@ fn gather_from_snapshot(
             &anchor_ids,
             now,
         )?;
+        if cross.reasoning_hits.iter().any(|h| h.obj_type == "item")
+            && !untracked_inputs.contains(&crate::deliver::UntrackedInput::CrossContextItem)
+        {
+            untracked_inputs.push(crate::deliver::UntrackedInput::CrossContextItem);
+        }
         anchors.extend(cross.blocks);
         anchor_ids.extend(cross.ids);
         cross.reasoning_hits
     } else {
         Vec::new()
     };
+    if opts.research.is_some()
+        && !untracked_inputs.contains(&crate::deliver::UntrackedInput::Research)
+    {
+        untracked_inputs.push(crate::deliver::UntrackedInput::Research);
+    }
 
     // 3, on your own account: your messages and habits in this situation, your verdicts on drafts.
     // Omitted when the owner triggers Steve directly: Steve replies as an assistant, not mimicking
@@ -753,6 +767,7 @@ fn gather_from_snapshot(
         anchor_ids,
         hits,
         cross_hits,
+        untracked_inputs,
         kb_semantic_down,
         occasion: talk.occasion,
         owner_block: talk.owner_block,
@@ -837,6 +852,7 @@ struct GatheredAnchors {
     lines: Vec<String>,
     ids: Vec<String>,
     objects: Vec<ObjRef>,
+    untracked_inputs: Vec<crate::deliver::UntrackedInput>,
 }
 
 fn gather_anchors(
@@ -850,6 +866,7 @@ fn gather_anchors(
     let ws = &plan.ws;
     let mut anchors: Vec<String> = Vec::new();
     let mut anchor_ids: Vec<String> = Vec::new();
+    let mut untracked_inputs: Vec<crate::deliver::UntrackedInput> = Vec::new();
     let mut objs = vec![ObjRef::new("space", &space.id)];
     if let Some(party) = &plan.sender_party_id {
         objs.push(ObjRef::new("party", party));
@@ -858,7 +875,19 @@ fn gather_anchors(
         if let Some(card) = cards.first() {
             anchors.push(format!("发送人（括号里是披露级别）：\n{}", card.text));
             anchor_ids.push(format!("party:{}", card.party_id));
-            anchor_ids.extend(card.mems.iter().map(|m| format!("mem:{}", m.id)));
+            anchor_ids.extend(
+                card.mems
+                    .iter()
+                    .map(steve_modules::contacts::CardMem::anchor_id),
+            );
+            if card.visibility != steve_store::base::Visibility::Workspace
+                || card
+                    .attrs
+                    .iter()
+                    .any(|a| a.level != steve_store::base::Level::Public)
+            {
+                untracked_inputs.push(crate::deliver::UntrackedInput::ContactCardAttr);
+            }
         }
     }
     if anchors.is_empty() {
@@ -934,6 +963,7 @@ fn gather_anchors(
         lines: anchors,
         ids: anchor_ids,
         objects: objs,
+        untracked_inputs,
     })
 }
 
@@ -1339,6 +1369,9 @@ impl Composer {
         };
         let second = self.generate_once(ch, plan, &again, media).await?;
         let mut r = settle_revised(&first.reply, second.reply, second.style.as_ref());
+        for input in &first.reply.generation.untracked_inputs {
+            r.generation.record_untracked_input(*input);
+        }
         r.generation.revised = found;
         Ok(r)
     }
@@ -1465,6 +1498,14 @@ impl Composer {
             .as_ref()
             .map(crate::voice::Voice::inputs)
             .unwrap_or_default();
+        for input in layers.untracked_inputs {
+            reply.generation.record_untracked_input(input);
+        }
+        if layers.research.is_some() {
+            reply
+                .generation
+                .record_untracked_input(crate::deliver::UntrackedInput::Research);
+        }
         Ok(Once {
             reply,
             unreadable: layers.unreadable

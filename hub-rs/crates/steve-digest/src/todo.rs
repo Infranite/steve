@@ -17,6 +17,8 @@
 //! A digest writes todos straight in (`source = steve`, marked “Steve 记的”), without asking; every change can
 //! be undone ([`crate::changes`]).
 
+use std::collections::HashMap;
+
 use chrono::{Days, Months, NaiveDate, NaiveDateTime};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,8 +26,12 @@ use steve_store::base::{
     ObjRef,
     links::{LinkKey, Links, NewLink},
 };
-use steve_store::digest::{Matters, Todo, TodoInput, Todos};
-use steve_store::{ChannelSources, Contacts, ItemReads, MailSources, Members, Read, StoreError, W};
+use steve_store::digest::{Matters, Todo, TodoInput, TodoSyncMeta, Todos};
+use steve_store::{
+    ChannelSources, Contacts, DecisionRows, ItemReads, MailSources, Members, Read, StoreError,
+    Views, W,
+};
+use steve_types::{GOAL_STEPS_MAX, STEVE_ACTIVE_GOALS_MAX, StepWait, TodoAssignee, TodoOrigin};
 
 use crate::conv::ConvRef;
 
@@ -33,8 +39,6 @@ type Result<T> = std::result::Result<T, StoreError>;
 
 pub const STATES: [&str; 4] = ["open", "done", "dropped", "handed"];
 pub const KINDS: [&str; 2] = ["todo", "goal"];
-/// `steve`: written from messages by the digest; `you`: by you; `agent`: by your agent in your own session.
-pub const SOURCES: [&str; 3] = ["steve", "you", "agent"];
 pub const TEXT_MAX: usize = 500;
 /// The highest priority (`pri`); 0 is none.
 pub const PRI_MAX: i64 = 3;
@@ -69,11 +73,16 @@ pub fn message(e: &StoreError) -> Option<String> {
         "item" => steve_i18n::t!("digest.todo.item"),
         "not_goal" => steve_i18n::t!("digest.todo.not_goal"),
         "digest_only" => steve_i18n::t!("digest.todo.digest_only"),
+        "linked_open" => steve_i18n::t!("digest.todo.linked_open"),
+        "goal_limit" => steve_i18n::t!("digest.todo.goal_limit", max = STEVE_ACTIVE_GOALS_MAX),
+        "step_limit" => steve_i18n::t!("digest.todo.step_limit", max = GOAL_STEPS_MAX),
+        "assignee" => steve_i18n::t!("digest.todo.assignee"),
+        "wait" => steve_i18n::t!("digest.todo.wait"),
         _ => return None,
     })
 }
 
-#[derive(Default)]
+/// Intentionally omits `Default`: every caller must pass a typed [`TodoOrigin`].
 pub struct NewTodo<'a> {
     pub ws: &'a str,
     pub owner: &'a str,
@@ -81,8 +90,8 @@ pub struct NewTodo<'a> {
     pub matter: Option<&'a str>,
     pub due: Option<i64>,
     pub due_quote: Option<&'a str>,
-    /// [`SOURCES`]
-    pub source: &'a str,
+    pub origin: TodoOrigin,
+    pub sync: TodoSyncMeta<'a>,
     pub writer: &'a str,
     pub packet: Option<&'a str>,
     pub refs: Vec<(ConvRef, String)>,
@@ -97,6 +106,42 @@ pub struct NewTodo<'a> {
     pub pri: i64,
     pub star: bool,
     pub recur: Option<&'a str>,
+    pub assignee: TodoAssignee,
+    pub waits: Vec<StepWait>,
+    pub inferred_kind: Option<steve_types::InferredTodoKind>,
+}
+
+impl<'a> NewTodo<'a> {
+    /// Constructs a blank template carrying an explicit [`TodoOrigin`] so struct-update syntax
+    /// remains ergonomic without implementing `Default` on `TodoOrigin`.
+    pub fn with_origin(origin: TodoOrigin) -> Self {
+        Self {
+            ws: "",
+            owner: "",
+            text: "",
+            matter: None,
+            due: None,
+            due_quote: None,
+            origin,
+            sync: TodoSyncMeta::default(),
+            writer: "",
+            packet: None,
+            refs: Vec::new(),
+            parties: Vec::new(),
+            kind: "",
+            parent: None,
+            target_date: None,
+            due_date: None,
+            remind_at: None,
+            snooze_until: None,
+            pri: 0,
+            star: false,
+            recur: None,
+            assignee: TodoAssignee::default(),
+            waits: Vec::new(),
+            inferred_kind: None,
+        }
+    }
 }
 
 /// What a person sets on a todo; validated as a whole ([`check`]) before it is written.
@@ -126,6 +171,8 @@ pub struct Patch {
     pub star: Option<bool>,
     #[serde(default, deserialize_with = "nullable")]
     pub recur: Option<Option<String>>,
+    pub assignee: Option<TodoAssignee>,
+    pub waits: Option<Vec<StepWait>>,
 }
 
 fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -177,6 +224,9 @@ impl Patch {
         }
         if let Some(s) = self.star {
             f.star = s;
+        }
+        if let Some(assignee) = self.assignee {
+            f.assignee = assignee.as_str().to_owned();
         }
         f
     }
@@ -299,6 +349,12 @@ pub fn check(
     if !KINDS.contains(&f.kind.as_str()) {
         return Err(bad("kind"));
     }
+    if f.assignee.trim().is_empty() {
+        f.assignee = TodoAssignee::Owner.as_str().to_owned();
+    }
+    if f.assignee.parse::<TodoAssignee>().is_err() {
+        return Err(bad("assignee"));
+    }
     for d in [&f.target_date, &f.due_date].into_iter().flatten() {
         if parse_date(d).is_none() {
             return Err(bad("date"));
@@ -323,9 +379,32 @@ pub fn check(
             return Err(bad("recur_due"));
         }
     }
+    let existing = match id {
+        Some(id) => Todos(c).get(ws, id)?,
+        None => None,
+    };
     if f.kind == "goal" {
         if f.parent.is_some() || f.due.is_some() || f.due_date.is_some() || f.recur.is_some() {
             return Err(bad("goal_fields"));
+        }
+        if let (Some(goal_id), Some(ex)) = (id, existing.as_ref())
+            && ex.fields.assignee != f.assignee
+            && has_children(c, goal_id)?
+        {
+            return Err(bad("parent"));
+        }
+        let will_be_open = existing.as_ref().is_none_or(|r| r.state == "open");
+        let was_active_steve_goal = existing.as_ref().is_some_and(|r| {
+            r.state == "open"
+                && r.fields.kind == "goal"
+                && r.fields.assignee == TodoAssignee::Steve.as_str()
+        });
+        if will_be_open
+            && f.assignee == TodoAssignee::Steve.as_str()
+            && !was_active_steve_goal
+            && Todos(c).active_steve_goal_count(ws, owner)? >= STEVE_ACTIVE_GOALS_MAX
+        {
+            return Err(bad("goal_limit"));
         }
     } else {
         if f.target_date.is_some() {
@@ -338,11 +417,22 @@ pub fn check(
         }
     }
     if let Some(p) = &f.parent {
-        let ok = Todos(c)
-            .get(ws, p)?
-            .is_some_and(|row| row.owner == owner && row.fields.kind == "goal");
+        let parent_row = Todos(c).get(ws, p)?;
+        let ok = parent_row.as_ref().is_some_and(|row| {
+            row.owner == owner && row.fields.kind == "goal" && row.fields.assignee == f.assignee
+        });
         if !ok || Some(p.as_str()) == id {
             return Err(bad("parent"));
+        }
+        let was_under_same_parent =
+            existing.as_ref().and_then(|r| r.fields.parent.as_deref()) == Some(p.as_str());
+        if parent_row
+            .as_ref()
+            .is_some_and(|row| row.fields.assignee == TodoAssignee::Steve.as_str())
+            && !was_under_same_parent
+            && Todos(c).step_count(ws, p)? >= GOAL_STEPS_MAX
+        {
+            return Err(bad("step_limit"));
         }
     }
     if let Some(m) = &f.matter {
@@ -369,16 +459,54 @@ pub fn check(
     Ok(())
 }
 
-pub fn create(tx: &mut W<'_>, t: &NewTodo, now: i64) -> Result<String> {
-    if !SOURCES.contains(&t.source) {
-        return Err(StoreError::Hook("invalid todo source".into()));
+fn validate_waits(c: &mut impl Read, ws: &str, waits: &[StepWait]) -> Result<()> {
+    for wait in waits {
+        match wait {
+            StepWait::Item(item_id) => {
+                if ItemReads(c)
+                    .item_outcome_or_phase(ws, item_id.as_str())?
+                    .is_none()
+                {
+                    return Err(bad("item"));
+                }
+            }
+            StepWait::Decision(decision_id) => {
+                let ok = DecisionRows(c)
+                    .get(decision_id.as_str())?
+                    .is_some_and(|d| d.workspace_id == ws);
+                if !ok {
+                    return Err(bad("wait"));
+                }
+            }
+            StepWait::Time(ts) => {
+                if *ts < 0 {
+                    return Err(bad("time"));
+                }
+            }
+            StepWait::Party(party_id) => {
+                if !Contacts::new(c).contains(ws, party_id.as_str())? {
+                    return Err(bad("wait"));
+                }
+            }
+            StepWait::Source(source_ref) => {
+                if source_ref.connection_key().trim().is_empty() {
+                    return Err(bad("wait"));
+                }
+            }
+        }
     }
+    Ok(())
+}
+
+pub fn create(tx: &mut W<'_>, t: &NewTodo, now: i64) -> Result<String> {
+    t.origin.validate().map_err(StoreError::Hook)?;
     if Members::new(tx).role(t.ws, t.owner)?.is_none() {
         return Err(StoreError::Hook("unknown todo owner".into()));
     }
     let mut f = Fields {
         text: t.text.into(),
         kind: t.kind.into(),
+        assignee: t.assignee.as_str().into(),
         parent: t.parent.map(str::to_string),
         matter: t.matter.map(str::to_string),
         target_date: t.target_date.map(str::to_string),
@@ -392,6 +520,7 @@ pub fn create(tx: &mut W<'_>, t: &NewTodo, now: i64) -> Result<String> {
         recur: t.recur.map(str::to_string),
     };
     check(tx, t.ws, t.owner, None, &mut f)?;
+    validate_waits(tx, t.ws, &t.waits)?;
     if (!t.refs.is_empty() || !t.parties.is_empty()) && !digest_owner(tx, t.ws, t.owner)? {
         return Err(bad("digest_only"));
     }
@@ -413,7 +542,7 @@ pub fn create(tx: &mut W<'_>, t: &NewTodo, now: i64) -> Result<String> {
         }
     }
     // a deadline read from messages must be in their words; one you or your agent set is yours
-    if t.source == "steve" && (t.due.is_some() || t.due_date.is_some()) {
+    if t.origin.is_inferred() && (t.due.is_some() || t.due_date.is_some()) {
         let quote = t
             .due_quote
             .filter(|s| !s.trim().is_empty())
@@ -429,12 +558,37 @@ pub fn create(tx: &mut W<'_>, t: &NewTodo, now: i64) -> Result<String> {
                 "todo deadline quote not in source messages".into(),
             ));
         }
-    } else if t.source != "steve" {
+    } else if !t.origin.is_inferred() {
         f.due_quote = None;
     }
-    let id = insert(tx, t.ws, t.owner, &f, t.source, t.writer, t.packet, now)?;
+    let id = insert(
+        tx,
+        t.ws,
+        t.owner,
+        &f,
+        t.origin.clone(),
+        t.sync.clone(),
+        t.writer,
+        t.packet,
+        t.inferred_kind,
+        now,
+    )?;
+    let origin_label = t.origin.kind_str();
+    let source_kind = t.origin.source_kind();
+    let assignee_label = if f.assignee == TodoAssignee::Steve.as_str() {
+        "steve"
+    } else {
+        "owner"
+    };
+    metrics::counter!(
+        "steve_todo_created_total",
+        "assignee" => assignee_label,
+        "origin" => origin_label,
+        "source_kind" => source_kind,
+    )
+    .increment(1);
     // the first todo a member writes themselves turns their morning brief on
-    if t.source != "steve" {
+    if !t.origin.is_inferred() {
         crate::brief::ensure(tx, t.ws, t.owner, now)?;
     }
     let mut todos = Todos(tx);
@@ -443,6 +597,9 @@ pub fn create(tx: &mut W<'_>, t: &NewTodo, now: i64) -> Result<String> {
     }
     for p in &t.parties {
         todos.add_party(&id, p)?;
+    }
+    for w in &t.waits {
+        todos.add_wait(&id, w.kind(), &w.ref_str(), now)?;
     }
     Ok(id)
 }
@@ -454,18 +611,22 @@ fn insert(
     ws: &str,
     owner: &str,
     f: &Fields,
-    source: &str,
+    origin: TodoOrigin,
+    sync: TodoSyncMeta<'_>,
     writer: &str,
     packet: Option<&str>,
+    inferred_kind: Option<steve_types::InferredTodoKind>,
     now: i64,
 ) -> Result<String> {
     let id = Todos(tx).insert(TodoInput {
         ws,
         owner,
         fields: f,
-        source,
+        origin,
         writer,
         packet,
+        inferred_kind,
+        sync,
         now,
     })?;
     crate::emit(tx, ws, &id);
@@ -515,7 +676,21 @@ pub fn edit(
     };
     let mut after = p.apply(&before);
     check(tx, ws, &owner, Some(id), &mut after)?;
+    if let Some(waits) = &p.waits {
+        validate_waits(tx, ws, waits)?;
+    }
     write(tx, ws, id, &after, now)?;
+    if let Some(waits) = &p.waits {
+        let rows: Vec<(String, String, i64)> = waits
+            .iter()
+            .map(|w| (w.kind().to_owned(), w.ref_str(), now))
+            .collect();
+        Todos(tx).replace_waits(id, &rows)?;
+        crate::emit(tx, ws, id);
+        if let Some(parent) = &after.parent {
+            crate::emit(tx, ws, parent);
+        }
+    }
     Ok(Some((before, after)))
 }
 
@@ -539,6 +714,18 @@ pub fn set_state(
     item: Option<&str>,
     now: i64,
 ) -> Result<bool> {
+    set_state_with_writer(tx, ws, id, state, item, None, now)
+}
+
+pub fn set_state_with_writer(
+    tx: &mut W<'_>,
+    ws: &str,
+    id: &str,
+    state: &str,
+    item: Option<&str>,
+    writer: Option<&str>,
+    now: i64,
+) -> Result<bool> {
     if !STATES.contains(&state) || (state == "handed") != item.is_some() {
         return Err(StoreError::Hook("invalid todo state or handoff".into()));
     }
@@ -553,7 +740,7 @@ pub fn set_state(
             return Err(bad("goal_hand"));
         }
     }
-    let changed = Todos(tx).set_state(ws, id, state, item, now)?;
+    let changed = Todos(tx).set_state_with_writer(ws, id, state, item, writer, now)?;
     crate::emit(tx, ws, id);
     if let Some((_, f, _)) = fields(tx, ws, id)?
         && let Some(p) = f.parent
@@ -607,10 +794,42 @@ pub fn complete(
     item: Option<&str>,
     now: i64,
 ) -> Result<Option<String>> {
+    complete_by(tx, ws, id, state, item, "you", now)
+}
+
+/// Sets the state on behalf of `actor`, refusing non-rule completions while a linked item or
+/// decision card is still open.
+pub fn complete_by(
+    tx: &mut W<'_>,
+    ws: &str,
+    id: &str,
+    state: &str,
+    item: Option<&str>,
+    actor: &str,
+    now: i64,
+) -> Result<Option<String>> {
     let Some(row) = Todos(tx).get(ws, id)? else {
         return Ok(None);
     };
-    set_state(tx, ws, id, state, item, now)?;
+    if state == "open"
+        && row.state != "open"
+        && row.fields.kind == "goal"
+        && row.fields.assignee == TodoAssignee::Steve.as_str()
+        && Todos(tx).active_steve_goal_count(ws, &row.owner)? >= STEVE_ACTIVE_GOALS_MAX
+    {
+        return Err(bad("goal_limit"));
+    }
+    if state == "done"
+        && row.fields.assignee == TodoAssignee::Steve.as_str()
+        && !actor.starts_with("rule:")
+        && crate::goals::has_open_linked_object(tx, ws, &row)?
+    {
+        return Err(bad("linked_open"));
+    }
+    let next_writer = (row.writer.starts_with("source:")
+        || (!actor.starts_with("source:") && row.source_closed_label.is_some()))
+    .then_some(actor);
+    set_state_with_writer(tx, ws, id, state, item, next_writer, now)?;
     if state != "done" || row.state == "done" {
         return Ok(None);
     }
@@ -625,9 +844,11 @@ pub fn complete(
         ws,
         &row.owner,
         &next,
-        &row.source,
+        row.origin.clone(),
+        TodoSyncMeta::default(),
         &row.writer,
         None,
+        row.inferred_kind,
         now,
     )?;
     let mut todos = Todos(tx);
@@ -747,14 +968,96 @@ pub fn parent_of_any(c: &mut impl Read, id: &str) -> Result<bool> {
     has_children(c, id)
 }
 
-fn json_of(c: &mut impl Read, ws: &str, row: Todo) -> Result<Value> {
-    let id = row.id.as_str();
+struct WorkspaceConns {
+    by_id: HashMap<String, (String, String)>,
+    adapter_counts: HashMap<String, usize>,
+}
+
+impl WorkspaceConns {
+    fn load(c: &mut impl Read, ws: &str) -> Result<Self> {
+        let mut by_id = HashMap::new();
+        let mut adapter_counts = HashMap::new();
+        for conn in steve_store::connections::workspace_sources(c, ws)? {
+            if conn.status == "revoked" {
+                continue;
+            }
+            *adapter_counts.entry(conn.adapter.clone()).or_insert(0) += 1;
+            by_id.insert(conn.id, (conn.adapter, conn.account_id));
+        }
+        Ok(Self {
+            by_id,
+            adapter_counts,
+        })
+    }
+}
+
+fn source_account(
+    c: &mut impl Read,
+    ws: &str,
+    cv: &ConvRef,
+    conns: &WorkspaceConns,
+) -> Result<Option<Value>> {
+    let conn_id = match cv.kind.as_str() {
+        "space" => ChannelSources(c)
+            .space(ws, &cv.id)?
+            .and_then(|s| s.connection),
+        "mail_thread" => MailSources(c)
+            .thread(ws, &cv.id)?
+            .and_then(|m| m.connection),
+        _ => None,
+    };
+    let Some(conn_id) = conn_id else {
+        return Ok(None);
+    };
+    let Some((adapter, account_id)) = conns.by_id.get(conn_id.as_str()) else {
+        return Ok(None);
+    };
+    if conns
+        .adapter_counts
+        .get(adapter.as_str())
+        .copied()
+        .unwrap_or(0)
+        <= 1
+    {
+        return Ok(None);
+    }
+    let label = steve_store::account_rows::Accounts(c)
+        .display(ws, account_id)?
+        .map(|(_, name)| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| adapter.clone());
+    Ok(Some(json!({
+        "id": conn_id,
+        "label": label,
+        "adapter": adapter,
+    })))
+}
+
+fn json_of(c: &mut (impl Read + Views), ws: &str, row: Todo) -> Result<Value> {
     let full = digest_owner(c, ws, &row.owner)?;
+    json_of_with_at(c, ws, row, full, None, steve_store::now())
+}
+
+fn json_of_with_at(
+    c: &mut (impl Read + Views),
+    ws: &str,
+    row: Todo,
+    full: bool,
+    preloaded: Option<&WorkspaceConns>,
+    now: i64,
+) -> Result<Value> {
+    let id = row.id.as_str();
     let refs = Todos(c).sources(id)?;
+    let loaded_conns = if full && !refs.is_empty() && preloaded.is_none() {
+        Some(WorkspaceConns::load(c, ws)?)
+    } else {
+        None
+    };
+    let conns = preloaded.or(loaded_conns.as_ref());
     let mut sources = Vec::new();
     for (key, message) in refs {
         let conv = ConvRef::parse(&key);
-        let (name, excerpt) = match conv.as_ref().filter(|_| full) {
+        let (name, excerpt, account) = match conv.as_ref().filter(|_| full) {
             Some(cv) => {
                 let name = crate::matter::name_of(c, ws, &cv.kind, &cv.id)?;
                 let excerpt = match cv.kind.as_str() {
@@ -763,14 +1066,22 @@ fn json_of(c: &mut impl Read, ws: &str, row: Todo) -> Result<Value> {
                     _ => None,
                 }
                 .map(|text| crate::cut(&text, 80));
-                (name, excerpt)
+                let account = match conns {
+                    Some(conns) => source_account(c, ws, cv, conns)?,
+                    None => None,
+                };
+                (name, excerpt, account)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
-        sources.push(json!({
+        let mut entry = json!({
             "conv": key, "message": message, "name": name,
             "href": conv.map(|cv| cv.href()), "excerpt": excerpt,
-        }));
+        });
+        if let Some(account) = account {
+            entry["account"] = account;
+        }
+        sources.push(entry);
     }
     let parties = Todos(c).parties(id)?;
     let names = if full {
@@ -790,7 +1101,23 @@ fn json_of(c: &mut impl Read, ws: &str, row: Todo) -> Result<Value> {
         Some(p) => Todos(c).get(ws, p)?.map(|row| row.fields.text),
         None => None,
     };
+    let is_steve_goal =
+        row.fields.kind == "goal" && row.fields.assignee == TodoAssignee::Steve.as_str();
+    let is_steve_step =
+        row.fields.kind != "goal" && row.fields.assignee == TodoAssignee::Steve.as_str();
+    let goal_summary = if is_steve_goal {
+        Some(crate::goals::compute_goal_summary(c, ws, &row, now)?)
+    } else {
+        None
+    };
+    let (waits, step_state) = if is_steve_step || !Todos(c).waits(id)?.is_empty() {
+        let (waits, state) = crate::goals::derive_single_step(c, ws, &row, now)?;
+        (waits, is_steve_step.then_some(state))
+    } else {
+        (Vec::new(), None)
+    };
     let mut out = json!(&row);
+    out["inferred"] = json!(row.origin.is_inferred() || row.inferred_kind.is_some());
     out["matter"] = json!(
         row.fields
             .matter
@@ -806,6 +1133,13 @@ fn json_of(c: &mut impl Read, ws: &str, row: Todo) -> Result<Value> {
     } else {
         Value::Null
     };
+    out["waits"] = json!(waits);
+    if let Some(step_state) = step_state {
+        out["step_state"] = json!(step_state);
+    }
+    if let Some(goal_summary) = goal_summary {
+        out["goal_summary"] = json!(goal_summary);
+    }
     out["sources"] = json!(sources);
     out["people"] = json!(people);
     Ok(out)
@@ -816,7 +1150,7 @@ pub use steve_store::digest::TodoFilter as Filter;
 /// The owner's todos in `states` (all when empty): open ones with a deadline first (by day, then time),
 /// then the newest.
 pub fn list(
-    c: &mut impl Read,
+    c: &mut (impl Read + Views),
     ws: &str,
     owner: &str,
     states: &[String],
@@ -834,15 +1168,45 @@ pub fn list(
     )
 }
 
-pub fn list_by(c: &mut impl Read, ws: &str, owner: &str, f: &Filter) -> Result<Vec<Value>> {
-    Todos(c)
-        .list(ws, owner, f)?
-        .into_iter()
-        .map(|row| json_of(c, ws, row))
+pub fn list_by(
+    c: &mut (impl Read + Views),
+    ws: &str,
+    owner: &str,
+    f: &Filter,
+) -> Result<Vec<Value>> {
+    list_by_at(c, ws, owner, f, steve_store::now())
+}
+
+pub fn list_by_at(
+    c: &mut (impl Read + Views),
+    ws: &str,
+    owner: &str,
+    f: &Filter,
+    now: i64,
+) -> Result<Vec<Value>> {
+    let rows = Todos(c).list(ws, owner, f)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owner_full = digest_owner(c, ws, owner)?;
+    let conns = if owner_full {
+        Some(WorkspaceConns::load(c, ws)?)
+    } else {
+        None
+    };
+    rows.into_iter()
+        .map(|row| {
+            let full = if row.owner == owner {
+                owner_full
+            } else {
+                digest_owner(c, ws, &row.owner)?
+            };
+            json_of_with_at(c, ws, row, full, conns.as_ref(), now)
+        })
         .collect()
 }
 
-pub fn get(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<Value>> {
+pub fn get(c: &mut (impl Read + Views), ws: &str, id: &str) -> Result<Option<Value>> {
     Todos(c)
         .get(ws, id)?
         .map(|row| json_of(c, ws, row))
@@ -850,10 +1214,28 @@ pub fn get(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<Value>> {
 }
 
 /// A todo of `owner`'s; `None` for anyone else's.
-pub fn get_own(c: &mut impl Read, ws: &str, owner: &str, id: &str) -> Result<Option<Value>> {
+pub fn get_own(
+    c: &mut (impl Read + Views),
+    ws: &str,
+    owner: &str,
+    id: &str,
+) -> Result<Option<Value>> {
+    get_own_at(c, ws, owner, id, steve_store::now())
+}
+
+pub fn get_own_at(
+    c: &mut (impl Read + Views),
+    ws: &str,
+    owner: &str,
+    id: &str,
+    now: i64,
+) -> Result<Option<Value>> {
     Todos(c)
         .get(ws, id)?
         .filter(|row| row.owner == owner)
-        .map(|row| json_of(c, ws, row))
+        .map(|row| {
+            let full = digest_owner(c, ws, &row.owner)?;
+            json_of_with_at(c, ws, row, full, None, now)
+        })
         .transpose()
 }

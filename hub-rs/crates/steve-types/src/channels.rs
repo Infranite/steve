@@ -6,6 +6,16 @@ use serde::Serialize;
 
 pub const REASONS: &[ReasonSet] = &[];
 
+/// Structured change category for [`ChannelsEvent::Space`] so settings and configuration views
+/// refresh only on lifecycle/configuration mutations while data views consume every space update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum SpaceEventKind {
+    Config,
+    Data,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, strum::EnumCount)]
 #[serde(tag = "type")]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -13,7 +23,13 @@ pub enum ChannelsEvent {
     #[serde(rename = "connection")]
     Connection { id: ConnectionId, ws: WorkspaceId },
     #[serde(rename = "space")]
-    Space { id: SpaceId, ws: WorkspaceId },
+    Space {
+        id: SpaceId,
+        ws: WorkspaceId,
+        kind: SpaceEventKind,
+    },
+    #[serde(rename = "space_cleanup")]
+    SpaceCleanup { id: AccountId, ws: WorkspaceId },
     #[serde(rename = "chan_message")]
     ChanMessage {
         id: ChanMessageId,
@@ -33,6 +49,7 @@ impl Scoped for ChannelsEvent {
         match self {
             Self::Connection { ws, .. } => Scope::Ws(ws.clone()),
             Self::Space { ws, .. } => Scope::Ws(ws.clone()),
+            Self::SpaceCleanup { ws, .. } => Scope::Ws(ws.clone()),
             Self::ChanMessage { ws, .. } => Scope::Ws(ws.clone()),
             Self::Persona { ws, .. } => Scope::Ws(ws.clone()),
             Self::Digest { ws, .. } => Scope::Ws(ws.clone()),
@@ -47,6 +64,7 @@ impl ChannelsEvent {
         match self {
             Self::Connection { .. } => "connection",
             Self::Space { .. } => "space",
+            Self::SpaceCleanup { .. } => "space_cleanup",
             Self::ChanMessage { .. } => "chan_message",
             Self::Persona { .. } => "persona",
             Self::Digest { .. } => "digest",
@@ -60,6 +78,7 @@ impl ChannelsEvent {
         match self {
             Self::Connection { id, .. } => Some(id.as_str()),
             Self::Space { id, .. } => Some(id.as_str()),
+            Self::SpaceCleanup { id, .. } => Some(id.as_str()),
             Self::ChanMessage { id, .. } => Some(id.as_str()),
             Self::Persona { id, .. } => Some(id.as_str()),
             Self::Digest { id, .. } => Some(id.as_str()),

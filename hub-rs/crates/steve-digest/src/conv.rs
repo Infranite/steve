@@ -59,7 +59,7 @@ impl ConvRef {
     pub fn href(&self) -> String {
         match self.kind.as_str() {
             "space" => format!("#/channels/space/{}", self.id),
-            "mail_thread" => format!("#/mail/thread/{}", self.id),
+            "mail_thread" => steve_types::routes::mail_thread_href(&self.id),
             _ => String::new(),
         }
     }
@@ -78,9 +78,7 @@ pub struct ConvInfo {
     pub has_external: bool,
     /// The space's duty (its role, `space_settings.duty`); empty for mail.
     pub role: String,
-    /// 只记录 (`space_settings.muted`).
-    pub muted: bool,
-    /// `realtime|quiet|blocked` (`space_prefs`); blocked conversations are not digested.
+    /// `realtime|quiet|blocked` (`space_prefs`); blocked conversations stay record-only in digests.
     pub attention: String,
     pub active: bool,
 }
@@ -120,7 +118,7 @@ pub struct Msg {
 pub fn my_party(c: &mut impl Read, ws: &str) -> Result<Option<String>> {
     for user in Members::new(c).owners(ws)? {
         if let Some(party) = Contacts::new(c).user_party(ws, &user)? {
-            return Ok(Some(party));
+            return Ok(Some(Contacts::new(c).canonical_party_id(ws, &party)?));
         }
     }
     Ok(None)
@@ -169,7 +167,6 @@ pub fn info(c: &mut impl Read, ws: &str, conv: &ConvRef) -> Result<Option<ConvIn
                 members: s.members,
                 has_external: s.external,
                 role: s.role,
-                muted: s.muted,
                 attention: s.attention,
                 active: s.active,
             }
@@ -189,7 +186,6 @@ pub fn info(c: &mut impl Read, ws: &str, conv: &ConvRef) -> Result<Option<ConvIn
                 members: t.members,
                 has_external: true,
                 role: String::new(),
-                muted: t.muted,
                 attention: if t.muted { "quiet" } else { "realtime" }.into(),
                 active: true,
             }
@@ -219,12 +215,45 @@ pub fn with_news(store: &Store, ws: &str) -> Result<Vec<(ConvRef, i64)>> {
 struct People {
     me: Option<String>,
     accounts: HashMap<String, AccountIdentity>,
+    canonical_parties: HashMap<String, String>,
 }
 
 impl People {
+    fn load<'a>(
+        c: &mut impl Read,
+        ws: &str,
+        account_ids: impl IntoIterator<Item = &'a str>,
+        party_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self> {
+        let me = my_party(c, ws)?;
+        let accounts = Contacts::new(c).account_identities(account_ids)?;
+        let mut canonical_parties = HashMap::new();
+        for id in party_ids {
+            if !canonical_parties.contains_key(id) {
+                canonical_parties
+                    .insert(id.to_owned(), Contacts::new(c).canonical_party_id(ws, id)?);
+            }
+        }
+        for acc in accounts.values() {
+            if !canonical_parties.contains_key(&acc.party) {
+                canonical_parties.insert(
+                    acc.party.clone(),
+                    Contacts::new(c).canonical_party_id(ws, &acc.party)?,
+                );
+            }
+        }
+        Ok(Self {
+            me,
+            accounts,
+            canonical_parties,
+        })
+    }
+
     fn person(&self, account: Option<&str>, party: Option<String>, name: &str) -> Person {
         let identity = account.and_then(|id| self.accounts.get(id));
-        let party = party.or_else(|| identity.map(|a| a.party.clone()));
+        let party = party
+            .or_else(|| identity.map(|a| a.party.clone()))
+            .map(|id| self.canonical_parties.get(&id).cloned().unwrap_or(id));
         let mine = party.is_some() && party == self.me;
         let name = if name.trim().is_empty() {
             identity.map(|a| a.name.clone()).unwrap_or_default()
@@ -338,10 +367,7 @@ fn messages(
                     .into_iter()
                     .chain(account_ids(&r.mentions))
             });
-            let people = People {
-                me: my_party(c, ws)?,
-                accounts: Contacts::new(c).account_identities(ids)?,
-            };
+            let people = People::load(c, ws, ids, rows.iter().filter_map(|r| r.party.as_deref()))?;
             Ok(rows
                 .into_iter()
                 .map(|r| channel_message(r, &people))
@@ -356,10 +382,7 @@ fn messages(
                     .chain(account_ids(&r.to))
                     .chain(account_ids(&r.cc))
             });
-            let people = People {
-                me: my_party(c, ws)?,
-                accounts: Contacts::new(c).account_identities(ids)?,
-            };
+            let people = People::load(c, ws, ids, rows.iter().filter_map(|r| r.party.as_deref()))?;
             let ids: Vec<_> = rows.iter().map(|r| r.id.clone()).collect();
             let mut attachments = MailSources(c).attachments(&ids)?;
             Ok(rows

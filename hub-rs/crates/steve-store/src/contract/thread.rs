@@ -1,17 +1,23 @@
 //! Durable thread storage: submit idempotency keys, per-space serial reply tasks,
 //! immutable reply receipts, origin-level dispatch & outbound delivery refs, and typed notices.
 
-use sea_query::{Alias, Expr, ExprTrait, OnConflict, Order, Query};
+use std::collections::HashSet;
+
+use sea_query::{Alias, Expr, ExprTrait, JoinType, OnConflict, Order, Query};
 use serde::Serialize;
 use serde_json::{Value, json};
 use steve_types::{DomainEvent, WorkEvent};
 
 use crate::contract::{Q, Row};
 use crate::types::truthy;
-use crate::{Read, Result, StoreError, W, now, sha, uid};
+use crate::{NoticeContractError, Read, Result, StoreError, W, now, sha, uid};
 
 /// The main conversation space.
 pub const MAIN_SPACE: &str = "steve";
+
+/// Task statuses considered actively in-flight for exact-digest resend deduplication.
+/// Matches `thread_reply_tasks.status` CHECK constraint (`queued | claimed | settled | withdrawn`).
+const INFLIGHT_TASK_STATUSES: [&str; 2] = ["queued", "claimed"];
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -30,10 +36,13 @@ pub struct SubmitInput<'a> {
     pub conv_json: Option<&'a str>,
     pub to_item: Option<&'a str>,
     pub to_reply_to: Option<&'a str>,
+    pub ref_item_ids: &'a [String],
+    pub refs_json: Option<&'a str>,
     pub file_ids: &'a [String],
     pub files_json: Option<&'a str>,
     pub mentions_json: Option<&'a str>,
     pub enqueue_task: bool,
+    pub dedup_in_flight: bool,
     pub validate_refs: bool,
 }
 
@@ -48,6 +57,9 @@ pub enum SubmitOutcome {
         message_id: String,
         task_id: Option<String>,
         input_seq: i64,
+        /// `true` when matched against a different `submit_key` whose task is still
+        /// `queued` or `claimed` with an identical `payload_digest`.
+        in_flight: bool,
     },
     Conflict {
         reason: &'static str,
@@ -102,6 +114,7 @@ pub struct ThreadTask {
     pub conv_json: Option<String>,
     pub to_item: Option<String>,
     pub to_reply_to: Option<String>,
+    pub refs_json: Option<String>,
     pub files_json: Option<String>,
     pub mentions_json: Option<String>,
     pub reply_to_message_id: Option<String>,
@@ -113,6 +126,7 @@ pub struct ThreadTask {
     pub receipt_id: Option<String>,
     pub created: i64,
     pub claimed_at: Option<i64>,
+    pub turn_cause: String,
     pub updated: i64,
 }
 
@@ -126,6 +140,7 @@ pub struct NewRevisionTask<'a> {
     pub conv_json: Option<&'a str>,
     pub to_item: Option<&'a str>,
     pub to_reply_to: Option<&'a str>,
+    pub refs_json: Option<&'a str>,
     pub files_json: Option<&'a str>,
     pub mentions_json: Option<&'a str>,
     pub reply_to_message_id: Option<&'a str>,
@@ -313,7 +328,7 @@ pub struct ThreadNotice {
 
 // ── Column projections & decoders ────────────────────────────────────────────
 
-const TASK_COLS: [&str; 29] = [
+const TASK_COLS: [&str; 31] = [
     "id",
     "workspace_id",
     "space",
@@ -343,6 +358,8 @@ const TASK_COLS: [&str; 29] = [
     "receipt_id",
     "created",
     "claimed_at",
+    "turn_cause",
+    "refs_json",
 ];
 
 fn decode_task(r: &Row<'_>) -> Result<ThreadTask> {
@@ -376,7 +393,9 @@ fn decode_task(r: &Row<'_>) -> Result<ThreadTask> {
         receipt_id: r.get(26)?,
         created: r.get(27)?,
         claimed_at: r.get(28)?,
-        updated: r.get(29)?,
+        turn_cause: r.get(29)?,
+        refs_json: r.get(30)?,
+        updated: r.get(31)?,
     })
 }
 
@@ -600,6 +619,7 @@ fn insert_message(
     meta: &Value,
     at: i64,
 ) -> Result<String> {
+    crate::repo::validate_message_insert(space, author, item_id, meta)?;
     let id = uid("msg");
     let created = next_message_created(w, ws, space, at)?;
     let meta_str = truthy(meta)
@@ -722,12 +742,17 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
             message_id,
             task_id,
             input_seq,
+            in_flight: false,
         });
     }
 
     // 2. Fail-closed cross-workspace / cross-space reference validation.
     if input.validate_refs {
-        if let Some(item_id) = input.to_item {
+        for item_id in input
+            .to_item
+            .into_iter()
+            .chain(input.ref_item_ids.iter().map(String::as_str))
+        {
             let exists = w
                 .one(
                     Query::select()
@@ -775,6 +800,50 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
                     reason: "invalid_file",
                 });
             }
+        }
+    }
+
+    // 2b. Exact-digest in-flight deduplication: if the same identified actor in the same space
+    //     already has a queued or claimed reply task with an identical payload_digest, reuse it
+    //     rather than creating a duplicate message/item. Fails open when `dedup_in_flight` is
+    //     false, `actor_key` is empty (unidentified sender), or `payload_digest` is empty.
+    if input.enqueue_task
+        && input.dedup_in_flight
+        && !input.actor_key.is_empty()
+        && !input.payload_digest.is_empty()
+    {
+        let inflight: Option<(String, String, i64)> = w.one(
+            Query::select()
+                .columns([("t", "origin_message_id"), ("t", "id")])
+                .column(("k", "input_seq"))
+                .from_as("thread_reply_tasks", "t")
+                .join_as(
+                    JoinType::InnerJoin,
+                    "thread_submit_keys",
+                    "k",
+                    Expr::col(("k", "message_id")).equals(("t", "origin_message_id")),
+                )
+                .and_where(Expr::col(("t", "workspace_id")).eq(input.ws))
+                .and_where(Expr::col(("t", "space")).eq(input.space))
+                .and_where(Expr::col(("t", "status")).is_in(INFLIGHT_TASK_STATUSES))
+                .and_where(Expr::col(("k", "workspace_id")).eq(input.ws))
+                .and_where(Expr::col(("k", "space")).eq(input.space))
+                .and_where(Expr::col(("k", "actor_key")).eq(input.actor_key))
+                .and_where(Expr::col(("k", "state")).eq("active"))
+                .and_where(Expr::col(("k", "payload_digest")).eq(input.payload_digest))
+                .order_by(("t", "input_seq"), Order::Desc)
+                .order_by(("t", "reply_revision"), Order::Desc)
+                .limit(1),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if let Some((message_id, task_id, input_seq)) = inflight {
+            metrics::counter!("steve_thread_submit_inflight_dedup_total").increment(1);
+            return Ok(SubmitOutcome::Duplicate {
+                message_id,
+                task_id: Some(task_id),
+                input_seq,
+                in_flight: true,
+            });
         }
     }
 
@@ -841,6 +910,7 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
                     "conv_json",
                     "to_item",
                     "to_reply_to",
+                    "refs_json",
                     "files_json",
                     "mentions_json",
                     "created",
@@ -861,6 +931,7 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
                     input.conv_json.into(),
                     input.to_item.into(),
                     input.to_reply_to.into(),
+                    input.refs_json.into(),
                     input.files_json.into(),
                     input.mentions_json.into(),
                     at.into(),
@@ -1477,6 +1548,7 @@ pub fn enqueue_revision(w: &mut W<'_>, input: &NewRevisionTask<'_>) -> Result<Th
                 "conv_json",
                 "to_item",
                 "to_reply_to",
+                "refs_json",
                 "files_json",
                 "mentions_json",
                 "reply_to_message_id",
@@ -1503,6 +1575,7 @@ pub fn enqueue_revision(w: &mut W<'_>, input: &NewRevisionTask<'_>) -> Result<Th
                 input.conv_json.into(),
                 input.to_item.into(),
                 input.to_reply_to.into(),
+                input.refs_json.into(),
                 input.files_json.into(),
                 input.mentions_json.into(),
                 input.reply_to_message_id.into(),
@@ -1516,6 +1589,72 @@ pub fn enqueue_revision(w: &mut W<'_>, input: &NewRevisionTask<'_>) -> Result<Th
             ]),
     )?;
     task_by_id(w, &id)?.ok_or_else(|| StoreError::Storage("inserted revision task missing".into()))
+}
+
+/// Enqueues a silent `goal_tick` planning turn in the principal's main conversation without
+/// inserting a user chat message row.
+pub fn enqueue_goal_tick_task(
+    w: &mut W<'_>,
+    ws: &str,
+    user_id: &str,
+    goal_id: &str,
+    payload_json: &str,
+    at: i64,
+) -> Result<ThreadTask> {
+    let id = uid("tr");
+    let origin_key = format!("gt_{goal_id}_{}", uid("tk"));
+    let input_seq = next_input_seq(w, ws, MAIN_SPACE)?;
+    w.exec(
+        Query::insert()
+            .into_table("thread_reply_tasks")
+            .columns([
+                "id",
+                "workspace_id",
+                "space",
+                "origin_message_id",
+                "reply_revision",
+                "origin_version",
+                "input_seq",
+                "status",
+                "generation",
+                "user_id",
+                "forced_kind",
+                "route_json",
+                "turn_cause",
+                "created",
+                "updated",
+            ])
+            .values_panic([
+                id.as_str().into(),
+                ws.into(),
+                MAIN_SPACE.into(),
+                origin_key.into(),
+                0_i64.into(),
+                1_i64.into(),
+                input_seq.into(),
+                "queued".into(),
+                1_i64.into(),
+                Some(user_id).into(),
+                Some("goal_tick").into(),
+                Some(payload_json).into(),
+                steve_types::TurnCause::GoalTick.as_str().into(),
+                at.into(),
+                at.into(),
+            ]),
+    )?;
+    task_by_id(w, &id)?.ok_or_else(|| StoreError::Storage("inserted goal_tick task missing".into()))
+}
+
+pub fn goal_tick_task_count(r: &mut impl Read, ws: &str) -> Result<i64> {
+    Ok(r.one(
+        Query::select()
+            .expr(sea_query::Func::count(Expr::col("id")))
+            .from("thread_reply_tasks")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("turn_cause").eq(steve_types::TurnCause::GoalTick.as_str())),
+        |row| row.get(0),
+    )?
+    .unwrap_or(0))
 }
 
 // ── Atomic commit & boot recovery ────────────────────────────────────────────
@@ -1542,17 +1681,19 @@ pub fn commit_reply(w: &mut W<'_>, input: &CommitReplyInput<'_>) -> Result<Commi
     let at = now();
     let receipt_id = uid("rcpt");
     let reply_message_id = if let Some(text) = input.reply_text {
-        let mut meta = input.reply_meta.clone();
-        if let Some(obj) = meta.as_object_mut() {
-            obj.entry("origin")
-                .or_insert_with(|| Value::String(task.origin_message_id.clone()));
-            obj.entry("run")
-                .or_insert_with(|| Value::String(task.id.clone()));
-            obj.insert("receipt".into(), Value::String(receipt_id.clone()));
-            if input.record_attention_commit {
-                obj.insert("run_receipt".into(), Value::Bool(true));
-            }
+        let mut obj = match input.reply_meta {
+            Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        obj.entry("origin")
+            .or_insert_with(|| Value::String(task.origin_message_id.clone()));
+        obj.entry("run")
+            .or_insert_with(|| Value::String(task.id.clone()));
+        obj.insert("receipt".into(), Value::String(receipt_id.clone()));
+        if input.record_attention_commit {
+            obj.insert("run_receipt".into(), Value::Bool(true));
         }
+        let meta = Value::Object(obj);
         Some(insert_message(
             w,
             &task.workspace_id,
@@ -2275,6 +2416,26 @@ pub fn release_dispatch_for_item(w: &mut W<'_>, item_id: &str, at: i64) -> Resul
     )? > 0)
 }
 
+pub fn release_dispatch_by_origin_slot(
+    w: &mut W<'_>,
+    ws: &str,
+    origin_message_id: &str,
+    effect_kind: &str,
+    dispatch_slot: &str,
+    at: i64,
+) -> Result<bool> {
+    Ok(w.exec(
+        Query::update()
+            .table("thread_dispatch_refs")
+            .value("state", "rejected")
+            .value("updated", at)
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("origin_message_id").eq(origin_message_id))
+            .and_where(Expr::col("effect_kind").eq(effect_kind))
+            .and_where(Expr::col("dispatch_slot").eq(dispatch_slot)),
+    )? > 0)
+}
+
 pub fn dispatch_by_item(r: &mut impl Read, item_id: &str) -> Result<Option<DispatchRef>> {
     r.one(
         Query::select()
@@ -2436,6 +2597,24 @@ pub fn peek_forwarded(r: &mut impl Read, item_id: &str) -> Result<Option<(String
 
 // ── Outbound delivery refs ───────────────────────────────────────────────────
 
+pub fn pending_checking_origins(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+) -> Result<HashSet<String>> {
+    let rows = r.all(
+        Query::select()
+            .column("origin_message_id")
+            .from("thread_delivery_refs")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("space").eq(space))
+            .and_where(Expr::col("state").eq("pending"))
+            .and_where(Expr::col("outbound_message_id").is_null()),
+        |row| row.get::<String>(0),
+    )?;
+    Ok(rows.into_iter().collect())
+}
+
 pub fn delivery_refs_of_origin(
     r: &mut impl Read,
     ws: &str,
@@ -2539,61 +2718,24 @@ pub fn settle_delivery_ref(
 
 // ── Typed notices ────────────────────────────────────────────────────────────
 
-pub fn post_notice(
-    w: &mut W<'_>,
+/// Returns parsed `params` JSON of the latest open notice with `causal_key` in `ws`.
+pub fn open_notice_params_by_causal_key(
+    r: &mut impl Read,
     ws: &str,
-    kind: &str,
-    level: &str,
-    text: &str,
-    item_id: Option<&str>,
-    post_host_line: bool,
-    at: i64,
-) -> Result<ThreadNotice> {
-    post_notice_with_code(
-        w,
-        ws,
-        kind,
-        level,
-        text,
-        None,
-        None,
-        item_id,
-        post_host_line,
-        at,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn post_notice_with_code(
-    w: &mut W<'_>,
-    ws: &str,
-    kind: &str,
-    level: &str,
-    text: &str,
-    code: Option<&str>,
-    params: Option<&Value>,
-    item_id: Option<&str>,
-    post_host_line: bool,
-    at: i64,
-) -> Result<ThreadNotice> {
-    let release_key = if kind == "release" {
-        item_id.map(|id| format!("release:{id}"))
-    } else {
-        None
-    };
-    post_notice_with_causal_key(
-        w,
-        ws,
-        kind,
-        level,
-        text,
-        code,
-        params,
-        item_id,
-        release_key.as_deref(),
-        post_host_line,
-        at,
-    )
+    causal_key: &str,
+) -> Result<Option<Value>> {
+    let raw: Option<Option<String>> = r.one(
+        Query::select()
+            .column("params")
+            .from("thread_notices")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("causal_key").eq(causal_key))
+            .and_where(Expr::col("closed_at").is_null())
+            .order_by("created", Order::Desc)
+            .limit(1),
+        |row| row.get(0),
+    )?;
+    Ok(raw.flatten().and_then(|s| serde_json::from_str(&s).ok()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2610,13 +2752,25 @@ pub fn post_notice_with_causal_key(
     post_host_line: bool,
     at: i64,
 ) -> Result<ThreadNotice> {
-    let causal_key = explicit_causal_key.map(str::to_owned).or_else(|| {
+    let normalized_item_id = item_id.map(str::trim).filter(|s| !s.is_empty());
+    let normalized_explicit_key = explicit_causal_key.map(str::trim).filter(|s| !s.is_empty());
+    if explicit_causal_key.is_some() && normalized_explicit_key.is_none() {
+        return Err(StoreError::InvalidNotice(
+            NoticeContractError::EmptyCausalKey,
+        ));
+    }
+    let causal_key = normalized_explicit_key.map(str::to_owned).or_else(|| {
         if kind == "release" {
-            item_id.map(|id| format!("release:{id}"))
+            normalized_item_id.map(|id| format!("release:{id}"))
         } else {
             None
         }
     });
+    if level == "fail" && normalized_item_id.is_none() && causal_key.is_none() {
+        return Err(StoreError::InvalidNotice(
+            NoticeContractError::ItemlessFailMissingCausalKey,
+        ));
+    }
 
     // A later notice with the same causal_key supersedes prior open notices and emits
     // WorkEvent::Message for their notification & conversation lines in the same transaction.
@@ -2669,7 +2823,14 @@ pub fn post_notice_with_causal_key(
         }
         let meta = json!({ "notice": Value::Object(notice) });
         Some(insert_message(
-            w, ws, MAIN_SPACE, "steve", text, item_id, &meta, at,
+            w,
+            ws,
+            MAIN_SPACE,
+            "steve",
+            text,
+            normalized_item_id,
+            &meta,
+            at,
         )?)
     } else {
         None
@@ -2699,18 +2860,32 @@ pub fn post_notice_with_causal_key(
                 host_message_id.as_deref().into(),
                 kind.into(),
                 level.into(),
-                item_id.into(),
+                normalized_item_id.into(),
                 text.into(),
                 code.into(),
                 params_json.as_deref().into(),
                 at.into(),
             ]),
     )?;
+    metrics::counter!(
+        "steve_thread_notices_total",
+        "code" => crate::notify::metric_code(code),
+        "outcome" => "posted",
+    )
+    .increment(1);
     w.emit(DomainEvent::from(WorkEvent::Message {
         id: id.clone().into(),
         ws: ws.into(),
         space: "notify".into(),
     }));
+    if kind == "release"
+        && let Some(item_id) = normalized_item_id
+    {
+        w.emit(DomainEvent::from(WorkEvent::Item {
+            id: item_id.into(),
+            ws: ws.into(),
+        }));
+    }
 
     Ok(ThreadNotice {
         id,
@@ -2719,7 +2894,7 @@ pub fn post_notice_with_causal_key(
         host_message_id,
         kind: kind.into(),
         level: level.into(),
-        item_id: item_id.map(Into::into),
+        item_id: normalized_item_id.map(Into::into),
         text: text.into(),
         code: code.map(Into::into),
         params: params.cloned(),
@@ -2773,6 +2948,14 @@ pub fn close_notice(
                 ws: ws.into(),
                 space: "notify".into(),
             }));
+            if row.kind == "release"
+                && let Some(ref item_id) = row.item_id
+            {
+                w.emit(DomainEvent::from(WorkEvent::Item {
+                    id: item_id.as_str().into(),
+                    ws: ws.into(),
+                }));
+            }
             closed_any = true;
         }
         return Ok(closed_any);
@@ -2813,35 +2996,70 @@ pub fn close_notice(
             ws: ws.into(),
             space: "notify".into(),
         }));
+        if let Some(item_id) = w.one(
+            Query::select()
+                .column("item_id")
+                .from("decisions")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("id").eq(id_or_host_msg))
+                .and_where(Expr::col("subject_type").eq("release"))
+                .and_where(Expr::col("item_id").is_not_null()),
+            |r| r.get::<String>(0),
+        )? {
+            w.emit(DomainEvent::from(WorkEvent::Item {
+                id: item_id.into(),
+                ws: ws.into(),
+            }));
+        }
     }
     Ok(inserted > 0)
 }
 
-/// Closes every open `thread_notices` row matching `(workspace_id, causal_key)` and emits
-/// corresponding notification/main-space events in the same transaction.
+/// Returns true if any `thread_notices` row (open or closed) already exists for `(workspace_id, causal_key)`.
+pub fn has_notice_with_causal_key(r: &mut impl Read, ws: &str, causal_key: &str) -> Result<bool> {
+    Ok(r.one(
+        Query::select()
+            .column("id")
+            .from("thread_notices")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("causal_key").eq(causal_key))
+            .limit(1),
+        |_| Ok(()),
+    )?
+    .is_some())
+}
+
+/// Closes every open `thread_notices` row matching `(workspace_id, causal_key)` with a typed
+/// [`crate::notify::NoticeCloseReason`], emitting events and metrics in the same transaction.
 pub fn close_open_notices_by_causal_key(
     w: &mut W<'_>,
     ws: &str,
     causal_key: &str,
-    closed_by: &str,
+    reason: crate::notify::NoticeCloseReason,
     at: i64,
 ) -> Result<u64> {
-    let open: Vec<(String, Option<String>)> = w.all(
+    let open: Vec<(
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+    )> = w.all(
         Query::select()
-            .columns(["id", "host_message_id"])
+            .columns(["id", "host_message_id", "code", "kind", "item_id"])
             .from("thread_notices")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("causal_key").eq(causal_key))
             .and_where(Expr::col("closed_at").is_null()),
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let mut closed = 0u64;
-    for (id, host_mid) in open {
+    for (id, host_mid, code, kind, item_id) in open {
         let n = w.exec(
             Query::update()
                 .table("thread_notices")
                 .value("closed_at", at)
-                .value("closed_by", closed_by)
+                .value("closed_by", reason.as_str())
                 .and_where(Expr::col("id").eq(&id))
                 .and_where(Expr::col("closed_at").is_null()),
         )?;
@@ -2849,6 +3067,14 @@ pub fn close_open_notices_by_causal_key(
             continue;
         }
         closed += 1;
+        if let Some(outcome) = reason.metric_outcome() {
+            metrics::counter!(
+                "steve_thread_notices_total",
+                "code" => crate::notify::metric_code(code.as_deref()),
+                "outcome" => outcome,
+            )
+            .increment(1);
+        }
         if let Some(mid) = host_mid {
             w.emit(DomainEvent::from(WorkEvent::Message {
                 id: mid.into(),
@@ -2861,6 +3087,14 @@ pub fn close_open_notices_by_causal_key(
             ws: ws.into(),
             space: "notify".into(),
         }));
+        if kind == "release"
+            && let Some(item_id) = item_id
+        {
+            w.emit(DomainEvent::from(WorkEvent::Item {
+                id: item_id.into(),
+                ws: ws.into(),
+            }));
+        }
     }
     Ok(closed)
 }

@@ -364,6 +364,10 @@ impl NodeHousekeeping for ControlledHousekeeping {
             entries: vec![],
             scratch: vec![],
             orphans: vec![],
+            volume_id: None,
+            mount_point: None,
+            volume_name: None,
+            volumes: vec![],
         })
     }
 
@@ -416,6 +420,9 @@ fn seed_closed_worktree_item(env: &HubEnv, title: &str, branch: &str) -> String 
                 tags: vec![],
                 requested_by: Some("me".into()),
                 title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .expect("item");
@@ -625,6 +632,9 @@ async fn hanging_remote_node_git_rpc_over_ws_does_not_stall_snapshot_or_ws_heart
                 tags: vec![],
                 requested_by: Some("me".into()),
                 title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .expect("item");
@@ -632,6 +642,7 @@ async fn hanging_remote_node_git_rpc_over_ws_does_not_stall_snapshot_or_ws_heart
         .session_create(&steve_store::NewSession {
             workspace_id: "default".into(),
             item_id: Some(item.id.clone()),
+            cycle: 0,
             bot_id: None,
             harness: "claude-code".into(),
             model: None,

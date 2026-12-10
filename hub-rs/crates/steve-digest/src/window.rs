@@ -206,6 +206,17 @@ fn run_conv_step(
             .collect()
         };
         let seq = k.windows + 1;
+        if let Some(reply_at) = msgs
+            .iter()
+            .filter(|m| m.sender.mine && !m.sender.bot)
+            .map(|m| m.at)
+            .max()
+            && let Some(owner) = conv::owner(w, ws)?
+        {
+            let _ = crate::attention::complete_asked_me_on_owner_reply(
+                w, ws, &owner, conv, reply_at, now,
+            )?;
+        }
         let tokens = cut_window(w, ws, &info, &p, seq, why, &context, &msgs, b, now, rep)?;
         rep.windows += 1;
         // The explicit receipt acknowledgement consumes the inbox positions. Packets, acknowledgement and the

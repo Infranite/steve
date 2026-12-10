@@ -7,30 +7,32 @@ name: CI
 # there instead of holding a runner for GitHub's six hours. When GitHub cannot give a macOS job a runner
 # at all it cancels the job itself, with no step run; the `CI rerun` workflow (ci-rerun.yml) reruns such
 # a run on main.
-# A pull request into main runs the Linux jobs (including `release-check`, which builds with a
+# A pull request into main or pre-online runs the Linux jobs (including `release-check`, which builds with a
 # release identity, packages release-shaped bundles and runs `ops/test-release-identity.py` against
 # the unpacked Hub; the Apple job runs only when the PR touches `apple/`,
 # `scripts/build-apple-client.sh`, or this workflow); macOS runners are scarce and were the queue
-# every PR waited in. A push to main and a merge queue run cover both platforms: macOS runs
+# every PR waited in. A push to main or pre-online and a merge queue run cover both platforms: macOS runs
 # `rust-build-macos` (which also runs the release and boundary scripts), archive-only Rust test
 # shards (`max-parallel: 2`: 1 shard on an optional online self-hosted macOS runner for
 # trusted `main` pushes — reusing its installed Rust toolchain locally without network fetches and
 # handing the test archive to `rust-test-macos` directly on local disk under `$RUNNER_WORKSPACE` — or
-# 2 shards on GitHub-hosted `macos-15` when offline/stale/disabled/rerun or on `merge_group`), and
-# the Apple job (always `macos-15`). Pull requests and merge queues never dispatch to self-hosted
-# runners. The web checks are the same TypeScript on both, so Linux runs them.
-# Main pushes share one running and at most one pending run; a newer push replaces the pending run
-# without stopping the running one. Merge queue runs stay independent.
+# 2 shards on GitHub-hosted `macos-15` when on `pre-online`, offline/stale/disabled/rerun, or `merge_group`), and
+# the Apple job (always `macos-15`). Pull requests, `pre-online` pushes, and merge queues never dispatch to self-hosted
+# runners, and GitHub caches are saved on `main` only. The web checks are the same TypeScript on both, so Linux runs them.
+# Branch pushes share one concurrency group per ref (`refs/heads/main`, `refs/heads/pre-online`) so
+# `main` and `pre-online` pushes never cancel each other; within a branch, one running and at most one pending
+# run stay queued (`cancel-in-progress: false`). Merge queue runs stay independent.
 # cut-release.py releases the newest main commit whose own push run passed, with its release notes on top,
 # so nothing reaches a release untested on macOS. Branch rules on main
 # require the `CI gate` check, by that name, and the `PR description` check of pr-description.yml
 # (the title and description lint, the only check an edited description re-runs). `merge_group` lets GitHub's own merge queue run it too.
+# pre-online has no branch rule; the coordinator merges into it only after a PR's CI passes.
 on:
   pull_request:
-    branches: [main]
+    branches: [main, pre-online]
     types: [opened, synchronize, reopened]
   push:
-    branches: [main]
+    branches: [main, pre-online]
   merge_group:
 permissions:
   contents: read
@@ -51,7 +53,7 @@ env:
   # their own floor; the product default is unchanged.
   STEVE_DISK_FLOOR_GB: '1'
 concurrency:
-  group: ci-${{ github.event_name == 'push' && 'main' || github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # The same checks run on macOS in `rust-build-macos` before compiling, which saves a macOS runner.
@@ -364,6 +366,53 @@ jobs:
             ~/.cargo/git
             hub-rs/target/debug
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+  rust-lint:
+    name: rust-lint (ubuntu-22.04)
+    needs: changes
+    # Skip on release-notes-only changes (`skip=true`) or PRs that touch no Rust-affecting paths (`rust=false`).
+    # `main` pushes and `merge_group` always run it unless `skip=true`.
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_STRIP: 'symbols'
+      CARGO_PROFILE_TEST_STRIP: 'symbols'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/setup-rust-toolchain
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      # Separate from `rust-deps-*` so `rust-build-linux` stays the single writer for that cache.
+      # `cargo clippy --all-targets` stores `.rmeta` and clippy stamps under `hub-rs/target/debug`.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: clippy-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            hub-rs/target/debug
+          key: rust-clippy-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml') }}
+          restore-keys: rust-clippy-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-
+      - name: Always lint workspace packages from this checkout
+        run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
+      - name: Rust clippy (--workspace --all-targets --no-deps)
+        id: rust-clippy
+        run: cargo clippy --locked --manifest-path hub-rs/Cargo.toml --workspace --all-targets --no-deps
+      - name: Keep only dependency artifacts in the cache
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust-clippy.outcome == 'success' && steps.clippy-cache.outputs.cache-hit != 'true' }}
+        run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust-clippy.outcome == 'success' && steps.clippy-cache.outputs.cache-hit != 'true' }}
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            hub-rs/target/debug
+          key: ${{ steps.clippy-cache.outputs.cache-primary-key }}
   rust-build-macos:
     name: rust-build (macos-15)
     needs: [changes, rust-plan]
@@ -625,11 +674,17 @@ jobs:
         with:
           path: ~/.cache/steve-ci-tools/restic
           key: ${{ steps.restic-cache.outputs.cache-primary-key }}
+      - name: Install bubblewrap for Linux sandbox tests
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 bubblewrap
+          bwrap --version
+          bwrap --unshare-net --unshare-ipc --unshare-pid --unshare-uts --die-with-parent --ro-bind / / --dev /dev --proc /proc -- /usr/bin/true
       - name: Rust tests
         id: rust-tests
         env:
           STEVE_BACKUP_ENGINE: ${{ github.workspace }}/hub-rs/target/debug/restic
-          STEVE_TEST_REQUIRE_SANDBOX: '0'
+          STEVE_TEST_REQUIRE_SANDBOX: '1'
         run: |
           # `cargo nextest archive` packs binaries under `target/debug/` without the empty
           # `target/tmp/` directory Cargo creates for compile-time `env!("CARGO_TARGET_TMPDIR")`.
@@ -657,27 +712,6 @@ jobs:
             --expected-total "$EXPECTED_TOTAL_TESTS" \
             --expected-selected "$EXPECTED_SELECTED_TESTS" \
             --shards "$SHARDS"
-      # Run confinement and workflow-step suites under real Linux bubblewrap after the sharded
-      # junit.xml is captured in ci-artifacts/. Enabling bubblewrap globally for all Linux shards
-      # awaits separate fixes in unrelated remote-node/exec/usage tests.
-      - name: Linux bubblewrap sandbox tests (reuse extracted binaries)
-        if: ${{ !cancelled() && matrix.shard == 1 && steps.rust-tests.outcome != 'skipped' }}
-        env:
-          STEVE_BACKUP_ENGINE: ${{ github.workspace }}/hub-rs/target/debug/restic
-          STEVE_TEST_REQUIRE_SANDBOX: '1'
-        run: |
-          sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 bubblewrap
-          bwrap --version
-          bwrap --unshare-net --unshare-ipc --unshare-pid --unshare-uts --die-with-parent --ro-bind / / --dev /dev --proc /proc -- /usr/bin/true
-          cargo nextest run \
-            --binaries-metadata hub-rs/target/nextest/binaries-metadata.json \
-            --cargo-metadata hub-rs/target/nextest/cargo-metadata.json \
-            --target-dir-remap hub-rs/target \
-            --workspace-remap hub-rs \
-            --config-file hub-rs/.config/nextest.toml \
-            --no-fail-fast --retries 0 --failure-output immediate-final \
-            -E 'package(steve-confine) | (package(steve-node-cli) & kind(test) & binary(policy_sandbox)) | (package(steve-hub) & kind(test) & (binary(workflow_step) | binary(workflow_run_e2e)))'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() && steps.rust-tests.outcome != 'skipped' }}
         with:
@@ -1036,7 +1070,8 @@ jobs:
         id: build
         shell: bash
         run: |
-          STEVE_RELEASE_VERSION="$RELEASE_CHECK_VERSION" STEVE_RELEASE_COMMIT="$GITHUB_SHA" \
+          env -u STEVE_BUILD_CHANNEL \
+            STEVE_RELEASE_VERSION="$RELEASE_CHECK_VERSION" STEVE_RELEASE_COMMIT="$GITHUB_SHA" \
             cargo build --locked --manifest-path hub-rs/Cargo.toml \
               -p steve-install -p steve-hub -p steve-node-cli -p steve-keyhelper
       - name: Restore cached restic archives
@@ -1070,7 +1105,7 @@ jobs:
     # Always runs, so a cancelled run reports a failed gate: branch rules take a skipped required check
     # as passed. A superseded run's failure stays on its own commit and never touches the newer one's.
     if: ${{ always() }}
-    needs: [changes, scripts, web-build, web, browser-extended, rust-plan, rust-build-linux, rust-build-macos, rust-test-linux, rust-test-macos, rust-linux, rust-macos, apple, postgres-contract, release-check]
+    needs: [changes, scripts, web-build, web, browser-extended, rust-plan, rust-build-linux, rust-lint, rust-build-macos, rust-test-linux, rust-test-macos, rust-linux, rust-macos, apple, postgres-contract, release-check]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -1085,7 +1120,7 @@ jobs:
           results = json.loads(os.environ['RESULTS'])
           expected = {
               'changes', 'scripts', 'web-build', 'web', 'browser-extended', 'rust-plan',
-              'rust-build-linux', 'rust-build-macos',
+              'rust-build-linux', 'rust-lint', 'rust-build-macos',
               'rust-test-linux', 'rust-test-macos',
               'rust-linux', 'rust-macos',
               'apple', 'postgres-contract', 'release-check',
@@ -1102,7 +1137,7 @@ jobs:
                   assert results.pop(job)['result'] in ('success', 'skipped'), results
           # Release-notes-only changes after a passed base push run may skip all heavy jobs (including `web-build` and `web`).
           if changes['result'] == 'success' and outputs.get('skip') == 'true':
-              for job in ('web-build', 'web', 'browser-extended', 'rust-build-linux', 'rust-build-macos',
+              for job in ('web-build', 'web', 'browser-extended', 'rust-build-linux', 'rust-lint', 'rust-build-macos',
                           'rust-test-linux', 'rust-test-macos', 'rust-linux', 'rust-macos',
                           'apple', 'postgres-contract', 'release-check'):
                   if job in results:
@@ -1112,7 +1147,7 @@ jobs:
               # `main` pushes and `merge_group` always require full Rust, PostgreSQL, Apple, release-check, `web-build`, and `web`.
               if event_name == 'pull_request' and changes['result'] == 'success':
                   if outputs.get('rust') == 'false':
-                      for job in ('rust-build-linux', 'rust-test-linux', 'rust-linux'):
+                      for job in ('rust-build-linux', 'rust-lint', 'rust-test-linux', 'rust-linux'):
                           assert results.pop(job)['result'] in ('success', 'skipped'), results
                   if outputs.get('postgres') == 'false':
                       assert results.pop('postgres-contract')['result'] in ('success', 'skipped'), results

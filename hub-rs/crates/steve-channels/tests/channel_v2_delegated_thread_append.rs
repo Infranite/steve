@@ -37,6 +37,25 @@ use steve_store::channel_task_bindings::{self as bindings_repo, TaskStage};
 use steve_store::{LifecycleWrite, NewItem, Store, StoreError, lifecycle_write_in};
 use steve_types::ItemPhase;
 
+fn test_new_item(title: &str, goal: &str, phase: Option<ItemPhase>) -> NewItem {
+    NewItem {
+        title: title.to_owned(),
+        goal: goal.to_owned(),
+        bot_id: String::new(),
+        project_id: None,
+        kind: None,
+        phase,
+        source: None,
+        parent: None,
+        tags: Vec::new(),
+        requested_by: None,
+        title_fallback: false,
+        origin: steve_types::ItemOrigin::Requested {
+            by: steve_types::RequestedBy::Member { id: "me".into() },
+        },
+    }
+}
+
 fn seed_delegated_space(
     now_ms: i64,
     trigger_external_id: &str,
@@ -66,7 +85,7 @@ fn seed_delegated_space(
                     membership_verified_conn: None,
                     has_external: false,
                     disclosure: "internal",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("example"),
                     now: now_ms,
                 },
@@ -85,6 +104,7 @@ fn seed_delegated_space(
                     external_id: trigger_external_id,
                     thread_key: None,
                     reply_to: None,
+                    root_id: None,
                     sender_account_id: None,
                     sender_party_id: None,
                     text: trigger_text,
@@ -288,11 +308,15 @@ async fn acceptance_1_three_message_chinese_thread_loop_matches_owner_example() 
             .plain_fallback
             .contains("https://example.invalid/org/repo/actions/runs/987654")
     );
-    // Ack replaced by Done reaction on trigger message (no stale Ack remaining).
+    // Initial intent reaction is preserved while Done is appended without removal.
     let final_reactions = fake.stored_message(&trigger_loc).unwrap().reactions;
-    assert_eq!(final_reactions.len(), 1);
+    assert_eq!(final_reactions.len(), 2);
     assert_eq!(
         final_reactions[0].2,
+        steve_channel_api::EmojiRef::unicode(steve_types::ReactionIntent::Action.emoji())
+    );
+    assert_eq!(
+        final_reactions[1].2,
         steve_channel_api::EmojiRef::unicode(
             steve_channel_api::SemanticReaction::Done.default_unicode()
         )
@@ -537,13 +561,7 @@ async fn acceptance_4_cooldown_dedup_and_single_delivery_terminal_guard() {
     );
     let item = store
         .items()
-        .create(
-            &ws,
-            &NewItem {
-                title: "Release tracking".to_owned(),
-                ..NewItem::default()
-            },
-        )
+        .create(&ws, &test_new_item("Release tracking", "", None))
         .unwrap()
         .expect("create item");
     let item_id = item.id;
@@ -675,7 +693,27 @@ async fn acceptance_4_cooldown_dedup_and_single_delivery_terminal_guard() {
         .unwrap();
     assert_eq!(b2_same, ThreadAppendOutcome::SkippedCooldown);
 
-    // Close item and fire WorkEvent::Item twice -> strictly ONE terminal message!
+    // Close item via real `accept` decision summary (internal `closed_reason` is ignored) and
+    // fire WorkEvent::Item twice -> strictly ONE terminal message!
+    store
+        .decisions()
+        .create(&steve_store::NewDecision {
+            workspace_id: ws.clone(),
+            kind: "accept".to_owned(),
+            subject_type: "item".to_owned(),
+            subject_id: item_id.clone(),
+            item_id: Some(item_id.clone()),
+            session_id: None,
+            question: "交付验收".to_owned(),
+            question_template: None,
+            draft: Some("发布已全部验证通过。".to_owned()),
+            options: None,
+            requested_by: "steve".to_owned(),
+            source: None,
+            wait: None,
+            card: None,
+        })
+        .unwrap();
     store
         .write(|w| {
             lifecycle_write_in(
@@ -689,7 +727,7 @@ async fn acceptance_4_cooldown_dedup_and_single_delivery_terminal_guard() {
                     acceptance: None,
                     closing: None,
                     closed_at: Some(now + 200_000),
-                    closed_reason: Some("发布已全部验证通过。".to_owned()),
+                    closed_reason: Some("owner_finished".to_owned()),
                 },
             )?;
             Ok::<_, StoreError>(())
@@ -988,4 +1026,492 @@ async fn acceptance_6_long_final_summary_chunks_safely_preserving_code_fences_an
         "split code fence must stay valid CodeBlock on every piece"
     );
     assert!(found_url, "evidence URL must be preserved verbatim");
+}
+
+#[tokio::test]
+async fn bot_requester_start_bound_task_is_silent_and_unbound() {
+    let now = 1_796_300_600_000i64;
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let trigger_loc = fake.inject_message(
+        DEFAULT_GROUP_SPACE,
+        PrincipalRef::bot("bot_alarm", "AlarmBot"),
+        ActorOrigin::Peer,
+        MessageContent::plain("Service alert card"),
+        None,
+        None,
+    );
+    let (_env, store, ws, conn_id, space_id, trigger_cm_id) = seed_delegated_space(
+        now,
+        trigger_loc.platform_id.as_ref().unwrap().as_str(),
+        trigger_loc.source_id.as_ref().map(|s| s.as_str()),
+        "Service alert card",
+    );
+    let registry = DriverRegistry::new();
+    let bound = registry.register(&conn_id, fake.clone(), fake.hello().await.unwrap());
+    let coord = ThreadAppendCoordinator::new();
+
+    let out = coord
+        .start_bound_task(
+            &store,
+            &bound,
+            ThreadAppendStartParams {
+                workspace_id: ws.clone(),
+                task_id: "item_bot_start_blocked".to_owned(),
+                connection_id: conn_id,
+                hub_space_id: space_id,
+                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                space_kind: SpaceKind::Group,
+                existing_thread_id: None,
+                trigger_locator: Some(trigger_loc.clone()),
+                trigger_message_id: Some(trigger_cm_id),
+                sender_account_id: None,
+                requester: PrincipalRef::bot("bot_alarm", "AlarmBot"),
+                trigger_text: "Service alert card".to_owned(),
+                locale: None,
+                show_ai_mark: Some(true),
+                idempotency_key: None,
+            },
+            ThreadAppendPolicy::default(),
+            now,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out, ThreadAppendOutcome::SkippedInactive);
+    assert!(
+        store
+            .read(|r| bindings_repo::get(r, &ws, "item_bot_start_blocked"))
+            .unwrap()
+            .is_none(),
+        "bot requester must not create a task_channel_bindings row"
+    );
+    assert!(fake.sent_messages().is_empty());
+    assert!(
+        fake.stored_message(&trigger_loc)
+            .unwrap()
+            .reactions
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn cancelled_bound_item_deactivates_silently_without_relaying_owner_reason() {
+    let now = 1_796_300_700_000i64;
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let trigger_loc = fake.inject_message(
+        DEFAULT_GROUP_SPACE,
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("帮忙排查一下服务状态"),
+        None,
+        None,
+    );
+    let (_env, store, ws, conn_id, space_id, trigger_cm_id) = seed_delegated_space(
+        now,
+        trigger_loc.platform_id.as_ref().unwrap().as_str(),
+        trigger_loc.source_id.as_ref().map(|s| s.as_str()),
+        "帮忙排查一下服务状态",
+    );
+    let item_id = store
+        .items()
+        .create(
+            &ws,
+            &test_new_item("排查服务状态", "排查服务状态", Some(ItemPhase::Active)),
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+    let registry = DriverRegistry::new();
+    let bound = registry.register(&conn_id, fake.clone(), fake.hello().await.unwrap());
+    let coord = ThreadAppendCoordinator::new();
+    let policy = ThreadAppendPolicy::default();
+
+    coord
+        .start_bound_task(
+            &store,
+            &bound,
+            ThreadAppendStartParams {
+                workspace_id: ws.clone(),
+                task_id: item_id.clone(),
+                connection_id: conn_id,
+                hub_space_id: space_id,
+                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                space_kind: SpaceKind::Group,
+                existing_thread_id: None,
+                trigger_locator: Some(trigger_loc),
+                trigger_message_id: Some(trigger_cm_id),
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                trigger_text: "帮忙排查一下服务状态".to_owned(),
+                locale: None,
+                show_ai_mark: Some(true),
+                idempotency_key: None,
+            },
+            policy,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fake.sent_messages().len(), 1);
+
+    // Cancel item with internal owner-facing reason `"你认为不需要"` (must never be sent to chat).
+    store
+        .write(|w| {
+            lifecycle_write_in(
+                w,
+                &item_id,
+                &LifecycleWrite {
+                    phase: ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("cancelled".to_owned()),
+                    acceptance: None,
+                    closing: None,
+                    closed_at: Some(now + 10_000),
+                    closed_reason: Some("你认为不需要".to_owned()),
+                },
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    let ev_out = coord
+        .handle_item_event(&store, &registry, &ws, &item_id, policy, now + 11_000)
+        .await
+        .unwrap();
+    assert_eq!(ev_out, None);
+    assert_eq!(
+        fake.sent_messages().len(),
+        1,
+        "cancelling a bound item must send zero extra messages"
+    );
+    assert!(
+        !fake
+            .sent_messages()
+            .iter()
+            .any(|(req, _)| req.content.plain_fallback.contains("你认为不需要"))
+    );
+    let binding = store
+        .read(|r| bindings_repo::get(r, &ws, &item_id))
+        .unwrap()
+        .unwrap();
+    assert!(!binding.active, "cancelled item must deactivate binding");
+
+    // Repeat event remains silent.
+    let repeat = coord
+        .handle_item_event(&store, &registry, &ws, &item_id, policy, now + 12_000)
+        .await
+        .unwrap();
+    assert_eq!(repeat, None);
+    assert_eq!(fake.sent_messages().len(), 1);
+}
+
+#[tokio::test]
+async fn completed_bound_item_ignores_internal_closed_reason_without_accept_decision() {
+    let now = 1_796_300_800_000i64;
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let trigger_loc = fake.inject_message(
+        DEFAULT_GROUP_SPACE,
+        PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+        ActorOrigin::Peer,
+        MessageContent::plain("帮忙看下构建脚本"),
+        None,
+        None,
+    );
+    let (_env, store, ws, conn_id, space_id, trigger_cm_id) = seed_delegated_space(
+        now,
+        trigger_loc.platform_id.as_ref().unwrap().as_str(),
+        trigger_loc.source_id.as_ref().map(|s| s.as_str()),
+        "帮忙看下构建脚本",
+    );
+    let item_id = store
+        .items()
+        .create(
+            &ws,
+            &test_new_item("修复报警脚本", "修复报警脚本", Some(ItemPhase::Active)),
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+    let registry = DriverRegistry::new();
+    let bound = registry.register(&conn_id, fake.clone(), fake.hello().await.unwrap());
+    let coord = ThreadAppendCoordinator::new();
+    let policy = ThreadAppendPolicy::default();
+
+    coord
+        .start_bound_task(
+            &store,
+            &bound,
+            ThreadAppendStartParams {
+                workspace_id: ws.clone(),
+                task_id: item_id.clone(),
+                connection_id: conn_id,
+                hub_space_id: space_id,
+                remote_space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                space_kind: SpaceKind::Group,
+                existing_thread_id: None,
+                trigger_locator: Some(trigger_loc),
+                trigger_message_id: Some(trigger_cm_id),
+                sender_account_id: None,
+                requester: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                trigger_text: "帮忙看下构建脚本".to_owned(),
+                locale: None,
+                show_ai_mark: Some(true),
+                idempotency_key: None,
+            },
+            policy,
+            now,
+        )
+        .await
+        .unwrap();
+
+    store
+        .write(|w| {
+            lifecycle_write_in(
+                w,
+                &item_id,
+                &LifecycleWrite {
+                    phase: ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("completed".to_owned()),
+                    acceptance: None,
+                    closing: None,
+                    closed_at: Some(now + 10_000),
+                    closed_reason: Some("owner_finished".to_owned()),
+                },
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    let out = coord
+        .handle_item_event(&store, &registry, &ws, &item_id, policy, now + 11_000)
+        .await
+        .unwrap();
+    assert!(matches!(out, Some(ThreadAppendOutcome::Sent { .. })));
+
+    let sent = fake.sent_messages();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].0.content.plain_fallback.contains("修复报警脚本"));
+    assert!(
+        !sent[1].0.content.plain_fallback.contains("owner_finished"),
+        "internal closed_reason must never leak externally: {}",
+        sent[1].0.content.plain_fallback
+    );
+}
+
+#[tokio::test]
+async fn legacy_bot_binding_never_mentions_bot_and_suppresses_item_events() {
+    let now = 1_796_300_900_000i64;
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let trigger_loc = fake.inject_message(
+        DEFAULT_GROUP_SPACE,
+        PrincipalRef::bot("bot_alarm", "AlarmBot"),
+        ActorOrigin::Peer,
+        MessageContent::plain("Alert notice"),
+        Some(steve_channel_api::ThreadId::new("th_legacy_bot")),
+        None,
+    );
+    let (_env, store, ws, conn_id, space_id, _human_cm_id) =
+        seed_delegated_space(now, "ext_unused_seed", None, "unused");
+
+    let item_direct = store
+        .items()
+        .create(
+            &ws,
+            &test_new_item(
+                "Direct append bot check",
+                "Direct append bot check",
+                Some(ItemPhase::Active),
+            ),
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+    let item_cancel = store
+        .items()
+        .create(
+            &ws,
+            &test_new_item("Legacy cancel", "Legacy cancel", Some(ItemPhase::Active)),
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+    let item_completed = store
+        .items()
+        .create(
+            &ws,
+            &test_new_item(
+                "Legacy complete",
+                "Legacy complete",
+                Some(ItemPhase::Active),
+            ),
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+
+    let bot_cm_id = store
+        .write(|w| {
+            let bot_party = w
+                .contacts()
+                .insert(&ws, &steve_store::NewParty::new("bot", "AlarmBot", ME))?;
+            let bot_acc = steve_store::Accounts(w).insert(
+                &ws,
+                &steve_store::account_rows::NewAccount {
+                    system_id: FakeChannel::SYSTEM.into(),
+                    family: "example_bot".into(),
+                    party_id: bot_party.id,
+                    kind: "bot".into(),
+                    handle: "fake-realm-1:id:bot_alarm".into(),
+                    handle_display: "bot_alarm".into(),
+                    display_name: "AlarmBot".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "test".into(),
+                    source_label: "test".into(),
+                },
+            )?;
+            let empty = serde_json::json!([]);
+            let bot_cm_id = ingress::insert(
+                w,
+                &NewInbound {
+                    ws: &ws,
+                    space_id: &space_id,
+                    external_id: trigger_loc.platform_id.as_ref().unwrap().as_str(),
+                    thread_key: Some("th_legacy_bot"),
+                    reply_to: None,
+                    root_id: None,
+                    sender_account_id: Some(&bot_acc.id),
+                    sender_party_id: Some(&bot_acc.party_id),
+                    text: "Alert notice",
+                    attachments: &empty,
+                    mentions: &empty,
+                    created: now,
+                    content_key: None,
+                    fallback_from: None,
+                    history: None,
+                    seen_by: 1,
+                },
+            )?
+            .expect("insert bot inbound message");
+            if let Some(src) = trigger_loc.source_id.as_ref() {
+                ingress::supplied(w, &bot_cm_id, &conn_id, Some(src.as_str()), false)?;
+            }
+
+            for (tid, outcome, reason) in [
+                (&item_cancel, "cancelled", "你认为不需要"),
+                (&item_completed, "completed", "owner_finished"),
+            ] {
+                lifecycle_write_in(
+                    w,
+                    tid,
+                    &LifecycleWrite {
+                        phase: ItemPhase::Closed,
+                        cycle: 1,
+                        delivery_revision: 1,
+                        outcome: Some(outcome.to_owned()),
+                        acceptance: None,
+                        closing: None,
+                        closed_at: Some(now + 1_000),
+                        closed_reason: Some(reason.to_owned()),
+                    },
+                )?;
+            }
+
+            for tid in [&item_direct, &item_cancel, &item_completed] {
+                bindings_repo::bind(
+                    w,
+                    &steve_store::channel_task_bindings::BindTaskChannel {
+                        task_id: tid,
+                        workspace_id: &ws,
+                        connection_id: &conn_id,
+                        space_id: &space_id,
+                        thread_key: Some("th_legacy_bot"),
+                        root_message_id: Some(&bot_cm_id),
+                        status_message_id: None,
+                        reporting_mode:
+                            steve_store::channel_task_bindings::TaskReportingMode::ThreadAppend,
+                        requester_principal_id: Some("bot_alarm"),
+                        requester_name: Some("AlarmBot"),
+                        now_ms: now,
+                    },
+                )?;
+            }
+
+            Ok::<_, StoreError>(bot_cm_id)
+        })
+        .unwrap();
+
+    assert!(!bot_cm_id.is_empty());
+    let registry = DriverRegistry::new();
+    let bound = registry.register(&conn_id, fake.clone(), fake.hello().await.unwrap());
+    let coord = ThreadAppendCoordinator::new();
+    let policy = ThreadAppendPolicy::default();
+
+    // 1. Direct `append_node` on a legacy bot binding omits any `@bot` mention.
+    let direct_out = coord
+        .append_node(
+            &store,
+            &bound,
+            &ws,
+            &item_direct,
+            ThreadAppendNode::Terminal {
+                stage: TaskStage::Completed,
+                body: "Done cleanly".to_owned(),
+                mention_requester: true,
+                diag_seq: None,
+                idempotency_key: None,
+            },
+            Some(true),
+            policy,
+            now + 2_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(direct_out, ThreadAppendOutcome::Sent { .. }));
+    assert_eq!(fake.sent_messages().len(), 1);
+    assert!(
+        !has_user_mention(&fake.sent_messages()[0].0.content, "bot_alarm"),
+        "legacy bot binding must never @-mention the bot"
+    );
+
+    // 2. `handle_item_event` suppresses both Cancelled and Completed on legacy bot bindings and
+    //    deactivates them silently with zero extra messages or reactions.
+    assert_eq!(
+        coord
+            .handle_item_event(&store, &registry, &ws, &item_cancel, policy, now + 3_000)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        coord
+            .handle_item_event(&store, &registry, &ws, &item_completed, policy, now + 4_000)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(fake.sent_messages().len(), 1);
+    assert!(
+        fake.stored_message(&trigger_loc)
+            .unwrap()
+            .reactions
+            .is_empty()
+    );
+    assert!(
+        !store
+            .read(|r| bindings_repo::get(r, &ws, &item_cancel))
+            .unwrap()
+            .unwrap()
+            .active
+    );
+    assert!(
+        !store
+            .read(|r| bindings_repo::get(r, &ws, &item_completed))
+            .unwrap()
+            .unwrap()
+            .active
+    );
 }

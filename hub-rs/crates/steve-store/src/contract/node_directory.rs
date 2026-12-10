@@ -74,14 +74,15 @@ pub fn rotate_key(
     if registered_key(w, new, None)? {
         return Ok(false);
     }
-    Ok(w.exec(
+    let swapped = w.exec(
         Query::update()
             .table("nodes")
             .value("pubkey", new.to_vec())
             .value("fingerprint", fingerprint)
             .and_where(connectable(node))
             .and_where(Expr::col("pubkey").eq(old.to_vec())),
-    )? == 1)
+    )? == 1;
+    Ok(swapped)
 }
 
 /// How a link arrived, before any ordinary restart metadata is written.
@@ -300,7 +301,7 @@ fn workspace_access(ws: &str) -> (Expr, Expr) {
     };
     let owner = member()
         .and_where(Expr::col(("m", "user_id")).eq(Expr::col(("n", "owner"))))
-        .and_where(Expr::col(("m", "role")).eq("owner"))
+        .and_where(Expr::col(("m", "role")).eq(crate::WORKSPACE_OWNER_ROLE))
         .take();
     let shared = member()
         .and_where(Expr::col(("m", "user_id")).ne(Expr::col(("n", "owner"))))
@@ -342,6 +343,15 @@ pub struct NamedNode {
     pub name: String,
 }
 
+pub struct InspectNode {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub host: Option<String>,
+    pub link: Option<String>,
+    pub last_seen: Option<i64>,
+}
+
 pub fn workspace_candidates(r: &mut impl Read, ws: &str) -> Result<Vec<NamedNode>> {
     let (owner, shared) = workspace_access(ws);
     r.all(
@@ -358,6 +368,38 @@ pub fn workspace_candidates(r: &mut impl Read, ws: &str) -> Result<Vec<NamedNode
             Ok(NamedNode {
                 id: row.get(0)?,
                 name: row.get(1)?,
+            })
+        },
+    )
+}
+
+pub fn workspace_nodes_for_inspection(r: &mut impl Read, ws: &str) -> Result<Vec<InspectNode>> {
+    let (owner, shared) = workspace_access(ws);
+    r.all(
+        Query::select()
+            .columns([
+                ("n", "node_id"),
+                ("n", "name"),
+                ("n", "state"),
+                ("n", "host"),
+                ("n", "link"),
+                ("n", "last_seen"),
+            ])
+            .from_as("nodes", "n")
+            .and_where(Expr::col(("n", "local")).eq(false))
+            .and_where(Expr::col(("n", "state")).is_in(["active", "paused", "pending"]))
+            .and_where(owner)
+            .and_where(shared.not())
+            .order_by(("n", "name"), sea_query::Order::Asc)
+            .order_by(("n", "node_id"), sea_query::Order::Asc),
+        |row| {
+            Ok(InspectNode {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                state: row.get(2)?,
+                host: row.get(3)?,
+                link: row.get(4)?,
+                last_seen: row.get(5)?,
             })
         },
     )

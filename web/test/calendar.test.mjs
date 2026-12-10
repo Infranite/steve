@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
-  agendaDays, awaitsReply, BANNER_DURATION_MS, CALENDAR_PALETTE, dayIn, daysBetween, daysOf, eventDays, firstOfMonth, FULL_DAY_HOURS, groupCalendars, hmIn, initialScrollMinutes, isBannerEvent, isDay, isMeeting, isoWeekday, isoWeekNumber, lastOfMonth, layoutDay, layoutMonth, layoutMonthWeek, layoutSpan, layoutTimeGrid, marksOn,
+  agendaDays, awaitsReply, BANNER_DURATION_MS, CALENDAR_PALETTE, countLiveFailedCalendars, dayIn, daysBetween, daysOf, eventDays, firstOfMonth, FULL_DAY_HOURS, groupCalendars, hmIn, indexMarksByDay, initialScrollMinutes, isBannerEvent, isDay, isMeeting, isoWeekday, isoWeekNumber, isSourcePaused, isSourceReadOnly, lastOfMonth, lastSyncedAtOf, layoutDay, layoutMonth, layoutMonthWeek, layoutSpan, layoutTimeGrid, marksOn,
   minutesOn, mondayOf, MONTH_CELL_MAX_ROWS, sameClock, monthGrid, monthWeeks, nextMeeting, plusDays, plusMonths, rangeOf, safeUrl, step, summarize, todoDay, tzOffsetForRange, tzOffsetLabel, colorOf,
 } from "../src/calendar/model.ts"
 
@@ -18,7 +18,7 @@ const ev = (start, end, extra = {}) => ({
 const allDay = (from, to, extra = {}) => ev(0, 0, { all_day: true, start: from, end: to, ...extra })
 const todo = (extra = {}) => ({
   id: "td" + ++n, text: "todo " + n, state: "open", item_id: null, matter: null, due: null, due_quote: null, due_kind: null, due_date: null,
-  source: "you", writer: "u1", created: 0, updated: 0, closed: null, kind: "todo", parent: null, target_date: null,
+  origin: { kind: "requested", by: "owner" }, writer: "u1", created: 0, updated: 0, closed: null, kind: "todo", parent: null, target_date: null,
   remind_at: null, snooze_until: null, block_event: null, pri: 0, star: false, recur: null, progress: null, sources: [], people: [], ...extra,
 })
 
@@ -365,4 +365,80 @@ test("layoutMonth splits multi-day bars cleanly across month, year, and midnight
   assert.equal(dec.length, 5)
   const decBar = dec[4].bars.find((b) => b.e.id === "cross_year")
   assert.deepEqual([decBar.startCol, decBar.span, decBar.cutStart, decBar.cutEnd], [2, 4, false, false])
+})
+
+test("structured source status helpers detect paused and read-only without inspecting text", () => {
+  assert.equal(isSourcePaused({ status: "paused" }), true)
+  assert.equal(isSourcePaused({ status: "ok" }), false)
+  assert.equal(isSourcePaused({ status: "error" }), false)
+
+  assert.equal(isSourceReadOnly({ status: "paused" }), true)
+  assert.equal(isSourceReadOnly({ status: "ok", read_only: true }), true)
+  assert.equal(isSourceReadOnly({ status: "ok", read_only: false }), false)
+  assert.equal(isSourceReadOnly({ status: "ok" }), false)
+
+  assert.equal(
+    lastSyncedAtOf([
+      { status: "paused", last_synced_at: null, calendars: [{ synced_at: 1000 }, { synced_at: 5000, gone: true }] },
+      { status: "paused", last_synced_at: 2500, calendars: [{ synced_at: 2200 }] },
+    ]),
+    2500,
+  )
+  assert.equal(lastSyncedAtOf([{ status: "paused", calendars: [{ synced_at: null }, { synced_at: 9999, gone: true }] }]), null)
+
+  assert.equal(
+    countLiveFailedCalendars([
+      {
+        status: "paused",
+        calendars: [
+          { enabled: true, gone: false, scope: "mine", sync_state: "error" },
+          { enabled: true, gone: false, scope: "subscribed", sync_state: "error" },
+        ],
+      },
+      {
+        status: "ok",
+        calendars: [
+          { enabled: true, gone: false, scope: "mine", sync_state: "error" },
+          { enabled: true, gone: false, scope: "subscribed", sync_state: "error" },
+          { enabled: false, gone: false, scope: "mine", sync_state: "error" },
+          { enabled: true, gone: true, scope: "mine", sync_state: "error" },
+          { enabled: true, gone: false, scope: "person", sync_state: "error" },
+          { enabled: true, gone: false, scope: "unassigned", sync_state: "error" },
+          { enabled: true, gone: false, scope: "mine", sync_state: "ok" },
+        ],
+      },
+      {
+        status: "error",
+        calendars: [
+          { enabled: true, gone: false, scope: "subscribed", sync_state: "error" },
+        ],
+      },
+    ]),
+    3,
+  )
+})
+
+test("calendar marks and day summary exclude Steve-assigned goals and steps", () => {
+  const myTodo = todo({ id: "td_mine", due_date: "2026-11-18" })
+  const myGoal = todo({ id: "g_mine", kind: "goal", target_date: "2026-11-18" })
+  const steveStep = todo({ id: "td_steve", due_date: "2026-11-18", assignee: "steve" })
+  const steveGoal = todo({ id: "g_steve", kind: "goal", target_date: "2026-11-18", assignee: "steve" })
+  const all = [myTodo, myGoal, steveStep, steveGoal]
+
+  const marks = marksOn(all, "2026-11-18", TZ, NOW)
+  assert.deepEqual(
+    marks.map((m) => m.todo.id),
+    ["g_mine", "td_mine"],
+  )
+
+  const indexed = indexMarksByDay(all, "2026-11-18", "2026-11-19", TZ, NOW)
+  assert.deepEqual(
+    (indexed.get("2026-11-18") ?? []).map((m) => m.todo.id),
+    ["g_mine", "td_mine"],
+  )
+
+  const summary = summarize([], all, "2026-11-18", TZ, NOW)
+  assert.deepEqual(summary.dueToday.map((t) => t.id), ["td_mine"])
+  assert.deepEqual(summary.goals.map((t) => t.id), ["g_mine"])
+  assert.deepEqual(summary.overdue, [])
 })

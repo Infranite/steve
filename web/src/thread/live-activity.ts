@@ -8,7 +8,8 @@ import {
   type LucideIcon,
 } from "lucide-react"
 import { isActiveSubtaskStatus, subtaskOf, toolParent } from "../data/transcript-model"
-import { t } from "../i18n"
+import { describeSteveTool, resolveSteveToolLabel, unwrapSteveTool } from "../data/steve-tool-display"
+import i18n, { t } from "../i18n"
 import { steveToolIcon } from "../tool-icons"
 import { summarizeShellCommand } from "./shell-summary"
 
@@ -29,8 +30,17 @@ export type DoingStep = { text: string; concrete: boolean; isCommand: boolean; f
 
 /** icon, verb and subject of one tool call, chosen by unified tool category rather than harness-specific tool names */
 export function stepView(e: any[]): StepView {
-  const tool = String(e[9] ?? ""), file = e[3] && e[3] !== "Steve" ? String(e[3]) : ""
-  if (e[1] === "steve") return { I: steveToolIcon(tool) ?? WrenchIcon, verb: oneLine(e[2]), subj: oneLine(e[10]), mono: false }
+  const rawTool = String(e[9] ?? ""), file = e[3] && e[3] !== "Steve" ? String(e[3]) : ""
+  if (e[1] === "steve") {
+    const u = unwrapSteveTool(rawTool, e[14])
+    const verb = resolveSteveToolLabel(u.tool, (short) => {
+      const label = i18n.getResource(i18n.language, "core", "steveTool." + short)
+      return typeof label === "string" ? label : undefined
+    })
+    const subj = oneLine(e[10]) || file || oneLine(describeSteveTool(u.tool, u.args))
+    return { I: steveToolIcon(u.tool) ?? WrenchIcon, verb: oneLine(verb || e[2]), subj, mono: false }
+  }
+  const tool = rawTool
   if (e[1] === "read") return { I: FileTextIcon, verb: t("core:transcript.read"), subj: base(file) || oneLine(e[2]), mono: true, full: file || undefined }
   if (e[1] === "edit") return { I: PencilIcon, verb: t("core:transcript.edit"), subj: base(file) || oneLine(e[2]), mono: true, full: file || undefined }
   if (e[1] === "fetch") return { I: GlobeIcon, verb: t("core:transcript.webSearch"), subj: oneLine(e[11] ?? e[3]), mono: false, full: e[11] != null ? String(e[11]) : undefined }

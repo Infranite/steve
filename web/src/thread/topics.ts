@@ -9,6 +9,26 @@ export type Topic = { id: string; at: number; end: number; title: string; count:
 const ITEM = /\b[A-Z]{1,6}-\d+\b/g
 const plain = (t: string) => t.replace(/```[\s\S]*?```/g, " ").replace(/[`*_>#|[\]]/g, "").replace(/\s+/g, " ").trim()
 export const clip = (t: string, n: number) => { const x = plain(t); return x.length > n ? x.slice(0, n) + "…" : x }
+/** Maximum characters displayed for a quoted message or offer title in QuoteHead. */
+export const QUOTE_CLIP_LEN = 24
+
+/** Resolve the i18n key and clipped label text for QuoteHead, preferring a matched offer title on Steve messages. */
+export function resolveQuote(
+  q: Pick<Msg, "k" | "t" | "offers">,
+  itemId?: string,
+): { key: "thread:quote.me" | "thread:quote.steve" | "thread:quote.offer"; text: string } {
+  const offerTitle = itemId && q.k !== "me"
+    ? q.offers?.find((o) => o.item === itemId)?.title
+    : undefined
+  const clippedOffer = offerTitle ? clip(offerTitle, QUOTE_CLIP_LEN) : ""
+  if (clippedOffer) {
+    return { key: "thread:quote.offer", text: clippedOffer }
+  }
+  return {
+    key: q.k === "me" ? "thread:quote.me" : "thread:quote.steve",
+    text: clip(q.t ?? "", QUOTE_CLIP_LEN),
+  }
+}
 const dayOf = (ts: number) => new Date(ts).toDateString()
 
 /** the conversation cut at pauses and day changes, newest first; a topic is named by the first thing you said in it, and

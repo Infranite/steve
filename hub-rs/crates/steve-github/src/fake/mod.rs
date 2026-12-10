@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use jsonwebtoken::DecodingKey;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 pub use model::{
@@ -185,6 +185,36 @@ impl FakeGitHub {
                 .find(|p| p.repo == repo && p.number == number)
                 .cloned()
         })
+    }
+
+    pub fn set_repo_private(&self, repo: &str, private: bool) {
+        self.with(|w| {
+            if let Some(r) = w.repos.get_mut(repo) {
+                r.private = private;
+            }
+        });
+    }
+
+    pub fn set_repo_default_branch(&self, repo: &str, default_branch: &str) {
+        self.with(|w| {
+            if let Some(r) = w.repos.get_mut(repo) {
+                r.default_branch = default_branch.to_owned();
+            }
+        });
+    }
+
+    pub fn add_pull_review(&self, repo: &str, number: u64, login: &str, state: &str) {
+        self.with(|w| {
+            let id = w.id();
+            w.pull_reviews
+                .entry((repo.to_owned(), number))
+                .or_default()
+                .push(serde_json::json!({
+                    "id": id,
+                    "user": { "login": login, "type": "User" },
+                    "state": state,
+                }));
+        });
     }
 
     pub fn issue(&self, repo: &str, number: u64) -> Option<Issue> {
@@ -385,6 +415,24 @@ impl FakeGitHub {
         });
     }
 
+    /// Removes `branch` from `repo` (for testing deleted base branch handling).
+    pub fn remove_branch(&self, repo: &str, branch: &str) {
+        self.with(|w| {
+            if w.bare.contains(repo) {
+                let path = git::bare_path(&w.git_root, repo);
+                if git::branches(&path)
+                    .unwrap_or_default()
+                    .contains_key(branch)
+                {
+                    git::delete_branch(&path, branch).expect("delete bare branch");
+                }
+            }
+            if let Some(r) = w.repos.get_mut(repo) {
+                r.branches.remove(branch);
+            }
+        });
+    }
+
     /// Makes `repo` public or private (as a later visibility change on GitHub would).
     pub fn set_private(&self, repo: &str, private: bool) {
         self.with(|w| {
@@ -468,6 +516,8 @@ impl FakeGitHub {
                 base_ref,
                 base_sha,
                 user: user.into(),
+                author_association: "NONE".into(),
+                head_repo_id: None,
                 mergeable_state: "clean".into(),
                 merge_commit_sha: None,
                 created: t,
@@ -479,11 +529,75 @@ impl FakeGitHub {
         })
     }
 
+    /// Opens a fork PR (`head.repo.id != base.repo.id`) authored by `user` with explicit association.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_fork_pr(
+        &self,
+        repo: &str,
+        head: &str,
+        head_sha: &str,
+        title: &str,
+        body: &str,
+        user: &str,
+        author_association: &str,
+    ) -> Option<u64> {
+        let number = self.open_pr(repo, head, head_sha, title, body, user)?;
+        self.with(|w| {
+            let fork_repo_id = w.id() + 90_000;
+            if let Some(p) = w
+                .pulls
+                .iter_mut()
+                .find(|p| p.repo == repo && p.number == number)
+            {
+                p.head_repo_id = Some(fork_repo_id);
+                p.author_association = author_association.to_string();
+            }
+        });
+        Some(number)
+    }
+
+    pub fn set_author_association(&self, repo: &str, number: u64, author_association: &str) {
+        self.with(|w| {
+            if let Some(p) = w
+                .pulls
+                .iter_mut()
+                .find(|p| p.repo == repo && p.number == number)
+            {
+                p.author_association = author_association.to_string();
+            }
+        });
+    }
+
     pub fn set_compare(&self, repo: &str, base: &str, head: &str, comparison: Value) {
         self.with(|w| {
             w.comparisons
                 .insert((repo.into(), format!("{base}...{head}")), comparison);
         });
+    }
+
+    pub fn set_behind_by(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+        behind_by: u64,
+        files: &[&str],
+    ) {
+        let files_json: Vec<Value> = files
+            .iter()
+            .map(|f| json!({ "filename": f, "status": "modified" }))
+            .collect();
+        self.set_compare(
+            repo,
+            base,
+            head,
+            json!({
+                "behind_by": behind_by,
+                "ahead_by": 1,
+                "status": if behind_by > 0 { "diverged" } else { "ahead" },
+                "files": files_json,
+            }),
+        );
     }
 
     /// A new commit on the PR's head (pair with a `pull_request.synchronize` webhook).
@@ -605,6 +719,56 @@ impl FakeGitHub {
         self.with(|w| {
             w.check_steps
                 .insert(check_id, steps.iter().map(|s| (*s).to_owned()).collect());
+        });
+    }
+
+    /// Sets executed step names and explicit per-step `conclusion` strings for an Actions job.
+    pub fn set_check_steps_with_conclusions(&self, check_id: u64, steps: &[(&str, &str)]) {
+        self.with(|w| {
+            w.check_step_conclusions.insert(
+                check_id,
+                steps
+                    .iter()
+                    .map(|(name, concl)| ((*name).to_owned(), (*concl).to_owned()))
+                    .collect(),
+            );
+        });
+    }
+
+    /// Adjusts `completed_at` of an existing check run to `started_at + duration_secs`.
+    pub fn set_check_duration(&self, check_id: u64, duration_secs: i64) {
+        self.with(|w| {
+            if let Some(c) = w.check_runs.iter_mut().find(|c| c.id == check_id) {
+                c.completed = Some(c.started + duration_secs);
+            }
+        });
+    }
+
+    /// Explicitly sets `started_at` and `completed_at` (Unix seconds) on an existing check run.
+    pub fn set_check_times(&self, check_id: u64, started_secs: i64, completed_secs: Option<i64>) {
+        self.with(|w| {
+            if let Some(c) = w.check_runs.iter_mut().find(|c| c.id == check_id) {
+                c.started = started_secs;
+                c.completed = completed_secs;
+            }
+        });
+    }
+
+    /// Registers a file served by `GET /repos/{o}/{r}/contents/{path}?ref={git_ref}`.
+    pub fn set_repo_file(&self, repo: &str, git_ref: &str, path: &str, content: &str) {
+        let clean_path = path.trim().trim_start_matches('/').to_owned();
+        self.with(|w| {
+            w.repo_files.insert(
+                (repo.to_owned(), git_ref.to_owned(), clean_path),
+                content.to_owned(),
+            );
+        });
+    }
+
+    /// Sets explicit workflow file path returned by `GET /repos/{o}/{r}/actions/runs/{id}`.
+    pub fn set_run_workflow_path(&self, run_id: u64, path: &str) {
+        self.with(|w| {
+            w.run_paths.insert(run_id, path.to_owned());
         });
     }
 

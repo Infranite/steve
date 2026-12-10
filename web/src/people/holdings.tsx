@@ -22,7 +22,10 @@ const clip = (s: string, n = 24) => (s.length > n ? s.slice(0, n) + "…" : s)
 export const ObjIcon = ({ t }: { t: ObjectType }) => { const I = ICON[t] ?? BotIcon; return <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"><I className="size-4" strokeWidth={1.5} aria-hidden /></span> }
 
 export function HoldingsSection({ person, name, isMe, isBot }: { person: string; name: string; isMe: boolean; isBot: boolean }) {
-  const L = useHubQuery(["ownership", "holdings", person], () => ownership.holdings(person), { events: ["party", "patch"] })
+  const L = useHubQuery(["ownership", "holdings", person], () => ownership.holdings(person), {
+    events: ["steward", "account_config", "party"],
+    filter: (e) => e.type === "steward" || e.type === "account_config" || (e.type === "party" && e.id === person),
+  })
   if (L.error) return null
   const t = useT()
   const h = L.data
@@ -44,7 +47,7 @@ export function HoldingsSection({ person, name, isMe, isBot }: { person: string;
             return (
               <Row key={a.id} title={<span className={opaque ? "truncate type-callout" : "font-mono type-callout"}>{primary}</span>}
                 sub={<Meta inline><span>{g.system}</span><span>{a.kind_label}</span>{!opaque && a.name && a.name !== a.handle && <span>{a.name}</span>}</Meta>}
-                onClick={() => go("#/accounts/" + a.id)} data-holding-acct={a.id}><ChevronRightIcon className="size-4 text-tertiary" /></Row>
+                onClick={() => go("#/settings/connections/accounts/" + a.id)} data-holding-acct={a.id}><ChevronRightIcon className="size-4 text-tertiary" /></Row>
             )
           }))}</Group>
             : <div className="py-1 type-callout text-muted-foreground">{t("people:holdings.noAccounts")}</div>}
@@ -64,7 +67,10 @@ export function HoldingsSection({ person, name, isMe, isBot }: { person: string;
  *  nothing at all, and the section is not there (their accounts are the page's 关联账号) */
 export function ResponsibleSection({ person, name, isMe }: { person: string; name: string; isMe: boolean }) {
   const t = useT()
-  const L = useHubQuery(["ownership", "holdings", person], () => ownership.holdings(person), { events: ["party", "patch"] })
+  const L = useHubQuery(["ownership", "holdings", person], () => ownership.holdings(person), {
+    events: ["steward", "account_config", "party"],
+    filter: (e) => e.type === "steward" || e.type === "account_config" || (e.type === "party" && e.id === person),
+  })
   const xs = L.data?.responsible ?? []
   if (L.error || !xs.length) return null
   return (
@@ -137,7 +143,9 @@ function AddHolding({ person, name, isMe }: { person: string; name: string; isMe
 /** 没有负责人 (the contacts overview): what nobody is responsible for yet, each with its chip */
 export function UnownedSection() {
   const t = useT()
-  const L = useHubQuery(["ownership", "unowned"], () => ownership.unowned(), { events: ["party", "patch", "bot", "persona", "connection"] })
+  const L = useHubQuery(["ownership", "unowned"], () => ownership.unowned(), {
+    events: ["steward", "account_config", "bot", "persona", "connection"],
+  })
   if (L.error || !L.data || !L.data.length) return null
   return (
     <section className="mt-8" data-unowned><Section label={t("people:holdings.unowned", { n: L.data.length })}>

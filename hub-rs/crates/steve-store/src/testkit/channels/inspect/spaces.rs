@@ -269,7 +269,7 @@ pub fn space_member_role_by_space_and_account(
 pub fn space_coalescemax_by_space(store: &Store, space_id: &str) -> Result<Vec<Value>> {
     single_row(
         store,
-        r#"SELECT coalesce(max(muted), 0) FROM space_settings WHERE space_id = ?"#,
+        r#"SELECT coalesce(max(CASE WHEN participation_mode = 'active' THEN 0 ELSE 1 END), 0) FROM space_settings WHERE space_id = ?"#,
         [space_id],
     )
 }
@@ -455,4 +455,16 @@ pub fn conversation_history(store: &Store, space: &str) -> Result<(String, Strin
         "SELECT s.status, m.text FROM spaces s JOIN messages m ON m.space='chan:' || s.id WHERE s.id=?",
         [space], |r| Ok((r.get(0)?, r.get(1)?))
     )?))
+}
+
+pub fn count_space_by_id(store: &Store, id: &str) -> Result<i64> {
+    cell(store, "SELECT count(*) FROM spaces WHERE id = ?", [id])
+}
+
+pub fn count_digest_cursor(store: &Store, ws: &str, conv: &str) -> Result<i64> {
+    cell(
+        store,
+        "SELECT count(*) FROM digest_cursors WHERE workspace_id = ? AND conv = ?",
+        [ws, conv],
+    )
 }

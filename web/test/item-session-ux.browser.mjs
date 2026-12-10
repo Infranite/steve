@@ -59,7 +59,7 @@ function buildState() {
   ])
 
   const sessions = [
-    sessionView({ id: "ses_1", ws: "default", item_id: "ST-42", no: 1, bot_id: "dev", title: "拆分异步队列契约与初版重试", harness: "claude-code", model: "claude-opus-4-6", device_id: "hub", node_id: "local", status: "ended", readonly: false, cwd: "/workspace/acme-export", source: "Steve", created: now - 3000_000, updated: now - 1200_000 }),
+    sessionView({ id: "ses_1", ws: "default", item_id: "ST-42", no: 1, bot_id: "dev", title: "拆分异步队列契约与初版重试", harness: "claude-code", model: "claude-opus-4-6", device_id: "hub", node_id: "local", status: "ended", readonly: false, cwd: "/workspace/acme-export", source: "Steve", created: now - 3000_000, updated: now - 2990_000 }),
     sessionView({ id: "ses_2", ws: "default", item_id: "ST-42", no: 2, bot_id: "dev", title: "补齐超时结构化日志并跑回归测试", harness: "claude-code", model: "claude-opus-4-6", device_id: "hub", node_id: "local", status: "running", readonly: false, cwd: "/workspace/acme-export", source: "Steve", created: now - 900_000, updated: now }),
     sessionView({ id: "ses_wf", ws: "default", item_id: "ST-WF", no: 1, bot_id: "steve", title: "提交工作流并等待子任务", harness: "claude-code", model: "claude-opus-4-6", device_id: "hub", node_id: "local", status: "idle", readonly: false, cwd: "/workspace/acme-export", source: "Steve", created: now - 1800_000, updated: now - 600_000 }),
     sessionView({ id: "ses_perm", ws: "default", item_id: "ST-PERM", no: 1, bot_id: "dev", title: "推送 steve/st-263 分支", harness: "claude-code", model: "claude-opus-4-6", device_id: "hub", node_id: "local", status: "running", busy: true, readonly: false, cwd: "/workspace/acme-export", source: "Steve", created: now - 300_000, updated: now }),
@@ -69,7 +69,7 @@ function buildState() {
   // 60+ non-folding timeline rows on ST-42 to verify VirtualList windowing (> 40 threshold) & scroll restore
   const longTimeline = [
     { id: 1, ts: now - 3500_000, actor: "steve", kind: "sys", text: "建立事项并派发给开发 Bot", session_id: null },
-    { id: 2, ts: now - 3000_000, actor: "dev", kind: "sess", text: "ses_1", session_id: "ses_1" },
+    { id: 2, ts: now - 3000_000, actor: "steve", kind: "session", text: "开始会话 #1", session_id: "ses_1" },
   ]
   for (let n = 0; n < 56; n++) {
     longTimeline.push({
@@ -187,10 +187,21 @@ function buildState() {
         { id: "c_rev", phase: "review", title: "独立终审门禁", prompt_preview: "由复核 Bot 独立审查 diff", occurrence: 1, is_review: true, status: "queued", created_at: now - 100_000, updated_at: now },
       ],
       attempts: [
-        { id: "att_1", call_id: "c_impl", attempt_no: 1, child_item_id: "ST-42", child_title: "重构导出任务的异步队列与重试退避", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 600_000, settled_at: now - 300_000 },
-        { id: "att_2", call_id: "c_test", attempt_no: 1, child_item_id: "ST-45", bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "failed", error_code: "timeout", error_message: "首次压测超时，调整连接池重试", created_at: now - 280_000, settled_at: now - 180_000 },
-        { id: "att_3", call_id: "c_test", attempt_no: 2, child_item_id: "ST-45", child_title: "切换前端导出监控大盘数据源", child_progress: "正在压测 1000 并发取消语义", child_plan_done: 2, child_plan_total: 3, bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "dispatched", created_at: now - 170_000 },
-        { id: "att_4", call_id: "c_wait", attempt_no: 1, child_item_id: "ST-DEC", child_title: "确认数据库迁移停机窗口", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "blocked", created_at: now - 140_000 },
+        { id: "att_1", call_id: "c_impl", attempt_no: 1, child_item_id: "ST-42", child_title: "重构导出任务的异步队列与重试退避", child_sessions: [], bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 600_000, settled_at: now - 300_000 },
+        { id: "att_2", call_id: "c_test", attempt_no: 1, child_item_id: "ST-45", child_sessions: [], bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "failed", error_code: "timeout", error_message: "首次压测超时，调整连接池重试", created_at: now - 280_000, settled_at: now - 180_000 },
+        { id: "att_3", call_id: "c_test", attempt_no: 2, child_item_id: "ST-45", child_title: "切换前端导出监控大盘数据源", child_progress: "正在压测 1000 并发取消语义", child_plan_done: 2, child_plan_total: 3, child_sessions: [
+          {
+            session_id: "ses_child_wf",
+            title: "压测子项会话",
+            status: "running",
+            harness: "codex",
+            subtasks: [
+              { id: "sub_wf_child_1", origin: "subagent", status: "running", title: "压测子代理：检查连接池", actor: "qa", can_cancel: false, usage: { input: 2400, output: 600, reasoning: 120, cost: { decimal: "0.015", currency: "USD" } } },
+              { id: "sub_wf_child_2", origin: "background_task", status: "done", title: "预热测试夹具", can_cancel: false },
+            ],
+          },
+        ], bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "dispatched", created_at: now - 170_000 },
+        { id: "att_4", call_id: "c_wait", attempt_no: 1, child_item_id: "ST-DEC", child_title: "确认数据库迁移停机窗口", child_sessions: [], bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "blocked", created_at: now - 140_000 },
       ],
     },
   }
@@ -219,8 +230,8 @@ function buildState() {
         { id: "c_done_rev", phase: "review", title: "独立终审", prompt_preview: "核对改动与验证", occurrence: 1, is_review: true, status: "completed", result_preview: "边界检查完备，允许合入", review_approved: true, created_at: now - 1700_000, updated_at: now - 300_000 },
       ],
       attempts: [
-        { id: "att_d1", call_id: "c_done_1", attempt_no: 1, child_item_id: "ST-42", child_title: "后端实现与单测", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 4800_000, settled_at: now - 1800_000 },
-        { id: "att_d2", call_id: "c_done_rev", attempt_no: 1, child_item_id: "ST-40", child_title: "独立终审", bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "succeeded", created_at: now - 1700_000, settled_at: now - 300_000 },
+        { id: "att_d1", call_id: "c_done_1", attempt_no: 1, child_item_id: "ST-42", child_title: "后端实现与单测", child_sessions: [], bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 4800_000, settled_at: now - 1800_000 },
+        { id: "att_d2", call_id: "c_done_rev", attempt_no: 1, child_item_id: "ST-40", child_title: "独立终审", child_sessions: [], bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "succeeded", created_at: now - 1700_000, settled_at: now - 300_000 },
       ],
     },
   }
@@ -275,8 +286,8 @@ function buildState() {
         { id: "c_rej_r", phase: "review", title: "独立终审", prompt_preview: "复核限流实现", occurrence: 1, is_review: true, status: "completed", result_preview: "发现 2 处阻断问题：未校验空队列边界", review_approved: false, created_at: now - 1700_000, updated_at: now - 60_000 },
       ],
       attempts: [
-        { id: "att_r1", call_id: "c_rej_w", attempt_no: 1, child_item_id: "ST-42", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 3600_000, settled_at: now - 1800_000 },
-        { id: "att_r2", call_id: "c_rej_r", attempt_no: 1, child_item_id: "ST-40", bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "succeeded", created_at: now - 1700_000, settled_at: now - 60_000 },
+        { id: "att_r1", call_id: "c_rej_w", attempt_no: 1, child_item_id: "ST-42", child_sessions: [], bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 3600_000, settled_at: now - 1800_000 },
+        { id: "att_r2", call_id: "c_rej_r", attempt_no: 1, child_item_id: "ST-40", child_sessions: [], bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "succeeded", created_at: now - 1700_000, settled_at: now - 60_000 },
       ],
     },
   }
@@ -337,7 +348,7 @@ async function mountRoute(page, state, calls, theme = "light", { mockSse = false
     if (u.origin !== base) return route.abort()
     if (p === "/auth/hello") return route.fulfill({ json: { name: "steve", version: "0.14.1", api: 2, login: { token: false, oidc: false } } })
     if (!p.startsWith("/api/")) return route.continue()
-    if (p === "/api/shell") return route.fulfill({ json: { version: "0.14.1", web_version: "0.14.1", owner: true, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })), projects: [], tags: [], tagUses: {}, settings: { onboard: "1" }, devices, runtimes } })
+    if (p === "/api/shell") return route.fulfill({ json: { version: "0.14.1", web_version: "0.14.1", owner: state.owner ?? true, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })), projects: [], tags: [], tagUses: {}, settings: { onboard: "1" }, devices, runtimes } })
     if (p === "/api/snapshot") return route.fulfill({ json: snapshotViews({ item: [...state.items.values()], session: state.sessions, decision: state.decisions }, { rev: state.rev }) })
     if (p === "/api/views") {
       const kind = u.searchParams.get("kind")
@@ -419,6 +430,43 @@ async function mountRoute(page, state, calls, theme = "light", { mockSse = false
       }
       state.rev += 1
       return route.fulfill({ json: { ok: true }, headers: { "x-steve-rev": String(state.rev) } })
+    }
+
+    const itemHandoffMatch = /^\/api\/items\/([^/]+)\/handoff$/.exec(p)
+    const sessionHandoffMatch = /^\/api\/sessions\/([^/]+)\/handoff$/.exec(p)
+    if ((itemHandoffMatch || sessionHandoffMatch) && req.method() === "POST") {
+      const targetId = decodeURIComponent((itemHandoffMatch ?? sessionHandoffMatch)[1])
+      const kind = itemHandoffMatch ? "handoff" : "session_handoff"
+      const body = req.postDataJSON()
+      calls.push({ kind, id: targetId, body })
+      const parentItemId = itemHandoffMatch
+        ? targetId
+        : (state.sessions.find((s) => s.id === targetId)?.item_id ?? "ST-42")
+      const nextId = `ses_handoff_${calls.length}`
+      const nextBot = body.bot ?? state.items.get(parentItemId)?.bot_id ?? "steve"
+      const nextHarness = body.harness ?? bots.find((b) => b.id === nextBot)?.harness ?? "claude-code"
+      state.sessions.push(
+        sessionView({
+          id: nextId,
+          ws: "default",
+          item_id: parentItemId,
+          no: state.sessions.filter((s) => s.item_id === parentItemId).length + 1,
+          bot_id: nextBot,
+          title: "交接新会话",
+          harness: nextHarness,
+          model: body.model ?? null,
+          device_id: "hub",
+          node_id: "local",
+          status: "running",
+          readonly: false,
+          cwd: "/workspace/acme-export",
+          source: "Steve",
+          created: Date.now(),
+          updated: Date.now(),
+        }),
+      )
+      state.rev += 1
+      return route.fulfill({ json: { session: nextId }, headers: { "x-steve-rev": String(state.rev) } })
     }
 
     const wfMatch = /^\/api\/items\/([^/]+)\/workflow$/.exec(p)
@@ -614,6 +662,17 @@ async function mountRoute(page, state, calls, theme = "light", { mockSse = false
             artifacts: id === "ST-42"
               ? [{ id: "art_report", kind: "报告", title: "导出队列压测摘要.md", location: "docs/export-bench.md", created: now - 120_000, delivery_id: null }]
               : [],
+            sessionSubtasks: id === "ST-42"
+              ? {
+                  ses_1: [
+                    { id: "sub_s1_old", origin: "subagent", status: "done", title: "早期结构梳理", actor: "explorer", can_cancel: false, duration_ms: 820, usage: { input: 1500, output: 300, cost: { decimal: "0.02", currency: "USD" } } },
+                    { id: "sub_s1_d2", origin: "background_task", status: "done", title: "基线单测执行", can_cancel: false, duration_ms: 410 },
+                    { id: "sub_s1_d3", origin: "subagent", status: "done", title: "接口契约核对", can_cancel: false, duration_ms: 520 },
+                    { id: "sub_s1_d4", origin: "background_task", status: "done", title: "依赖清理检查", can_cancel: false, duration_ms: 210 },
+                    { id: "sub_s1_fail", origin: "subagent", status: "failed", title: "超时竞态复现", error: "连接池锁超时", can_cancel: false, duration_ms: 930 },
+                  ],
+                }
+              : {},
             decisions: [],
             dependents: id === "ST-42" ? ["ST-45"] : [],
             annotations: [],
@@ -753,6 +812,22 @@ try {
     await noOverflow(page, "item desktop light")
     assert.equal(state.gitRequests.filter((id) => id === "ST-42").length, 0, "Git endpoint must NOT fire while summary rail is collapsed")
     if (shots) { await settle(page); await page.screenshot({ path: `${shots}/item-running-desktop-light.png` }) }
+
+    // Nested session-layer subtasks render under collapsed SessionBlock on item page:
+    // active/failed stay visible while >3 completed items fold behind toggle, and hover usage renders only when reported.
+    const sesBlockSubs = page.locator('[data-session-block-subtasks="ses_1"]')
+    await sesBlockSubs.waitFor()
+    assert.equal(await sesBlockSubs.locator('[data-session-subtask="sub_s1_fail"]').count(), 1, "failed subtask must stay visible when collapsed")
+    assert.equal(await sesBlockSubs.locator('[data-session-subtask="sub_s1_old"]').count(), 0, "4th completed subtask must fold initially")
+    await sesBlockSubs.locator('[data-session-subtasks-fold="collapsed"]').click()
+    await sesBlockSubs.locator('[data-session-subtask="sub_s1_old"]').waitFor()
+    await sesBlockSubs.locator('[data-session-subtask="sub_s1_old"]').hover()
+    const nestedTip = page.locator('[data-subtask-usage-hover="sub_s1_old"]')
+    await nestedTip.waitFor()
+    const nestedTipText = await nestedTip.innerText()
+    assert.ok(nestedTipText.includes("1.5K") && nestedTipText.includes("$0.02"), `nested session subtask tooltip must show reported usage: ${nestedTipText}`)
+    await sesBlockSubs.locator('[data-session-subtask="sub_s1_d2"]').hover()
+    assert.equal(await page.locator('[data-subtask-usage-hover="sub_s1_d2"]').count(), 0, "unreported nested usage must stay hidden")
 
     // Muse live mascot poke interaction
     assert.equal(await page.locator('[data-muse-mascot="item"]').count(), 1)
@@ -906,6 +981,10 @@ try {
     assert.ok(wfSubtasksText.includes("已补齐有界退避 worker 与单元测试"), "completed subtask must show result summary")
     assert.ok(wfSubtasksText.includes("正在压测 1000 并发取消语义"), "running subtask must show live progress")
     assert.ok(!wfSubtasksText.includes("计划 0/3"), "running child with 2/3 plan must never regress to 0/3")
+    const wfNestedSessions = wfSubtasks.locator('[data-wf-subtask-sessions="ST-45"]')
+    await wfNestedSessions.waitFor()
+    assert.equal(await wfNestedSessions.locator('[data-session-subtask="sub_wf_child_1"]').count(), 1, "two-layer child session subagent must nest under workflow child")
+    assert.equal(await wfNestedSessions.locator('[data-session-subtask="sub_wf_child_2"]').count(), 1, "two-layer child session background task must nest under workflow child")
 
     // Waiting subtask shows 等待中 (not 执行中)
     const waitRow = page.locator('[data-wf-subtask="c_wait"]')
@@ -1268,6 +1347,81 @@ try {
     await noOverflow(page, "session desktop dark")
     if (shots) { await settle(page); await page.screenshot({ path: `${shots}/session-desktop-dark.png` }) }
     await page.close()
+  }
+
+  /* ── 2b. Handoff make_bot_default: only instance admin can update main Bot (steve) defaults ── */
+  {
+    // 1) Non-admin on main Bot item ST-WF: checkbox locked with explanation, submit omits make_bot_default
+    const nonAdminState = buildState(), nonAdminCalls = []
+    nonAdminState.owner = false
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" })
+    page.setDefaultTimeout(10000)
+    page.on("pageerror", (e) => { console.error("pageerror:", e); errors.push(`handoff-non-admin: ${e.message}`) })
+    await mountRoute(page, nonAdminState, nonAdminCalls, "light")
+
+    await page.goto(`${base}/#/items/ST-WF`)
+    await page.locator('[data-item-more]').waitFor()
+    await page.locator('[data-item-more]').click()
+    await page.locator('[data-item-handoff]').click()
+    await page.locator('[data-mode="harness"]').waitFor()
+    await page.locator('[data-mode="harness"]').click()
+
+    const defaultRow = page.locator('[data-handoff-make-default]')
+    await defaultRow.waitFor()
+    assert.equal(await defaultRow.getAttribute('data-locked'), 'true', 'non-admin main Bot handoff default checkbox must be locked')
+    const defaultCheckbox = defaultRow.locator('input[type="checkbox"]')
+    assert.equal(await defaultCheckbox.isDisabled(), true, 'non-admin main Bot handoff default checkbox must be disabled')
+    assert.equal(await defaultCheckbox.isChecked(), false)
+    const ownerOnlyNote = page.locator('[data-handoff-make-default-note="owner-only"]')
+    await ownerOnlyNote.waitFor()
+    assert.match(await ownerOnlyNote.innerText(), /仅实例管理员/)
+    await defaultRow.click({ force: true })
+    assert.equal(await defaultCheckbox.isChecked(), false, 'locked checkbox must stay unchecked when clicked')
+    if (shots) { await settle(page); await page.screenshot({ path: `${shots}/handoff-steve-non-admin.png` }) }
+
+    await page.locator('[data-testid="handoff-go"]').click()
+    await defaultRow.waitFor({ state: 'detached' })
+    const wfHandoffCall = nonAdminCalls.find((c) => c.kind === 'handoff' && c.id === 'ST-WF')
+    assert.ok(wfHandoffCall, 'non-admin item handoff must still succeed')
+    assert.equal(wfHandoffCall.body.make_bot_default, undefined, 'non-admin handoff payload must omit make_bot_default')
+
+    // 2) Non-admin on non-main Bot item ST-42 (dev): checkbox remains enabled
+    await page.goto(`${base}/#/items/ST-42`)
+    await page.locator('[data-item-more]').waitFor()
+    await page.locator('[data-item-more]').click()
+    await page.locator('[data-item-handoff]').click()
+    await page.locator('[data-mode="harness"]').waitFor()
+    await page.locator('[data-mode="harness"]').click()
+    const devRow = page.locator('[data-handoff-make-default]')
+    await devRow.waitFor()
+    assert.equal(await devRow.getAttribute('data-locked'), null, 'non-admin non-main Bot handoff default checkbox must stay unlocked')
+    assert.equal(await devRow.locator('input[type="checkbox"]').isDisabled(), false, 'non-admin non-main Bot handoff default checkbox must be enabled')
+    assert.equal(await page.locator('[data-handoff-make-default-note="owner-only"]').count(), 0)
+    await page.close()
+
+    // 3) Instance admin on main Bot item ST-WF: checkbox remains enabled
+    const adminState = buildState(), adminCalls = []
+    adminState.owner = true
+    const adminPage = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" })
+    adminPage.setDefaultTimeout(10000)
+    adminPage.on("pageerror", (e) => { console.error("pageerror:", e); errors.push(`handoff-admin: ${e.message}`) })
+    await mountRoute(adminPage, adminState, adminCalls, "light")
+
+    await adminPage.goto(`${base}/#/items/ST-WF`)
+    await adminPage.locator('[data-item-more]').waitFor()
+    await adminPage.locator('[data-item-more]').click()
+    await adminPage.locator('[data-item-handoff]').click()
+    await adminPage.locator('[data-mode="harness"]').waitFor()
+    await adminPage.locator('[data-mode="harness"]').click()
+    const adminRow = adminPage.locator('[data-handoff-make-default]')
+    await adminRow.waitFor()
+    assert.equal(await adminRow.getAttribute('data-locked'), null, 'admin main Bot handoff default checkbox must stay unlocked')
+    const adminCheckbox = adminRow.locator('input[type="checkbox"]')
+    assert.equal(await adminCheckbox.isDisabled(), false, 'admin main Bot handoff default checkbox must be enabled')
+    assert.equal(await adminPage.locator('[data-handoff-make-default-note="owner-only"]').count(), 0)
+    await adminCheckbox.check()
+    assert.equal(await adminCheckbox.isChecked(), true)
+    await adminPage.close()
   }
 
   /* ── 3. Mobile 390px Light & Dark: Top Chips, 5-Tab Bar, Properties Bottom Sheet, Action Confirmations, Single-Mascot Session ── */

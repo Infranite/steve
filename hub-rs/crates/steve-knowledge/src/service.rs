@@ -511,7 +511,7 @@ fn mem_json_with(c: &mut impl Read, viewer: Option<&Viewer>, m: &Mem) -> Value {
         .map(|a| {
             let name = match viewer {
                 Some(v) => References(c).in_workspace(v, a),
-                None => References(c).name(a),
+                None => References(c).name_in_workspace(&m.workspace_id, a),
             }
             .ok()
             .flatten()
@@ -615,7 +615,9 @@ pub(crate) fn memory_entry_json(
             };
             let href = match ev.origin_kind.as_str() {
                 "item" if !ev.origin_id.is_empty() => format!("#/items/{}", ev.origin_id),
-                "mail" if !ev.origin_id.is_empty() => format!("#/mail/{}", ev.origin_id),
+                "mail" if !ev.origin_id.is_empty() => {
+                    steve_types::routes::mail_thread_href(&ev.origin_id)
+                }
                 _ => String::new(),
             };
             let label = if ev.origin_label.trim().is_empty() {

@@ -17,7 +17,9 @@ use steve_node_api::{
     UsageScope,
 };
 
-use crate::adapter::{AdapterContext, AdapterOutcome, HarnessAdapter, SubtaskState};
+use crate::adapter::{
+    AdapterContext, AdapterOutcome, HarnessAdapter, SubtaskState, TurnEndOutcome,
+};
 
 /// Text kept of a tool's output or input preview (characters).
 pub const TEXT_MAX: usize = 4000;
@@ -252,6 +254,18 @@ impl Normalizer {
         self.subtasks.has_rfd_subagent(session_id)
     }
 
+    /// Seed settled subtasks from prior turns in the same live ACP session so trailing updates
+    /// on later turns preserve prior titles/durations and avoid duplicate fallback events.
+    pub fn seed_subtasks(mut self, prev: &HashMap<String, SubtaskView>) -> Self {
+        self.subtasks.seed(prev);
+        self
+    }
+
+    /// Snapshot currently tracked subtasks for cross-turn preservation on the live session actor.
+    pub fn export_subtasks(&self) -> HashMap<String, SubtaskView> {
+        self.subtasks.export()
+    }
+
     /// Current view of a tracked subtask by its Steve [`CallId`].
     pub fn subtask(&self, id: &CallId) -> Option<&SubtaskView> {
         self.subtasks.lookup_by_call_id(id)
@@ -430,9 +444,24 @@ impl Normalizer {
         }
     }
 
-    /// The attempt is over: close the message still open.
+    /// The attempt is over: close the message still open and settle any non-terminal subtasks
+    /// according to `outcome`.
+    pub fn finish_with_outcome(&mut self, outcome: TurnEndOutcome) -> Vec<Fact> {
+        let mut out = self.close();
+        let mut ctx = AdapterContext {
+            state: &mut self.subtasks,
+            root_session_id: self.root_session_id.as_deref(),
+            prefix: &self.prefix,
+            meter: &self.meter,
+            input_includes_cache: self.input_includes_cache,
+        };
+        out.extend(self.adapter.settle_on_turn_end(&mut ctx, outcome));
+        out
+    }
+
+    /// The attempt succeeded: close the open message and settle remaining non-terminal subtasks.
     pub fn finish(&mut self) -> Vec<Fact> {
-        self.close()
+        self.finish_with_outcome(TurnEndOutcome::Succeeded)
     }
 
     /// Final token accounting from `session/prompt`, distinct from usage_update's context meter.
@@ -1315,15 +1344,56 @@ impl ToolFact {
             .unwrap_or(&self.raw["rawInput"])
     }
 
+    /// Unwrap `steve_tool_call { name, arguments }` for human-readable display projections while
+    /// preserving the raw outer `ToolFact.name` for Node permission/allowlist checks.
+    fn steve_unwrapped(&self) -> (&str, &Value) {
+        if self.origin == ToolOrigin::Steve && self.name == "steve_tool_call" {
+            let input = self.input();
+            if let Some(inner) = input
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let short = inner
+                    .strip_prefix("mcp__steve__")
+                    .or_else(|| inner.strip_prefix("mcp_steve_"))
+                    .unwrap_or(inner);
+                let args = input.get("arguments").unwrap_or(&Value::Null);
+                return (short, args);
+            }
+        }
+        (self.name.as_str(), self.input())
+    }
+
+    fn steve_target(&self, display_input: &Value) -> Option<String> {
+        if self.origin != ToolOrigin::Steve {
+            return None;
+        }
+        const KEYS: &[&str] = &[
+            "query", "packet", "conv", "item_id", "id", "matter", "title", "text", "path", "space",
+            "thread",
+        ];
+        KEYS.iter().find_map(|k| {
+            display_input
+                .get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    }
+
     /// Display projection only. The Node builds the authoritative permission Action from these
     /// facts: it must bind paths/cwd, preserve argv, and capture/recheck resource preconditions.
     /// In particular an argv or explicit cwd cannot be represented as a root-relative shell Exec.
     pub fn view(&self, root: &Path) -> ToolView {
         let input = self.input();
+        let (display_name, display_input) = self.steve_unwrapped();
         let action = if self.origin == ToolOrigin::Steve {
             Some(Action::Tool {
-                name: self.name.clone(),
-                args: input.clone(),
+                name: display_name.to_owned(),
+                args: display_input.clone(),
             })
         } else if self.category == ToolCategory::Exec || self.name == "Bash" {
             match (&self.command, &self.cwd) {
@@ -1362,16 +1432,20 @@ impl ToolFact {
         ToolView {
             id: self.call.clone(),
             parent: None,
-            name: self.name.clone(),
+            name: display_name.to_owned(),
             category: self.category,
             origin: self.origin,
             title: bound(&self.title, 200),
-            description: input
+            description: display_input
                 .get("description")
+                .or_else(|| input.get("description"))
                 .and_then(Value::as_str)
                 .filter(|d| !d.is_empty())
                 .map(|d| bound(d, 200)),
-            target: self.target(root).map(|t| bound(&t, 200)),
+            target: self
+                .target(root)
+                .or_else(|| self.steve_target(display_input))
+                .map(|t| bound(&t, 200)),
             phase: self.phase,
             action,
             evidence: None,
@@ -2663,5 +2737,87 @@ mod tests {
         );
         assert_eq!(ext.fact.origin, ToolOrigin::External);
         assert_ne!(ext.fact.category, ToolCategory::Steve);
+    }
+
+    #[test]
+    fn view_unwraps_steve_tool_call_gateway_while_preserving_fact_name() {
+        let mut n = n();
+        // 1) Direct rawInput steve_tool_call (non-digest gateway tool)
+        let evs = events(n.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "gw_direct",
+            "name": "mcp__steve__steve_tool_call",
+            "title": "Steve",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": {
+                "name": "steve_tools_search",
+                "arguments": { "query": "digest" }
+            }
+        })));
+        assert_eq!(evs.len(), 1);
+        let fact = n.tools.get("gw_direct").expect("tool fact recorded");
+        assert_eq!(fact.name, "steve_tool_call");
+        let EventBody::ToolChanged { tool: view } = &evs[0] else {
+            panic!("{evs:?}");
+        };
+        assert_eq!(view.name, "steve_tools_search");
+        assert_eq!(view.target.as_deref(), Some("digest"));
+        assert!(matches!(
+            view.action,
+            Some(Action::Tool { ref name, ref args })
+                if name == "steve_tools_search" && args["query"] == "digest"
+        ));
+
+        // 2) Structured MCP envelope steve_tool_call (digest tools)
+        for (cid, tool, key, val) in [
+            ("gw_batch", "steve_digest_batch", "limit", json!(5)),
+            ("gw_read", "steve_digest_read", "packet", json!("pkt_42")),
+            (
+                "gw_chunk",
+                "mcp_steve_steve_digest_chunk",
+                "packet",
+                json!("pkt_42"),
+            ),
+            (
+                "gw_finish",
+                "steve_digest_finish",
+                "conv",
+                json!("space:s1"),
+            ),
+            (
+                "gw_mem",
+                "steve_memory_list",
+                "query",
+                json!("release deadline"),
+            ),
+            ("gw_matter", "steve_matter_read", "matter", json!("API v2")),
+        ] {
+            let expected_name = tool.strip_prefix("mcp_steve_").unwrap_or(tool);
+            let evs = events(n.update(&json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": cid,
+                "title": "Steve",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": {
+                    "server": "steve",
+                    "tool": "steve_tool_call",
+                    "arguments": {
+                        "name": tool,
+                        "arguments": { key: val }
+                    }
+                }
+            })));
+            let f = n.tools.get(cid).unwrap();
+            assert_eq!(f.name, "steve_tool_call");
+            let EventBody::ToolChanged { tool: v } = &evs[0] else {
+                panic!("{evs:?}");
+            };
+            assert_eq!(v.name, expected_name);
+            if let Some(s) = val.as_str() {
+                assert_eq!(v.target.as_deref(), Some(s));
+            }
+        }
     }
 }

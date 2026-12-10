@@ -151,6 +151,7 @@ impl TryFrom<v1::UpgradeState> for NodeUpgradeState {
             version: s.version,
             previous: s.previous,
             error: s.error,
+            failure: None,
             updated: Timestamp(s.updated),
         })
     }

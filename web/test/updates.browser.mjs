@@ -203,7 +203,7 @@ try {
   await page.getByText("仅实例管理员可批准和执行升级", { exact: true }).waitFor()
   assert.equal(await page.locator("[data-upgrade-enable]").count(), 0)
   assert.equal(await page.locator("[data-upgrade-guide]").count(), 0)
-  for (const kind of ["release_script", "source", "external"]) {
+  for (const kind of ["source", "external"]) {
     state.install = { kind, home, repo }; await page.reload()
     await page.locator(`[data-upgrade-guide="${kind}"]`).waitFor()
     assert.ok(!(await page.locator(`[data-upgrade-guide="${kind}"]`).innerText()).includes("local-release.py"), kind)
@@ -282,15 +282,34 @@ try {
   await page.locator('[data-upgrade-activity="downloading"]').waitFor()
   assert.equal(await page.locator("[data-upgrade-download]").count(), 0, "an unknown total is indeterminate")
   await page.locator("[data-upgrade-recovery]").getByText(`升级日志：${runnerLog}`).waitFor()
-  state.operation = localOp("draining", { progress: progress("waiting"), drain: { maintenance: true, ready: false, running: { http_mutation: 2 }, acp: 0, node: 3, adapters_stopped: true, unknown_mail: 0, source_release_busy: true, blockers: [{ kind: "node_turn", reason: "waiting_for_node_work", item_id: "ST-23", session_id: "session-23", attempt_id: null, state: "running" }, { kind: "activity", reason: "waiting_for_activity", state: "http_mutation", count: 2 }, { kind: "source_release", reason: "waiting_for_source_release", state: "running" }] } })
+  state.operation = localOp("draining", { progress: progress("waiting"), drain: { maintenance: true, ready: false, running: { http_mutation: 3 }, acp: 0, node: 3, adapters_stopped: true, unknown_mail: 0, source_release_busy: true, blockers: [{ kind: "node_turn", reason: "waiting_for_node_work", item_id: "ST-23", session_id: "session-23", attempt_id: null, state: "running" }, { kind: "activity", reason: "waiting_for_activity", state: "http_mutation", count: 3, requests: [{ method: "POST", route: "/api/channels/cleanup/preview", started_at: Date.now() - 125_000, age_ms: 125_000 }, { method: "POST", route: "/api/channels/cleanup/preview", started_at: Date.now() - 60_000, age_ms: 60_000 }], omitted_requests: 1 }, { kind: "source_release", reason: "waiting_for_source_release", state: "running" }] } })
   await page.locator("[data-upgrade-waiting]").getByText("正在等待 Node 执行安全结束", { exact: false }).waitFor()
   assert.equal(await page.locator('[data-upgrade-waiting] a').first().getAttribute("href"), "#/items/ST-23")
-  await page.locator("[data-upgrade-waiting]").getByText("2 项后台活动尚未结束").waitFor()
+  await page.locator("[data-upgrade-waiting]").getByText("3 项后台活动尚未结束").waitFor()
+  await page.locator('[data-upgrade-drain-request="POST /api/channels/cleanup/preview"]').getByText(/2 个 · 最久已挂起 2 分 \d+ 秒/).waitFor()
+  await page.locator("[data-upgrade-drain-requests]").getByText("另有 1 个请求未列出").waitFor()
   await page.locator("[data-upgrade-waiting]").getByText("另一次发布仍在进行").waitFor()
   await page.locator("[data-upgrade-waiting]").getByText("还有 2 个 Node 执行未在此列表展示（共 3 个）").waitFor()
   if (process.env.STEVE_TEST_ARTIFACTS) await page.locator("[data-upgrade-settings]").screenshot({ path: process.env.STEVE_TEST_ARTIFACTS + "/upgrade-waiting.png" })
-  state.operation.drain.node = 1
-  state.operation.drain.blockers = [{ kind: "node_session", reason: "node_state_unavailable", state: "unknown" }]
+  state.operation = localOp("failed", {
+    error_code: null,
+    error: "drain failed: Hub did not drain before its deadline (120s); blocking: POST /api/channels/cleanup/preview (x6, oldest 2m5s); recovery: drain lifted",
+    drain: {
+      maintenance: true,
+      ready: false,
+      running: { http_mutation: 6 },
+      acp: 0,
+      node: 0,
+      adapters_stopped: true,
+      unknown_mail: 0,
+      source_release_busy: false,
+      blockers: [{ kind: "activity", reason: "waiting_for_activity", state: "http_mutation", count: 6, requests: [{ method: "POST", route: "/api/channels/cleanup/preview", started_at: Date.now() - 125_000, age_ms: 125_000 }] }],
+    },
+  })
+  await page.locator("[data-upgrade-waiting]").getByText("排空超时时以下运行仍未结束").waitFor()
+  await page.locator('[data-upgrade-drain-request="POST /api/channels/cleanup/preview"]').getByText("已挂起 2 分 5 秒").waitFor()
+  await page.locator("[data-upgrade-waiting]").getByText("关闭或等待上述请求完成后可重试升级。").waitFor()
+  state.operation = localOp("draining", { progress: progress("waiting"), drain: { maintenance: true, ready: false, running: {}, acp: 0, node: 1, adapters_stopped: true, unknown_mail: 0, source_release_busy: false, blockers: [{ kind: "node_session", reason: "node_state_unavailable", state: "unknown" }] } })
   await page.locator("[data-upgrade-waiting]").getByText("暂时无法读取 Node 执行状态，正在等待确认").waitFor()
   delete state.operation.drain.blockers
   await page.locator("[data-upgrade-waiting]").getByText("1 个 Node 执行仍在进行或等待确认").waitFor()
@@ -318,65 +337,65 @@ try {
   await page.goto(base + "/test/fixtures/updates.html?web=1.2.0"); await phase("succeeded")
   await page.locator('[data-upgrade-verify="passed"]').waitFor({ timeout: 8000 })
   assert.equal(await page.locator("[data-sidebar-hub-update]").count(), 0, "no notice once nothing newer is known")
-  // Legacy macOS launchd service: no one-click button; simultaneously shows #602 latest upgrade record/history AND the one-shot Rust migration command.
-  state = {
-    repository: "Infranite/steve",
-    current: { hub: "0.12.0", web: "0.12.0" },
-    capability: {
-      managed: false,
-      can_execute: false,
-      owner: true,
-      reason: "这台 macOS 上的 Hub 仍通过旧版脚本包装 plist 启动。",
-      reason_code: "legacy_macos_service",
-    },
-    install: { kind: "legacy_macos_service", home, legacy_service: "run_sh" },
-    check: check("available"),
-    operation: {
-      id: "macos-upgrade-0.13.0-20261126-220000",
-      idempotency_key: "",
-      version: "0.13.0",
-      phase: "rolled_back",
-      source: "terminal_deploy",
-      created_at: Date.now() - 60_000,
-      updated_at: Date.now() - 30_000,
-      requested_by: "terminal",
-      error: "probe failed: database busy",
-      previous: `${home}/releases/0.12.0`,
-      previous_version: "0.12.0",
-      target: `${home}/releases/0.13.0-aaaaaaaa`,
-    },
-    history: [{
-      id: "up_old_failed",
-      idempotency_key: "web-upgrade:Infranite/steve:0.13.0",
-      version: "0.13.0",
-      phase: "failed",
-      source: "in_app",
-      created_at: Date.now() - 7200_000,
-      updated_at: Date.now() - 7100_000,
-      requested_by: "owner",
-      error: "legacy wrapper cannot self-upgrade",
-      previous: `${home}/releases/0.12.0`,
-      previous_version: "0.12.0",
-      target: null,
-    }],
-    backup: null,
-  }
-  await page.reload()
-  await page.locator('[data-upgrade-unavailable][data-install-kind="legacy_macos_service"]').waitFor()
-  assert.equal(await page.locator("[data-upgrade-execute]").count(), 0, "legacy macOS service never offers one-click upgrade")
-  await page.locator('[data-upgrade-phase="rolled_back"][data-upgrade-source="terminal_deploy"]').waitFor()
-  assert.equal(await page.locator("[data-upgrade-record-title]").innerText(), "升级到 0.13.0 失败，已恢复到 0.12.0")
-  await page.locator("[data-upgrade-history] summary").waitFor()
-  await page.locator('[data-upgrade-guide="legacy_macos_service"]').waitFor()
-  const macosCmd = await page.locator('[data-upgrade-guide="legacy_macos_service"] [data-upgrade-command]').first().innerText()
-  assert.match(macosCmd, /--local-release upgrade-macos --home/)
-  // someone else: no check of their own, no button
+  // someone else: no check of their own, no button, and no raw error/drain leakage even if present
+  state.install = { kind: "local_release", home, repo }
   state.capability = { managed: false, can_execute: false, owner: false, reason: "仅实例管理员可批准和执行升级" }; state.check = null; state.operation = null; state.history = []
   const checksNow = checks
   await page.reload(); await page.locator("[data-upgrade-unavailable]").waitFor()
   assert.equal(await page.locator("[data-upgrade-check]").isDisabled(), true)
   await page.waitForTimeout(500)
   assert.equal(checks, checksNow, "a member's page never spends the GitHub allowance")
+
+  const leakedDrain = {
+    maintenance: true,
+    ready: false,
+    running: { http_mutation: 2 },
+    acp: 0,
+    node: 1,
+    adapters_stopped: true,
+    unknown_mail: 0,
+    source_release_busy: false,
+    blockers: [
+      { kind: "activity", reason: "waiting_for_activity", state: "http_mutation", count: 2, requests: [{ method: "POST", route: "/api/channels/cleanup/preview", started_at: Date.now() - 30_000, age_ms: 30_000 }] },
+      { kind: "node_turn", reason: "waiting_for_node_work", item_id: "ST-23", session_id: "session-23", attempt_id: null, state: "running" },
+    ],
+  }
+  state.operation = localOp("failed", {
+    version: "1.2.0",
+    error: "drain failed (120s); blocking: POST /api/channels/cleanup/preview (x2, oldest 30s), node:ST-23",
+    drain: leakedDrain,
+  })
+  state.history = [{
+    id: "up_member_hist",
+    idempotency_key: "web-upgrade:Infranite/steve:1.1.0",
+    version: "1.1.0",
+    phase: "failed",
+    source: "in_app",
+    created_at: Date.now() - 3600_000,
+    updated_at: Date.now() - 3500_000,
+    requested_by: "owner",
+    error: "drain failed (120s); blocking: POST /api/secret/route (1m), node:ST-99",
+    previous: null,
+    previous_version: "1.0.0",
+    target: null,
+  }]
+  await page.reload()
+  await page.locator("[data-upgrade-record-title]").waitFor()
+  assert.equal(await page.locator("[data-upgrade-waiting]").count(), 0, "non-owner never sees drain waiting details on failed upgrade")
+  await page.locator("[data-upgrade-history] summary").click()
+  await page.locator('[data-upgrade-history-item="failed"]').waitFor()
+  const memberFailedText = await page.locator("body").innerText()
+  for (const secret of ["POST /api/channels/cleanup/preview", "POST /api/secret/route", "ST-23", "ST-99"]) {
+    assert.equal(memberFailedText.includes(secret), false, `non-owner body leaked "${secret}"`)
+  }
+  state.operation = localOp("draining", { version: "1.2.0", progress: progress("waiting"), drain: leakedDrain })
+  state.history = []
+  await page.reload()
+  await page.locator("[data-upgrade-record-title]").waitFor()
+  assert.equal(await page.locator("[data-upgrade-waiting]").count(), 0, "non-owner never sees active drain waiting panel")
+  const memberDrainingText = await page.locator("body").innerText()
+  assert.equal(memberDrainingText.includes("POST /api/channels/cleanup/preview"), false)
+  assert.equal(memberDrainingText.includes("ST-23"), false)
 
   // Transient upstream 500: calm auto-retry copy, raw URL/exception hidden inside collapsible details.
   const raw500 = "HTTP status server error (500 Internal Server Error) for url (https://github.com/Infranite/steve/releases/download/v0.12.0/steve-release.json)"
@@ -420,6 +439,49 @@ try {
   await phase("rolled_back")
   assert.equal(await page.locator("[data-upgrade-record-title]").innerText(), "升级到 0.12.0 失败，已恢复到 0.11.0")
 
+  // AboutVersions shows `0.24.2 (pre-online @ <sha>)` for pre-online builds and plain `0.24.2` for releases,
+  // while the copy button copies the full version matching its `copyFull` tooltip.
+  const preCommit = "afdc761960000000000000000000000000000000"
+  state.check = null
+  state.operation = null
+  state.history = []
+  state.current = { hub: "0.24.2", web: "0.24.2", build_commit: preCommit, build_channel: "pre-online" }
+  await page.goto(base + `/test/fixtures/updates.html?web=0.24.2&hub=0.24.2&channel=pre-online&commit=${preCommit}`)
+  const preBackend = page.locator('[data-version-info] [data-build-channel="pre-online"][data-version-value]')
+  await preBackend.waitFor()
+  assert.equal((await preBackend.innerText()).trim(), "0.24.2 (pre-online @ afdc7619)")
+  assert.equal(await preBackend.getAttribute("title"), `0.24.2 (pre-online @ ${preCommit})`)
+  await page.evaluate(() => {
+    window.__copied = []
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async text => { window.__copied.push(text) } },
+    })
+  })
+  await page.locator('[data-version-info] button[aria-label="复制后端版本"]').click()
+  await page.waitForFunction(() => window.__copied.length === 1)
+  assert.deepEqual(await page.evaluate(() => window.__copied), [`0.24.2 (pre-online @ ${preCommit})`])
+  assert.equal(await page.locator("[data-version-differ]").count(), 0)
+
+  state.current = { hub: "0.24.2", web: "0.24.2", build_commit: preCommit }
+  await page.goto(base + `/test/fixtures/updates.html?web=0.24.2&hub=0.24.2&commit=${preCommit}`)
+  await page.locator("[data-version-info]").waitFor()
+  assert.equal(await page.locator('[data-version-info] [data-build-channel]').count(), 0)
+  const relValues = page.locator("[data-version-info] [data-version-value]")
+  assert.equal(await relValues.count(), 2)
+  assert.equal((await relValues.nth(1).innerText()).trim(), "0.24.2")
+  assert.equal(await relValues.nth(1).getAttribute("title"), "0.24.2")
+  await page.evaluate(() => {
+    window.__copied = []
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async text => { window.__copied.push(text) } },
+    })
+  })
+  await page.locator('[data-version-info] button[aria-label="复制后端版本"]').click()
+  await page.waitForFunction(() => window.__copied.length === 1)
+  assert.deepEqual(await page.evaluate(() => window.__copied), ["0.24.2"])
+
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["source check only", "owner capability", "agent approve and reject", "ambiguous POST recovery", "restart disconnect", "reload without POST", "stable version key", "manual refresh preserves draft", "rollback and explicit retry", "ahead and unknown versions", "390px layout", "keychain capability reason", "drain and rollback health phases", "unrelated receipt cannot clear errors", "definite 4xx", "8s status timeout recovery", "same-version paired repair after old success", "stable repair intent", "repair refresh never POSTs", "later explicit repair gets fresh key", "local signing uses release packages and offline diagnostics", "read-back retries through restart and outage", "old page needs reload", "non-owner gets no paths", "per-install guides", "managed progress steps", "rollback backup and recovery", "committed failure keeps new database", "pre-switch failure untouched", "upgraded only after health and versions agree", "local: found by itself", "local: sidebar notice", "local: one click, no commands", "local: measured bytes and indeterminate signing", "local: last snapshot survives disconnect", "local: unknown totals", "local: drain blocker links and legacy counts", "local: progress across restart", "local: rolled back with backup", "local: committed failure", "local: refused before switch", "local: upgraded", "member: no check, no button", "transient upstream 500 with collapsible details", "terminal deploy supersedes stale failure into history", "manifest error with collapsible details", "rolled-back card labels target and restored versions"], gets, writes: writes.length, approvals, rejections }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["source check only", "owner capability", "agent approve and reject", "ambiguous POST recovery", "restart disconnect", "reload without POST", "stable version key", "manual refresh preserves draft", "rollback and explicit retry", "ahead and unknown versions", "390px layout", "keychain capability reason", "drain and rollback health phases", "unrelated receipt cannot clear errors", "definite 4xx", "8s status timeout recovery", "same-version paired repair after old success", "stable repair intent", "repair refresh never POSTs", "later explicit repair gets fresh key", "local signing uses release packages and offline diagnostics", "read-back retries through restart and outage", "old page needs reload", "non-owner gets no paths", "per-install guides", "managed progress steps", "rollback backup and recovery", "committed failure keeps new database", "pre-switch failure untouched", "upgraded only after health and versions agree", "local: found by itself", "local: sidebar notice", "local: one click, no commands", "local: measured bytes and indeterminate signing", "local: last snapshot survives disconnect", "local: unknown totals", "local: drain blocker links and legacy counts", "local: progress across restart", "local: rolled back with backup", "local: committed failure", "local: refused before switch", "local: upgraded", "member: no check, no button", "member: no drain or error leak", "transient upstream 500 with collapsible details", "terminal deploy supersedes stale failure into history", "manifest error with collapsible details", "rolled-back card labels target and restored versions"], gets, writes: writes.length, approvals, rejections }))
 } catch (e) { console.error(await page.locator("body").innerText(), errors); throw e } finally { await browser.close() }

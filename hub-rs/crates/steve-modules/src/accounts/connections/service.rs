@@ -25,12 +25,14 @@ use super::cx::{
 use super::oauth::{self, DevicePoll, TokenSet, pkce_challenge, random_token};
 use super::pending::{Device, DeviceStatus, Devices, Flow, PendingStates};
 use super::provider::{
-    AccountInfo, AuthKind, CONFIG_VERSION_KEY, ConnectionProvider, Health, Owner, PAIR_KEY, Paired,
-    ProviderError, StewardHint, TokenKind,
+    AccountInfo, AuthKind, CONFIG_VERSION_KEY, ConnectionProvider, Health, Minted, Owner, PAIR_KEY,
+    Paired, ProviderError, StewardHint, TokenKind,
 };
 use super::repo::{ConnRow, HealthState};
-use crate::accounts::claim::claim_self;
-use crate::accounts::identify::{Attach, attach_handle};
+use crate::accounts::claim::{
+    ReclaimAttach, ReclaimOutcome, ReclaimReport, attach_account_handle, attach_alias_handle,
+    reclaim_self_keys, record_outcome,
+};
 use crate::accounts::repo as arepo;
 use crate::accounts::service::{
     self as asvc, Record, default_label, may_connect, normalize, own_account, own_system,
@@ -125,6 +127,32 @@ pub struct UsageRef {
     pub name: String,
 }
 
+/// Typed failure of [`Connections::bind_existing`], keeping setup, adapter verification,
+/// upsert rules, and the caller's commit guard structurally distinct.
+#[derive(Debug, thiserror::Error)]
+pub enum BindExistingError<E> {
+    #[error(transparent)]
+    Setup(VaultError),
+    #[error(transparent)]
+    Verify(E),
+    #[error(transparent)]
+    Upsert(VaultError),
+    #[error(transparent)]
+    Guard(VaultError),
+}
+
+#[derive(Debug)]
+enum BindTxError {
+    Upsert(VaultError),
+    Guard(VaultError),
+}
+
+impl From<steve_store::StoreError> for BindTxError {
+    fn from(e: steve_store::StoreError) -> Self {
+        Self::Upsert(VaultError::from(e))
+    }
+}
+
 /// `GET /connections/:id/usage`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Usage {
@@ -160,6 +188,17 @@ pub struct HealthOut {
     pub last_ok: i64,
     pub last_error: String,
     pub error_at: i64,
+}
+
+/// Outcome of a background live-connection health report (`record_while_live`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveHealthOutcome {
+    /// Row was live (`ok` or `error`) and health was recorded.
+    Recorded,
+    /// Row was missing or no longer live (`reauth`, `paused`, or `revoked`); left untouched.
+    SkippedNotLive,
+    /// Persisting health failed due to a store error.
+    WriteFailed,
 }
 
 /// `ConnectionOut`.
@@ -634,10 +673,10 @@ fn url_host(u: &str) -> Option<String> {
     })
 }
 
-/// `/#/accounts?error=<中文>`.
+/// `/#/settings/connections/accounts?error=<中文>`.
 pub fn error_location(msg: &str) -> String {
     let q: String = url::form_urlencoded::byte_serialize(msg.as_bytes()).collect();
-    format!("/#/accounts?error={q}")
+    format!("/#/settings/connections/accounts?error={q}")
 }
 
 impl Connections {
@@ -674,6 +713,10 @@ impl Connections {
     /// Every registered provider id, managed ones included.
     pub fn provider_ids(&self) -> Vec<String> {
         self.0.providers.keys().cloned().collect()
+    }
+    /// Names of all wired [`PartyHooks`] invoked on contact merge/split/delete.
+    pub fn party_hook_names(&self) -> Vec<&str> {
+        self.0.party_hooks.iter().map(|h| h.name()).collect()
     }
     fn provider_or_404(&self, id: &str) -> VaultResult<Arc<dyn ConnectionProvider>> {
         self.provider(id)
@@ -1302,15 +1345,15 @@ impl Connections {
         Ok(())
     }
 
-    /// Verifies the credential item `item` (already stored by its owner) and binds a **new**
-    /// connection on it, unlike [`Self::connect`]:
+    /// Verifies the credential item `item` (already stored by its owner) with caller-supplied
+    /// `verify` and binds a **new** connection on it, unlike [`Self::connect`]:
     /// - a failed verification keeps the item (the caller may hold the only copy of the secret);
     /// - an account that already has a connection here is refused (`409`), never re-authorized;
     /// - `guard` runs in the binding transaction after the connection row, and its error rolls the
     ///   connection back: the caller checks there that it may still bind (not cancelled) and records
     ///   the result in the same commit.
     #[allow(clippy::too_many_arguments)]
-    pub async fn bind_existing<G>(
+    pub async fn bind_existing<V, Fut, E, G>(
         &self,
         who: &Caller,
         adapter: &str,
@@ -1318,13 +1361,20 @@ impl Connections {
         config: Value,
         scopes: Vec<String>,
         caps: Option<Vec<String>>,
+        verify: V,
         guard: G,
-    ) -> VaultResult<Connected>
+    ) -> Result<Connected, BindExistingError<E>>
     where
+        V: FnOnce(ConnCx) -> Fut,
+        Fut: std::future::Future<Output = Result<AccountInfo, E>>,
         G: FnOnce(&mut W<'_>, &Connected) -> VaultResult<()> + Send + 'static,
     {
-        let p = self.provider_or_404(adapter)?;
-        let config = self.clean_config(who, p.as_ref(), config, None)?;
+        let p = self
+            .provider_or_404(adapter)
+            .map_err(BindExistingError::Setup)?;
+        let config = self
+            .clean_config(who, p.as_ref(), config, None)
+            .map_err(BindExistingError::Setup)?;
         let paired = self.paired(&who.ws, adapter, &config).unwrap_or(None);
         let cx = ConnCx {
             conns: self.clone(),
@@ -1337,53 +1387,63 @@ impl Connections {
             paired,
             pending: true,
         };
-        let info = match p.verify(&cx).await {
+        let info = match verify(cx.clone()).await {
             Ok(i) => i,
             Err(e) => {
-                tracing::info!(adapter, "connection verify failed (credential kept)");
+                tracing::debug!(adapter, "connection verify failed (credential kept)");
                 self.forget_tokens(&cx.id);
-                return Err(ApiError::rule(steve_i18n::t!(
-                    "modules.connections.verify_failed",
-                    error = e
-                ))
-                .into());
+                return Err(BindExistingError::Verify(e));
             }
         };
         let (w, it, pid, cid) = (who.clone(), item.to_string(), p.clone(), cx.id.clone());
         let res = self
             .blocking(move |c| {
-                let viewer = c.viewer(&w)?;
-                c.0.m.store.write(|tx| {
-                    let (done, _) = c.upsert_tx(
-                        tx,
-                        &viewer,
-                        &w.me,
-                        pid.as_ref(),
-                        Upsert {
-                            id: cid,
-                            item: it,
-                            info,
-                            config,
-                            scopes,
-                            caps,
-                            reauth_of: None,
-                            expires_at: None,
-                            refresh_exp: None,
-                            fresh_only: true,
-                        },
-                    )?;
-                    guard(tx, &done)?;
-                    Ok::<_, VaultError>(done)
-                })
+                let viewer = match c.viewer(&w) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Err(BindTxError::Upsert(e))),
+                };
+                match c.0.m.store.write(|tx| {
+                    let (done, _) = c
+                        .upsert_tx(
+                            tx,
+                            &viewer,
+                            &w.me,
+                            pid.as_ref(),
+                            Upsert {
+                                id: cid,
+                                item: it,
+                                info,
+                                config,
+                                scopes,
+                                caps,
+                                reauth_of: None,
+                                expires_at: None,
+                                refresh_exp: None,
+                                fresh_only: true,
+                            },
+                        )
+                        .map_err(BindTxError::Upsert)?;
+                    guard(tx, &done).map_err(BindTxError::Guard)?;
+                    Ok::<_, BindTxError>(done)
+                }) {
+                    Ok(done) => Ok(Ok(done)),
+                    Err(e) => Ok(Err(e)),
+                }
             })
             .await;
-        if res.is_err() {
+        let out = match res {
+            Ok(Ok(done)) => Ok(done),
+            Ok(Err(BindTxError::Upsert(e))) => Err(BindExistingError::Upsert(e)),
+            Ok(Err(BindTxError::Guard(e))) => Err(BindExistingError::Guard(e)),
+            Err(e) => Err(BindExistingError::Upsert(e)),
+        };
+        if out.is_err() {
             self.forget_tokens(&cx.id);
         }
-        if let Ok(d) = &res {
+        if let Ok(d) = &out {
             tracing::info!(adapter, connection = %d.connection_id, "connection bound to a registered credential");
         }
-        res
+        out
     }
 
     async fn destroy_items(&self, ws: &str, actor: &str, items: Vec<String>) {
@@ -1496,34 +1556,34 @@ impl Connections {
             .map(|p| p.id))
     }
 
-    /// [`claim_self`] of a verified identity for `actor`'s “我”: the primary and extra handles in
-    /// the provider's system, then each alias in its own. In a savepoint: a merge that fails is
-    /// undone and only logged (the connect then says who holds the account).
-    fn claim_into_me(
+    /// Structured-key self-reclaim for `actor`'s verified “我”: claims unclaimed contacts,
+    /// proposes merges for manually edited/confirmed contacts, and optionally attaches newly
+    /// discovered unclaimed keys when `attach` is `Some`.
+    pub(super) fn reclaim_self_tx(
         &self,
         tx: &mut W<'_>,
         viewer: &Viewer,
         actor: &str,
         system: &str,
         info: &AccountInfo,
-    ) -> VaultResult<()> {
-        let Some(me) = tx.contacts().me(&viewer.ws, actor)? else {
-            return Ok(());
-        };
-        let outcome = tx.scope(|tx| -> crate::ApiResult<()> {
-            let hooks = &self.0.party_hooks;
-            let mut handles: Vec<&str> = vec![info.handle.as_str()];
-            handles.extend(info.extra_handles.iter().map(String::as_str));
-            claim_self(tx, hooks, viewer, actor, &me, system, &handles)?;
-            for (sys, h) in &info.aliases {
-                claim_self(tx, hooks, viewer, actor, &me, sys, &[h])?;
-            }
-            Ok(())
-        });
-        if let Err(error) = outcome {
-            tracing::warn!(%error, "connection: could not merge your contact into 我");
+        attach: Option<&ReclaimAttach<'_>>,
+    ) -> VaultResult<ReclaimReport> {
+        if info.owner != Owner::Me {
+            return Ok(ReclaimReport::default());
         }
-        Ok(())
+        let Some(me) = tx.contacts().me(&viewer.ws, actor)? else {
+            return Ok(ReclaimReport::default());
+        };
+        Ok(reclaim_self_keys(
+            tx,
+            &self.0.party_hooks,
+            viewer,
+            actor,
+            &me,
+            system,
+            info,
+            attach,
+        )?)
     }
 
     /// Settles the open `reauth` decision of a connection, if any.
@@ -1592,8 +1652,8 @@ impl Connections {
         oauth::authorize_url(&spec, &client.id, &redirect_uri, &state, &challenge).map_err(perr)
     }
 
-    /// `GET /auth/connect/callback`: where to send the browser (`/#/accounts/<id>`, or
-    /// `/#/accounts?error=…`). The state is consumed whatever happens; it must have been issued here,
+    /// `GET /auth/connect/callback`: where to send the browser (`/#/settings/connections/accounts/<id>`, or
+    /// `/#/settings/connections/accounts?error=…`). The state is consumed whatever happens; it must have been issued here,
     /// within 10 minutes, to the signed-in user.
     pub async fn oauth_callback(
         &self,
@@ -1603,7 +1663,7 @@ impl Connections {
         error: Option<&str>,
     ) -> String {
         match self.callback_inner(who, state, code, error).await {
-            Ok(account) => format!("/#/accounts/{account}"),
+            Ok(account) => format!("/#/settings/connections/accounts/{account}"),
             Err(msg) => error_location(&msg),
         }
     }
@@ -2195,19 +2255,9 @@ impl Connections {
                 .get(id)?
                 .is_some_and(|r| r.workspace_id == ws)
             {
+                // Data-plane sync bookkeeping (`last_sync`) does not change connection config or
+                // status; keep config subscribers quiet while background syncs run.
                 ConnectionRows(tx).set_last_sync(id, now)?;
-                tx.emit(steve_types::DomainEvent::from(
-                    steve_types::ChannelsEvent::Connection {
-                        id: {
-                            let value: String = id.into();
-                            steve_types::ConnectionId::from(value)
-                        },
-                        ws: {
-                            let value: String = ws.into();
-                            steve_types::WorkspaceId::from(value)
-                        },
-                    },
-                ));
             }
             Ok::<_, VaultError>(())
         })
@@ -2217,6 +2267,10 @@ impl Connections {
 
     fn lock_for(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         lock(&self.0.locks).entry(id.into()).or_default().clone()
+    }
+
+    pub(crate) fn cache_minted(&self, id: &str, minted: &Minted) {
+        lock(&self.0.minted).insert(id.to_string(), (minted.expires_at, minted.token.clone()));
     }
 
     fn forget_tokens(&self, id: &str) {
@@ -2437,6 +2491,25 @@ impl Connections {
         }
     }
 
+    /// Records a health outcome from a background live-only task (`ok`/`error` connections only).
+    ///
+    /// Unlike [`Self::record`] (used by manual checks/refresh and explicit callers), this refuses
+    /// to overwrite a concurrent transition into non-live states such as `reauth`, `paused`, or
+    /// `revoked` with a stale `Health::Ok` or `Health::Failed`.
+    pub async fn record_while_live(&self, ws: &str, id: &str, h: Health) -> LiveHealthOutcome {
+        let (ws, id) = (ws.to_string(), id.to_string());
+        match self
+            .blocking(move |c| c.record_sync_inner(&ws, &id, &h, true))
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                tracing::error!("could not record connection health");
+                LiveHealthOutcome::WriteFailed
+            }
+        }
+    }
+
     /// Changes a connection's `config` in place, for what an adapter learned while working (Feishu:
     /// a permission a call was refused for). `f` returns whether it changed anything; only then is
     /// the row written (without a revision bump) and a change published, so the 接入 page updates
@@ -2506,6 +2579,119 @@ impl Connections {
         }
     }
 
+    /// Reclaims post-connect contacts and attaches newly verified structured keys for an active
+    /// connection whose provider attests the user's own identity (`claims_self`).
+    ///
+    /// Called by long-lived adapters such as `ext_ws` upon live `Ready` reconnect handshakes.
+    /// Strict structural invariants enforced before reclaiming:
+    /// - connection is not `paused` / `revoked`, provider `claims_self()`, `info.owner == Owner::Me`;
+    /// - normalized primary `info.handle` resolves to `conn.account_id`;
+    /// - target “我” row satisfies [`steve_store::Contacts::is_verified_me_party`] (`rels` contains `"me"` or `party.create` carries `detail.me == true`).
+    pub async fn reclaim_self(
+        &self,
+        ws: &str,
+        id: &str,
+        info: AccountInfo,
+    ) -> VaultResult<ReclaimReport> {
+        if info.owner != Owner::Me {
+            record_outcome(ReclaimOutcome::SkippedNotOwnerMe);
+            return Ok(ReclaimReport::default());
+        }
+        let (ws, id) = (ws.to_string(), id.to_string());
+        let conn_id_for_log = id.clone();
+        let res = self
+            .blocking(move |c| -> VaultResult<ReclaimReport> {
+                c.0.m.store.write(|tx| {
+                    let Some(r) = ConnectionRows(tx)
+                        .get(&id)?
+                        .filter(|r| r.workspace_id == ws)
+                    else {
+                        record_outcome(ReclaimOutcome::SkippedConnMissing);
+                        return Ok(ReclaimReport::default());
+                    };
+                    if matches!(r.status.as_str(), "paused" | "revoked") {
+                        record_outcome(ReclaimOutcome::SkippedConnInactive);
+                        return Ok(ReclaimReport::default());
+                    }
+                    let Some(p) = c.provider(&r.adapter) else {
+                        record_outcome(ReclaimOutcome::SkippedNoProvider);
+                        return Ok(ReclaimReport::default());
+                    };
+                    if !p.claims_self() {
+                        record_outcome(ReclaimOutcome::SkippedNoClaimsSelf);
+                        return Ok(ReclaimReport::default());
+                    }
+                    let Some(system) = steve_store::Systems(tx).get(&ws, p.system())? else {
+                        record_outcome(ReclaimOutcome::SystemMissing);
+                        return Ok(ReclaimReport::default());
+                    };
+                    let Some(primary) = normalize(&system, &info.handle) else {
+                        record_outcome(ReclaimOutcome::SkippedBadPrimary);
+                        return Ok(ReclaimReport::default());
+                    };
+                    if Accounts(tx).by_handle(&ws, &system.family, &primary.handle)?
+                        != Some(r.account_id.clone())
+                    {
+                        tracing::warn!(
+                            connection = %r.id,
+                            account = %r.account_id,
+                            "connections: skipping reclaim_self because primary handle does not resolve to connection account"
+                        );
+                        record_outcome(ReclaimOutcome::SkippedPrimaryMismatch);
+                        return Ok(ReclaimReport::default());
+                    }
+                    let Some(account) = Accounts(tx).get(&r.account_id)? else {
+                        record_outcome(ReclaimOutcome::SkippedAccountMissing);
+                        return Ok(ReclaimReport::default());
+                    };
+                    let Some(me) = tx.contacts().me(&ws, &r.created_by)? else {
+                        record_outcome(ReclaimOutcome::SkippedNoMe);
+                        return Ok(ReclaimReport::default());
+                    };
+                    if !tx
+                        .contacts()
+                        .current_party(&account.party_id)?
+                        .is_some_and(|party| party.id == me.id)
+                    {
+                        record_outcome(ReclaimOutcome::SkippedAccountNotMe);
+                        return Ok(ReclaimReport::default());
+                    }
+                    let viewer = Viewer::bare(&ws, &r.created_by);
+                    let attach = ReclaimAttach {
+                        account_id: &account.id,
+                        connection_id: Some(&r.id),
+                        kind: &info.kind,
+                        display_name: &info.display_name,
+                    };
+                    let report = c.reclaim_self_tx(
+                        tx,
+                        &viewer,
+                        &r.created_by,
+                        &system.id,
+                        &info,
+                        Some(&attach),
+                    )?;
+                    // Reconnect alias attachment is background identity reconciliation rather than an
+                    // explicit user/config change (`account_config_event`), so emit `PeopleEvent::Account` only.
+                    if report.attached > 0 {
+                        tx.emit(steve_types::DomainEvent::from(
+                            steve_types::PeopleEvent::Account {
+                                id: steve_types::AccountId::from(account.id.clone()),
+                                ws: steve_types::WorkspaceId::from(ws.clone()),
+                            },
+                        ));
+                    }
+                    Ok(report)
+                })
+            })
+            .await;
+        if let Err(ref error) = res {
+            record_outcome(ReclaimOutcome::Error);
+            tracing::warn!(connection = %conn_id_for_log, %error, "connections: reclaim_self failed");
+        }
+        res
+    }
+
     /// Marks `reauth` every connection stored under another [`ConnectionProvider::config_version`]
     /// than its provider's now ([`CONFIG_VERSION_KEY`]; a provider replaced under the same id, or
     /// a new stored shape), with the provider's question; what runs for it stops. Run at startup,
@@ -2537,13 +2723,41 @@ impl Connections {
     }
 
     fn record_sync(&self, ws: &str, id: &str, h: &Health) -> VaultResult<()> {
+        self.record_sync_inner(ws, id, h, false).map(|_| ())
+    }
+
+    fn record_sync_inner(
+        &self,
+        ws: &str,
+        id: &str,
+        h: &Health,
+        require_live: bool,
+    ) -> VaultResult<LiveHealthOutcome> {
         let now = self.now();
         self.0.m.store.write(|tx| {
             let Some(mut r) = ConnectionRows(tx).get(id)?.filter(|r| r.workspace_id == ws) else {
-                return Ok(());
+                return Ok(LiveHealthOutcome::SkippedNotLive);
             };
             if matches!(r.status.as_str(), "paused" | "revoked") {
-                return Ok(());
+                return Ok(LiveHealthOutcome::SkippedNotLive);
+            }
+            if require_live && !matches!(r.status.as_str(), "ok" | "error") {
+                // Bounded status label for Prometheus cardinality hygiene.
+                let status_label = match r.status.as_str() {
+                    "reauth" => "reauth",
+                    _ => "other",
+                };
+                metrics::counter!(
+                    "steve_connections_stale_live_health_skipped_total",
+                    "status" => status_label
+                )
+                .increment(1);
+                tracing::debug!(
+                    connection = %id,
+                    current_status = %r.status,
+                    "skipping stale live health report for non-live connection"
+                );
+                return Ok(LiveHealthOutcome::SkippedNotLive);
             }
             let before = (r.status.clone(), r.health.fails);
             match h {
@@ -2583,7 +2797,7 @@ impl Connections {
                 tx.emit(steve_types::DomainEvent::from(steve_types::ChannelsEvent::Connection { id: { let value: String = id.into(); steve_types::ConnectionId::from(value) },
                 ws: { let value: String = ws.into(); steve_types::WorkspaceId::from(value) }, }));
             }
-            Ok(())
+            Ok(LiveHealthOutcome::Recorded)
         })
     }
 
@@ -2616,6 +2830,36 @@ impl Connections {
             &r.id,
             DecisionKind::Fail.code(),
         )?;
+        let reauth_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+            title: format!(
+                "{} 授权过期，重连吗？",
+                steve_types::clip_display_chars(&account, 10)
+            ),
+            impact: "重新授权后会恢复消息和日程同步，暂停则不再拉取该账号新消息".into(),
+            body: format!("- **外部账号**：{account}\n- **当前状态**：{question}"),
+            sources: vec![steve_types::CardSource {
+                kind: steve_types::CardSourceKind::Account,
+                label: format!("账号：{account}"),
+                href: Some("#/accounts".into()),
+            }],
+            options: vec![
+                steve_types::CardOption {
+                    id: "reauth".into(),
+                    label: "重新授权".into(),
+                    effect: "前往账号页面重新完成授权登录恢复连接".into(),
+                    recommended: true,
+                },
+                steve_types::CardOption {
+                    id: "pause".into(),
+                    label: "暂停接收".into(),
+                    effect: "暂停这个外部连接的新消息拉取".into(),
+                    recommended: false,
+                },
+            ],
+            terms: vec![],
+            allow_free_text: false,
+            fallback_used: false,
+        });
         DecisionRows(tx).open(&NewDecision {
             workspace_id: r.workspace_id.clone(),
             kind: DecisionKind::Fail.code().into(),
@@ -2632,6 +2876,7 @@ impl Connections {
                 revision: format!("reauth:{settled}"),
             }),
             wait: None,
+            card: Some(reauth_card),
         })?;
         Ok(())
     }
@@ -2712,7 +2957,7 @@ impl Connections {
             let h = tokio::time::timeout(HEALTH_TIMEOUT, p.health(&self.cx_of(&r)))
                 .await
                 .unwrap_or_else(|_| Health::Failed("health check timed out".into()));
-            self.record(&r.workspace_id, &r.id, h).await;
+            let _ = self.record_while_live(&r.workspace_id, &r.id, h).await;
             n += 1;
         }
         n
@@ -2826,7 +3071,7 @@ impl steve_runtime::due::DueSource for ConnectionJob {
                 let h = tokio::time::timeout(HEALTH_TIMEOUT, p.health(&self.c.cx_of(&r)))
                     .await
                     .unwrap_or_else(|_| Health::Failed("health check timed out".into()));
-                self.c.record(&r.workspace_id, &r.id, h).await;
+                let _ = self.c.record_while_live(&r.workspace_id, &r.id, h).await;
             } else {
                 let _ = self.c.refresh(&r.workspace_id, &r.id, false).await;
             }
@@ -2979,7 +3224,10 @@ mod tests {
 
     #[test]
     fn error_location_is_encoded() {
-        assert_eq!(error_location("a b&c"), "/#/accounts?error=a+b%26c");
+        assert_eq!(
+            error_location("a b&c"),
+            "/#/settings/connections/accounts?error=a+b%26c"
+        );
     }
 
     #[test]

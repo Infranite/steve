@@ -252,7 +252,22 @@ try {
     await p.goto(fixtureUrl); await decoded(p, '[data-case="relative"] img'); await decoded(p, '[data-case="external"] img')
     assert.equal(await p.locator('[data-case="external"] img').getAttribute("crossorigin"), null)
     assert.equal(await p.locator('[data-case="local"] img, [data-case="unsafe"] img').count(), 0)
-    assert.equal(requested.some((r) => /private\/tmp|generated\/test|javascript:|file:\/\//.test(r)), false)
+    const fixtureOrigin = new URL(fixtureUrl).origin
+    const isViteDepModule = (url) => {
+      try {
+        const u = new URL(url)
+        return u.origin === fixtureOrigin && u.pathname.startsWith("/@fs/") && u.pathname.includes("/node_modules/")
+      } catch {
+        return false
+      }
+    }
+    assert.deepEqual(
+      requested.filter((r) =>
+        /steve-image-test\.png|html-test\.png|code-test\.png|generated\/test|javascript:|file:\/\//.test(r)
+        || (!isViteDepModule(r) && /private\/tmp/.test(r)),
+      ),
+      [],
+    )
     assert.equal(await p.locator('a[href^="javascript:"]').count(), 0)
     assert.equal(await p.evaluate(() => window.markdownImageExecuted), undefined)
     assert.equal(await p.locator('[data-case="streaming"] [data-streamdown="image-placeholder"]').count(), 1)

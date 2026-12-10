@@ -163,17 +163,20 @@ fn matching_triggers(
     ev: &RawEvent,
 ) -> FlowResult<Vec<Hit>> {
     let mut out: Vec<Hit> = Vec::new();
-    let rows = FlowTriggers(tx).for_source(ws, &ev.source)?;
-    for row in rows {
-        let type_ok = row.types.is_empty() || ev.types().any(|t| row.types.iter().any(|x| x == t));
-        if type_ok
-            && allows(&row.connections, conn)
-            && allows(&row.scopes, ev.scope_ext_id.as_deref())
-            && allows(&row.spaces, ev.space_id.as_deref())
-            && !out.iter().any(|hit| hit.0 == row.flow)
-            && !ev.skip_flows.contains(&row.flow)
-        {
-            out.push((row.flow, row.version, row.node, row.kind));
+    for src in ev.sources() {
+        let rows = FlowTriggers(tx).for_source(ws, src)?;
+        for row in rows {
+            let type_ok =
+                row.types.is_empty() || ev.types().any(|t| row.types.iter().any(|x| x == t));
+            if type_ok
+                && allows(&row.connections, conn)
+                && allows(&row.scopes, ev.scope_ext_id.as_deref())
+                && allows(&row.spaces, ev.space_id.as_deref())
+                && !out.iter().any(|hit| hit.0 == row.flow)
+                && !ev.skip_flows.contains(&row.flow)
+            {
+                out.push((row.flow, row.version, row.node, row.kind));
+            }
         }
     }
     Ok(out)
@@ -182,10 +185,11 @@ fn matching_triggers(
 /// Event waits whose source and type match; the executor checks their condition.
 fn matching_waits(tx: &mut W<'_>, ws: &str, ev: &RawEvent) -> FlowResult<Vec<(String, String)>> {
     let rows = FlowWaits(tx).matching_event(ws)?;
+    let sources = ev.sources();
     let types: Vec<&str> = ev.types().collect();
     Ok(rows
         .into_iter()
-        .filter(|row| wait_takes(row.matcher.as_deref(), &ev.source, &types))
+        .filter(|row| wait_takes_any(row.matcher.as_deref(), &sources, &types))
         .map(|row| (row.run, row.node))
         .collect())
 }
@@ -194,12 +198,16 @@ fn matching_waits(tx: &mut W<'_>, ws: &str, ev: &RawEvent) -> FlowResult<Vec<(St
 /// missing `source` / `type` takes any; `type` is one type or a list (`match.when` is the
 /// executor's to evaluate).
 pub(crate) fn wait_takes(m: Option<&str>, source: &str, types: &[&str]) -> bool {
+    wait_takes_any(m, &[source], types)
+}
+
+fn wait_takes_any(m: Option<&str>, sources: &[&str], types: &[&str]) -> bool {
     let m: Value = m
         .and_then(|m| serde_json::from_str(m).ok())
         .unwrap_or(Value::Null);
     let source_ok = m["source"]
         .as_str()
-        .is_none_or(|s| s.is_empty() || s == source);
+        .is_none_or(|s| s.is_empty() || sources.contains(&s));
     let type_ok = match &m["type"] {
         Value::String(t) => t.is_empty() || types.contains(&t.as_str()),
         Value::Array(ts) => {
@@ -818,6 +826,22 @@ impl DueSource for Poller {
 
     async fn run_due(&self, now: i64) -> Result<(), DueError> {
         self.round_at(Some(now), true).await.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod neutral_source_tests {
+    use super::*;
+
+    #[test]
+    fn raw_event_sources_include_also_namespaces_without_duplicates() {
+        let mut ev = RawEvent::new("github", "github.check_passed", "ext1", 1, "ok");
+        ev.also = vec![
+            "change_request.checks_passed".into(),
+            "change_request.updated".into(),
+            "github.other".into(),
+        ];
+        assert_eq!(ev.sources(), vec!["github", "change_request"]);
     }
 }
 

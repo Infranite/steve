@@ -157,8 +157,8 @@ pub(crate) fn teams_on(c: &Connection, ws: &str) -> Result<Vec<Team>> {
 }
 
 pub fn owner(c: &Connection, ws: &str, user: &str) -> Result<bool> {
-    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM workspace_members WHERE workspace_id=? AND user_id=? AND role='owner')",
-        params![ws, user], |r| r.get(0))?)
+    Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM workspace_members WHERE workspace_id=?1 AND user_id=?2 AND role=?3)",
+        params![ws, user, crate::WORKSPACE_OWNER_ROLE], |r| r.get(0))?)
 }
 
 /// The Bot's execution Nodes in this workspace, in priority order ([`DEFAULT_NODES`] until
@@ -906,6 +906,10 @@ pub fn teams(r: &mut impl crate::Read, ws: &str) -> Result<Vec<Team>> {
     teams_on(r.connection(), ws)
 }
 
+pub fn default_team(r: &mut impl crate::Read, ws: &str) -> Result<Option<Team>> {
+    selected(r, ws, None)
+}
+
 pub fn bindings(r: &mut impl crate::Read, ws: &str, bot: &str) -> Result<Vec<String>> {
     bindings_on(r.connection(), ws, bot)
 }
@@ -1106,4 +1110,222 @@ pub fn workspace_bot_facts(
         let _ = r.connection().execute_batch("ROLLBACK");
     }
     result
+}
+
+#[derive(Debug, Clone)]
+pub struct JoinableBotRow {
+    pub bot: crate::Bot,
+    /// Other workspaces `(id, name)` where `owner_id` is a member and this Bot participates.
+    pub workspaces: Vec<(String, String)>,
+    /// Unique bound nodes across the Bot's other workspaces filtered to nodes visible in `ws`.
+    pub bound_nodes: Vec<String>,
+}
+
+fn bot_owned_expr(actor: &str) -> sea_query::SimpleExpr {
+    let ws_owner_sub = Query::select()
+        .expr(Expr::cust("1"))
+        .from_as("bot_workspaces", "bw")
+        .join_as(
+            JoinType::InnerJoin,
+            "workspace_members",
+            "wm",
+            Expr::col(("wm", "workspace_id")).eq(Expr::col(("bw", "workspace_id"))),
+        )
+        .and_where(Expr::col(("bw", "bot_id")).eq(Expr::col(("b", "id"))))
+        .and_where(Expr::col(("wm", "user_id")).eq(actor))
+        .and_where(Expr::col(("wm", "role")).eq(crate::WORKSPACE_OWNER_ROLE))
+        .take();
+    Expr::col(("b", "owner"))
+        .eq(actor)
+        .or(Expr::col(("b", "owner"))
+            .is_null()
+            .and(Expr::exists(ws_owner_sub)))
+}
+
+/// Check whether `actor` is allowed to join `bot_id` into another workspace they own:
+/// `b.owner == actor`, or (`b.owner IS NULL` and `actor` owns one of `bot_id`'s workspaces).
+pub fn bot_owned_by(r: &mut impl crate::Read, bot_id: &str, actor: &str) -> Result<bool> {
+    Ok(r.one(
+        Query::select()
+            .expr(Expr::cust("1"))
+            .from_as("bots", "b")
+            .and_where(Expr::col(("b", "id")).eq(bot_id))
+            .and_where(Expr::col(("b", "deleted")).eq(0_i64))
+            .and_where(bot_owned_expr(actor))
+            .limit(1),
+        |_| Ok(()),
+    )?
+    .is_some())
+}
+
+/// List enabled non-main Bots owned by `owner_id` that are not yet members of `ws`.
+pub fn joinable_bots_for_workspace(
+    r: &mut impl crate::Read,
+    ws: &str,
+    owner_id: &str,
+) -> Result<Vec<JoinableBotRow>> {
+    let mut visible_nodes = std::collections::BTreeSet::from(["local".to_string()]);
+    for n in crate::node_directory::workspace_candidates(r, ws)? {
+        visible_nodes.insert(n.id);
+    }
+    let already_member = Query::select()
+        .expr(Expr::cust("1"))
+        .from_as("bot_workspaces", "bw")
+        .and_where(Expr::col(("bw", "bot_id")).eq(Expr::col(("b", "id"))))
+        .and_where(Expr::col(("bw", "workspace_id")).eq(ws))
+        .take();
+    let bots: Vec<crate::Bot> = r.all(
+        Query::select()
+            .columns([
+                ("b", "id"),
+                ("b", "workspace_id"),
+                ("b", "name"),
+                ("b", "role"),
+                ("b", "main"),
+                ("b", "harness"),
+                ("b", "model"),
+                ("b", "rules"),
+                ("b", "accept_mode"),
+                ("b", "perm_mode"),
+                ("b", "enabled"),
+                ("b", "revision"),
+                ("b", "updated"),
+                ("b", "persona"),
+                ("b", "proactive"),
+                ("b", "avatar"),
+                ("b", "prompt"),
+                ("b", "device"),
+                ("b", "owner"),
+                ("b", "reasoning_effort"),
+                ("b", "specialties"),
+            ])
+            .from_as("bots", "b")
+            .and_where(Expr::col(("b", "deleted")).eq(0_i64))
+            .and_where(Expr::col(("b", "enabled")).eq(1_i64))
+            .and_where(Expr::col(("b", "main")).eq(0_i64))
+            .and_where(Expr::exists(already_member).not())
+            .and_where(bot_owned_expr(owner_id))
+            .order_by(("b", "name"), Order::Asc)
+            .order_by(("b", "id"), Order::Asc),
+        |row| {
+            let avatar_raw: Option<String> = row.get(15)?;
+            let avatar = avatar_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<crate::Avatar>(s).ok())
+                .unwrap_or_default();
+            let effort_raw: Option<String> = row.get(19)?;
+            let reasoning_effort = effort_raw
+                .as_deref()
+                .and_then(steve_types::ReasoningEffort::parse)
+                .unwrap_or_default();
+            let specialties_raw: Option<String> = row.get(20)?;
+            let specialties = specialties_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default();
+            Ok(crate::Bot {
+                id: row.get(0)?,
+                workspace_id: row.get(1)?,
+                name: row.get(2)?,
+                role: row.get(3)?,
+                main: row.get(4)?,
+                harness: row.get(5)?,
+                model: row.get(6)?,
+                rules: row.get(7)?,
+                accept_mode: row.get(8)?,
+                perm_mode: row.get(9)?,
+                enabled: row.get(10)?,
+                revision: row.get(11)?,
+                updated: row.get(12)?,
+                persona: row.get(13)?,
+                proactive: row.get(14)?,
+                avatar,
+                prompt: row.get(16)?,
+                device: row.get(17)?,
+                owner: row.get(18)?,
+                reasoning_effort,
+                specialties,
+            })
+        },
+    )?;
+    let mut out = Vec::with_capacity(bots.len());
+    for bot in bots {
+        let workspaces: Vec<(String, String)> = r.all(
+            Query::select()
+                .columns([("w", "id"), ("w", "name")])
+                .from_as("bot_workspaces", "bw")
+                .join_as(
+                    JoinType::InnerJoin,
+                    "workspaces",
+                    "w",
+                    Expr::col(("w", "id")).eq(Expr::col(("bw", "workspace_id"))),
+                )
+                .join_as(
+                    JoinType::InnerJoin,
+                    "workspace_members",
+                    "wm",
+                    Expr::col(("wm", "workspace_id")).eq(Expr::col(("w", "id"))),
+                )
+                .and_where(Expr::col(("bw", "bot_id")).eq(bot.id.as_str()))
+                .and_where(Expr::col(("wm", "user_id")).eq(owner_id))
+                .order_by(("w", "name"), Order::Asc)
+                .order_by(("w", "id"), Order::Asc),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let raw_bindings: Vec<String> = r.all(
+            Query::select()
+                .column(("bnb", "nodes"))
+                .from_as("bot_node_bindings", "bnb")
+                .join_as(
+                    JoinType::InnerJoin,
+                    "bot_workspaces",
+                    "bw",
+                    Expr::col(("bw", "workspace_id"))
+                        .eq(Expr::col(("bnb", "workspace_id")))
+                        .and(Expr::col(("bw", "bot_id")).eq(Expr::col(("bnb", "bot_id")))),
+                )
+                .and_where(Expr::col(("bnb", "bot_id")).eq(bot.id.as_str()))
+                .order_by(("bw", "created"), Order::Asc)
+                .order_by(("bnb", "workspace_id"), Order::Asc),
+            |row| row.get(0),
+        )?;
+        let mut bound_nodes = Vec::new();
+        for raw in raw_bindings {
+            let nodes: Vec<String> = serde_json::from_str(&raw)?;
+            for n in nodes {
+                if visible_nodes.contains(&n) && !bound_nodes.contains(&n) {
+                    bound_nodes.push(n);
+                }
+            }
+        }
+        out.push(JoinableBotRow {
+            bot,
+            workspaces,
+            bound_nodes,
+        });
+    }
+    Ok(out)
+}
+
+/// Add an existing Bot into `ws` and configure its workspace-scoped node bindings without
+/// disturbing memberships or bindings in any other workspace.
+pub fn join_bot_to_workspace(
+    w: &mut W<'_>,
+    ws: &str,
+    bot_id: &str,
+    nodes: &[String],
+) -> Result<()> {
+    w.exec(
+        Query::insert()
+            .into_table("bot_workspaces")
+            .columns(["bot_id", "workspace_id", "created"])
+            .values_panic([bot_id.into(), ws.into(), crate::now().into()])
+            .on_conflict(
+                OnConflict::columns(["bot_id", "workspace_id"])
+                    .do_nothing()
+                    .to_owned(),
+            ),
+    )?;
+    crate::contract::bot_admin::set_bindings(w, ws, bot_id, nodes)?;
+    Ok(())
 }

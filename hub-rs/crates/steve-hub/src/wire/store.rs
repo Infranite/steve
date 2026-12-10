@@ -15,7 +15,7 @@ use crate::files::NewFile;
 pub type Obj = Map<String, Value>;
 pub type ItemExtras = steve_store::state_batches::ItemExtras;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NewProject {
     pub name: String,
     pub description: String,
@@ -26,6 +26,9 @@ pub struct NewProject {
     pub worktree: bool,
     pub default_bot: Option<String>,
     pub release: Option<Value>,
+    pub build_artifact_paths: Vec<String>,
+    pub remote_url: Option<String>,
+    pub default_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,6 +111,10 @@ fn err(e: s::StoreError) -> BackendError {
         s::StoreError::TypedConflict(c) => BackendError {
             status: 409,
             message: conflict_shown(&c),
+        },
+        s::StoreError::InvalidItemSource(error) => BackendError {
+            status: 400,
+            message: error.to_string(),
         },
         e => BackendError::msg(e.to_string()),
     }
@@ -259,9 +266,8 @@ impl StoreBackend {
         ws: &str,
         user: &str,
         tz: Option<&str>,
-    ) -> BResult<(steve_types::UserTimezone, Vec<String>)> {
-        let owned = self
-            .0
+    ) -> BResult<steve_types::UserTimezone> {
+        self.0
             .write(|w| {
                 steve_store::TimezoneSettings(w).set_user(user, tz)?;
                 w.audit(
@@ -271,14 +277,10 @@ impl StoreBackend {
                     user,
                     &serde_json::json!({ "timezone": tz }),
                 )?;
-                let owned = steve_store::TimezoneSettings(w).owned_workspaces(user)?;
                 let member_ws = steve_store::TimezoneSettings(w).member_workspaces(user)?;
                 let mut touched = std::collections::BTreeSet::new();
                 touched.insert(ws.to_string());
                 for id in &member_ws {
-                    touched.insert(id.clone());
-                }
-                for id in &owned {
                     touched.insert(id.clone());
                 }
                 for wid in &touched {
@@ -295,13 +297,10 @@ impl StoreBackend {
                         },
                     ));
                 }
-                for wid in &owned {
-                    w.emit(steve_store::stats_changed(wid, None));
-                }
-                Ok(owned)
+                Ok(())
             })
             .map_err(err)?;
-        Ok((resolve_user_timezone(tz), owned))
+        Ok(resolve_user_timezone(tz))
     }
     pub fn audit(
         &self,
@@ -330,6 +329,118 @@ impl StoreBackend {
     pub fn settings_set(&self, ws: &str, values: &Obj, author: &str) -> BResult<()> {
         self.0.settings().set(ws, values, author).map_err(err)
     }
+    pub fn member_away_hours(&self, ws: &str, user: &str) -> BResult<Option<String>> {
+        self.0
+            .read(|r| steve_store::MemberSettings(r).away_hours(ws, user))
+            .map_err(err)
+    }
+    /// Applies per-member `away_hours` and workspace `settings` in a single database transaction,
+    /// checking workspace membership/ownership inside that write lock and emitting `Settings` once.
+    pub fn patch_settings(
+        &self,
+        ws: &str,
+        actor: &str,
+        away_hours: Option<&str>,
+        workspace_values: &Obj,
+        require_workspace_owner: Option<&str>,
+    ) -> BResult<()> {
+        if away_hours.is_none() && workspace_values.is_empty() {
+            return Ok(());
+        }
+        enum SettingsWriteError {
+            Store(s::StoreError),
+            Forbidden(String),
+        }
+        impl From<s::StoreError> for SettingsWriteError {
+            fn from(e: s::StoreError) -> Self {
+                Self::Store(e)
+            }
+        }
+        self.0
+            .write(|w| -> Result<(), SettingsWriteError> {
+                let role = steve_store::Members::new(w).role(ws, actor)?;
+                if let Some(owner_msg) = require_workspace_owner
+                    && !steve_store::is_workspace_owner_role(role.as_deref())
+                {
+                    return Err(SettingsWriteError::Forbidden(owner_msg.to_string()));
+                }
+                if away_hours.is_some() && role.is_none() {
+                    return Err(SettingsWriteError::Forbidden(steve_i18n::t!(
+                        "hub.settings.member_only_self"
+                    )));
+                }
+                let now = steve_store::now();
+                if let Some(hours) = away_hours {
+                    steve_store::MemberSettings(w).set_away_hours(ws, actor, hours, now)?;
+                    w.audit(
+                        ws,
+                        actor,
+                        "member.settings.updated",
+                        actor,
+                        &serde_json::json!({ steve_types::settings::AWAY_HOURS_KEY: hours }),
+                    )?;
+                }
+                if !workspace_values.is_empty() {
+                    steve_store::settings::Settings::new(w).set_in_tx(
+                        ws,
+                        workspace_values,
+                        actor,
+                        now,
+                    )?;
+                }
+                w.emit(steve_types::DomainEvent::from(
+                    steve_types::ConfigEvent::Settings {
+                        ws: ws.into(),
+                        id: ws.into(),
+                    },
+                ));
+                Ok(())
+            })
+            .map_err(|e| match e {
+                SettingsWriteError::Store(s) => err(s),
+                SettingsWriteError::Forbidden(message) => BackendError {
+                    status: 403,
+                    message,
+                },
+            })
+    }
+    pub fn member_notify_seen_at(&self, ws: &str, user: &str) -> BResult<i64> {
+        self.0
+            .read(|r| steve_store::MemberSettings(r).notify_seen_at(ws, user))
+            .map_err(err)
+    }
+    pub fn mark_member_notify_seen(&self, ws: &str, user: &str, at: i64) -> BResult<(i64, bool)> {
+        enum NotifyWriteError {
+            Store(s::StoreError),
+            Forbidden(String),
+        }
+        impl From<s::StoreError> for NotifyWriteError {
+            fn from(e: s::StoreError) -> Self {
+                Self::Store(e)
+            }
+        }
+        self.0
+            .write(|w| -> Result<(i64, bool), NotifyWriteError> {
+                if steve_store::Members::new(w).role(ws, user)?.is_none() {
+                    return Err(NotifyWriteError::Forbidden(steve_i18n::t!(
+                        "hub.settings.member_only_self"
+                    )));
+                }
+                Ok(steve_store::MemberSettings(w).mark_notify_seen(
+                    ws,
+                    user,
+                    at,
+                    steve_store::now(),
+                )?)
+            })
+            .map_err(|e| match e {
+                NotifyWriteError::Store(s) => err(s),
+                NotifyWriteError::Forbidden(message) => BackendError {
+                    status: 403,
+                    message,
+                },
+            })
+    }
 
     pub fn projects_list(&self, ws: &str) -> BResult<Vec<Obj>> {
         objs(self.0.projects().list(ws, false).map_err(err)?)
@@ -339,6 +450,31 @@ impl StoreBackend {
     }
     pub fn project_by_path(&self, ws: &str, path: &str) -> BResult<Option<Obj>> {
         opt(self.0.projects().by_path(ws, path).map_err(err)?)
+    }
+    pub fn project_node_path_owner(
+        &self,
+        ws: &str,
+        node_id: &str,
+        path: &str,
+        exclude_project_id: Option<&str>,
+    ) -> BResult<Option<String>> {
+        self.0
+            .read(|r| {
+                steve_store::projects::node_path_owner(r, ws, node_id, path, exclude_project_id)
+            })
+            .map_err(err)
+    }
+    pub fn project_active_remote_owner(
+        &self,
+        ws: &str,
+        remote_url: &str,
+        exclude_project_id: Option<&str>,
+    ) -> BResult<Option<String>> {
+        self.0
+            .read(|r| {
+                steve_store::projects::active_remote_owner(r, ws, remote_url, exclude_project_id)
+            })
+            .map_err(err)
     }
     pub fn project_create(&self, ws: &str, p: &NewProject) -> BResult<Obj> {
         let release = p
@@ -356,7 +492,11 @@ impl StoreBackend {
             worktree: p.worktree,
             default_bot: p.default_bot.clone(),
             release,
-            ..Default::default()
+            remote_url: p.remote_url.clone(),
+            default_branch: p.default_branch.clone(),
+            review_skill_id: None,
+            pre_merge_checks: Vec::new(),
+            build_artifact_paths: p.build_artifact_paths.clone(),
         };
         obj(self.0.projects().create(ws, &np).map_err(err)?)
     }
@@ -408,6 +548,17 @@ impl StoreBackend {
     }
     pub fn bot_in_workspace(&self, id: &str, ws: &str) -> BResult<bool> {
         self.0.bots().in_workspace(id, ws).map_err(err)
+    }
+    pub fn skill_in_workspace(&self, id: &str, ws: &str) -> BResult<bool> {
+        self.0
+            .read(|r| {
+                Ok::<_, s::StoreError>(
+                    s::caps::skills::Skills(r)
+                        .get(id)?
+                        .is_some_and(|sk| sk.workspace_id == ws),
+                )
+            })
+            .map_err(err)
     }
     pub fn bot_default_project(&self, id: &str, ws: &str) -> BResult<Option<String>> {
         self.0.bots().default_project(id, ws).map_err(err)
@@ -622,6 +773,16 @@ impl StoreBackend {
             .read(|r| steve_store::item_repo::workflow_child_summaries(r, ws, ids))
             .map_err(err)
     }
+    /// Batch read-only summary of persisted session-layer subtasks per session id (zero writes).
+    pub fn session_subtasks_summaries(
+        &self,
+        ws: &str,
+        ids: &[String],
+    ) -> BResult<HashMap<String, Vec<steve_types::SessionSubtaskSummary>>> {
+        self.0
+            .read(|r| steve_store::item_repo::session_subtasks_summaries(r, ws, ids))
+            .map_err(err)
+    }
     pub fn deps_of(&self, item: &str) -> BResult<Vec<String>> {
         self.0.deps().of(item).map_err(err)
     }
@@ -815,25 +976,6 @@ impl StoreBackend {
     pub fn messages_search(&self, ws: &str, space: &str, q: &str, limit: i64) -> BResult<Vec<Obj>> {
         objs(self.0.messages().search(ws, space, q, limit).map_err(err)?)
     }
-    pub fn message_add(
-        &self,
-        ws: &str,
-        author: &str,
-        text: &str,
-        item: Option<&str>,
-        meta: &Value,
-        space: &str,
-    ) -> BResult<String> {
-        self.0
-            .messages()
-            .add(ws, author, text, item, meta, space)
-            .map_err(err)
-    }
-    pub fn setting_raw(&self, ws: &str, key: &str) -> BResult<Option<String>> {
-        self.0
-            .read(|r| steve_store::WorkspaceSettings(r).get(ws, key))
-            .map_err(err)
-    }
     pub fn node_env_list(&self, me: &str, ws: &str, node: &str, principal: &str) -> BResult<Value> {
         use super::node_env as ne;
         use steve_store::node_environment as env;
@@ -901,37 +1043,28 @@ impl StoreBackend {
                 message: why,
             })
     }
-    pub fn setting_put_raw(&self, ws: &str, key: &str, value: &str) -> BResult<()> {
-        self.0
-            .write(|w| steve_store::WorkspaceSettings(w).set(ws, key, value, steve_store::now()))
-            .map_err(err)
-    }
     pub fn notices_post(
         &self,
         ws: &str,
         kind: &str,
-        level: &str,
+        class: s::notify::NoticeClass<'_>,
         text: &str,
-        item: Option<&str>,
-        post_host_line: bool,
     ) -> BResult<String> {
-        self.notices_post_with_code(ws, kind, level, text, None, None, item, post_host_line)
+        self.notices_post_with_code(ws, kind, class, text, None, None)
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn notices_post_with_code(
         &self,
         ws: &str,
         kind: &str,
-        level: &str,
+        class: s::notify::NoticeClass<'_>,
         text: &str,
         code: Option<&str>,
         params: Option<&serde_json::Value>,
-        item: Option<&str>,
-        post_host_line: bool,
     ) -> BResult<String> {
+        let (level, item, causal_key, post_host_line) = class.decompose();
         self.0
             .write(|w| {
-                s::thread::post_notice_with_code(
+                s::thread::post_notice_with_causal_key(
                     w,
                     ws,
                     kind,
@@ -940,6 +1073,7 @@ impl StoreBackend {
                     code,
                     params,
                     item,
+                    causal_key,
                     post_host_line,
                     steve_store::now(),
                 )
@@ -1093,12 +1227,10 @@ mod timezone_event_tests {
         while rx.try_recv().is_ok() {}
 
         let backend = StoreBackend(store);
-        let (tz, owned) = backend
+        let tz = backend
             .set_user_timezone(&ws_owned.id, &owner_a, Some("Asia/Tokyo"))
             .unwrap();
         assert_eq!(tz.effective, "Asia/Tokyo");
-        assert!(owned.contains(&ws_owned.id));
-        assert!(!owned.contains(&ws_member.id));
 
         let mut settings_ws = std::collections::BTreeSet::new();
         let mut calendar_ws = std::collections::BTreeSet::new();
@@ -1132,8 +1264,8 @@ mod timezone_event_tests {
             "Calendar event must reach both owned and non-owner member workspaces: {calendar_ws:?}"
         );
         assert!(
-            stats_ws.contains(&ws_owned.id) && !stats_ws.contains(&ws_member.id),
-            "Stats invalidation must fire only for owned workspaces: {stats_ws:?}"
+            stats_ws.is_empty(),
+            "Updating a user's personal timezone must not emit stats invalidation: {stats_ws:?}"
         );
     }
 }

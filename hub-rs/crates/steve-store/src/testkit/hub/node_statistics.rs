@@ -92,6 +92,22 @@ pub fn price_history(path: &std::path::Path) -> Result<(i64, Vec<i64>)> {
     Ok((audits, versions))
 }
 
+pub fn timezone_history(path: &std::path::Path, ws: &str) -> Result<(i64, Vec<i64>)> {
+    let db = super::inspect_database(path)?;
+    let audits = db.query_row(
+        "SELECT COUNT(*) FROM audit WHERE workspace_id=?1 AND action='stats.timezone'",
+        [ws],
+        |r| r.get(0),
+    )?;
+    let mut q = db.prepare(
+        "SELECT version FROM revisions WHERE workspace_id=?1 AND object_type='stats_timezone' ORDER BY id",
+    )?;
+    let versions = q
+        .query_map([ws], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((audits, versions))
+}
+
 pub fn seed_catalog_usage(path: &std::path::Path, today: &str, yesterday: &str) -> Result<()> {
     super::api::writable(path)?.execute_batch(&format!("INSERT INTO stat_daily (workspace_id, day, source, purpose, harness, model, input, output, cache_read, cache_write, hit_base, calls, turns, turn_ms, tools, tool_kinds)
              VALUES ('default', '{yesterday}', 'agent', 'turn', 'codex', 'gpt-5', 1000000, 0, 0, 0, 0, 1, 1, 0, 0, '{{}}'),
@@ -131,21 +147,40 @@ pub fn event_trace(path: &Path) -> Result<Vec<String>> {
     .collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn acp_turns(
-    path: &Path,
-    session: &str,
-) -> Result<Vec<(Option<String>, Option<i64>, i64, String, i64, String)>> {
+/// Row decoded from `agent_turns` for a session by [`acp_turns`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpTurn {
+    pub item_id: Option<String>,
+    pub user_seq: Option<i64>,
+    pub attempt: i64,
+    pub ended: Option<i64>,
+    pub stop_reason: Option<String>,
+    pub tools: i64,
+    pub tool_kinds: String,
+}
+
+impl AcpTurn {
+    /// Returns `true` once `turn_finish` (or boot-time `interrupt_open`) recorded `ended`.
+    pub fn ended(&self) -> bool {
+        self.ended.is_some()
+    }
+}
+
+pub fn acp_turns(path: &Path, session: &str) -> Result<Vec<AcpTurn>> {
     let db = super::inspect_database(path)?;
-    let mut q = db.prepare("SELECT item_id, user_seq, attempt, stop_reason, tools, tool_kinds FROM agent_turns WHERE session_id = ? ORDER BY started, rowid")?;
+    let mut q = db.prepare(
+        "SELECT item_id, user_seq, attempt, ended, stop_reason, tools, tool_kinds FROM agent_turns WHERE session_id = ? ORDER BY started, rowid",
+    )?;
     Ok(q.query_map([session], |r| {
-        Ok((
-            r.get(0)?,
-            r.get(1)?,
-            r.get(2)?,
-            r.get(3)?,
-            r.get(4)?,
-            r.get(5)?,
-        ))
+        Ok(AcpTurn {
+            item_id: r.get(0)?,
+            user_seq: r.get(1)?,
+            attempt: r.get(2)?,
+            ended: r.get(3)?,
+            stop_reason: r.get(4)?,
+            tools: r.get(5)?,
+            tool_kinds: r.get(6)?,
+        })
     })?
     .collect::<rusqlite::Result<_>>()?)
 }

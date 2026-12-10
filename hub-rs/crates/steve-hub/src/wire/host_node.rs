@@ -133,6 +133,7 @@ impl HostNode for steve_node::LocalNode {
                 display: r.display,
                 path: r.path,
                 access: r.access,
+                category: r.category,
             })
             .collect();
         steve_node::LocalNode::set_roots(self, roots);

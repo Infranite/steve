@@ -54,6 +54,16 @@ pub(crate) fn account_event(ws: &str, id: &str) -> steve_types::DomainEvent {
     .into()
 }
 
+/// Emitted only on explicit user/config mutations (never on background sync/enrich discovery)
+/// so Connections/accounts settings pages stay quiet while member sync runs.
+pub(crate) fn account_config_event(ws: &str, id: &str) -> steve_types::DomainEvent {
+    steve_types::PeopleEvent::AccountConfig {
+        id: id.to_owned().into(),
+        ws: ws.to_owned().into(),
+    }
+    .into()
+}
+
 /// The party's page shows its accounts and counts them.
 pub(crate) fn party_changed(ws: &str, id: &str) -> steve_types::DomainEvent {
     steve_types::PeopleEvent::Party {
@@ -854,6 +864,7 @@ pub fn create(
                 source_label: default_label("me").into(),
             },
         )?;
+        w.emit(account_config_event(&viewer.ws, &a.id));
         Ok::<_, ApiError>(a.id)
     })?;
     get(m, conns, who, &id)
@@ -958,6 +969,7 @@ pub(crate) fn patch_in(
         )?,
     }
     w.emit(account_event(&viewer.ws, &a.id));
+    w.emit(account_config_event(&viewer.ws, &a.id));
     Accounts(w)
         .get(&a.id)?
         .ok_or_else(|| ApiError::not_found("账号"))
@@ -992,6 +1004,7 @@ pub(crate) fn delete_in(w: &mut W<'_>, ws: &str, actor: &str, a: &Account) -> Ap
         &json!({ "system": a.system_id, "party": a.party_id }),
     )?;
     w.emit(account_event(ws, &a.id));
+    w.emit(account_config_event(ws, &a.id));
     w.emit(party_changed(ws, &a.party_id));
     Ok(())
 }

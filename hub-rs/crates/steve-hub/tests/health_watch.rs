@@ -397,7 +397,7 @@ fn seed_channel_connection(
                     membership_verified_conn: Some(conn_id),
                     has_external: false,
                     disclosure: "internal",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("feishu"),
                     now: enabled_at,
                 },
@@ -441,6 +441,7 @@ fn insert_inbound_msg(
                     external_id: &ext_id,
                     thread_key: None,
                     reply_to: None,
+                    root_id: None,
                     sender_account_id: None,
                     sender_party_id: None,
                     text: "hello",
@@ -749,15 +750,14 @@ async fn class3_disk_per_volume_hysteresis_legacy_notice_cleanup_and_dismiss_rul
     let hub = setup_hub(t0).await;
 
     // Seed a pre-B-24 legacy disk notice with causal_key = NULL.
-    steve_store::notify::notify_with_code(
+    steve_store::notify::post_coded(
         &hub.store,
         WS,
         "disk",
-        "info",
+        steve_store::notify::NoticeClass::info(None),
         "legacy disk low",
         "hub.notice.disk_low",
         &json!({ "free": "30 GB", "low": "40 GB", "floor": "10 GB" }),
-        None,
     )
     .unwrap();
 
@@ -1185,8 +1185,19 @@ async fn class5_orphans_auto_reclaim_audit_trail_and_foreign_untouched() {
             WS,
             &steve_store::NewItem {
                 title: "Closed task".into(),
+                goal: String::new(),
+                bot_id: String::new(),
+                project_id: None,
+                kind: None,
                 phase: Some(steve_types::ItemPhase::Closed),
-                ..Default::default()
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -1198,8 +1209,19 @@ async fn class5_orphans_auto_reclaim_audit_trail_and_foreign_untouched() {
             WS,
             &steve_store::NewItem {
                 title: "Open task".into(),
+                goal: String::new(),
+                bot_id: String::new(),
+                project_id: None,
+                kind: None,
                 phase: Some(steve_types::ItemPhase::Active),
-                ..Default::default()
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()

@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use steve_store::{NoPublisher, Store, db};
 
 /// One table of each module migration, in migration order.
-const NEW_TABLES: [(&str, i64); 40] = [
+const NEW_TABLES: [(&str, i64); 72] = [
     ("connections", 5),
     ("ext_events", 6),
     ("spaces", 7),
@@ -50,6 +50,38 @@ const NEW_TABLES: [(&str, i64); 40] = [
     ("wf_deferred_wakeups", 154),
     ("task_channel_bindings", 164),
     ("channel_proactive_outbox", 164),
+    ("member_settings", 172),
+    ("item_proposals", 184),
+    ("digest_daily_parents", 186),
+    ("digest_batch_runs", 186),
+    ("auto_outputs", 186),
+    ("node_harness_state", 187),
+    ("node_maintenance_log", 187),
+    ("profile_facts", 188),
+    ("profile_source_exclusions", 188),
+    ("change_request_states", 191),
+    ("change_request_timeline", 191),
+    ("item_delivery_payloads", 191),
+    ("todo_waits", 192),
+    ("goal_proposals", 192),
+    ("goal_pending_ticks", 192),
+    ("plugin_install_effects", 193),
+    ("attention_type_settings", 195),
+    ("attention_tombstones", 195),
+    ("attention_candidates_log", 195),
+    ("attention_type_reviews", 195),
+    ("proposals", 197),
+    ("proposal_links", 197),
+    ("proposal_mentions", 197),
+    ("proposal_settings", 197),
+    ("proposal_audit_logs", 197),
+    ("proposal_filter_rules", 197),
+    ("proposal_external_links", 197),
+    ("conversation_scopes", 198),
+    ("conversation_scope_mutations", 198),
+    ("conversation_scope_turns", 198),
+    ("conversation_scope_tasks", 198),
+    ("conversation_scope_knowledge", 198),
 ];
 
 fn has_table(c: &Connection, name: &str) -> bool {
@@ -293,12 +325,15 @@ fn rerunning_the_module_migrations_changes_nothing() {
     // Historical module migrations are directly repeatable, except:
     // - 012 (index 11) rebuilds `spaces` to its v12 column list, which would drop columns added by
     //   later migrations (e.g. 160, 161, 162);
+    // - 019 (index 18) runs DML referencing `space_settings.muted`, which migration 184 retired
+    //   (019's merge behavior is verified at its historical schema version by `tests/migration_019.rs`);
     // - 034 (index 33) contains one-shot ALTERs.
     // Their replay protection is the runner's schema_version transaction, exercised below.
     // 035 is indexes only and repeatable again (036's indexes went with their table).
     for m in db::MIGRATIONS[3..11]
         .iter()
-        .chain(&db::MIGRATIONS[12..33])
+        .chain(&db::MIGRATIONS[12..18])
+        .chain(&db::MIGRATIONS[19..33])
         .chain(&db::MIGRATIONS[34..35])
     {
         c.execute_batch(m).unwrap();
@@ -925,31 +960,50 @@ fn approval_policy_is_an_owner_cas_and_only_emits_changes() {
         Ok(())
     }).unwrap();
     while receiver.try_recv().is_ok() {}
-    let set = |who, revision, mode| {
-        store.write(|w| steve_store::approval::set(w, "default", who, revision, mode))
+    let set = |who, revision, mode, preauth| {
+        store.write(|w| steve_store::approval::set(w, "default", who, revision, mode, preauth))
     };
+    let all_on = steve_types::RoutinePreauthorizations::default();
+    assert!(all_on.public_repo_push && all_on.plugin_repo_merge && all_on.plugin_install);
     assert!(matches!(
-        set("m", 0, Auto),
+        set("m", 0, Auto, all_on.clone()),
         Err(steve_store::StoreError::Rejected(_))
     ));
     assert!(receiver.try_recv().is_err());
-    let policy = set("o", 0, Auto).unwrap();
+    let policy = set("o", 0, Auto, all_on.clone()).unwrap();
     assert_eq!(
         (
             policy.mode,
+            policy.preauthorized.clone(),
             policy.revision,
             policy.actor.as_ref().map(|s| s.as_str())
         ),
-        (Auto, 1, Some("o"))
+        (Auto, all_on.clone(), 1, Some("o"))
     );
-    assert_eq!(set("o", 1, Auto).unwrap(), policy);
+    assert_eq!(set("o", 1, Auto, all_on.clone()).unwrap(), policy);
     assert!(matches!(
-        set("o", 0, Ask),
+        set("o", 0, Ask, all_on.clone()),
         Err(steve_store::StoreError::Conflict(_))
     ));
-    let full = set("o", 1, FullAccess).unwrap();
+    let full = set("o", 1, FullAccess, all_on.clone()).unwrap();
     assert_eq!((full.mode, full.revision), (FullAccess, 2));
-    assert_eq!(set("o", 2, Ask).unwrap().revision, 3);
+    let restricted = steve_types::RoutinePreauthorizations {
+        public_repo_push: false,
+        plugin_repo_merge: true,
+        plugin_install: false,
+    };
+    let toggled = set("o", 2, Ask, restricted.clone()).unwrap();
+    assert_eq!(
+        (toggled.revision, toggled.preauthorized.clone()),
+        (3, restricted.clone())
+    );
+    assert_eq!(
+        store
+            .read(|r| steve_store::approval::policy(r, "default"))
+            .unwrap()
+            .preauthorized,
+        restricted
+    );
     let mut emitted = Vec::new();
     while let Ok(ev) = receiver.try_recv() {
         let value = serde_json::to_value(ev).unwrap();
@@ -3005,7 +3059,7 @@ fn migration_152_migrates_chinese_enums_and_adds_notice_code_columns() {
 
     let n = store
         .write(|w| {
-            steve_store::thread::post_notice_with_code(
+            steve_store::thread::post_notice_with_causal_key(
                 w,
                 "default",
                 "system",
@@ -3014,6 +3068,11 @@ fn migration_152_migrates_chinese_enums_and_adds_notice_code_columns() {
                 Some("hub.notice.outbox_dead"),
                 Some(&serde_json::json!({ "group": "g1" })),
                 None,
+                Some(
+                    steve_store::notify::NoticeCause::OutboxDead { consumer_id: "g1" }
+                        .causal_key()
+                        .as_str(),
+                ),
                 true,
                 100,
             )
@@ -3147,8 +3206,18 @@ fn migration_155_persists_and_clears_title_fallback() {
                 title: "0.18 的事项页和会话页降噪以后虽然简洁了".into(),
                 goal: "full prompt".into(),
                 bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: Some("usr_dev".into()),
                 title_fallback: true,
-                ..Default::default()
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()

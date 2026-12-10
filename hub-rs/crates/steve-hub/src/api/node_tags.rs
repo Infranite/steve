@@ -46,7 +46,7 @@ pub async fn set(
     Path(node): Path<String>,
     Json(b): Json<Tags>,
 ) -> Result<Json<Value>, ApiError> {
-    if cx.user.get("role").and_then(Value::as_str) != Some("owner") {
+    if !super::is_hub_admin(&cx) {
         return Err(ApiError::Json(
             403,
             steve_i18n::t!("hub.node.tags_owner_only"),

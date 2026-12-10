@@ -280,7 +280,7 @@ async fn create_masks_secrets_everywhere() {
     let ev = e.env.take_events();
     assert_eq!(
         serde_json::to_value(&ev).unwrap(),
-        json!([{"type": "vault", "id": id, "ws": WS}])
+        json!([{"type": "vault_config", "id": id, "ws": WS}])
     );
 }
 
@@ -971,10 +971,25 @@ async fn connection_credentials_in_the_system_vault() {
     assert_eq!(n, 2, "per actor");
     // an hour after the last failure, a new row
     fixtures::age_uses(e.env.store(), &id, 7_200_000).unwrap();
+    e.env.take_events();
     assert!(
         e.vault
             .with_credential(WS, &id, "con_1", "x", |_| ())
             .is_err()
+    );
+    let cred_evs = e.env.take_events();
+    assert!(
+        cred_evs.iter().any(|ev| {
+            let v = serde_json::to_value(ev).unwrap();
+            v["type"] == "vault" && v["id"] == id
+        }),
+        "with_credential runtime log must stay data-plane \"vault\", got {cred_evs:?}"
+    );
+    assert!(
+        !cred_evs
+            .iter()
+            .any(|ev| serde_json::to_value(ev).unwrap()["type"] == "vault_config"),
+        "with_credential must not emit vault_config"
     );
     let n: i64 =
         fixtures::item_use_count(e.env.store(), &id, None, "failed", Some("con_1")).unwrap();
@@ -990,12 +1005,271 @@ async fn connection_credentials_in_the_system_vault() {
     assert_eq!(w, None);
 }
 
+#[tokio::test]
+async fn destroy_system_credentials_by_field_matches_exact_key_only() {
+    let z = |s: &str| zeroize::Zeroizing::new(s.to_string());
+
+    // Uninitialized vault with zero candidate rows succeeds cleanly with 0 destroyed.
+    let uninit_env = TestEnv::new(|_| {});
+    let uninit_keys = tempfile::tempdir().expect("tmp");
+    let uninit_ks = Arc::new(Lockable {
+        inner: FileKeyStore::open(uninit_keys.path()).expect("keys"),
+        locked: AtomicBool::new(false),
+    });
+    let uninit_vault = Vault::new(uninit_env.store().clone(), uninit_ks);
+    assert_eq!(
+        uninit_vault
+            .destroy_system_credentials_by_field(ME, "__plugin_instance", "inst-old")
+            .unwrap(),
+        0
+    );
+
+    let e = setup();
+    let target_id = e
+        .vault
+        .create_credential(
+            WS2,
+            ME,
+            "plugin:example-im",
+            None,
+            vec![
+                ("__plugin_instance".into(), z("inst-old")),
+                ("api_secret".into(), z("secret-target")),
+            ],
+        )
+        .unwrap();
+    let prefix_overlap_id = e
+        .vault
+        .create_credential(
+            WS,
+            ME,
+            "plugin:example-im",
+            None,
+            vec![
+                ("__plugin_instance".into(), z("inst-old-2")),
+                ("api_secret".into(), z("secret-sibling")),
+            ],
+        )
+        .unwrap();
+    let same_title_no_marker_id = e
+        .vault
+        .create_credential(
+            WS,
+            ME,
+            "plugin:example-im",
+            None,
+            vec![("__store_token".into(), z("keep-store-token"))],
+        )
+        .unwrap();
+    let (_, shared_vaults) = e.me("GET", "/vaults", None).await;
+    let shared_vault_id = shared_vaults
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["scope"] == "shared")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, created_shared) = e
+        .me(
+            "POST",
+            "/vault/items",
+            Some(json!({
+                "vault_id": shared_vault_id,
+                "template": "login",
+                "title": "plugin:example-im",
+                "fields": [
+                    { "label": "__plugin_instance", "type": "password", "secret": true, "value": "inst-old" }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{created_shared}");
+    let shared_item_id = created_shared["id"].as_str().unwrap().to_string();
+
+    // When the keystore is locked (cold Vault without cached KEK) while candidate rows exist,
+    // fail closed instead of returning Ok(0).
+    e.ks.locked.store(true, std::sync::atomic::Ordering::SeqCst);
+    let cold_vault = Vault::new(e.env.store().clone(), e.ks.clone());
+    assert!(
+        cold_vault
+            .destroy_system_credentials_by_field(ME, "__plugin_instance", "inst-old")
+            .is_err()
+    );
+    assert_eq!(e.item(&target_id).status, "active");
+    e.ks.locked
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // Exact match destroys only `target_id` across workspaces without writing secret-use rows.
+    let destroyed = e
+        .vault
+        .destroy_system_credentials_by_field(ME, "__plugin_instance", "inst-old")
+        .unwrap();
+    assert_eq!(destroyed, 1);
+    assert_eq!(e.item(&target_id).status, "deleted");
+    assert_eq!(e.item(&target_id).dek_wrapped, None);
+    assert_eq!(
+        fixtures::item_use_count(e.env.store(), &target_id, None, "ok", None).unwrap(),
+        0
+    );
+    assert_eq!(e.item(&prefix_overlap_id).status, "active");
+    assert_eq!(e.item(&same_title_no_marker_id).status, "active");
+    assert_eq!(e.item(&shared_item_id).status, "active");
+
+    // Repeating returns 0.
+    assert_eq!(
+        e.vault
+            .destroy_system_credentials_by_field(ME, "__plugin_instance", "inst-old")
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn destroy_system_credentials_by_field_rejects_empty_args_and_decrypts_only_target_label() {
+    let z = |s: &str| zeroize::Zeroizing::new(s.to_string());
+    let e = setup();
+
+    // Empty label or expected_value must be rejected before scanning or decrypting.
+    assert!(
+        e.vault
+            .destroy_system_credentials_by_field(ME, "", "inst-old")
+            .is_err(),
+        "empty label must be rejected"
+    );
+    assert!(
+        e.vault
+            .destroy_system_credentials_by_field(ME, "__plugin_instance", "")
+            .is_err(),
+        "empty expected_value must be rejected"
+    );
+
+    let target_id = e
+        .vault
+        .create_credential(
+            WS,
+            ME,
+            "plugin:example-im",
+            None,
+            vec![
+                ("__plugin_instance".into(), z("inst-target")),
+                ("bot_secret".into(), z("target-secret")),
+            ],
+        )
+        .unwrap();
+    let sibling_id = e
+        .vault
+        .create_credential(
+            WS,
+            ME,
+            "plugin:other-im",
+            None,
+            vec![
+                ("__plugin_instance".into(), z("inst-sibling")),
+                ("api_secret".into(), z("sibling-secret")),
+            ],
+        )
+        .unwrap();
+    let other_id = e
+        .vault
+        .create_credential(
+            WS,
+            ME,
+            "plugin:store-auth",
+            None,
+            vec![("__store_token".into(), z("store-secret"))],
+        )
+        .unwrap();
+
+    // Corrupt AEAD ciphertext of every non-marker secret field (`bot_secret`, `api_secret`, and
+    // `__store_token`). If matching decrypts any field other than `__plugin_instance`, AEAD open
+    // fails with an error instead of returning Ok(1).
+    let target_secret_fid = e
+        .fields(&target_id)
+        .into_iter()
+        .find(|f| f.label == "bot_secret")
+        .unwrap()
+        .id;
+    let sibling_secret_fid = e
+        .fields(&sibling_id)
+        .into_iter()
+        .find(|f| f.label == "api_secret")
+        .unwrap()
+        .id;
+    let other_token_fid = e
+        .fields(&other_id)
+        .into_iter()
+        .find(|f| f.label == "__store_token")
+        .unwrap()
+        .id;
+    e.env
+        .store()
+        .write(|tx| {
+            let mut items = VaultItems(tx);
+            items.set_field_value(&target_secret_fid, None, Some(b"corrupt-aead"), "", 1)?;
+            items.set_field_value(&sibling_secret_fid, None, Some(b"corrupt-aead"), "", 1)?;
+            items.set_field_value(&other_token_fid, None, Some(b"corrupt-aead"), "", 1)?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    // Sanity check: full credential open on the sibling genuinely fails on the corrupted field.
+    assert!(
+        e.vault
+            .with_credential_unlogged(WS, &sibling_id, |_| ())
+            .is_err()
+    );
+
+    let destroyed = e
+        .vault
+        .destroy_system_credentials_by_field(ME, "__plugin_instance", "inst-target")
+        .expect("matching must decrypt only the requested marker label");
+    assert_eq!(destroyed, 1);
+    assert_eq!(e.item(&target_id).status, "deleted");
+    assert_eq!(e.item(&sibling_id).status, "active");
+    assert_eq!(e.item(&other_id).status, "active");
+
+    // Concurrent `item.updated` change between single-label read and write transaction must skip
+    // destroying the modified item (TOCTOU guard).
+    let raced_id = e
+        .vault
+        .create_credential(
+            WS,
+            ME,
+            "plugin:example-im",
+            None,
+            vec![("__plugin_instance".into(), z("inst-raced"))],
+        )
+        .unwrap();
+    let orig_updated = e.item(&raced_id).updated;
+    let store_ref = e.env.store().clone();
+    let raced_clone = raced_id.clone();
+    let skipped = e
+        .vault
+        .destroy_system_credentials_by_field_before_write(
+            ME,
+            "__plugin_instance",
+            "inst-raced",
+            move || {
+                store_ref
+                    .write(|tx| VaultItems(tx).touch_item(&raced_clone, orig_updated + 1))
+                    .unwrap();
+            },
+        )
+        .unwrap();
+    assert_eq!(skipped, 0, "stale updated timestamp must abort item delete");
+    assert_eq!(e.item(&raced_id).status, "active");
+}
+
 /// Field values are decrypted in exactly three places: reveal/finish, injection (V4) and
-/// `with_credential`.
+/// `credential.rs` (`with_credential`, `with_credential_unlogged`, and single-label
+/// `system_credential_field_matches`). `open_credential` stays private to `credential.rs`.
 #[test]
 fn decryption_call_sites() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut sites = Vec::new();
+    let mut open_cred_files = Vec::new();
     let mut stack = vec![root.clone()];
     while let Some(d) = stack.pop() {
         for f in std::fs::read_dir(&d).unwrap().flatten() {
@@ -1009,14 +1283,19 @@ fn decryption_call_sites() {
                     .split("#[cfg(test)]\nmod tests")
                     .next()
                     .unwrap_or_default();
+                let rel = p.strip_prefix(&root).unwrap().display().to_string();
                 let n = s.matches("open_field(").count();
                 if n > 0 {
-                    sites.push((p.strip_prefix(&root).unwrap().display().to_string(), n));
+                    sites.push((rel.clone(), n));
+                }
+                if s.contains("open_credential(") {
+                    open_cred_files.push(rel);
                 }
             }
         }
     }
     sites.sort();
+    open_cred_files.sort();
     assert_eq!(
         sites,
         vec![
@@ -1025,6 +1304,11 @@ fn decryption_call_sites() {
             ("vault/items/credential.rs".to_string(), 1),
             ("vault/items/reveal.rs".to_string(), 1),
         ],
-        "open_field may only be called from reveal/finish, injection and with_credential"
+        "open_field may only be called from reveal/finish, injection and credential.rs"
+    );
+    assert_eq!(
+        open_cred_files,
+        vec!["vault/items/credential.rs".to_string()],
+        "open_credential must remain strictly private to credential.rs"
     );
 }

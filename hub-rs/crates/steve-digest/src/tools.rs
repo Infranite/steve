@@ -4,9 +4,13 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use steve_modules::contacts::mcp::McpCx;
 use steve_modules::{ApiError, ApiResult, Caller, Modules};
-use steve_store::digest::NewChange;
-use steve_store::digest::NewSummary;
+use steve_store::auto_outputs::{self, AutoOutputError};
+use steve_store::base::ObjRef;
+use steve_store::digest::{NewChange, NewSummary};
 use steve_store::{StoreError, W};
+use steve_types::{
+    AskKind, AudienceKind, AutoOutputSeverity, DigestInputConv, InferredTodoKind, ProducerKind,
+};
 
 use crate::{ConvRef, bot, conv, matter, memindex, profile, queue, todo};
 
@@ -64,10 +68,16 @@ pub fn tools() -> Vec<Value> {
                     "matter": {"type": "string"}, "new_matter": {"type": "string", "minLength": 1, "maxLength": 200}}, "required": ["first", "last", "summary", "tags"]}},
                 "todos": {"type": "array", "maxItems": 30, "items": {"type": "object", "additionalProperties": false, "properties": {
                     "text": {"type": "string", "minLength": 1, "maxLength": 500}, "positions": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1}},
+                    "kind": {"type": "string", "enum": ["self_commitment", "request_to_owner", "approval_waiting"]},
                     "matter": {"type": "string"}, "matter_at": {"type": "integer", "minimum": 1}, "due": {"type": "integer"}, "due_quote": {"type": "string"}}, "required": ["text", "positions"]}},
+                "exposures": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": false, "properties": {
+                    "headline": {"type": "string", "minLength": 1, "maxLength": 300}, "positions": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1}}}, "required": ["headline", "positions"]}},
                 "memories": {"type": "array", "maxItems": 10, "items": {"type": "object", "additionalProperties": false, "properties": {
                     "id": {"type": "string"}, "text": {"type": "string", "minLength": 1, "maxLength": 2000}, "kind": {"type": "string", "enum": ["fact", "decision", "preference", "rule", "event"]},
-                    "first": {"type": "integer", "minimum": 1}, "last": {"type": "integer", "minimum": 1}, "matter": {"type": "string"}, "matter_at": {"type": "integer", "minimum": 1}, "supersedes": {"type": "string"}}, "required": ["first", "last"]}}
+                    "first": {"type": "integer", "minimum": 1}, "last": {"type": "integer", "minimum": 1}, "matter": {"type": "string"}, "matter_at": {"type": "integer", "minimum": 1}, "supersedes": {"type": "string"},
+                    "about": {"type": "object", "additionalProperties": false, "properties": {
+                        "type": {"type": "string", "enum": ["party", "project"]},
+                        "id": {"type": "string", "minLength": 1}}, "required": ["type", "id"]}}, "required": ["first", "last"]}}
             })),
             &["packet", "batch", "chunk", "segments"],
         ),
@@ -124,6 +134,26 @@ fn storage(e: StoreError) -> ApiError {
         StoreError::Hook(s) => bad(&s),
         e => e.into(),
     }
+}
+fn auto_out_err(e: AutoOutputError) -> ApiError {
+    match e {
+        AutoOutputError::Store(s) => storage(s),
+        other => bad(&other.to_string()),
+    }
+}
+fn digest_context(
+    w: &mut W<'_>,
+    ws: &str,
+    run: &str,
+    conv: &ConvRef,
+) -> ApiResult<(Option<(String, String)>, Option<String>, String)> {
+    let batch = w
+        .digest_batches()
+        .batch_by_child(ws, run)?
+        .map(|b| (b.flow_id, b.parent_item_id));
+    let conv_name = crate::matter::name_of(w, ws, &conv.kind, &conv.id)?;
+    let conv_href = conv.href();
+    Ok((batch, conv_name, conv_href))
 }
 fn refused(e: matter::Refused) -> ApiError {
     bad(&format!("{e:?}"))
@@ -257,9 +287,37 @@ fn batch(m: &Modules, cx: &McpCx, args: &Value, now: i64) -> ApiResult<Value> {
         })?;
         w.digest_packets().set_batch_owner(&cx.ws, &id, run, now)?;
         let mut out = Vec::new();
+        let mut by_conv: std::collections::BTreeMap<String, DigestInputConv> =
+            std::collections::BTreeMap::new();
         for pid in ids {
             let p = owned(w, cx, &Lease { packet: pid, batch: id.clone() }, now)?;
+            if let Some(conv) = ConvRef::parse(&p.conv) {
+                let name = crate::matter::name_of(w, &cx.ws, &conv.kind, &conv.id)?
+                    .unwrap_or_else(|| conv.key());
+                by_conv
+                    .entry(p.conv.clone())
+                    .and_modify(|e| e.packets += 1)
+                    .or_insert(DigestInputConv {
+                        conv: p.conv.clone(),
+                        name,
+                        href: conv.href(),
+                        packets: 1,
+                    });
+            }
             out.push(json!({"packet": p.id, "batch": id, "conv": p.conv, "tokens": p.tokens, "lease_until": p.lease_until}));
+        }
+        let inputs: Vec<DigestInputConv> = by_conv.into_values().collect();
+        let leased_count = out.len() as i64;
+        if leased_count > 0 {
+            metrics::counter!(
+                "steve_digest_batch_packets_total",
+                "kind" => "leased",
+            )
+            .increment(leased_count as u64);
+            metrics::histogram!("steve_digest_batch_packets_per_run").record(leased_count as f64);
+            w.digest_batches()
+                .record_leased(&cx.ws, run, leased_count, &inputs, now)?;
+            crate::rollup::refresh_for_child(w, &cx.ws, run, "batch_lease", now)?;
         }
         Ok(json!({"packets": out, "due": true}))
     })
@@ -400,10 +458,24 @@ struct Segment {
 struct Todo {
     text: String,
     positions: Vec<i64>,
+    #[serde(default)]
+    kind: Option<InferredTodoKind>,
     matter: Option<String>,
     matter_at: Option<i64>,
     due: Option<i64>,
     due_quote: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Exposure {
+    headline: String,
+    positions: Vec<i64>,
+}
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum DigestSubjectInput {
+    Party { id: String },
+    Project { id: String },
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -416,6 +488,7 @@ struct Memory {
     matter: Option<String>,
     matter_at: Option<i64>,
     supersedes: Option<String>,
+    about: Option<DigestSubjectInput>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -426,6 +499,8 @@ struct Chunk {
     segments: Vec<Segment>,
     #[serde(default)]
     todos: Vec<Todo>,
+    #[serde(default)]
+    exposures: Vec<Exposure>,
     #[serde(default)]
     memories: Vec<Memory>,
 }
@@ -487,7 +562,9 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
         ws: cx.ws.clone(),
         me: user.into(),
     })?;
-    m.store.write(|w| {
+    let mut pending_subject_metrics: Vec<(&'static str, &'static str)> = Vec::new();
+    let out = m.store.write(|w| {
+        pending_subject_metrics.clear();
         let p = owned(
             w,
             cx,
@@ -506,7 +583,11 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
         if ch.state == "done" {
             return Ok(json!({"already_done": true, "chunk": a.chunk}));
         }
-        if a.segments.len() > 100 || a.todos.len() > 30 || a.memories.len() > 10 {
+        if a.segments.len() > 100
+            || a.todos.len() > 30
+            || a.exposures.len() > 20
+            || a.memories.len() > 10
+        {
             return Err(bad("chunk write too large"));
         }
         let summary_only = p.facts["conv"]["depth"] == "summary";
@@ -539,8 +620,16 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                 "segments must cover every positive position in the chunk",
             ));
         }
-        let mut out = json!({"segments": [], "todos": [], "memories": []});
+        let mut out = json!({"segments": [], "todos": [], "exposures": [], "memories": []});
         let mut targets = Vec::new();
+        let conversation = cv(&p)?;
+        let (batch_ctx, conv_name, conv_href) = digest_context(w, &cx.ws, run, &conversation)?;
+        let producer_id = batch_ctx
+            .as_ref()
+            .map(|(flow, _)| flow.as_str())
+            .unwrap_or(&cx.bot_id);
+        let parent_item_id = batch_ctx.as_ref().map(|(_, p)| p.as_str());
+        let child_item_id = batch_ctx.as_ref().map(|_| run);
         for s in a.segments {
             check_range(s.first, s.last)?;
             if s.tags.iter().any(|t| !TAGS.contains(&t.as_str()))
@@ -602,6 +691,9 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                     _ => None,
                 })
             };
+            let summary_snippet = s.summary.clone();
+            let seg_num_first = s.first;
+            let seg_num_last = s.last;
             let id = matter::segment(
                 w,
                 &cx.ws,
@@ -621,7 +713,32 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
             // The storage contract records segment undo; attach it to this actual Bot run.
             w.digest_changes()
                 .set_segment_run(&cx.ws, &id, run, opened)?;
-            targets.push((s.first, s.last, target.clone()));
+            auto_outputs::insert(
+                w,
+                &auto_outputs::NewAutoOutput {
+                    ws: &cx.ws,
+                    producer_kind: ProducerKind::Digest,
+                    producer_id,
+                    audience_kind: AudienceKind::Record,
+                    audience_ref: None,
+                    ask_kind: AskKind::None,
+                    due: None,
+                    severity: AutoOutputSeverity::Normal,
+                    headline: &summary_snippet,
+                    source_conv: Some(&p.conv),
+                    source_message_id: None,
+                    source_label: conv_name.as_deref(),
+                    source_href: Some(&conv_href),
+                    target_kind: Some("segment"),
+                    target_id: Some(&id),
+                    parent_item_id,
+                    child_item_id,
+                    dedupe_key: Some(&format!("seg:{}:{}:{}", p.id, a.chunk, id)),
+                    now,
+                },
+            )
+            .map_err(auto_out_err)?;
+            targets.push((seg_num_first, seg_num_last, target.clone()));
             out["segments"]
                 .as_array_mut()
                 .unwrap()
@@ -642,7 +759,6 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
             }
             Ok(ids.into_iter().next())
         };
-        let conversation = cv(&p)?;
         for t in a.todos {
             if t.positions.is_empty() || t.positions.len() > 100 {
                 return Err(bad("todo needs source positions"));
@@ -664,7 +780,146 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                     ))
                 })
                 .collect::<ApiResult<Vec<_>>>()?;
+            let inferred_kind = t.kind.unwrap_or_else(|| {
+                if !ms.is_empty() && ms.iter().all(|v| v["mine"].as_bool() == Some(true)) {
+                    InferredTodoKind::SelfCommitment
+                } else {
+                    InferredTodoKind::RequestToOwner
+                }
+            });
+            let first_msg_id = ms.first().and_then(|v| v["id"].as_str());
             let target = target_at(t.matter, t.matter_at)?;
+            let sender_meta = ms
+                .iter()
+                .find(|v| v["mine"].as_bool() != Some(true))
+                .or_else(|| ms.first());
+            let requester_name = sender_meta
+                .and_then(|v| {
+                    v["sender"]["name"]
+                        .as_str()
+                        .or_else(|| v["from"].as_str())
+                        .or_else(|| v["sender"].as_str())
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let sender_id = sender_meta
+                .and_then(|v| {
+                    v["sender"]["account"]
+                        .as_str()
+                        .or_else(|| v["sender"]["party"].as_str())
+                })
+                .map(str::to_owned);
+            let source_ref =
+                crate::attention::conv_source_ref(w, &cx.ws, &conversation, sender_id)?;
+            let party_ids = parties(&ms);
+
+            if inferred_kind == InferredTodoKind::RequestToOwner {
+                let text_trimmed = t.text.trim();
+                if text_trimmed.is_empty() || text_trimmed.chars().count() > todo::TEXT_MAX {
+                    return Err(bad("invalid todo text"));
+                }
+                if t.due.is_some() {
+                    let quote = t
+                        .due_quote
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| bad("todo deadline needs its source words"))?;
+                    let mut found = false;
+                    for (cv_ref, msg_id) in &refs {
+                        found |=
+                            crate::conv::by_ids(w, &cx.ws, cv_ref, std::slice::from_ref(msg_id))?
+                                .iter()
+                                .any(|m| m.text.contains(quote));
+                    }
+                    if !found {
+                        return Err(bad("todo deadline quote not in source messages"));
+                    }
+                }
+                let resolved_matter = match target.as_deref() {
+                    Some(m_ref) => Some(
+                        crate::matter::resolve(w, &cx.ws, m_ref)?
+                            .ok_or_else(|| bad("unknown todo matter"))?
+                            .0,
+                    ),
+                    None => None,
+                };
+                for (cv_ref, msg_id) in &refs {
+                    if !crate::conv::owner_sees(w, &cx.ws, cv_ref)?
+                        || crate::conv::by_ids(w, &cx.ws, cv_ref, std::slice::from_ref(msg_id))?
+                            .len()
+                            != 1
+                    {
+                        return Err(bad("unknown todo message"));
+                    }
+                }
+                let dedupe_key = format!(
+                    "conv:{}:msg:{}:ask:{}",
+                    p.conv,
+                    first_msg_id.unwrap_or(p.id.as_str()),
+                    normalized_ask_hash(text_trimmed),
+                );
+                let candidate = steve_types::AttentionCandidate {
+                    source: source_ref,
+                    dedupe_key,
+                    candidate_type: crate::attention::DIGEST_ASKED_ME_TYPE.to_owned(),
+                    kind: steve_types::CandidateKind::OwnerTodo,
+                    title: text_trimmed.to_owned(),
+                    owner_user_id: user.to_owned(),
+                    requester: requester_name,
+                    due: t.due.map(steve_types::TodoDue::At),
+                    upstream: steve_types::UpstreamState::Open,
+                    link: Some(conv_href.clone()),
+                    link_label: conv_name.clone(),
+                    closed_label: None,
+                    inferred_kind: Some(inferred_kind),
+                };
+                if let steve_types::AttentionSubmitOutcome::Created { todo_id } =
+                    steve_modules::attention::submit_owner_todo_in_tx(
+                        w,
+                        &m.registry,
+                        &cx.ws,
+                        &candidate,
+                        now,
+                    )?
+                {
+                    if (resolved_matter.is_some() || t.due_quote.is_some())
+                        && let Some(existing) =
+                            steve_store::digest::Todos(w).get(&cx.ws, &todo_id)?
+                    {
+                        let mut next_fields = existing.fields;
+                        next_fields.matter = resolved_matter;
+                        next_fields.due_quote = t.due_quote.clone();
+                        steve_store::digest::Todos(w).change_fields(
+                            &cx.ws,
+                            &todo_id,
+                            &next_fields,
+                            now,
+                        )?;
+                    }
+                    let mut todos_repo = steve_store::digest::Todos(w);
+                    for (cv_ref, msg_id) in &refs {
+                        todos_repo.add_source(&todo_id, &cv_ref.key(), msg_id)?;
+                    }
+                    for pid in &party_ids {
+                        todos_repo.add_party(&todo_id, pid)?;
+                    }
+                    w.digest_changes().record(NewChange {
+                        ws: &cx.ws,
+                        run,
+                        writer: &cx.bot_id,
+                        op: "todo",
+                        target: &todo_id,
+                        packet: Some(&p.id),
+                        before: &json!({}),
+                        after: &json!({"todo": todo_id, "updated": now}),
+                        now,
+                    })?;
+                    out["todos"].as_array_mut().unwrap().push(json!(todo_id));
+                }
+                continue;
+            }
+
             let id = todo::create(
                 w,
                 &todo::NewTodo {
@@ -674,12 +929,19 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                     matter: target.as_deref(),
                     due: t.due,
                     due_quote: t.due_quote.as_deref(),
-                    source: "steve",
+                    sync: steve_store::digest::TodoSyncMeta {
+                        candidate_type: Some(inferred_kind.as_str()),
+                        link: Some(&conv_href),
+                        link_label: conv_name.as_deref(),
+                        requester: requester_name.as_deref(),
+                        ..Default::default()
+                    },
                     writer: &cx.bot_id,
                     packet: Some(&p.id),
                     refs,
-                    parties: parties(&ms),
-                    ..Default::default()
+                    parties: party_ids,
+                    inferred_kind: Some(inferred_kind),
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::inferred(source_ref))
                 },
                 now,
             )
@@ -695,15 +957,130 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                 after: &json!({"todo": id, "updated": now}),
                 now,
             })?;
+            let ask_kind = match inferred_kind {
+                InferredTodoKind::ApprovalWaiting => AskKind::Decide,
+                InferredTodoKind::SelfCommitment | InferredTodoKind::RequestToOwner => AskKind::Do,
+            };
+            auto_outputs::insert(
+                w,
+                &auto_outputs::NewAutoOutput {
+                    ws: &cx.ws,
+                    producer_kind: ProducerKind::Digest,
+                    producer_id,
+                    audience_kind: AudienceKind::Owner,
+                    audience_ref: Some(user),
+                    ask_kind,
+                    due: t.due,
+                    severity: AutoOutputSeverity::Normal,
+                    headline: &t.text,
+                    source_conv: Some(&p.conv),
+                    source_message_id: first_msg_id,
+                    source_label: conv_name.as_deref(),
+                    source_href: Some(&conv_href),
+                    target_kind: Some("todo"),
+                    target_id: Some(&id),
+                    parent_item_id,
+                    child_item_id,
+                    dedupe_key: Some(&format!("todo:{id}")),
+                    now,
+                },
+            )
+            .map_err(auto_out_err)?;
             out["todos"].as_array_mut().unwrap().push(json!(id));
         }
+        for ex in a.exposures {
+            let headline = ex.headline.trim();
+            if headline.is_empty() || headline.chars().count() > 300 || ex.positions.is_empty() {
+                return Err(bad("invalid exposure entry"));
+            }
+            let mut ms = Vec::new();
+            for n in &ex.positions {
+                check_range(*n, *n)?;
+                ms.extend(messages(&p, *n, *n)?);
+            }
+            let first_msg_id = ms.first().and_then(|v| v["id"].as_str());
+            let dedupe = first_msg_id.map(|mid| format!("exp:{}:{}:{mid}", cx.ws, p.conv));
+            let ao_id = auto_outputs::insert(
+                w,
+                &auto_outputs::NewAutoOutput {
+                    ws: &cx.ws,
+                    producer_kind: ProducerKind::Digest,
+                    producer_id,
+                    audience_kind: AudienceKind::Owner,
+                    audience_ref: Some(user),
+                    ask_kind: AskKind::Decide,
+                    due: None,
+                    severity: AutoOutputSeverity::SecurityExposure,
+                    headline,
+                    source_conv: Some(&p.conv),
+                    source_message_id: first_msg_id,
+                    source_label: conv_name.as_deref(),
+                    source_href: Some(&conv_href),
+                    target_kind: Some("exposure"),
+                    target_id: first_msg_id,
+                    parent_item_id,
+                    child_item_id,
+                    dedupe_key: dedupe.as_deref(),
+                    now,
+                },
+            )
+            .map_err(auto_out_err)?;
+            out["exposures"].as_array_mut().unwrap().push(json!(ao_id));
+        }
+        let mut base_subject_candidates: std::collections::HashMap<
+            (String, String),
+            (u8, &'static str),
+        > = std::collections::HashMap::new();
+        if let Some(arr) = p.facts.get("subjects").and_then(Value::as_array) {
+            for raw in arr {
+                let Ok(cand) =
+                    serde_json::from_value::<crate::facts::CandidateSubject>(raw.clone())
+                else {
+                    continue;
+                };
+                let Some((rank, via)) = crate::facts::parse_subject_via(&cand.via) else {
+                    continue;
+                };
+                let norm_id = if cand.kind == "party" {
+                    steve_store::Contacts::new(w).canonical_party_id(&cx.ws, &cand.id)?
+                } else if cand.kind == "project" {
+                    cand.id
+                } else {
+                    continue;
+                };
+                let key = (cand.kind, norm_id);
+                match base_subject_candidates.get(&key) {
+                    Some((prev_rank, _)) if *prev_rank <= rank => {}
+                    _ => {
+                        base_subject_candidates.insert(key, (rank, via));
+                    }
+                }
+            }
+        }
+        let owner_me_party = if !user.is_empty() {
+            match steve_store::Contacts::new(w).user_party(&cx.ws, user)? {
+                Some(pid) => Some(steve_store::Contacts::new(w).canonical_party_id(&cx.ws, &pid)?),
+                None => None,
+            }
+        } else {
+            None
+        };
         for mm in a.memories {
             check_range(mm.first, mm.last)?;
             let r = range(&p, mm.first, mm.last)?;
             let range_msgs = messages(&p, mm.first, mm.last)?;
             let people = parties(&range_msgs);
+            let target = target_at(mm.matter, mm.matter_at)?;
             let (id, should_link) = match mm.id {
                 Some(id) => {
+                    if mm.about.is_some() {
+                        metrics::counter!(
+                            "steve_digest_memory_subject_rejected_total",
+                            "reason" => "existing_memory"
+                        )
+                        .increment(1);
+                        return Err(bad("existing memory index cannot rewrite subject"));
+                    }
                     if mm.supersedes.is_some() || mm.text.is_some() || mm.kind.is_some() {
                         return Err(bad("existing memory index cannot rewrite memory"));
                     }
@@ -718,7 +1095,8 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                 }
                 None => {
                     use steve_knowledge::ingest::{
-                        IngestOutcome, fallback_policy_for_store, ingest_digest_memory_in,
+                        DigestSubject, IngestOutcome, fallback_policy_for_store,
+                        ingest_digest_memory_in,
                     };
                     use steve_store::knowledge::{MemoryKind, OriginClass, SourceTrustTier};
                     let text = mm
@@ -744,6 +1122,78 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                             .filter(|status| status == "confirmed")
                             .ok_or_else(|| bad("superseded memory not visible or confirmed"))?;
                     }
+                    let (explicit_ref, metric_subject_type, metric_via): (
+                        Option<ObjRef>,
+                        &'static str,
+                        &'static str,
+                    ) = match mm.about {
+                        Some(input) => {
+                            let (kind, raw_id) = match input {
+                                DigestSubjectInput::Party { id } => ("party", id),
+                                DigestSubjectInput::Project { id } => ("project", id),
+                            };
+                            if raw_id.trim().is_empty() || raw_id != raw_id.trim() {
+                                metrics::counter!(
+                                    "steve_digest_memory_subject_rejected_total",
+                                    "reason" => "empty_id"
+                                )
+                                .increment(1);
+                                return Err(bad("memory subject id must not be empty"));
+                            }
+                            let norm_id = if kind == "party" {
+                                steve_store::Contacts::new(w).canonical_party_id(&cx.ws, &raw_id)?
+                            } else {
+                                raw_id
+                            };
+                            let key = (kind.to_string(), norm_id.clone());
+                            let mut matched = base_subject_candidates.get(&key).copied();
+                            if kind == "project"
+                                && let Some(ref mid) = target
+                            {
+                                for (pid, rank, via) in
+                                    crate::facts::collect_matter_projects(w, &cx.ws, mid)?
+                                {
+                                    if pid == norm_id && matched.is_none_or(|(prev, _)| rank < prev)
+                                    {
+                                        matched = Some((rank, via));
+                                    }
+                                }
+                            }
+                            let Some((_, via)) = matched else {
+                                metrics::counter!(
+                                    "steve_digest_memory_subject_rejected_total",
+                                    "reason" => "not_in_candidates"
+                                )
+                                .increment(1);
+                                return Err(bad("memory subject not in packet candidates"));
+                            };
+                            let subject_label = if kind == "party"
+                                && owner_me_party.as_deref() == Some(norm_id.as_str())
+                            {
+                                "me"
+                            } else {
+                                kind
+                            };
+                            (Some(ObjRef::new(kind, &norm_id)), subject_label, via)
+                        }
+                        None => {
+                            let mut has_other_party = false;
+                            for pid in &people {
+                                let cid = steve_store::Contacts::new(w)
+                                    .canonical_party_id(&cx.ws, pid)?;
+                                if owner_me_party.as_deref() != Some(cid.as_str()) {
+                                    has_other_party = true;
+                                    break;
+                                }
+                            }
+                            let subject_label = if has_other_party { "party" } else { "me" };
+                            (None, subject_label, crate::facts::SUBJECT_VIA_INFERRED)
+                        }
+                    };
+                    let subject = match explicit_ref.as_ref() {
+                        Some(obj_ref) => DigestSubject::Explicit(obj_ref),
+                        None => DigestSubject::InferFromParties(&people),
+                    };
                     // Determine trust provenance strictly from message authorship:
                     // ONLY spans where EVERY cited message is owner-authored (`all_mine`) qualify
                     // for `(Tier1Owner, OwnerExplicit)` fast-path writes. Any mixed or purely
@@ -759,7 +1209,7 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                     };
                     let policy = fallback_policy_for_store(&m.store);
                     let evidence = format!("{} {}–{}", p.conv, r.first_id, r.last_id);
-                    let outcome = ingest_digest_memory_in(
+                    let outcome = match ingest_digest_memory_in(
                         w,
                         &policy,
                         &cx.ws,
@@ -770,11 +1220,32 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                         mem_kind,
                         &text,
                         &evidence,
-                        &people,
+                        subject,
                         source_tier,
                         origin_class,
                         now,
-                    )?;
+                    ) {
+                        Ok(outcome) => {
+                            pending_subject_metrics.push((metric_subject_type, metric_via));
+                            outcome
+                        }
+                        Err(err) => {
+                            if explicit_ref.is_some()
+                                && matches!(
+                                    err,
+                                    ApiError::Invalid(ref fields)
+                                        if !fields.iter().any(|f| f.contains("rel_path"))
+                                )
+                            {
+                                metrics::counter!(
+                                    "steve_digest_memory_subject_rejected_total",
+                                    "reason" => "invalid_target"
+                                )
+                                .increment(1);
+                            }
+                            return Err(err);
+                        }
+                    };
                     let (id, status, should_link) = match &outcome {
                         IngestOutcome::Written { entry, .. } => (entry.id.clone(), "written", true),
                         IngestOutcome::Buffered { observation } => {
@@ -803,6 +1274,31 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
                             after: &json!({"mem": id, "status": status}),
                             now,
                         })?;
+                        auto_outputs::insert(
+                            w,
+                            &auto_outputs::NewAutoOutput {
+                                ws: &cx.ws,
+                                producer_kind: ProducerKind::Digest,
+                                producer_id,
+                                audience_kind: AudienceKind::Record,
+                                audience_ref: None,
+                                ask_kind: AskKind::Know,
+                                due: None,
+                                severity: AutoOutputSeverity::Normal,
+                                headline: &text,
+                                source_conv: Some(&p.conv),
+                                source_message_id: None,
+                                source_label: conv_name.as_deref(),
+                                source_href: Some(&conv_href),
+                                target_kind: Some("memory"),
+                                target_id: Some(&id),
+                                parent_item_id,
+                                child_item_id,
+                                dedupe_key: Some(&format!("mem:{}:{id}", p.id)),
+                                now,
+                            },
+                        )
+                        .map_err(auto_out_err)?;
                     }
                     out["memories"]
                         .as_array_mut()
@@ -814,7 +1310,6 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
             if id.is_empty() {
                 continue;
             }
-            let target = target_at(mm.matter, mm.matter_at)?;
             if should_link {
                 let added = memindex::link(
                     w,
@@ -845,9 +1340,21 @@ fn commit_chunk(m: &Modules, cx: &McpCx, user: &str, args: &Value, now: i64) -> 
         let mut packets = w.digest_packets();
         let b = packets.batching(&cx.ws)?;
         packets.renew(&p, &b, now)?;
+        if let Some(pid) = parent_item_id {
+            crate::rollup::refresh_parent_progress(w, &cx.ws, pid, "chunk", now)?;
+        }
         out["done"] = json!(true);
         Ok(out)
-    })
+    })?;
+    for (subject_type, via) in pending_subject_metrics {
+        metrics::counter!(
+            "steve_digest_memory_subject_total",
+            "subject_type" => subject_type,
+            "via" => via
+        )
+        .increment(1);
+    }
+    Ok(out)
 }
 
 fn finish(m: &Modules, cx: &McpCx, args: &Value, now: i64) -> ApiResult<Value> {
@@ -894,9 +1401,10 @@ fn finish(m: &Modules, cx: &McpCx, args: &Value, now: i64) -> ApiResult<Value> {
                 now,
             },
         )?;
+        let run = bot::run(cx).map_err(storage)?;
         w.digest_changes().record(NewChange {
             ws: &cx.ws,
-            run: bot::run(cx).map_err(storage)?,
+            run,
             writer: &cx.bot_id,
             op: "summary",
             target: &p.conv,
@@ -905,6 +1413,47 @@ fn finish(m: &Modules, cx: &McpCx, args: &Value, now: i64) -> ApiResult<Value> {
             after: &json!({"conv": p.conv, "version": version}),
             now,
         })?;
+        let (batch_ctx, conv_name, conv_href) = digest_context(w, &cx.ws, run, &conversation)?;
+        let producer_id = batch_ctx
+            .as_ref()
+            .map(|(flow, _)| flow.as_str())
+            .unwrap_or(&cx.bot_id);
+        let parent_item_id = batch_ctx.as_ref().map(|(_, p)| p.as_str());
+        let child_item_id = batch_ctx.as_ref().map(|_| run);
+        auto_outputs::insert(
+            w,
+            &auto_outputs::NewAutoOutput {
+                ws: &cx.ws,
+                producer_kind: ProducerKind::Digest,
+                producer_id,
+                audience_kind: AudienceKind::Record,
+                audience_ref: None,
+                ask_kind: AskKind::None,
+                due: None,
+                severity: AutoOutputSeverity::Normal,
+                headline: &a.summary,
+                source_conv: Some(&p.conv),
+                source_message_id: None,
+                source_label: conv_name.as_deref(),
+                source_href: Some(&conv_href),
+                target_kind: Some("summary"),
+                target_id: Some(&p.conv),
+                parent_item_id,
+                child_item_id,
+                dedupe_key: Some(&format!("sum:{}:v{version}", p.conv)),
+                now,
+            },
+        )
+        .map_err(auto_out_err)?;
+        metrics::counter!(
+            "steve_digest_batch_packets_total",
+            "kind" => "done",
+        )
+        .increment(1);
+        w.digest_batches().record_packet_done(&cx.ws, run, now)?;
+        if let Some(pid) = parent_item_id {
+            crate::rollup::refresh_parent_progress(w, &cx.ws, pid, "packet_finish", now)?;
+        }
         if let Some(kind) = a.kind {
             let stored = w.digest_profiles().get(&cx.ws, &p.conv)?;
             if stored.as_ref().is_none_or(|s| s.kind.is_none()) {
@@ -928,14 +1477,88 @@ fn control(m: &Modules, cx: &McpCx, args: &Value, now: i64) -> ApiResult<Value> 
     }
     let a: Args = parse(args)?;
     m.store.write(|w| {
-        let p = owned(w, cx, &Lease { packet: a.packet, batch: a.batch }, now)?;
+        let p = owned(
+            w,
+            cx,
+            &Lease {
+                packet: a.packet,
+                batch: a.batch,
+            },
+            now,
+        )?;
         let b = w.digest_packets().batching(&cx.ws)?;
         match a.action.as_str() {
-            "renew" => { w.digest_packets().renew(&p, &b, now)?; Ok(json!({"renewed": true, "lease_until": now + b.lease_ms()})) }
-            "retry" => Ok(json!({"state": w.digest_packets().packet_done(&p, false, a.error.as_deref(), &b, now)?})),
-            "yield" => { w.digest_packets().yield_lease(&p, now)?;
-                Ok(json!({"state": "queued", "yielded": true})) }
+            "renew" => {
+                w.digest_packets().renew(&p, &b, now)?;
+                Ok(json!({"renewed": true, "lease_until": now + b.lease_ms()}))
+            }
+            "retry" => {
+                let state =
+                    w.digest_packets()
+                        .packet_done(&p, false, a.error.as_deref(), &b, now)?;
+                if state == "failed" {
+                    let run = bot::run(cx).map_err(storage)?;
+                    metrics::counter!(
+                        "steve_digest_batch_packets_total",
+                        "kind" => "failed",
+                    )
+                    .increment(1);
+                    w.digest_batches().record_packet_failed(&cx.ws, run, now)?;
+                    crate::rollup::refresh_for_child(w, &cx.ws, run, "packet_failed", now)?;
+                }
+                Ok(json!({"state": state}))
+            }
+            "yield" => {
+                w.digest_packets().yield_lease(&p, now)?;
+                Ok(json!({"state": "queued", "yielded": true}))
+            }
             _ => Err(bad("unknown lease action")),
         }
     })
+}
+
+/// Deterministic FNV-1a 64-bit digest over Unicode-lowercased, whitespace-collapsed ask text so
+/// multiple distinct `asked_me` requests from the same source message never collapse onto one
+/// `dedupe_key`, while retries of the same ask stay deduplicated.
+fn normalized_ask_hash(text: &str) -> String {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut prev_space = true;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                hash ^= u64::from(b' ');
+                hash = hash.wrapping_mul(FNV_PRIME);
+                prev_space = true;
+            }
+        } else {
+            prev_space = false;
+            for lc in ch.to_lowercase() {
+                let mut buf = [0_u8; 4];
+                for b in lc.encode_utf8(&mut buf).as_bytes() {
+                    hash ^= u64::from(*b);
+                    hash = hash.wrapping_mul(FNV_PRIME);
+                }
+            }
+        }
+    }
+    format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod ask_dedupe_tests {
+    use super::normalized_ask_hash;
+
+    #[test]
+    fn normalized_ask_hash_separates_distinct_asks_and_stabilizes_retries() {
+        assert_eq!(
+            normalized_ask_hash("  Send   the Q4   report  "),
+            normalized_ask_hash("send the q4 report")
+        );
+        assert_ne!(
+            normalized_ask_hash("Send the Q4 report"),
+            normalized_ask_hash("Approve the staging deploy")
+        );
+    }
 }

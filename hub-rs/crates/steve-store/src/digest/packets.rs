@@ -192,6 +192,10 @@ impl W<'_> {
     }
 }
 
+pub fn packets_on<C: Read>(c: &mut C) -> Packets<'_, C> {
+    Packets(c)
+}
+
 fn packets(ws: &str) -> SelectStatement {
     Query::select()
         .from("digest_packets")
@@ -382,6 +386,27 @@ impl<C: Read> Packets<'_, C> {
         }
         out["waiting_tokens"] = json!(waiting_tokens);
         Ok(out)
+    }
+
+    /// Deterministic `(queued, leased, failed)` counts for workspace `ws`.
+    pub fn backlog_counts(&mut self, ws: &str) -> Result<(i64, i64, i64)> {
+        let rows = self.0.all(
+            packets(ws)
+                .column("state")
+                .expr(Func::count(Expr::col(Asterisk)))
+                .group_by_col("state"),
+            |r| Ok((r.get::<String>(0)?, r.get::<i64>(1)?)),
+        )?;
+        let (mut queued, mut leased, mut failed) = (0_i64, 0_i64, 0_i64);
+        for (state, count) in rows {
+            match state.as_str() {
+                "queued" => queued = count,
+                "leased" => leased = count,
+                "failed" => failed = count,
+                _ => {}
+            }
+        }
+        Ok((queued, leased, failed))
     }
 }
 

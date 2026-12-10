@@ -12,6 +12,7 @@ import { OutContext } from "./out-context"
 import { targetConversationMessage } from "./conversation-link"
 import { ChannelConversationLinks } from "./open-in-app"
 import { SendAuthorization } from "./send-authorization"
+import { inactiveRecord } from "./send-recovery-model"
 
 export function SendRecovery({ i, w }: { i: Item; w: Wait }) {
   const t = useT(), fieldId = useId(), submitting = st.pendingActions.has("decision:" + w.decision)
@@ -61,7 +62,9 @@ export function SendRecovery({ i, w }: { i: Item; w: Wait }) {
 
   const body = record?.text ?? context?.text ?? w.draft
   const status = record?.out?.status ?? record?.status
-  const state = status === "failed" ? t("core:sendRecovery.failed") : status === "unknown" ? t("core:sendRecovery.unknown")
+  const state = status === "failed" ? t("core:sendRecovery.failed")
+    : status === "blocked" ? t("core:sendRecovery.blocked")
+    : status === "unknown" ? t("core:sendRecovery.unknown")
     : status === "pending" ? t("core:sendRecovery.pending") : status === "sent" ? t("core:sendRecovery.sent")
     : status === "draft" ? t("core:sendRecovery.draft") : status === "discarded" ? t("core:sendRecovery.discarded")
     : status === "recalled" ? t("core:sendRecovery.recalled") : t("core:sendRecovery.unread")
@@ -118,6 +121,3 @@ export function SendRecovery({ i, w }: { i: Item; w: Wait }) {
     </div> : <Button size="sm" variant="outline" className="self-start" disabled={locked || body == null} onClick={() => { setText(body ?? ""); setEditing(true) }} data-fail="rewrite">{t("core:sendRecovery.edit")}</Button>)}
   </div>
 }
-
-const inactiveRecord = (m: ConvRecord, decision: string) => !["failed", "unknown"].includes(m.out?.status ?? m.status)
-  || (m.out != null && m.out.decision !== decision)

@@ -35,7 +35,18 @@ fn new_item(s: &Store, ws: &str, title: &str) -> Item {
                 title: title.into(),
                 goal: format!("{title} goal"),
                 bot_id: "steve".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
@@ -47,6 +58,7 @@ fn new_session(s: &Store, item: Option<&str>, token: &str) -> Session {
         .create(&NewSession {
             workspace_id: WS.into(),
             item_id: item.map(Into::into),
+            cycle: 1,
             bot_id: Some("steve".into()),
             harness: "claude-code".into(),
             model: None,
@@ -71,8 +83,19 @@ fn delivery_tags_are_multi_select_and_do_not_change_the_item_type() {
                 title: "设计方案与数据报表".into(),
                 goal: "先设计，再交报告".into(),
                 bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
                 tags: vec![kind.id.clone()],
-                ..Default::default()
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
@@ -153,8 +176,19 @@ fn item_numbers_are_global_per_prefix() {
                 title: "c".into(),
                 goal: "g".into(),
                 bot_id: "steve".into(),
+                project_id: None,
                 kind: Some("chat".into()),
-                ..Default::default()
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
@@ -172,14 +206,20 @@ fn item_json_shape() {
         title: "派生".into(),
         goal: "g".into(),
         bot_id: "steve".into(),
-        source: Some(("派生".into(), "fork".into())),
+        project_id: None,
+        kind: None,
+        source: Some(("派生".into(), steve_types::ItemSourceKind::Fork)),
         parent: Some(Parent {
             item: Some(None),
             session: Some(Some("ses_1".into())),
             at: Some(Some(12)),
         }),
         phase: Some(steve_types::ItemPhase::Paused),
-        ..Default::default()
+        requested_by: Some("usr_dev".into()),
+        title_fallback: false,
+        origin: steve_types::ItemOrigin::Derived {
+            parent: "ses_1".into(),
+        },
     };
     let i = s.items().create(WS, &fork).unwrap().unwrap();
     let j = serde_json::to_value(&i).unwrap();
@@ -191,7 +231,8 @@ fn item_json_shape() {
             "priority": "medium", "archived": false, "created": i.created, "updated": i.updated, "project_id": null, "star": false,
             "due": null, "snooze": null, "source": ["派生", "fork"], "parent": {"item": null, "session": "ses_1", "at": 12},
             "phase": "paused", "cycle": 1, "delivery_revision": 0, "cas_revision": i.cas_revision, "outcome": null, "acceptance": null, "closing": null,
-            "closed_at": null, "closed_reason": null, "design_gate": false, "title_fallback": false
+            "closed_at": null, "closed_reason": null, "design_gate": false, "title_fallback": false,
+            "origin": "derived", "proposal_id": null, "origin_source_ref": null
         })
     );
     s.fixture_write(|c| {
@@ -206,17 +247,24 @@ fn item_json_shape() {
                 r#"{"item":null,"session":"ses_1","at":12}"#
             )
         );
-        // TS fallbacks: bad JSON → defaults
-        c.execute(
-            "UPDATE items SET plan = 'oops', source = '', snooze = 'x'",
-            [],
-        )?;
+        // TS fallbacks: bad JSON on plan/snooze still defaults, while corrupt source fails strictly.
+        c.execute("UPDATE items SET plan = 'oops', snooze = 'x'", [])?;
         Ok(())
     })
     .unwrap();
     let i = s.items().get("ST-1").unwrap().unwrap();
     assert!(i.plan.is_empty() && i.snooze.is_none());
-    assert_eq!(i.source, ("对话".to_string(), "chat".to_string()));
+    assert_eq!(
+        i.source,
+        ("派生".to_string(), steve_types::ItemSourceKind::Fork)
+    );
+    steve_store::testkit::hub::views::set_item_source_json(s, "ST-1", "").unwrap();
+    assert!(matches!(
+        s.items().get("ST-1"),
+        Err(StoreError::InvalidItemSource(
+            ItemSourceError::InvalidJson { .. }
+        ))
+    ));
 }
 
 #[test]
@@ -638,7 +686,7 @@ fn queued() {
     );
     s.queued().drop(&q[0].id).unwrap();
     s.queued().drop("q_missing").unwrap();
-    let ev = queue_session_changed(&ses.id, None);
+    let ev = queue_session_changed(&ses.id, Some(None));
     assert_eq!(t.events.take(), [ev.clone(), ev.clone(), ev.clone()]);
     assert_eq!(
         serde_json::to_string(&steve_types::BusEvent::Domain(
@@ -1031,13 +1079,14 @@ fn messages() {
     let ids: Vec<String> = (0..3)
         .map(|n| {
             std::thread::sleep(std::time::Duration::from_millis(2));
+            let steve_meta = json!({"origin": "msg_origin"});
             s.messages()
                 .add(
                     WS,
                     if n == 1 { "steve" } else { "me" },
                     &format!("m{n}"),
                     None,
-                    &Value::Null,
+                    if n == 1 { &steve_meta } else { &Value::Null },
                     "steve",
                 )
                 .unwrap()
@@ -1544,8 +1593,19 @@ fn has_task_no_matches_only_workspace_tasks() {
                 title: "chat thread".into(),
                 goal: "chat".into(),
                 bot_id: "steve".into(),
+                project_id: None,
                 kind: Some("chat".into()),
-                ..Default::default()
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
@@ -1561,4 +1621,191 @@ fn has_task_no_matches_only_workspace_tasks() {
         Ok::<_, StoreError>(())
     })
     .unwrap();
+}
+
+#[test]
+fn item_source_typing_strict_row_and_isolated_view_reads() {
+    let t = with_steve();
+    let s = &t.store;
+    let tags = common::task_tags(s, WS);
+
+    let proposal = s
+        .items()
+        .create(
+            WS,
+            &NewItem {
+                tags: tags.clone(),
+                title: "chat proposal".into(),
+                goal: "propose".into(),
+                bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: Some((
+                    "对话里别人的提议".into(),
+                    steve_types::ItemSourceKind::ChatProposal,
+                )),
+                parent: None,
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(proposal.source.1, steve_types::ItemSourceKind::ChatProposal);
+
+    let retired = s.items().create(
+        WS,
+        &NewItem {
+            tags: tags.clone(),
+            title: "retired workflow".into(),
+            goal: "g".into(),
+            bot_id: "steve".into(),
+            project_id: None,
+            kind: None,
+            phase: None,
+            source: Some(("Workflow".into(), steve_types::ItemSourceKind::Workflow)),
+            parent: None,
+            requested_by: Some("usr_dev".into()),
+            title_fallback: false,
+            origin: steve_types::ItemOrigin::Requested {
+                by: steve_types::RequestedBy::Member {
+                    id: "usr_dev".into(),
+                },
+            },
+        },
+    );
+    assert!(matches!(
+        retired,
+        Err(StoreError::InvalidItemSource(ItemSourceError::RetiredKind { ref code }))
+            if code == "workflow"
+    ));
+
+    let valid = new_item(s, WS, "valid item");
+    let bad_unknown = new_item(s, WS, "bad unknown item");
+    let bad_json = new_item(s, WS, "bad json item");
+
+    steve_store::testkit::hub::views::set_item_source_json(
+        s,
+        &bad_unknown.id,
+        r#"["Unknown","mystery"]"#,
+    )
+    .unwrap();
+    steve_store::testkit::hub::views::set_item_source_json(s, &bad_json.id, "not-json").unwrap();
+
+    // Direct Item::from_row must fail strictly instead of falling back to "chat".
+    assert!(matches!(
+        s.items().get(&bad_unknown.id),
+        Err(StoreError::InvalidItemSource(ItemSourceError::UnknownKind { ref code }))
+            if code == "mystery"
+    ));
+    assert!(matches!(
+        s.items().get(&bad_json.id),
+        Err(StoreError::InvalidItemSource(
+            ItemSourceError::InvalidJson { .. }
+        ))
+    ));
+
+    // Direct strict ItemViews::of still rejects corrupt rows.
+    assert!(matches!(
+        s.read(|r| r.item_views().of(WS, std::slice::from_ref(&bad_json.id))),
+        Err(StoreError::InvalidItemSource(
+            ItemSourceError::InvalidJson { .. }
+        ))
+    ));
+
+    // Isolated reads keep every valid row and surface each bad row in `skipped`.
+    let hot_batch = s.read(|r| r.item_views().hot_isolated()).unwrap();
+    assert!(hot_batch.views.iter().any(|v| v.id.as_str() == valid.id));
+    assert!(hot_batch.views.iter().any(|v| v.id.as_str() == proposal.id));
+    assert!(
+        !hot_batch
+            .views
+            .iter()
+            .any(|v| v.id.as_str() == bad_unknown.id)
+    );
+    assert!(!hot_batch.views.iter().any(|v| v.id.as_str() == bad_json.id));
+    assert_eq!(hot_batch.skipped.len(), 2);
+    let mut reasons: std::collections::HashMap<String, &'static str> = hot_batch
+        .skipped
+        .iter()
+        .map(|row| (row.id.clone(), row.error.reason_code()))
+        .collect();
+    assert_eq!(reasons.remove(&bad_unknown.id), Some("unknown_source_kind"));
+    assert_eq!(reasons.remove(&bad_json.id), Some("invalid_source_json"));
+
+    let of_batch = s
+        .read(|r| {
+            r.item_views()
+                .of_isolated(WS, &[valid.id.clone(), bad_unknown.id.clone()])
+        })
+        .unwrap();
+    assert_eq!(of_batch.views.len(), 1);
+    assert_eq!(of_batch.views[0].id.as_str(), valid.id);
+    assert_eq!(of_batch.skipped.len(), 1);
+    assert_eq!(of_batch.skipped[0].id, bad_unknown.id);
+    assert_eq!(
+        of_batch.skipped[0].error.reason_code(),
+        "unknown_source_kind"
+    );
+}
+
+#[test]
+fn deps_preserve_non_manual_source_when_reason_is_empty() {
+    let t = with_steve();
+    let s = &t.store;
+    let a = new_item(s, WS, "任务 A");
+    let b = new_item(s, WS, "任务 B");
+    let c = new_item(s, WS, "任务 C");
+    let d = new_item(s, WS, "任务 D");
+
+    // 1. `add_with_meta`: manual + empty reason -> re-adding with empty reason and `structured` updates source.
+    assert!(s.deps().add_with_meta(&a.id, &b.id, "", "manual").unwrap());
+    assert!(
+        !s.deps()
+            .add_with_meta(&a.id, &b.id, "", "structured")
+            .unwrap()
+    );
+    let links_a = s.deps().of(&a.id).unwrap();
+    assert_eq!(links_a, vec![b.id.clone()]);
+    let (reason, source): (String, String) = s
+        .fixture_read(|conn| {
+            Ok::<_, StoreError>(conn.query_row(
+                "SELECT reason, source FROM item_deps WHERE item_id = ?1 AND dep_id = ?2",
+                [&a.id, &b.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(reason, "");
+    assert_eq!(source, "structured");
+
+    // 2. `add_checked_with_meta`: manual + non-empty reason -> re-adding with `("", "structured")`
+    //    upgrades `source` to `"structured"` while keeping existing non-empty `reason`.
+    assert!(
+        s.deps()
+            .add_checked_with_meta(&c.id, &d.id, "manual why", "manual")
+            .unwrap()
+    );
+    assert!(
+        !s.deps()
+            .add_checked_with_meta(&c.id, &d.id, "", "structured")
+            .unwrap()
+    );
+    let (reason, source): (String, String) = s
+        .fixture_read(|conn| {
+            Ok::<_, StoreError>(conn.query_row(
+                "SELECT reason, source FROM item_deps WHERE item_id = ?1 AND dep_id = ?2",
+                [&c.id, &d.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(reason, "manual why");
+    assert_eq!(source, "structured");
 }

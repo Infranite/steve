@@ -14,6 +14,7 @@ import { refresh, toast, type Wait } from "@/store"
 import { report } from "@/accounts/load"
 import { SpaceRuleSuggestionCard } from "@/channels/space-rule-suggestion"
 import { t as tr, useT } from "@/i18n"
+import { StructuredCardBody, cardOptionById } from "@/thread/structured-card"
 
 type P = { w: Wait; act: (c: string, t?: string) => Promise<void>; busy: boolean; head: (t: ReactNode) => ReactNode; foot: (c: ReactNode) => ReactNode }
 /** the grant answers the Hub may offer, with their hours */
@@ -22,19 +23,24 @@ const GRANTS: [string, number][] = [["grant_1h", 1], ["grant_8h", 8], ["grant_24
 function SecretUseCard({ w, act, busy, head, foot }: P) {
   const t = useT()
   const grants = GRANTS.filter(([o]) => w.options.includes(o))
+  const denyOpt = cardOptionById(w.card, "deny"), onceOpt = cardOptionById(w.card, "once")
   return <>
     {head(w.q)}
-    <CardContent className="pb-4" data-secret-use>
+    <CardContent className="flex flex-col gap-2 pb-4" data-secret-use>
+      <StructuredCardBody card={w.card} hideBody={!!w.draft} />
       {w.draft && <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-muted/60 px-3 py-2 type-code text-foreground/85">{w.draft}</pre>}
-      <div className="mt-2 type-footnote text-muted-foreground">{grants.length ? t("vault:decision.secretUseNoteGrant") : t("vault:decision.secretUseNoteOnce")}</div>
+      <div className="type-footnote text-muted-foreground">{grants.length ? t("vault:decision.secretUseNoteGrant") : t("vault:decision.secretUseNoteOnce")}</div>
     </CardContent>
     {foot(<>
-      {w.options.includes("deny") && <Button variant="ghost" className="mr-auto text-muted-foreground" disabled={busy} onClick={() => void act("deny")} data-secret-deny>{t("vault:decision.deny")}</Button>}
+      {w.options.includes("deny") && <Button variant="ghost" className="mr-auto text-muted-foreground" title={denyOpt?.effect} disabled={busy} onClick={() => void act("deny")} data-secret-deny>{denyOpt?.label ?? t("vault:decision.deny")}</Button>}
       {grants.length > 0 && <DropdownMenu>
         <DropdownMenuTrigger render={<Button variant="outline" disabled={busy} data-secret-grant-menu />}>{t("vault:decision.grantMenu")}<ChevronDownIcon /></DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="min-w-40">{grants.map(([o, h]) => <DropdownMenuItem key={o} onClick={() => void act(o)} data-secret-grant={o}>{t("vault:decision.grantFor", { count: h })}</DropdownMenuItem>)}</DropdownMenuContent>
+        <DropdownMenuContent align="end" className="min-w-40">{grants.map(([o, h]) => {
+          const opt = cardOptionById(w.card, o)
+          return <DropdownMenuItem key={o} title={opt?.effect} onClick={() => void act(o)} data-secret-grant={o}>{opt?.label ?? t("vault:decision.grantFor", { count: h })}</DropdownMenuItem>
+        })}</DropdownMenuContent>
       </DropdownMenu>}
-      {w.options.includes("once") && <Button disabled={busy} onClick={() => void act("once")} data-secret-once>{t("vault:decision.once")}</Button>}
+      {w.options.includes("once") && <Button title={onceOpt?.effect} disabled={busy} onClick={() => void act("once")} data-secret-once>{onceOpt?.label ?? t("vault:decision.once")}</Button>}
     </>)}
   </>
 }
@@ -42,21 +48,26 @@ function SecretUseCard({ w, act, busy, head, foot }: P) {
 function ConnectionCard({ w, act, busy, head, foot }: P) {
   const t = useT()
   const [going, setGoing] = useState(false)
+  const pauseOpt = cardOptionById(w.card, "pause"), reauthOpt = cardOptionById(w.card, "reauth")
   /* the reauth answer carries the account; its page continues with the browser flow */
   const reauth = async () => {
     setGoing(true)
-    try { const d = await api.decide(w.decision, "reauth"); await refresh(); const acc = (d as any)?.result?.account_id; if (acc) location.hash = `#/accounts/${acc}/reauth`; else toast(tr("vault:decision.disconnected")) }
+    try { const d = await api.decide(w.decision, "reauth"); await refresh(); const acc = (d as any)?.result?.account_id; if (acc) location.hash = `#/settings/connections/accounts/${acc}/reauth`; else toast(tr("vault:decision.disconnected")) }
     catch (e) { report(e) } finally { setGoing(false) }
   }
   return <>
     {head(w.q)}
-    <CardContent className="pb-4" data-connection-fail>
-      {w.draft ? <div className="break-words type-body text-muted-foreground">{w.draft}</div>
-        : <div className="type-callout text-muted-foreground">{t("vault:decision.connBody")}</div>}
+    <CardContent className="flex flex-col gap-2 pb-4" data-connection-fail>
+      {w.card ? (
+        <StructuredCardBody card={w.card} showOptionEffects />
+      ) : (
+        w.draft ? <div className="break-words type-body text-muted-foreground">{w.draft}</div>
+          : <div className="type-callout text-muted-foreground">{t("vault:decision.connBody")}</div>
+      )}
     </CardContent>
     {foot(<>
-      {w.options.includes("pause") && <Button variant="outline" disabled={busy || going} onClick={() => void act("pause")} data-conn-fail-pause>{t("vault:decision.pause")}</Button>}
-      {w.options.includes("reauth") && <Button disabled={busy || going} onClick={() => void reauth()} data-conn-fail-reauth>{t("vault:decision.reauth")}</Button>}
+      {w.options.includes("pause") && <Button variant="outline" title={pauseOpt?.effect} disabled={busy || going} onClick={() => void act("pause")} data-conn-fail-pause>{pauseOpt?.label ?? t("vault:decision.pause")}</Button>}
+      {w.options.includes("reauth") && <Button title={reauthOpt?.effect} disabled={busy || going} onClick={() => void reauth()} data-conn-fail-reauth>{reauthOpt?.label ?? t("vault:decision.reauth")}</Button>}
     </>)}
   </>
 }

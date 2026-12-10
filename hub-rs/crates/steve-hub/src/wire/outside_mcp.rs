@@ -84,18 +84,7 @@ pub fn tools() -> Vec<Value> {
             t
         })
         .collect();
-    v.push(json!({
-        "name": ITEM_CREATE,
-        "description": "Hand Steve a new piece of work as the signed-in user: it becomes an item (ST-…) that one of Steve's Bots works on, and the owner follows it in Steve. Write `goal` as a complete, self-contained request. For dependent batches, pass verified prerequisite IDs in deps at creation, never create first and add dependencies later: an incomplete prerequisite blocks every session start. Leave out `bot` and `title` and Steve chooses them the way it does for a message. Returns the item's id; read it later with steve_item_read for its progress and result.",
-        "inputSchema": schema(json!({
-            "goal": {"type": "string", "description": "What should be done, self-contained."},
-            "title": {"type": "string", "description": "A short title; Steve writes one when left out."},
-            "bot": {"type": "string", "description": "The id or name of the Bot to do it; Steve chooses when left out."},
-            "team": {"type": "string", "description": "A Bot Team id or unambiguous name in this workspace, for this item only. Omit to use the workspace default."},
-            "deps": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "maxItems": 200, "uniqueItems": true, "description": "Verified prerequisite item IDs in this workspace. Saved atomically before startup; no session runs until all are successfully completed. The workspace's dependency resume policy applies."}
-        }), &["goal"]),
-        "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}
-    }));
+    v.push(item_create_tool());
     v.push(json!({
         "name": ITEM_SUPPLEMENT,
         "description": "Add to an existing item as the signed-in user: more detail, a correction, or an answer to what its Bot asked. The Bot working on it gets the text. Use steve_items_search or steve_item_read first to find the item.",
@@ -251,6 +240,7 @@ pub async fn call(x: &Extra, o: &Outside, name: &str, args: &Value) -> Result<St
                 bot_id: "steve".into(),
                 item_id: None,
                 session_id: None,
+                ..Default::default()
             };
             steve_knowledge::tools::call(&x.modules, &x.kb, &cx, name, args).await
         }
@@ -282,23 +272,50 @@ pub async fn call(x: &Extra, o: &Outside, name: &str, args: &Value) -> Result<St
     }
 }
 
+/// Tool schema for `steve_item_create` (shared between outside MCP clients and silent `GoalTick` planning turns).
+pub(super) fn item_create_tool() -> Value {
+    json!({
+        "name": ITEM_CREATE,
+        "description": "Hand Steve a new piece of work as the signed-in user: it becomes an item (ST-…) that one of Steve's Bots works on, and the owner follows it in Steve. Write `goal` as a complete, self-contained request. For dependent batches, pass verified prerequisite IDs in deps at creation, never create first and add dependencies later: an incomplete prerequisite blocks every session start. Leave out `bot` and `title` and Steve chooses them the way it does for a message. Returns the item's id; read it later with steve_item_read for its progress and result.",
+        "inputSchema": schema(json!({
+            "goal": {"type": "string", "description": "What should be done, self-contained."},
+            "title": {"type": "string", "description": "A short title; Steve writes one when left out."},
+            "bot": {"type": "string", "description": "The id or name of the Bot to do it; Steve chooses when left out."},
+            "team": {"type": "string", "description": "A Bot Team id or unambiguous name in this workspace, for this item only. Omit to use the workspace default."},
+            "deps": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "maxItems": 200, "uniqueItems": true, "description": "Verified prerequisite item IDs in this workspace. Saved atomically before startup; no session runs until all are successfully completed. The workspace's dependency resume policy applies."}
+        }), &["goal"]),
+        "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}
+    })
+}
+
 async fn create(x: &Extra, o: &Outside, args: &Value) -> Result<String, String> {
+    create_item_for(x, &o.ws, &o.user.id, &o.token, args).await
+}
+
+pub(super) async fn create_item_for(
+    x: &Extra,
+    ws: &str,
+    user_id: &str,
+    source_label: &str,
+    args: &Value,
+) -> Result<String, String> {
+    let ws_owned = ws.to_owned();
     let goal = validate_create_goal(args)?;
-    let deps = validate_prerequisites(&x.store, &o.ws, args)?;
+    let deps = validate_prerequisites(&x.store, ws, args)?;
     let title = text_arg(args, "title").map(str::to_string);
-    let team = resolve_team(&x.store, &o.ws, args)?;
+    let team = resolve_team(&x.store, ws, args)?;
     let core = x.tools.core.clone();
-    let bot = resolve_bot(&x.store, &o.ws, args).await?;
+    let bot = resolve_bot(&x.store, ws, args).await?;
     let needs_route = title.is_none();
     let routed = if needs_route {
         match core
-            .route_for_team(&o.ws, &goal, &[], false, false, team.as_deref())
+            .route_for_team(ws, &goal, &[], false, false, team.as_deref())
             .await
         {
             Ok(r) => Some(r),
             Err(steve_core::CoreError::Route(e)) => {
                 tracing::warn!(
-                    ws = %o.ws,
+                    ws = %ws,
                     "outside MCP item naming route failed; using goal prefix: {e}"
                 );
                 None
@@ -331,21 +348,38 @@ async fn create(x: &Extra, o: &Outside, args: &Value) -> Result<String, String> 
         .as_ref()
         .map(|r| r.tag_ids.clone())
         .unwrap_or_default();
-    let (ws, me, source) = (o.ws.clone(), o.user.id.clone(), o.token.clone());
+    let (me, source) = (user_id.to_owned(), source_label.to_owned());
     let item = tokio::task::spawn_blocking(move || {
         core.create_item(steve_core::CreateItem {
-            ws,
+            ws: ws_owned,
             goal,
             title,
-            title_fallback,
             bot,
             team,
-            deps,
+            node: None,
+            node_tags: vec![],
+            required_specialties: vec![],
+            excluded_bots: vec![],
             project,
-            source: Some((format!("MCP · {source}"), "mcp".into())),
+            branch: None,
+            source: Some((format!("MCP · {source}"), steve_types::ItemSourceKind::Mcp)),
+            parent: None,
             tag_ids,
-            actor: Some(me),
-            ..Default::default()
+            deps,
+            propose: false,
+            proposal_prompt: None,
+            proposal_draft: None,
+            accept_auto: false,
+            opening: None,
+            files: vec![],
+            actor: Some(me.clone()),
+            requester: None,
+            placement_reason: None,
+            placement_why: None,
+            title_fallback,
+            origin: steve_core::CoreItemOrigin::Requested(steve_types::RequestedBy::Member {
+                id: me,
+            }),
         })
     })
     .await

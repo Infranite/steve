@@ -101,6 +101,21 @@ pub enum Content<'a> {
     Generated(&'a Value),
     Outcome(&'a Value),
     FirstOutcome(&'a Value),
+    ToolUses(&'a Value),
+}
+
+pub fn message_meta(r: &mut impl Read, ws: &str, id: &str) -> Result<Option<Value>> {
+    let raw: Option<String> = r
+        .one(
+            Query::select()
+                .column("meta")
+                .from("messages")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("id").eq(id)),
+            |row| row.get(0),
+        )?
+        .flatten();
+    Ok(raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()))
 }
 
 pub fn set_channel_content(
@@ -113,6 +128,7 @@ pub fn set_channel_content(
         Content::Generated(value) => ("$.chan_gen", value, false),
         Content::Outcome(value) => ("$.chan_out", value, false),
         Content::FirstOutcome(value) => ("$.chan_out", value, true),
+        Content::ToolUses(value) => ("$.chan_tool_uses", value, false),
     };
     let meta = Expr::col("meta");
     let meta: Expr = Expr::case(w.dialect().json_valid(meta.clone()), meta)
@@ -228,6 +244,8 @@ pub struct DisclosureStepResult {
     pub verdict: String,
     pub delivery: DisclosureDelivery,
     pub check_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
     pub spans: usize,
     pub rewrites: usize,
     pub entries: usize,
@@ -590,6 +608,7 @@ mod tests {
                 verdict: verdict.into(),
                 delivery: DisclosureDelivery::Draft,
                 check_model: Some("checker-1".into()),
+                skipped: None,
                 spans: usize::from(verdict == "drafted"),
                 rewrites: 0,
                 entries: 2,

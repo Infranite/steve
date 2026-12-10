@@ -18,13 +18,13 @@ use super::{
     DEFAULT_MAX_BLOCKS_PER_MESSAGE, DEFAULT_MAX_IDS_PER_CALL, DEFAULT_MAX_TEXT_BYTES,
     DEFAULT_MAX_UNACKED_BATCHES, DEFAULT_SPEC_VERSION, DEFAULT_WRITE_BURST, DEFAULT_WRITE_PER_SEC,
     HISTORY_MAX_LIMIT_CEILING, MAX_ATTACHMENTS_PER_MESSAGE, MAX_BATCH_ITEMS_CEILING,
-    MAX_BLOCKS_PER_MESSAGE, MAX_CALLBACK_DEADLINE_MS_CEILING, MAX_DEPT_CHAIN_DEPTH,
-    MAX_DIRECTORY_PAGE_LIMIT, MAX_FRAME_BYTES_CEILING, MAX_IDS_PER_CALL_CEILING,
-    MAX_INFLIGHT_REQUESTS_CEILING, MAX_LIVE_TURN_STREAM_INTERVAL_MS, MAX_TENANT_NAME_BYTES,
-    MAX_TEXT_BYTES_CEILING, MAX_TEXT_CHARS_CEILING, MAX_TEXT_CHARS_DEFAULT, MAX_TIME_PRECISION_MS,
-    MAX_UNACKED_BATCHES_CEILING, MAX_VERIFIED_DOMAINS, MAX_WRITE_BURST_CEILING,
-    MIN_CALLBACK_DEADLINE_MS_FLOOR, MIN_FRAME_BYTES_FLOOR, MIN_LIVE_TURN_STREAM_INTERVAL_MS,
-    MIN_TIME_PRECISION_MS,
+    MAX_BLOCKS_PER_MESSAGE, MAX_CALLBACK_DEADLINE_MS_CEILING, MAX_COUNTRY_CODE_BYTES,
+    MAX_DEPT_CHAIN_DEPTH, MAX_DIRECTORY_PAGE_LIMIT, MAX_FRAME_BYTES_CEILING,
+    MAX_IDS_PER_CALL_CEILING, MAX_INFLIGHT_REQUESTS_CEILING, MAX_LIVE_TURN_STREAM_INTERVAL_MS,
+    MAX_TENANT_NAME_BYTES, MAX_TEXT_BYTES_CEILING, MAX_TEXT_CHARS_CEILING, MAX_TEXT_CHARS_DEFAULT,
+    MAX_TIME_PRECISION_MS, MAX_UNACKED_BATCHES_CEILING, MAX_VERIFIED_DOMAINS,
+    MAX_WRITE_BURST_CEILING, MIN_CALLBACK_DEADLINE_MS_FLOOR, MIN_FRAME_BYTES_FLOOR,
+    MIN_LIVE_TURN_STREAM_INTERVAL_MS, MIN_TIME_PRECISION_MS,
 };
 
 /// Locked identity mode of a channel connection. Never implicitly converted or downgraded.
@@ -603,8 +603,56 @@ impl DepartmentRef {
     }
 }
 
+/// Work location metadata reported by a directory plugin when [`DirectorySpec::provides_work_location`]
+/// is declared. All subfields are validated identically to [`OrgMemberProfile::title`].
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct WorkLocation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+}
+
+fn is_valid_profile_text(value: &str, max_bytes: usize) -> bool {
+    value.len() <= max_bytes && !value.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+impl WorkLocation {
+    /// Returns true when every subfield is either `None` or whitespace-only.
+    pub fn is_empty(&self) -> bool {
+        [&self.city, &self.region, &self.country_code, &self.site]
+            .into_iter()
+            .all(|v| v.as_deref().map(str::trim).is_none_or(str::is_empty))
+    }
+
+    pub fn validate(&self, field_prefix: &str) -> Result<(), ChannelError> {
+        let bounded = [
+            ("city", &self.city, MAX_TENANT_NAME_BYTES),
+            ("region", &self.region, MAX_TENANT_NAME_BYTES),
+            ("country_code", &self.country_code, MAX_COUNTRY_CODE_BYTES),
+            ("site", &self.site, MAX_TENANT_NAME_BYTES),
+        ];
+        for (suffix, value, max_bytes) in bounded {
+            if let Some(raw) = value
+                && !is_valid_profile_text(raw, max_bytes)
+            {
+                return Err(ChannelError::invalid_field(
+                    format!("{field_prefix}.{suffix}"),
+                    "invalid_text",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Bounded organization profile for an enterprise member (department ancestor chain, title,
-/// direct manager, and active/departed employment status).
+/// work location, direct manager, and active/departed employment status).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct OrgMemberProfile {
@@ -613,6 +661,8 @@ pub struct OrgMemberProfile {
     pub department_chain: Vec<DepartmentRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_location: Option<WorkLocation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_id: Option<PrincipalId>,
     #[serde(default = "default_true")]
@@ -635,12 +685,15 @@ impl OrgMemberProfile {
             dept.validate()?;
         }
         if let Some(title) = &self.title
-            && (title.len() > MAX_TENANT_NAME_BYTES || title.bytes().any(|b| b < 0x20 || b == 0x7f))
+            && !is_valid_profile_text(title, MAX_TENANT_NAME_BYTES)
         {
             return Err(ChannelError::invalid_field(
                 "org_profile.title",
                 "invalid_text",
             ));
+        }
+        if let Some(loc) = &self.work_location {
+            loc.validate("org_profile.work_location")?;
         }
         if let Some(mid) = &self.manager_id
             && !is_valid_opaque_id(mid.as_str())
@@ -671,6 +724,9 @@ pub struct DirectorySpec {
     pub supports_search: bool,
     /// Directory entries include reporting-line links (`manager_id` / `direct_reports`).
     pub provides_reporting_line: bool,
+    /// Directory populates [`OrgMemberProfile::work_location`] for the synced member.
+    #[serde(default)]
+    pub provides_work_location: bool,
     /// Maximum items returned per directory page (`1..=MAX_DIRECTORY_PAGE_LIMIT`).
     pub max_page_limit: u32,
 }
@@ -990,6 +1046,7 @@ mod tests {
         bad_profile.self_org_profile = Some(OrgMemberProfile {
             department_chain: Vec::new(),
             title: Some("Engineer".to_string()),
+            work_location: None,
             manager_id: None,
             active: true,
         });
@@ -1007,6 +1064,12 @@ mod tests {
         let mut hello = sample_hello(tenant);
         hello.self_org_profile = Some(OrgMemberProfile {
             title: Some("Staff Engineer".to_string()),
+            work_location: Some(WorkLocation {
+                city: Some("Zurich".to_string()),
+                region: None,
+                country_code: Some("CH".to_string()),
+                site: None,
+            }),
             department_chain: vec![DepartmentRef {
                 id: DepartmentId::new("dept_root"),
                 name: "Engineering".to_string(),
@@ -1029,6 +1092,72 @@ mod tests {
             hello.validate_at(now).unwrap_err().code,
             ChannelErrorCode::InvalidRequest
         );
+    }
+
+    #[test]
+    fn work_location_validates_control_bytes_lengths_and_defaults() {
+        let now = TimestampMs::new(1_796_140_800_000);
+        let mut tenant = TenantInfo::enterprise("acme-7f3a", "Acme Corp");
+        tenant.verified_domains = vec!["acme.example".to_string()];
+
+        for bad in [
+            WorkLocation {
+                city: Some("Zurich\nInjected".to_string()),
+                ..Default::default()
+            },
+            WorkLocation {
+                region: Some("ZH\x00".to_string()),
+                ..Default::default()
+            },
+            WorkLocation {
+                site: Some("Bldg\x1b[31m".to_string()),
+                ..Default::default()
+            },
+            WorkLocation {
+                country_code: Some("US\x7f".to_string()),
+                ..Default::default()
+            },
+            WorkLocation {
+                city: Some("x".repeat(MAX_TENANT_NAME_BYTES + 1)),
+                ..Default::default()
+            },
+            WorkLocation {
+                country_code: Some("x".repeat(MAX_COUNTRY_CODE_BYTES + 1)),
+                ..Default::default()
+            },
+        ] {
+            let mut hello = sample_hello(tenant.clone());
+            hello.self_org_profile = Some(OrgMemberProfile {
+                department_chain: Vec::new(),
+                title: None,
+                work_location: Some(bad),
+                manager_id: None,
+                active: true,
+            });
+            assert_eq!(
+                hello.validate_at(now).unwrap_err().code,
+                ChannelErrorCode::InvalidRequest
+            );
+        }
+
+        // Legacy payloads omitting `provides_work_location` and `work_location` deserialize cleanly.
+        let spec: DirectorySpec = serde_json::from_str(
+            r#"{
+                "supports_self_context": true,
+                "supports_people_lookup": false,
+                "supports_department_list": false,
+                "supports_department_members": false,
+                "supports_search": false,
+                "provides_reporting_line": false,
+                "max_page_limit": 50
+            }"#,
+        )
+        .expect("legacy DirectorySpec json");
+        assert!(!spec.provides_work_location);
+
+        let profile: OrgMemberProfile =
+            serde_json::from_str(r#"{"title": "Engineer"}"#).expect("legacy OrgMemberProfile json");
+        assert_eq!(profile.work_location, None);
     }
 
     #[test]

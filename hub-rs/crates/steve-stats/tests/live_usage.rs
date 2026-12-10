@@ -23,7 +23,7 @@ fn fixture() -> (tempfile::TempDir, Store, String, Vec<String>, Vec<String>) {
             WS,
         )
         .unwrap();
-    steve_store::testkit::modules::set_owner_timezone(&s, WS, Some("UTC")).unwrap();
+    steve_store::testkit::stats::set_timezone(&s, WS, Some("UTC")).unwrap();
     let item = s
         .items()
         .create(
@@ -41,7 +41,16 @@ fn fixture() -> (tempfile::TempDir, Store, String, Vec<String>, Vec<String>) {
                 title: "Live usage".into(),
                 goal: "g".into(),
                 bot_id: "dev".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -62,6 +71,7 @@ fn fixture() -> (tempfile::TempDir, Store, String, Vec<String>, Vec<String>) {
                 cwd: ".".into(),
                 title: "usage".into(),
                 token: "test".into(),
+                ..Default::default()
             })
             .unwrap()
             .id;

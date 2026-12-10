@@ -1,12 +1,11 @@
 import { fixtureRawBot, fixtureShell, seedDecisionViews, seedSessions } from "./view-data"
 import { decisionView } from "./wire-views.ts"
-import { createRoot } from "react-dom/client"
+import { mountFixture } from "./mount"
 import "../../src/index.css"
 import { api, type REvent, type Shell } from "../../src/api"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
 import { TooltipProvider } from "../../src/components/ui/tooltip"
 import { refresh, useStore } from "../../src/store"
-import { languageReady } from "../../src/i18n"
 import { RunBar, Transcript } from "../../src/thread/transcript"
 
 /* The run bar of a turn that runs a very long command, and a turn that was interrupted after more than a minute:
@@ -77,6 +76,4 @@ function Fixture() {
     </SidebarProvider></TooltipProvider>
   )
 }
-void languageReady.then(() => {
-  createRoot(document.getElementById("root")!).render(<Fixture />)
-})
+void mountFixture(<Fixture />)

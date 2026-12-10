@@ -12,8 +12,8 @@ use steve_modules::{ApiError, ApiResult, Caller};
 use steve_store::{Store, StoreError, approval, delegated_approval};
 use steve_types::{
     ApprovalMode, DelegatedApprovalCategories, DelegatedApprovalView, MAX_DELEGATED_CONFIDENCE_PCT,
-    MIN_DELEGATED_CONFIDENCE_PCT, PermissionPolicyView, SessionPermissionStatus,
-    SessionPermissionView,
+    MIN_DELEGATED_CONFIDENCE_PCT, PermissionPolicyView, RoutinePreauthorizations,
+    SessionPermissionStatus, SessionPermissionView,
 };
 
 const RECENT_LEDGER_LIMIT: u64 = 20;
@@ -101,7 +101,10 @@ async fn get_policy(State(api): State<Api>, who: Caller) -> ApiResult<Json<Permi
 #[serde(deny_unknown_fields)]
 struct Update {
     revision: i64,
-    mode: ApprovalMode,
+    #[serde(default)]
+    mode: Option<ApprovalMode>,
+    #[serde(default)]
+    preauthorized: Option<RoutinePreauthorizations>,
     #[serde(default)]
     confirmed: bool,
 }
@@ -115,21 +118,39 @@ async fn set(
         if api.diagnostic {
             return Err(ApiError::Forbidden("diagnostic copy is read-only".into()));
         }
-        if body.mode == ApprovalMode::FullAccess && !body.confirmed {
+        if body.mode.is_none() && body.preauthorized.is_none() {
+            return Err(ApiError::Invalid(vec!["mode".into()]));
+        }
+        if body.mode == Some(ApprovalMode::FullAccess) && !body.confirmed {
             return Err(ApiError::Invalid(vec!["confirmed".into()]));
         }
         // Transaction binds the requested revision and owner. Session config is durable, goes after
         // the active turn, and is also reconciled from policy at the next idle/open boundary.
-        let policy = api
+        let (before, policy) = api
             .db
-            .write(|w| approval::set(w, &who.ws, &who.me, body.revision, body.mode))
+            .write(|w| {
+                let before = approval::policy(w, &who.ws)?;
+                let mode = body.mode.unwrap_or(before.mode);
+                let preauthorized = body
+                    .preauthorized
+                    .clone()
+                    .unwrap_or_else(|| before.preauthorized.clone());
+                let next =
+                    approval::set(w, &who.ws, &who.me, body.revision, mode, preauthorized)?;
+                Ok::<_, StoreError>((before, next))
+            })
             .map_err(error)?;
-        if policy.mode == ApprovalMode::FullAccess && policy.revision != body.revision {
+        if policy.mode == ApprovalMode::FullAccess && policy.revision != body.revision && before.mode != policy.mode {
             ::metrics::counter!("steve_permission_full_access_confirmations_total").increment(1);
         }
-        for s in api.db.sessions().list(Some(&who.ws)).map_err(error)? {
-            if let Err(e) = api.runtime.sync_approval(&s.id) {
-                tracing::warn!(session = %s.id, %e, "permission policy will be reconciled before the next turn");
+        if policy.preauthorized != before.preauthorized {
+            ::metrics::counter!("steve_preauthorized_policy_updates_total").increment(1);
+        }
+        if policy.mode != before.mode {
+            for s in api.db.sessions().list(Some(&who.ws)).map_err(error)? {
+                if let Err(e) = api.runtime.sync_approval(&s.id) {
+                    tracing::warn!(session = %s.id, %e, "permission policy will be reconciled before the next turn");
+                }
             }
         }
         let discovered = api.harnesses.list();

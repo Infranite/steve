@@ -1,4 +1,5 @@
 import type { DecisionPrompt } from "@/gen"
+import type { CiFailureProposalData } from "@/gen/CiFailureProposalData"
 import { useT } from "@/i18n"
 import { formatCiRawPayload, safeCiHttpUrl, SHORT_SHA_LEN } from "@/thread/ci-failure-proposal-model"
 import { Pill } from "@/ui"
@@ -12,7 +13,7 @@ export function CiFailureProposalDetail({
   prompt,
   rawPayload,
 }: {
-  prompt: CiFailureProposalPrompt
+  prompt: CiFailureProposalData
   rawPayload?: string
 }) {
   const t = useT()
@@ -24,7 +25,7 @@ export function CiFailureProposalDetail({
     : t("views:decision.ciFailureDetail.targetBranch", { branch: prompt.target.name })
   const prTitle = prompt.target.kind === "pull_request" ? prompt.target.title : undefined
   const configuredGoal = prompt.configured_goal?.trim() || undefined
-  const categoryTone = prompt.category === "infrastructure" || prompt.category === "timeout" ? "attention" : "destructive"
+  const categoryTone = prompt.category === "infrastructure" ? "attention" : "destructive"
 
   return (
     <div className="flex min-w-0 flex-col gap-2" data-ci-failure-proposal>

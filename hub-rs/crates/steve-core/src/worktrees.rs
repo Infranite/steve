@@ -4,11 +4,11 @@
 //! worktree path and branch under the lock, delegates preparation, inspection, and reclamation to
 //! the Node (`AgentRuntime` / `NodeHousekeeping`), and records the outcome deterministically.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
-use steve_node_api::DiskInspectTarget;
+use steve_node_api::{DiskInspectTarget, ReclaimCacheTarget};
 use steve_work_api::{ITEM_LIFECYCLE, ITEM_LIFECYCLE_V, ItemLifecycle};
 
 use crate::error::Result;
@@ -16,9 +16,29 @@ use crate::outbox_work::BACKFILL_REASON;
 use crate::repo::Item;
 use crate::{Core, Released, Tx, patch};
 
+/// True when `item_id`'s initial placement pins or plans execution on a remote Node (`!= "local"`).
+/// Shared by `planned_worktree` and `prepare_cwd` so dual-bound projects never synthesize or
+/// persist a Hub-local path for a remote-bound item.
+pub(crate) fn item_pinned_or_planned_remote(
+    r: &mut impl steve_store::Read,
+    item_id: &str,
+) -> steve_store::Result<bool> {
+    Ok(
+        steve_store::bot_dispatch::initial(r, item_id)?.is_some_and(|pl| {
+            pl.required_node
+                .as_ref()
+                .is_some_and(|n| n.as_str() != "local")
+                || (!pl.node.as_str().is_empty() && pl.node.as_str() != "local")
+        }),
+    )
+}
+
 /// Durable idempotent marker key in `settings` (`workspace_id = '*'`) for the one-time backfill
 /// that cleans worktrees left behind by items closed before deterministic post-close cleanup.
 pub const CLOSED_WORKTREE_BACKFILL_KEY: &str = "maintenance.closed_worktree_backfill.v1";
+/// Durable idempotent marker key in `settings` (`workspace_id = '*'`) for the one-time backfill
+/// that reclaims build artifacts left behind by already-closed items while keeping source & deliveries.
+pub const CLOSED_ARTIFACTS_BACKFILL_KEY: &str = "maintenance.closed_artifacts_backfill.v1";
 
 /// Result of one [`Core::backfill_closed_worktrees`] invocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -29,6 +49,16 @@ pub struct WorktreeBackfillReport {
     pub cleaned: usize,
     pub enqueued: usize,
     pub failed: usize,
+}
+
+/// Result of one [`Core::backfill_closed_artifacts`] invocation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ArtifactBackfillReport {
+    /// Already completed on an earlier boot; no scan ran.
+    pub skipped: bool,
+    pub scanned: usize,
+    pub cleaned_items: usize,
+    pub freed_bytes: u64,
 }
 
 /// Typed outcome of [`Core::tidy_branch_outcome`].
@@ -60,10 +90,14 @@ pub(crate) struct WorktreeIdentity {
 }
 
 /// Snapshot collected under `Core::lock` before running off-lock Node housekeeping RPCs for a
-/// closed item's worktree cleanup.
+/// closed item's worktree and/or scratch artifact cleanup.
 pub(crate) struct TidyPlan {
-    pub(crate) identity: WorktreeIdentity,
+    pub(crate) cycle: i64,
+    pub(crate) identity: Option<WorktreeIdentity>,
     pub(crate) backend_owned: bool,
+    pub(crate) extra_artifact_paths: Vec<String>,
+    pub(crate) scratch_target: Option<ReclaimCacheTarget>,
+    pub(crate) local_reclaimable: bool,
 }
 
 /// Result of Phase 1 (`Tx::prepare_tidy_branch`) under `Core::lock`.
@@ -330,8 +364,7 @@ impl Core {
                 .map(|c| DiskInspectTarget {
                     item: c.identity.item_id.clone(),
                     path: c.identity.cwd.clone(),
-                    repo: String::new(),
-                    branch: String::new(),
+                    ..Default::default()
                 })
                 .collect();
             let inspected = self.inspect_worktrees_async(targets).await?;
@@ -443,8 +476,7 @@ impl Core {
                 .map(|c| DiskInspectTarget {
                     item: c.identity.item_id.clone(),
                     path: c.identity.cwd.clone(),
-                    repo: String::new(),
-                    branch: String::new(),
+                    ..Default::default()
                 })
                 .collect();
             let inspected = self.inspect_worktrees(targets)?;
@@ -514,6 +546,171 @@ impl Core {
         self.finish_backfill_report(&report)?;
         Ok(report)
     }
+
+    fn collect_closed_artifact_backfill_targets(
+        &self,
+    ) -> Result<(Vec<ReclaimCacheTarget>, Vec<ReclaimCacheTarget>, usize)> {
+        let tx = self.tx();
+        let mut closed_scratch = Vec::new();
+        let mut artifact_targets = Vec::new();
+        let mut scanned = 0usize;
+        for ws in tx.db().workspace_ids()? {
+            for item in tx.db().items_all(&ws)? {
+                if !item.is_closed() {
+                    continue;
+                }
+                let sessions = tx.db().sessions_of_item(&item.id)?;
+                if sessions.iter().any(|s| tx.busy(&s.id)) {
+                    continue;
+                }
+                let extra = tx.project_artifact_paths(item.project_id.as_deref())?;
+                scanned += 1;
+                closed_scratch.push(ReclaimCacheTarget {
+                    item: item.id.clone(),
+                    path: tx
+                        .cfg()
+                        .scratch
+                        .join(&item.id)
+                        .to_string_lossy()
+                        .into_owned(),
+                    extra_artifact_paths: extra.clone(),
+                });
+                if let Some(cwd) = item
+                    .cwd
+                    .as_deref()
+                    .filter(|c| tx.under_root(c) && !tx.is_review_checkout(c))
+                {
+                    artifact_targets.push(ReclaimCacheTarget {
+                        item: item.id,
+                        path: cwd.to_string(),
+                        extra_artifact_paths: extra,
+                    });
+                }
+            }
+        }
+        Ok((closed_scratch, artifact_targets, scanned))
+    }
+
+    fn finish_artifact_backfill_report(
+        &self,
+        scanned: usize,
+        resp: Option<steve_node_api::DiskReclaimResponse>,
+    ) -> Result<ArtifactBackfillReport> {
+        let (cleaned_items, freed_bytes) = if let Some(ref r) = resp {
+            let items: BTreeSet<&str> = r
+                .freed
+                .iter()
+                .filter(|f| f.bytes > 0)
+                .map(|f| f.item.as_str())
+                .collect();
+            let freed: u64 = r.freed.iter().map(|f| f.bytes).sum();
+            (items.len(), freed)
+        } else {
+            (0, 0)
+        };
+        if freed_bytes > 0 {
+            metrics::counter!("steve_disk_backfill_freed_bytes_total").increment(freed_bytes);
+        }
+        let report = ArtifactBackfillReport {
+            skipped: false,
+            scanned,
+            cleaned_items,
+            freed_bytes,
+        };
+        let detail = serde_json::to_value(&report)?;
+        self.store()
+            .store()
+            .settings()
+            .mark_maintenance_done(CLOSED_ARTIFACTS_BACKFILL_KEY, &detail)?;
+        tracing::info!(
+            scanned = report.scanned,
+            cleaned_items = report.cleaned_items,
+            freed_bytes = report.freed_bytes,
+            "completed one-time closed artifacts backfill"
+        );
+        Ok(report)
+    }
+
+    /// Native async counterpart to [`Self::backfill_closed_artifacts`]: collects closed items
+    /// under short `spawn_blocking` lock sections and awaits `disk_reclaim` off lock.
+    pub async fn backfill_closed_artifacts_async(&self) -> Result<ArtifactBackfillReport> {
+        let this = self.clone();
+        let skipped = tokio::task::spawn_blocking(move || {
+            this.store()
+                .store()
+                .settings()
+                .maintenance_done(CLOSED_ARTIFACTS_BACKFILL_KEY)
+        })
+        .await
+        .map_err(|e| {
+            crate::error::CoreError::Msg(format!("artifacts backfill check task: {e}"))
+        })??;
+        if skipped {
+            return Ok(ArtifactBackfillReport {
+                skipped: true,
+                ..Default::default()
+            });
+        }
+        if self.node_housekeeping().is_none() {
+            return Err(crate::error::CoreError::NoNodeAvailable(steve_i18n::t!(
+                "core.workspace.node_unconnected_reclaim"
+            )));
+        }
+        let this = self.clone();
+        let (closed_scratch, artifact_targets, scanned) =
+            tokio::task::spawn_blocking(steve_i18n::carry(move || {
+                this.collect_closed_artifact_backfill_targets()
+            }))
+            .await
+            .map_err(|e| {
+                crate::error::CoreError::Msg(format!("artifacts backfill scan task: {e}"))
+            })??;
+
+        let resp = if closed_scratch.is_empty() && artifact_targets.is_empty() {
+            None
+        } else {
+            Some(
+                self.run_backfill_reclaim_async(closed_scratch, artifact_targets)
+                    .await?,
+            )
+        };
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.finish_artifact_backfill_report(scanned, resp))
+            .await
+            .map_err(|e| {
+                crate::error::CoreError::Msg(format!("artifacts backfill finish task: {e}"))
+            })?
+    }
+
+    /// One-time idempotent backfill that reclaims rebuildable toolchain build artifacts inside
+    /// already-closed items' scratch directories and any kept non-review worktrees while preserving
+    /// source files and `outputs/` deliveries. Leaves the durable marker unset if the colocated
+    /// Node is unavailable so the next startup retries cleanly.
+    pub fn backfill_closed_artifacts(&self) -> Result<ArtifactBackfillReport> {
+        let store = self.store().store();
+        if store
+            .settings()
+            .maintenance_done(CLOSED_ARTIFACTS_BACKFILL_KEY)?
+        {
+            return Ok(ArtifactBackfillReport {
+                skipped: true,
+                ..Default::default()
+            });
+        }
+        if self.node_housekeeping().is_none() {
+            return Err(crate::error::CoreError::NoNodeAvailable(steve_i18n::t!(
+                "core.workspace.node_unconnected_reclaim"
+            )));
+        }
+        let (closed_scratch, artifact_targets, scanned) =
+            self.collect_closed_artifact_backfill_targets()?;
+        let resp = if closed_scratch.is_empty() && artifact_targets.is_empty() {
+            None
+        } else {
+            Some(self.run_backfill_reclaim(closed_scratch, artifact_targets)?)
+        };
+        self.finish_artifact_backfill_report(scanned, resp)
+    }
 }
 
 /// Deterministic item worktree branch name (never queries local git on the Hub).
@@ -546,7 +743,7 @@ fn normalize_lexical(p: &Path) -> PathBuf {
 }
 
 /// Whether `cwd` lies inside `root` (pure lexical check; no local filesystem syscalls on the Hub).
-fn path_under_root(root: &Path, cwd: &Path) -> bool {
+pub(crate) fn path_under_root(root: &Path, cwd: &Path) -> bool {
     if cwd.starts_with(root) && cwd != root {
         return true;
     }
@@ -705,18 +902,55 @@ impl Tx<'_> {
         !cwd.is_empty() && path_under_root(&self.cfg().worktrees, Path::new(cwd))
     }
 
+    /// Active directory path on the Hub's local Node for `project_id`, or `""` when unbound or
+    /// remote-only.
+    pub(crate) fn local_project_repo(&self, project_id: Option<&str>) -> Result<String> {
+        let Some(pid) = project_id else {
+            return Ok(String::new());
+        };
+        Ok(self
+            .db()
+            .store()
+            .read(|r| steve_store::projects::active_local_directory_path(r, pid))?
+            .unwrap_or_default())
+    }
+
+    /// Hub-local repo path for branch inspection of a backend workspace; returns `""` when the
+    /// active/latest backend session ran on a remote Node so local git never probes a dual-bound repo.
+    fn local_backend_repo_for_session(&self, item: &Item) -> Result<String> {
+        let sessions = self.db().sessions_of_item(&item.id)?;
+        let target = sessions
+            .iter()
+            .rev()
+            .find(|s| self.rt().makes_workspace(&s.id))
+            .or_else(|| sessions.last());
+        if let Some(s) = target {
+            let is_remote = self.db().store().read(|r| {
+                let ps = steve_store::node_sessions::principal_state(r, &s.id)?;
+                Ok::<_, steve_store::StoreError>(
+                    ps.is_some_and(|st| !st.node.is_empty() && st.node != "local"),
+                )
+            })?;
+            if is_remote {
+                return Ok(String::new());
+            }
+        }
+        self.local_project_repo(item.project_id.as_deref())
+    }
+
     /// The item's managed worktree directory under `cfg.worktrees`, if recorded or expected at the
-    /// conventional `<worktrees>/<item_id>` path for a git worktree project.
+    /// conventional `<worktrees>/<item_id>` path for a git worktree project bound locally on `"local"`.
     pub(crate) fn item_worktree_dir(&self, item: &Item) -> Result<Option<String>> {
         if let Some(cwd) = item.cwd.as_deref().filter(|c| self.under_worktrees(c)) {
             return Ok(Some(cwd.to_string()));
         }
         if let Some(pid) = item.project_id.as_deref() {
             let project = self.db().project(Some(pid))?;
-            let is_worktree_project = project
+            let has_local_dir = !self.local_project_repo(Some(pid))?.is_empty();
+            let is_local_worktree_project = project
                 .as_ref()
-                .is_none_or(|p| p.kind == "git" && p.worktree);
-            if is_worktree_project {
+                .is_some_and(|p| p.kind == "git" && p.worktree && has_local_dir);
+            if is_local_worktree_project {
                 let fallback: PathBuf = self.cfg().worktrees.join(&item.id);
                 return Ok(Some(fallback.to_string_lossy().into()));
             }
@@ -730,11 +964,7 @@ impl Tx<'_> {
         let Some(cwd) = self.item_worktree_dir(item)? else {
             return Ok(None);
         };
-        let repo = self
-            .db()
-            .project(item.project_id.as_deref())?
-            .map(|p| p.path)
-            .unwrap_or_default();
+        let repo = self.local_project_repo(item.project_id.as_deref())?;
         let branch = item.branch.clone().filter(|b| !b.is_empty());
         Ok(Some(WorktreeIdentity {
             item_id: item.id.clone(),
@@ -754,11 +984,7 @@ impl Tx<'_> {
         let Some(cwd) = item.cwd.as_deref().filter(|c| self.under_worktrees(c)) else {
             return Ok(None);
         };
-        let repo = self
-            .db()
-            .project(item.project_id.as_deref())?
-            .map(|p| p.path)
-            .unwrap_or_default();
+        let repo = self.local_project_repo(item.project_id.as_deref())?;
         let branch = item.branch.clone().filter(|b| !b.is_empty());
         Ok(Some(WorktreeIdentity {
             item_id: item.id.clone(),
@@ -769,16 +995,45 @@ impl Tx<'_> {
         }))
     }
 
+    /// Resolves a closed item's identity when its workspace is owned by a Node backend, including
+    /// remote directory and `RemoteGit` checkouts whose `cwd`/`repo` are empty on the Hub.
+    pub(crate) fn backend_tidy_identity(&self, item: &Item) -> Result<Option<WorktreeIdentity>> {
+        if !self.has_backend_workspace(&item.id)? {
+            return Ok(None);
+        }
+        let repo = self.local_backend_repo_for_session(item)?;
+        let cwd = if repo.is_empty() {
+            item.cwd
+                .clone()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_default()
+        } else {
+            self.item_worktree_dir(item)?
+                .or_else(|| item.cwd.clone().filter(|c| !c.is_empty()))
+                .unwrap_or_default()
+        };
+        let branch = item.branch.clone().filter(|b| !b.is_empty());
+        Ok(Some(WorktreeIdentity {
+            item_id: item.id.clone(),
+            cycle: item.cycle,
+            cwd,
+            repo,
+            branch,
+        }))
+    }
+
     fn workspace_tidied_identity(&self, item: &Item) -> Result<WorktreeIdentity> {
-        let cwd = self
-            .item_worktree_dir(item)?
-            .or_else(|| item.cwd.clone().filter(|c| !c.is_empty()))
-            .unwrap_or_else(|| self.cfg().worktrees.join(&item.id).to_string_lossy().into());
-        let repo = self
-            .db()
-            .project(item.project_id.as_deref())?
-            .map(|p| p.path)
-            .unwrap_or_default();
+        let repo = self.local_backend_repo_for_session(item)?;
+        let cwd = if repo.is_empty() {
+            item.cwd
+                .clone()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_default()
+        } else {
+            self.item_worktree_dir(item)?
+                .or_else(|| item.cwd.clone().filter(|c| !c.is_empty()))
+                .unwrap_or_default()
+        };
         let branch = item.branch.clone().filter(|b| !b.is_empty());
         Ok(WorktreeIdentity {
             item_id: item.id.clone(),
@@ -807,12 +1062,22 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Where the item's worktree goes on its Node: `(dir, branch)`.
+    /// Where the item's worktree goes on the Hub's local Node: `(dir, branch)`.
+    /// Returns `None` for remote-only or `RemoteGit`-only projects, or when the item is pinned or
+    /// initially placed onto a remote Node, so Hub-local worktree paths are never synthesized.
     pub(crate) fn planned_worktree(&self, item: &Item) -> Result<Option<(String, String)>> {
         let Some(p) = self.db().project(item.project_id.as_deref())? else {
             return Ok(None);
         };
-        if p.device_id != "hub" || p.kind != "git" || !p.worktree {
+        if p.kind != "git" || !p.worktree {
+            return Ok(None);
+        }
+        let (has_local_dir, pinned_or_planned_remote) = self.db().store().read(|r| {
+            let local_dir = steve_store::projects::active_local_directory_path(r, &p.id)?;
+            let remote = item_pinned_or_planned_remote(r, &item.id)?;
+            Ok::<_, steve_store::StoreError>((local_dir.is_some(), remote))
+        })?;
+        if !has_local_dir || pinned_or_planned_remote {
             return Ok(None);
         }
         Ok(Some((

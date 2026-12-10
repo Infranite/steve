@@ -28,6 +28,8 @@ struct CreateBody {
     #[serde(default)]
     deps: Vec<String>,
     #[serde(default)]
+    relations: Vec<steve_types::ItemRelationInput>,
+    #[serde(default)]
     project: Patch<String>,
     mode: Option<String>,
     client_id: Option<String>,
@@ -96,6 +98,36 @@ struct AddDepBody {
     dep: String,
 }
 
+/// Maximum target ID length accepted on item relation endpoints (matches item create `deps`).
+const MAX_ITEM_RELATION_TARGET_LEN: usize = 80;
+/// Maximum character length accepted for an item relation rationale.
+const MAX_ITEM_RELATION_REASON_CHARS: usize = 200;
+
+#[derive(serde::Deserialize)]
+struct RelationBody {
+    target: String,
+    kind: steve_types::ItemRelationKind,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RetypeRelationBody {
+    from_kind: steve_types::ItemRelationKind,
+    to_kind: steve_types::ItemRelationKind,
+    #[serde(default)]
+    direction: Option<steve_types::ItemRelationDirection>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct RemoveRelationQuery {
+    kind: steve_types::ItemRelationKind,
+    #[serde(default)]
+    direction: Option<steve_types::ItemRelationDirection>,
+}
+
 #[derive(serde::Deserialize)]
 struct SnoozeBody {
     label: Patch<String>,
@@ -118,6 +150,14 @@ pub(crate) async fn own_item(st: &AppState, ws: &str, id: &str) -> Result<Obj, A
     let (id, ws) = (id.to_string(), ws.to_string());
     st.read(move |r| Ok(own(r.item_get(&id)?, &ws, Noun::Item)?))
         .await
+}
+
+async fn own_task_item(st: &AppState, ws: &str, id: &str) -> Result<Obj, ApiError> {
+    let item = own_item(st, ws, id).await?;
+    if item.get("kind").and_then(Value::as_str) != Some("task") {
+        return Err(ApiError::not_found(Noun::Item.missing()));
+    }
+    Ok(item)
 }
 
 pub async fn create(
@@ -161,6 +201,16 @@ pub async fn create(
     if req.deps.len() > 200 || req.deps.iter().any(|s| !check_len(s, 1, 80)) {
         bad.push("deps".into());
     }
+    if req.relations.len() > steve_types::MAX_ITEM_RELATIONS
+        || req.relations.iter().any(|r| {
+            !check_len(r.target.as_str(), 1, MAX_ITEM_RELATION_TARGET_LEN)
+                || r.reason
+                    .as_deref()
+                    .is_some_and(|s| s.chars().count() > MAX_ITEM_RELATION_REASON_CHARS)
+        })
+    {
+        bad.push("relations".into());
+    }
     let mode = req.mode.unwrap_or_else(|| "start".into());
     if !matches!(mode.as_str(), "start" | "propose") {
         bad.push("mode".into());
@@ -183,6 +233,7 @@ pub async fn create(
         node,
         required_specialties,
         deps,
+        relations,
         project,
         client_id,
         ..
@@ -205,6 +256,7 @@ pub async fn create(
                 mode,
                 team,
                 deps,
+                relations,
                 node,
                 node_tags,
                 required_specialties,
@@ -215,6 +267,7 @@ pub async fn create(
     ok(item)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_now(
     st: &AppState,
     c: &Ctx,
@@ -224,13 +277,17 @@ async fn create_now(
     project: Option<Option<String>>,
     mode: String,
     team: Option<String>,
-    deps: Vec<String>,
+    mut deps: Vec<String>,
+    relations: Vec<steve_types::ItemRelationInput>,
     node: Option<String>,
     node_tags: Vec<String>,
     required_specialties: Vec<String>,
 ) -> Result<Value, ApiError> {
     for dep in &deps {
-        own_item(st, &c.ws, dep).await?;
+        own_task_item(st, &c.ws, dep).await?;
+    }
+    for rel in &relations {
+        own_task_item(st, &c.ws, rel.target.as_str()).await?;
     }
     if let Some(id) = team.as_deref() {
         let store =
@@ -285,6 +342,51 @@ async fn create_now(
         None if r.as_ref().is_some_and(|r| r.explicit_no_project) => Some(None),
         None => r.as_ref().and_then(|r| r.project.clone()).map(Some),
     };
+    // Merge blocking prerequisites BEFORE item creation so a blocked item enters wait state
+    // without launching an initial turn that would immediately cancel.
+    for rel in &relations {
+        if rel.kind == steve_types::ItemRelationKind::Blocks {
+            let target = rel.target.as_str().to_owned();
+            if !deps.iter().any(|d| d == &target) {
+                deps.push(target);
+            }
+        }
+    }
+    if let Some(ref route) = r {
+        let model_block_targets: Vec<String> = route
+            .relations
+            .iter()
+            .filter(|rel| {
+                rel.kind == steve_types::ItemRelationKind::Blocks
+                    && !relations.iter().any(|x| x.target.as_str() == rel.item)
+                    && !deps.iter().any(|d| d == &rel.item)
+            })
+            .map(|rel| rel.item.clone())
+            .collect();
+        if !model_block_targets.is_empty() {
+            let ws_check = c.ws.clone();
+            let live_targets = st
+                .read(move |rd| {
+                    let mut valid = Vec::new();
+                    for id in model_block_targets {
+                        if let Some(row) = rd.item_get(&id)?
+                            && row.get("workspace_id").and_then(Value::as_str)
+                                == Some(ws_check.as_str())
+                            && row.get("kind").and_then(Value::as_str) == Some("task")
+                        {
+                            valid.push(id);
+                        }
+                    }
+                    Ok(valid)
+                })
+                .await?;
+            for target in live_targets {
+                if !deps.iter().any(|d| d == &target) {
+                    deps.push(target);
+                }
+            }
+        }
+    }
     let item = st
         .domain
         .create_item(CreateItem {
@@ -300,12 +402,54 @@ async fn create_now(
             deps,
             project,
             tag_ids,
-            source: [steve_i18n::t!("hub.item.source_manual"), "manual".into()],
+            source: (
+                steve_i18n::t!("hub.item.source_manual"),
+                steve_types::ItemSourceKind::Manual,
+            ),
             mode,
             actor: c.me.clone(),
             opening: None,
         })
         .await?;
+    let created_id = str_of(&item, "id");
+    for rel in &relations {
+        if rel.target.as_str() == created_id {
+            continue;
+        }
+        st.domain
+            .add_item_relation(
+                &c.ws,
+                &created_id,
+                rel.target.as_str(),
+                rel.kind,
+                rel.reason.as_deref().unwrap_or_default(),
+                "structured",
+                &c.me,
+            )
+            .await?;
+    }
+    if let Some(ref route) = r {
+        let model_rels: Vec<(String, steve_types::ItemRelationKind, String, String)> = route
+            .relations
+            .iter()
+            .filter(|rel| {
+                rel.item != created_id && !relations.iter().any(|x| x.target.as_str() == rel.item)
+            })
+            .map(|rel| {
+                (
+                    rel.item.clone(),
+                    rel.kind,
+                    rel.why.clone(),
+                    "model".to_owned(),
+                )
+            })
+            .collect();
+        if !model_rels.is_empty() {
+            st.domain
+                .apply_item_relations(&c.ws, &created_id, model_rels, &c.me)
+                .await?;
+        }
+    }
     Ok(Value::Object(item))
 }
 
@@ -314,9 +458,15 @@ pub async fn get_one(
     Extension(c): Extension<Ctx>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    own_item(&st, &c.ws, &id).await?;
+    let item_obj = own_item(&st, &c.ws, &id).await?;
     let lifecycle = st.domain.lifecycle_view(&id).await?;
     let dependency_wait = st.domain.dependency_get(&id).await?;
+    let disk_usage = st.domain.item_disk_usage(&id);
+    let relations = if item_obj.get("kind").and_then(Value::as_str) == Some("task") {
+        st.domain.item_relations(&c.ws, &id).await?
+    } else {
+        Vec::new()
+    };
     let dispatch = super::bot_dispatch::store(&st).and_then(|s| {
         super::bot_dispatch::item_dispatch(s, &id, &c.ws)
             .inspect_err(|e| tracing::warn!(item = %id, "item dispatch detail unavailable: {e}"))
@@ -329,20 +479,30 @@ pub async fn get_one(
             .and_then(Value::as_array)
             .and_then(|arr| arr.get(1))
             .and_then(Value::as_str)
-            .map(str::to_owned);
+            .and_then(|code| code.parse::<steve_types::ItemSourceKind>().ok());
         let mut out = summary(r, i)?;
         let mut text = r
             .item_text(&c.ws, &id)?
             .ok_or_else(|| ApiError::not_found(Noun::Item.missing()))?;
-        super::slim::sanitize_item_text_for_display(&mut text, source_kind.as_deref());
+        super::slim::sanitize_item_text_for_display(&mut text, source_kind);
         out.extend(text);
         if let Some(dispatch) = dispatch {
             out.insert("dispatch".into(), dispatch);
+        }
+        if let Some(usage) = disk_usage {
+            out.insert(
+                "disk_usage".into(),
+                serde_json::to_value(usage).map_err(|e| ApiError::internal(e.to_string()))?,
+            );
         }
         if let Some(l) = lifecycle {
             out.insert("lifecycle".into(), l);
         }
         out.insert("dependency_wait".into(), dependency_wait);
+        out.insert(
+            "relations".into(),
+            serde_json::to_value(&relations).map_err(|e| ApiError::internal(e.to_string()))?,
+        );
         out.insert("cycles".into(), objs(r.item_cycles(&id)?));
         out.insert("planRounds".into(), objs(r.item_plan_rounds(&id)?));
         let mut timeline = r.timeline_list(&id)?;
@@ -368,9 +528,294 @@ pub async fn get_one(
         );
         out.insert("dependents".into(), json!(r.deps_dependents(&id)?));
         out.insert("thread".into(), r.thread_item(&id)?.unwrap_or(Value::Null));
+        let thread_ref = out.get("thread").cloned();
+        let goal_ref = out.get("goal").and_then(Value::as_str).map(str::to_owned);
+        let (origin, digest_rollup, digest_batch) = resolve_item_detail(
+            &r.0,
+            &c.ws,
+            &id,
+            &out,
+            thread_ref.as_ref().filter(|v| !v.is_null()),
+            goal_ref.as_deref(),
+        )?;
+        if let Some(origin) = origin {
+            out.insert("origin_view".into(), json!(origin));
+        }
+        if let Some(rollup) = digest_rollup {
+            out.insert("digest_rollup".into(), json!(rollup));
+        }
+        if let Some(batch) = digest_batch {
+            out.insert("digest_batch".into(), json!(batch));
+        }
+        let session_ids: Vec<String> = out
+            .get("sessionIds")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let t0 = std::time::Instant::now();
+        let session_subtasks = match r.session_subtasks_summaries(&c.ws, &session_ids) {
+            Ok(map) => {
+                let outcome = if map.values().any(|list| !list.is_empty()) {
+                    "ok"
+                } else {
+                    "empty"
+                };
+                metrics::histogram!(
+                    "steve_item_session_subtasks_read_seconds",
+                    "outcome" => outcome
+                )
+                .record(t0.elapsed().as_secs_f64());
+                metrics::counter!(
+                    "steve_item_session_subtasks_queries_total",
+                    "outcome" => outcome
+                )
+                .increment(1);
+                map
+            }
+            Err(err) => {
+                metrics::histogram!(
+                    "steve_item_session_subtasks_read_seconds",
+                    "outcome" => "error"
+                )
+                .record(t0.elapsed().as_secs_f64());
+                metrics::counter!(
+                    "steve_item_session_subtasks_queries_total",
+                    "outcome" => "error"
+                )
+                .increment(1);
+                return Err(err.into());
+            }
+        };
+        out.insert(
+            "sessionSubtasks".into(),
+            serde_json::to_value(&session_subtasks)
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+        );
         ok(Value::Object(out))
     })
     .await
+}
+
+/// Bounds origin excerpt length in item detail responses without truncating typical user prompts.
+const MAX_ORIGIN_TEXT_CHARS: usize = 240;
+
+fn clip_origin_text(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let head: String = trimmed.chars().take(max_chars).collect();
+    format!("{head}…")
+}
+
+fn resolve_item_detail(
+    store: &steve_store::Store,
+    ws: &str,
+    id: &str,
+    item: &Obj,
+    thread: Option<&Value>,
+    goal: Option<&str>,
+) -> std::result::Result<
+    (
+        Option<steve_types::ItemOriginView>,
+        Option<steve_types::DigestRollup>,
+        Option<steve_types::DigestBatchSummary>,
+    ),
+    crate::error::BackendError,
+> {
+    let created = item.get("created").and_then(Value::as_i64);
+    let source_arr = item.get("source").and_then(Value::as_array);
+    let source_label = source_arr
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let source_code = source_arr
+        .and_then(|a| a.get(1))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let parent_item_id = item
+        .get("parent")
+        .and_then(|p| p.get("item"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let goal_str = goal.unwrap_or("");
+    let thread_origin_msg = thread
+        .and_then(|t| t.get("origin_msg"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .and_then(|msg_id| store.messages().get(msg_id).ok().flatten())
+        .filter(|m| m.workspace_id == ws);
+
+    store
+        .read(|sr| -> steve_store::Result<_> {
+            let digest_rollup = steve_digest::rollup::compute_parent(sr, ws, id)?;
+            let digest_batch = if digest_rollup.is_none() {
+                steve_digest::rollup::compute_child(sr, ws, id)?
+            } else {
+                None
+            };
+
+            let origin = if let Some(ref rollup) = digest_rollup {
+                let parent = steve_store::digest::batches_on(sr).parent_by_item(ws, id)?;
+                let backlog = parent
+                    .as_ref()
+                    .map(|p| p.backlog_initial)
+                    .unwrap_or(rollup.progress.backlog_initial);
+                Some(steve_types::ItemOriginView {
+                    kind: "digest_parent".into(),
+                    label: steve_i18n::t!("hub.item.origin.digest_parent"),
+                    text: steve_i18n::t!(
+                        "hub.item.origin.digest_parent_text",
+                        name = rollup.schedule_name,
+                        day = rollup.local_day,
+                        backlog = backlog
+                    ),
+                    author: None,
+                    created,
+                    href: Some("#/auto/schedules".into()),
+                    schedule_id: Some(rollup.flow_id.clone()),
+                    schedule_name: Some(rollup.schedule_name.clone()),
+                    backlog_count: Some(backlog),
+                    parent_item_id: None,
+                    batch_no: None,
+                })
+            } else if let Some(ref batch) = digest_batch {
+                Some(steve_types::ItemOriginView {
+                    kind: "digest_batch".into(),
+                    label: steve_i18n::t!("hub.item.origin.digest_batch", n = batch.batch_no),
+                    text: steve_i18n::t!(
+                        "hub.item.origin.digest_batch_text",
+                        name = batch.schedule_name,
+                        n = batch.batch_no,
+                        backlog = batch.backlog_at_start
+                    ),
+                    author: None,
+                    created,
+                    href: Some(format!("#/items/{}", batch.parent_item_id)),
+                    schedule_id: Some(batch.flow_id.clone()),
+                    schedule_name: Some(batch.schedule_name.clone()),
+                    backlog_count: Some(batch.backlog_at_start),
+                    parent_item_id: Some(batch.parent_item_id.clone()),
+                    batch_no: Some(batch.batch_no),
+                })
+            } else if let Some(ref msg) = thread_origin_msg {
+                Some(steve_types::ItemOriginView {
+                    kind: "thread".into(),
+                    label: steve_i18n::t!("hub.item.origin.thread"),
+                    text: clip_origin_text(&msg.text, MAX_ORIGIN_TEXT_CHARS),
+                    author: Some(msg.author.clone()),
+                    created: Some(msg.created),
+                    href: Some(format!("#/?msg={}", msg.id)),
+                    schedule_id: None,
+                    schedule_name: None,
+                    backlog_count: None,
+                    parent_item_id: None,
+                    batch_no: None,
+                })
+            } else {
+                let flow_runs = steve_store::base::links::Links(sr).destinations(
+                    ws,
+                    &steve_store::base::ObjRef::new("item", id),
+                    "from",
+                    "flow_run",
+                )?;
+                if let Some(run_id) = flow_runs.first()
+                    && let Some(run) = steve_store::RunRows(sr).get(run_id)?
+                {
+                    let sched = steve_store::Schedules(sr).get(&run.flow_id)?;
+                    let (kind, label, sched_name) = match &sched {
+                        Some(s) => (
+                            "schedule".to_owned(),
+                            steve_i18n::t!("hub.item.origin.schedule", name = s.name),
+                            Some(s.name.clone()),
+                        ),
+                        None => (
+                            "flow".to_owned(),
+                            steve_i18n::t!("hub.item.origin.flow"),
+                            None,
+                        ),
+                    };
+                    Some(steve_types::ItemOriginView {
+                        kind,
+                        label,
+                        text: clip_origin_text(goal_str, MAX_ORIGIN_TEXT_CHARS),
+                        author: None,
+                        created: Some(run.started),
+                        href: Some(match &sched {
+                            Some(_) => "#/auto/schedules".into(),
+                            None => format!("#/auto/rule/{}", run.flow_id),
+                        }),
+                        schedule_id: Some(run.flow_id),
+                        schedule_name: sched_name,
+                        backlog_count: None,
+                        parent_item_id,
+                        batch_no: None,
+                    })
+                } else if let Some(ref pid) = parent_item_id
+                    && let Some((parent_title, _)) =
+                        steve_store::item_repo::item_brief(sr, ws, pid)?
+                {
+                    Some(steve_types::ItemOriginView {
+                        kind: "subitem".into(),
+                        label: steve_i18n::t!("hub.item.origin.subitem"),
+                        text: parent_title,
+                        author: None,
+                        created,
+                        href: Some(format!("#/items/{pid}")),
+                        schedule_id: None,
+                        schedule_name: None,
+                        backlog_count: None,
+                        parent_item_id: Some(pid.clone()),
+                        batch_no: None,
+                    })
+                } else {
+                    let kind = source_code.as_deref().unwrap_or("manual").to_owned();
+                    let label = match source_code.as_deref() {
+                        Some("chan") => steve_i18n::t!("hub.item.origin.channel"),
+                        Some("mail") => steve_i18n::t!("hub.item.origin.mail"),
+                        Some("github") => "GitHub".to_owned(),
+                        Some("a2a") => steve_i18n::t!("hub.item.origin.a2a"),
+                        Some("propose" | "proposal") => steve_i18n::t!("hub.item.origin.proposal"),
+                        Some("sched") => source_label
+                            .clone()
+                            .unwrap_or_else(|| steve_i18n::t!("hub.item.origin.flow")),
+                        Some("manual") => steve_i18n::t!("hub.item.origin.manual"),
+                        _ => source_label
+                            .clone()
+                            .unwrap_or_else(|| steve_i18n::t!("hub.item.origin.manual")),
+                    };
+                    let fallback_text = if !goal_str.trim().is_empty() {
+                        clip_origin_text(goal_str, MAX_ORIGIN_TEXT_CHARS)
+                    } else {
+                        item.get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned()
+                    };
+                    Some(steve_types::ItemOriginView {
+                        kind,
+                        label,
+                        text: fallback_text,
+                        author: None,
+                        created,
+                        href: None,
+                        schedule_id: None,
+                        schedule_name: None,
+                        backlog_count: None,
+                        parent_item_id,
+                        batch_no: None,
+                    })
+                }
+            };
+
+            Ok((origin, digest_rollup, digest_batch))
+        })
+        .map_err(|e| crate::error::BackendError::msg(e.to_string()))
 }
 
 pub async fn dependency_get(
@@ -723,6 +1168,55 @@ fn render_hub_timeline(code: &str, params: &Value) -> Option<String> {
         "hub.item.timeline.snooze_set" => {
             steve_i18n::t!("hub.item.timeline.snooze_set", l = s("l"))
         }
+        "hub.item.timeline.plugin_install.approved" => steve_i18n::t!(
+            "hub.item.timeline.plugin_install.approved",
+            store = s("store"),
+            plugin = s("plugin"),
+            version = s("version"),
+        ),
+        "hub.item.timeline.plugin_install.failed" => steve_i18n::t!(
+            "hub.item.timeline.plugin_install.failed",
+            store = s("store"),
+            plugin = s("plugin"),
+            detail = s("detail"),
+        ),
+        code if steve_types::PreauthorizedActionClass::from_trace_code(code).is_some() => {
+            match steve_types::PreauthorizedActionClass::from_trace_code(code)
+                .expect("checked above")
+            {
+                steve_types::PreauthorizedActionClass::PublicRepoPush => {
+                    if s("action") == "push_branch_pr_open_failed" {
+                        steve_i18n::t!(
+                            "hub.item.timeline.preauthorized.public_repo_push_pr_failed",
+                            repo = s("repo"),
+                            branch = s("branch"),
+                            sha = s("head_sha_short"),
+                            error = s("error"),
+                        )
+                    } else {
+                        steve_i18n::t!(
+                            "hub.item.timeline.preauthorized.public_repo_push",
+                            repo = s("repo"),
+                            branch = s("branch"),
+                            pr = params.get("pr_number").and_then(Value::as_i64).unwrap_or(0),
+                            url = s("pr_url"),
+                        )
+                    }
+                }
+                steve_types::PreauthorizedActionClass::PluginRepoMerge => steve_i18n::t!(
+                    "hub.item.timeline.preauthorized.plugin_repo_merge",
+                    repo = s("repo"),
+                    pr = params.get("pr_number").and_then(Value::as_i64).unwrap_or(0),
+                    sha = s("head_sha_short"),
+                ),
+                steve_types::PreauthorizedActionClass::PluginInstall => steve_i18n::t!(
+                    "hub.item.timeline.preauthorized.plugin_install",
+                    store = s("store"),
+                    plugin = s("plugin"),
+                    version = s("version"),
+                ),
+            }
+        }
         "hub.session.linked_existing" => steve_i18n::t!("hub.session.linked_existing"),
         _ => return None,
     })
@@ -843,7 +1337,7 @@ pub async fn design_gate(
     Path(id): Path<String>,
     b: Bytes,
 ) -> ApiResult {
-    if c.user.get("role").and_then(Value::as_str) != Some("owner") {
+    if !super::is_hub_admin(&c) {
         return Err(ApiError::Json(
             403,
             steve_i18n::t!("hub.item.design_gate_owner_only"),
@@ -1023,6 +1517,94 @@ pub async fn rm_dep(
     ok_true()
 }
 
+pub async fn add_relation(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path(id): Path<String>,
+    b: Bytes,
+) -> ApiResult {
+    own_task_item(&st, &c.ws, &id).await?;
+    let req: RelationBody = json_body(&b)?;
+    let target = req.target.trim().to_string();
+    if !check_len(&target, 1, MAX_ITEM_RELATION_TARGET_LEN) {
+        return Err(ApiError::Invalid(vec!["target".into()]));
+    }
+    if req
+        .reason
+        .as_deref()
+        .is_some_and(|s| s.chars().count() > MAX_ITEM_RELATION_REASON_CHARS)
+    {
+        return Err(ApiError::Invalid(vec!["reason".into()]));
+    }
+    own_task_item(&st, &c.ws, &target).await?;
+    st.domain
+        .add_item_relation(
+            &c.ws,
+            &id,
+            &target,
+            req.kind,
+            req.reason.as_deref().unwrap_or_default(),
+            "manual",
+            &c.me,
+        )
+        .await?;
+    ok_true()
+}
+
+pub async fn retype_relation(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path((id, target)): Path<(String, String)>,
+    b: Bytes,
+) -> ApiResult {
+    own_task_item(&st, &c.ws, &id).await?;
+    own_task_item(&st, &c.ws, &target).await?;
+    let req: RetypeRelationBody = json_body(&b)?;
+    if req
+        .reason
+        .as_deref()
+        .is_some_and(|s| s.chars().count() > MAX_ITEM_RELATION_REASON_CHARS)
+    {
+        return Err(ApiError::Invalid(vec!["reason".into()]));
+    }
+    st.domain
+        .retype_item_relation(
+            &c.ws,
+            &id,
+            &target,
+            req.from_kind,
+            req.to_kind,
+            req.direction
+                .unwrap_or(steve_types::ItemRelationDirection::Outgoing),
+            req.reason,
+            &c.me,
+        )
+        .await?;
+    ok_true()
+}
+
+pub async fn rm_relation(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path((id, target)): Path<(String, String)>,
+    Query(q): Query<RemoveRelationQuery>,
+) -> ApiResult {
+    own_task_item(&st, &c.ws, &id).await?;
+    own_task_item(&st, &c.ws, &target).await?;
+    st.domain
+        .remove_item_relation(
+            &c.ws,
+            &id,
+            &target,
+            q.kind,
+            q.direction
+                .unwrap_or(steve_types::ItemRelationDirection::Outgoing),
+            &c.me,
+        )
+        .await?;
+    ok_true()
+}
+
 pub async fn snooze(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
@@ -1139,7 +1721,7 @@ pub async fn lifecycle(
         goal,
         result,
     } = req;
-    if command == "finish" && c.user.get("role").and_then(Value::as_str) != Some("owner") {
+    if command == "finish" && !super::is_hub_admin(&c) {
         return Err(ApiError::Json(
             403,
             steve_i18n::t!("hub.item.finish_owner_only"),
@@ -1426,6 +2008,9 @@ fn map_wf_snapshot(
                 error_message: a.error_message,
                 created_at: a.created_at,
                 settled_at: a.settled_at,
+                child_sessions: child
+                    .map(|ch| ch.child_sessions.clone())
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -1694,6 +2279,41 @@ pub async fn git_diff(
     }
 }
 
+/// Reclaim build artifacts inside one item's worktree and/or scratch directory while keeping source and deliverables.
+#[allow(clippy::result_large_err)]
+pub async fn reclaim_artifacts(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    own_item(&st, &c.ws, &id).await?;
+    if steve_store::base::Viewer::bare(&c.ws, &c.me).is_service() {
+        return Err(ApiError::Json(
+            403,
+            steve_i18n::t!("hub.item.reclaim_owner_only"),
+        ));
+    }
+    let (ws, me) = (c.ws.clone(), c.me.clone());
+    let allowed = st
+        .read(move |r| {
+            r.0.read(|tx| {
+                Ok::<_, steve_store::StoreError>(
+                    steve_store::Members::new(tx).is_owner(&ws, &me)?
+                        || super::is_hub_admin_in_db(tx, &me)?,
+                )
+            })
+            .map_err(|e| ApiError::internal(e.to_string()))
+        })
+        .await?;
+    if !allowed {
+        return Err(ApiError::Json(
+            403,
+            steve_i18n::t!("hub.item.reclaim_owner_only"),
+        ));
+    }
+    ok(st.domain.reclaim_item_artifacts(&id, &c.me).await?)
+}
+
 /// Routes mounted behind the shared API login and body-limit layers.
 pub(crate) fn routes() -> axum::Router<super::AppState> {
     use super::*;
@@ -1710,6 +2330,10 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route("/items/{id}/git", get(items::git))
         .route("/items/{id}/git/diff", get(items::git_diff))
         .route("/items/{id}/actions", post(items::actions))
+        .route(
+            "/items/{id}/reclaim-artifacts",
+            post(items::reclaim_artifacts),
+        )
         .route("/items/{id}/lifecycle", post(items::lifecycle))
         .route(
             "/items/{id}/dependency-wait",
@@ -1723,6 +2347,11 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route("/items/{id}/handoff", post(items::handoff))
         .route("/items/{id}/deps", post(items::add_dep))
         .route("/items/{id}/deps/{dep}", delete(items::rm_dep))
+        .route("/items/{id}/relations", post(items::add_relation))
+        .route(
+            "/items/{id}/relations/{target}",
+            patch(items::retype_relation).delete(items::rm_relation),
+        )
         .route("/items/{id}/snooze", post(items::snooze))
         .route("/items/{id}/panels", get(items::panels))
         .route(

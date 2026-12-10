@@ -811,7 +811,19 @@ fn parent_item_bot_is_excluded_from_independent_review_gate() {
                 title: "Parent item".into(),
                 goal: "Split work and verify independent review".into(),
                 bot_id: "bot-parent".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: Some("usr_dev".into()),
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member {
+                        id: "usr_dev".into(),
+                    },
+                },
             },
         )
         .unwrap()
@@ -989,6 +1001,21 @@ fn parent_item_bot_is_excluded_from_independent_review_gate() {
         ReviewGateVerdict::Verified {
             review_call_id: rev2_call_id,
         }
+    );
+    assert!(
+        !t.store
+            .read(|r| WorkflowRuns(r).is_review_item("child-work-parent-excl"))
+            .unwrap()
+    );
+    assert!(
+        t.store
+            .read(|r| WorkflowRuns(r).is_review_item("child-rev-third-bot"))
+            .unwrap()
+    );
+    assert!(
+        !t.store
+            .read(|r| WorkflowRuns(r).is_review_item("nonexistent-item"))
+            .unwrap()
     );
 }
 

@@ -63,7 +63,7 @@ export function RunningCard({ id, offline }: { id: string | null; offline: boole
       </details>}
       {request && <Dialog open onOpenChange={open => !open && setRequest(null)}><DialogContent className="sm:max-w-xl">
         <DialogHeader><DialogTitle>{t("devices:work.answer")}</DialogTitle><DialogDescription>{card?.i.t}</DialogDescription></DialogHeader>
-        {card ? <DecisionCard i={card.i} w={card.w} /> : <p className="type-callout text-muted-foreground">{t("devices:work.answered")}</p>}
+        {card ? <DecisionCard key={card.w.decision} i={card.i} w={card.w} /> : <p className="type-callout text-muted-foreground">{t("devices:work.answered")}</p>}
       </DialogContent></Dialog>}
     </DCard>
   )

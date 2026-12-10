@@ -57,10 +57,11 @@ function Fact({ icon, children, k }: { icon: React.ReactNode; children: React.Re
 }
 
 /** The event's details, for the panel beside the grid and for a phone's page */
-export function EventBody({ id, tz, now, colors }: { id: string; tz: string; now: number; colors: Colors }) {
+export function EventBody({ id, tz, now, colors, pausedCalIds }: { id: string; tz: string; now: number; colors: Colors; pausedCalIds?: ReadonlySet<string> }) {
   const t = useT(), title = useTitle()
   const { e, err, missing } = useEvent(id)
   if (!e) return err ? <Blank data-cal-event-missing>{missing ? t("calendar:detail.missing") : err}</Blank> : <Loading className="py-10" />
+  const isPaused = !!pausedCalIds?.has(e.calendar.id)
   const color = colors.get(e.calendar.id) ?? "var(--series-other)", url = safeUrl(e.meeting_url)
   const until = e.all_day ? null : untilText(e.start_ms, e.end_ms, now)
   const sameDay = e.all_day || dayIn(e.start_ms, tz) === dayIn(e.end_ms - 1, tz)
@@ -101,6 +102,7 @@ export function EventBody({ id, tz, now, colors }: { id: string; tz: string; now
       )}
       <div className="flex flex-col gap-1 border-t pt-3 type-footnote text-muted-foreground">
         {e.as_of && <span data-cal-as-of>{t("calendar:detail.asOf", { when: e.as_of.startsWith(dayIn(now, tz)) ? e.as_of.slice(11) : e.as_of })}</span>}
+        {isPaused && <span className="text-attention" data-cal-detail-paused>{t("calendar:detail.pausedNote")}</span>}
         <span>{t("calendar:detail.readOnly")}</span>
       </div>
     </div>

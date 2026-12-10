@@ -1,22 +1,15 @@
 // What finishing an upgrade takes, per installation. node --test loads this directly, so imports carry .ts extensions.
 import { t } from "./i18n/index.ts"
-import type { UpdateOperation, UpdateProgress, UpdateState } from "@/updates"
+import type { UpdateDrainRequest, UpdateOperation, UpdateProgress, UpdateState } from "@/updates"
 
 /** How the Hub was installed (Hub `upgrades/install.rs`). Paths are only sent to the instance manager. */
-export type InstallKind = "managed" | "local_release" | "legacy_macos_service" | "release_script" | "source" | "external"
-export type LegacyMacosServiceKind = "run_sh" | "run_managed_sh"
-export type CapabilityReasonCode = "legacy_macos_service"
-export type Install = { kind: InstallKind; home?: string; release?: string | null; repo?: string | null; legacy_service?: LegacyMacosServiceKind | null }
+export type InstallKind = "managed" | "local_release" | "source" | "external"
+export type Install = { kind: InstallKind; home?: string; release?: string | null; repo?: string | null }
 export type GuideStep = { title: string; command?: string; note?: string }
 export type Guide = { label: string; summary: string; steps: GuideStep[]; backup: string; recovery: string[] }
 
 /** the name of an installation kind, in the UI language */
 export const installLabel = (kind: InstallKind) => t(`pages:guide.install.${kind}`)
-
-/** What it takes before Settings · 关于 can upgrade this installation itself (a local_release install says
- * what it lacks in the Hub's reason). */
-export const enableOneClick = (kind: InstallKind): string | undefined =>
-  kind === "release_script" ? t(`pages:guide.enable.${kind}`) : undefined
 
 const sh = (s: string) => /^[\w@%+=:,./~-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`
 
@@ -24,53 +17,14 @@ const sh = (s: string) => /^[\w@%+=:,./~-]+$/.test(s) ? s : `'${s.replace(/'/g, 
 export const serviceCommands = (home: string) => ["status", "doctor"].map(action =>
   `steve hub ${action} --home ${sh(home)}`)
 
-/** One-shot macOS migration command using only the Rust binary inside the new release package. */
-export function macosOneShotUpgradeCommand(home: string, version?: string | null, repository?: string | null): string {
-  const h = sh(home)
-  const v = version?.trim().replace(/^v/, "")
-  if (v) {
-    const repo = repository?.trim() || "Infranite/steve"
-    return `rm -rf /tmp/steve-upgrade && mkdir -p /tmp/steve-upgrade && curl -fsSL https://github.com/${repo}/releases/download/v${v}/steve-${v}-aarch64-apple-darwin.tar.gz | tar -xz -C /tmp/steve-upgrade && /tmp/steve-upgrade/bin/steve-hub --local-release upgrade-macos --home ${h}`
-  }
-  return `brew upgrade steve && "$(brew --prefix steve)/libexec/bin/steve-hub" --local-release upgrade-macos --home ${h}`
-}
-
-/** Manual rollback command restoring v0.12.0 release symlinks and original LaunchAgent plist. */
-export const macosRollbackCommand = (home: string) =>
-  `${sh(home)}/current/bin/steve-hub --local-release rollback-macos --home ${sh(home)}`
-
-/** Confirmation command archiving rollback metadata after verifying the upgraded Hub is stable. */
-export const macosConfirmCommand = (home: string) =>
-  `${sh(home)}/current/bin/steve-hub --local-release confirm-macos --home ${sh(home)}`
-
 /** Commands for an installation Steve does not switch itself, with this machine's paths filled in. */
-export function upgradeGuide(install: Install, version: string, repository?: string): Guide {
+export function upgradeGuide(install: Install, version: string): Guide {
   const v = version.replace(/^v/, ""), tag = v ? `v${v}` : ""
   const rawHome = install.home || "~/.steve"
   const home = sh(rawHome)
   const repo = install.repo ? sh(install.repo) : t("pages:guide.repoPlaceholder")
   const verify: GuideStep = { title: t("pages:guide.verify.title"), note: t("pages:guide.verify.note", { v }) }
   switch (install.kind) {
-    case "legacy_macos_service": return {
-      label: t("pages:guide.legacyMacos.label"),
-      summary: t("pages:guide.legacyMacos.summary"),
-      steps: [
-        {
-          title: t("pages:guide.legacyMacos.upgrade"),
-          command: macosOneShotUpgradeCommand(rawHome, v, repository),
-          note: t("pages:guide.legacyMacos.upgradeNote"),
-        },
-        ...(v ? [verify] : []),
-      ],
-      backup: t("pages:guide.legacyMacos.backup", { home }),
-      recovery: [
-        t("pages:guide.legacyMacos.autoRollback"),
-        t("pages:guide.legacyMacos.manualRollback", {
-          command: macosRollbackCommand(rawHome),
-          confirm: macosConfirmCommand(rawHome),
-        }),
-      ],
-    }
     case "local_release": return {
       label: t("pages:guide.local.label"),
       summary: t("pages:guide.local.summary"),
@@ -83,20 +37,6 @@ export function upgradeGuide(install: Install, version: string, repository?: str
       recovery: [
         t("pages:guide.local.before"),
         t("pages:guide.local.after", { home }),
-      ],
-    }
-    case "release_script": return {
-      label: t("pages:guide.script.label"),
-      summary: t("pages:guide.script.summary"),
-      steps: [
-        { title: t("pages:guide.script.main"), command: `steve hub doctor --home ${home}`, note: t("pages:guide.script.mainNote", { tag }) },
-        { title: t("pages:guide.script.release"), command: `steve setup --home ${home}`, note: t("pages:guide.script.releaseNote") },
-        verify,
-      ],
-      backup: t("pages:guide.script.backup", { home }),
-      recovery: [
-        t("pages:guide.script.health", { home }),
-        t("pages:guide.script.manual", { home, command: `steve hub restart --home ${home}` }),
       ],
     }
     case "source": return {
@@ -214,3 +154,33 @@ export function operationTitle(op: Pick<UpdateOperation, "phase" | "version" | "
 /** A failure after the irreversible commit boundary: the new version and database stay in place. */
 export const committedFailure = (op: UpdateOperation) =>
   op.phase === "failed" && op.error_code === "committed_startup_failed"
+
+export type DrainRequestGroup = { method: string; route: string; count: number; oldestAgeMs: number }
+
+/** Group per-permit HTTP drain blockers by `(method, route)`, sorted by oldest age first. */
+export function summarizeDrainRequests(
+  requests: readonly UpdateDrainRequest[] | undefined,
+  opts: { active: boolean; now?: number },
+): DrainRequestGroup[] {
+  if (!requests?.length) return []
+  const now = opts.now ?? Date.now()
+  const grouped = new Map<string, DrainRequestGroup>()
+  for (const r of requests) {
+    const method = r.method || "HTTP"
+    const route = r.route || "unmatched"
+    const liveAge = opts.active && r.started_at > 0 ? Math.max(r.age_ms, Math.max(0, now - r.started_at)) : Math.max(0, r.age_ms)
+    const key = `${method} ${route}`
+    const existing = grouped.get(key)
+    if (existing) {
+      existing.count += 1
+      if (liveAge > existing.oldestAgeMs) existing.oldestAgeMs = liveAge
+    } else {
+      grouped.set(key, { method, route, count: 1, oldestAgeMs: liveAge })
+    }
+  }
+  return Array.from(grouped.values()).sort((a, b) => b.oldestAgeMs - a.oldestAgeMs)
+}
+
+/** Show the captured drain view while draining, or when draining timed out and retained blockers. */
+export const showUpgradeDrain = (op: Pick<UpdateOperation, "phase" | "drain">) =>
+  !!op.drain && (op.phase === "draining" || (op.phase === "failed" && !op.drain.ready))

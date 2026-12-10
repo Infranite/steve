@@ -661,11 +661,6 @@ impl HealthWatch {
         let nodes = self
             .read_store(|r| steve_store::nodes::list_live(r))
             .await?;
-        let linked: BTreeSet<String> = self
-            .nodes
-            .as_ref()
-            .map(|svc| svc.registry.linked().into_iter().collect())
-            .unwrap_or_default();
         let local_pid = inspect::read_local_node_pid(&self.data_dir);
         let mut behind_map = self
             .version_behind_since
@@ -675,12 +670,16 @@ impl HealthWatch {
 
         let mut out = Vec::with_capacity(nodes.len());
         for node in nodes {
-            let is_linked = linked.contains(&node.node_id);
-            let upgrade_only = self
+            let snap = self
                 .nodes
                 .as_ref()
-                .and_then(|svc| svc.registry.conn(&node.node_id))
-                .is_some_and(|c| !c.is_closed() && c.is_upgrade());
+                .map(|svc| svc.fleet.link_snapshot(&node.node_id));
+            let is_linked = snap
+                .as_ref()
+                .is_some_and(crate::nodes::LinkSnapshot::linked);
+            let upgrade_only = snap
+                .as_ref()
+                .is_some_and(crate::nodes::LinkSnapshot::upgrade_only);
 
             let (reported_version, version_outdated) = if node.local {
                 let ver = local_pid.as_ref().and_then(|p| p.version.clone());
@@ -689,10 +688,10 @@ impl HealthWatch {
                     .is_some_and(|v| !v.is_empty() && v != self.hub_version);
                 (ver, outdated)
             } else if let Some(svc) = &self.nodes {
-                let seen = svc
-                    .upgrades
-                    .get()
-                    .and_then(|u| u.seen(&node.node_id))
+                let seen = snap
+                    .as_ref()
+                    .and_then(|s| s.generation)
+                    .and_then(|g| svc.upgrades.get()?.seen_for_generation(&node.node_id, g))
                     .and_then(|s| s.build);
                 let ver = seen.as_ref().map(|b| b.version.clone());
                 let outdated = upgrade_only
@@ -1013,12 +1012,8 @@ async fn require_workspace_owner(st: &AppState, c: &Ctx) -> Result<(), ApiError>
     Ok(())
 }
 
-fn is_instance_owner(c: &Ctx) -> bool {
-    c.user.get("role").and_then(Value::as_str) == Some("owner")
-}
-
 fn require_instance_owner(c: &Ctx) -> Result<(), ApiError> {
-    if !is_instance_owner(c) {
+    if !crate::api::is_hub_admin(c) {
         return Err(ApiError::Json(
             403,
             "only the instance owner can access installation health watch".into(),
@@ -1139,7 +1134,7 @@ pub async fn handle_decision_resolve(
             if is_orphan_card {
                 require_instance_owner(c)?;
             }
-            let mode = if is_instance_owner(c) {
+            let mode = if crate::api::is_hub_admin(c) {
                 OrphanSweepMode::Force
             } else {
                 OrphanSweepMode::Skip

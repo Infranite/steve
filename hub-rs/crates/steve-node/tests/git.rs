@@ -115,6 +115,7 @@ impl T {
                 path: root.join("work"),
                 display: "~/work".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 0,
@@ -208,19 +209,35 @@ fn query(w: &WorkspaceRef) -> GitQuery {
 
 #[tokio::test]
 async fn git_authentication_failure_is_reported_for_fetch_and_worktree_instead_of_falling_back() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"steve-test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+
     let t = T::new();
     let p = t.proj();
     sh(
         &p,
-        &["remote", "set-url", "origin", "ssh://127.0.0.1/fixture.git"],
-    );
-    sh(&p, &["config", "ssh.variant", "simple"]);
-    sh(
-        &p,
         &[
-            "config",
-            "core.sshCommand",
-            r#"sh -c 'echo fixture-private-error: Permission denied \(publickey\). >&2; exit 1'"#,
+            "remote",
+            "set-url",
+            "origin",
+            &format!("http://127.0.0.1:{port}/fixture.git"),
         ],
     );
     let n = t.node();
@@ -249,6 +266,7 @@ async fn git_authentication_failure_is_reported_for_fetch_and_worktree_instead_o
                 branch: branch.into(),
                 base: None,
                 at: None,
+                review: false,
             },
         },
     ))
@@ -266,6 +284,7 @@ async fn git_authentication_failure_is_reported_for_fetch_and_worktree_instead_o
         other => panic!("authentication was not reported: {other:?}"),
     }
     assert!(sh(&p, &["branch", "--list", branch]).is_empty());
+    server.abort();
 }
 
 /// A push of `BRANCH` at what it is now to `url`, against the facts as they are now.

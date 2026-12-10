@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::contacts::{HandleSearch, PartyHooks, Ports};
+use crate::contacts::{HandleSearch, MergeContext, PartyHooks, Ports, SplitContext};
 use crate::{ApiError, ApiResult, Registry};
 
 pub use api::routes;
@@ -85,39 +85,35 @@ impl PartyHooks for AccountHooks {
         for a in &accounts {
             steve_store::Accounts(w).delete(&a.id)?;
             w.emit(service::account_event(ws, &a.id));
+            w.emit(service::account_config_event(ws, &a.id));
         }
         Ok(())
     }
 
-    /// Moves `from`'s accounts to `into`.
-    fn on_merge(
-        &self,
-        w: &mut steve_store::W<'_>,
-        ws: &str,
-        from: &str,
-        into: &str,
-    ) -> ApiResult<Value> {
+    /// Moves `ctx.from`'s accounts to `ctx.into`.
+    fn on_merge(&self, w: &mut steve_store::W<'_>, ctx: &MergeContext<'_>) -> ApiResult<Value> {
         let mut accounts = steve_store::Accounts(w);
         let ids: Vec<_> = accounts
-            .of_party(ws, from)?
+            .of_party(ctx.ws, ctx.from)?
             .into_iter()
             .map(|a| a.id)
             .collect();
-        let moved = accounts.move_party(ws, &ids, from, into)?;
+        let moved = accounts.move_party(ctx.ws, &ids, ctx.from, ctx.into)?;
         for id in &moved {
-            w.emit(service::account_event(ws, id));
+            w.emit(service::account_event(ctx.ws, id));
+            if ctx.origin == crate::contacts::MergeOrigin::Confirmed {
+                w.emit(service::account_config_event(ctx.ws, id));
+            }
         }
         Ok(json!({ "accounts": moved }))
     }
 
-    /// Moves the accounts recorded by [`AccountHooks::on_merge`] back to `from`, if they are still on
-    /// `into` (one moved by hand since stays where you put it).
+    /// Moves the accounts recorded by [`AccountHooks::on_merge`] back to `ctx.from`, if they are still on
+    /// `ctx.into` (one moved by hand since stays where you put it).
     fn on_split(
         &self,
         w: &mut steve_store::W<'_>,
-        ws: &str,
-        from: &str,
-        into: &str,
+        ctx: &SplitContext<'_>,
         moved: &Value,
     ) -> ApiResult<()> {
         let ids: Vec<String> = moved
@@ -130,8 +126,9 @@ impl PartyHooks for AccountHooks {
                     .collect()
             })
             .unwrap_or_default();
-        for id in steve_store::Accounts(w).move_party(ws, &ids, into, from)? {
-            w.emit(service::account_event(ws, &id));
+        for id in steve_store::Accounts(w).move_party(ctx.ws, &ids, ctx.into, ctx.from)? {
+            w.emit(service::account_event(ctx.ws, &id));
+            w.emit(service::account_config_event(ctx.ws, &id));
         }
         Ok(())
     }

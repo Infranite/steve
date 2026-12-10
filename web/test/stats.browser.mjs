@@ -25,7 +25,7 @@ const core = {
   spend: { est: 18.4, reported: 0, unpriced_tokens: 500, unpriced: { "mystery-1": 500 }, saved_by_cache: 9.1, by_source: { agent: 16, gateway: 2.4 }, gateway_by_purpose: {}, priced_by: { table: 4_000_000, models_dev: 1_999_500 }, catalog: { synced: Date.now() - 3600000, tried: Date.now() - 600000, error: "连接 Models.dev 超时", models: 8536 } },
   throughput: { created: sum(created), created_by_source: {}, done: sum(done), dropped: 1, drop_rate: 0.14, wip: 7, delivered: 7, delivered_auto: 2, delivered_manual: 5, net: 2 },
   time: { lead: P(5 * H, 20 * H), cycle: P(3 * H, 9 * H), first_deliver: P(2 * H, 6 * H), wait: P(1.5 * H, 8 * H), agent: P(2 * H, 5 * H), other: P(1 * H, 3 * H), releases: 4, released: 3, release_success_rate: 0.75, not_released: 0, accept_to_release: P(H / 4, H) },
-  quality: { first_pass: 0.66, first_pass_n: 6, reworks: 2, reworks_per_done: 0.33, fails: { stall: 1, error: 2, restart: 0, release: 1, other: 0 }, stalled_then_done: 0, rollbacks: 0, release_unknown: 0, turn_error_rate: 0.017, reopened: 0 },
+  quality: { first_pass: 0.66, first_pass_n: 6, reworks: 2, reworks_per_done: 0.33, fails: { stall: 1, error: 2, restart: 0, release: 1, other: 0 }, fails_per_done: 0.5, stalled_then_done: 0, rollbacks: 0, release_unknown: 0, turn_error_rate: 0.017, reopened: 0 },
   human: { decisions: 14, by_kind: {}, response: P(H / 3, 2 * H), response_by_kind: {}, expired: 1, approval: { sessions: 3, turns: 8, by_mode: { ask: { sessions: 2, turns: 5 }, auto: { sessions: 1, turns: 2 }, full_access: { sessions: 1, turns: 1 } }, permissions: 2, questions: 5, permissions_by_resolver: { ask_owner: { allowed: 1, expired: 1 } } }, messages: 9, per_done: 2.3 },
   agents: { turns: 120, turn_ms: P(4 * 60000, 12 * 60000), tools: 900, tool_error_rate: 0.013, tool_kinds: {}, retries: 1, retry_success: 1, gateway_fallbacks: 0, gateway_failed: 0, permissions: 5, interrupted: 0, cancelled: 1, tokens_per_turn: 50000, tools_per_turn: 7.5 },
   per_item: { tokens: P(800000, 2_000_000), est_p50: 2, est_avg: 2.6, est_top: [] },
@@ -71,7 +71,7 @@ const itemRow = (no, status) => ({ item_id: `ST-${no}`, no, title: `完成的事
   coverage: { state: "complete", expected: 4, reported: 4, complete: 4, pending: 0, unavailable: 0, total: 100000 * no, input: 100000 * no, output: 0, cache_read: 0, cache_write: 0, cost_reported: null } })
 const usageRow = (key, label) => ({ ...usage, key, label, priced: true })
 /* a second Bot: fewer items, each dearer */
-const revSummary = { ...summary, throughput: { ...core.throughput, done: 2 }, quality: { ...core.quality, first_pass: 0.5, first_pass_n: 2, reworks: 1, reworks_per_done: 0.5, fails: { stall: 0, error: 0, restart: 0, release: 0, other: 0 } }, per_item: { ...core.per_item, est_avg: 5.5 } }
+const revSummary = { ...summary, throughput: { ...core.throughput, done: 2 }, quality: { ...core.quality, first_pass: 0.5, first_pass_n: 2, reworks: 1, reworks_per_done: 0.5, fails: { stall: 0, error: 0, restart: 0, release: 0, other: 0 }, fails_per_done: 0 }, per_item: { ...core.per_item, est_avg: 5.5 } }
 
 /* the event explorer: 96 buckets over the page's range, 2 events per bucket, one turn failing in bucket 90; the list is the window */
 const eventsFixture = (p) => {
@@ -226,7 +226,7 @@ try {
     const note = (await page.locator("[data-price-note]").innerText()).replace(/\s+/g, " ")
     assert.match(note, /费用未完整估算：1 个模型没有价格（mystery-1），500 tokens 未计入/)
     assert.match(note, /单价来自价格表和 Models\.dev（\d+月\d+日 \d\d:\d\d 同步），最近一次同步失败，用的是上次的价格。管理价格/)
-    assert.equal(await page.locator("[data-price-note] a").getAttribute("href"), "#/settings/stats")
+    assert.equal(await page.locator("[data-price-note] a").getAttribute("href"), "#/settings/models")
 
     /* the Bots compared: one summary per Bot, sortable; a row filters the page by that Bot */
     const bots = page.locator('[data-compare="bots"]')
@@ -234,7 +234,9 @@ try {
     assert.deepEqual(await bots.locator("[data-compare-row]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-compare-row"))), ["dev", "rev"])
     assert.ok(calls.some((c) => c.startsWith("/api/stats/summary") && c.includes("bot=rev")))
     assert.equal((await bots.locator('[data-compare-row="rev"] [data-col="first_pass"]').innerText()).replace(/\s+/g, " "), "50% 2 件有结论")
-    assert.match(await bots.locator('[data-compare-row="dev"] [data-col="fails"]').innerText(), /^4\s+每件 0\.7/)
+    assert.match(await bots.locator('[data-compare-row="dev"] [data-col="fails"]').innerText(), /^4\s+每件 0\.5/)
+    assert.match(await bots.locator('[data-compare-row="rev"] [data-col="fails"]').innerText(), /^0\s+每件 0/)
+    assert.match(await bots.locator('[data-compare-row="dev"] [data-col="reworks"]').innerText(), /^2\s+每件 0\.3/)
     assert.equal(await bots.locator('[data-compare-row="dev"] [data-col="cost_per_item"]').innerText(), "$2.60")
     await bots.locator('[data-sort-col="done"]').click()
     assert.equal(await bots.getAttribute("data-sorted"), "done:asc")

@@ -210,6 +210,7 @@
 //!     },
 //!     "self_org_profile": {
 //!       "title": "Automation Bot",
+//!       "work_location": { "city": "Zurich", "country_code": "CH" },
 //!       "department_chain": [{ "id": "dept_root", "name": "Engineering" }],
 //!       "active": true
 //!     },
@@ -317,7 +318,7 @@
 //! | `interactivity` | `InteractivitySpec` | `card_actions`, `slash_commands`, `ack_deadline_ms`, `supports_in_place_card_update` |
 //! | `signals` | `SignalSpec` | `receives_typing`, `can_send_typing`, `supports_pin_events`, `can_open_direct_space` |
 //! | `native_links` | `NativeLinkSpec` | `space_links`, `thread_links`, `message_links` |
-//! | `directory` | `DirectorySpec` | `supports_self_context`, `supports_people_lookup`, `supports_department_list`, `supports_department_members`, `supports_search`, `provides_reporting_line`, `max_page_limit` |
+//! | `directory` | `DirectorySpec` | `supports_self_context`, `supports_people_lookup`, `supports_department_list`, `supports_department_members`, `supports_search`, `provides_reporting_line`, `provides_work_location`, `max_page_limit` |
 //! | `live_turn` | `LiveTurnSpec` | `supports_streaming_updates`, `supports_structured_process`, `supports_stop_action`, `supports_approval_prompt`, `supports_human_input_form`, `supports_proactive_notify`, `stream_update_interval_ms`, `max_card_answer_chars` |
 //!
 //! ### 3.4 Capability Honesty and Dynamic Updates
@@ -500,14 +501,18 @@
 //! Every item in a batch is an `InboundEnvelope`:
 //! `{"event_id": "...", "cursor": "..."?, "occurred_at": <i64>, "time_precision_ms": <u32>, "received_at": <i64>, "payload": {"type": "...", "data": { ... }}}`.
 //!
-//! All 16 typed `InboundEvent` variants:
+//! All 17 typed `InboundEvent` variants:
 //!
 //! 1. **Message lifecycle**:
 //!    - `message_created`: new message with `locator` (carrying `space_id`), `thread_id?`,
 //!      `root_locator?`, `reply_to?`, `sender`, `actor_origin`, `content: MessageContent`,
 //!      `created_at`, `edited_at?`, `mentions_self`, `is_backfill`, `reactions?`, `deleted?`.
-//!    - `message_edited`: `target: MessageLocator`, `edited_at`, `revision?`, `editor?`,
-//!      `actor_origin`, `new_content: MessageContent`.
+//!    - `message_edited`: genuine author/publisher edit (`target: MessageLocator`, `edited_at`,
+//!      `revision?`, `editor?`, `actor_origin`, `new_content: MessageContent`).
+//!    - `message_content_updated`: non-edit content refresh such as interactive card updates or
+//!      streaming snapshots (`target: MessageLocator`, `updated_at`, `revision?`, `actor?`,
+//!      `actor_origin`, `new_content: MessageContent`); MUST NOT overwrite `edited_at`. Plugins
+//!      emitting this event enforce Hub compatibility via `plugin.json` `min_hub`.
 //!    - `message_deleted`: `target: MessageLocator`, `deleted_at`, `actor?`, `actor_origin`,
 //!      `reason` (`recalled_by_sender` | `removed_by_moderator` | `expired` | `unknown`).
 //!    - `reaction_changed`: `target: MessageLocator`, `actor`, `actor_origin`, `emoji: EmojiRef`,

@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::Router;
-use serde_json::Value;
 use steve_core::{Core, ItemAction};
 use steve_modules::Modules;
 use steve_store::Store;
@@ -99,7 +98,9 @@ impl steve_flow::Core for FlowCore {
                     node: None,
                     node_tags: req.node_tag.into_iter().collect(),
                     required_specialties: vec![],
+                    excluded_bots: vec![],
                     project: req.project.map(Some),
+                    branch: req.branch,
                     source: Some(req.source),
                     parent: None,
                     tag_ids: req.tag_ids,
@@ -107,25 +108,62 @@ impl steve_flow::Core for FlowCore {
                     propose: req.propose,
                     proposal_prompt: req.proposal_prompt,
                     proposal_draft: req.proposal_draft,
+                    accept_auto: req.accept_auto,
                     opening: None,
                     files: vec![],
                     actor: Some("steve".into()),
                     requester: req.requester,
-                    ..Default::default()
+                    placement_reason: None,
+                    placement_why: None,
+                    title_fallback: false,
+                    origin: steve_core::CoreItemOrigin::Requested(req.requested_by),
                 })
                 .map_err(|e| e.to_string())?;
-            if req.accept_auto {
-                let p = steve_store::ItemPatch {
-                    accept_mode: Some(Some("auto".into())),
-                    ..Default::default()
-                };
-                c.store()
-                    .store()
-                    .items()
-                    .patch(&item.id, &p)
-                    .map_err(|e| e.to_string())?;
-            }
             Ok(item.id)
+        })
+        .await
+    }
+    async fn submit_item_candidate(
+        &self,
+        req: steve_flow::ports::ItemCandidateRequest,
+    ) -> Result<steve_types::IntakeOutcome, String> {
+        let c = self.core.clone();
+        blocking(move || {
+            c.submit_item_candidate(steve_core::ItemCandidate {
+                ws: req.ws,
+                title: req.title,
+                goal: req.goal,
+                bot: req.bot,
+                node: None,
+                node_tags: req.node_tag.into_iter().collect(),
+                required_specialties: vec![],
+                excluded_bots: vec![],
+                project: req.project.map(Some),
+                tag_ids: req.tag_ids,
+                deps: vec![],
+                source: req.source,
+                accept_auto: req.accept_auto,
+                opening: None,
+                files: vec![],
+                requester: None,
+                placement_reason: None,
+                placement_why: None,
+                title_fallback: req.title_fallback,
+                path: req.path,
+                source_ref: req.source_ref,
+                source_label: req.source_label,
+                sender_name: req.sender_name,
+                space_id: req.space_id,
+                summary: req.summary,
+                link_host: req.link_host,
+                sample: req.sample,
+                fold_key_override: req.fold_key_override,
+                ci_failure: req.ci_failure,
+                links: req.links,
+                tier_decide: req.tier_decide,
+                chat_origin: None,
+            })
+            .map_err(|e| e.to_string())
         })
         .await
     }
@@ -147,23 +185,43 @@ impl steve_flow::Core for FlowCore {
         })
         .await
     }
-    async fn post_steve_message(&self, ws: &str, text: &str, meta: Value) -> Result<(), String> {
-        let (s, ws, text) = (
-            self.core.store().store().clone(),
-            ws.to_string(),
-            text.to_string(),
-        );
-        blocking(move || {
-            s.messages()
-                .add(&ws, "steve", &text, None, &meta, "steve")
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        })
-        .await
-    }
     async fn digest_text(&self, ws: &str) -> Result<String, String> {
         let (c, ws) = (self.core.clone(), ws.to_string());
         blocking(move || c.digest_text(&ws).map_err(|e| e.to_string())).await
+    }
+    async fn create_digest_batch(
+        &self,
+        req: steve_flow::DigestBatchRequest,
+    ) -> Result<steve_flow::DigestBatchCreated, String> {
+        let c = self.core.clone();
+        blocking(move || {
+            let created = c
+                .create_digest_batch(steve_core::DigestBatchCreateRequest {
+                    ws: req.ws,
+                    flow_id: req.flow_id,
+                    flow_run_id: req.flow_run_id,
+                    schedule_name: req.schedule_name,
+                    local_day: req.local_day,
+                    mm_dd: req.mm_dd,
+                    what: req.what,
+                    planned: req.planned,
+                    last: req.last,
+                    bot: req.bot,
+                    project: req.project,
+                    tag_ids: req.tag_ids,
+                    requester: req.requester,
+                    propose: req.propose,
+                    accept_auto: req.accept_auto,
+                    now: req.now,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(steve_flow::DigestBatchCreated {
+                parent_item_id: created.parent_item_id,
+                child_item_id: created.child_item_id,
+                batch_no: created.batch_no,
+            })
+        })
+        .await
     }
     /// `item.link` (S2): the text goes to the item like a user supplement (`auto`: steer a running
     /// turn, else a new one).
@@ -234,6 +292,306 @@ impl steve_flow::Core for FlowCore {
         .await
         .map_err(|e| steve_flow::SupplementError::Other(e.to_string()))?
     }
+    async fn item_info(
+        &self,
+        ws: &str,
+        item_id: &str,
+    ) -> Result<Option<steve_flow::ItemSummary>, String> {
+        let (store, ws, id) = (
+            self.core.store().store().clone(),
+            ws.to_string(),
+            item_id.to_string(),
+        );
+        blocking(move || {
+            let Some(item) = store.items().get(&id).map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            if item.workspace_id != ws {
+                return Ok(None);
+            }
+            let payload = store
+                .read(|r| steve_store::item_delivery::payload(r, &id))
+                .map_err(|e| e.to_string())?;
+            let decision_summary = if payload.is_none() {
+                store
+                    .read(|r| steve_store::decision_repo::delivery_summary(r, &id))
+                    .map_err(|e| e.to_string())?
+            } else {
+                None
+            };
+            let latest_session_harness = store
+                .sessions()
+                .of_item(&id)
+                .ok()
+                .and_then(|v| v.into_iter().last())
+                .map(|s| s.harness);
+            Ok(Some(steve_flow::ItemSummary {
+                id: item.id,
+                workspace_id: item.workspace_id,
+                title: item.title,
+                phase: item.phase.as_str().into(),
+                outcome: item.outcome,
+                bot_id: item.bot_id,
+                project_id: item.project_id,
+                branch: item.branch,
+                source_kind: item.source.1,
+                latest_session_harness,
+                delivery_summary: payload
+                    .as_ref()
+                    .map(|p| p.summary.clone())
+                    .or(decision_summary),
+                delivery_result: payload.and_then(|p| p.result),
+            }))
+        })
+        .await
+    }
+    async fn open_escalation_decision(
+        &self,
+        req: steve_flow::EscalationDecisionRequest,
+    ) -> Result<String, String> {
+        let c = self.core.clone();
+        blocking(move || {
+            c.open_flow_escalation_decision(
+                &req.ws,
+                &req.subject_type,
+                &req.subject_id,
+                req.item_id.as_deref(),
+                &req.question,
+                &req.draft,
+                req.options,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+    }
+    async fn start_scope_session(
+        &self,
+        req: steve_flow::ScopeSessionRequest,
+    ) -> Result<String, steve_flow::ScopeSessionError> {
+        let c = self.core.clone();
+        tokio::task::spawn_blocking(move || {
+            c.start_scope_session(steve_core::ScopeSessionStart {
+                ws: req.ws,
+                scope_hash: req.scope_hash,
+                generation: req.generation,
+                title: req.title,
+                opening: req.opening,
+                cwd: req.cwd,
+                bot: req.bot,
+                system_context: req.system_context,
+                tool_scope: req.tool_scope,
+                actor: req.actor,
+            })
+            .map(|s| s.id)
+            .map_err(map_scope_session_error)
+        })
+        .await
+        .map_err(|e| steve_flow::ScopeSessionError::Other(e.to_string()))?
+    }
+    async fn send_scope_session_message(
+        &self,
+        ws: &str,
+        session_id: &str,
+        text: &str,
+        actor: &str,
+    ) -> Result<(), steve_flow::ScopeSessionError> {
+        let (c, ws, sid, text, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            session_id.to_string(),
+            text.to_string(),
+            actor.to_string(),
+        );
+        tokio::task::spawn_blocking(move || {
+            c.send_scope_session_message(&ws, &sid, &text, &actor)
+                .map(|_| ())
+                .map_err(map_scope_session_error)
+        })
+        .await
+        .map_err(|e| steve_flow::ScopeSessionError::Other(e.to_string()))?
+    }
+    async fn end_scope_session(
+        &self,
+        ws: &str,
+        session_id: &str,
+    ) -> Result<(), steve_flow::ScopeSessionError> {
+        let (c, ws, sid) = (self.core.clone(), ws.to_string(), session_id.to_string());
+        tokio::task::spawn_blocking(move || {
+            c.end_scope_session(&ws, &sid)
+                .map_err(map_scope_session_error)
+        })
+        .await
+        .map_err(|e| steve_flow::ScopeSessionError::Other(e.to_string()))?
+    }
+    async fn spawn_scope_item_task(
+        &self,
+        req: steve_flow::SpawnScopeItemTask,
+    ) -> Result<steve_flow::ScopeTaskCreated, steve_types::ScopeTaskError> {
+        let c = self.core.clone();
+        tokio::task::spawn_blocking(move || {
+            c.spawn_scope_item_task(steve_core::ScopeItemTaskSpawn {
+                ws: req.ws,
+                scope_hash: req.scope_hash,
+                generation: req.generation,
+                ref_code: req.ref_code,
+                origin: req.origin,
+                title: req.title,
+                prompt: req.prompt,
+                bot: req.bot,
+                project: req.project,
+                trigger_message_id: req.trigger_message_id,
+                trigger_external_id: req.trigger_external_id,
+                source_label: req.source_label,
+                actor: req.actor,
+                requester: req.requester,
+                requested_by: req.requested_by,
+                propose: req.propose,
+                max_running: req.max_running,
+                refs: req.refs,
+                now_ms: req.now_ms,
+            })
+            .map(|out| match out {
+                steve_core::ScopeItemTaskOutcome::Started {
+                    task,
+                    item_id,
+                    title,
+                } => steve_flow::ScopeTaskCreated::Started {
+                    task,
+                    item_id,
+                    title,
+                },
+                steve_core::ScopeItemTaskOutcome::Proposed { item_id, title } => {
+                    steve_flow::ScopeTaskCreated::Proposed { item_id, title }
+                }
+            })
+        })
+        .await
+        .map_err(|e| steve_types::ScopeTaskError::Internal(e.to_string()))?
+    }
+    async fn drop_item(
+        &self,
+        ws: &str,
+        item_id: &str,
+        actor: &str,
+    ) -> Result<(), steve_types::ScopeTaskError> {
+        let (c, ws, id, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            item_id.to_string(),
+            actor.to_string(),
+        );
+        tokio::task::spawn_blocking(move || c.drop_scope_item(&ws, &id, &actor))
+            .await
+            .map_err(|e| steve_types::ScopeTaskError::Internal(e.to_string()))?
+    }
+    async fn route_scope_turn(
+        &self,
+        req: steve_flow::ScopeRouteRequest,
+    ) -> Result<steve_flow::ScopeRouteOutcome, steve_flow::ScopeRouteError> {
+        let core_req = steve_core::ScopeRouteRequest {
+            ws: req.ws,
+            text: req.text,
+            history: req
+                .history
+                .into_iter()
+                .map(|entry| steve_core::ScopeRouteSaid {
+                    author: entry.author,
+                    text: entry.text,
+                })
+                .collect(),
+            active_tasks: req
+                .active_tasks
+                .into_iter()
+                .map(|task| match task {
+                    steve_flow::ScopeRouteTask::Item {
+                        item_id,
+                        ref_code,
+                        title,
+                        status,
+                        origin,
+                    } => steve_core::ScopeRouteTask::Item {
+                        item_id,
+                        ref_code,
+                        title,
+                        status,
+                        origin,
+                    },
+                    steve_flow::ScopeRouteTask::ResearchTask {
+                        ref_code,
+                        title,
+                        origin,
+                    } => steve_core::ScopeRouteTask::ResearchTask {
+                        ref_code,
+                        title,
+                        origin,
+                    },
+                })
+                .collect(),
+            refs: req.refs,
+            isolate_workspace_catalog: req.isolate_workspace_catalog,
+        };
+        let out = self
+            .core
+            .route_scope_turn(core_req)
+            .await
+            .map_err(|err| match err {
+                steve_core::ScopeRouteError::LocalNodeUpdating(msg) => {
+                    steve_flow::ScopeRouteError::LocalNodeUpdating(msg)
+                }
+                steve_core::ScopeRouteError::Failed(msg) => {
+                    steve_flow::ScopeRouteError::Failed(msg)
+                }
+            })?;
+        Ok(steve_flow::ScopeRouteOutcome {
+            kind: match out.kind {
+                steve_core::ScopeRouteKind::Answer => steve_flow::ScopeRouteKind::Answer,
+                steve_core::ScopeRouteKind::Research => steve_flow::ScopeRouteKind::Research,
+                steve_core::ScopeRouteKind::Item => steve_flow::ScopeRouteKind::Item,
+                steve_core::ScopeRouteKind::Supplement => steve_flow::ScopeRouteKind::Supplement,
+                steve_core::ScopeRouteKind::Ask => steve_flow::ScopeRouteKind::Ask,
+                steve_core::ScopeRouteKind::Status => steve_flow::ScopeRouteKind::Status,
+            },
+            target: out.target.map(|t| match t {
+                steve_core::ScopeRouteTarget::Item { item_id } => {
+                    steve_flow::ScopeRouteTarget::Item { item_id }
+                }
+                steve_core::ScopeRouteTarget::ResearchTask { ref_code } => {
+                    steve_flow::ScopeRouteTarget::ResearchTask { ref_code }
+                }
+            }),
+            title: out.title,
+            goal: out.goal,
+            reply: out.reply,
+            project: out.project,
+            needs_task_clarify: out.needs_task_clarify,
+            used_model: out.used_model,
+        })
+    }
+}
+
+fn map_scope_session_error(err: steve_core::CoreError) -> steve_flow::ScopeSessionError {
+    match err {
+        steve_core::CoreError::Status(400, m) => steve_flow::ScopeSessionError::InvalidRequest(m),
+        steve_core::CoreError::Status(404, m) => steve_flow::ScopeSessionError::NotFound(m),
+        steve_core::CoreError::Status(409, m) => steve_flow::ScopeSessionError::Conflict(m),
+        steve_core::CoreError::Placement(b) => {
+            steve_flow::ScopeSessionError::PlacementBlocked(b.to_string())
+        }
+        steve_core::CoreError::NoNodeAvailable(m) => {
+            steve_flow::ScopeSessionError::PlacementBlocked(m)
+        }
+        steve_core::CoreError::Msg(m) => steve_flow::ScopeSessionError::Refused(m),
+        steve_core::CoreError::Store(steve_store::StoreError::NotFound(m)) => {
+            steve_flow::ScopeSessionError::NotFound(m.to_string())
+        }
+        steve_core::CoreError::Store(steve_store::StoreError::Conflict(m)) => {
+            steve_flow::ScopeSessionError::Conflict(m)
+        }
+        steve_core::CoreError::Store(steve_store::StoreError::Rejected(m)) => {
+            steve_flow::ScopeSessionError::InvalidRequest(m)
+        }
+        other => steve_flow::ScopeSessionError::Other(other.to_string()),
+    }
 }
 
 /// The modules, their `/api` routes (still needing the `Caller` layer) and their background jobs.
@@ -257,6 +615,9 @@ pub struct Built {
     pub caps: steve_modules::caps::Capabilities,
     /// The Hub's connections to the library's MCP servers ([`super::tool_registry`]).
     pub library: Arc<super::library_mcp::LibraryMcp>,
+    /// Shared contacts `Ports` assembled once so MCP, routes, decisions, connections, and
+    /// channels invoke the identical party-hook list.
+    pub ports: steve_modules::contacts::Ports,
 }
 
 /// The objects the event producers call, exactly as wired: G2's sink, E1's events, C1's inbound.
@@ -326,6 +687,8 @@ pub struct Env<'a> {
     pub vars: &'a super::Vars,
     /// The OpenViking server knowledge is stored in (`None`: the Hub's own index only).
     pub openviking: Option<steve_knowledge::openviking::OpenVikingConfig>,
+    /// Tier C switch: allow cross-source read-only tools for owner `/a` turns in external/unknown spaces.
+    pub allow_external_command_cross_source_tools: bool,
     /// The extensions whose adapters, routes and jobs are registered.
     pub assembly: &'a crate::extension::Assembly,
     /// The router, when the local Node is on: knowledge folders and stdio MCP servers run on it.
@@ -342,6 +705,8 @@ pub struct Env<'a> {
     /// Whether a schedule's principal and Bot can run ([`super::preflight::Preflight`]);
     /// `None`: not asked.
     pub preflight: Option<Arc<super::preflight::Preflight>>,
+    /// Owner-approved Node action executor + decision handler (`subject_type = "node_action"`).
+    pub node_action_handler: Option<Arc<crate::nodes::ops::NodeOpsService>>,
 }
 
 /// Registers every module, builds [`Modules`] and the flow context, and collects the routes.
@@ -380,7 +745,17 @@ mod tests {
                     title: "Ended PR item".into(),
                     goal: "Already finished".into(),
                     bot_id: "steve".into(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![],
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .expect("create item")
@@ -426,7 +801,17 @@ mod tests {
                     title: "Cancelling PR item".into(),
                     goal: "Stopping".into(),
                     bot_id: "steve".into(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    tags: vec![],
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .expect("create closing item")

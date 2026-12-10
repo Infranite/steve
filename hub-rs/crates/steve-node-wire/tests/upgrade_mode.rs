@@ -264,7 +264,7 @@ async fn all_five_methods_work_without_ordinary_protocol_payloads() {
     let node = FakeNode::new("n1");
     node.set_upgradable(true);
     node.set_build(Some(build("1.9.0")));
-    let (remote, hub, peer, files, archive) = wired(node).await;
+    let (remote, hub, peer, _files, archive) = wired(node).await;
     assert!(remote.is_upgrade());
     assert!(remote.is_upgrade_only());
     assert!(remote.ready_generation().is_none());
@@ -279,9 +279,6 @@ async fn all_five_methods_work_without_ordinary_protocol_payloads() {
         remote.upgrade_stage(request("2.0.0")).await.unwrap().phase,
         "staged"
     );
-    let access = FileAccess::Operation {
-        operation: OperationId::new("op_upgrade").unwrap(),
-    };
     // A future sender's larger max is truncated by the receiver, never rejected.
     let value = peer
         .call_upgrade(
@@ -296,15 +293,15 @@ async fn all_five_methods_work_without_ordinary_protocol_payloads() {
     assert!(!first.eof);
     let mut data = Vec::new();
     loop {
-        let chunk = files
-            .fetch(
-                access.clone(),
-                ArtifactId::new("node-upgrade.op_upgrade").unwrap(),
-                data.len() as u64,
-                1024,
+        let value = peer
+            .call_upgrade(
+                v1::UPGRADE_FETCH,
+                json!({"operation":"op_upgrade","offset":data.len() as u64,"max":1024}),
+                None,
             )
             .await
             .unwrap();
+        let chunk: v1::FetchResponse = serde_json::from_value(value).unwrap();
         data.extend(chunk.bytes);
         if chunk.eof {
             break;
@@ -437,6 +434,7 @@ async fn ordinary_calls_remain_retryable_in_both_directions_without_writing_fram
                 Cancel {
                     target: op.clone(),
                     reason: "stop".into(),
+                    mode: CancelMode::Immediate,
                 },
             ))
             .await
@@ -684,4 +682,25 @@ async fn foreign_ordinary_headers_are_refused_without_decoding_the_current_schem
             steve_node_wire::close::UNSUPPORTED
         );
     }
+}
+
+#[tokio::test]
+async fn remote_files_no_longer_routes_node_upgrade_over_upgrade_v1() {
+    let node = FakeNode::new("n1");
+    node.set_upgradable(true);
+    let (_remote, _hub, _peer, files, archive) = wired(node).await;
+    let access = FileAccess::Operation {
+        operation: OperationId::new("op_upgrade").unwrap(),
+    };
+    let err = files
+        .fetch(
+            access,
+            ArtifactId::new("node-upgrade.op_upgrade").unwrap(),
+            0,
+            1024,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Unavailable);
+    assert_eq!(archive.reads.load(Ordering::SeqCst), 0);
 }

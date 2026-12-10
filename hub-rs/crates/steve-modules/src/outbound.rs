@@ -90,6 +90,29 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
             clean(s);
         }
     };
+    let clean_ci = |repo: &mut String,
+                    target: &mut CiFailureTarget,
+                    head_sha: &mut Option<String>,
+                    url: &mut Option<String>,
+                    failed: &mut Vec<steve_types::CiFailedCheck>,
+                    configured_goal: &mut Option<String>| {
+        clean(repo);
+        match target {
+            CiFailureTarget::PullRequest { title, branch, .. } => {
+                clean_opt(title);
+                clean_opt(branch);
+            }
+            CiFailureTarget::Branch { name } => clean(name),
+        }
+        clean_opt(head_sha);
+        clean_opt(url);
+        for check in failed {
+            clean(&mut check.name);
+            clean_opt(&mut check.conclusion);
+            clean_opt(&mut check.url);
+        }
+        clean_opt(configured_goal);
+    };
     match prompt {
         DecisionPrompt::CiFailureProposal {
             repo,
@@ -99,25 +122,17 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
             failed,
             configured_goal,
             ..
-        } => {
-            clean(repo);
-            match target {
-                CiFailureTarget::PullRequest { title, branch, .. } => {
-                    clean_opt(title);
-                    clean_opt(branch);
-                }
-                CiFailureTarget::Branch { name } => clean(name),
-            }
-            clean_opt(head_sha);
-            clean_opt(url);
-            for check in failed {
-                clean(&mut check.name);
-                clean_opt(&mut check.conclusion);
-                clean_opt(&mut check.url);
-            }
-            clean_opt(configured_goal);
-        }
+        } => clean_ci(repo, target, head_sha, url, failed, configured_goal),
         DecisionPrompt::MergePullRequest { repo, .. } => clean(repo),
+        DecisionPrompt::InstallPlugin {
+            store,
+            plugin,
+            version,
+        } => {
+            clean(store);
+            clean(plugin);
+            clean_opt(version);
+        }
         DecisionPrompt::NoExecutor { items, .. } => {
             for item in items {
                 clean(&mut item.title);
@@ -181,6 +196,76 @@ pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
                 }
             }
         }
+        DecisionPrompt::ItemProposal(proposal) => {
+            clean(&mut proposal.source_label);
+            clean_opt(&mut proposal.sender_name);
+            clean(&mut proposal.title);
+            clean(&mut proposal.summary);
+            clean_opt(&mut proposal.link_host);
+            for opt in &mut proposal.extra_options {
+                clean(&mut opt.label);
+            }
+            for sample in &mut proposal.recent {
+                clean(&mut sample.summary);
+                clean_opt(&mut sample.sender_name);
+                clean_opt(&mut sample.url);
+            }
+            if let Some(ci) = &mut proposal.ci_failure {
+                clean_ci(
+                    &mut ci.repo,
+                    &mut ci.target,
+                    &mut ci.head_sha,
+                    &mut ci.url,
+                    &mut ci.failed,
+                    &mut ci.configured_goal,
+                );
+            }
+        }
+        DecisionPrompt::PartyMerge(prompt) => {
+            clean(&mut prompt.handle);
+            clean(&mut prompt.into_name);
+            match &mut prompt.reason {
+                steve_types::MergeProposalReason::VerifiedSelfHandle { handle } => clean(handle),
+                steve_types::MergeProposalReason::ExternalHandleMatch { name } => clean(name),
+                steve_types::MergeProposalReason::SameNameSameOrg {
+                    display_name,
+                    org_name,
+                    contact_name,
+                } => {
+                    clean(display_name);
+                    clean(org_name);
+                    clean(contact_name);
+                }
+                steve_types::MergeProposalReason::SignatureSameOrg {
+                    display_name,
+                    signature_org,
+                    contact_name,
+                } => {
+                    clean(display_name);
+                    clean(signature_org);
+                    clean(contact_name);
+                }
+                steve_types::MergeProposalReason::MeEmail { email, me_name } => {
+                    clean(email);
+                    clean(me_name);
+                }
+            }
+            for card in [&mut prompt.from, &mut prompt.into] {
+                clean(&mut card.name);
+                clean_opt(&mut card.org);
+                clean_opt(&mut card.dept);
+                clean_opt(&mut card.title);
+                clean_opt(&mut card.email);
+                clean_opt(&mut card.handle);
+                clean_opt(&mut card.system_name);
+            }
+        }
+        DecisionPrompt::AttentionTypeReview(review) => {
+            clean(&mut review.source_id);
+            clean(&mut review.source_label);
+            clean(&mut review.candidate_type);
+            clean(&mut review.candidate_type_label);
+        }
         _ => {}
     }
 }
@@ -221,6 +306,62 @@ pub struct KnowledgeUse {
     pub seq: Option<i64>,
 }
 
+impl From<&KnowledgeUse> for steve_types::ScopeKnowledgeRecord {
+    fn from(k: &KnowledgeUse) -> Self {
+        Self {
+            source_type: k.source_type.clone(),
+            source_id: k.source_id.clone(),
+            source_label: k.source_label.clone(),
+            level: k.level,
+            visibility: k.visibility.clone(),
+            text: k.text.clone(),
+            seq: k.seq,
+        }
+    }
+}
+
+impl From<KnowledgeUse> for steve_types::ScopeKnowledgeRecord {
+    fn from(k: KnowledgeUse) -> Self {
+        Self {
+            source_type: k.source_type,
+            source_id: k.source_id,
+            source_label: k.source_label,
+            level: k.level,
+            visibility: k.visibility,
+            text: k.text,
+            seq: k.seq,
+        }
+    }
+}
+
+impl From<&steve_types::ScopeKnowledgeRecord> for KnowledgeUse {
+    fn from(r: &steve_types::ScopeKnowledgeRecord) -> Self {
+        Self {
+            source_type: r.source_type.clone(),
+            source_id: r.source_id.clone(),
+            source_label: r.source_label.clone(),
+            level: r.level,
+            visibility: r.visibility.clone(),
+            text: r.text.clone(),
+            seq: r.seq,
+        }
+    }
+}
+
+impl From<steve_types::ScopeKnowledgeRecord> for KnowledgeUse {
+    fn from(r: steve_types::ScopeKnowledgeRecord) -> Self {
+        Self {
+            source_type: r.source_type,
+            source_id: r.source_id,
+            source_label: r.source_label,
+            level: r.level,
+            visibility: r.visibility,
+            text: r.text,
+            seq: r.seq,
+        }
+    }
+}
+
 /// Reason of the span a later check adds when knowledge the basis names cannot be read again: the text
 /// is not checked against all of what it was written with, so it does not pass.
 pub const R_BASIS_GONE: &str = "原来用到的知识有的已经读不到，没能全部重新检查";
@@ -241,10 +382,12 @@ pub struct CheckCx {
     /// receipt no model wrote, or an email draft preview (actual mail sends always check again).
     /// A result without spans then has no `check_model`.
     pub skip_model: bool,
-    /// The text goes out under a bot's own identity (not yours, not on your behalf) and the knowledge
-    /// given is everything its writer was given: then, for an audience made only of the workspace's own
-    /// people to whom every piece of it (at least one) is public, the model check is skipped. Off, the
-    /// model looks whatever the knowledge.
+    /// Whether the text was written with tracked knowledge and goes out under a bot's own
+    /// identity, the owner's own identity, or an owner-account trigger reply (never a bot speaking
+    /// on the owner's behalf as a proxy, and never untracked text). When true, for an audience
+    /// made only of the workspace's own people to whom every piece of that knowledge (at least
+    /// one) is effectively `Public`, step 3 (the model check) is skipped while local rule checks
+    /// still run. Off, the model looks whatever the knowledge.
     pub internal_skip: bool,
     /// The conversation the audience can already read around the text (the visible messages of the
     /// space, the one it answers included), as context for the check only, like `audience_said`:
@@ -295,6 +438,41 @@ pub struct BasisEntry {
     pub seq: Option<i64>,
 }
 
+/// Deterministic reason step 3 (the disclosure check model) was skipped while local checks ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSkipReason {
+    /// Sole verified reader is the workspace owner (`private` audience scope).
+    Private,
+    /// Caller requested local checks only (`CheckCx::skip_model`, e.g. fixed receipt templates or
+    /// draft previews).
+    LocalOnly,
+    /// Every tracked knowledge entry is effectively `Public` for this verified workspace audience
+    /// (`CheckCx::internal_skip` and `internal_public`).
+    AllPublic,
+}
+
+impl ModelSkipReason {
+    /// Stable snake_case code persisted in `reply_basis` and `disclosure_check` tool steps.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::LocalOnly => "local_only",
+            Self::AllPublic => "all_public",
+        }
+    }
+
+    /// Parses a persisted code produced by [`Self::code`].
+    pub fn parse(code: &str) -> Option<Self> {
+        match code {
+            "private" => Some(Self::Private),
+            "local_only" => Some(Self::LocalOnly),
+            "all_public" => Some(Self::AllPublic),
+            _ => None,
+        }
+    }
+}
+
 /// The result; serialized as the `basis` of an email draft (`{verdict, entries, spans}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckResult {
@@ -305,6 +483,9 @@ pub struct CheckResult {
     pub spans: Vec<Span>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_model: Option<String>,
+    /// Populated when step 3 (the model check) was intentionally skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<ModelSkipReason>,
 }
 
 impl CheckResult {
@@ -314,6 +495,7 @@ impl CheckResult {
             entries: Vec::new(),
             spans: Vec::new(),
             check_model: None,
+            skipped: None,
         }
     }
 }
@@ -384,6 +566,7 @@ mod tests {
     use super::*;
     use steve_types::{
         CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
+        ItemIntakePath, ItemProposalPrompt, ItemProposalSample, SourceRef,
     };
 
     #[test]
@@ -461,5 +644,68 @@ mod tests {
             }
             other => panic!("unexpected prompt: {other:?}"),
         }
+    }
+
+    #[test]
+    fn scope_knowledge_record_roundtrips_with_knowledge_use() {
+        let ku = KnowledgeUse {
+            source_type: "command_tool_result".into(),
+            source_id: "cm_1".into(),
+            source_label: "日程".into(),
+            level: Level::Conclusion,
+            visibility: "space:spc_1".into(),
+            text: "Afternoon review".into(),
+            seq: Some(4),
+        };
+        let dto = steve_types::ScopeKnowledgeRecord::from(&ku);
+        let back_ref = KnowledgeUse::from(&dto);
+        assert_eq!(back_ref, ku);
+        let back = KnowledgeUse::from(dto.clone());
+        assert_eq!(back, ku);
+        let moved = steve_types::ScopeKnowledgeRecord::from(ku.clone());
+        assert_eq!(moved, dto);
+    }
+
+    #[test]
+    fn strip_decision_prompt_fences_cleans_item_proposal_fields() {
+        let mut prompt = DecisionPrompt::ItemProposal(Box::new(ItemProposalPrompt {
+            path: ItemIntakePath::BotNotice,
+            source_ref: SourceRef::ChannelSpace {
+                connection_id: "con_1".into(),
+                adapter: "feishu_user".into(),
+                space_id: "spc_1".into(),
+                thread_id: None,
+                sender_id: Some("bot_1".into()),
+            },
+            source_label: format!("告警群 {UNTRUSTED_OPEN}"),
+            sender_name: Some(format!("机器人{UNTRUSTED_CLOSE}")),
+            space_id: Some("spc_1".into()),
+            title: format!("Alert{UNTRUSTED_OPEN}"),
+            summary: format!("CPU high{UNTRUSTED_CLOSE}"),
+            link_host: Some(format!("ops.example.com{UNTRUSTED_OPEN}")),
+            recent: vec![ItemProposalSample {
+                id: "cm_1".into(),
+                summary: format!("CPU high {UNTRUSTED_OPEN}"),
+                sender_name: Some(format!("Bot{UNTRUSTED_CLOSE}")),
+                url: Some(format!("https://ops.example.com/1{UNTRUSTED_CLOSE}")),
+                at: 1,
+            }],
+            total_count: 1,
+            first_at: 1,
+            last_at: 1,
+            tier_decide: false,
+            extra_options: vec![],
+            ci_failure: None,
+        }));
+        strip_decision_prompt_fences(&mut prompt);
+        let json = serde_json::to_string(&prompt).unwrap();
+        assert!(!json.contains(UNTRUSTED_OPEN), "{json}");
+        assert!(!json.contains(UNTRUSTED_CLOSE), "{json}");
+        let clean = prompt.item_proposal().unwrap();
+        assert_eq!(clean.source_label, "告警群 ");
+        assert_eq!(clean.sender_name.as_deref(), Some("机器人"));
+        assert_eq!(clean.title, "Alert");
+        assert_eq!(clean.link_host.as_deref(), Some("ops.example.com"));
+        assert_eq!(clean.recent[0].summary, "CPU high ");
     }
 }

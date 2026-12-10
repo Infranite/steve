@@ -73,6 +73,10 @@ impl steve_hub::extension::Extension for NotificationFake {
 }
 
 async fn start() -> Env {
+    start_with_extra(axum::Router::new()).await
+}
+
+async fn start_with_extra(extra_module_routes: axum::Router) -> Env {
     steve_modules::net::forbid_in_this_process();
     let home = tempfile::tempdir().expect("tmp");
     let h = home.path().to_path_buf();
@@ -128,7 +132,13 @@ async fn start() -> Env {
     for job in w.jobs {
         job.start(&st.jobs);
     }
-    let app = steve_hub::app::app(st, w.auth, w.mcp, w.module_routes, w.root_routes);
+    let app = steve_hub::app::app(
+        st,
+        w.auth,
+        w.mcp,
+        w.module_routes.merge(extra_module_routes),
+        w.root_routes,
+    );
     tokio::spawn(async move {
         let _ = axum::serve(
             listener,
@@ -171,15 +181,16 @@ async fn start() -> Env {
 #[tokio::test(flavor = "multi_thread")]
 async fn finishing_through_the_api_runs_an_item_flow_once_through_the_outbox() {
     let e = start().await;
-    // all three consumers were registered while wiring, from the beginning of their topics
-    // (`flow.item_events` and `channels.notifications` on `work.item.done`, `work.tidy` on `work.item.lifecycle`)
+    // Four consumers register at startup with `Since::Now` (`since_seq` initialized):
+    // - `flow.item_events` and `channels.notifications` on `work.item.done`
+    // - `work.tidy` and `digest.batch_close` (`BatchCloseConsumer`) on `work.item.lifecycle`
     assert_eq!(
         outbox_checks::outbox_consumers_count_work_item_done_with_since_seq(&e.db).unwrap(),
         2
     );
     assert_eq!(
         outbox_checks::outbox_consumers_count_work_item_lifecycle_with_since_seq(&e.db).unwrap(),
-        1
+        2
     );
     // An explicit personal log policy exercises real completion -> wired dispatcher -> inbox.
     let (s, v) = e
@@ -239,8 +250,8 @@ async fn finishing_through_the_api_runs_an_item_flow_once_through_the_outbox() {
         outbox_checks::outbox_events_count_by_topic(&e.db, "work.item.done").unwrap(),
         1
     );
-    eventually_sync("All three outbox consumers save their receipts.", || {
-        outbox_checks::outbox_receipts_count(&e.db).unwrap() == 3
+    eventually_sync("All four outbox consumers save their receipts.", || {
+        outbox_checks::outbox_receipts_count(&e.db).unwrap() == 4
     })
     .await;
     eventually_sync("The flow run started by the outbox completes.", || {
@@ -481,6 +492,108 @@ async fn maintenance_gate_admits_only_running_node_permission_cards_via_continui
         );
     }
     e.domain.upgrade_drain("cancel").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_mutation_drain_reports_matched_route_and_releases_on_client_abort() {
+    use tokio::sync::Notify;
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let extra = axum::Router::new().route(
+        "/test/hang/{id}",
+        axum::routing::post({
+            let entered = entered.clone();
+            let release = release.clone();
+            move || {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    axum::http::StatusCode::OK
+                }
+            }
+        }),
+    );
+    let e = start_with_extra(extra).await;
+    let controls = e.db.parent().unwrap().parent().unwrap().join("updates");
+    std::fs::create_dir_all(&controls).unwrap();
+    let token = "synthetic-supervisor-token-for-test-00000000000000000";
+    std::fs::write(
+        controls.join("control-token.json"),
+        serde_json::to_vec(token).unwrap(),
+    )
+    .unwrap();
+
+    let started = entered.notified();
+    let abortable = tokio::spawn({
+        let http = e.http.clone();
+        let base = e.base.clone();
+        let cookie = e.cookie.clone();
+        async move {
+            let _ = http
+                .post(format!("{base}/api/test/hang/entity-id-991"))
+                .header("cookie", cookie)
+                .send()
+                .await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .expect("handler must enter");
+
+    let status: Value = e
+        .http
+        .post(format!("{}/internal/upgrade/drain", e.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["maintenance"], true);
+    assert_eq!(status["ready"], false);
+    assert_eq!(status["running"]["http_mutation"], 1);
+    let blockers = status["blockers"].as_array().unwrap();
+    assert_eq!(blockers[0]["requests"][0]["method"], "POST");
+    assert_eq!(blockers[0]["requests"][0]["route"], "/api/test/hang/{id}");
+    assert!(!status.to_string().contains("entity-id-991"));
+
+    // Aborting the HTTP client closes the connection, dropping the handler future and its permit.
+    abortable.abort();
+    let _ = abortable.await;
+    let ready = steve_runtime::testkit::eventually(
+        "client abort releases http_mutation permit",
+        || async {
+            let s: Value = e
+                .http
+                .get(format!("{}/internal/upgrade/drain", e.base))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            s["ready"] == true
+        },
+    )
+    .await;
+    assert!(ready);
+
+    let cleared: Value = e
+        .http
+        .delete(format!("{}/internal/upgrade/drain", e.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared["maintenance"], false);
 }
 
 /// Taking a drafted reply out of 待处理 discards the draft (it would otherwise wait in its

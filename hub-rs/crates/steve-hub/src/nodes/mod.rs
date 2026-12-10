@@ -12,11 +12,13 @@ mod ingress;
 pub mod install;
 pub mod link;
 pub mod listener;
+pub mod ops;
 pub mod pairing;
 pub mod policy;
 pub mod registry;
 pub mod removal;
 pub mod tailcat;
+pub mod transfer;
 pub mod upgrade;
 pub mod vitals;
 pub use ingress::Ingress;
@@ -25,10 +27,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use steve_store::{Store, StoreError};
 
-pub use fleet::NodeFleet;
+pub use fleet::{LinkAttempt, LinkFailure, LinkFailureDiscardReason, LinkSnapshot, NodeFleet};
 pub use registry::NodeRegistry;
 
 pub fn now() -> i64 {
@@ -81,8 +83,10 @@ pub struct NodeService {
     pub registry: Arc<NodeRegistry>,
     pub fleet: Arc<NodeFleet>,
     pub limiter: pairing::Limiter,
-    /// Taken while a link is checked against the store and installed, and while the owner's
-    /// revoke/pause/resume acts on the live link: one cannot slip between the other's steps.
+    pub(crate) upgrade_limiter: upgrade::UpgradeHttpLimiter,
+    /// Taken while a link is checked against the store and installed, and while either the owner's
+    /// or a Hub admin's revoke/pause/resume acts on the live link: one cannot slip between the
+    /// other's steps.
     pub(crate) links: tokio::sync::Mutex<()>,
     /// Vault uses' values for the commands given to each Node (set once at boot; without it a
     /// Node's `secret.take` is `unsupported`).
@@ -179,7 +183,28 @@ impl NodeService {
         fleet: Arc<NodeFleet>,
         pin: Option<String>,
     ) -> Result<Arc<Self>, StoreError> {
-        Self::with_ingress(store, fleet, pin, Ingress::default())
+        Self::build(
+            store,
+            fleet,
+            pin,
+            Ingress::default(),
+            upgrade::UpgradeHttpLimiter::default(),
+        )
+    }
+
+    pub fn with_upgrade_clock(
+        store: Store,
+        fleet: Arc<NodeFleet>,
+        pin: Option<String>,
+        clock: Arc<dyn steve_runtime::Clock>,
+    ) -> Result<Arc<Self>, StoreError> {
+        Self::build(
+            store,
+            fleet,
+            pin,
+            Ingress::default(),
+            upgrade::UpgradeHttpLimiter::with_clock(clock),
+        )
     }
 
     fn with_ingress(
@@ -187,6 +212,22 @@ impl NodeService {
         fleet: Arc<NodeFleet>,
         pin: Option<String>,
         ingress: Ingress,
+    ) -> Result<Arc<Self>, StoreError> {
+        Self::build(
+            store,
+            fleet,
+            pin,
+            ingress,
+            upgrade::UpgradeHttpLimiter::default(),
+        )
+    }
+
+    fn build(
+        store: Store,
+        fleet: Arc<NodeFleet>,
+        pin: Option<String>,
+        ingress: Ingress,
+        upgrade_limiter: upgrade::UpgradeHttpLimiter,
     ) -> Result<Arc<Self>, StoreError> {
         Ok(Arc::new(NodeService {
             hub_id: hub_id(&store)?,
@@ -198,6 +239,7 @@ impl NodeService {
             registry: Arc::new(NodeRegistry::default()),
             fleet,
             limiter: pairing::Limiter::default(),
+            upgrade_limiter,
             links: tokio::sync::Mutex::new(()),
             secrets: std::sync::OnceLock::new(),
             identity: std::sync::OnceLock::new(),
@@ -249,6 +291,11 @@ pub fn node_router_at(svc: Arc<NodeService>, door: link::Door) -> Router {
     Router::new()
         .route("/node/pair", post(pairing::claim))
         .route("/node/rotate", post(pairing::rotate))
+        .route("/node/upgrades/{operation}", get(upgrade::serve_archive))
+        .route(
+            "/node/upgrades/{operation}/progress",
+            post(upgrade::report_progress),
+        )
         .route("/node/ws", get(listener::upgrade))
         .layer(axum::Extension(door))
         .with_state(svc)
@@ -258,6 +305,7 @@ pub fn node_router_at(svc: Arc<NodeService>, door: link::Door) -> Router {
 pub fn api_router(svc: Arc<NodeService>) -> Router {
     Router::new()
         .route("/nodes", get(pairing::list))
+        .route("/nodes/maintenance-log", get(pairing::maintenance_log))
         .route("/nodes/pairings", post(pairing::create))
         .route("/nodes/tailcat", get(tailcat::get).put(tailcat::put))
         .route("/nodes/installs", post(install::create).get(install::list))
@@ -271,6 +319,11 @@ pub fn api_router(svc: Arc<NodeService>) -> Router {
             get(upgrade::get_default).put(upgrade::put_default),
         )
         .route("/nodes/{id}/upgrade", post(upgrade::start))
+        .route("/nodes/{id}/upgrade/cancel", post(upgrade::cancel))
+        .route(
+            "/nodes/{id}/upgrade/rate-limit",
+            put(upgrade::put_rate_limit),
+        )
         .route("/nodes/{id}/upgrade/switch", post(upgrade::switch_now))
         .route("/nodes/{id}/remove", post(removal::start))
         .route(
@@ -283,12 +336,23 @@ pub fn api_router(svc: Arc<NodeService>) -> Router {
             delete(policy::cancel_request),
         )
         .route("/nodes/{id}/{action}", post(pairing::act))
+        .route("/admin/nodes", get(pairing::admin_list))
+        .route("/admin/nodes/{id}/{action}", post(pairing::admin_act))
         .with_state(svc)
+}
+
+async fn node_off_response() -> axum::response::Response {
+    axum::response::IntoResponse::into_response(crate::error::ApiError::Json(
+        409,
+        steve_i18n::t!("hub.node.off"),
+    ))
 }
 
 /// With remote Nodes off (`STEVE_NODE_LISTEN=0`, or a `STEVE_NO_RESUME` copy) the owner's routes still answer
 /// in JSON — an empty list that says so, and a refusal for the rest — instead of falling through to the web page.
 pub fn off_router() -> Router {
+    use axum::routing::any;
+
     Router::new()
         .route(
             "/nodes",
@@ -297,12 +361,203 @@ pub fn off_router() -> Router {
             }),
         )
         .route(
-            "/nodes/{*rest}",
-            axum::routing::any(|| async {
-                axum::response::IntoResponse::into_response(crate::error::ApiError::Json(
-                    409,
-                    steve_i18n::t!("hub.node.off"),
-                ))
-            }),
+            "/nodes/maintenance-log",
+            get(
+                |axum::Extension(c): axum::Extension<crate::api::Ctx>| async move {
+                    if !crate::api::is_hub_admin(&c) {
+                        ::metrics::counter!(
+                            "steve_hub_node_maintenance_log_reads_total",
+                            "outcome" => "forbidden"
+                        )
+                        .increment(1);
+                        return axum::response::IntoResponse::into_response(
+                            crate::error::ApiError::Json(
+                                403,
+                                steve_i18n::t!("hub.nodes.maintenance_owner_only"),
+                            ),
+                        );
+                    }
+                    ::metrics::counter!(
+                        "steve_hub_node_maintenance_log_reads_total",
+                        "outcome" => "ok"
+                    )
+                    .increment(1);
+                    crate::error::json_response(200, &serde_json::json!({ "entries": [] }))
+                },
+            ),
         )
+        .route("/nodes/pairings", any(node_off_response))
+        .route("/nodes/tailcat", any(node_off_response))
+        .route("/nodes/installs", any(node_off_response))
+        .route("/nodes/installs/{id}", any(node_off_response))
+        .route("/nodes/installs/{id}/run", any(node_off_response))
+        .route("/nodes/upgrade-default", any(node_off_response))
+        .route("/nodes/{id}/upgrade", any(node_off_response))
+        .route("/nodes/{id}/upgrade/cancel", any(node_off_response))
+        .route("/nodes/{id}/upgrade/rate-limit", any(node_off_response))
+        .route("/nodes/{id}/upgrade/switch", any(node_off_response))
+        .route("/nodes/{id}/remove", any(node_off_response))
+        .route("/nodes/{id}/file-access", any(node_off_response))
+        .route("/nodes/{id}/policy-requests", any(node_off_response))
+        .route(
+            "/nodes/{id}/policy-requests/{request_id}",
+            any(node_off_response),
+        )
+        .route("/nodes/{id}/{action}", any(node_off_response))
+        .route("/admin/nodes", get(pairing::admin_off_list))
+        .route(
+            "/admin/nodes/{*rest}",
+            axum::routing::any(pairing::admin_off_act),
+        )
+}
+
+#[cfg(test)]
+mod off_router_tests {
+    use super::off_router;
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+        routing::{get, put},
+    };
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn off_router_merges_with_dispatch_routes_and_answers_json() {
+        let app = Router::new()
+            .route("/nodes/{id}/dispatch", get(|| async { StatusCode::OK }))
+            .route(
+                "/nodes/{id}/bots/{bot_id}",
+                put(|| async { StatusCode::OK }),
+            )
+            .merge(off_router());
+
+        let nodes_res = app
+            .clone()
+            .oneshot(Request::get("/nodes").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(nodes_res.status(), StatusCode::OK);
+        let nodes_body: Value =
+            serde_json::from_slice(&to_bytes(nodes_res.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(nodes_body, serde_json::json!({ "nodes": [], "off": true }));
+
+        let member_ctx = || {
+            let mut user = serde_json::Map::new();
+            user.insert("id".into(), Value::String("usr_member".into()));
+            user.insert("role".into(), Value::String("member".into()));
+            crate::api::Ctx {
+                user,
+                me: "usr_member".into(),
+                ws: steve_store::WS.into(),
+                client: None,
+            }
+        };
+        let mut member_req = Request::get("/nodes/maintenance-log")
+            .body(Body::empty())
+            .unwrap();
+        member_req.extensions_mut().insert(member_ctx());
+        let member_log_res = app.clone().oneshot(member_req).await.unwrap();
+        assert_eq!(member_log_res.status(), StatusCode::FORBIDDEN);
+
+        let owner_ctx = || {
+            let mut user = serde_json::Map::new();
+            user.insert("id".into(), Value::String("usr_owner".into()));
+            user.insert("role".into(), Value::String("owner".into()));
+            crate::api::Ctx {
+                user,
+                me: "usr_owner".into(),
+                ws: steve_store::WS.into(),
+                client: None,
+            }
+        };
+        let mut owner_req = Request::get("/nodes/maintenance-log")
+            .body(Body::empty())
+            .unwrap();
+        owner_req.extensions_mut().insert(owner_ctx());
+        let log_res = app.clone().oneshot(owner_req).await.unwrap();
+        assert_eq!(log_res.status(), StatusCode::OK);
+        let log_body: Value =
+            serde_json::from_slice(&to_bytes(log_res.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(log_body, serde_json::json!({ "entries": [] }));
+
+        let pairing_res = app
+            .clone()
+            .oneshot(
+                Request::post("/nodes/pairings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pairing_res.status(), StatusCode::CONFLICT);
+
+        let cancel_res = app
+            .clone()
+            .oneshot(
+                Request::post("/nodes/n1/upgrade/cancel")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_res.status(), StatusCode::CONFLICT);
+
+        let rate_res = app
+            .clone()
+            .oneshot(
+                Request::put("/nodes/n1/upgrade/rate-limit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rate_res.status(), StatusCode::CONFLICT);
+
+        let policy_res = app
+            .clone()
+            .oneshot(
+                Request::post("/nodes/n1/policy-requests")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(policy_res.status(), StatusCode::CONFLICT);
+
+        let action_res = app
+            .clone()
+            .oneshot(
+                Request::post("/nodes/n1/rename")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(action_res.status(), StatusCode::CONFLICT);
+
+        let dispatch_res = app
+            .clone()
+            .oneshot(
+                Request::get("/nodes/n1/dispatch")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dispatch_res.status(), StatusCode::OK);
+
+        let bind_res = app
+            .oneshot(
+                Request::put("/nodes/n1/bots/b1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bind_res.status(), StatusCode::OK);
+    }
 }

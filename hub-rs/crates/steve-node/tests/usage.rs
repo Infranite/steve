@@ -104,7 +104,7 @@ impl Fixture {
                 steve_home:root.join("unused"),
                 codex_home:root.join("configured-home"),user_home:root.into(),version:"test".into(),
             },
-            roots:vec![Root { id:RootId::new("work").unwrap(),path:root.join("work"),display:"work".into(),access:RootAccess::ReadWrite }],
+            roots:vec![Root { id:RootId::new("work").unwrap(),path:root.join("work"),display:"work".into(),access:RootAccess::ReadWrite,category:None }],
             capacity:Capacity { sessions:4,jobs:4,execs:0 },storage:Storage::default(),
         };
         let node = LocalNode::open(cfg).unwrap();
@@ -410,6 +410,7 @@ async fn regular_cancel_includes_tail_before_freeing_the_session() {
             Cancel {
                 target: OperationId::new("a").unwrap(),
                 reason: "test".into(),
+                mode: CancelMode::Immediate,
             },
         ))
         .await
@@ -436,6 +437,7 @@ async fn oneshot_live_cancel_error_and_success_are_durable_without_returning_usa
             Cancel {
                 target: OperationId::new("cancelled").unwrap(),
                 reason: "test".into(),
+                mode: CancelMode::Immediate,
             },
         ))
         .await
@@ -636,6 +638,7 @@ async fn claude_regular_and_oneshot_error_cancel_settle_late_distinct_messages()
                     Cancel {
                         target: OperationId::new(attempt).unwrap(),
                         reason: "test".into(),
+                        mode: CancelMode::Immediate,
                     },
                 ))
                 .await
@@ -656,6 +659,7 @@ async fn claude_regular_and_oneshot_error_cancel_settle_late_distinct_messages()
                     Cancel {
                         target: OperationId::new(&job).unwrap(),
                         reason: "test".into(),
+                        mode: CancelMode::Immediate,
                     },
                 ))
                 .await
@@ -922,6 +926,7 @@ impl Fixture {
                 Cancel {
                     target: OperationId::new(attempt).unwrap(),
                     reason: "persisted-tail".into(),
+                    mode: CancelMode::Immediate,
                 },
             ))
             .await

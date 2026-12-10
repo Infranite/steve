@@ -446,14 +446,14 @@ async fn a_space_set_aside_keeps_it_out() {
     let space = space_of(&h, "D_A");
 
     // replies set to record there: still told (the setting is about replies)
-    seed::spaces::seed_space_preference(h.env.store(), &space).unwrap();
+    seed::spaces::seed_space_participation_record(h.env.store(), &space).unwrap();
     push(&h, msg(&h, "D_A", "s1", "ua", "在吗", 0)).await;
     pump(&h).await;
     assert_eq!(alerts(&h).len(), 1);
 
     // Steve leaves the space alone (off): nothing, and a waiting one is cancelled
     h.env.clock.advance(3_600_000);
-    seed::spaces::set_space_preference_reply_as_you_off(h.env.store(), &space).unwrap();
+    seed::spaces::set_space_participation_off(h.env.store(), &space).unwrap();
     let r = push(&h, msg(&h, "D_A", "s2", "ua", "在吗", 0))
         .await
         .response
@@ -463,7 +463,7 @@ async fn a_space_set_aside_keeps_it_out() {
     assert_eq!(alerts(&h).len(), 1);
 
     // 不提醒: nothing either
-    seed::spaces::set_space_preference_reply_as_you_draft(h.env.store(), &space).unwrap();
+    seed::spaces::set_space_participation_active(h.env.store(), &space).unwrap();
     seed::spaces::set_space_preference_attention_quiet(h.env.store(), &space).unwrap();
     h.env.clock.advance(3_600_000);
     push(&h, msg(&h, "D_A", "s3", "ua", "在吗", 0)).await;

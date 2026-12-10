@@ -147,15 +147,24 @@ fn with_meta(m: &Message, f: impl FnOnce(&mut Map<String, Value>)) -> Value {
 }
 
 /// The card leaves `m`: a card-only message is hidden, any other keeps its text (and the item
-/// reference the conversation shows for it).
+/// reference the conversation shows for it). When `meta` is already unchanged (for instance, a
+/// legacy pre-2026-11-04 host reply with `NULL` meta and no card), returns without writing `'{}'`.
 fn release_host(db: &Db, m: &Message) -> Result<()> {
+    let mut changed = false;
     let meta = with_meta(m, |o| {
         if card_only(m) {
-            o.insert("hidden".into(), json!(true));
+            if o.get("hidden") != Some(&json!(true)) {
+                o.insert("hidden".into(), json!(true));
+                changed = true;
+            }
         } else if let Some(c) = o.remove("card") {
             o.insert("was_card".into(), c);
+            changed = true;
         }
     });
+    if !changed {
+        return Ok(());
+    }
     db.message_patch_meta(&m.id, &meta)
 }
 
@@ -181,6 +190,32 @@ fn conv_of(db: &Db, origin: &str) -> String {
         .flatten()
         .map(|m| m.space)
         .unwrap_or_else(|| super::MAIN.into())
+}
+
+fn non_empty_reply_to(m: &Message) -> Option<&str> {
+    m.meta
+        .get("reply_to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_reply_to(
+    db: &Db,
+    previous_host: Option<&Message>,
+    ti: &steve_store::thread::DispatchRef,
+) -> Result<String> {
+    if let Some(reply_to) = previous_host.and_then(non_empty_reply_to) {
+        return Ok(reply_to.to_owned());
+    }
+    if let Some(reply_id) = ti.reply_message_id.as_deref()
+        && previous_host.is_none_or(|m| m.id != reply_id)
+        && let Some(reply_msg) = db.message(reply_id)?
+        && let Some(reply_to) = non_empty_reply_to(&reply_msg)
+    {
+        return Ok(reply_to.to_owned());
+    }
+    Ok(ti.origin_message_id.clone())
 }
 
 /// Post `u` for `item` if it came from the conversation; the message whose card shows it.
@@ -223,13 +258,14 @@ pub fn flow(db: &Db, item: &str, u: Update<'_>) -> Result<Option<String>> {
             .write(|w| steve_store::thread::set_dispatch_last_post(w, item, at))?;
         return Ok(Some(m.id.clone()));
     }
+    let reply_to = resolve_reply_to(db, h.map(|i| &visible[i]), &ti)?;
     if let Some(i) = h {
         release_host(db, &visible[i])?;
     }
     /* a question's answer is a normal message (the summary is its text); otherwise the card is the message */
     let full = u.kind == "deliver" && u.full;
     let text = if full { u.text } else { text };
-    let meta = json!({"card": card, "card_only": !full, "reply_to": ti.origin_message_id});
+    let meta = json!({"card": card, "card_only": !full, "reply_to": reply_to});
     let id = db.message_add_in(&ti.workspace_id, &space, "steve", &text, Some(item), &meta)?;
     db.store()
         .write(|w| steve_store::thread::set_dispatch_last_post(w, item, at))?;
@@ -663,6 +699,7 @@ mod tests {
             node: None,
             node_tags: vec![],
             deps: deps.into_iter().map(str::to_owned).collect(),
+            relations: vec![],
             group: group.map(str::to_owned),
             recommended: false,
             rationale: None,
@@ -676,6 +713,7 @@ mod tests {
             project_candidates: vec![],
             state,
             item: (state == OfferState::Taken).then(|| "ST-99".to_owned()),
+            proposal_id: None,
             folded: None,
             round: None,
         }
@@ -712,6 +750,32 @@ mod tests {
         assert_eq!(
             combined[4].deps,
             vec!["A-r2-2".to_string(), "ST-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn release_host_skips_noop_write_for_legacy_null_meta_reply_without_card() {
+        let k = crate::testkit::Kit::new();
+        let db = k.db();
+        let id = db
+            .message_add(
+                crate::repo::WS,
+                "steve",
+                "好，停下了。",
+                None,
+                Some(&serde_json::json!({"origin": "pre_patch"})),
+            )
+            .expect("insert main-thread reply");
+        let mut legacy_null_host = db.message(&id).unwrap().unwrap();
+        legacy_null_host.meta = serde_json::Value::Null;
+
+        // Before this guard, `with_meta` produced `{}` on a non-card-only row with NULL meta,
+        // tripping `StoreError::UntypedSteveMessage` inside `message_patch_meta`.
+        super::release_host(db, &legacy_null_host)
+            .expect("release_host without card or hidden change must be a no-op");
+        assert_eq!(
+            db.message(&id).unwrap().unwrap().meta,
+            serde_json::json!({"origin": "pre_patch"})
         );
     }
 }

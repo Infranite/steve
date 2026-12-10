@@ -41,14 +41,19 @@ pub(crate) struct ForRun {
     pub person: Option<PathBuf>,
 }
 
-pub(crate) fn for_run(node_home: &Path, cwd: &Path, state: Option<&HarnessState>) -> ForRun {
+pub(crate) fn for_run_in(
+    node_home: &Path,
+    cwd: &Path,
+    build_dir_override: Option<&Path>,
+    state: Option<&HarnessState>,
+) -> ForRun {
     if !on() {
         return ForRun {
             env: vec![],
             person: None,
         };
     }
-    for_run_with(definitions(), node_home, cwd, state)
+    for_run_with_build(definitions(), node_home, cwd, build_dir_override, state)
 }
 
 /// Each name a real directory made here (0700), never a link someone left on the way.
@@ -61,10 +66,21 @@ fn real_dirs(base: &Path, parts: &[&str]) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+#[cfg(test)]
 fn for_run_with(
     defs: &Toolchains,
     node_home: &Path,
     cwd: &Path,
+    state: Option<&HarnessState>,
+) -> ForRun {
+    for_run_with_build(defs, node_home, cwd, None, state)
+}
+
+fn for_run_with_build(
+    defs: &Toolchains,
+    node_home: &Path,
+    cwd: &Path,
+    build_dir_override: Option<&Path>,
     state: Option<&HarnessState>,
 ) -> ForRun {
     let none = ForRun {
@@ -79,7 +95,9 @@ fn for_run_with(
     if found.is_empty() {
         return none;
     }
-    let build = cwd.join(steve_toolchains::ITEM_BUILD_DIR);
+    let build = build_dir_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cwd.join(steve_toolchains::ITEM_BUILD_DIR));
     let at = Places {
         item: build.clone(),
         person: node_home.join("cache").join(owner[0]).join(owner[1]),
@@ -98,7 +116,7 @@ fn for_run_with(
             return none;
         }
     };
-    let made = prepare_build_area(cwd, &build);
+    let made = prepare_build_area(cwd, &build, build_dir_override.is_none());
     if let Err(e) = made {
         tracing::warn!("toolchains: {e}");
         return none;
@@ -156,18 +174,38 @@ fn plan_toolchain_dirs<'a>(
     }
 }
 
+/// Creates missing ancestor directories without traversing symlinks for newly created levels.
+fn ensure_real_ancestors(dir: &Path) -> Result<(), String> {
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while std::fs::symlink_metadata(cur).is_err() {
+        missing.push(cur.to_path_buf());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    for p in missing.into_iter().rev() {
+        crate::attachments::real_dir(&p)?;
+    }
+    crate::attachments::real_dir(dir)
+}
+
 /// Prepare the real build area and preserve an existing regular ignore file.
-fn prepare_build_area(cwd: &Path, build: &Path) -> Result<(), String> {
-    crate::attachments::real_dir(&cwd.join(".steve"))
-        .and_then(|()| crate::attachments::real_dir(build))
-        .and_then(|()| {
-            let ign = build.join(".gitignore");
-            if std::fs::symlink_metadata(&ign).is_ok_and(|m| m.file_type().is_file()) {
-                Ok(())
-            } else {
-                crate::attachments::publish(&ign, b"*\n")
-            }
-        })
+fn prepare_build_area(cwd: &Path, build: &Path, in_cwd_tree: bool) -> Result<(), String> {
+    if in_cwd_tree {
+        crate::attachments::real_dir(&cwd.join(".steve"))?;
+    } else if let Some(parent) = build.parent() {
+        ensure_real_ancestors(parent)?;
+    }
+    crate::attachments::real_dir(build).and_then(|()| {
+        let ign = build.join(".gitignore");
+        if std::fs::symlink_metadata(&ign).is_ok_and(|m| m.file_type().is_file()) {
+            Ok(())
+        } else {
+            crate::attachments::publish(&ign, b"*\n")
+        }
+    })
 }
 
 /// Create only real descendants of the person's cache or the item's build area.
@@ -380,6 +418,18 @@ dirs = [
         assert_eq!(
             std::fs::read_to_string(work.join(".steve/build/.gitignore")).unwrap(),
             "*\n"
+        );
+        // Shared review build override points CARGO_TARGET_DIR at the shared review build dir.
+        let shared_build = t.path().join(".review/repo1/build");
+        let rev_run = for_run_in(&home, &work, Some(&shared_build), Some(&state));
+        let rev_env: std::collections::BTreeMap<String, String> = rev_run
+            .env
+            .into_iter()
+            .map(|(k, v)| (k.into_string().unwrap(), v.into_string().unwrap()))
+            .collect();
+        assert_eq!(
+            rev_env["CARGO_TARGET_DIR"],
+            shared_build.join("cargo/target").display().to_string()
         );
         // nothing to detect: nothing set, nothing made
         let empty = t.path().join("empty");

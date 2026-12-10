@@ -101,55 +101,6 @@ fn an_unmanaged_install_names_its_kind_and_why_it_is_not_upgraded_here() {
     assert_eq!(refused.to_string(), reason);
 }
 
-#[test]
-fn legacy_macos_service_disables_one_click_and_returns_typed_state() {
-    let dir = tempfile::tempdir().unwrap();
-    let logs = dir.path().join("logs/release");
-    fs::create_dir_all(&logs).unwrap();
-    atomic(
-        &logs.join("macos-upgrade-0.13.0-20261126-220000.json"),
-        &json!({
-            "version": "0.13.0",
-            "release": "/Users/example/.steve/releases/0.13.0-aaaaaaaa",
-            "previous": "/Users/example/.steve/releases/0.12.0",
-            "previous_version": "0.12.0",
-            "started": "20261126-220000",
-            "started_at": 1_764_165_600_000_u64,
-            "finished": "20261126-220030",
-            "finished_at": 1_764_165_630_000_u64,
-            "ok": false,
-            "recovered": true,
-            "error": "probe failed: database busy",
-        }),
-    )
-    .unwrap();
-    let u = Updates {
-        current_hub: "0.12.0".into(),
-        current_web: "0.12.0".into(),
-        kind: Some(install::InstallKind::LegacyMacosService),
-        ..test_updates(dir.path())
-    };
-    let reason = u.execution_reason().expect("one-click must be disabled");
-    let status = u.status().unwrap();
-    assert_eq!(
-        status.install.kind,
-        install::InstallKind::LegacyMacosService
-    );
-    assert_eq!(
-        status.capability.reason_code,
-        Some(CapabilityReasonCode::LegacyMacosService)
-    );
-    assert_eq!(status.capability.reason, reason);
-    let op = status
-        .operation
-        .expect("legacy macOS service must still surface latest upgrade receipt");
-    assert_eq!(op.phase, "rolled_back");
-    assert_eq!(op.version, "0.13.0");
-    assert_eq!(op.previous_version.as_deref(), Some("0.12.0"));
-    assert_eq!(op.source, OperationSource::TerminalDeploy);
-    assert!(u.request("0.13.0", "legacy-macos", "owner", true).is_err());
-}
-
 #[tokio::test]
 async fn github_checks_validate_assets_and_bind_cache_to_repository_and_both_versions() {
     use axum::response::IntoResponse;
@@ -745,7 +696,7 @@ async fn local_release_upgrades_only_to_a_newer_stable_tag_one_at_a_time_outside
     not(target_os = "macos"),
     ignore = "a local_release upgrade needs macOS (codesign, launchd)"
 )]
-fn a_release_script_or_local_release_running_refuses_a_local_upgrade() {
+fn an_active_release_lock_refuses_a_local_upgrade() {
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
     let (u, _) = local(home.path(), repo.path(), String::new());
@@ -1727,4 +1678,209 @@ fn clear_abandoned_maintenance_respects_release_lock_upgrade_id_and_fail_closed_
     // 4) Once locks are free and upgrade_id_set=false, clearing succeeds.
     assert!(clear_abandoned_maintenance_with(&cfg, &store, false));
     assert!(!store.maintenance());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn supervisor_drain_times_out_within_budget_lifts_maintenance_and_names_blocking_route() {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert_ne!(port, 8440);
+    let vars: std::collections::HashMap<String, String> = [
+        ("HOME", h.display().to_string()),
+        ("STEVE_HOME", h.join("steve").display().to_string()),
+        ("STEVE_PORT", port.to_string()),
+        ("STEVE_HOST", "127.0.0.1".into()),
+        ("STEVE_PUBLIC_URL", format!("http://127.0.0.1:{port}")),
+        ("STEVE_DEV_LOGIN", "1".into()),
+        ("STEVE_REPO", "/nonexistent".into()),
+        ("STEVE_VAULT_KEYSTORE", "file".into()),
+        ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+        ("STEVE_NO_RESUME", "1".into()),
+        ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
+        ("STEVE_ADAPTER_CLAUDE", "/usr/bin/false".into()),
+        ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
+        ("STEVE_WEB_DIR", h.join("no-web").display().to_string()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v))
+    .collect();
+    let vars = Arc::new(vars);
+    let get = {
+        let vars = vars.clone();
+        move |k: &str| vars.get(k).cloned()
+    };
+    let cfg = Arc::new(crate::config::Config::from_vars(&get).unwrap());
+    for d in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let bus = crate::bus::Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+        Default::default(),
+    )));
+    let assembly = crate::Assembly::builtin();
+    let w = crate::wire::wire_assembly(&cfg, &bus, Arc::new(get.clone()), &assembly).unwrap();
+    let store = w.modules.as_ref().unwrap().store.clone();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let hang_routes = axum::Router::new().route(
+        "/test/hang/{id}",
+        axum::routing::post({
+            let entered = entered.clone();
+            let release = release.clone();
+            move || {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    axum::http::StatusCode::OK
+                }
+            }
+        }),
+    );
+    let st = crate::api::AppState::new(cfg.clone(), w.backend, w.domain, bus)
+        .with_modules(w.modules)
+        .with_node(w.node);
+    crate::app::boot(&st).await.unwrap();
+    let app = crate::app::app(
+        st,
+        w.auth,
+        w.mcp,
+        w.module_routes.merge(hang_routes),
+        w.root_routes,
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let base = format!("http://127.0.0.1:{port}");
+    let web = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let login = web.get(format!("{base}/auth/dev")).send().await.unwrap();
+    let cookie = login
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|c| c.starts_with("steve_session="))
+        .map(|c| c.split(';').next().unwrap_or_default().to_string())
+        .unwrap();
+
+    let token = "synthetic-supervisor-token-for-test-00000000000000000";
+    std::fs::create_dir_all(cfg.home.join("updates")).unwrap();
+    std::fs::write(
+        cfg.home.join("updates/control-token.json"),
+        serde_json::to_vec(token).unwrap(),
+    )
+    .unwrap();
+
+    let entered_wait = entered.notified();
+    let hang_handle = tokio::spawn({
+        let web = web.clone();
+        let base = base.clone();
+        let cookie = cookie.clone();
+        async move {
+            let _ = web
+                .post(format!("{base}/api/test/hang/secret-item-123"))
+                .header("cookie", cookie)
+                .send()
+                .await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_wait)
+        .await
+        .expect("hanging handler must start before drain begins");
+
+    let u = test_updates(&cfg.home);
+    let mut op = u.request("0.2.0", "drain-hang", "agent:s", false).unwrap();
+    let control_client = supervisor::local_client().unwrap();
+    let drain_budget = Duration::from_millis(400);
+    let started = std::time::Instant::now();
+    let err = supervisor::drain_with_timeout(
+        &cfg,
+        &u,
+        &control_client,
+        &mut op,
+        drain_budget,
+        Duration::from_millis(40),
+    )
+    .await
+    .expect_err("hanging mutation must fail drain");
+    supervisor::release_maintenance(&cfg, &control_client)
+        .await
+        .expect("maintenance must lift cleanly after drain timeout");
+    let total_elapsed = started.elapsed();
+
+    assert!(
+        total_elapsed < Duration::from_secs(2),
+        "drain + lift must stay bounded near drain_budget (got {total_elapsed:?})"
+    );
+    assert!(
+        !store.maintenance(),
+        "maintenance must be inactive after drain failure recovery"
+    );
+    let after = web
+        .post(format!("{base}/api/workspaces"))
+        .header("cookie", &cookie)
+        .json(&json!({"name": "after-lift"}))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        after.status().as_u16(),
+        503,
+        "POST mutations must succeed again once maintenance is lifted"
+    );
+
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("upgrade_drain_timed_out") && msg.contains("POST /api/test/hang/{id}"),
+        "error must explain the blocking route: {msg}"
+    );
+    assert!(
+        !msg.contains("secret-item-123"),
+        "route template must not leak entity IDs: {msg}"
+    );
+
+    let drain_val = op
+        .drain
+        .as_ref()
+        .expect("operation retains final drain view");
+    let blockers = drain_val["blockers"].as_array().unwrap();
+    let activity = blockers
+        .iter()
+        .find(|b| b["kind"] == "activity" && b["state"] == "http_mutation")
+        .expect("http_mutation blocker recorded");
+    assert_eq!(activity["count"], 1);
+    let reqs = activity["requests"].as_array().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["method"], "POST");
+    assert_eq!(reqs[0]["route"], "/api/test/hang/{id}");
+    assert!(reqs[0]["started_at"].as_u64().unwrap() > 0);
+    assert!(reqs[0]["age_ms"].as_u64().unwrap() >= 200);
+    assert!(
+        !drain_val.to_string().contains("secret-item-123"),
+        "drain view must only carry matched route template"
+    );
+
+    release.notify_one();
+    let _ = hang_handle.await;
+    let settled = steve_runtime::testkit::eventually("permit releases after response", || async {
+        store.activities().is_empty()
+    })
+    .await;
+    assert!(settled);
+    server.abort();
 }

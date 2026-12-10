@@ -9,21 +9,21 @@ pub fn seed_item(store: &Store, item: &str) -> Result<()> {
 
 pub fn seed_item_st_2(store: &Store) -> Result<()> {
     project_write(store, |c| {
-        c.execute_batch(r#"INSERT INTO items(id, workspace_id, no, title, phase, source, created, updated, outcome) VALUES ('ST-2', 'default', 99, 'x', 'closed', '[]', 1, 1, 'completed');"#)?;
+        c.execute_batch(r#"INSERT INTO items(id, workspace_id, no, title, phase, source, created, updated, outcome) VALUES ('ST-2', 'default', 99, 'x', 'closed', '["手动","manual"]', 1, 1, 'completed');"#)?;
         Ok(())
     })
 }
 
 pub fn seed_item_st_7(store: &Store) -> Result<()> {
     project_write(store, |c| {
-        c.execute_batch(r#"INSERT INTO items(id, workspace_id, no, title, phase, source, created, updated) VALUES ('ST-7', 'default', 7, '回滚', 'active', '[]', 1, 1)"#)?;
+        c.execute_batch(r#"INSERT INTO items(id, workspace_id, no, title, phase, source, created, updated) VALUES ('ST-7', 'default', 7, '回滚', 'active', '["对话","chat"]', 1, 1)"#)?;
         Ok(())
     })
 }
 
 pub fn seed_item_st_9(store: &Store) -> Result<()> {
     project_write(store, |c| {
-        c.execute_batch(r#"INSERT INTO items(id, workspace_id, no, title, phase, source, created, updated) VALUES ('ST-9','default',9,'渠道事项','active','[]',1,1)"#)?;
+        c.execute_batch(r#"INSERT INTO items(id, workspace_id, no, title, phase, source, created, updated) VALUES ('ST-9','default',9,'渠道事项','active','["渠道","chan"]',1,1)"#)?;
         Ok(())
     })
 }

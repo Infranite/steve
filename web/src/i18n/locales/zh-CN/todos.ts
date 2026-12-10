@@ -35,6 +35,7 @@ export default {
     isHanded: "已交给 Bot，变成事项 {{id}}。",
     created: "{{when}} 记下",
     matter: "所属的事",
+    syncDetached: "你已重新打开，后续来源完成不会再自动关闭这条待办。",
   },
   field: {
     due: "截止",
@@ -58,6 +59,8 @@ export default {
     more: "“{{text}}”的更多操作",
     open: "打开",
     hand: "交给 Bot",
+    keep: "保留",
+    removeInferred: "不是我的 — 不再提示同类",
     star: "加星标",
     unstar: "去掉星标",
     drop: "放下",
@@ -75,6 +78,8 @@ export default {
     doneNext: "完成：{{text}}，下一次已排好",
     reopened: "已重新打开",
     dropped: "已放下：{{text}}",
+    notMine: "已移除「{{text}}」（不是我的）",
+    kept: "已保留",
     snoozed: "已推迟",
     unsnoozed: "不推迟了",
     linked: "已关联 {{id}}",
@@ -94,7 +99,13 @@ export default {
     rules: "按规则识别，不用模型",
   },
   due: { tomorrow: "明天" },
-  origin: { you: "你记的", steve: "Steve 记的", agent: "Agent 记的", from: "{{who}} · 来自 {{from}}" },
+  origin: { you: "你记的", steve: "Steve 记的", agent: "Agent 记的", derived: "来自目标拆解" },
+  closedBy: { replied: "已回复", mergedOnGitHub: "已在 GitHub 合并" },
+  inferred: {
+    self_commitment: "推断 · 你的承诺",
+    request_to_owner: "推断 · 请你处理",
+    approval_waiting: "推断 · 等你审批",
+  },
   row: {
     openItem: "打开事项 {{id}}",
     handed: "{{id}} · {{title}}",
@@ -105,6 +116,7 @@ export default {
     matter: "一件事",
     snoozedUntil: "推迟到 {{when}}",
     before: "{{time}} 前",
+    detached: "已断开自动同步",
   },
   goal: {
     notSplit: "还没拆",

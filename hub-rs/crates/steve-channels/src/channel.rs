@@ -217,6 +217,8 @@ pub struct MemberInfo {
     /// Other platform/email handles for this participant, resolved by the common identity path.
     pub aliases: Vec<HandleRef>,
     pub name: String,
+    /// Validated opaque `channel.v2` avatar asset ID proxied via `/api/parties/{id}/avatar`.
+    pub avatar_asset_id: Option<String>,
     /// `owner | admin | member | bot`
     pub role: String,
     /// Not of the connection's organization (another tenant).
@@ -257,12 +259,16 @@ pub struct OutContent {
     /// Idempotency key (the outbound `cm_…`): a retry does not send twice.
     pub uuid: Option<String>,
     /// People to @ at the start, as the provider's per-connection ids (found with
-    /// `steve_store::accounts::connection_mention_handle`). C6 passes the person replied to in a
-    /// group; empty in DMs.
+    /// `steve_store::accounts::connection_mention_handle`). C6 passes the peer replied to in a
+    /// group (both `Mode::Bot` and `Mode::Own` skip self); empty in DMs and self notes.
     pub at: Vec<String>,
     /// The space's provider id when known (for a reply: the space of the replied-to message). It
     /// keys the per-space send rate; without it only the per-connection rate applies.
     pub space_ext_id: Option<String>,
+    /// True only when Hub verified that this `Mode::Own` send directly answers an explicit command
+    /// typed by the owner (`Auth::Trigger`, or an owner-approved `fail/retry` or `approve/yes` send
+    /// of a verified trigger reply). Set only by Hub's outbound verifier (`outbound`).
+    pub(crate) owner_command: bool,
 }
 
 impl OutContent {

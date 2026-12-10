@@ -20,10 +20,19 @@ export type CalCalendar = {
   enabled: boolean; tz: string | null
   synced_at: number | null; sync_state: CalSyncState; sync_error: string | null; gone: boolean
 }
+export type CalSourceErrorKind = "missing_permission" | "auth" | "unsupported" | "invalid" | "transient"
+export type CalSourceError = {
+  kind: CalSourceErrorKind; message: string; scope?: string; at_ms: number
+}
 export type CalSource = {
   connection_id: string; adapter: string; status: string; features: string[]; calendars: CalCalendar[]
+  /** true when the connection is paused and its cached calendars are read-only */
+  read_only?: boolean
+  /** latest calendar sync timestamp (Unix ms) across this source's non-gone calendars, or null before first sync */
+  last_synced_at?: number | null
   /** an ICS source: reads a subscription address, or the uploaded file (its name) */
   ics: { subscribed: boolean; file: string | null } | null
+  last_error?: CalSourceError | null
   report?: { changed: number; deleted: number; errors: [string, string][]; skipped: boolean }
 }
 export type CalEdit = {

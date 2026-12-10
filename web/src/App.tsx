@@ -3,7 +3,7 @@ import { lazyView } from "@/lazy"
 import { useEffect, useState } from "react"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster, toast as notify } from "@/components/ui/toaster"
-import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
+import { SIDEBAR_COOKIE_NAME, SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { Input } from "@/components/ui/input"
@@ -17,8 +17,14 @@ import { readHubInfo } from "@/api/hub-management"
 import { st, useSession, useShellSelector, start, type Sess } from "@/store"
 import { lang, useT } from "@/i18n"
 import { useCommandShortcut, useRoute, getSheet, openSheet } from "@/ui"
-import { Sidebar, MobileTabs } from "@/shell"
-import { navItemOf } from "@/nav"
+import { getRouteHash } from "@/route"
+import { Sidebar, MobileTabs, ShortcutsDialog } from "@/shell"
+import { SettingsFallback, SettingsFrame, SettingsSidebar, rememberNonSettingsHash, settingsCategoryCopy } from "@/settings-shell"
+import { resolveSettingsCategory, type SettingsCatId } from "@/settings-nav"
+import { useIsMobile } from "@/hooks/use-mobile"
+import { Trans } from "react-i18next"
+import { isChatRoute, navItemOf } from "@/nav"
+import { parseInboxFocus } from "@/inbox-link"
 import { recordNavOpen } from "@/perf"
 const CommandPalette = lazyView(() => import("@/command-palette").then((m) => ({ default: m.CommandPalette })))
 const FeedView = lazyView(() => import("@/feed").then((m) => ({ default: m.FeedView })))
@@ -49,8 +55,12 @@ const NewBotDialog = lazyView(() => import("@/manage").then((m) => ({ default: m
 const DeleteBotDialog = lazyView(() => import("@/manage").then((m) => ({ default: m.DeleteBotDialog })))
 const HubOfflinePage = lazyView(() => import("@/devices-hub").then(m => ({ default: m.HubOfflinePage })))
 const SettingsView = lazyView(() => import("@/manage").then((m) => ({ default: m.SettingsView })))
+const ProfileSettingsPane = lazyView(() => import("@/profile-settings").then((m) => ({ default: m.ProfileSettingsPane })))
 const TagDialog = lazyView(() => import("@/manage").then((m) => ({ default: m.TagDialog })))
-const DevicesRoute = lazyView(() => import("@/devices").then((m) => ({ default: m.DevicesRoute })))
+const MyDevicesSettingsPane = lazyView(() => import("@/devices").then((m) => ({ default: m.MyDevicesSettingsPane })))
+const MyDeviceNodeSettingsView = lazyView(() => import("@/devices").then((m) => ({ default: m.MyDeviceNodeSettingsView })))
+const HubDevicesSettingsPane = lazyView(() => import("@/devices").then((m) => ({ default: m.HubDevicesSettingsPane })))
+const HealthSettingsPane = lazyView(() => import("@/devices").then((m) => ({ default: m.HealthSettingsPane })))
 const AddDeviceDialog = lazyView(() => import("@/devices-add").then((m) => ({ default: m.AddDeviceDialog })))
 const ProjectsView = lazyView(() => import("@/projects").then((m) => ({ default: m.ProjectsView })))
 const ProjectView = lazyView(() => import("@/projects").then((m) => ({ default: m.ProjectView })))
@@ -59,10 +69,11 @@ const NewWorkspaceDialog = lazyView(() => import("@/projects").then((m) => ({ de
 const ChannelsRoute = lazyView(() => import("@/channels/channels").then((m) => ({ default: m.ChannelsRoute })))
 const IntegrationsRoute = lazyView(() => import("@/integrations").then((m) => ({ default: m.IntegrationsRoute })))
 const GitHubView = lazyView(() => import("@/github/index").then((m) => ({ default: m.GitHubView })))
+const GitHubReposSection = lazyView(() => import("@/github/index").then((m) => ({ default: m.GitHubReposSection })))
 const KnowledgeView = lazyView(() => import("@/knowledge").then((m) => ({ default: m.KnowledgeView })))
-const SignalsView = lazyView(() => import("@/signals").then((m) => ({ default: m.SignalsView })))
 const AutoRoute = lazyView(() => import("@/auto/automation").then((m) => ({ default: m.AutoRoute })))
 const AccountsRoute = lazyView(() => import("@/accounts").then((m) => ({ default: m.AccountsRoute })))
+const AccountsSummarySection = lazyView(() => import("@/accounts").then((m) => ({ default: m.AccountsSummarySection })))
 const MailView = lazyView(() => import("@/mail/list").then((m) => ({ default: m.MailView }))); const ThreadView = lazyView(() => import("@/mail/thread").then((m) => ({ default: m.ThreadView })))
 const VaultRoute = lazyView(() => import("@/vault").then((m) => ({ default: m.VaultRoute })))
 const ContactsView = lazyView(() => import("@/people/routes").then((m) => ({ default: m.ContactsView })))
@@ -76,6 +87,7 @@ import { syncPluginThemes } from "@/plugin-themes"
 import { HoldBanner, LocalNodeBanner } from "@/hold-banner"
 import { parseImRouteSegment } from "@/channels/conversation-link"
 const StatsRoute = lazyView(() => import("@/stats/page").then((m) => ({ default: m.StatsRoute })))
+const ProposalsView = lazyView(() => import("@/proposals/page").then((m) => ({ default: m.ProposalsRoute })))
 const TodosView = lazyView(() => import("@/todos/page").then((m) => ({ default: m.TodosView })))
 const TodoRoute = lazyView(() => import("@/todos/page").then((m) => ({ default: m.TodoRoute })))
 const CalendarView = lazyView(() => import("@/calendar/page").then((m) => ({ default: m.CalendarView })))
@@ -114,8 +126,8 @@ function Splash({ children }: { children: React.ReactNode }) {
 }
 
 export default function App({ deliveryId }: { deliveryId?: string }) {
-  const [a = "", b, c, d] = useRoute()
-  const inChat = a === "" || a === "c"
+  const [a = "", b, c, d, e] = useRoute()
+  const inChat = isChatRoute(a)
   useEffect(() => {
     if (deliveryId) return
     if (inChat) void loadChat().catch((e) => console.warn("loadChat failed", e))
@@ -217,9 +229,9 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
   }, [intent, up])
   const pairing = usePairRequest()
   const root = a.split("?")[0]
-  const label = root === "" || root === "c" ? t("core:nav.chat")
+  const label = isChatRoute(root) ? t("core:nav.chat")
     : root === "more" ? t("core:nav.mine")
-    : t("core:nav." + root, { defaultValue: root === "github" ? "GitHub" : "Steve" })
+    : t("core:nav." + root, { defaultValue: "Steve" })
   const pageTitle = root === "items" && b ? itemTitle ?? label
     : root === "projects" && b ? projectTitle ?? label
     : root === "sessions" && b ? session?.title ?? label : label
@@ -233,7 +245,8 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
   const title = (sub: string, live = false) => <><Robot k="steve" size={72} live={live} /><div><h1 className="flex items-center justify-center"><SteveLogo variant="wordmark" className="h-7 w-auto" decorative /><span className="sr-only">Steve</span></h1><div className="mt-1 type-callout text-muted-foreground">{sub}</div></div></>
   const list = others || intent === "add"
   if (pairing) return <Splash><PairClaim /></Splash>
-  if ((a === "settings" || a === "devices") && b === "hub" && !signInPath && (hub === "missing" || (!ready && !!error))) return <HubOfflinePage />
+  const bBase = b?.split("?")[0]
+  if (a === "settings" && bBase === "devices" && !signInPath && (hub === "missing" || (!ready && !!error))) return <HubOfflinePage />
   if (hub === "missing") return (
     <Splash>{title(t("shell:app.connectTitle"))}<HubsOffer className="max-w-xs" /><HubChooser down className="max-w-xs" /></Splash>
   )
@@ -257,36 +270,148 @@ export default function App({ deliveryId }: { deliveryId?: string }) {
     {list ? <HubChooser down className="max-w-xs" /> : <div className="flex gap-2"><Button variant="outline" onClick={() => location.reload()}>{t("common:action.retry")}</Button><Button variant="ghost" onClick={() => setOthers(true)} data-error-change-hub>{t("shell:hub.other")}</Button></div>}
     <HubsOffer className="max-w-xs" /></> : <Spinner className="size-5 text-muted-foreground" />}</Splash>
   if (deliveryId) return <DeliveryPage id={deliveryId} />
-  return <WorkspacePage a={a} b={b} c={c} d={d} workspace={workspace?.id ?? ""} session={session} />
+  return <WorkspacePage a={a} b={b} c={c} d={d} e={e} workspace={workspace?.id ?? ""} session={session} />
 }
 
-function WorkspacePage({ a, b, c, d, workspace, session }: { a: string; b?: string; c?: string; d?: string; workspace: string; session?: Sess }) {
+function SettingsSubRoute({ b, c, d, e, rawHash, hubAdmin, isDesktop }: { b?: string; c?: string; d?: string; e?: string; rawHash: string; hubAdmin: boolean; isDesktop: boolean }) {
+  const t = useT()
+  const wsName = useShellSelector(() => st.workspace?.name)
+  const resolved = resolveSettingsCategory(b, { hubAdmin, isDesktop })
+  if (resolved.kind === "index") return <SettingsView />
+  if (resolved.kind === "unknown") return <SettingsFallback kind="unknown" name={resolved.raw} isDesktop={isDesktop} />
+  if (resolved.kind === "forbidden") {
+    return <SettingsFallback kind="forbidden" name={settingsCategoryCopy(t, resolved.spec.id).label} isDesktop={isDesktop} />
+  }
+  const cat = resolved.spec.id
+  const copy = settingsCategoryCopy(t, cat)
+  const seg1 = c?.split("?")[0]
+  const seg2 = d?.split("?")[0]
+  const seg3 = e?.split("?")[0]
+
+  if (cat === "profile") {
+    return (
+      <SettingsFrame title={copy.label} sub={copy.sub} paneId="profile">
+        <ProfileSettingsPane />
+      </SettingsFrame>
+    )
+  }
+  if (cat === "myconn") {
+    return (
+      <IntegrationsRoute
+        id={c}
+        sub={d}
+        scope="mine"
+        baseHref="#/settings/myconn"
+        title={copy.label}
+        subtitle={copy.sub}
+        wsScope={wsName}
+        paneId="myconn"
+        footerSlot={
+          <p className="-mt-4 px-1 type-footnote text-muted-foreground" data-myconn-crosslink>
+            <Trans t={t} i18nKey="manage:connections.mineCrosslink" components={{ a: <a href="#/settings/connections" className="steve-link" /> }} />
+          </p>
+        }
+      />
+    )
+  }
+  if (cat === "connections") {
+    if (seg1 === "accounts") return <AccountsRoute route={rawHash} id={seg2} sub={seg3} />
+    if (seg1 === "github") return <GitHubView repo={seg2} />
+    return (
+      // Pass raw `c`/`d` so IntegrationsRoute preserves query parameters such as `?focus=calendar`.
+      <IntegrationsRoute
+        id={c}
+        sub={d}
+        scope="shared"
+        baseHref="#/settings/connections"
+        title={copy.label}
+        subtitle={copy.sub}
+        paneId="connections"
+        repoExtra={<GitHubReposSection />}
+        footerSlot={
+          <>
+            <p className="-mt-4 px-1 type-footnote text-muted-foreground" data-connections-crosslink>
+              <Trans t={t} i18nKey="manage:connections.sharedCrosslink" components={{ a: <a href="#/settings/myconn" className="steve-link" /> }} />
+            </p>
+            <AccountsSummarySection />
+          </>
+        }
+      />
+    )
+  }
+  if (cat === "caps") {
+    return (
+      <SettingsFrame title={copy.label} sub={copy.sub} paneId="caps">
+        <CapabilitiesView tab={seg1} />
+      </SettingsFrame>
+    )
+  }
+  if (cat === "vault") {
+    const itemId = seg1 && seg1 !== "items" ? seg1 : undefined
+    if (itemId) return <VaultRoute id={itemId} />
+    return (
+      <SettingsFrame title={copy.label} sub={copy.sub} paneId="vault">
+        <VaultRoute />
+      </SettingsFrame>
+    )
+  }
+  if (cat === "mydevices") {
+    if (seg1 === "nodes" && seg2) return <MyDeviceNodeSettingsView id={seg2} tab={seg3} />
+    const focus = seg1 === "clients" && seg2 ? decodeURIComponent(seg2) : undefined
+    return (
+      <SettingsFrame title={copy.label} sub={copy.sub} wide paneId="mydevices">
+        <MyDevicesSettingsPane focus={focus} />
+      </SettingsFrame>
+    )
+  }
+  if (cat === "devices") {
+    return (
+      <SettingsFrame title={copy.label} sub={copy.sub} paneId="devices">
+        <HubDevicesSettingsPane />
+      </SettingsFrame>
+    )
+  }
+  if (cat === "health") {
+    return (
+      <SettingsFrame title={copy.label} sub={copy.sub} wide paneId="health">
+        <HealthSettingsPane />
+      </SettingsFrame>
+    )
+  }
+  return <SettingsView />
+}
+
+function WorkspacePage({ a, b, c, d, e, workspace, session }: { a: string; b?: string; c?: string; d?: string; e?: string; workspace: string; session?: Sess }) {
   const sh = useShellSelector(getSheet)
+  const owner = useShellSelector(() => st.owner)
+  const isDesktop = !useIsMobile()
+  const rawHash = getRouteHash() || (location.hash || "#/")
+  const routeRoot = a.split("?")[0]
+  const inSettings = routeRoot === "settings"
+  useEffect(() => {
+    if (routeRoot !== "settings") rememberNonSettingsHash(rawHash)
+  }, [routeRoot, rawHash])
   const navPath = a === "contacts" && b === "me" ? "#/contacts/me" : "#/" + a
   const navKey = navItemOf(navPath)
   useEffect(() => { if (navKey) recordNavOpen(navPath) }, [navKey]) // eslint-disable-line react-hooks/exhaustive-deps
-  const view =
+  const resolvedSettings = inSettings ? resolveSettingsCategory(b, { hubAdmin: owner, isDesktop }) : null
+  const activeSettingsCat: SettingsCatId | null = resolvedSettings?.kind === "ok" ? resolvedSettings.spec.id : null
+  const nonChatView =
     a.split("?")[0] === "feed" ? <FeedView workspace={workspace} filter={new URLSearchParams(a.split("?")[1]).get("kind") ?? ""} /> :
-    a === "inbox" ? <InboxView /> :
+    a.split("?")[0] === "inbox" ? <InboxView focusDecisionId={parseInboxFocus(a.split("?")[1])} /> :
     a.split("?")[0] === "todos" ? (b ? <TodoRoute key={b} id={b} /> : <TodosView query={a.split("?")[1]} />) :
     a.split("?")[0] === "calendar" ? <CalendarView query={(b === "e" ? c ?? "" : a).split("?")[1]} event={b === "e" && c ? decodeURIComponent(c.split("?")[0]) : undefined} /> :
     a === "items" ? (b ? <ItemView key={b} id={b} /> : <ItemsView />) :
+    a.split("?")[0] === "proposals" ? <ProposalsView sub={b} query={a.split("?")[1]} /> :
     a === "projects" ? (b ? <ProjectView key={b} id={b} /> : <ProjectsView />) :
     a === "sessions" ? (b ? <SessionView key={b} k={b} s={session} /> : <SessionsView />) :
-    /* Hub management and access moved to the devices pages */
-    a === "settings" ? <SettingsView /> :
+    routeRoot === "settings" ? <SettingsSubRoute b={b} c={c} d={d} e={e} rawHash={rawHash} hubAdmin={owner} isDesktop={isDesktop} /> :
     a === "bots" ? (b ? <BotView key={b} k={b} /> : <BotsView />) :
-    a === "capabilities" ? <CapabilitiesView tab={b} /> :
     a === "design" ? (b === "components" ? <DesignShowroom /> : <DesignView />) :
     a.split("?")[0] === "knowledge" ? <KnowledgeView sub={b} id={c} /> :
-    a === "devices" ? <DevicesRoute b={b} c={c} d={d} /> :
-    a.split("?")[0] === "github" ? <GitHubView repo={b?.split("?")[0]} /> :
-    a.split("?")[0] === "integrations" ? <IntegrationsRoute id={b} sub={c} /> :
     a === "channels" ? <ChannelsRoute b={b} id={c} /> :
-    a.split("?")[0] === "signals" ? <SignalsView /> : a === "auto" ? <AutoRoute b={b} c={c} /> :
+    a.split("?")[0] === "auto" ? <AutoRoute b={b} c={c} /> :
     a === "mail" || a.startsWith("mail?") ? (b === "t" && c ? <ThreadView key={c} id={c} /> : <MailView />) :
-    a === "accounts" || a.startsWith("accounts?") ? <AccountsRoute route={a} id={b} sub={c} /> :
-    a === "vault" ? <VaultRoute id={b} /> :
     a === "stats" ? <StatsRoute b={b} c={c} /> :
     a === "contacts" ? (b?.split("?")[0] === "me" ? <MeView /> : b ? <ContactView key={b.split("?")[0]} id={b.split("?")[0]} /> : <ContactsView />) : a === "orgs" ? (b ? <OrgView key={b} id={b} /> : <ContactsView />) : a === "teams" ? (b ? <TeamView key={b} id={b} /> : <ContactsView />) :
     a === "publications" ? <MyDeliveriesView /> :
@@ -296,15 +421,24 @@ function WorkspacePage({ a, b, c, d, workspace, session }: { a: string; b?: stri
         const target = a === "c" && b ? parseImRouteSegment(b) : undefined
         return <ImPage space={target?.space} focusMessage={target?.messageId} connection={a === "im" ? (b ? decodeURIComponent(b) : "") : undefined} />
       })()
-      : <ChatView />
+      : null
+  const inChat = !nonChatView
+  const view = nonChatView ?? <ChatView />
   const insetRoute =
     (a === "c" && b) || a === "im" ? "im"
     : a.split("?")[0] === "calendar" ? "calendar"
-    : `${a}/${b?.split("?")[0] ?? ""}/${c?.split("?")[0] ?? ""}`
+    : `${a.split("?")[0]}/${b?.split("?")[0] ?? ""}/${c?.split("?")[0] ?? ""}/${d?.split("?")[0] ?? ""}`
   return (
     <TooltipProvider delay={400}>
-      <SidebarProvider className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]">
-        <Sidebar route={a} />
+      {/* Chat defaults collapsed in memory only (reset on reload/re-entry); other pages persist via
+       * sidebar_state; Settings locks expanded without overwriting sidebar_state. */}
+      <SidebarProvider
+        cookieName={inChat ? null : SIDEBAR_COOKIE_NAME}
+        defaultOpen={!inChat}
+        open={inSettings ? true : undefined}
+        className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]"
+      >
+        {inSettings ? <SettingsSidebar activeCat={activeSettingsCat} /> : <Sidebar route={a} />}
         <SidebarInset className="relative min-w-0 overflow-hidden [view-transition-name:page]" key={currentHub() + "/" + workspace + "/" + insetRoute}><HubLostBanner /><HoldBanner /><LocalNodeBanner /><div className="min-h-0 flex-1">{view}</div></SidebarInset>
         <MobileTabs route={a} />
         {sh?.kind === "fork" && <ForkDialog k={sh.payload.k} at={sh.payload.at} />}
@@ -322,6 +456,7 @@ function WorkspacePage({ a, b, c, d, workspace, session }: { a: string; b?: stri
         {sh?.kind === "newProject" && <NewProjectDialog />}
         {sh?.kind === "newWorkspace" && <NewWorkspaceDialog />}
         {sh?.kind === "command" && <CommandPalette />}
+        {sh?.kind === "shortcuts" && <ShortcutsDialog />}
         <Toaster />
       </SidebarProvider>
     </TooltipProvider>

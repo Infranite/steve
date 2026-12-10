@@ -96,7 +96,7 @@ export function repairActionKey(blocker: SignalBlocker | null | undefined): Sign
 export function repairHrefFor(blocker: SignalBlocker | null | undefined, runtimeSetupHref: string): string {
   const target = repairActionKey(blocker)
   if (target === "connections") {
-    return blocker?.adapter ? "#/auto/source/" + encodeURIComponent(blocker.adapter) : "#/accounts"
+    return blocker?.adapter ? "#/auto/source/" + encodeURIComponent(blocker.adapter) : "#/settings/connections/accounts"
   }
   if (target === "models") return "#/settings/models"
   return runtimeSetupHref

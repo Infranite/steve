@@ -358,6 +358,7 @@ async fn needing_a_reply_drafts_and_asks_but_never_sends() {
 #[tokio::test(flavor = "multi_thread")]
 async fn later_mail_of_the_thread_supplements_the_item() {
     let h = setup().await;
+    h.core.set_direct_intake(true);
     let conn = h.connect().await;
     h.env
         .gateway
@@ -401,7 +402,11 @@ async fn later_mail_of_the_thread_supplements_the_item() {
         1,
         "no second judgement for the same thread"
     );
-    assert_eq!(h.core.created().len(), 1, "no second item");
+    assert_eq!(h.core.candidates().len(), 1, "no second item");
+    assert!(
+        h.core.created().is_empty(),
+        "created via submit_item_candidate"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -512,6 +517,7 @@ async fn archive_and_mark_read_run_without_approval() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finished_item_archives_its_thread_when_asked() {
     let h = setup().await;
+    h.core.set_direct_intake(true);
     let conn = h.connect().await;
     h.env
         .gateway
@@ -573,4 +579,94 @@ async fn a_repeated_mail_delivery_changes_nothing_also_after_a_pause() {
         1,
         "linked again, though the source is paused now"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn triage_proposes_itemless_decision_with_thread_mute_option() {
+    use steve_modules::item_sources::{ItemSourceProvider, SourceIntakeState};
+    use steve_store::{ProposalStatus, item_proposal_repo};
+
+    let h = setup().await;
+    let conn = h.connect().await;
+    h.env
+        .gateway
+        .script(steve_flow::nodes::bot::PROMPT_START, BOT_MONEY);
+    let [t1, _, _] = fixtures::thread();
+    let ev = h.receive(&conn, t1).await;
+    assert_eq!(ev["outcome"], "item", "{ev}");
+    assert!(
+        ev["item_id"].is_null(),
+        "mail triage must open an item-less proposal rather than pre-creating items: {ev}"
+    );
+    assert!(h.core.created().is_empty());
+    let cand = h.core.candidates();
+    assert_eq!(cand.len(), 1);
+    assert_eq!(cand[0].path, steve_types::ItemIntakePath::MailTriage);
+
+    let m1 = h.message(&conn, "预算审批流程");
+    assert!(cand[0].links.iter().any(|l| {
+        l.predicate == "from" && l.object_kind == "mail_message" && l.object_id == m1.id
+    }));
+    assert!(cand[0].links.iter().any(|l| {
+        l.predicate == "about" && l.object_kind == "mail_thread" && l.object_id == m1.thread_id
+    }));
+
+    let decs = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(decs.len(), 1);
+    assert_eq!(
+        decs[0].subject_type,
+        steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
+    );
+    assert!(decs[0].item_id.is_none());
+
+    let provider = steve_mail::item_source::MailItemSourceProvider;
+    let src = &cand[0].source_ref;
+    assert!(provider.supports(src));
+    let (mode, opts) = h
+        .env
+        .store()
+        .write(|w| -> steve_modules::ApiResult<_> {
+            Ok((
+                provider.intake_mode(w, WS, src)?,
+                provider.proposal_options(w, WS, src)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(mode, SourceIntakeState::Propose);
+    assert_eq!(opts.len(), 1);
+    assert_eq!(opts[0].id, steve_mail::item_source::OPTION_THREAD_MUTE);
+    assert!(!opts[0].creates_item);
+    assert!(opts[0].supersedes_scope);
+    assert!(opts[0].requires_owner);
+
+    // Muting the thread via Mail::patch_thread supersedes the open proposal in that scope.
+    h.mail
+        .patch_thread(
+            &me(),
+            &m1.thread_id,
+            &steve_mail::threads::ThreadPatch {
+                state: Some("muted".into()),
+            },
+        )
+        .unwrap();
+    let prop = h
+        .env
+        .store()
+        .read(|r| item_proposal_repo::by_decision(r, WS, &decs[0].id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(prop.status, ProposalStatus::Superseded);
+
+    let (mode_after, opts_after) = h
+        .env
+        .store()
+        .write(|w| -> steve_modules::ApiResult<_> {
+            Ok((
+                provider.intake_mode(w, WS, src)?,
+                provider.proposal_options(w, WS, src)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(mode_after, SourceIntakeState::RecordOnly);
+    assert!(opts_after.is_empty());
 }

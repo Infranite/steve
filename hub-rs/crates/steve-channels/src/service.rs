@@ -43,6 +43,11 @@ impl WeakChannels {
     pub fn upgrade(&self) -> Option<Channels> {
         self.0.upgrade().map(Channels)
     }
+
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self(Weak::new(), tokio_util::sync::CancellationToken::new())
+    }
 }
 
 /// Handle returned by [`Channels::cancel_in_flight_handoffs`] so a stop caller can wait on
@@ -120,7 +125,10 @@ struct Inner {
     flow: Option<Arc<FlowCx>>,
     reactor: Arc<dyn Reactor>,
     thread: Option<Arc<dyn Thread>>,
-    locks: Locks,
+    locks: Arc<Locks>,
+    /// Tier C switch: allow cross-source read-only tools + connectors for owner `/a` turns in
+    /// external or unverified-boundary spaces (default true).
+    allow_external_command_cross_source_tools: std::sync::atomic::AtomicBool,
     handoffs: Handoffs,
     profiles: BTreeMap<String, Arc<dyn ProfileAdapter>>,
     media: BTreeMap<String, Arc<dyn MediaFetch>>,
@@ -135,12 +143,29 @@ struct Inner {
     burst_gate: crate::burst::BurstGate,
     /// Unified `channel.v2` connection-scoped driver registry.
     drivers: crate::drivers::DriverRegistry,
+    /// Per-`(connection_id, space_id)` single-flight and negative cooldown cache for `get_space`.
+    space_prefetch: crate::inbound_v2::SpacePrefetchCache,
+    /// Bounded concurrency, single-flight, and long-TTL absent cooldown cache for background
+    /// `channel.v2` group avatar `get_space` backfills.
+    group_avatar_backfill: crate::inbound_v2::GroupAvatarBackfillCache,
+    /// Per-`(connection_id, space_id)` single-flight and retry cooldown cache for `list_members`.
+    member_sync: crate::inbound_v2::MemberSyncCache,
     /// Hub-side coordinator for active Bot live turns and fail-closed interactive prompts.
     live_turns: Arc<crate::live_turn::LiveTurnBridge>,
     /// Hub-side coordinator for DelegatedUser (`Mode::Own`) same-thread key-node appends.
     thread_appends: Arc<crate::thread_append::ThreadAppendCoordinator>,
+    /// Hub-side coordinator for persistent IM conversation scopes, serial turns, resets, and
+    /// disclosure (#1267). `None` only when a caller intentionally assembles `Channels` without a
+    /// scope-session runtime (production Hub wiring always supplies `Some`).
+    scope_runtime: Option<Arc<crate::scope_runtime::ScopeRuntime>>,
+    /// Single-flight on-demand history sync tracker keyed by `(workspace_id, space_id)`.
+    history_sync: crate::history_sync::SpaceHistorySyncTracker,
+    /// Single-flight backward remote record pager keyed by `(workspace_id, space_id)`.
+    older_pager: crate::history_paging::OlderHistoryPager,
     /// Wake handle for the durable proactive notification outbox worker.
     proactive_wake: Arc<tokio::sync::Notify>,
+    /// Wake hooks registered by active outboxes so restored readiness clears Retry/Defer fences.
+    outbox_wakes: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
     /// Where replies' knowledge is searched (the Hub sets the workspace's store; SQLite until then).
     knowledge: std::sync::OnceLock<Arc<dyn steve_knowledge::port::KnowledgeStore>>,
 }
@@ -167,6 +192,7 @@ pub struct ChannelsBuilder {
     others: Vec<Arc<dyn OtherEvents>>,
     responder: Arc<dyn Responder>,
     flow: Option<Arc<FlowCx>>,
+    scope_runtime: Option<Arc<crate::scope_runtime::ScopeRuntime>>,
     reactor: Arc<dyn Reactor>,
     thread: Option<Arc<dyn Thread>>,
     profiles: BTreeMap<String, Arc<dyn ProfileAdapter>>,
@@ -270,6 +296,13 @@ impl ChannelsBuilder {
         self
     }
 
+    /// Attaches the persistent IM conversation scope runtime coordinator (#1267). Production Hub
+    /// assembly always attaches this unconditionally alongside [`Self::flow`].
+    pub fn scope_runtime(mut self, rt: Arc<crate::scope_runtime::ScopeRuntime>) -> Self {
+        self.scope_runtime = Some(rt);
+        self
+    }
+
     /// Registers a channel adapter under its `id()` (the `connections.adapter` it serves). The
     /// same object must be registered with `Connections` as a provider.
     pub fn adapter(mut self, a: Arc<dyn ChannelAdapter>) -> Self {
@@ -302,6 +335,10 @@ impl ChannelsBuilder {
         for adapter in self.adapters.values() {
             adapter.bind_drivers(&drivers);
         }
+        let locks = Arc::new(Locks::default());
+        let thread_appends = Arc::new(
+            crate::thread_append::ThreadAppendCoordinator::with_reaction_locks(Arc::clone(&locks)),
+        );
         Channels(Arc::new(Inner {
             closed: tokio_util::sync::CancellationToken::new(),
             modules: self.modules,
@@ -313,7 +350,8 @@ impl ChannelsBuilder {
             flow: self.flow,
             reactor: self.reactor,
             thread: self.thread,
-            locks: Locks::default(),
+            locks,
+            allow_external_command_cross_source_tools: std::sync::atomic::AtomicBool::new(true),
             handoffs: Handoffs::default(),
             profiles: self.profiles,
             media: self.media,
@@ -325,9 +363,16 @@ impl ChannelsBuilder {
             intent_cache: crate::rules::IntentCache::new(),
             burst_gate: crate::burst::BurstGate::new(self.burst_settle),
             drivers,
+            space_prefetch: crate::inbound_v2::SpacePrefetchCache::new(),
+            group_avatar_backfill: crate::inbound_v2::GroupAvatarBackfillCache::new(),
+            member_sync: crate::inbound_v2::MemberSyncCache::new(),
             live_turns: Arc::new(crate::live_turn::LiveTurnBridge::new()),
-            thread_appends: Arc::new(crate::thread_append::ThreadAppendCoordinator::new()),
+            thread_appends,
+            scope_runtime: self.scope_runtime,
+            history_sync: crate::history_sync::SpaceHistorySyncTracker::new(),
+            older_pager: crate::history_paging::OlderHistoryPager::new(),
             proactive_wake: Arc::new(tokio::sync::Notify::new()),
+            outbox_wakes: Mutex::new(Vec::new()),
             knowledge: std::sync::OnceLock::new(),
         }))
     }
@@ -348,6 +393,7 @@ impl Channels {
             others: Vec::new(),
             responder: Arc::new(Fallback),
             flow: None,
+            scope_runtime: None,
             reactor: Arc::new(AdapterReactor),
             thread: None,
             profiles: BTreeMap::new(),
@@ -355,11 +401,29 @@ impl Channels {
             history: BTreeMap::new(),
             connectors: BTreeMap::new(),
             decls: BTreeMap::new(),
+            // Hub wiring supplies the full hook chain (vault + memory) via `.party_hooks(...)`;
+            // keep `AccountHooks` here only as the minimal standalone default.
             party_hooks: vec![Arc::new(steve_modules::accounts::AccountHooks)],
             links: Vec::new(),
             syntaxes: Vec::new(),
             burst_settle: std::time::Duration::ZERO,
         }
+    }
+
+    /// Configures whether Tier C cross-source read-only tools are enabled for owner `/a` turns
+    /// in external or unverified-boundary spaces (default `true`).
+    pub fn set_allow_external_command_cross_source_tools(&self, enabled: bool) {
+        self.0
+            .allow_external_command_cross_source_tools
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns whether Tier C cross-source read-only tools are enabled for owner `/a` turns in
+    /// external or unverified-boundary spaces.
+    pub fn allow_external_command_cross_source_tools(&self) -> bool {
+        self.0
+            .allow_external_command_cross_source_tools
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn burst_gate(&self) -> &crate::burst::BurstGate {
@@ -369,6 +433,22 @@ impl Channels {
     /// Unified `channel.v2` driver registry keyed by `connection_id`.
     pub fn drivers(&self) -> &crate::drivers::DriverRegistry {
         &self.0.drivers
+    }
+
+    /// Bounded cooldown and in-flight single-flight cache for `channel.v2` `get_space` prefetches.
+    pub(crate) fn space_prefetch(&self) -> &crate::inbound_v2::SpacePrefetchCache {
+        &self.0.space_prefetch
+    }
+
+    /// Bounded concurrency, single-flight, and long-TTL absent cooldown cache for background
+    /// `channel.v2` group avatar `get_space` backfills.
+    pub(crate) fn group_avatar_backfill(&self) -> &crate::inbound_v2::GroupAvatarBackfillCache {
+        &self.0.group_avatar_backfill
+    }
+
+    /// Bounded cooldown and in-flight single-flight cache for `channel.v2` `list_members` syncs.
+    pub(crate) fn member_sync_cache(&self) -> &crate::inbound_v2::MemberSyncCache {
+        &self.0.member_sync
     }
 
     /// Hub-side coordinator for active Bot live turns and fail-closed interactive prompts.
@@ -381,9 +461,110 @@ impl Channels {
         &self.0.thread_appends
     }
 
+    /// Hub-side coordinator for persistent IM conversation scopes (#1267), when explicitly wired.
+    pub fn scope_runtime(&self) -> Option<&Arc<crate::scope_runtime::ScopeRuntime>> {
+        self.0.scope_runtime.as_ref()
+    }
+
+    /// Single-flight on-demand history sync coordinator.
+    pub fn history_sync(&self) -> &crate::history_sync::SpaceHistorySyncTracker {
+        &self.0.history_sync
+    }
+
+    /// Single-flight backward remote record pager and exhaustion cache.
+    pub fn older_pager(&self) -> &crate::history_paging::OlderHistoryPager {
+        &self.0.older_pager
+    }
+
+    /// Zero-RPC probe checking whether older provider history may exist for `space_id`.
+    pub async fn older_history_probe(
+        &self,
+        viewer: &steve_store::base::Viewer,
+        space_id: &str,
+        anchor_before_ms: Option<i64>,
+    ) -> ChannelResult<crate::history_paging::RemoteHistoryMeta> {
+        crate::history_paging::older_history_probe(self, viewer, space_id, anchor_before_ms).await
+    }
+
+    /// Bounded, single-flight fetch of older provider history before `cursor` for `space_id`.
+    pub async fn older_history_fetch(
+        &self,
+        viewer: &steve_store::base::Viewer,
+        space_id: &str,
+        cursor: crate::history_paging::RemoteBeforeCursor,
+        limit: usize,
+    ) -> ChannelResult<crate::history_paging::RemoteHistoryMeta> {
+        crate::history_paging::older_history_fetch(self, viewer, space_id, cursor, limit).await
+    }
+
+    pub(crate) fn closed_token(&self) -> tokio_util::sync::CancellationToken {
+        self.0.closed.clone()
+    }
+
+    /// Synchronizes one visible space from its live `channel.v2` driver when local history is
+    /// missing or stale past [`crate::history_sync::SPACE_HISTORY_STALE_TTL`].
+    pub async fn sync_space_if_stale(
+        &self,
+        viewer: &steve_store::base::Viewer,
+        space_id: &str,
+    ) -> crate::history_sync::SpaceSyncOutcome {
+        self.sync_space_if_stale_with_config(
+            viewer,
+            space_id,
+            crate::history_sync::SpaceHistorySyncConfig::default(),
+        )
+        .await
+    }
+
+    /// Variant of [`Self::sync_space_if_stale`] with caller-supplied configuration bounds.
+    pub async fn sync_space_if_stale_with_config(
+        &self,
+        viewer: &steve_store::base::Viewer,
+        space_id: &str,
+        cfg: crate::history_sync::SpaceHistorySyncConfig,
+    ) -> crate::history_sync::SpaceSyncOutcome {
+        crate::history_sync::sync_space_if_stale_with_config(self, viewer, space_id, cfg).await
+    }
+
     /// Wakes the durable proactive notification outbox worker immediately after admission.
     pub fn proactive_wake(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.0.proactive_wake)
+    }
+
+    /// Registers an active outbox wake hook invoked when a connection recovers to `AuthState::Ready`.
+    pub(crate) fn register_outbox_wake(&self, wake: Weak<dyn Fn() + Send + Sync>) {
+        let mut wakes = self
+            .0
+            .outbox_wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        wakes.retain(|w| w.strong_count() > 0);
+        if !wakes.iter().any(|existing| Weak::ptr_eq(existing, &wake)) {
+            wakes.push(wake);
+        }
+    }
+
+    /// Clears deferred retry fences and wakes active outboxes after connection readiness recovers.
+    pub(crate) fn wake_outbox_deferred(&self) {
+        let live: Vec<Arc<dyn Fn() + Send + Sync>> = {
+            let mut wakes = self
+                .0
+                .outbox_wakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut active = Vec::with_capacity(wakes.len());
+            wakes.retain(|w| match w.upgrade() {
+                Some(cb) => {
+                    active.push(cb);
+                    true
+                }
+                None => false,
+            });
+            active
+        };
+        for cb in live {
+            cb();
+        }
     }
 
     pub fn downgrade(&self) -> WeakChannels {
@@ -429,6 +610,11 @@ impl Channels {
 
     pub(crate) fn flow(&self) -> Option<&Arc<FlowCx>> {
         self.0.flow.as_ref()
+    }
+
+    /// Returns the wired [`steve_flow::Core`] handle when attached to this channel service.
+    pub fn flow_core(&self) -> Option<Arc<dyn steve_flow::Core>> {
+        self.0.flow.as_ref().map(|f| f.core.clone())
     }
 
     /// Sets the knowledge store replies search (the same one as the knowledge module's).
@@ -577,6 +763,11 @@ impl Channels {
 
     pub(crate) fn party_hooks(&self) -> &[Arc<dyn PartyHooks>] {
         &self.0.party_hooks
+    }
+
+    /// Names of all wired [`PartyHooks`] invoked on contact merge/split/delete.
+    pub fn party_hook_names(&self) -> Vec<&str> {
+        self.0.party_hooks.iter().map(|h| h.name()).collect()
     }
 
     /// Registered channel adapters, by id.

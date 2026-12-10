@@ -56,6 +56,7 @@ async fn scenario(n: &dyn Node, node: &str) -> Vec<String> {
             Cancel {
                 target: OperationId::new("op_t1").unwrap(),
                 reason: "x".into(),
+                mode: CancelMode::Immediate,
             },
         ))
         .await,
@@ -119,6 +120,7 @@ fn local_config(root: &Path, node: &NodeId) -> (NodeConfig, PathBuf) {
                 path: root.join("work"),
                 display: "~/work".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 4,
@@ -627,15 +629,20 @@ async fn the_dial_loop_reports_a_fault_and_links_once_it_clears() {
     steve_store::testkit::hub::node_fixtures::create_no_links(&h.store).unwrap();
     let n = local_node(&h, id, &node).await;
     eventually_sync("the fault reported", || {
-        h.fleet.link_failure(node.as_str()).is_some()
+        h.fleet.link_snapshot(node.as_str()).link_failure.is_some()
     })
     .await;
-    let (_, why) = h.fleet.link_failure(node.as_str()).unwrap();
+    let why = h
+        .fleet
+        .link_snapshot(node.as_str())
+        .link_failure
+        .unwrap()
+        .reason;
     assert!(why.starts_with("internal:"), "{why}");
     assert_eq!(h.fleet.remote(&node).generation(), None);
     steve_store::testkit::hub::node_fixtures::remove_no_links(&h.store).unwrap();
     eventually_sync("linked", || h.fleet.remote(&node).generation().is_some()).await;
-    assert_eq!(h.fleet.link_failure(node.as_str()), None);
+    assert_eq!(h.fleet.link_snapshot(node.as_str()).link_failure, None);
     n.task.abort();
 }
 
@@ -781,5 +788,111 @@ async fn a_first_upgrade_link_preserves_unknown_incarnation_until_ordinary_intro
     assert!(
         !h.svc.fleet.remote(&node).is_reconciling(),
         "unknown incarnation is not a restart"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_link_failure_report_does_not_overwrite_newer_link_state() {
+    use steve_node_wire::handshake;
+    use steve_node_wire::tls;
+    let h = Hub::start().await;
+    let (id, node) = h.paired("u1").await;
+
+    // Simulate an earlier in-flight handshake attempt whose failure arrives after a newer link.
+    let stale_before_link = h.fleet.begin_link_attempt();
+
+    // First report before connecting populates link_failure.
+    let (mut sink, mut stream) = tls::connect(&h.ws_url(), &Trust::LoopbackPlaintext)
+        .await
+        .unwrap();
+    handshake::report(
+        &mut sink,
+        &mut stream,
+        &node,
+        &id,
+        Some(&h.svc.hub_id),
+        "initial: failed",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        h.fleet
+            .link_snapshot(node.as_str())
+            .link_failure
+            .map(|f| f.reason),
+        Some("initial: failed".into())
+    );
+
+    // Connect: generation becoming Some immediately implies cleared link_failure and new proto.
+    let link = dial(&h, &id, &node, FakeNode::new(node.as_str()), 1)
+        .await
+        .unwrap();
+    eventually_sync("linked", || h.fleet.remote(&node).generation().is_some()).await;
+    let linked_snap = h.fleet.link_snapshot(node.as_str());
+    assert_eq!(linked_snap.link_failure, None);
+    assert_eq!(h.fleet.offline(&node), None);
+    assert_eq!(linked_snap.protocol, Some(PROTOCOL));
+
+    // A wire failure report arriving while linked is discarded without `noted`, so the Node
+    // does not suppress retries if the fault persists after the link drops.
+    let (mut sink, mut stream) = tls::connect(&h.ws_url(), &Trust::LoopbackPlaintext)
+        .await
+        .unwrap();
+    let live_err = handshake::report(
+        &mut sink,
+        &mut stream,
+        &node,
+        &id,
+        Some(&h.svc.hub_id),
+        "internal: arrived while linked",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(live_err.code, "offline", "{live_err}");
+    assert_eq!(h.fleet.link_snapshot(node.as_str()).link_failure, None);
+    assert_eq!(h.fleet.offline(&node), None);
+
+    // After disconnecting, neither the discarded report nor a stale pre-link attempt surfaces.
+    link.conn
+        .close(None, steve_node_wire::close::GOODBYE, "test disconnect");
+    eventually_sync("detached", || {
+        h.svc.registry.current(node.as_str()).is_none()
+            && h.fleet.remote(&node).generation().is_none()
+    })
+    .await;
+    assert_eq!(h.fleet.link_snapshot(node.as_str()).link_failure, None);
+    assert_eq!(h.fleet.offline(&node).as_deref(), Some("未连接"));
+    assert_eq!(
+        h.fleet
+            .link_failed(&node, 200, "stale: predates newer link", stale_before_link),
+        Err(steve_hub::nodes::LinkFailureDiscardReason::StaleAttempt)
+    );
+    assert_eq!(h.fleet.link_snapshot(node.as_str()).link_failure, None);
+    assert_eq!(h.fleet.offline(&node).as_deref(), Some("未连接"));
+
+    // Retrying the same report after the old link detaches is accepted and noted.
+    let (mut sink, mut stream) = tls::connect(&h.ws_url(), &Trust::LoopbackPlaintext)
+        .await
+        .unwrap();
+    handshake::report(
+        &mut sink,
+        &mut stream,
+        &node,
+        &id,
+        Some(&h.svc.hub_id),
+        "internal: arrived while linked",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        h.fleet
+            .link_snapshot(node.as_str())
+            .link_failure
+            .map(|f| f.reason),
+        Some("internal: arrived while linked".into())
+    );
+    assert_eq!(
+        h.fleet.offline(&node).as_deref(),
+        Some("internal: arrived while linked")
     );
 }

@@ -180,7 +180,7 @@ export function MuseItemStage({
       }
       const permWait = item.waits.find((w) => w.type === "approve" && w.subject === "tool_call")
       if (permWait) {
-        const permCmd = oneLine(permissionCommand(permWait.q))
+        const permCmd = oneLine(permissionCommand(permWait.rawQ ?? permWait.q))
         return (
           <div
             role="status"
@@ -298,7 +298,7 @@ export function MuseItemStage({
           <Robot k={stageBotId} size={mascotSize} live cue={effectiveCue} listenGlobalCue={false} />
         </button>
 
-        <div className={cn("min-w-0 flex-1", !detail && !speechText && "self-center")}>
+        <div className={cn("min-w-0 flex-1", !detail && !speechText && state.kind !== "done" && "self-center")}>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
             <StatusDot s={stageDotStatus(state.kind)} />
             <h2 className={cn("type-headline", STATE_INK[state.tone])} data-state-title>
@@ -378,7 +378,7 @@ export function MuseItemStage({
       {/* a placement is said on this line only when it is out of the ordinary: none could be made (below), or Steve took
        *  the work itself because no Bot could (above, beside the state). Why an ordinary choice was made is under 执行 */}
       {!item.b && item.dispatch?.blocked && (
-        <div className="mt-3"><BlockedPlacement blocked={item.dispatch.blocked} /></div>
+        <div className="mt-3"><BlockedPlacement blocked={item.dispatch.blocked} projectId={item.project} /></div>
       )}
 
       {/* Unified Pending Action Deck: single card renders directly; 2+ waits switch cleanly via 1 / N tabs */}

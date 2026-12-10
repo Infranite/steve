@@ -20,7 +20,7 @@ import { DCard, DRow } from "@/devices-ui"
 import { REMOVE_STEPS, removeSteps, removeView, type RemoveView } from "@/devices-remove"
 import { cn } from "cn"
 
-const BACK = "#/devices/nodes"
+const BACK = "#/settings/mydevices"
 
 /** the two rows on the Node's page, each saying what it does to the machine */
 export function LeaveCard({ onUnpair, onRemove }: { onUnpair: () => void; onRemove: () => void }) {
@@ -39,7 +39,7 @@ function Command({ command }: { command: string }) {
   const t = useT()
   return <div className="flex min-w-0 flex-col gap-1.5" data-node-remove-command>
     <span className="type-callout text-muted-foreground">{t("devices:remove.runThere")}</span>
-    <CodeBlock code={command} language="bash" />
+    <CodeBlock wrap code={command} language="bash" />
     <span className="type-footnote text-muted-foreground">{t("devices:remove.commandNote")}</span>
   </div>
 }

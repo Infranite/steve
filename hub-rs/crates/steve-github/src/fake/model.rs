@@ -79,6 +79,8 @@ pub struct Pull {
     pub base_ref: String,
     pub base_sha: String,
     pub user: String,
+    pub author_association: String,
+    pub head_repo_id: Option<u64>,
     /// `clean`, `dirty`, `blocked`, `unknown`… (`mergeable_state`).
     pub mergeable_state: String,
     pub merge_commit_sha: Option<String>,
@@ -222,6 +224,7 @@ pub struct World {
     pub pats: HashMap<String, String>,
     pub repos: BTreeMap<String, Repo>,
     pub pulls: Vec<Pull>,
+    pub pull_reviews: HashMap<(String, u64), Vec<Value>>,
     pub comparisons: HashMap<(String, String), Value>,
     pub issues: Vec<Issue>,
     pub issue_timelines: HashMap<(String, u64), Vec<Value>>,
@@ -229,9 +232,12 @@ pub struct World {
     pub check_runs: Vec<CheckRun>,
     pub check_annotations: HashMap<u64, Vec<Value>>,
     pub check_steps: HashMap<u64, Vec<String>>,
+    pub check_step_conclusions: HashMap<u64, Vec<(String, String)>>,
     pub run_statuses: HashMap<u64, String>,
     pub run_conclusions: HashMap<u64, String>,
     pub run_attempts: HashMap<u64, u64>,
+    pub run_paths: HashMap<u64, String>,
+    pub repo_files: HashMap<(String, String, String), String>,
     pub branch_rules: HashMap<(String, String), Vec<String>>,
     pub statuses: Vec<CommitStatus>,
     pub jobs: HashMap<u64, Job>,
@@ -264,6 +270,7 @@ impl World {
             pats: HashMap::new(),
             repos: BTreeMap::new(),
             pulls: Vec::new(),
+            pull_reviews: HashMap::new(),
             comparisons: HashMap::new(),
             issues: Vec::new(),
             issue_timelines: HashMap::new(),
@@ -271,9 +278,12 @@ impl World {
             check_runs: Vec::new(),
             check_annotations: HashMap::new(),
             check_steps: HashMap::new(),
+            check_step_conclusions: HashMap::new(),
             run_statuses: HashMap::new(),
             run_conclusions: HashMap::new(),
             run_attempts: HashMap::new(),
+            run_paths: HashMap::new(),
+            repo_files: HashMap::new(),
             branch_rules: HashMap::new(),
             statuses: Vec::new(),
             jobs: HashMap::new(),
@@ -393,13 +403,24 @@ impl World {
         })
     }
 
-    fn branch_ref_json(&self, repo: &str, r#ref: &str, sha: &str) -> Value {
+    fn branch_ref_json_with_repo(
+        &self,
+        repo: &str,
+        r#ref: &str,
+        sha: &str,
+        override_repo_id: Option<u64>,
+    ) -> Value {
         let owner = repo.split('/').next().unwrap_or_default();
-        let repo_json = self
+        let mut repo_json = self
             .repos
             .get(repo)
             .map(|r| self.repo_json(r))
             .unwrap_or(Value::Null);
+        if let Some(id) = override_repo_id
+            && let Some(obj) = repo_json.as_object_mut()
+        {
+            obj.insert("id".into(), json!(id));
+        }
         json!({
             "label": format!("{owner}:{}", r#ref),
             "ref": r#ref,
@@ -407,6 +428,10 @@ impl World {
             "user": self.user_json(owner),
             "repo": repo_json,
         })
+    }
+
+    fn branch_ref_json(&self, repo: &str, r#ref: &str, sha: &str) -> Value {
+        self.branch_ref_json_with_repo(repo, r#ref, sha, None)
     }
 
     pub fn pull_json(&self, p: &Pull) -> Value {
@@ -423,6 +448,7 @@ impl World {
             "locked": false,
             "title": p.title,
             "user": self.user_json(&p.user),
+            "author_association": p.author_association,
             "body": p.body,
             "created_at": iso(p.created),
             "updated_at": iso(p.updated),
@@ -430,7 +456,7 @@ impl World {
             "merged_at": p.merged_at.map(iso),
             "merge_commit_sha": p.merge_commit_sha,
             "draft": p.draft,
-            "head": self.branch_ref_json(&p.repo, &p.head_ref, &p.head_sha),
+            "head": self.branch_ref_json_with_repo(&p.repo, &p.head_ref, &p.head_sha, p.head_repo_id),
             "base": self.branch_ref_json(&p.repo, &p.base_ref, &p.base_sha),
             "merged": p.merged,
             "mergeable": match p.mergeable_state.as_str() { "unknown" => Value::Null, "dirty" => json!(false), _ => json!(true) },
@@ -553,7 +579,7 @@ impl World {
                     "url": self.api(&format!("/repos/{}/pulls/{}", p.repo, p.number)),
                     "id": p.id,
                     "number": p.number,
-                    "head": {"ref": p.head_ref, "sha": p.head_sha, "repo": {"id": self.repos.get(repo).map(|r| r.id), "url": self.api(&format!("/repos/{repo}")), "name": repo.split('/').nth(1)}},
+                    "head": {"ref": p.head_ref, "sha": p.head_sha, "repo": {"id": p.head_repo_id.or_else(|| self.repos.get(repo).map(|r| r.id)), "url": self.api(&format!("/repos/{repo}")), "name": repo.split('/').nth(1)}},
                     "base": {"ref": p.base_ref, "sha": p.base_sha, "repo": {"id": self.repos.get(repo).map(|r| r.id), "url": self.api(&format!("/repos/{repo}")), "name": repo.split('/').nth(1)}},
                 })
             })
@@ -631,24 +657,38 @@ impl World {
             "completed_at": c.completed.map(iso),
             "name": c.name,
             "check_run_url": self.api(&format!("/repos/{}/check-runs/{}", c.repo, c.id)),
-            "steps": self
-                .check_steps
-                .get(&c.id)
-                .map(|steps| {
-                    steps
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, name)| {
-                            json!({
-                                "name": name,
-                                "number": idx + 1,
-                                "status": "completed",
-                                "conclusion": c.conclusion,
-                            })
+            "steps": if let Some(explicit) = self.check_step_conclusions.get(&c.id) {
+                explicit
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (name, concl))| {
+                        json!({
+                            "name": name,
+                            "number": idx + 1,
+                            "status": "completed",
+                            "conclusion": concl,
                         })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default(),
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                self.check_steps
+                    .get(&c.id)
+                    .map(|steps| {
+                        steps
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, name)| {
+                                json!({
+                                    "name": name,
+                                    "number": idx + 1,
+                                    "status": "completed",
+                                    "conclusion": c.conclusion,
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            },
             "labels": ["ubuntu-latest"],
         })
     }

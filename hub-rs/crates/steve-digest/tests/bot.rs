@@ -18,6 +18,7 @@ fn cx() -> McpCx {
         bot_id: "steve".into(),
         item_id: None,
         session_id: Some("digest-test".into()),
+        ..Default::default()
     }
 }
 fn env() -> TestEnv {
@@ -224,18 +225,20 @@ fn todo_deadline_uses_source_quote_and_memory_ingests_silently_via_unified_pipel
         "first implicit episode buffers: {out}"
     );
     assert_eq!(status, "buffered");
-    let (source, quote, open_confirm_cards) = e
+    let (origin, quote, open_confirm_cards) = e
         .store()
         .read::<_, steve_store::StoreError>(|r| {
             let todo = Todos(r).list(WS, ME, &TodoFilter::default())?.remove(0);
             let open = steve_store::DecisionRows(r).open_confirmations(WS, "mem")?;
-            Ok((todo.source, todo.fields.due_quote.unwrap(), open))
+            Ok((todo.origin, todo.fields.due_quote.unwrap(), open))
         })
         .unwrap();
-    assert_eq!(
-        (source.as_str(), quote.as_str()),
-        ("steve", "before Friday")
+    assert!(origin.is_inferred(), "expected inferred origin: {origin:?}");
+    assert!(
+        origin.source_ref().is_some(),
+        "inferred todo must carry typed SourceRef"
     );
+    assert_eq!(quote.as_str(), "before Friday");
     assert_eq!(open_confirm_cards, 0, "zero Inbox confirmation cards");
     let report = call(&e, tools::REPORT, json!({})).unwrap();
     for op in ["segment", "todo", "mem_new"] {
@@ -564,6 +567,7 @@ fn gate_b3_chunk_trust_boundary_blocks_mixed_and_external_spans_and_allows_all_m
                         external_id: ext_id,
                         thread_key: Some("b3-topic"),
                         reply_to: None,
+                        root_id: None,
                         sender_account_id: None,
                         sender_party_id,
                         text,

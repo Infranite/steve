@@ -24,6 +24,8 @@ pub struct FakeState {
     pub next_attempt: u64,
     /// Sessions whose running turn a stop reached.
     pub cancelled: Vec<String>,
+    /// Sessions whose running turn was interrupted with [`AgentRuntime::stop_after_prompt`].
+    pub cancelled_after_prompt: Vec<String>,
     /// Every `stop` and what it did.
     pub stops: Vec<(Running, Stop)>,
     /// The user's stops ([`AgentRuntime::stop`]), each a cancel too.
@@ -65,6 +67,8 @@ pub struct FakeState {
     pub recovers_itself: HashSet<String>,
     /// Why new sessions cannot run ([`AgentRuntime::refusal`]); `None`: they run.
     pub refuse: Option<String>,
+    /// Synthetic error returned from [`AgentRuntime::prompt`]; `None`: normal prompt delivery.
+    pub prompt_error: Option<String>,
     /// Why no Bot can run an item now ([`AgentRuntime::can_run`], the preflight); `None`: they can.
     pub cannot_run: Option<String>,
     /// Every session's Node has no link, for this reason.
@@ -91,6 +95,10 @@ pub struct FakeState {
     pub mode_states: HashMap<String, crate::runtime::ModeState>,
     /// Optional BotProposal returned by [`AgentRuntime::propose_bot`].
     pub bot_proposal: Option<steve_types::BotProposal>,
+    /// Simulated non-local remote Nodes visible across workspaces in tests.
+    pub remote_nodes: Vec<crate::runtime::RemoteNodeSnapshot>,
+    /// Optional test hook invoked after a session is created (with `self.st()` lock released).
+    pub on_created: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     /// Simulated Node load snapshots keyed by `node_id` for placement tests.
     pub node_loads: HashMap<String, crate::runtime::NodeLoadSnapshot>,
 }
@@ -205,6 +213,13 @@ impl FakeRuntime {
 }
 
 impl AgentRuntime for FakeRuntime {
+    fn inspect_remote_nodes(
+        &self,
+        _workspace: &str,
+    ) -> Result<Vec<crate::runtime::RemoteNodeSnapshot>> {
+        Ok(self.st().remote_nodes.clone())
+    }
+
     fn assess_placement_node(
         &self,
         _workspace: &str,
@@ -248,9 +263,67 @@ impl AgentRuntime for FakeRuntime {
     fn propose_bot(
         &self,
         req: &crate::CreateItem,
-        _blocked: &steve_types::PlacementBlocked,
+        blocked: &steve_types::PlacementBlocked,
     ) -> Result<Option<steve_types::BotProposal>> {
-        let Some(draft) = self.st().bot_proposal.clone() else {
+        let draft = if let Some(preset) = self.st().bot_proposal.clone() {
+            preset
+        } else if req.bot.as_deref().is_none_or(str::is_empty)
+            && matches!(
+                blocked.reason,
+                steve_types::PlacementRejection::NoCandidates
+                    | steve_types::PlacementRejection::NoBindings
+                    | steve_types::PlacementRejection::OutsideTeam
+                    | steve_types::PlacementRejection::Specialty
+            )
+            && let Some(node_id) = req.node.as_deref()
+        {
+            let remote = self
+                .st()
+                .remote_nodes
+                .iter()
+                .find(|n| n.id == node_id)
+                .cloned();
+            let Some(node) = remote else {
+                return Ok(None);
+            };
+            if crate::thread::remote_node::diagnose_remote_node(&node)
+                != crate::thread::remote_node::RemoteNodeVerdict::Ready
+            {
+                return Ok(None);
+            }
+            let Some(harness) = node.ready_harnesses.first().cloned() else {
+                return Ok(None);
+            };
+            let display = if node.name.trim().is_empty() {
+                node.id.clone()
+            } else {
+                node.name.clone()
+            };
+            let team = self
+                .store
+                .store()
+                .read(|r| steve_store::bot_dispatch::selected(r, &req.ws, req.team.as_deref()))?
+                .map(|t| steve_types::ProposalTeam {
+                    id: t.id,
+                    name: t.name,
+                });
+            steve_types::BotProposal {
+                id: steve_store::uid("bp"),
+                revision: 1,
+                name: format!("{display} Bot").chars().take(40).collect(),
+                role: req.title.chars().take(200).collect(),
+                specialties: steve_store::bot_dispatch::specialties(
+                    req.required_specialties.clone(),
+                ),
+                harness,
+                model: None,
+                node: node.id.clone().into(),
+                node_name: (!node.name.trim().is_empty()).then_some(node.name),
+                perm_mode: Some("ask".into()),
+                supported_perm_modes: vec!["ask".into(), "plan".into()],
+                team,
+            }
+        } else {
             return Ok(None);
         };
         let actor = req
@@ -284,6 +357,14 @@ impl AgentRuntime for FakeRuntime {
             if edit.expected_revision != proposal.draft.revision {
                 return Err(msg("Bot proposal revision mismatch"));
             }
+            let mode = edit
+                .perm_mode
+                .as_deref()
+                .or(proposal.draft.perm_mode.as_deref())
+                .unwrap_or("ask");
+            if !matches!(mode, "ask" | "plan") {
+                return Err(msg("Unsupported proposal permission mode"));
+            }
             let bot = self
                 .store
                 .store()
@@ -296,12 +377,16 @@ impl AgentRuntime for FakeRuntime {
                         specialties: Some(edit.specialties),
                         harness: edit.harness,
                         model: edit.model,
-                        perm_mode: Some("ask".into()),
+                        perm_mode: Some(mode.into()),
                         ..Default::default()
                     },
                     actor,
                 )?
                 .ok_or_else(|| msg("created bot missing"))?;
+            w.emit(steve_types::ConfigEvent::Bot {
+                id: bot.id.clone().into(),
+                ws: ws.into(),
+            });
             steve_store::bot_admin::set_bindings(
                 w,
                 ws,
@@ -337,6 +422,9 @@ impl AgentRuntime for FakeRuntime {
     ) -> Result<Prompted> {
         if let Some(why) = self.session_blocker(sid)? {
             return Err(msg(why.code()));
+        }
+        if let Some(err) = self.st().prompt_error.clone() {
+            return Err(msg(err));
         }
         let s = self.store.session(sid)?.ok_or_else(|| msg("no session"))?;
         let mut st = self.st();
@@ -425,6 +513,13 @@ impl AgentRuntime for FakeRuntime {
         self.stopped.notify_waiters();
         Ok(stop)
     }
+    fn stop_after_prompt(&self, turn: &Running) -> Result<Stop> {
+        let stop = self.stop(turn)?;
+        if stop == Stop::Requested {
+            self.st().cancelled_after_prompt.push(turn.session.clone());
+        }
+        Ok(stop)
+    }
     fn user_stop(&self, sid: &str) -> Result<Stop> {
         {
             let mut st = self.st();
@@ -463,20 +558,26 @@ impl AgentRuntime for FakeRuntime {
                 "Node startup must follow the session transaction's commit"
             );
         }
-        let mut st = self.st();
-        st.created.push((sid.into(), after.map(String::from)));
-        if st.makes_worktrees && st.binds_worktrees {
-            if st.binds_existing {
-                let there = self
-                    .store
-                    .session(sid)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|s| std::path::Path::new(&s.cwd).exists());
-                st.bound_with_dir.push(there);
-            } else {
-                st.node_made.insert(sid.into());
+        let on_created = {
+            let mut st = self.st();
+            st.created.push((sid.into(), after.map(String::from)));
+            if st.makes_worktrees && st.binds_worktrees {
+                if st.binds_existing {
+                    let there = self
+                        .store
+                        .session(sid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| std::path::Path::new(&s.cwd).exists());
+                    st.bound_with_dir.push(there);
+                } else {
+                    st.node_made.insert(sid.into());
+                }
             }
+            st.on_created.clone()
+        };
+        if let Some(cb) = on_created {
+            cb(sid);
         }
     }
     fn makes_worktrees(&self) -> bool {
@@ -688,6 +789,8 @@ impl Kit {
             floor: 0,
             low: 0,
             idle_ms: i64::MAX,
+            alert_bytes: Some(0),
+            item_warn_bytes: u64::MAX,
         };
         f(&mut cfg);
         for d in [&cfg.worktrees, &cfg.scratch] {
@@ -1072,6 +1175,7 @@ impl TestReleaseExecutor {
                 path: self.root.clone(),
                 display: "~".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 0,
@@ -1375,8 +1479,24 @@ impl crate::OneModel for ModelScript {
 }
 
 /// Test [`crate::workspace::NodeHousekeeping`] adapter delegating directly to
-/// `steve_node::housekeeping` so `steve-core` tests exercise the real Node housekeeping logic.
+/// `steve_node::housekeeping` under an isolated confined [`HousekeepingContext`].
 pub struct TestNodeHousekeeping;
+
+fn test_housekeeping_ctx() -> &'static steve_node::housekeeping::HousekeepingContext {
+    static CTX: std::sync::OnceLock<(
+        tempfile::TempDir,
+        steve_node::housekeeping::HousekeepingContext,
+    )> = std::sync::OnceLock::new();
+    &CTX.get_or_init(|| {
+        let td = tempfile::tempdir().expect("tempdir for TestNodeHousekeeping");
+        let steve_home = td.path().join("steve");
+        let node_home = steve_home.join("data/node");
+        let ctx = steve_node::housekeeping::HousekeepingContext::open(steve_home, node_home, None)
+            .expect("open HousekeepingContext");
+        (td, ctx)
+    })
+    .1
+}
 
 #[async_trait]
 impl crate::workspace::NodeHousekeeping for TestNodeHousekeeping {
@@ -1384,18 +1504,24 @@ impl crate::workspace::NodeHousekeeping for TestNodeHousekeeping {
         &self,
         req: steve_node_api::DiskInspectRequest,
     ) -> steve_node_api::ApiResult<steve_node_api::DiskInspectResponse> {
-        tokio::task::spawn_blocking(move || steve_node::housekeeping::disk_inspect(&req))
-            .await
-            .map_err(|e| steve_node_api::Error::new(steve_node_api::Code::Internal, e.to_string()))
+        tokio::task::spawn_blocking(move || {
+            let ctx = test_housekeeping_ctx();
+            steve_node::housekeeping::disk_inspect_in(&req, ctx.host_git_context())
+        })
+        .await
+        .map_err(|e| steve_node_api::Error::new(steve_node_api::Code::Internal, e.to_string()))
     }
 
     async fn disk_reclaim(
         &self,
         req: steve_node_api::DiskReclaimRequest,
     ) -> steve_node_api::ApiResult<steve_node_api::DiskReclaimResponse> {
-        tokio::task::spawn_blocking(move || steve_node::housekeeping::disk_reclaim(&req))
-            .await
-            .map_err(|e| steve_node_api::Error::new(steve_node_api::Code::Internal, e.to_string()))
+        tokio::task::spawn_blocking(move || {
+            let ctx = test_housekeeping_ctx();
+            steve_node::housekeeping::disk_reclaim_in(&req, ctx.host_git_context())
+        })
+        .await
+        .map_err(|e| steve_node_api::Error::new(steve_node_api::Code::Internal, e.to_string()))
     }
 }
 
@@ -1440,6 +1566,7 @@ impl TestNodeGit {
                 path: root.clone(),
                 display: "~".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 0,

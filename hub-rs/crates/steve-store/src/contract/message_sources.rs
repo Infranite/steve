@@ -69,7 +69,7 @@ pub struct SpaceSource {
     pub members: i64,
     pub external: bool,
     pub role: String,
-    pub muted: bool,
+    pub participation_mode: steve_types::ParticipationMode,
     pub attention: String,
     pub active: bool,
 }
@@ -281,7 +281,7 @@ impl<C: Read> ChannelSources<'_, C> {
                     .map(|field| ("spaces", field)),
                 )
                 .column(("space_settings", "duty"))
-                .column(("space_settings", "muted"))
+                .column(("space_settings", "participation_mode"))
                 .column(("space_prefs", "attention"))
                 .column(("spaces", "status"))
                 .from("spaces")
@@ -295,6 +295,10 @@ impl<C: Read> ChannelSources<'_, C> {
                 )
                 .and_where(within("spaces", ws, id)),
             |r| {
+                let participation_mode = r
+                    .get::<Option<String>>(6)?
+                    .and_then(|s| steve_types::ParticipationMode::parse(&s))
+                    .unwrap_or_default();
                 Ok(SpaceSource {
                     name: r.get(0)?,
                     kind: r.get(1)?,
@@ -302,7 +306,7 @@ impl<C: Read> ChannelSources<'_, C> {
                     members: r.get(3)?,
                     external: r.get(4)?,
                     role: r.get::<Option<String>>(5)?.unwrap_or_default(),
-                    muted: r.get::<Option<bool>>(6)?.unwrap_or(false),
+                    participation_mode,
                     attention: r
                         .get::<Option<String>>(7)?
                         .unwrap_or_else(|| "realtime".into()),

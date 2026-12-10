@@ -164,7 +164,7 @@ export function NodeExecutionPolicySection({ v, actions }: { v: NodeView; action
           </span>
         </div>
         <p className="type-caption text-muted-foreground">{t("devices:sandbox.policy.pendingApproveHint")}</p>
-        <CodeBlock code={approveCmd} language="bash" />
+        <CodeBlock wrap code={approveCmd} language="bash" />
         {st.owner && v.linked && (
           <div className="flex justify-end">
             <Button
@@ -224,7 +224,7 @@ export function NodeExecutionPolicySection({ v, actions }: { v: NodeView; action
         {pending && renderPendingBox(pending)}
         <div className="flex flex-col gap-1" data-policy-cli={key}>
           <span className="type-caption text-muted-foreground">{t("devices:sandbox.policy.localCliLabel")}</span>
-          <CodeBlock code={cliCmd} language="bash" />
+          <CodeBlock wrap code={cliCmd} language="bash" />
         </div>
       </div>
     )
@@ -331,7 +331,7 @@ export function NodeExecutionPolicySection({ v, actions }: { v: NodeView; action
         {maxPermPending && renderPendingBox(maxPermPending)}
         <div className="flex flex-col gap-1" data-policy-cli="max_permissions">
           <span className="type-caption text-muted-foreground">{t("devices:sandbox.policy.localCliLabel")}</span>
-          <CodeBlock code={maxPermCli} language="bash" />
+          <CodeBlock wrap code={maxPermCli} language="bash" />
         </div>
       </div>
 

@@ -30,6 +30,7 @@ fn inbound_names_and_persona_or_none_drafts_use_the_owners_write_paths() {
                     external_id: "ts5-in",
                     thread_key: None,
                     reply_to: None,
+                    root_id: None,
                     sender_account_id: Some("ts5-bot-account"),
                     sender_party_id: None,
                     text: "inbound probe",

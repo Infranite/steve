@@ -26,6 +26,7 @@ pub fn tags(event: &BusEvent) -> Tags {
                     tags.push(Tag::of("connection", id.as_str()))
                 }
                 ChannelsEvent::Space { .. }
+                | ChannelsEvent::SpaceCleanup { .. }
                 | ChannelsEvent::ChanMessage { .. }
                 | ChannelsEvent::Persona { .. }
                 | ChannelsEvent::Digest { .. } => {}
@@ -43,6 +44,9 @@ pub fn tags(event: &BusEvent) -> Tags {
                 WorkEvent::Item { id, .. } => {
                     tags.push(Tag::of("item", id.as_str()));
                 }
+                WorkEvent::Proposal { id, .. } => {
+                    tags.push(Tag::of("proposal", id.as_str()));
+                }
                 WorkEvent::Session { item_id, .. } => {
                     if let Some(Some(id)) = item_id {
                         tags.push(Tag::of("item", id.as_str()));
@@ -53,10 +57,13 @@ pub fn tags(event: &BusEvent) -> Tags {
                 | WorkEvent::WorkflowRun { .. } => {}
             },
             DomainEvent::People(event) => match event {
-                PeopleEvent::Party { .. } | PeopleEvent::Account { .. } => {}
+                PeopleEvent::Party { .. }
+                | PeopleEvent::Account { .. }
+                | PeopleEvent::AccountConfig { .. }
+                | PeopleEvent::Steward { .. } => {}
             },
             DomainEvent::Vault(event) => match event {
-                VaultEvent::Vault { .. } => {}
+                VaultEvent::Vault { .. } | VaultEvent::VaultConfig { .. } => {}
             },
             DomainEvent::Automation(event) => match event {
                 AutomationEvent::Signal { .. }
@@ -72,7 +79,10 @@ pub fn tags(event: &BusEvent) -> Tags {
                 KnowledgeEvent::Kb { .. } => {}
             },
             DomainEvent::Integrations(event) => match event {
-                IntegrationsEvent::Gh { .. } | IntegrationsEvent::Mail { .. } => {}
+                IntegrationsEvent::Gh { .. }
+                | IntegrationsEvent::GhConfig { .. }
+                | IntegrationsEvent::Mail { .. }
+                | IntegrationsEvent::MailConfig { .. } => {}
             },
         },
         BusEvent::Live(LiveEvent::Work(event)) => match event {

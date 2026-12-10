@@ -24,7 +24,7 @@ use steve_store::knowledge::{
     RejectedPatterns, RejectionReason, RevisionOp, RevisionStatus, SourceRole, SourceRow,
     SourceTrustTier, WriteMode,
 };
-use steve_store::{R, Read, Result, StoreError, W, sha, uid};
+use steve_store::{R, Read, References, Result, StoreError, W, sha, uid};
 
 use crate::chunk::Chunk;
 use crate::extract_text::{self, Extracted, FrontMatter};
@@ -283,6 +283,28 @@ pub fn matches_fingerprint(
 }
 
 /// Checks whether candidate text matches any permanent tombstone in `rejected_patterns`.
+fn tombstone_matches_row(
+    row: &steve_store::knowledge::RejectedPatternRow,
+    sha256: &str,
+    simhash: i64,
+    bg: &[u64],
+    subject_type: &str,
+    subject_id: &str,
+) -> bool {
+    ((row.subject_type == subject_type && row.subject_id == subject_id)
+        || row.content_sha256 == sha256)
+        && matches_fingerprint(
+            sha256,
+            simhash,
+            bg,
+            &row.content_sha256,
+            row.simhash,
+            &row.bigram_fingerprint,
+            TOMBSTONE_MATCH_MIN_SIMILARITY,
+        )
+}
+
+/// Checks whether a normalized text matches any recorded rejection tombstone.
 pub fn matches_tombstone(
     c: &mut impl Read,
     ws: &str,
@@ -295,23 +317,33 @@ pub fn matches_tombstone(
     let sh = compute_simhash(&bg);
     // Check both subject-scoped and workspace-wide tombstones (e.g. if a block moved files).
     for row in RejectedPatterns(c).list_ws(ws)? {
-        if (row.subject_type == subject_type && row.subject_id == subject_id)
-            || row.content_sha256 == sha256
-        {
-            if matches_fingerprint(
-                &sha256,
-                sh,
-                &bg,
-                &row.content_sha256,
-                row.simhash,
-                &row.bigram_fingerprint,
-                TOMBSTONE_MATCH_MIN_SIMILARITY,
-            ) {
-                return Ok(true);
-            }
+        if tombstone_matches_row(&row, &sha256, sh, &bg, subject_type, subject_id) {
+            return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Removes matching rejection tombstones when the owner explicitly re-adds an entry in the UI.
+pub fn clear_matching_tombstones(
+    tx: &mut W<'_>,
+    ws: &str,
+    subject_type: &str,
+    subject_id: &str,
+    text: &str,
+) -> Result<usize> {
+    let sha256 = block_sha256(text);
+    let bg = bigram_hashes(text);
+    let sh = compute_simhash(&bg);
+    let mut cleared = 0usize;
+    for row in RejectedPatterns(tx).list_ws(ws)? {
+        if tombstone_matches_row(&row, &sha256, sh, &bg, subject_type, subject_id)
+            && RejectedPatterns(tx).delete_by_id(&row.id)?
+        {
+            cleared += 1;
+        }
+    }
+    Ok(cleared)
 }
 
 // ---------------------------------------------------------------- Markdown Parsing
@@ -402,19 +434,35 @@ pub fn safe_slug(raw: &str) -> String {
     }
 }
 
-/// Maps `(subject_type, subject_id)` to a clean, tool-agnostic relative path inside a memory dir.
-pub fn target_rel_path(subject_type: &str, subject_id: &str) -> String {
+/// Maps `(subject_type, subject_id, party_kind)` to a clean, tool-agnostic relative path inside
+/// a memory dir. Organization and team `party` entities stay stored with `subject_type = "party"`
+/// in the database and YAML front matter while residing under `orgs/{slug}.md`.
+pub fn target_rel_path_for_subject(
+    subject_type: &str,
+    subject_id: &str,
+    party_kind: Option<&str>,
+) -> String {
     let clean_id = subject_id
         .strip_prefix(UNRESOLVED_PREFIX)
         .unwrap_or(subject_id);
+    if (subject_type == "party" && matches!(party_kind, Some("org" | "team")))
+        || subject_type == "org"
+    {
+        return format!("orgs/{}.md", safe_slug(clean_id));
+    }
     match subject_type {
         "me" => "me.md".to_string(),
         "party" => format!("people/{}.md", safe_slug(clean_id)),
         "project" => format!("projects/{}.md", safe_slug(clean_id)),
         "repo" => format!("repos/{}.md", safe_slug(clean_id)),
-        "topic" | "org" => format!("topics/{}.md", safe_slug(clean_id)),
+        "topic" => format!("topics/{}.md", safe_slug(clean_id)),
         other => format!("{}/{}.md", safe_slug(other), safe_slug(clean_id)),
     }
+}
+
+/// Maps `(subject_type, subject_id)` to a clean, tool-agnostic relative path inside a memory dir.
+pub fn target_rel_path(subject_type: &str, subject_id: &str) -> String {
+    target_rel_path_for_subject(subject_type, subject_id, None)
 }
 
 /// Determines `(subject_type, subject_id)` from YAML front matter, falling back to directory layout.
@@ -442,6 +490,9 @@ pub fn infer_subject(rel_path: &str, front: &FrontMatter) -> (String, String) {
     if let Some(rest) = norm.strip_prefix("people/") {
         return ("party".to_string(), stem_of(rest));
     }
+    if let Some(rest) = norm.strip_prefix("orgs/") {
+        return ("org".to_string(), stem_of(rest));
+    }
     if let Some(rest) = norm.strip_prefix("projects/") {
         return ("project".to_string(), stem_of(rest));
     }
@@ -452,6 +503,29 @@ pub fn infer_subject(rel_path: &str, front: &FrontMatter) -> (String, String) {
         return ("topic".to_string(), stem_of(rest));
     }
     ("topic".to_string(), stem_of(&norm))
+}
+
+/// Determines `(subject_type, subject_id)` from YAML front matter or directory layout, promoting
+/// front-matter-less `orgs/<party_id>.md` files whose stem matches an `"org"` or `"team"` `party`
+/// in `ws` to `("party", stem)` while preserving `"org"` for standalone files outside `parties`.
+pub fn infer_subject_in_workspace(
+    r: &mut impl Read,
+    ws: &str,
+    rel_path: &str,
+    front: &FrontMatter,
+) -> Result<(String, String)> {
+    let (subject_type, subject_id) = infer_subject(rel_path, front);
+    let has_explicit_type = front.subject_type.as_deref().is_some_and(|s| !s.is_empty());
+    if !has_explicit_type
+        && subject_type == "org"
+        && matches!(
+            References(r).party_kind(ws, &subject_id)?.as_deref(),
+            Some("org" | "team")
+        )
+    {
+        return Ok(("party".to_string(), subject_id));
+    }
+    Ok((subject_type, subject_id))
 }
 
 fn stem_of(path: &str) -> String {
@@ -775,6 +849,8 @@ fn reconcile_parsed(
     doc_sha: &str,
     now: i64,
 ) -> Result<ReconcileReport> {
+    let (resolved_subject_type, resolved_subject_id) =
+        infer_subject_in_workspace(tx, &src.workspace_id, &doc.r#ref, &parsed.front)?;
     let existing: Vec<MemoryEntryRow> = MemoryEntries(tx)
         .by_source_path(&src.id, &doc.r#ref)?
         .into_iter()
@@ -1067,8 +1143,8 @@ fn reconcile_parsed(
                     simhash: blk.simhash,
                     bigram_fingerprint: &blk.bigram_fingerprint,
                     kind: blk.kind,
-                    subject_type: &parsed.subject_type,
-                    subject_id: &parsed.subject_id,
+                    subject_type: &resolved_subject_type,
+                    subject_id: &resolved_subject_id,
                     confidence_tier,
                     origin_class,
                     correction_count,
@@ -1101,8 +1177,8 @@ fn reconcile_parsed(
                 simhash: blk.simhash,
                 bigram_fingerprint: &blk.bigram_fingerprint,
                 kind: blk.kind,
-                subject_type: &parsed.subject_type,
-                subject_id: &parsed.subject_id,
+                subject_type: &resolved_subject_type,
+                subject_id: &resolved_subject_id,
                 scope_hint: "",
                 confidence_tier: ConfidenceTier::Verified,
                 origin_class: OriginClass::OwnerFile,
@@ -1216,7 +1292,7 @@ pub fn index_memory_entry_chunk(
 
 // ---------------------------------------------------------------- Disk I/O & Atomic Writes
 
-fn validate_rel_path(rel_path: &str) -> ApiResult<PathBuf> {
+pub(crate) fn validate_rel_path(rel_path: &str) -> ApiResult<PathBuf> {
     let p = Path::new(rel_path);
     if rel_path.trim().is_empty()
         || p.is_absolute()
@@ -1227,18 +1303,136 @@ fn validate_rel_path(rel_path: &str) -> ApiResult<PathBuf> {
     Ok(p.to_path_buf())
 }
 
-/// Reads a memory file from disk under `src`'s root (safe path containment check).
-pub fn read_memory_file_from_disk(src: &SourceRow, rel_path: &str) -> ApiResult<Option<String>> {
-    let Some(root) = folder_root(src) else {
+fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
+fn symlink_meta(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    std::fs::symlink_metadata(path)
+}
+
+fn remove_file_raw(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+/// Validates that `rel_path` stays strictly within `root` without crossing any symlinked ancestor
+/// directory or operating on a symlink leaf file. Returns `Ok(None)` when `allow_missing_root` is
+/// `true` and `root` (or an ancestor segment of `rel_path`) does not exist on disk.
+fn resolve_contained_memory_path(
+    root: &Path,
+    rel_path: &str,
+    allow_missing_root: bool,
+) -> ApiResult<Option<(PathBuf, PathBuf)>> {
+    let rel = validate_rel_path(rel_path)?;
+    let root = root.components().as_path();
+    match symlink_meta(root) {
+        Ok(meta) if meta.file_type().is_symlink() => return Err(ApiError::invalid("rel_path")),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if allow_missing_root {
+                return Ok(None);
+            }
+            std::fs::create_dir_all(root)
+                .map_err(|err| ApiError::Internal(format!("create memory dir failed: {err}")))?;
+        }
+        Err(e) => {
+            return Err(ApiError::Internal(format!(
+                "inspect memory root failed: {e}"
+            )));
+        }
+    }
+    let canon_root = match canonicalize_path(root) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing_root => {
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(ApiError::Internal(format!(
+                "canonicalize memory root failed: {e}"
+            )));
+        }
+    };
+    let components: Vec<_> = rel.components().collect();
+    let mut cur = canon_root.clone();
+    let mut missing_ancestor = false;
+    for comp in &components[..components.len().saturating_sub(1)] {
+        cur.push(comp);
+        match symlink_meta(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ApiError::invalid("rel_path"));
+                }
+                let canon_dir = canonicalize_path(&cur).map_err(|e| {
+                    ApiError::Internal(format!("canonicalize memory dir failed: {e}"))
+                })?;
+                if !canon_dir.starts_with(&canon_root) {
+                    return Err(ApiError::invalid("rel_path"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing_ancestor = true;
+                break;
+            }
+            Err(e) => {
+                return Err(ApiError::Internal(format!(
+                    "inspect memory dir failed: {e}"
+                )));
+            }
+        }
+    }
+    if missing_ancestor && allow_missing_root {
+        return Ok(None);
+    }
+    let full = canon_root.join(&rel);
+    if !missing_ancestor {
+        match symlink_meta(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ApiError::invalid("rel_path"));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(ApiError::Internal(format!(
+                    "inspect memory file failed: {e}"
+                )));
+            }
+        }
+    }
+    Ok(Some((canon_root, full)))
+}
+
+pub(crate) fn read_memory_file_at_root(root: &Path, rel_path: &str) -> ApiResult<Option<String>> {
+    let Some((_, full)) = resolve_contained_memory_path(root, rel_path, true)? else {
         return Ok(None);
     };
-    let rel = validate_rel_path(rel_path)?;
-    let full = root.join(rel);
     match std::fs::read_to_string(&full) {
         Ok(s) => Ok(Some(s)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(ApiError::Internal(format!("read memory file failed: {e}"))),
     }
+}
+
+/// Removes a memory file under `root` if present (`NotFound` is a no-op).
+pub(crate) fn remove_memory_file_if_exists(root: &Path, rel_path: &str) -> ApiResult<()> {
+    let Some((_, full)) = resolve_contained_memory_path(root, rel_path, true)? else {
+        return Ok(());
+    };
+    match remove_file_raw(&full) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ApiError::Internal(format!(
+            "remove memory file {}: {e}",
+            full.display()
+        ))),
+    }
+}
+
+/// Reads a memory file from disk under `src`'s root (safe path containment check).
+pub fn read_memory_file_from_disk(src: &SourceRow, rel_path: &str) -> ApiResult<Option<String>> {
+    let Some(root) = folder_root(src) else {
+        return Ok(None);
+    };
+    read_memory_file_at_root(&root, rel_path)
 }
 
 /// Finds the parsed Markdown block corresponding to a `memory_entries` row, matching by
@@ -1284,25 +1478,52 @@ pub fn read_entry_text_from_disk(
     Ok(find_parsed_block(&parsed, entry).map(|b| b.text.clone()))
 }
 
-fn atomic_write_file(root: &Path, rel_path: &str, content: &str) -> ApiResult<(i64, i64)> {
-    let rel = validate_rel_path(rel_path)?;
-    let full = root.join(&rel);
-    if let Some(parent) = full.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| ApiError::Internal(format!("create memory dir failed: {e}")))?;
+pub(crate) fn atomic_write_file(
+    root: &Path,
+    rel_path: &str,
+    content: &str,
+) -> ApiResult<(i64, i64)> {
+    let (canon_root, full) = resolve_contained_memory_path(root, rel_path, false)?
+        .ok_or_else(|| ApiError::invalid("rel_path"))?;
+    let parent = full.parent().unwrap_or(&canon_root);
+    std::fs::create_dir_all(parent)
+        .map_err(|e| ApiError::Internal(format!("create memory dir failed: {e}")))?;
+    let canon_parent = canonicalize_path(parent)
+        .map_err(|e| ApiError::Internal(format!("canonicalize memory dir failed: {e}")))?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(ApiError::invalid("rel_path"));
     }
-    let parent = full.parent().unwrap_or(root);
-    let tmp = parent.join(format!(".steve.tmp.{}", uid("mf")));
-    {
-        let mut f = std::fs::File::create(&tmp)
-            .map_err(|e| ApiError::Internal(format!("create temp memory file failed: {e}")))?;
-        f.write_all(content.as_bytes())
-            .and_then(|_| f.sync_all())
-            .map_err(|e| ApiError::Internal(format!("write temp memory file failed: {e}")))?;
+    let file_name = full
+        .file_name()
+        .ok_or_else(|| ApiError::invalid("rel_path"))?;
+    let target_path = canon_parent.join(file_name);
+    let tmp = canon_parent.join(format!(".steve.tmp.{}", uid("mf")));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
+        if let Err(rm_err) = remove_file_raw(&tmp)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %tmp.display(), error = %rm_err, "failed to clean up temp memory file after write error");
+        }
+        return Err(ApiError::Internal(format!(
+            "write temp memory file failed: {e}"
+        )));
     }
-    std::fs::rename(&tmp, &full)
-        .map_err(|e| ApiError::Internal(format!("atomic rename memory file failed: {e}")))?;
-    let meta = std::fs::metadata(&full)
+    if let Err(e) = std::fs::rename(&tmp, &target_path) {
+        if let Err(rm_err) = remove_file_raw(&tmp)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %tmp.display(), error = %rm_err, "failed to clean up temp memory file after rename error");
+        }
+        return Err(ApiError::Internal(format!(
+            "atomic rename memory file failed: {e}"
+        )));
+    }
+    let meta = std::fs::metadata(&target_path)
         .map_err(|e| ApiError::Internal(format!("stat memory file failed: {e}")))?;
     let mtime = meta
         .modified()
@@ -1649,7 +1870,7 @@ pub fn render_remove_block(
     (joined, removed)
 }
 
-fn make_diff_preview(before: &str, after: &str) -> String {
+pub(crate) fn make_diff_preview(before: &str, after: &str) -> String {
     let mut out = String::new();
     if !before.trim().is_empty() {
         for l in before.lines() {
@@ -1963,7 +2184,8 @@ pub fn apply_memory_add(
     }
 }
 
-/// Applies an `## Overview` refresh to a memory file (enforcing `WriteMode`).
+/// Applies an `## Overview` refresh to a memory file (enforcing `WriteMode`, `owner_edited`/
+/// `pinned` owner protection, and `rejected_patterns` tombstones).
 pub fn apply_overview_refresh(
     tx: &mut W<'_>,
     source: &SourceRow,
@@ -1973,6 +2195,10 @@ pub fn apply_overview_refresh(
     now: i64,
 ) -> ApiResult<Option<MemoryRevisionRow>> {
     if source.role != SourceRole::Memory {
+        return Ok(None);
+    }
+    let clean_overview = new_overview.trim();
+    if clean_overview.is_empty() {
         return Ok(None);
     }
     let Some(existing_raw) = read_memory_file_from_disk(source, rel_path)? else {
@@ -1985,7 +2211,73 @@ pub fn apply_overview_refresh(
         .find(|b| b.kind == MemoryKind::Overview)
         .map(|b| b.text.clone())
         .unwrap_or_default();
-    let diff = make_diff_preview(&before_overview, new_overview.trim());
+    if before_overview.trim() == clean_overview {
+        return Ok(None);
+    }
+    let (before_subject_type, before_subject_id) =
+        infer_subject_in_workspace(tx, &source.workspace_id, rel_path, &parsed_before.front)?;
+    if matches_tombstone(
+        tx,
+        &source.workspace_id,
+        &before_subject_type,
+        &before_subject_id,
+        clean_overview,
+    )? {
+        metrics::counter!(
+            "steve_memory_writes_total",
+            "mode" => "overview",
+            "result" => "blocked_tombstone"
+        )
+        .increment(1);
+        return Ok(None);
+    }
+
+    let active_overview_entry = MemoryEntries(tx)
+        .active_by_source_path(&source.id, rel_path)?
+        .into_iter()
+        .find(|e| e.kind == MemoryKind::Overview);
+    let owner_protected = active_overview_entry
+        .as_ref()
+        .is_some_and(|e| e.origin_class == OriginClass::OwnerEdited || e.pinned);
+    let diff = make_diff_preview(&before_overview, clean_overview);
+
+    if owner_protected {
+        let protected_entry_id = active_overview_entry.as_ref().map(|e| e.id.as_str());
+        if MemoryRevisions(tx).has_pending_update_proposal(
+            &source.id,
+            rel_path,
+            protected_entry_id,
+            clean_overview,
+        )? {
+            return Ok(None);
+        }
+        let rev = MemoryRevisions(tx).insert(&NewMemoryRevision {
+            workspace_id: &source.workspace_id,
+            source_id: &source.id,
+            rel_path,
+            entry_id: protected_entry_id,
+            op: RevisionOp::Update,
+            write_mode: WriteMode::Propose,
+            status: RevisionStatus::Proposed,
+            heading_path: HEADING_OVERVIEW,
+            before_block: &before_overview,
+            after_block: clean_overview,
+            diff_preview: &diff,
+            reason: "overview_refresh_protected_owner_line",
+            origin_class: OriginClass::ImplicitPattern.code(),
+            actor,
+            now,
+            applied_at: None,
+        })?;
+        metrics::counter!(
+            "steve_profile_field_updates_total",
+            "class" => steve_types::ProfileFieldClass::Synthesized.as_str(),
+            "writer" => steve_types::ProfileFieldWriter::Synthesis.as_str(),
+        )
+        .increment(1);
+        crate::state::emit_change(tx, &source.workspace_id, &rev.id);
+        return Ok(Some(rev));
+    }
 
     match source.write_mode {
         WriteMode::ReadOnly => {
@@ -1994,17 +2286,25 @@ pub fn apply_overview_refresh(
             Ok(None)
         }
         WriteMode::Propose => {
+            if MemoryRevisions(tx).has_pending_update_proposal(
+                &source.id,
+                rel_path,
+                active_overview_entry.as_ref().map(|e| e.id.as_str()),
+                clean_overview,
+            )? {
+                return Ok(None);
+            }
             let rev = MemoryRevisions(tx).insert(&NewMemoryRevision {
                 workspace_id: &source.workspace_id,
                 source_id: &source.id,
                 rel_path,
-                entry_id: None,
+                entry_id: active_overview_entry.as_ref().map(|e| e.id.as_str()),
                 op: RevisionOp::OverviewRefresh,
                 write_mode: WriteMode::Propose,
                 status: RevisionStatus::Proposed,
                 heading_path: HEADING_OVERVIEW,
                 before_block: &before_overview,
-                after_block: new_overview.trim(),
+                after_block: clean_overview,
                 diff_preview: &diff,
                 reason: "event_driven_overview_refresh",
                 origin_class: OriginClass::ImplicitPattern.code(),
@@ -2012,29 +2312,39 @@ pub fn apply_overview_refresh(
                 now,
                 applied_at: None,
             })?;
+            metrics::counter!(
+                "steve_profile_field_updates_total",
+                "class" => steve_types::ProfileFieldClass::Synthesized.as_str(),
+                "writer" => steve_types::ProfileFieldWriter::Synthesis.as_str(),
+            )
+            .increment(1);
             Ok(Some(rev))
         }
         WriteMode::DirectWrite => {
             let root = folder_root(source)
                 .ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
-            let updated_md = render_replace_overview(&existing_raw, new_overview);
+            let updated_md = render_replace_overview(&existing_raw, clean_overview);
             let (size, mtime) = atomic_write_file(&root, rel_path, &updated_md)?;
             if let Some(doc) = Documents(tx).doc_by_ref(&source.id, rel_path)? {
                 Documents(tx).set_doc_seen(&doc.id, size, mtime, now)?;
                 let doc = Documents(tx).doc(&doc.id)?.unwrap_or(doc);
                 reconcile_memory_file(tx, &doc, source, &updated_md, now)?;
             }
+            let synced_entry = MemoryEntries(tx)
+                .active_by_source_path(&source.id, rel_path)?
+                .into_iter()
+                .find(|e| e.kind == MemoryKind::Overview);
             let rev = MemoryRevisions(tx).insert(&NewMemoryRevision {
                 workspace_id: &source.workspace_id,
                 source_id: &source.id,
                 rel_path,
-                entry_id: None,
+                entry_id: synced_entry.as_ref().map(|e| e.id.as_str()),
                 op: RevisionOp::OverviewRefresh,
                 write_mode: WriteMode::DirectWrite,
                 status: RevisionStatus::Applied,
                 heading_path: HEADING_OVERVIEW,
                 before_block: &before_overview,
-                after_block: new_overview.trim(),
+                after_block: clean_overview,
                 diff_preview: &diff,
                 reason: "event_driven_overview_refresh",
                 origin_class: OriginClass::ImplicitPattern.code(),
@@ -2044,6 +2354,12 @@ pub fn apply_overview_refresh(
             })?;
             metrics::counter!("steve_memory_writes_total", "mode" => "direct_write", "result" => "overview_applied")
                 .increment(1);
+            metrics::counter!(
+                "steve_profile_field_updates_total",
+                "class" => steve_types::ProfileFieldClass::Synthesized.as_str(),
+                "writer" => steve_types::ProfileFieldWriter::Synthesis.as_str(),
+            )
+            .increment(1);
             Ok(Some(rev))
         }
     }
@@ -2174,13 +2490,19 @@ pub fn apply_proposed_revision(
             "knowledge.proposal.already_handled"
         )));
     }
+    if rev.reason == crate::party_memory::REASON_PARTY_MERGE_MOVE
+        || rev.reason == crate::party_memory::REASON_SELF_PARTY_MOVE
+    {
+        return crate::party_memory::apply_proposed_party_move(tx, ws, &rev, actor, now);
+    }
     let src = Documents(tx)
         .source(&rev.source_id)?
         .ok_or_else(|| ApiError::not_found(folder::NOUN_SOURCE))?;
     let root =
         folder_root(&src).ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
     let existing_raw = read_memory_file_from_disk(&src, &rev.rel_path)?;
-    let (subject_type, subject_id) = infer_subject(&rev.rel_path, &FrontMatter::default());
+    let (subject_type, subject_id) =
+        infer_subject_in_workspace(tx, ws, &rev.rel_path, &FrontMatter::default())?;
     let updated_md = if rev.reason == REASON_MIGRATE_SPLIT_RULES_PREFS {
         match existing_raw.as_deref() {
             Some(cur) if cur == rev.before_block => rev.after_block.clone(),
@@ -2198,6 +2520,28 @@ pub fn apply_proposed_revision(
         }
     } else if rev.op == RevisionOp::OverviewRefresh {
         render_replace_overview(existing_raw.as_deref().unwrap_or(""), &rev.after_block)
+    } else if rev.op == RevisionOp::Update {
+        let entry_id = rev
+            .entry_id
+            .as_deref()
+            .ok_or_else(|| ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed")))?;
+        let entry = MemoryEntries(tx)
+            .get(entry_id)?
+            .filter(|e| e.status == EntryStatus::Active && e.workspace_id == ws)
+            .ok_or_else(|| ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed")))?;
+        let cur = existing_raw
+            .as_deref()
+            .ok_or_else(|| ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed")))?;
+        let parsed = parse_memory_file(&rev.rel_path, cur);
+        let blk = find_parsed_block(&parsed, &entry)
+            .ok_or_else(|| ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed")))?;
+        if !rev.before_block.trim().is_empty() && blk.text.trim() != rev.before_block.trim() {
+            return Err(ApiError::conflict(steve_i18n::t!(
+                "knowledge.proposal.file_changed"
+            )));
+        }
+        render_replace_entry_block(&rev.rel_path, cur, &entry, &rev.after_block)
+            .ok_or_else(|| ApiError::conflict(steve_i18n::t!("knowledge.proposal.file_changed")))?
     } else {
         let title = folder::default_title(&rev.rel_path);
         render_append_block(
@@ -2258,6 +2602,129 @@ pub fn apply_proposed_revision(
         .ok_or_else(|| ApiError::not_found("revision"))
 }
 
+/// Dismisses a pending `Propose`-mode revision without touching the underlying Markdown entry.
+pub fn dismiss_proposed_revision(
+    tx: &mut W<'_>,
+    ws: &str,
+    revision_id: &str,
+    actor: &str,
+    _now: i64,
+) -> ApiResult<MemoryRevisionRow> {
+    let rev = MemoryRevisions(tx)
+        .get(revision_id)?
+        .filter(|r| r.workspace_id == ws)
+        .ok_or_else(|| ApiError::not_found("revision"))?;
+    if rev.status != RevisionStatus::Proposed {
+        return Err(ApiError::conflict(steve_i18n::t!(
+            "knowledge.proposal.already_handled"
+        )));
+    }
+    MemoryRevisions(tx).set_status(&rev.id, RevisionStatus::Dismissed, None, None)?;
+    tx.audit(
+        ws,
+        actor,
+        "memory_revision.dismiss_proposed",
+        &rev.id,
+        &json!({ "rel_path": rev.rel_path, "entry_id": rev.entry_id }),
+    )?;
+    crate::state::emit_change(tx, ws, &rev.id);
+    MemoryRevisions(tx)
+        .get(&rev.id)?
+        .ok_or_else(|| ApiError::not_found("revision"))
+}
+
+/// Promotes a provisional entry to verified after explicit owner confirmation.
+pub fn confirm_memory_entry(
+    tx: &mut W<'_>,
+    ws: &str,
+    entry_id: &str,
+    now: i64,
+) -> ApiResult<MemoryEntryRow> {
+    let entry = MemoryEntries(tx)
+        .get(entry_id)?
+        .filter(|e| e.workspace_id == ws && e.status != EntryStatus::Deleted)
+        .ok_or_else(|| ApiError::not_found("记忆"))?;
+    MemoryEntries(tx).confirm_owner(&entry.id, now)?;
+    crate::state::emit_change(tx, ws, &entry.id);
+    MemoryEntries(tx)
+        .get(&entry.id)?
+        .ok_or_else(|| ApiError::not_found("记忆"))
+}
+
+/// Writes or updates an owner-explicit `## Overview` prose block directly into `rel_path`
+/// (creating the file on disk and its `kb_docs` row if needed) and pins the resulting entry.
+pub fn write_owner_overview(
+    tx: &mut W<'_>,
+    source: &SourceRow,
+    rel_path: &str,
+    text: &str,
+    actor: &str,
+    now: i64,
+) -> ApiResult<MemoryEntryRow> {
+    if source.role != SourceRole::Memory || source.write_mode != WriteMode::DirectWrite {
+        return Err(ApiError::rule(steve_i18n::t!(
+            "knowledge.memory.not_directly_writable"
+        )));
+    }
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Err(ApiError::rule("overview cannot be empty"));
+    }
+    let root = folder_root(source)
+        .ok_or_else(|| ApiError::Internal("memory source missing path".into()))?;
+    let (subject_type, subject_id) =
+        infer_subject_in_workspace(tx, &source.workspace_id, rel_path, &FrontMatter::default())?;
+    let updated_md = match read_memory_file_from_disk(source, rel_path)? {
+        Some(raw) if !raw.trim().is_empty() => render_replace_overview(&raw, clean),
+        _ => render_new_memory_doc(
+            &folder::default_title(rel_path),
+            &subject_type,
+            &subject_id,
+            source.level,
+            &source.visibility,
+            HEADING_OVERVIEW,
+            clean,
+        ),
+    };
+    let (size, mtime) = atomic_write_file(&root, rel_path, &updated_md)?;
+    let doc = match Documents(tx).doc_by_ref(&source.id, rel_path)? {
+        Some(d) => {
+            Documents(tx).set_doc_seen(&d.id, size, mtime, now)?;
+            Documents(tx).doc(&d.id)?.unwrap_or(d)
+        }
+        None => {
+            let doc_id = uid("kd");
+            Documents(tx).insert_doc(
+                &source.workspace_id,
+                &NewDoc {
+                    id: doc_id.clone(),
+                    source_id: source.id.clone(),
+                    r#ref: rel_path.to_string(),
+                    title: folder::default_title(rel_path),
+                    mime: "text/markdown".to_string(),
+                    size,
+                    mtime: Some(mtime),
+                    created_by: actor.to_string(),
+                    ..Default::default()
+                },
+                now,
+            )?;
+            Documents(tx)
+                .doc(&doc_id)?
+                .ok_or_else(|| ApiError::Internal("inserted overview doc missing".into()))?
+        }
+    };
+    reconcile_memory_file(tx, &doc, source, &updated_md, now)?;
+    let entry = MemoryEntries(tx)
+        .active_by_source_path(&source.id, rel_path)?
+        .into_iter()
+        .find(|e| e.kind == MemoryKind::Overview)
+        .ok_or_else(|| ApiError::Internal("owner overview entry missing after reconcile".into()))?;
+    MemoryEntries(tx).confirm_owner(&entry.id, now)?;
+    MemoryEntries(tx).set_metadata(&entry.id, entry.level, &entry.visibility, true, now)?;
+    Ok(MemoryEntries(tx).get(&entry.id)?.unwrap_or(entry))
+}
+
 /// Edits a file-backed `me_*` entry via `PATCH /mems/:id`:
 /// - Reads live prose BEFORE mutating `kb_chunks` so `stale` / `never` responses keep full prose.
 /// - When `text` actually changes, enforces `WriteMode::DirectWrite`, rewrites the exact Markdown
@@ -2289,9 +2756,11 @@ pub fn patch_memory_entry(
     };
 
     let mut effective_text = old_text.clone();
+    let mut text_changed = false;
     if let Some(new_text) = text
         && new_text != old_text
     {
+        text_changed = true;
         match src.write_mode {
             WriteMode::ReadOnly => {
                 return Err(ApiError::rule(steve_i18n::t!(
@@ -2405,12 +2874,17 @@ pub fn patch_memory_entry(
     let current = MemoryEntries(tx)
         .get(&entry.id)?
         .ok_or_else(|| ApiError::not_found("记忆"))?;
-    if level.is_some() || visibility.is_some() || pinned.is_some() {
+    if text_changed || level.is_some() || visibility.is_some() || pinned.is_some() {
+        let effective_pinned = if text_changed {
+            pinned.unwrap_or(true)
+        } else {
+            pinned.unwrap_or(current.pinned)
+        };
         MemoryEntries(tx).set_metadata(
             &current.id,
             level.unwrap_or(current.level),
             visibility.unwrap_or(&current.visibility),
-            pinned.unwrap_or(current.pinned),
+            effective_pinned,
             now,
         )?;
     }
@@ -2516,23 +2990,20 @@ pub fn delete_memory_entry(
         applied_at: Some(now),
     })?;
 
-    if entry.kind != MemoryKind::Overview {
-        RejectedPatterns(tx).record(&NewRejectedPattern {
-            workspace_id: &entry.workspace_id,
-            subject_type: &entry.subject_type,
-            subject_id: &entry.subject_id,
-            content_sha256: &entry.content_sha256,
-            simhash: entry.simhash,
-            bigram_fingerprint: &entry.bigram_fingerprint,
-            reason: RejectionReason::OwnerDeleted,
-            entry_id: Some(&entry.id),
-            created_by: actor,
-            now,
-        })?;
-        if entry.origin_class != OriginClass::OwnerFile {
-            metrics::counter!("steve_memory_reverted_total", "reason" => "owner_deleted")
-                .increment(1);
-        }
+    RejectedPatterns(tx).record(&NewRejectedPattern {
+        workspace_id: &entry.workspace_id,
+        subject_type: &entry.subject_type,
+        subject_id: &entry.subject_id,
+        content_sha256: &entry.content_sha256,
+        simhash: entry.simhash,
+        bigram_fingerprint: &entry.bigram_fingerprint,
+        reason: RejectionReason::OwnerDeleted,
+        entry_id: Some(&entry.id),
+        created_by: actor,
+        now,
+    })?;
+    if entry.origin_class != OriginClass::OwnerFile {
+        metrics::counter!("steve_memory_reverted_total", "reason" => "owner_deleted").increment(1);
     }
 
     if let Some(updated_md) = updated_on_disk
@@ -3477,5 +3948,122 @@ subject_id: me
         assert_eq!(a, decoded);
         assert!(bigram_dice_similarity(&a, &b) >= 0.80);
         assert!(bigram_dice_similarity(&a, &c) < 0.25);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_file_helpers_reject_directory_and_leaf_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let secret = outside_dir.path().join("secret.md");
+        std::fs::write(&secret, "outside secret").unwrap();
+
+        // Directory symlink escape.
+        let link_dir = root_dir.path().join("people");
+        symlink(outside_dir.path(), &link_dir).unwrap();
+        assert!(matches!(
+            read_memory_file_at_root(root_dir.path(), "people/secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            atomic_write_file(root_dir.path(), "people/secret.md", "overwrite"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            remove_memory_file_if_exists(root_dir.path(), "people/secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "outside secret");
+
+        // Leaf file symlink (live and dangling).
+        let real_sub = root_dir.path().join("notes");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        let leaf_link = real_sub.join("escape.md");
+        symlink(&secret, &leaf_link).unwrap();
+        assert!(matches!(
+            read_memory_file_at_root(root_dir.path(), "notes/escape.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            atomic_write_file(root_dir.path(), "notes/escape.md", "overwrite"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            remove_memory_file_if_exists(root_dir.path(), "notes/escape.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "outside secret");
+
+        let dangling_target = outside_dir.path().join("new_outside.md");
+        let dangling_link = real_sub.join("dangling.md");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        assert!(matches!(
+            atomic_write_file(root_dir.path(), "notes/dangling.md", "escape"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(!dangling_target.exists());
+
+        // Symlinked root with a trailing slash must still be rejected rather than dereferenced.
+        let root_link = root_dir.path().join("root_link");
+        symlink(outside_dir.path(), &root_link).unwrap();
+        let root_link_slash = PathBuf::from(format!("{}/", root_link.display()));
+        assert!(matches!(
+            read_memory_file_at_root(&root_link_slash, "secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+
+        // Pre-seeded `orgs` directory symlink pointing outside root must be rejected before write.
+        let orgs_link = root_dir.path().join("orgs");
+        symlink(outside_dir.path(), &orgs_link).unwrap();
+        assert!(matches!(
+            atomic_write_file(root_dir.path(), "orgs/team-alpha.md", "escape"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            read_memory_file_at_root(root_dir.path(), "orgs/secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            remove_memory_file_if_exists(root_dir.path(), "orgs/secret.md"),
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(!outside_dir.path().join("team-alpha.md").exists());
+    }
+
+    #[test]
+    fn target_rel_path_for_subject_routes_orgs_and_infers_orgs_dir() {
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_team_1", Some("team")),
+            "orgs/pt_team_1.md"
+        );
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_org_1", Some("org")),
+            "orgs/pt_org_1.md"
+        );
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_person_1", Some("contact")),
+            "people/pt_person_1.md"
+        );
+        assert_eq!(
+            target_rel_path_for_subject("party", "pt_person_1", None),
+            "people/pt_person_1.md"
+        );
+        assert_eq!(target_rel_path("org", "acme"), "orgs/acme.md");
+        assert_eq!(target_rel_path("project", "prj_1"), "projects/prj_1.md");
+        assert_eq!(
+            infer_subject("orgs/acme.md", &FrontMatter::default()),
+            ("org".to_string(), "acme".to_string())
+        );
+        let party_front = FrontMatter {
+            subject_type: Some("party".to_string()),
+            subject_id: Some("pt_team_1".to_string()),
+            ..FrontMatter::default()
+        };
+        assert_eq!(
+            infer_subject("orgs/pt_team_1.md", &party_front),
+            ("party".to_string(), "pt_team_1".to_string())
+        );
     }
 }

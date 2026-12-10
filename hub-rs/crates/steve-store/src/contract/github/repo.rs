@@ -6,6 +6,8 @@ use crate::{Read, Result, W};
 use sea_query::{Asterisk, Expr, ExprTrait, Func, OnConflict, Order, Query};
 use serde_json::Value;
 
+pub const COMMENT_SUBJECT_TYPE: &str = "gh_comment";
+
 /// A `gh_apps` row: a GitHub App created through the manifest flow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppRow {
@@ -608,6 +610,25 @@ pub fn set_last_delivery(c: &mut W<'_>, id: &str, at: i64) -> Result<()> {
     Ok(())
 }
 
+/// Refreshes a linked repository's live visibility and default branch from GitHub.
+pub fn update_repo_metadata(
+    c: &mut W<'_>,
+    id: &str,
+    private: bool,
+    default_branch: &str,
+    now: i64,
+) -> Result<()> {
+    c.exec(
+        Query::update()
+            .table("gh_repos")
+            .value("private", i64::from(private))
+            .value("default_branch", default_branch)
+            .value("updated", now)
+            .and_where(Expr::col("id").eq(id)),
+    )?;
+    Ok(())
+}
+
 /// Deletes the repo with its PRs, checks and issues (links and artifacts on items stay).
 pub fn delete_repo(c: &mut W<'_>, id: &str) -> Result<()> {
     for table in ["gh_checks", "gh_prs", "gh_issues"] {
@@ -947,7 +968,6 @@ pub fn deliveries(
     ws: &str,
     repo: Option<&str>,
     limit: i64,
-    automation_only: bool,
 ) -> Result<Vec<DeliveryRow>> {
     let dialect = c.db().dialect();
     c.all(
@@ -956,11 +976,6 @@ pub fn deliveries(
             .from("gh_deliveries")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::val(repo).is_null().or(Expr::col("repo_id").eq(repo)))
-            .and_where(
-                Expr::val(i64::from(automation_only))
-                    .eq(0_i64)
-                    .or(Expr::col("event").is_in(["pull_request", "issues"])),
-            )
             .order_by("received", Order::Desc)
             .order_by_expr(dialect.insertion_order(Some("gh_deliveries")), Order::Desc)
             .limit(limit as u64),
@@ -968,19 +983,46 @@ pub fn deliveries(
     )
 }
 
-/// An open PR from `head_ref` in the repo?
-pub fn has_open_pr_from(c: &mut impl Read, repo: &str, head_ref: &str) -> Result<bool> {
+/// An open PR from `head_ref` targeting `base_ref` in the repo?
+pub fn has_open_pr_from(
+    c: &mut impl Read,
+    repo: &str,
+    head_ref: &str,
+    base_ref: &str,
+) -> Result<bool> {
     c.one(
         Query::select()
             .expr(Expr::cust("1"))
             .from("gh_prs")
             .and_where(Expr::col("repo_id").eq(repo))
             .and_where(Expr::col("head_ref").eq(head_ref))
+            .and_where(Expr::col("base_ref").eq(base_ref))
             .and_where(Expr::col("state").eq("open"))
             .limit(1),
         |_| Ok(()),
     )
     .map(|row| row.is_some())
+}
+
+/// Pull requests synced for `head_ref` in `ws` (optionally scoped to `repo`), newest update first.
+pub fn prs_for_branch(
+    c: &mut impl Read,
+    ws: &str,
+    repo: Option<&str>,
+    head_ref: &str,
+) -> Result<Vec<PrRow>> {
+    let mut q = Query::select();
+    q.columns(PR_COLS)
+        .from("gh_prs")
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("head_ref").eq(head_ref));
+    if let Some(repo_id) = repo {
+        q.and_where(Expr::col("repo_id").eq(repo_id));
+    }
+    q.order_by("updated", Order::Desc)
+        .order_by("number", Order::Desc)
+        .limit(50);
+    c.all(&q, pr_row)
 }
 
 pub fn issue_get(c: &mut impl Read, id: &str) -> Result<Option<IssueRow>> {
@@ -1112,7 +1154,7 @@ pub fn due_effects(c: &mut impl Read, now: i64, limit: i64) -> Result<Vec<Effect
 /// `pending|unknown → running` if it is still as read (`attempts`) and due; `false`: another took
 /// it, or it changed meanwhile.
 pub fn claim_effect(c: &mut W<'_>, id: &str, attempts: i64, now: i64) -> Result<bool> {
-    Ok(c.exec(
+    let changed = c.exec(
         Query::update()
             .table("gh_effects")
             .value("state", "running")
@@ -1123,7 +1165,8 @@ pub fn claim_effect(c: &mut W<'_>, id: &str, attempts: i64, now: i64) -> Result<
             .and_where(Expr::col("attempts").eq(attempts))
             .and_where(Expr::col("next_at").is_not_null())
             .and_where(Expr::col("next_at").lte(now)),
-    )? == 1)
+    )? == 1;
+    Ok(changed)
 }
 
 /// What a run is about, merged into `result` (the commit to push).
@@ -1167,7 +1210,7 @@ pub fn settle_effect(
 /// After a restart: what was running may or may not have happened on GitHub.
 /// Reconciled from `next_at` on: after a request the restart cut off could still have landed.
 pub fn interrupted_effects(c: &mut W<'_>, now: i64, next_at: i64) -> Result<usize> {
-    Ok(c.exec(
+    let n = c.exec(
         Query::update()
             .table("gh_effects")
             .value("state", "unknown")
@@ -1175,7 +1218,8 @@ pub fn interrupted_effects(c: &mut W<'_>, now: i64, next_at: i64) -> Result<usiz
             .value("last_error", "重启时还在进行")
             .value("updated", now)
             .and_where(Expr::col("state").eq("running")),
-    )? as usize)
+    )? as usize;
+    Ok(n)
 }
 
 fn issue_claimed_query(
@@ -1228,66 +1272,6 @@ pub fn comment_claimed(c: &mut impl Read, comment_id: i64) -> Result<bool> {
     .map(|row| row.is_some())
 }
 
-pub fn automation(c: &mut impl Read, id: &str, ws: Option<&str>) -> Result<Option<Value>> {
-    c.one(
-        Query::select()
-            .columns(["automation"])
-            .from("gh_deliveries")
-            .and_where(Expr::col("delivery_id").eq(id))
-            .and_where(Expr::val(ws).is_null().or(Expr::col("workspace_id").eq(ws))),
-        |r| {
-            Ok(r.get::<Option<crate::contract::Json<Value>>>(0)?
-                .map(|v| v.0))
-        },
-    )
-    .map(|row| row.flatten())
-}
-
-pub fn previously_disabled(c: &mut impl Read, repo: &str, key: &str) -> Result<bool> {
-    let dialect = c.db().dialect();
-    c.one(
-        Query::select()
-            .expr(Expr::cust("1"))
-            .from("gh_deliveries")
-            .and_where(Expr::col("repo_id").eq(repo))
-            .and_where(Expr::col("automation").is_not_null())
-            .and_where(dialect.json_field(Expr::col("automation"), "key").eq(key))
-            .and_where(
-                dialect
-                    .json_field(Expr::col("automation"), "reason")
-                    .is_in(["disabled", "repo_disabled"]),
-            )
-            .limit(1),
-        |_| Ok(()),
-    )
-    .map(|row| row.is_some())
-}
-
-pub fn admits_event(c: &mut impl Read, ws: &str, repo: &str, event: &str) -> Result<bool> {
-    let dialect = c.db().dialect();
-    c.one(
-        Query::select()
-            .expr(Expr::cust("1"))
-            .from("gh_deliveries")
-            .and_where(Expr::col("workspace_id").eq(ws))
-            .and_where(Expr::col("repo_id").eq(repo))
-            .and_where(Expr::col("automation").is_not_null())
-            .and_where(
-                dialect
-                    .json_field(Expr::col("automation"), "state")
-                    .eq("matched"),
-            )
-            .and_where(
-                dialect
-                    .json_field(Expr::col("automation"), "event_id")
-                    .eq(event),
-            )
-            .limit(1),
-        |_| Ok(()),
-    )
-    .map(|row| row.is_some())
-}
-
 pub fn repo_workspaces(c: &mut impl Read) -> Result<Vec<String>> {
     c.all(
         Query::select()
@@ -1296,18 +1280,6 @@ pub fn repo_workspaces(c: &mut impl Read) -> Result<Vec<String>> {
             .from("gh_repos"),
         |r| r.get(0),
     )
-}
-
-pub fn set_automation(c: &mut W<'_>, ws: &str, repo: &str, id: &str, data: &Value) -> Result<()> {
-    c.exec(
-        Query::update()
-            .table("gh_deliveries")
-            .value("workspace_id", ws)
-            .value("repo_id", repo)
-            .value("automation", data.to_string())
-            .and_where(Expr::col("delivery_id").eq(id)),
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]

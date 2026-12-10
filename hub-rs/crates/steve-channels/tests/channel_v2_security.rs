@@ -465,6 +465,7 @@ async fn b1_directory_sync_never_merges_peer_into_owner_me_and_opens_proposal() 
         self_profile: OrgMemberProfile {
             department_chain: Vec::new(),
             title: Some("Owner".into()),
+            work_location: None,
             manager_id: None,
             active: true,
         },
@@ -652,6 +653,7 @@ async fn b9_directory_read_revocation_and_self_context_validation() {
         self_profile: OrgMemberProfile {
             department_chain: Vec::new(),
             title: None,
+            work_location: None,
             manager_id: None,
             active: true,
         },
@@ -677,6 +679,7 @@ async fn b9_directory_read_revocation_and_self_context_validation() {
         self_profile: OrgMemberProfile {
             department_chain: Vec::new(),
             title: Some("Lead".into()),
+            work_location: None,
             manager_id: None,
             active: true,
         },
@@ -763,6 +766,7 @@ async fn s4_and_s9_space_avatar_isolates_self_mode_and_coalesces_singleflight() 
                     bot_member_count: Some(0),
                     verified_conn: Some(h.con.as_str()),
                 },
+                steve_types::SpaceEventKind::Data,
                 10,
             )?;
             Ok(())
@@ -848,6 +852,7 @@ async fn s4_and_s9_space_avatar_isolates_self_mode_and_coalesces_singleflight() 
                     bot_member_count: Some(0),
                     verified_conn: Some(h.con.as_str()),
                 },
+                steve_types::SpaceEventKind::Data,
                 11,
             )?;
             Ok(())

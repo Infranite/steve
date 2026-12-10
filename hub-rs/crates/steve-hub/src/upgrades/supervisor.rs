@@ -28,7 +28,9 @@ const CANDIDATE_CHECK_CONFIG_TIMEOUT: Duration = Duration::from_secs(120);
 const CANDIDATE_CHECK_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 /// Maximum wait for active work to drain during maintenance before aborting the upgrade while the
 /// current version stays untouched.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
+const DRAIN_TIMEOUT: Duration = steve_install::release::DEFAULT_DRAIN_TIMEOUT;
+/// Floor for clamped per-request control HTTP timeouts when approaching the drain deadline.
+const MIN_MAINTENANCE_REQUEST_TIMEOUT: Duration = Duration::from_millis(1);
 /// Polling interval while waiting for `/internal/upgrade/drain` to report `ready: true`.
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Loopback HTTP timeout for supervisor <-> Hub `/internal/upgrade/drain` control requests
@@ -84,15 +86,18 @@ pub(super) enum SupervisorError {
     },
     #[error("Hub child (pid {pid}) did not exit within {:.1}s after SIGKILL", .timeout.as_secs_f64())]
     StopTimedOut { pid: u32, timeout: Duration },
-    #[error("upgrade_drain_timed_out: maintenance drain did not settle within {:.0}s; current version retained without stopping or switching", .timeout.as_secs_f64())]
-    DrainTimedOut { timeout: Duration },
+    #[error("upgrade_drain_timed_out: maintenance drain did not settle within {:.0}s; current version retained without stopping or switching{}", .timeout.as_secs_f64(), .detail.as_deref().map(|d| format!("; blocking: {d}")).unwrap_or_default())]
+    DrainTimedOut {
+        timeout: Duration,
+        detail: Option<String>,
+    },
     #[error("upgrade startup gate timed out after {:.0}s waiting for commit", .timeout.as_secs_f64())]
     StartupGateTimedOut { timeout: Duration },
 }
 
 /// Loopback-only HTTP client for supervisor <-> Hub control calls: never routes loopback through
 /// ambient proxy variables and disables keep-alive pooling so maintenance servers shut down promptly.
-fn local_client() -> Result<reqwest::Client> {
+pub(super) fn local_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .no_proxy()
         .connect_timeout(LOCAL_CONNECT_TIMEOUT)
@@ -137,6 +142,15 @@ async fn maintenance(
     client: &reqwest::Client,
     method: reqwest::Method,
 ) -> Result<Value> {
+    maintenance_with_timeout(cfg, client, method, MAINTENANCE_REQUEST_TIMEOUT).await
+}
+
+async fn maintenance_with_timeout(
+    cfg: &Config,
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    timeout: Duration,
+) -> Result<Value> {
     Ok(client
         .request(
             method,
@@ -147,38 +161,127 @@ async fn maintenance(
             ),
         )
         .bearer_auth(control_token(cfg)?)
-        .timeout(MAINTENANCE_REQUEST_TIMEOUT)
+        .timeout(timeout.max(MIN_MAINTENANCE_REQUEST_TIMEOUT))
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?)
 }
+
+fn reqwest_error_is_timeout(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+    })
+}
+
 async fn drain(
     cfg: &Config,
     u: &Updates,
     client: &reqwest::Client,
     op: &mut Operation,
 ) -> Result<()> {
+    drain_with_timeout(cfg, u, client, op, DRAIN_TIMEOUT, DRAIN_POLL_INTERVAL).await
+}
+
+pub(super) async fn drain_with_timeout(
+    cfg: &Config,
+    u: &Updates,
+    client: &reqwest::Client,
+    op: &mut Operation,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<()> {
     let started = Instant::now();
     let result: Result<()> = async {
-        maintenance(cfg, client, reqwest::Method::POST).await?;
-        let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
-        while tokio::time::Instant::now() < deadline {
-            let observed = maintenance(cfg, client, reqwest::Method::GET).await?;
-            if op.drain.as_ref() != Some(&observed) {
-                op.drain = Some(observed.clone());
-                u.progress(op, "waiting", None)?;
+        // Bound the entire maintenance window from POST entry rather than starting the clock after POST.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let post_budget =
+            MAINTENANCE_REQUEST_TIMEOUT.min(timeout.max(MIN_MAINTENANCE_REQUEST_TIMEOUT));
+        let mut last_observed: Value =
+            match maintenance_with_timeout(cfg, client, reqwest::Method::POST, post_budget).await {
+                Ok(observed) => {
+                    if op.drain.as_ref().is_none_or(|prev| {
+                        !steve_install::release::drain_structurally_equal(prev, &observed)
+                    }) {
+                        op.drain = Some(observed.clone());
+                        u.progress(op, "waiting", None)?;
+                    }
+                    if observed["ready"] == true {
+                        return Ok(());
+                    }
+                    observed
+                }
+                Err(err)
+                    if reqwest_error_is_timeout(&err)
+                        && tokio::time::Instant::now() >= deadline =>
+                {
+                    return Err(SupervisorError::DrainTimedOut {
+                        timeout,
+                        detail: None,
+                    }
+                    .into());
+                }
+                Err(err) => return Err(err),
+            };
+
+        while let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+            if remaining.is_zero() {
+                break;
             }
-            if observed["ready"] == true {
-                return Ok(());
+            tokio::time::sleep(poll_interval.min(remaining)).await;
+            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+            else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
             }
-            tokio::time::sleep(DRAIN_POLL_INTERVAL).await;
+            match maintenance_with_timeout(
+                cfg,
+                client,
+                reqwest::Method::GET,
+                MAINTENANCE_REQUEST_TIMEOUT.min(remaining),
+            )
+            .await
+            {
+                Ok(observed) => {
+                    let ready = observed["ready"] == true;
+                    if op.drain.as_ref().is_none_or(|prev| {
+                        !steve_install::release::drain_structurally_equal(prev, &observed)
+                    }) {
+                        op.drain = Some(observed.clone());
+                        u.progress(op, "waiting", None)?;
+                    }
+                    if ready {
+                        return Ok(());
+                    }
+                    last_observed = observed;
+                }
+                Err(err)
+                    if reqwest_error_is_timeout(&err)
+                        && tokio::time::Instant::now() >= deadline =>
+                {
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        Err(SupervisorError::DrainTimedOut {
-            timeout: DRAIN_TIMEOUT,
+
+        if op.drain.as_ref() != Some(&last_observed) {
+            op.drain = Some(last_observed.clone());
+            u.progress(op, "waiting", None)?;
         }
-        .into())
+        let detail = steve_install::release::format_drain_blockers(&last_observed);
+        tracing::warn!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            timeout_ms = timeout.as_millis() as u64,
+            blocking = detail.as_deref().unwrap_or(""),
+            "upgrade drain timed out"
+        );
+        Err(SupervisorError::DrainTimedOut { timeout, detail }.into())
     }
     .await;
     let outcome = match &result {
@@ -203,7 +306,8 @@ async fn drain(
     );
     result
 }
-async fn release_maintenance(cfg: &Config, client: &reqwest::Client) -> Result<()> {
+
+pub(super) async fn release_maintenance(cfg: &Config, client: &reqwest::Client) -> Result<()> {
     maintenance(cfg, client, reqwest::Method::DELETE).await?;
     Ok(())
 }
@@ -828,11 +932,6 @@ async fn apply(
     match wait_health(cfg, client, child, &op.version, None).await {
         Ok(()) => {
             release_maintenance(cfg, client).await?;
-            if let Err(error) =
-                steve_install::service::sync_hub_service_definition(&cfg.home, &target)
-            {
-                tracing::warn!("sync hub service definition after managed upgrade: {error:#}");
-            }
             u.phase(op, "succeeded", None)?;
         }
         Err(e) => u.fail_committed(

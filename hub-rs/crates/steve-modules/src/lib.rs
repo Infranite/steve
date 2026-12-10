@@ -33,7 +33,9 @@
 steve_i18n::init!();
 
 pub mod accounts;
+pub mod attention;
 pub mod caps;
+pub mod card_author;
 pub mod changes;
 pub mod clock;
 pub mod contacts;
@@ -43,9 +45,11 @@ mod error;
 mod extract;
 pub mod gateway;
 pub mod hooks;
+pub mod item_sources;
 pub mod net;
 pub mod outbound;
 pub mod panels;
+pub mod proposals;
 pub mod shown;
 pub mod testkit;
 pub mod vault;
@@ -78,6 +82,8 @@ pub struct Registry {
     digests: Vec<Box<dyn DigestNotes>>,
     bot_deleted: Vec<Box<dyn BotDeleted>>,
     file_memory_ops: Option<Box<dyn FileMemoryOps>>,
+    item_sources: Vec<Box<dyn item_sources::ItemSourceProvider>>,
+    proposal_syncs: Vec<Arc<dyn proposals::ProposalExternalSync>>,
 }
 
 /// Port registered by `steve-knowledge` for file-backed `me_*` memory operations (reading prose
@@ -185,12 +191,6 @@ impl Registry {
         self.handlers.keys().map(String::as_str).collect()
     }
 
-    pub fn retain_on_completed_item_recovery(&self, d: &steve_store::Decision) -> bool {
-        self.handlers
-            .get(&d.subject_type)
-            .is_some_and(|h| h.retain_on_completed_item_recovery(d))
-    }
-
     /// `undoDecision` calls this in its transaction before reopening `d`: the handler of its
     /// `subject_type` may undo its side or refuse (`Err` → the undo is rolled back). No handler = Ok.
     pub fn before_undo(
@@ -286,6 +286,58 @@ impl Registry {
 
     pub fn contexts(&self) -> &context::PromptContexts {
         &self.contexts
+    }
+
+    /// Registers a source-owned [`item_sources::ItemSourceProvider`]; panics on duplicate id.
+    pub fn item_source(&mut self, p: Box<dyn item_sources::ItemSourceProvider>) -> &mut Self {
+        assert!(
+            self.item_sources.iter().all(|x| x.id() != p.id()),
+            "item source provider {} registered twice",
+            p.id()
+        );
+        self.item_sources.push(p);
+        self
+    }
+
+    /// Returns the registered provider that owns `source`, if any.
+    pub fn item_source_for(
+        &self,
+        source: &steve_types::SourceRef,
+    ) -> Option<&dyn item_sources::ItemSourceProvider> {
+        self.item_sources
+            .iter()
+            .find(|provider| provider.supports(source))
+            .map(Box::as_ref)
+    }
+
+    /// Returns the registered provider with exact id `id`, if any.
+    pub fn item_source_by_id(&self, id: &str) -> Option<&dyn item_sources::ItemSourceProvider> {
+        self.item_sources
+            .iter()
+            .find(|provider| provider.id() == id)
+            .map(Box::as_ref)
+    }
+
+    /// Returns all declared [`steve_types::AttentionSpec`] entries in deterministic order.
+    pub fn attention_specs(&self) -> Vec<steve_types::AttentionSpec> {
+        let mut specs: Vec<_> = self
+            .item_sources
+            .iter()
+            .filter_map(|provider| provider.attention_spec())
+            .collect();
+        specs.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+        specs
+    }
+
+    /// Registers an optional external sync adapter for the Proposal Pool.
+    pub fn proposal_sync(&mut self, sync: Arc<dyn proposals::ProposalExternalSync>) -> &mut Self {
+        self.proposal_syncs.push(sync);
+        self
+    }
+
+    /// Optional external sync adapters registered at startup.
+    pub fn proposal_syncs(&self) -> &[Arc<dyn proposals::ProposalExternalSync>] {
+        &self.proposal_syncs
     }
 }
 

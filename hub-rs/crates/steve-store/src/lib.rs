@@ -26,11 +26,15 @@ pub mod bot_dispatch;
 mod bus;
 pub mod calendar;
 pub mod caps;
+pub mod card_fallback;
 pub mod compact;
 mod contract;
 pub use contract::approval;
 pub use contract::audit as audit_repo;
+pub use contract::auto_outputs;
+pub use contract::auto_outputs::{AutoOutputError, NewAutoOutput};
 pub use contract::backup_policy;
+pub use contract::change_requests;
 pub use contract::channel_feed;
 pub use contract::channel_messages as channel_message_repo;
 pub use contract::channel_names;
@@ -41,22 +45,26 @@ pub use contract::channel_sends;
 pub use contract::channel_spaces;
 pub use contract::channel_task_bindings;
 pub use contract::channel_write_policy;
+pub use contract::conversation_scopes;
 pub use contract::delegated_approval;
 pub use contract::feishu_registration;
 pub use contract::health_watch;
 pub use contract::notifications as notification_repo;
 pub use contract::notify;
+pub use contract::notify::NoticeContractError;
+pub use contract::plugin_install_effects;
 pub use contract::reply_basis;
 pub use contract::{
-    Accounts, AuthSessions, ConnRow, ConnectionBrief, HealthState, MatchRule, MatchRules, NewParty,
-    NewVaultGrant, Party, PartyPatch, PasskeyInfo, PasskeyRows, PrefixConfig, System, Systems,
-    UserRows, VaultGrant, VaultGrantRecord, account_profiles, account_rows, builtin_system_name,
-    is_builtin_system, secret_uses, vault_items, vault_keys,
+    Accounts, AuthSessions, CANONICAL_PARTY_MAX_HOPS, ConnRow, ConnectionBrief, HealthState,
+    MatchRule, MatchRules, NewParty, NewVaultGrant, Party, PartyPatch, PasskeyInfo, PasskeyRows,
+    PrefixConfig, System, Systems, UserRows, VaultGrant, VaultGrantRecord, account_profiles,
+    account_rows, builtin_system_name, is_builtin_system, secret_uses, vault_items, vault_keys,
 };
 pub mod db;
 pub mod diagnostics;
 pub mod digest;
 mod event_payload;
+pub mod goals;
 mod ingest;
 pub mod item_gate;
 pub mod knowledge;
@@ -95,6 +103,8 @@ pub use contract::node_environment;
 pub use contract::node_sessions;
 pub use contract::node_turns;
 pub use contract::operations::{self as operation_repo, ItemOperation};
+pub use contract::profile;
+pub use contract::proposals;
 pub use contract::read_models::{
     AttentionReads, FeedReads, ItemEventFields, ItemHead, ItemReads, NotificationPolicies,
     QuietPolicy, TimelineRows, TimezoneSettings,
@@ -118,26 +128,34 @@ pub use contract::{
     AccountIdentity, AddedMemoryIndex, BlockedSignalRow, BotPrompt, BotRef, BotRows, Contacts,
     DecisionRows, DigestEntry, DigestNotes, DueTrigger, FileInfo, FileReads, FlowGrant, FlowRow,
     FlowRows, FlowSources, FlowTriggers, FlowWaits, GrantRows, HTTP_ALLOW_PRIVATE, IndexedRange,
-    ItemEvidence, MAX_BLOCKED_GROUPS, Members, MemoryIndex, MemoryIndexData, MemoryRange,
-    MessageEvidence, NewCorrection, NewFlowRow, NewRun, NewSignal, NewStep, NewTrigger, NewWait,
-    ProjectRef, ProjectRows, R, Read, References, ReplyBot, Revisions, RunOutcomeMeta, RunRow,
-    RunRows, RunStep, SchedulePatch, SessionEvidence, SignalFilter, SignalListRows, SignalRow,
-    SignalRows, SignalTriage, SourceConfig, StartupRecord, TagRows, W, WorkspaceSettings,
-    Workspaces,
+    ItemEvidence, ItemProposalRow, MAX_BLOCKED_GROUPS, MemberSettings, Members, MemoryIndex,
+    MemoryIndexData, MemoryRange, MessageEvidence, NewCorrection, NewFlowRow, NewItemProposal,
+    NewRun, NewSignal, NewStep, NewTrigger, NewWait, PendingChatOrigin, PendingLinkSpec,
+    ProjectRef, ProjectRows, ProposalStatus, R, Read, References, ReplyBot, RepoRef, Revisions,
+    RunOutcomeMeta, RunRow, RunRows, RunStep, SchedulePatch, SessionEvidence, SignalFilter,
+    SignalListRows, SignalRow, SignalRows, SignalTriage, SourceConfig, StartupRecord,
+    StoredProposalCandidate, TagRows, W, WorkspaceSettings, Workspaces, match_repo_ref,
+};
+pub use contract::{
+    ActiveHumanNameIndex, NameMatch, accounts, attention_intake, bots, connections,
+    decisions as decision_repo, files as file_repo, flows as flow_repo, github, grants,
+    item_proposals as item_proposal_repo, items as item_repo, links as link_repo, mail,
+    normalize_human_name, parties, projects, sessions as session_repo, settings, sources,
 };
 pub use contract::{AttrDef, AttrValue, Attributes, ContactQuery, NewDef, NewValue};
 pub use contract::{
-    ContactMerge, ContactMerges, DirectoryConnection, MergeProposals, NewMergeProposal,
+    ContactMerge, ContactMerges, DirectoryConnection, MePartyProof, MergeProposals,
+    NewMergeProposal, Proposal, ProposalMeta,
 };
 pub use contract::{DeviceIdentity, DeviceRows, PersonaIdentity, PersonaRows};
+pub use contract::{
+    HUB_ADMIN_ROLE, WORKSPACE_OWNER_ROLE, is_hub_admin_role, is_workspace_owner_role,
+};
 pub use contract::{MembershipRow, SyncedTeam, TeamDetails, TeamRef, Teams};
 pub use contract::{Steward, StewardKey, Stewards};
-pub use contract::{
-    accounts, bots, connections, decisions as decision_repo, files as file_repo,
-    flows as flow_repo, github, grants, items as item_repo, links as link_repo, mail, parties,
-    projects, sessions as session_repo, settings, sources,
-};
 pub use ingest::*;
+#[cfg(feature = "testkit")]
+pub use instrumentation::count_queries;
 pub use repo::*;
 pub use steve_types::BusEvent;
 pub use types::*;
@@ -163,7 +181,7 @@ const READER_POOL_MIN_IDLE: u32 = 0;
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(rusqlite::Error),
     #[error(transparent)]
     Pool(#[from] r2d2::Error),
     #[error(transparent)]
@@ -196,6 +214,12 @@ pub enum StoreError {
     /// Typed store-level conflicts rendered in the caller's language at the Hub boundary.
     #[error("{0}")]
     TypedConflict(StoreConflict),
+    /// A notice payload violated the `thread_notices` causal-key contract.
+    #[error(transparent)]
+    InvalidNotice(#[from] NoticeContractError),
+    /// An item row's `source` JSON failed typed `ItemSourceKind` decoding or creation rules.
+    #[error(transparent)]
+    InvalidItemSource(#[from] ItemSourceError),
     /// A transient database contention/lock failure (busy, locked, interrupted): retrying the
     /// same operation promptly can succeed.
     #[error("{0}")]
@@ -208,6 +232,35 @@ pub enum StoreError {
     /// storage contract: the same write fails again.
     #[error("{0}")]
     Rejected(String),
+    /// Adding this item dependency would create a self-loop or dependency cycle.
+    #[error("dep_cycle")]
+    DepCycle,
+    /// A Steve-authored message in the main conversation (`space = 'steve'`) without an item
+    /// link must carry a non-empty JSON metadata object (reply provenance, notice, onboard, etc.).
+    #[error("Steve message in main thread without item_id requires a non-empty metadata object")]
+    UntypedSteveMessage,
+}
+
+/// Typed decode and creation errors for `items.source`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ItemSourceError {
+    #[error("invalid item source json: {message}")]
+    InvalidJson { message: String },
+    #[error("unknown item source kind: {code}")]
+    UnknownKind { code: String },
+    #[error("retired item source kind: {code}")]
+    RetiredKind { code: String },
+}
+
+impl ItemSourceError {
+    /// Stable metric/log reason tag for item-source failures.
+    pub const fn reason_code(&self) -> &'static str {
+        match self {
+            Self::InvalidJson { .. } => "invalid_source_json",
+            Self::UnknownKind { .. } => "unknown_source_kind",
+            Self::RetiredKind { .. } => "retired_source_kind",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -802,6 +855,26 @@ pub mod instrumentation {
         LOCK_METRICS.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    #[cfg(feature = "testkit")]
+    thread_local! {
+        static TEST_QUERY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(feature = "testkit")]
+    #[inline]
+    pub(crate) fn record_query_for_test() {
+        TEST_QUERY_COUNT.with(|c| c.set(c.get().wrapping_add(1)));
+    }
+
+    /// Count executed `Backend::query` statements on the current thread during `f`.
+    #[cfg(feature = "testkit")]
+    pub fn count_queries<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let before = TEST_QUERY_COUNT.with(std::cell::Cell::get);
+        let result = f();
+        let after = TEST_QUERY_COUNT.with(std::cell::Cell::get);
+        (result, after.wrapping_sub(before))
+    }
+
     tokio::task_local! {
         static REQUEST: std::sync::Arc<Request>;
     }
@@ -913,10 +986,11 @@ pub mod instrumentation {
         Stats = 13,
         Tx = 14,
         Other = 15,
+        Proposals = 16,
     }
 
     impl TableFamily {
-        const COUNT: usize = 16;
+        const COUNT: usize = 17;
         const fn as_str(self) -> &'static str {
             match self {
                 Self::Items => "items",
@@ -935,6 +1009,7 @@ pub mod instrumentation {
                 Self::Stats => "stats",
                 Self::Tx => "tx",
                 Self::Other => "other",
+                Self::Proposals => "proposals",
             }
         }
     }
@@ -1117,6 +1192,8 @@ pub mod instrumentation {
             || s.starts_with("diagnostic")
         {
             TableFamily::Stats
+        } else if s == "proposals" || s.starts_with("proposal_") {
+            TableFamily::Proposals
         } else {
             TableFamily::Other
         }
@@ -1804,6 +1881,10 @@ pub mod instrumentation {
                 table_family("DELETE FROM flow_waits WHERE id = ?"),
                 TableFamily::Flows
             );
+            assert_eq!(
+                table_family("SELECT id FROM proposals WHERE workspace_id = ?"),
+                TableFamily::Proposals
+            );
             assert_eq!(table_family("BEGIN IMMEDIATE"), TableFamily::Tx);
             assert_eq!(table_family("SAVEPOINT steve_sp_42"), TableFamily::Tx);
             assert_eq!(table_family("PRAGMA optimize"), TableFamily::Other);
@@ -2005,7 +2086,7 @@ pub use contract::{tool_admission, tool_journal};
 
 #[cfg(test)]
 mod error_tests {
-    use super::StoreError;
+    use super::{ItemSourceError, StoreError};
     use rusqlite::ErrorCode;
 
     fn raw_sqlite_err(code: ErrorCode) -> rusqlite::Error {
@@ -2063,5 +2144,59 @@ mod error_tests {
         let json_err =
             StoreError::Json(serde_json::from_str::<serde_json::Value>("{").unwrap_err());
         assert!(!json_err.is_transient_storage_failure());
+    }
+
+    #[test]
+    fn from_sqlite_downcasts_item_source_error() {
+        let unknown = StoreError::from(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(ItemSourceError::UnknownKind {
+                code: "mystery".into(),
+            }),
+        ));
+        assert!(matches!(
+            unknown,
+            StoreError::InvalidItemSource(ItemSourceError::UnknownKind { ref code })
+                if code == "mystery"
+        ));
+
+        let bad_json = crate::contract::sqlite::err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(ItemSourceError::InvalidJson {
+                message: "eof".into(),
+            }),
+        ));
+        assert!(matches!(
+            bad_json,
+            StoreError::InvalidItemSource(ItemSourceError::InvalidJson { .. })
+        ));
+
+        let other = StoreError::from(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::other("other")),
+        ));
+        assert!(matches!(
+            other,
+            StoreError::Sqlite(rusqlite::Error::FromSqlConversionFailure(..))
+        ));
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        match error {
+            rusqlite::Error::FromSqlConversionFailure(col, ty, inner) => {
+                match inner.downcast::<ItemSourceError>() {
+                    Ok(source_err) => Self::InvalidItemSource(*source_err),
+                    Err(inner) => {
+                        Self::Sqlite(rusqlite::Error::FromSqlConversionFailure(col, ty, inner))
+                    }
+                }
+            }
+            other => Self::Sqlite(other),
+        }
     }
 }

@@ -189,6 +189,11 @@ fn the_new_types_survive_the_wire() {
             remote: "origin".into(),
         },
         GitRead::DefaultBranch,
+        GitRead::BranchUnpushed {
+            branch: "steve/st-1".into(),
+            max_commits: 5,
+            default_branch: Some("pre-online".into()),
+        },
     ];
     roundtrip(&GitQuery {
         workspace: w.clone(),
@@ -292,6 +297,19 @@ fn the_new_types_survive_the_wire() {
         GitAnswer::TrackedIgnored {
             ignored: true,
             tracked: false,
+        },
+        GitAnswer::BranchUnpushed {
+            branch_exists: true,
+            head_sha: Some("abc".into()),
+            has_remotes: true,
+            unpushed_commits: 1,
+            landed_on_default: false,
+            default_branch: Some("origin/main".into()),
+            commits: vec![],
+            files_changed: 2,
+            insertions: 10,
+            deletions: 3,
+            changed_files: vec!["src/lib.rs".into()],
         },
     ];
     for a in &answers {
@@ -430,6 +448,7 @@ async fn a_readonly_root_refuses_prepare_exec_and_git_apply() {
             branch: "steve/b".into(),
             base: None,
             at: None,
+            review: false,
         },
     };
     assert_eq!(

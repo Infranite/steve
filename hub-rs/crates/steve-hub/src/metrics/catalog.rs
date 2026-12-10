@@ -110,6 +110,42 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Session ACP permission requests received by Steve, by resolver and ingress outcome.",
     ),
+    MetricSpec::counter(
+        "steve_attention_candidates_total",
+        Count,
+        "Attention candidates processed through the shared intake gate. Labels: connection, type, kind (owner_todo, item_candidate, fyi), outcome (created, deduped, capped, recorded).",
+    ),
+    MetricSpec::gauge(
+        "steve_attention_rows",
+        Count,
+        "Visible and total attention rows placed on the first screen by web client. Labels: slot.",
+    ),
+    MetricSpec::histogram(
+        "steve_attention_since_seconds",
+        Seconds,
+        Buckets::Default,
+        "Latency of GET /api/me/attention/since.",
+    ),
+    MetricSpec::counter(
+        "steve_attention_upstream_sync_total",
+        Count,
+        "Upstream completion/cancellation sync updates applied to inferred owner to-dos. Labels: state (done, cancelled, detached).",
+    ),
+    MetricSpec::counter(
+        "steve_auto_accept_blocked_total",
+        Count,
+        "Automatic acceptances blocked or converted to manual review by deterministic branch/PR verification. Labels: reason (unpushed_without_pr, unpushed_ahead_of_pr, verification_unavailable).",
+    ),
+    MetricSpec::counter(
+        "steve_auto_output_acted_total",
+        Count,
+        "Automated producer outputs acted on by the owner. Labels: producer (digest, schedule, flow, module).",
+    ),
+    MetricSpec::counter(
+        "steve_auto_output_total",
+        Count,
+        "Typed automated outputs persisted into auto_outputs. Labels: producer, audience, ask, severity.",
+    ),
     MetricSpec::gauge(
         "steve_backup_destination_available_bytes",
         Bytes,
@@ -249,6 +285,26 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Calendar connection sync runs finished. Labels: source, result (ok, err).",
     ),
     MetricSpec::counter(
+        "steve_calendar_sync_wake_reset_total",
+        Count,
+        "Calendar sync per-connection backoff fences reset due to recovery, reauth, or cal.read enablement. Labels: reason (recovery, reauth, cap_enabled).",
+    ),
+    MetricSpec::counter(
+        "steve_change_request_actions_total",
+        Count,
+        "Automated change-request flow action outcomes. Labels: action (admit, start_review, collect_verdict, merge, rework, escalate, decision), outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_change_request_head_claims_total",
+        Count,
+        "Atomic head commit claims for change-request review. Labels: outcome (claimed, in_flight, already_reviewed).",
+    ),
+    MetricSpec::counter(
+        "steve_change_request_merge_gates_total",
+        Count,
+        "Deterministic pre-merge gate evaluations before merging a change request. Labels: gate (head_match, head_ci, target_branch_ci, pre_merge_checks, merge_commit), outcome (passed, blocked, failed).",
+    ),
+    MetricSpec::counter(
         "steve_channel_audience_evaluation_total",
         Count,
         "Deterministic channel space audience evaluations. Labels: scope (private, workspace, space_only), reason (owner_only, workspace_complete, has_external, foreign_bot_present, bot_count_unknown, membership_unverified, member_count_unknown, members_incomplete, no_recorded_members, non_workspace_member).",
@@ -276,10 +332,49 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Number of inbound messages grouped into one reply burst.",
     ),
     MetricSpec::histogram(
+        "steve_channel_cleanup_preview_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of channel disconnect cleanup preview planning. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_cleanup_preview_total",
+        Count,
+        "Channel disconnect cleanup preview requests. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_cleanup_run_seconds",
+        Seconds,
+        Buckets::Long,
+        "Duration of confirmed channel disconnect cleanup runs including backup. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_cleanup_run_total",
+        Count,
+        "Confirmed channel disconnect cleanup runs. Labels: level (text, all), outcome (ok, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_command_tool_calls_total",
+        Count,
+        "Read-only MCP tool invocations served to owner /a command research runs. Labels: tool, boundary (private, internal, external, unknown).",
+    ),
+    MetricSpec::histogram(
         "steve_channel_context_assembly_seconds",
         Seconds,
         Buckets::Default,
         "Time spent assembling deterministic conversation context for a channel reply.",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_conversations_list_rows",
+        Count,
+        Buckets::Count,
+        "Conversation rows returned per GET /api/conversations page. Labels: state (all, open, closed, replied).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_conversations_list_seconds",
+        Seconds,
+        Buckets::Default,
+        "End-to-end duration of GET /api/conversations page reads. Labels: state (all, open, closed, replied), has_search (true, false).",
     ),
     MetricSpec::counter(
         "steve_channel_cross_context_hits_total",
@@ -308,14 +403,45 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "External channel feed messages retained as dead letters instead of closing the session. Labels: reason.",
     ),
     MetricSpec::counter(
+        "steve_channel_fail_dismiss_total",
+        Count,
+        "Channel fail-card dismissals routed by lifecycle state. Labels: path (discard, stale_dismiss).",
+    ),
+    MetricSpec::counter(
         "steve_channel_group_gate_total",
         Count,
         "Group chat addressee gate decisions before invoking the composer. Labels: result (addressed_to_others, pass).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_history_sync_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of single-space channel.v2 history backfill loops. Labels: source (on_demand, manual_backfill, cursor_reset, stream_gap).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_history_sync_errors_total",
+        Count,
+        "Per-message inbound ingest failures encountered during channel.v2 history backfill. Labels: source.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_history_sync_messages_total",
+        Count,
+        "Messages processed during channel.v2 history backfill. Labels: source, kind (recovered, duplicate, canonical_alias, dropped_unexpected_space).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_history_sync_total",
+        Count,
+        "Channel.v2 history sync attempts and early exits. Labels: source, outcome.",
     ),
     MetricSpec::counter(
         "steve_channel_ignore_rule_suggestion_total",
         Count,
         "Record-only rule suggestions opened after repeated ignores of similar messages. Labels: category (dm, bot, mention, group).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_im_history_calls_total",
+        Count,
+        "Backward-paged steve_im_history MCP calls inside research runs. Labels: source (stored, remote_backfill), outcome (ok, refused, error).",
     ),
     MetricSpec::counter(
         "steve_channel_incoming_reactions_total",
@@ -359,6 +485,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Bot live turns opened over channel.v2. Labels: degraded (true, false).",
     ),
+    MetricSpec::counter(
+        "steve_channel_manual_backfill_runs_total",
+        Count,
+        "Owner-initiated manual channel connection backfill API runs completed.",
+    ),
     MetricSpec::histogram(
         "steve_channel_media_prepare_seconds",
         Seconds,
@@ -396,6 +527,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Conversation record jumps anchored to a target message. Labels: outcome (hit, miss, purged).",
     ),
+    MetricSpec::histogram(
+        "steve_channel_record_older_remote_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of backward remote list_history paging requests for older conversation records.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_record_older_remote_total",
+        Count,
+        "Backward remote conversation record paging outcomes. Labels: outcome (fetched, coalesced, exhausted, unsupported, unavailable, error, timeout).",
+    ),
     MetricSpec::counter(
         "steve_channel_reply_splits_total",
         Count,
@@ -410,18 +552,23 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_supersession_seconds",
         Seconds,
         Buckets::Default,
-        "Duration of channel presence supersession checks and updates. Labels: caller (owner_message, reaction, later_turn, setting), outcome (skipped_history, empty, applied, error).",
+        "Duration of channel presence supersession checks and updates. Labels: caller (owner_message, peer_follow_up, reaction, later_turn, setting), outcome (skipped_history, empty, applied, error).",
     ),
     MetricSpec::counter(
         "steve_channel_supersession_total",
         Count,
-        "Channel presence supersession passes by caller and outcome. Labels: caller (owner_message, reaction, later_turn, setting), outcome (skipped_history, empty, applied, error).",
+        "Channel presence supersession passes by caller and outcome. Labels: caller (owner_message, peer_follow_up, reaction, later_turn, setting), outcome (skipped_history, empty, applied, error).",
     ),
     MetricSpec::histogram(
         "steve_channel_supersession_write_lock_seconds",
         Seconds,
         Buckets::Default,
-        "Time spent holding the SQLite write lock while applying channel presence supersession. Labels: caller (owner_message, reaction, later_turn, setting).",
+        "Time spent holding the SQLite write lock while applying channel presence supersession. Labels: caller (owner_message, peer_follow_up, reaction, later_turn, setting).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_task_bind_total",
+        Count,
+        "Channel task binding attempts and suppressions for created items. Labels: outcome (bound, skipped), mode (live_turn, thread_append), reason (bot_requester, non_human_requester, no_ack, propose).",
     ),
     MetricSpec::counter(
         "steve_channel_thread_append_chunks_total",
@@ -429,9 +576,20 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Total deterministic plain/code-fence chunks sent by delegated-user thread appends.",
     ),
     MetricSpec::counter(
+        "steve_channel_thread_append_disclosure_total",
+        Count,
+        "Cumulative outbound disclosure check outcomes for persistent conversation scopes. Labels: stage, verdict.",
+    ),
+    MetricSpec::counter(
         "steve_channel_thread_append_total",
         Count,
         "Delegated-user same-thread key-node appends (started/milestone/blocked/terminal). Labels: stage, outcome.",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_v2_cursor_reset_lookback_seconds",
+        Seconds,
+        Buckets::Long,
+        "Dynamic lookback window computed from persisted cursor baseline during channel.v2 cursor_reset recovery.",
     ),
     MetricSpec::counter(
         "steve_channel_v2_decision_sync_total",
@@ -451,7 +609,24 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_channel_v2_inbound_events_total",
         Count,
-        "channel.v2 inbound envelopes dispatched by the Hub runtime. Labels: kind, outcome.",
+        "channel.v2 inbound envelopes dispatched by the Hub runtime. Labels: kind, outcome, mode (live, backfill).",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_v2_inbound_handle_seconds",
+        Seconds,
+        Buckets::Default,
+        "Wall-clock duration spent handling one channel.v2 inbound envelope in the Hub. Labels: kind.",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_v2_inbound_lag_seconds",
+        Seconds,
+        Buckets::Long,
+        "Per-hop live channel.v2 inbound lag clamped at zero for negative clock skew (backfill and zero timestamps excluded). Labels: hop (source, delivery).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_v2_member_sync_failures_total",
+        Count,
+        "Failed or incomplete channel.v2 space membership sync attempts. Labels: source (member_sync, message_created, space_joined, space_updated), reason (space_id_mismatch, get_space_timeout, get_space_unsupported, get_space_error, list_members_error, list_members_timeout, truncated, describe_unavailable, incomplete, error).",
     ),
     MetricSpec::counter(
         "steve_channel_v2_member_sync_total",
@@ -479,6 +654,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "channel.v2 driver session reconnects and cursor resets. Labels: reason.",
     ),
     MetricSpec::counter(
+        "steve_channel_v2_space_metadata_fetch_total",
+        Count,
+        "Bounded channel.v2 get_space metadata fetch attempts and CAS writeback outcomes. Labels: source (message_created, system_notice, member_sync, space_joined, space_updated, on_demand), result (ok, unavailable, unsupported, mismatch, timeout, error, stale, cooldown, coalesced, circuit_open).",
+    ),
+    MetricSpec::counter(
         "steve_channel_v2_turn_router_events_total",
         Count,
         "Space-scoped WorkLiveEvents routed to active channel.v2 Bot live turns. Labels: kind, outcome.",
@@ -487,6 +667,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_v2_write_gate_total",
         Count,
         "Unified fail-closed channel.v2 outbound write gate evaluations. Labels: path, result.",
+    ),
+    MetricSpec::counter(
+        "steve_closed_unsubmitted_scan_items_total",
+        Count,
+        "Closed items flagged by unsubmitted inventory scans. Labels: kind (unpushed_branch, dirty_worktree, both).",
+    ),
+    MetricSpec::histogram(
+        "steve_closed_unsubmitted_scan_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of closed-item unpushed/dirty workspace inventory scans.",
     ),
     MetricSpec::counter(
         "steve_connection_upstream_revoke_total",
@@ -510,6 +701,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Connections integration overview queries handled. Labels: result (ok, error).",
     ),
     MetricSpec::counter(
+        "steve_connections_stale_live_health_skipped_total",
+        Count,
+        "Stale background live-connection health reports skipped because the connection left ok/error. Labels: status (reauth, other).",
+    ),
+    MetricSpec::counter(
         "steve_connections_transport_keys_cleared_total",
         Count,
         "Stale provider-declared transport config keys removed during connection reconnect. Labels: adapter.",
@@ -520,14 +716,39 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Items taken over by the coordinator (Steve) when no executor Bot was eligible. Label: source (card, setting).",
     ),
     MetricSpec::counter(
+        "steve_decision_card_authoring_total",
+        Count,
+        "Final authoring outcomes for structured owner decision cards (valid, rewritten, or template_fallback). Labels: producer, outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_decision_card_rewrites_total",
+        Count,
+        "Model rewrite attempts triggered by structured owner decision card validation failures. Labels: producer, attempt.",
+    ),
+    MetricSpec::counter(
+        "steve_decision_card_validation_failures_total",
+        Count,
+        "Structured owner decision card validation failures before rewrite or template fallback. Labels: producer, reason.",
+    ),
+    MetricSpec::counter(
         "steve_decision_duplicate_prompts_total",
         Count,
         "Repeated permission requests suppressed by their existing attempt and request identity.",
+    ),
+    MetricSpec::counter(
+        "steve_decision_fact_expired_total",
+        Count,
+        "Decisions expired or scheduled for immediate expiry because their underlying domain fact became false. Labels: subject_type, reason.",
     ),
     MetricSpec::gauge(
         "steve_decision_open",
         Count,
         "Open decisions in the Hub projection. Label: tier (decide, draft, or folded).",
+    ),
+    MetricSpec::counter(
+        "steve_decision_propose_settled_total",
+        Count,
+        "Propose item decisions settled by dismissal or expiry. Labels: change (dismiss, expire), outcome (cancelled, card_only).",
     ),
     MetricSpec::histogram(
         "steve_decision_transition_seconds",
@@ -571,6 +792,47 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_delivery_offer_total",
         Count,
         "Delivery flow-back follow-up OFFER extraction outcomes. Label: outcome (generated, empty, duplicate, stale, already, failed).",
+    ),
+    MetricSpec::histogram(
+        "steve_digest_batch_packets_per_run",
+        Count,
+        Buckets::Count,
+        "Packets claimed per scheduled digest batch run.",
+    ),
+    MetricSpec::counter(
+        "steve_digest_batch_packets_total",
+        Count,
+        "Packets claimed or finalized inside digest batch runs. Label: kind (leased, done, failed).",
+    ),
+    MetricSpec::counter(
+        "steve_digest_batches_total",
+        Count,
+        "Digest batch lifecycle transitions. Label: outcome (started, completed, failed, cancelled, other).",
+    ),
+    MetricSpec::counter(
+        "steve_digest_bind_rejected_total",
+        Count,
+        "Digest Bot binding rejections. Label: reason (outside_team).",
+    ),
+    MetricSpec::counter(
+        "steve_digest_memory_subject_rejected_total",
+        Count,
+        "Digest memory entries rejected during explicit subject validation. Label: reason (existing_memory, empty_id, not_in_candidates, invalid_target).",
+    ),
+    MetricSpec::counter(
+        "steve_digest_memory_subject_total",
+        Count,
+        "Digest memory entries accepted into ingestion by resolved subject attribution (covers both explicit about targets and inferred span attribution). Labels: subject_type (me, party, project), via (participant, space_team, connection_org, item_project, matter_project, matter_item_project, inferred).",
+    ),
+    MetricSpec::counter(
+        "steve_digest_parent_summary_updates_total",
+        Count,
+        "Recomputations of daily digest parent summary progress. Label: trigger (batch_started, batch_lease, batch_closed, packet_finish, packet_failed, chunk).",
+    ),
+    MetricSpec::counter(
+        "steve_disk_backfill_freed_bytes_total",
+        Bytes,
+        "Bytes of closed-item build artifacts freed by the one-time closed-artifacts backfill maintenance pass.",
     ),
     MetricSpec::counter(
         "steve_dispatch_invalid_choice_total",
@@ -637,6 +899,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Feishu inbound events handled. Labels: kind.",
     ),
+    MetricSpec::counter(
+        "steve_feishu_quiet_setting_invalid_total",
+        Count,
+        "Unrecognized workspace quiet-hours setting values that fell back to the default window.",
+    ),
     MetricSpec::histogram(
         "steve_feishu_send_duration_seconds",
         Seconds,
@@ -679,11 +946,6 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Gateway calls that timed out. Labels: phase (queue, first_byte, execution, unknown).",
     ),
     MetricSpec::counter(
-        "steve_github_analysis_blocked_total",
-        Count,
-        "GitHub PR review / issue triage analyses blocked by an unavailable or outdated harness. Labels: reason (cli_too_old, component_too_old, auth_required, adapter_missing, not_installed, installing, initialize_failed, session_probe_failed, setup_unavailable).",
-    ),
-    MetricSpec::counter(
         "steve_github_app_manifest_total",
         Count,
         "GitHub App manifest flow transitions. Labels: stage (start, callback, installed), outcome (ok, error).",
@@ -694,14 +956,54 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "GitHub CI check settlement decisions across PRs and default branches. Labels: scope (pr, branch), outcome (failed, passed, superseded, non_failing).",
     ),
     MetricSpec::counter(
+        "steve_github_ci_auto_rerun_state_parse_errors_total",
+        Count,
+        "Decode failures encountered when reading persisted owner_pr_auto_reruns JSON state from gh_repos.poll_state.",
+    ),
+    MetricSpec::counter(
+        "steve_github_ci_auto_rerun_total",
+        Count,
+        "Automatic infrastructure CI re-run outcomes on workspace-user pull requests. Terminal outcomes (done, reconciled, partial, failed, skipped_stale) increment once when claimed; unknown increments per transient attempt (including give-up); budget_exhausted increments when triage opens a manual card past budget.",
+    ),
+    MetricSpec::counter(
+        "steve_github_ci_dedupe_total",
+        Count,
+        "GitHub CI proposal dedupe outcomes. Labels: subject, outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_github_ci_owner_notice_total",
+        Count,
+        "GitHub owned-PR CI-failure chat notice suppression outcomes. Labels: outcome (suppressed_owned, suppressed_assigned, suppressed_draft).",
+    ),
+    MetricSpec::counter(
+        "steve_github_cr_host_ops_total",
+        Count,
+        "GitHub hosting adapter operations behind ChangeRequestHost. Labels: op, outcome.",
+    ),
+    MetricSpec::counter(
         "steve_github_delivery_outcome_total",
         Count,
         "Processed GitHub delivery outcomes across webhooks and polling. Labels: source (app, conn, poll), status (ok, ignored, failed).",
     ),
     MetricSpec::counter(
+        "steve_github_notices_total",
+        Count,
+        "Typed GitHub thread notice lifecycle events. Labels: code (github.ci.consecutive_infra_alert, github.ci.rerun_done, github.pr.comment_not_delivered), action (emitted, closed, write_failed), reason (none, recovered, reset, repo_disabled, repo_unlinked, storage_error).",
+    ),
+    MetricSpec::counter(
         "steve_github_pr_link_total",
         Count,
-        "GitHub PR item.link flow outcomes. Labels: outcome (linked, not_found, ignored_pr_merged, ignored_pr_closed, ignored_pr_missing, ignored_head_superseded, ignored_item_closed, proposed_item_closed, deduped_closed_proposal, deduped_closed_proposal_handled, failed).",
+        "GitHub PR item.link flow outcomes. Labels: outcome (linked, not_found, ignored_pr_merged, ignored_pr_closed, ignored_pr_missing, ignored_head_superseded, ignored_item_closed, ignored_recorded, proposed_item_closed, deduped_closed_proposal, deduped_closed_proposal_handled, failed).",
+    ),
+    MetricSpec::counter(
+        "steve_github_pr_open_errors_total",
+        Count,
+        "GitHub PR open and approval-request errors. Labels: error_kind (invalid_base, unknown_base, remote_check_failed, snapshot_invalid, push_failed, api_error).",
+    ),
+    MetricSpec::counter(
+        "steve_github_pr_open_total",
+        Count,
+        "GitHub pull requests opened through steve_github_open_pr / accept. Labels: base_source (explicit, project, repo_default).",
     ),
     MetricSpec::counter(
         "steve_github_repo_resolve_total",
@@ -712,6 +1014,37 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_github_webhook_total",
         Count,
         "Incoming GitHub webhook requests at the HTTP boundary. Labels: kind (app, connection), outcome (accepted, duplicate, unauthorized, bad_request, payload_too_large, rate_limited, unavailable, error).",
+    ),
+    MetricSpec::counter(
+        "steve_github_workflow_yaml_fetch_total",
+        Count,
+        "GitHub Actions workflow YAML fetches via the Contents API used for structured DAG and timeout triage. Labels: outcome (ok, not_found, invalid_path, too_large, decode_error, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_goal_plan_turn_seconds",
+        Seconds,
+        Buckets::Default,
+        "Wall-clock duration of one silent GoalTick planning turn.",
+    ),
+    MetricSpec::counter(
+        "steve_goal_step_stale_total",
+        Count,
+        "Goal steps transitioned to stuck by the deterministic stale alarm or check.",
+    ),
+    MetricSpec::counter(
+        "steve_goal_step_state_total",
+        Count,
+        "Derived step states observed when goal watches recompute steps. Labels: state (not_started, running, waiting, needs_owner, stuck, waiting_until, waiting_on, done, cancelled).",
+    ),
+    MetricSpec::counter(
+        "steve_goal_tick_coalesced_total",
+        Count,
+        "Goal wake-ups coalesced into an existing pending planning tick within GOAL_TICK_COALESCE_MS.",
+    ),
+    MetricSpec::counter(
+        "steve_goal_tick_total",
+        Count,
+        "Silent GoalTick planning turns dispatched after coalescing. Labels: trigger (step_done, step_cancelled, step_stuck, time_due, party_replied, goal_ready, other).",
     ),
     MetricSpec::counter(
         "steve_handoff_outcomes_total",
@@ -793,6 +1126,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Store connections one request took. Labels: route.",
     ),
     MetricSpec::counter(
+        "steve_hub_admin_node_actions_total",
+        Count,
+        "Hub-admin Node lifecycle actions via /api/admin/nodes/{id}/{action}. Labels: action (pause, resume, revoke, unknown), outcome (ok, forbidden, conflict, not_found, error).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_admin_node_list_total",
+        Count,
+        "Hub-admin inventory reads via GET /api/admin/nodes. Label: outcome (ok, off, forbidden, error).",
+    ),
+    MetricSpec::counter(
         "steve_hub_check_config_harness_verify_total",
         Count,
         "Core harness verification outcomes during `steve-hub --check-config` upgrade preflight. Labels: status (ready, adapter_missing, initialize_failed, version_too_old, auth_required, session_failed, probe_failed, missing_result).",
@@ -808,9 +1151,45 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Owner-initiated harness adapter installations routed to Nodes. Label: outcome (accepted, rejected).",
     ),
     MetricSpec::counter(
+        "steve_hub_harness_state_changes_total",
+        Count,
+        "Owner updates to per-Node harness takeover overrides. Label: state (enabled, disabled, auto).",
+    ),
+    MetricSpec::counter(
         "steve_hub_harness_upgrades_total",
         Count,
         "Harness upgrades finished on Nodes. Labels: trigger (manual, auto), outcome (succeeded, failed).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_cancel_requested_total",
+        Count,
+        "Turn cancellations recorded by the Hub NodeRuntime and item close. Label: mode (after_prompt, immediate).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_cancel_upgrade_dispatched_total",
+        Count,
+        "Follow-up immediate cancel commands queued after an in-flight after_prompt cancel settled.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_dispatch_bindings_total",
+        Count,
+        "Per-Node Bot dispatch binding toggles. Label: outcome (bound, unbound).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_maintenance_log_reads_total",
+        Count,
+        "Owner reads of the merged Node maintenance log. Label: outcome (ok, forbidden, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_hub_node_ops_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of direct Node-channel coordinator and HTTP operations. Label: op.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_ops_total",
+        Count,
+        "Direct Node-channel coordinator and HTTP operations by op and outcome. Labels: op, outcome.",
     ),
     MetricSpec::counter(
         "steve_hub_node_policy_requests_total",
@@ -823,15 +1202,144 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Hub policy cache and host-info refreshes triggered after a Node policy change. Label: learned (true, false).",
     ),
     MetricSpec::counter(
+        "steve_hub_node_upgrade_abandon_reconcile_total",
+        Count,
+        "Bounded sweep reconciliations sending abandon to Nodes whose latest settled Hub upgrade may still be staged. Label: outcome (already_clear, abandoned, store_error, status_error, status_timeout, abandon_error, abandon_timeout).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_abandon_rpc_total",
+        Count,
+        "Best-effort abandon switch RPCs sent to Nodes across upgrade termination paths. Labels: site (cancel, drain_timeout, switch_refused, settle, phase_write), outcome (ok, error, timeout).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_auto_retries_total",
+        Count,
+        "Automatic Node upgrade retries evaluated after staging transfer failures. Label: outcome (started, start_failed, exhausted).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_bundle_cleanup_errors_total",
+        Count,
+        "Filesystem errors encountered while removing unreferenced Node upgrade bundles.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_bundle_cleanup_reclaimed_bytes_total",
+        Bytes,
+        "Bytes reclaimed by removing unreferenced Node upgrade bundles.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_bundle_cleanup_removed_total",
+        Count,
+        "Unreferenced Node upgrade bundles removed by cleanup trigger. Label: trigger (startup, upgrade_finished, upgrade_cancelled, sweep).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_bundle_cleanup_runs_total",
+        Count,
+        "Executions of unreferenced Node upgrade bundle cleanup. Label: trigger (startup, upgrade_finished, upgrade_cancelled, sweep).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_cancel_total",
+        Count,
+        "Owner requests handled by POST /api/nodes/{id}/upgrade/cancel. Label: outcome (ok, forbidden, not_upgrading, switching, not_cancellable, off, error).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_http_phase_check_errors_total",
+        Count,
+        "Failed periodic database phase rechecks during active Node upgrade HTTP archive streams (kept open until the next check).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_http_rate_limited_total",
+        Count,
+        "Node upgrade HTTP requests rejected by pre-verification inactive-operation filtering (409) or post-verification per-Node rate limiting (429). Labels: endpoint (archive, progress), stage (inactive_operation, verified_node).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_http_requests_total",
+        Count,
+        "Requests handled by GET /node/upgrades/{operation}. Labels: status (200, 206, 403, 409, 416, 429), reason.",
+    ),
+    MetricSpec::histogram(
+        "steve_hub_node_upgrade_http_stream_duration_seconds",
+        Seconds,
+        Buckets::Long,
+        "Wall-clock duration of Node upgrade HTTP archive response streams. Label: outcome (ok, cancelled, io_error, truncated).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_progress_reports_total",
+        Count,
+        "Requests handled by POST /node/upgrades/{operation}/progress. Labels: status (204, 400, 403, 409, 429), reason.",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_stage_failures_total",
+        Count,
+        "Node upgrade staging failures triggered by the inactivity stall watchdog. Labels: reason (stall, unpack_timeout), path (http, link, none).",
+    ),
+    MetricSpec::histogram(
+        "steve_hub_node_upgrade_throttle_wait_seconds",
+        Seconds,
+        Buckets::Default,
+        "Per-chunk pacing delay applied when a Node has a Hub upgrade download rate limit configured. Label: path (http, link).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_throttled_bytes_total",
+        Bytes,
+        "Archive bytes paced under a per-Node Hub upgrade download rate limit. Label: path (http, link).",
+    ),
+    MetricSpec::counter(
+        "steve_hub_node_upgrade_transfer_bytes_total",
+        Bytes,
+        "Node upgrade archive bytes served by the Hub during staging. Label: path (http, link, unknown).",
+    ),
+    MetricSpec::counter(
         "steve_item_automatic_delivery_total",
         Count,
         "Automatic delivery checks. Label: result (verified or unverified).",
+    ),
+    MetricSpec::counter(
+        "steve_item_create_total",
+        Count,
+        "Created work items by typed origin. Label: origin.",
+    ),
+    MetricSpec::counter(
+        "steve_item_intake_total",
+        Count,
+        "Inferred item intake gate outcomes. Labels: path, outcome.",
     ),
     MetricSpec::histogram(
         "steve_item_owner_finish_seconds",
         Seconds,
         Buckets::Default,
         "Time to commit an owner's explicit item finish.",
+    ),
+    MetricSpec::histogram(
+        "steve_item_proposal_age_seconds",
+        Seconds,
+        Buckets::Default,
+        "Age of item_proposal cards when settled.",
+    ),
+    MetricSpec::counter(
+        "steve_item_proposal_settled_total",
+        Count,
+        "Settled item_proposal cards by intake path and choice. Labels: path, choice.",
+    ),
+    MetricSpec::gauge(
+        "steve_item_proposals_open",
+        Count,
+        "Currently open item_proposal decisions in the workspace.",
+    ),
+    MetricSpec::counter(
+        "steve_item_relation_total",
+        Count,
+        "Typed item relationship mutations. Labels: action (add, remove, retype), kind (blocks, relates, from), source (structured, model, manual).",
+    ),
+    MetricSpec::counter(
+        "steve_item_session_subtasks_queries_total",
+        Count,
+        "Item-page session-layer subtask batch lookups by outcome (ok, empty).",
+    ),
+    MetricSpec::histogram(
+        "steve_item_session_subtasks_read_seconds",
+        Seconds,
+        Buckets::Default,
+        "Latency of batch reading persisted session-layer subtasks for an item view. Labels: outcome (ok, empty).",
     ),
     MetricSpec::counter(
         "steve_item_stale_delivery_total",
@@ -949,10 +1457,45 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Mailbox sync runs finished. Labels: adapter, result (ok, auth, transient, error).",
     ),
+    MetricSpec::counter(
+        "steve_member_settings_updates_total",
+        Count,
+        "Per-member workspace setting updates. Labels: setting (away_hours, notify_seen), source (api, draft, undo).",
+    ),
+    MetricSpec::counter(
+        "steve_memory_non_primary_member_parties_total",
+        Count,
+        "Verified non-primary member or secondary co-owner parties retained in per-party memory files.",
+    ),
     MetricSpec::gauge(
         "steve_memory_observations_pending",
         Count,
         "Pending memory observations awaiting corroboration across workspaces.",
+    ),
+    MetricSpec::counter(
+        "steve_memory_party_move_rollbacks_total",
+        Count,
+        "Filesystem rollbacks triggered when a transactional party-memory move failed to commit.",
+    ),
+    MetricSpec::counter(
+        "steve_memory_party_moves_total",
+        Count,
+        "Party memory entries handled across contact merges or self-reattribution. Labels: mode (read_only, propose, direct_write), result (skipped, proposed, moved).",
+    ),
+    MetricSpec::counter(
+        "steve_memory_party_splits_total",
+        Count,
+        "Contact split operations that restored previously moved party memory records.",
+    ),
+    MetricSpec::counter(
+        "steve_memory_party_sweep_entries_total",
+        Count,
+        "Party memory entries reconciled during background workspace party-memory sweeps.",
+    ),
+    MetricSpec::counter(
+        "steve_memory_party_sweep_runs_total",
+        Count,
+        "Workspace party-memory consistency reconciliation sweeps started.",
     ),
     MetricSpec::counter(
         "steve_memory_reconcile_total",
@@ -978,6 +1521,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_memory_synthesis_tokens_total",
         Count,
         "Model tokens consumed by event-driven memory overview synthesis. Labels: kind, direction (input, output).",
+    ),
+    MetricSpec::counter(
+        "steve_memory_unverified_me_parties_total",
+        Count,
+        "Active parties with user_id set but no structural me proof flagged during workspace reconciliation.",
     ),
     MetricSpec::counter(
         "steve_memory_uses_total",
@@ -1028,7 +1576,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_no_executor_decisions_settled_total",
         Count,
-        "Workspace-scoped no-executor decision cards settled. Label: choice (assign_bot, confirm_proposal, retry_dispatch, later, dismiss, supersede).",
+        "Workspace-scoped no-executor decision cards settled. Label: choice (assign_bot, join_bot, confirm_proposal, retry_dispatch, later, dismiss, supersede).",
     ),
     MetricSpec::gauge(
         "steve_node_adapter_cpu_seconds",
@@ -1075,6 +1623,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_node_cpu_load_ratio",
         "One-minute machine load per logical CPU. Label: node.",
     ),
+    MetricSpec::counter(
+        "steve_node_disk_cache_requests_total",
+        Count,
+        "Incremental Node disk size cache lookups. Label: result (hit, miss).",
+    ),
+    MetricSpec::histogram(
+        "steve_node_disk_inspect_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of a Node workspace disk inspection pass. Label: mode (full, branch, presence).",
+    ),
+    MetricSpec::counter(
+        "steve_node_disk_reclaim_bytes_total",
+        Bytes,
+        "Bytes of rebuildable build artifacts and trash reclaimed by the Node.",
+    ),
     MetricSpec::gauge(
         "steve_node_disk_written_bytes",
         Bytes,
@@ -1099,6 +1663,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_node_git_wire_truncations_total",
         Count,
         "Git facts responses trimmed by a Node to fit within MAX_FRAME before wire serialization.",
+    ),
+    MetricSpec::histogram(
+        "steve_node_host_git_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of one host-side Git operation. Label: op.",
+    ),
+    MetricSpec::counter(
+        "steve_node_host_git_total",
+        Count,
+        "Host-side Git operations (local audited probes/writes and remote fetch, ls-remote, and clone). Labels: op, outcome (ok, nonzero, rejected, refused, error), confine (confined, unavailable, none).",
     ),
     MetricSpec::counter(
         "steve_node_ingest_commits_total",
@@ -1146,6 +1721,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_node_link_disconnects_total",
         Count,
         "Links lost or replaced. Labels: node.",
+    ),
+    MetricSpec::counter(
+        "steve_node_link_failure_reports_total",
+        Count,
+        "Node handshake failure reports processed by outcome. Labels: node, outcome (recorded, live_link, stale_attempt).",
     ),
     MetricSpec::gauge(
         "steve_node_link_mode",
@@ -1262,6 +1842,28 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "The Node process's threads. Labels: node.",
     ),
+    MetricSpec::histogram(
+        "steve_node_project_op_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of one Node-side project directory or setup operation. Label: op.",
+    ),
+    MetricSpec::counter(
+        "steve_node_project_op_total",
+        Count,
+        "Node-side project directory and setup operations (browse, describe, register/unregister root, setup). Labels: op, outcome (ok, forbidden, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_node_repo_access_check_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of one Node-side repository/directory access verification check. Label: mode.",
+    ),
+    MetricSpec::counter(
+        "steve_node_repo_access_check_total",
+        Count,
+        "Node-side repository/directory access verification checks. Labels: mode (directory, remote_git), outcome (verified, denied, error), reason.",
+    ),
     MetricSpec::counter(
         "steve_node_research_probe_errors_total",
         Count,
@@ -1286,6 +1888,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_node_selection_total",
         Count,
         "Eligible execution Node chosen during placement or binding. Labels: stage (placement, bind), mode (balanced, tagged, pinned), eligible_nodes (single, multi).",
+    ),
+    MetricSpec::counter(
+        "steve_node_session_cancel_sent_total",
+        Count,
+        "ACP session/cancel notifications emitted by a Node session actor. Label: phase (after_prompt, prompting).",
     ),
     MetricSpec::counter(
         "steve_node_snapshot_limit_halvings_total",
@@ -1389,7 +1996,7 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_permission_refused_total",
         Count,
-        "One-shot ACP permission requests refused without interactive approval. Labels: surface, harness, category.",
+        "One-shot ACP permission requests refused without interactive approval and auto-approved session/update tool-call aborts under tools_off. Labels: surface, harness, category.",
     ),
     MetricSpec::gauge(
         "steve_permission_sessions",
@@ -1442,6 +2049,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_plugin_inbound_events_total",
         Count,
         "Inbound events reported by a plugin via metrics.report. Labels: plugin.",
+    ),
+    MetricSpec::counter(
+        "steve_plugin_leftover_removals_total",
+        Count,
+        "Unsupported non-v2 plugin leftover removal executions after input and state validation. Labels: kind (install, instance), result (ok, error).",
+    ),
+    MetricSpec::gauge(
+        "steve_plugin_leftovers",
+        Count,
+        "Unsupported non-v2 plugin installs and instances currently detected on disk.",
     ),
     MetricSpec::counter(
         "steve_plugin_lifecycle_total",
@@ -1550,6 +2167,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Upstream requests reported by a plugin via metrics.report. Labels: plugin.",
     ),
+    MetricSpec::counter(
+        "steve_preauthorized_actions_total",
+        Count,
+        "Routine Bot actions evaluated against workspace pre-authorizations. Labels: class (public_repo_push, plugin_repo_merge, plugin_install), outcome (executed, failed, approval_card, partial_push_pr_failed).",
+    ),
+    MetricSpec::counter(
+        "steve_preauthorized_policy_updates_total",
+        Count,
+        "Owner updates to workspace routine Bot pre-authorization switches.",
+    ),
     MetricSpec::gauge(
         "steve_process_cpu_seconds",
         Seconds,
@@ -1589,10 +2216,58 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Bounded subprocess invocations. Labels: operation, result (ok, nonzero, timeout, pipe_drain_timeout, output_limit, cancelled, error).",
     ),
     MetricSpec::gauge("steve_process_threads", Count, "Threads."),
+    MetricSpec::histogram(
+        "steve_profile_facts_compute_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of deterministic per-member private profile fact computation.",
+    ),
+    MetricSpec::counter(
+        "steve_profile_field_updates_total",
+        Count,
+        "Private profile field updates across sync, compute, synthesis, and owner edits. Labels: class (deterministic, computed, synthesized, derived, owner_written), writer (directory_sync, compute_job, synthesis, owner).",
+    ),
+    MetricSpec::histogram(
+        "steve_profile_header_chars",
+        Count,
+        Buckets::Count,
+        "Character length of the deterministic owner profile header injected into Bot prompts.",
+    ),
+    MetricSpec::counter(
+        "steve_profile_owner_overrides_total",
+        Count,
+        "Owner-explicit overrides written over deterministic or computed private profile fields.",
+    ),
+    MetricSpec::histogram(
+        "steve_project_access_check_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of one Hub-initiated per-Node repository/directory access check. Labels: trigger, mode.",
+    ),
+    MetricSpec::counter(
+        "steve_project_access_check_total",
+        Count,
+        "Hub-initiated per-Node repository/directory access checks. Labels: trigger (bind, manual, periodic, proposal_confirm), mode (directory, remote_git), outcome (verified, denied, error), reason.",
+    ),
+    MetricSpec::counter(
+        "steve_project_binding_alerts_total",
+        Count,
+        "Project <-> Node access alert card lifecycle actions. Label: action (opened, updated, auto_closed, recovered_manual, unbound).",
+    ),
+    MetricSpec::counter(
+        "steve_project_binding_proposals_total",
+        Count,
+        "Project <-> Node binding proposal lifecycle actions. Label: action (proposed, confirmed, confirm_failed, rejected).",
+    ),
     MetricSpec::counter(
         "steve_project_node_binding_total",
         Count,
-        "Project <-> Node binding API mutations. Labels: op (bind, unbind, prune), outcome (ok, error).",
+        "Project <-> Node binding API mutations and remote root cleanups. Labels: op (bind, unbind, prune, verify, unregister), outcome (ok, error, skipped_offline, skipped_unsupported).",
+    ),
+    MetricSpec::counter(
+        "steve_project_register_total",
+        Count,
+        "Project registration and setup requests by target scope and outcome. Labels: scope (local, remote, portable), outcome (ok, error).",
     ),
     MetricSpec::gauge(
         "steve_projection_bytes",
@@ -1649,11 +2324,32 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Buckets::Default,
         "One reconciliation of every workspace's hot views.",
     ),
+    MetricSpec::counter(
+        "steve_projection_skipped_rows_total",
+        Count,
+        "Rows skipped while reading projection views instead of stalling the workspace. Labels: kind, reason.",
+    ),
     MetricSpec::histogram(
         "steve_projection_snapshot_store_calls",
         Count,
         Buckets::Count,
         "Store connections the snapshot handler took after authorization.",
+    ),
+    MetricSpec::counter(
+        "steve_proposals_action_total",
+        Count,
+        "Owner or workflow actions applied to Proposal Pool entries. Labels: action.",
+    ),
+    MetricSpec::histogram(
+        "steve_proposals_api_seconds",
+        Seconds,
+        Buckets::Default,
+        "Latency of Proposal Pool API handlers. Labels: endpoint, outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_proposals_ingest_total",
+        Count,
+        "Proposals ingested into the Proposal Pool by source and outcome. Labels: source_kind, outcome.",
     ),
     MetricSpec::counter(
         "steve_release_config_mutations_total",
@@ -1670,6 +2366,16 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_release_executions_total",
         Count,
         "Project release step executions through the Node execution contract. Labels: outcome (started, exited, failed, timed_out, not_started, unknown).",
+    ),
+    MetricSpec::counter(
+        "steve_research_calendar_calls_total",
+        Count,
+        "Read-only calendar MCP tool calls served to owner /a command research runs. Labels: outcome (ok, error, refused).",
+    ),
+    MetricSpec::counter(
+        "steve_research_registry_calls_total",
+        Count,
+        "Tier B/C read-only registry and cross-source MCP calls inside /a command research runs. Labels: tier (space_only, full_read_only), source (search, steve, connector, calendar, registry, other), outcome (ok, error, refused).",
     ),
     MetricSpec::counter(
         "steve_retention_affected_total",
@@ -1690,12 +2396,43 @@ pub(super) const METRICS: &[MetricSpec] = &[
     MetricSpec::counter(
         "steve_router_failures_total",
         Count,
-        "Thread router calls that failed without producing a valid route. Label: reason (model_call, local_node_updating, unusable_output).",
+        "Thread router calls that failed without producing a valid route. Label: reason (model_call, local_node_updating, needs_tools, unusable_output).",
     ),
     MetricSpec::counter(
         "steve_router_retries_total",
         Count,
-        "Thread router calls retried after unusable output. Label: reason (unusable_output).",
+        "Thread router calls retried after unusable output or tool refusal under tools_off. Label: reason (unusable_output, needs_tools).",
+    ),
+    MetricSpec::counter(
+        "steve_router_tool_refused_total",
+        Count,
+        "Thread router calls aborted because the model attempted tool use with tools_off. Labels: harness, model.",
+    ),
+    MetricSpec::counter(
+        "steve_scope_lifecycle_total",
+        Count,
+        "Persistent conversation scope lifecycle transitions and skips. Labels: surface, scope_kind, action.",
+    ),
+    MetricSpec::counter(
+        "steve_scope_reaction_total",
+        Count,
+        "Deterministic instant acknowledgment and append-only terminal channel reactions. Labels: surface (channel, web), intent (inspect, action, questioning, approve, thanks, greeting, done, failed, cleared), outcome (sent, appended_done, appended_failed, fallback_ack, skipped, silent_guard).",
+    ),
+    MetricSpec::counter(
+        "steve_scope_route_total",
+        Count,
+        "Owner persistent conversation scope routing outcomes. Labels: surface (channel), kind (answer, research, item, supplement, ask, status), origin (auto, explicit, promoted).",
+    ),
+    MetricSpec::histogram(
+        "steve_scope_turn_duration_seconds",
+        Seconds,
+        Buckets::Long,
+        "End-to-end duration from turn creation to terminal outcome for persistent conversation scope turns. Labels: surface, outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_scope_turn_total",
+        Count,
+        "Persistent conversation scope turn outcomes. Labels: surface, outcome.",
     ),
     MetricSpec::counter(
         "steve_security_refusals_total",
@@ -1706,6 +2443,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_session_auto_mode_unavailable_total",
         Count,
         "Session diagnostics reporting that a harness auto-mode classifier returned no safety verdict. Labels: severity (warning, error).",
+    ),
+    MetricSpec::counter(
+        "steve_session_stale_cycle_total",
+        Count,
+        "Session message/wake attempts targeting an earlier cycle's ended session. Labels: path (session_message, queued_send_now, send_to_session), action (rerouted, refused).",
     ),
     MetricSpec::counter(
         "steve_session_steve_tools_missing_total",
@@ -1742,6 +2484,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_sse_lagged_total",
         Count,
         "Times a stream fell behind the bus and replayed or reset.",
+    ),
+    MetricSpec::counter(
+        "steve_stats_timezone_updates_total",
+        Count,
+        "Workspace statistics day-cut time zone updates via PUT /api/stats/timezone. Labels: source (workspace, hub), rebuild (true, false).",
     ),
     MetricSpec::counter(
         "steve_store_queries_total",
@@ -1787,6 +2534,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Write transactions begun.",
     ),
     MetricSpec::counter(
+        "steve_store_untyped_message_rejections_total",
+        Count,
+        "Untyped main-thread Steve message writes rejected by the storage guard. Labels: op (insert, patch).",
+    ),
+    MetricSpec::counter(
         "steve_subtask_cancels_total",
         Count,
         "Subtask cancel requests sent to Nodes. Labels: node, outcome (cancelled, noop, error).",
@@ -1811,6 +2563,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_thread_live_hydrations_total",
         Count,
         "GET /api/summary responses that hydrated an active main-thread live snapshot.",
+    ),
+    MetricSpec::counter(
+        "steve_thread_notices_total",
+        Count,
+        "Thread notice lifecycle events at the store boundary. Labels: code (structured notice code or uncoded), outcome (posted, closed_recovered).",
     ),
     MetricSpec::counter(
         "steve_thread_persisted_steps_total",
@@ -1838,9 +2595,35 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Inline research routes that failed explicitly because no researcher runtime was mounted.",
     ),
     MetricSpec::counter(
+        "steve_thread_route_override_total",
+        Count,
+        "Owner overrides/actions on routed replies and cards. Label: action (undo_reopen, cancelled_reopen, cancelled_create_new, reroute_inline, reroute_item, reroute_supplement, offer_dismiss).",
+    ),
+    MetricSpec::counter(
+        "steve_thread_route_ref_rejected_total",
+        Count,
+        "Candidate item references rejected after workspace existence/ownership check. Labels: source (structured, model).",
+    ),
+    MetricSpec::histogram(
+        "steve_thread_route_split_tasks",
+        Count,
+        Buckets::Count,
+        "Number of distinct tasks produced when routing an item-creation message.",
+    ),
+    MetricSpec::counter(
+        "steve_thread_route_total",
+        Count,
+        "Thread routing decisions by reference source and deterministic delivery mode. Labels: ref_source (structured, model, none), delivery (inline, item_single, item_multi_offer, supplement_active, supplement_new_cycle, cancelled_prompt, status, config, ask, reroute).",
+    ),
+    MetricSpec::counter(
         "steve_thread_stop_requests_total",
         Count,
         "User stop requests for main and guest channel conversations. Labels: space_kind (main, guest), outcome (cancelling_active, stopped_queued, cleared_reaction, idle).",
+    ),
+    MetricSpec::counter(
+        "steve_thread_submit_inflight_dedup_total",
+        Count,
+        "Thread message submissions deduplicated against an identical in-flight (queued or claimed) task.",
     ),
     MetricSpec::counter(
         "steve_thread_tag_guards_total",
@@ -1851,6 +2634,26 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_thread_title_generations_total",
         Count,
         "Direct thread item title generation outcomes. Labels: outcome (generated, fallback_invalid, fallback_error, fallback_cancelled).",
+    ),
+    MetricSpec::counter(
+        "steve_todo_closed_total",
+        Count,
+        "Personal todos transitioned to done or dropped. Labels: by (you, agent, source), state (done, dropped).",
+    ),
+    MetricSpec::counter(
+        "steve_todo_created_total",
+        Count,
+        "Todos and goals created. Labels: assignee (owner, steve), origin (requested, inferred, derived), source_kind (owner, agent, derived, chat, mail, github, flow).",
+    ),
+    MetricSpec::counter(
+        "steve_todo_inferred_removed_total",
+        Count,
+        "Inferred todos dropped or removed before completion. Labels: source_kind (chat, mail, github, flow).",
+    ),
+    MetricSpec::counter(
+        "steve_tool_journal_resets_total",
+        Count,
+        "Host tool journals dropped and recreated because their on-disk user_version was incompatible.",
     ),
     MetricSpec::histogram(
         "steve_transcript_page_events",
@@ -1899,6 +2702,12 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_web_errors_total",
         Count,
         "Uncaught JS errors and unhandled promise rejections reported by the web client. Labels: page, kind.",
+    ),
+    MetricSpec::histogram(
+        "steve_web_first_action_seconds",
+        Seconds,
+        Buckets::Default,
+        "Time from opening the first screen to the owner's first attention action. Labels: page.",
     ),
     MetricSpec::histogram(
         "steve_web_interaction_seconds",

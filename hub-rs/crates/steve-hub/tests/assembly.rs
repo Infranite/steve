@@ -487,7 +487,7 @@ async fn feishu_self_wires_without_feishu_bot() {
     let rt = w.lifecycle.as_ref().expect("a connection runtime");
     assert_eq!(rt.adapters(), ["ext_ws", "ext_ws.bot", "feishu_user"]);
     // Base jobs and the connection runtime; no legacy approval sweeps or trigger_report poller.
-    assert_eq!(w.jobs.len(), 22 + 18);
+    assert_eq!(w.jobs.len(), 22 + 24);
     // without both, the rest still wires
     let h = home();
     let asm = Assembly::builtin()
@@ -596,7 +596,7 @@ async fn an_extension_runs_its_own_connection_hook() {
     let rt = w.lifecycle.as_ref().expect("a connection runtime");
     assert_eq!(rt.adapters(), ["github_pat"]);
     // Base jobs and the connection runtime; no legacy approval sweeps or trigger_report poller.
-    assert_eq!(w.jobs.len(), 22 + 18);
+    assert_eq!(w.jobs.len(), 22 + 24);
 }
 
 #[tokio::test]
@@ -637,7 +637,7 @@ async fn an_assembly_registers_only_its_extensions() {
     );
     assert_eq!(w.tools.outbox.as_user_ids(), ["ext_ws"]);
     // Built-in jobs with this extension set, plus the probe's.
-    assert_eq!(w.jobs.len(), 24 + 18);
+    assert_eq!(w.jobs.len(), 24 + 24);
     // the device flow and the OAuth start of you on Feishu went with it; the bot's stayed, and
     // another extension's routes are under its own prefix
     let paths: BTreeSet<String> = [
@@ -679,7 +679,7 @@ async fn an_empty_assembly_still_wires_the_hub() {
     // the built-in extensions' two (registrations resumed, the connection runtime) are gone;
     // library MCP idle cleanup, the digest queue, personal notifications, proactive outbox, calendar sync and the
     // alarm clock remain in the base wiring.
-    assert_eq!(w.jobs.len(), 21 + 18);
+    assert_eq!(w.jobs.len(), 21 + 24);
     assert!(w.lifecycle.is_none());
 }
 
@@ -822,10 +822,16 @@ async fn all_hub_jobs_are_named_owned_and_stopped_together() {
         "mail.send",
         "mail.mailboxes",
         "nodes.harness_auto_upgrade",
+        "nodes.ops_actions",
         "nodes.vitals",
         "outbox.dispatch",
+        "plugins.decisions",
         "plugins.supervise",
         "prices.sync",
+        "profile_facts_refresh",
+        "proposals.events",
+        "proposals.housekeeping",
+        "scope_idle_expiry",
         "stats.refresh",
         "storage.retention",
     ];
@@ -865,4 +871,224 @@ async fn all_hub_jobs_are_named_owned_and_stopped_together() {
     st.jobs.start("late", || {
         panic!("a stopped Hub must not start another task")
     });
+}
+
+fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("read_dir") {
+        let entry = entry.expect("dir_entry");
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn accounts_ports_is_assembled_in_one_place() {
+    let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    let mut matches = Vec::new();
+    for path in files {
+        let raw = std::fs::read_to_string(&path).expect("read rs");
+        let count = raw.matches("accounts::ports()").count();
+        if count > 0 {
+            let rel = path
+                .strip_prefix(&src_root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            matches.push((rel, count));
+        }
+    }
+    assert_eq!(
+        matches,
+        vec![("wire/install/domain/accounts.rs".to_string(), 1)],
+        "accounts::ports() must be assembled strictly once so every Hub merge path receives memory hooks"
+    );
+}
+
+#[tokio::test]
+async fn all_merge_paths_share_memory_hook() {
+    let h = home();
+    let bus = Bus::new(std::sync::Arc::new(steve_runtime::cache::Caches::new(
+        Default::default(),
+    )));
+    let w = steve_hub::wire::wire_with(&h.cfg, &bus, h.vars.clone()).expect("wire");
+    let expected = vec!["vault", "memory"];
+    let ports_hooks: Vec<&str> = w.ports.hooks.iter().map(|hook| hook.name()).collect();
+    assert_eq!(ports_hooks, expected);
+    assert_eq!(w.seams.channels.party_hook_names(), expected);
+    assert_eq!(w.seams.channels.connections().party_hook_names(), expected);
+
+    let modules = w.modules.expect("modules");
+    let store = &modules.store;
+    store.ensure_workspace().expect("default workspace");
+    let me = store
+        .users()
+        .create("sub_assembly_owner", "Demo Owner", None, "owner")
+        .expect("owner user");
+    let caller = steve_modules::Caller {
+        ws: "default".into(),
+        me: me.clone(),
+    };
+    let (_viewer, me_party) = steve_modules::contacts::service::start(&modules, &caller).unwrap();
+    let policy = steve_knowledge::FolderPolicy::new(&h.cfg.home, &h.cfg.home);
+    let now = modules.clock.now();
+
+    let (dup_rest, e_rest_id, dup_dec, e_dec_id, dec_id) = store
+        .write(|tx| {
+            let dup_rest = steve_store::Contacts::new(tx).insert(
+                "default",
+                &steve_store::NewParty {
+                    visibility: steve_store::base::Visibility::Workspace,
+                    ..steve_store::NewParty::new("contact", "REST Twin", &me)
+                },
+            )?;
+            let dup_dec = steve_store::Contacts::new(tx).insert(
+                "default",
+                &steve_store::NewParty {
+                    visibility: steve_store::base::Visibility::Workspace,
+                    ..steve_store::NewParty::new("contact", "Decision Twin", &me)
+                },
+            )?;
+
+            let mut ingest_for = |p: &steve_store::Party, text: &str, ep: &str| {
+                steve_knowledge::ingest::ingest_in(
+                    tx,
+                    &policy,
+                    "default",
+                    &steve_knowledge::ingest::IngestItem {
+                        kind: steve_store::knowledge::MemoryKind::Fact,
+                        subject_type: "party".into(),
+                        subject_id: p.id.clone(),
+                        subject_name: p.name.clone(),
+                        scope_hint: "general".into(),
+                        text: text.into(),
+                        why: "assembly test".into(),
+                        changes_future_behavior: true,
+                        origin_class: steve_store::knowledge::OriginClass::OwnerExplicit,
+                        source_tier: steve_store::knowledge::SourceTrustTier::Tier1Owner,
+                        origin_kind: "session".into(),
+                        origin_id: ep.into(),
+                        origin_label: "Session".into(),
+                        episode_key: ep.into(),
+                        evidence_quote: text.into(),
+                        requested_level: steve_store::base::Level::Public,
+                        visibility: steve_store::base::Visibility::Private,
+                        actor: "steve".into(),
+                        created_by: me.clone(),
+                        is_explicit_rule: true,
+                        enforce_auto_ceiling: true,
+                    },
+                    now,
+                )
+            };
+            let e_rest_id = match ingest_for(
+                &dup_rest,
+                "REST merge twin prefers ASCII architecture diagrams",
+                "ep_asm_rest",
+            )? {
+                steve_knowledge::ingest::IngestOutcome::Written { entry, .. } => entry.id,
+                other => panic!("unexpected outcome: {other:?}"),
+            };
+            let e_dec_id = match ingest_for(
+                &dup_dec,
+                "Decision merge twin reviews migrations before rollout",
+                "ep_asm_dec",
+            )? {
+                steve_knowledge::ingest::IngestOutcome::Written { entry, .. } => entry.id,
+                other => panic!("unexpected outcome: {other:?}"),
+            };
+
+            let mp_id = steve_store::uid("mp");
+            steve_store::MergeProposals(tx).insert(&steve_store::NewMergeProposal {
+                id: &mp_id,
+                workspace: "default",
+                from: &dup_dec.id,
+                into: &me_party.id,
+                account: "",
+                reason: &steve_types::MergeProposalReason::ExternalHandleMatch {
+                    name: "Demo Owner".into(),
+                },
+                confidence: 0.9,
+            })?;
+            let dec = steve_store::DecisionRows(tx).open(&steve_store::NewDecision {
+                workspace_id: "default".into(),
+                kind: steve_store::base::DecisionKind::Propose.code().into(),
+                subject_type: "party_merge".into(),
+                subject_id: mp_id.clone(),
+                item_id: None,
+                session_id: None,
+                question: "Decision Twin may be Demo Owner".into(),
+                draft: Some("assembly test".into()),
+                options: Some(vec!["merge".into(), "not_same".into()]),
+                requested_by: "steve".into(),
+                question_template: None,
+                source: Some(steve_store::DecisionSource::Record),
+                wait: None,
+                card: None,
+            })?;
+            steve_store::MergeProposals(tx).set_decision(&mp_id, &dec.id)?;
+            Ok::<_, steve_modules::ApiError>((dup_rest.id, e_rest_id, dup_dec.id, e_dec_id, dec.id))
+        })
+        .expect("seed merge paths");
+
+    // Path 1: REST `POST /contacts/{id}/merge`.
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/contacts/{dup_rest}/merge"))
+        .header("content-type", "application/json")
+        .extension(caller.clone())
+        .body(Body::from(serde_json::json!({ "into": "me" }).to_string()))
+        .expect("rest request");
+    let res = w.module_routes.clone().oneshot(req).await.expect("oneshot");
+    assert_eq!(res.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&body_bytes).expect("json");
+    let rest_merge_id = body["merge_id"].as_str().expect("merge_id");
+
+    // Path 2: `party_merge` decision resolution.
+    let dec_out = steve_modules::decisions::dispatch(&modules, &caller, &dec_id, "merge", "")
+        .expect("registered party_merge")
+        .expect("resolved");
+    let dec_merge_id = dec_out.result["merge_id"].as_str().expect("dec merge_id");
+
+    store
+        .read(|r| {
+            for (mg_id, entry_id) in [(rest_merge_id, &e_rest_id), (dec_merge_id, &e_dec_id)] {
+                let mg = steve_store::ContactMerges(r)
+                    .get::<steve_modules::contacts::merge::Moved>(mg_id)?
+                    .expect("merge row");
+                assert!(
+                    mg.moved.hooks.contains_key("memory"),
+                    "missing memory hook payload on {mg_id}"
+                );
+                let e = steve_store::knowledge::MemoryEntries(r)
+                    .get(entry_id)?
+                    .expect("moved entry");
+                assert_eq!(e.subject_type, "me");
+                assert_eq!(e.subject_id, "me");
+                assert_eq!(e.rel_path, "me.md");
+                assert_eq!(
+                    e.origin_class,
+                    steve_store::knowledge::OriginClass::OwnerReattributed
+                );
+                assert_eq!(
+                    e.source_tier,
+                    steve_store::knowledge::SourceTrustTier::Tier1Owner
+                );
+            }
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("verify moved entries");
+
+    let ctx_dir = policy.default_context_dir("default");
+    assert!(!ctx_dir.join(format!("people/{dup_rest}.md")).exists());
+    assert!(!ctx_dir.join(format!("people/{dup_dec}.md")).exists());
+    assert!(ctx_dir.join("me.md").exists());
 }

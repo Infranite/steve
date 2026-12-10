@@ -76,7 +76,7 @@ pub fn relation(
     if let Some(user) = steve_store::parties::linked_user(r, ws, party)?
         && let Some(role) = steve_store::Members::new(r).role(ws, &user)?
     {
-        return Ok(if role == "owner" {
+        return Ok(if steve_store::is_workspace_owner_role(Some(&role)) {
             Relation::Owner
         } else {
             Relation::Colleague

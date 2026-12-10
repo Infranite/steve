@@ -2,9 +2,12 @@
  * Hub's own Node) and the Node registry (/api/nodes: pairing, link, upgrade) merged into one NodeView per Node, the
  * one status a Node shows, and the figures the pages print. Pure, so the overview, the lists, a Node's page and the
  * map all say the same thing; web/test/device-model.test.mjs pins it. Imports use .ts so node --test loads it. */
-import type { RDevice, RLocalNodeUpdating, RNode, RNodeUpgradeRun, RVitals } from "./api.ts"
+import type { NodeUpgradeFailure, NodeUpgradeStep, NodeUpgradeTransientError, RDevice, RLocalNodeUpdating, RNode, RNodeBoundBot, RNodeUpgrade, RNodeUpgradeRun, RNodeUpgradeTransfer, RVitals } from "./api.ts"
+import { bytesLine, formatBytes, percentOf } from "./devices-install.ts"
 import type { NodeLinkMode } from "./gen/NodeLinkMode.ts"
 import type { NodeProtocolOlder } from "./gen/NodeProtocolOlder.ts"
+import type { RootCategory } from "./gen/RootCategory.ts"
+import type { VolumeLocation } from "./gen/VolumeLocation.ts"
 import { t } from "./i18n/index.ts"
 import { longDur } from "./i18n/format.ts"
 
@@ -28,6 +31,45 @@ export const CLIENT_UNUSED_MS = 30 * DAY
 /** the upgrade phases after which nothing more happens on its own */
 const SETTLED = new Set(["succeeded", "failed", "rolled_back", "abandoned", "unknown"])
 const FAILED = new Set(["failed", "rolled_back", "unknown"])
+/** Pre-switch upgrade phases that can still be cancelled by the instance owner. */
+export const UPGRADE_CANCELLABLE_PHASES = new Set(["preparing", "staging", "staged", "draining"])
+/** Standard per-Node Hub download rate-limit presets in bytes/sec (powers of 1024 matching `formatBytes`). */
+export const UPGRADE_RATE_LIMIT_PRESETS_BPS = [
+  256 * 1024,
+  512 * 1024,
+  1024 * 1024,
+  2 * 1024 * 1024,
+  5 * 1024 * 1024,
+  10 * 1024 * 1024,
+  25 * 1024 * 1024,
+  50 * 1024 * 1024,
+] as const
+
+export function canCancelUpgradePhase(phase: string | null | undefined): boolean {
+  return !!phase && UPGRADE_CANCELLABLE_PHASES.has(phase)
+}
+
+export function formatUpgradeRateLimit(bps: number | null | undefined): string {
+  if (bps == null || !Number.isFinite(bps) || bps <= 0) return t("devices:upgrade.rateLimitUnlimited")
+  return `${formatBytes(bps)}/s`
+}
+
+export function upgradeRetryHint(
+  u: (Pick<RNodeUpgrade, "auto_retry"> & { policy?: RNodeUpgrade["policy"] }) | null | undefined,
+): string {
+  const ar = u?.auto_retry
+  if (!ar) return t("devices:upgrade.noRetry")
+  if (ar.will_retry) {
+    return t("devices:upgrade.autoRetryScheduled", {
+      attempt: Math.min(ar.attempts + 1, ar.max_attempts),
+      max: ar.max_attempts,
+    })
+  }
+  if (ar.attempts >= ar.max_attempts && (u?.policy == null || u.policy === "auto")) {
+    return t("devices:upgrade.autoRetryExhausted", { max: ar.max_attempts })
+  }
+  return t("devices:upgrade.noRetry")
+}
 
 export type NodeView = {
   /** the Node's id (`local` for the Hub's own) */
@@ -53,6 +95,11 @@ export type NodeView = {
   /** Live replacement drain state for the colocated local service Node. */
   localUpdating?: RLocalNodeUpdating | null
   fingerprint?: string
+  autoArchived?: boolean
+  sessions30d?: number
+  queuedSessions?: number
+  exclusiveBotCount?: number
+  boundBots?: RNodeBoundBot[]
 }
 
 /** True when this Node's live link only serves the frozen upgrade channel due to protocol mismatch. */
@@ -78,13 +125,18 @@ export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] |
       id: LOCAL_NODE, name: localDevice?.name ?? localNode!.name, local: true, device: localDevice, node: localNode,
       state: localNode?.state ?? "active", linked: localNode ? localNode.linked : localDevice?.connected !== false,
       linkMode: localNode?.link_mode ?? "normal", protocolOlder: localNode?.protocol_older ?? null,
-      paused: localNode ? localNode.state === "paused" : localDevice?.status === "paused",
+      paused: localDevice ? localDevice.status === "paused" : localNode?.state === "paused",
       running: localDevice?.running ?? localNode?.running, waiting: localDevice?.waiting ?? localNode?.waiting,
       max: localDevice?.max_sessions ?? localNode?.max_sessions, lastSeen: localNode?.last_seen, linkError: localNode?.link_error ?? null,
-      version: localNode?.node_version ?? localNode?.upgrade?.build?.version ?? (hubVersion || localDevice?.version || null),
+      version: localNode?.node_version ?? (hubVersion || localDevice?.version || null),
       hubVersion: localNode?.hub_version ?? (hubVersion || null),
       localUpdating: resolvedLocalUpdating,
       fingerprint: localNode?.fingerprint,
+      autoArchived: localNode?.auto_archived,
+      sessions30d: localNode?.sessions_30d,
+      queuedSessions: localNode?.queued_sessions,
+      exclusiveBotCount: localNode?.exclusive_bot_count,
+      boundBots: localNode?.bound_bots,
     })
   }
   const seen = new Set<string>([LOCAL_NODE])
@@ -96,9 +148,14 @@ export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] |
       id: n.node_id, name: n.name, local: false, device, node: n, state: n.state, linked: n.linked,
       linkMode: n.link_mode ?? "normal", protocolOlder: n.protocol_older ?? null, paused: n.state === "paused",
       running: n.running, waiting: n.waiting, max: n.max_sessions, lastSeen: n.last_seen, linkError: n.link_error ?? null,
-      version: n.node_version ?? n.upgrade?.build?.version ?? null,
+      version: n.upgrade?.stale ? null : (n.node_version ?? null),
       hubVersion: n.hub_version ?? (hubVersion || null),
       fingerprint: n.fingerprint,
+      autoArchived: n.auto_archived,
+      sessions30d: n.sessions_30d,
+      queuedSessions: n.queued_sessions,
+      exclusiveBotCount: n.exclusive_bot_count,
+      boundBots: n.bound_bots,
     })
   }
   return out
@@ -109,20 +166,28 @@ export function findNode(views: readonly NodeView[], id: string): NodeView | und
   return views.find((v) => v.id === id) ?? views.find((v) => v.device?.id === id)
 }
 
-export type NodeStatusKind = "revoked" | "pending" | "offline" | "upgrading" | "rolledBack" | "paused" | "outdated" | "queued" | "online"
+/** Requester sentinel written by the Hub for automatic fleet upgrades (matches Rust `NODE_UPGRADE_REQUESTER_HUB`). */
+export const NODE_UPGRADE_REQUESTER_HUB = "hub"
+
+export type NodeStatusKind = "revoked" | "pending" | "offline" | "upgrading" | "rolledBack" | "upgradeFailed" | "paused" | "outdated" | "queued" | "online"
 /** ok: nothing to say · warn: wants you · bad: went wrong · info: under way · off: not there · neutral: by your choice */
 export type StatusTone = "ok" | "warn" | "bad" | "info" | "off" | "neutral"
-export type NodeStatus = { kind: NodeStatusKind; tone: StatusTone; since?: number | null; reason?: NonNullable<RNode["offline"]>["reason"]; phase?: string; version?: string; from?: string | null; n?: number }
+export type NodeStatus = { kind: NodeStatusKind; tone: StatusTone; since?: number | null; reason?: NonNullable<RNode["offline"]>["reason"]; phase?: string; version?: string; from?: string | null; n?: number; failureStep?: NodeUpgradeStep }
 
-/** A failed run only describes the Node while it is still the current attempt: the Node is on the version it fell
- *  back to (a hand reinstall moves it on) and the run aimed at the Hub's release (once the Hub moves on, the Node is
+/** Whether a failed run actually switched to the candidate release and fell back. */
+export function isUpgradeRolledBack(run: Pick<RNodeUpgradeRun, "phase" | "failure">): boolean {
+  return run.phase === "rolled_back" || run.failure?.switched === true
+}
+
+/** A failed run only describes the Node while it is still the current attempt: the Node is still on its prior
+ *  release (a hand reinstall moves it on) and the run aimed at the Hub's release (once the Hub moves on, the Node is
  *  simply behind again). An unknown Hub version (development build) does not retire it. */
-function stillRolledBack(n: NodeView, latest: RNodeUpgradeRun, hubVersion: string) {
+function stillFailedUpgrade(n: NodeView, latest: RNodeUpgradeRun, hubVersion: string) {
   return FAILED.has(latest.phase) && n.version !== latest.version && n.version === (latest.from_version ?? n.version) && (!hubVersion || latest.version === hubVersion)
 }
 
 /** The one state a Node shows, the first that holds in this order: unpaired, fingerprint to confirm, offline,
- *  upgrading, upgrade failed (and back on its old version), not taking new work, can upgrade, queued, online. */
+ *  upgrading, upgrade failed (rolled back or stopped pre-switch), not taking new work, can upgrade, queued, online. */
 export function nodeStatus(n: NodeView, hubVersion = ""): NodeStatus {
   if (n.state === "revoked") return { kind: "revoked", tone: "off" }
   if (n.state === "pending") return { kind: "pending", tone: "warn" }
@@ -137,7 +202,17 @@ export function nodeStatus(n: NodeView, hubVersion = ""): NodeStatus {
   }
   const u = n.node?.upgrade, latest = u?.latest
   if (latest && !SETTLED.has(latest.phase)) return { kind: "upgrading", tone: "info", phase: latest.phase, version: latest.version }
-  if (latest && stillRolledBack(n, latest, hubVersion)) return { kind: "rolledBack", tone: "bad", version: latest.version, from: latest.from_version ?? n.version ?? null }
+  if (latest && stillFailedUpgrade(n, latest, hubVersion)) {
+    const rolledBack = isUpgradeRolledBack(latest)
+    return {
+      kind: rolledBack ? "rolledBack" : "upgradeFailed",
+      tone: "bad",
+      phase: latest.phase,
+      version: latest.version,
+      from: latest.from_version ?? n.version ?? null,
+      failureStep: latest.failure?.step,
+    }
+  }
   const effectiveHub = n.hubVersion || hubVersion
   if (n.paused) return { kind: "paused", tone: "neutral" }
   if (isUpgradeOnlyLink(n)) return { kind: "outdated", tone: u?.reason === "manual" ? "bad" : "warn", version: u?.can === false ? undefined : effectiveHub || undefined }
@@ -154,6 +229,7 @@ export function statusText(s: NodeStatus, now = Date.now()): string {
       if (s.reason && s.since != null) return t("devices:status.offlineFor", { time: longDur(Math.max(0, now - s.since)) })
       return s.since ? t("devices:status.offline", { ago: agoText(s.since, now) }) : t("devices:status.offlineNever")
     case "upgrading": return t("devices:status.upgrading", { phase: t(`device:upgrade.phase.${s.phase as "draining"}`, { defaultValue: s.phase }) })
+    case "upgradeFailed": return t(s.phase === "unknown" ? "devices:status.upgradeUnknown" : "devices:status.upgradeFailed")
     case "outdated": return s.version ? t("devices:status.outdated", { version: s.version }) : t("devices:status.outdatedUnknown")
     case "queued": return t("devices:status.queued", { n: s.n ?? 0 })
     default: return t(`devices:status.${s.kind}`)
@@ -184,11 +260,103 @@ export function memPct(l: RVitals["latest"] | null | undefined): number | null {
 export const gbOf = (bytes: number) => Math.round(bytes / GIB)
 /** a number with one decimal at most, for a load: 5.88623046875 → 5.9 */
 export const one = (x: number) => Math.round(x * 10) / 10
-/** the project roots it reported, fullest first: free and total in GB and the fill */
+export type DiskVolumeView = {
+  id: string
+  name: string
+  mountPoint: string
+  free: number
+  total: number
+  used: number
+  freeBytes: number
+  totalBytes: number
+  isPrimary: boolean
+  locations: VolumeLocation[]
+}
+
+/** Reported physical volumes, fullest first; falls back to grouping reported roots by volume/mount point when volume summaries are absent. */
+export function diskVolumes(l: RVitals["latest"] | null | undefined): DiskVolumeView[] {
+  if (!l) return []
+  const out: DiskVolumeView[] = []
+  if (l.volumes && l.volumes.length > 0) {
+    for (const v of l.volumes) {
+      if (!(v.total > 0 && v.free >= 0 && v.free <= v.total)) continue
+      out.push({
+        id: v.volume_id || v.mount_point || v.name,
+        name: v.name || v.mount_point || v.volume_id,
+        mountPoint: v.mount_point,
+        free: gbOf(v.free),
+        total: gbOf(v.total),
+        used: 1 - v.free / v.total,
+        freeBytes: v.free,
+        totalBytes: v.total,
+        isPrimary: !!v.is_primary,
+        locations: v.locations ?? [],
+      })
+    }
+  } else {
+    const grouped = new Map<string, {
+      id: string
+      name: string
+      mountPoint: string
+      free: number
+      total: number
+      locs: Map<RootCategory, Set<string>>
+    }>()
+    for (const r of l.roots ?? []) {
+      if (!(r.total > 0 && r.free >= 0 && r.free <= r.total)) continue
+      const key = r.volume_id || r.mount_point || r.root
+      let g = grouped.get(key)
+      if (!g) {
+        g = {
+          id: key,
+          name: r.volume_name || r.display || r.mount_point || r.root,
+          mountPoint: r.mount_point || r.root,
+          free: r.free,
+          total: r.total,
+          locs: new Map(),
+        }
+        grouped.set(key, g)
+      } else {
+        g.free = Math.min(g.free, r.free)
+        g.total = Math.max(g.total, r.total)
+      }
+      const cat: RootCategory = r.category ?? "other"
+      let set = g.locs.get(cat)
+      if (!set) { set = new Set(); g.locs.set(cat, set) }
+      set.add(r.root)
+    }
+    for (const g of grouped.values()) {
+      const locations: VolumeLocation[] = [...g.locs.entries()].map(([kind, set]) => ({
+        kind,
+        path: set.size === 1 ? [...set][0] : undefined,
+        count: set.size,
+      }))
+      out.push({
+        id: g.id,
+        name: g.name,
+        mountPoint: g.mountPoint,
+        free: gbOf(g.free),
+        total: gbOf(g.total),
+        used: 1 - g.free / g.total,
+        freeBytes: g.free,
+        totalBytes: g.total,
+        isPrimary: false,
+        locations,
+      })
+    }
+  }
+  return out.sort((a, b) => b.used - a.used || (b.isPrimary ? 1 : 0) - (a.isPrimary ? 1 : 0) || a.name.localeCompare(b.name))
+}
+
+/** The physical volumes (or grouped root fallbacks), fullest first: free and total in GB and the fill ratio. */
 export function disks(l: RVitals["latest"] | null | undefined) {
-  return (l?.roots ?? []).filter((r) => r.total > 0 && r.free >= 0 && r.free <= r.total)
-    .map((r) => ({ root: r.root, name: r.display || r.root, free: gbOf(r.free), total: gbOf(r.total), used: 1 - r.free / r.total }))
-    .sort((a, b) => b.used - a.used)
+  return diskVolumes(l).map((v) => ({
+    root: v.mountPoint || v.id,
+    name: v.name,
+    free: v.free,
+    total: v.total,
+    used: v.used,
+  }))
 }
 
 /** "刚刚", "N 分钟前", "N 小时前", "N 天前": 45 seconds and less is now */
@@ -284,15 +452,36 @@ export type UpgradeCard =
   | { kind: "none" } | { kind: "devHub" } | { kind: "unknown" }
   | { kind: "running"; run: RNodeUpgradeRun; steps: StepState[] }
   | { kind: "offline"; last: string | null }
-  | { kind: "failed"; run: RNodeUpgradeRun; steps: StepState[] | null }
-  | { kind: "outdated"; from: string | null; to: string }
+  | { kind: "failed"; run: RNodeUpgradeRun; rolledBack: boolean; steps: StepState[] | null }
+  | { kind: "outdated"; from: string | null; to: string; lastCancelled?: RNodeUpgradeRun }
   | { kind: "manual"; from: string | null; to: string; behind: boolean }
   | { kind: "current"; last: RNodeUpgradeRun | null }
 
+/** Computes the 5-step bar states for a settled failure when the stopping step or rollback is known. */
+export function upgradeFailureSteps(run: Pick<RNodeUpgradeRun, "phase" | "failure">): StepState[] | null {
+  if (isUpgradeRolledBack(run)) return ["done", "done", "done", "bad", "back"]
+  const step = run.failure?.step
+  const idx = step && step !== "unknown" ? UPGRADE_STEPS.indexOf(step) : -1
+  if (idx < 0) return null
+  return UPGRADE_STEPS.map((_, i) => (i < idx ? "done" : i === idx ? "bad" : "todo"))
+}
+
+const RESUMABLE_FAILURE_CODES = new Set<string>(["stage_stall", "download_stall", "stage_conflict"])
+
+/** Allowlist of staging failures where the Node still keeps `.partial-<sha256>` on disk for resume. */
+export function canResumeUpgradeFailure(failure: RNodeUpgradeRun["failure"] | null | undefined): boolean {
+  return failure?.step === "staging" && RESUMABLE_FAILURE_CODES.has(failure.code)
+}
+
+/** True only when the owner cancelled during `staging` (`.partial-<sha256>` preserved on disk). */
+export function canResumeCancelledUpgrade(run: Pick<RNodeUpgradeRun, "phase" | "cancelled_from"> | null | undefined): boolean {
+  return run?.phase === "abandoned" && run.cancelled_from === "staging"
+}
+
 /** What a Node's version card says, one of: built into the Hub; an upgrade under way (and its step); offline (its last
- *  version); the last upgrade failed and it went back; behind and upgradable from here; upgraded only on its own machine;
+ *  version); the last upgrade failed (rolled back or stopped pre-switch); behind and upgradable from here; upgraded only on its own machine;
  *  on the Hub's build; or nothing to say (a development Hub, not asked yet). A failed run reads as in
- *  nodeStatus. Only a rollback has a known failed step (the switch); for another failure no step is claimed. */
+ *  nodeStatus. A rollback marks the switch step bad with fallback; pre-switch structured failures mark their step bad. */
 export function upgradeCard(v: NodeView, hubVersion = ""): UpgradeCard {
   if (v.local && v.localUpdating) {
     return {
@@ -311,9 +500,14 @@ export function upgradeCard(v: NodeView, hubVersion = ""): UpgradeCard {
     return { kind: "running", run: latest, steps: UPGRADE_STEPS.map((_, i) => (i < at ? "done" : i === at ? "active" : "todo")) }
   }
   if (!v.linked) return { kind: "offline", last: v.version ?? null }
-  if (latest && stillRolledBack(v, latest, hubVersion)) return { kind: "failed", run: latest, steps: latest.phase === "rolled_back" ? ["done", "done", "done", "bad", "back"] : null }
-  const to = hubVersion || u.build?.version || ""
-  if (u.reason === "outdated" && u.can) return { kind: "outdated", from: v.version ?? null, to }
+  if (latest && stillFailedUpgrade(v, latest, hubVersion)) {
+    return { kind: "failed", run: latest, rolledBack: isUpgradeRolledBack(latest), steps: upgradeFailureSteps(latest) }
+  }
+  const to = hubVersion || (u.stale ? "" : u.build?.version) || ""
+  if (u.reason === "outdated" && u.can) {
+    const lastCancelled = latest?.phase === "abandoned" && (!to || latest.version === to) ? latest : undefined
+    return { kind: "outdated", from: v.version ?? null, to, ...(lastCancelled ? { lastCancelled } : {}) }
+  }
   if (u.reason === "manual") {
     const behind = (!!v.version && !!hubVersion && v.version !== hubVersion)
       || (isUpgradeOnlyLink(v) && (v.protocolOlder ?? v.node?.protocol_older) !== "hub")
@@ -362,9 +556,9 @@ export function manualUpdateCommand(v: NodeView, hubVersion = ""): string {
   return lines.join("\n")
 }
 
-export type NodeAlert = { tone: "bad" | "warn"; kind: "rolledBack" | "manual" | "outdated" | "pending" | "offline"; text: string }
+export type NodeAlert = { tone: "bad" | "warn"; kind: "rolledBack" | "upgradeFailed" | "manual" | "outdated" | "pending" | "offline"; text: string }
 /** At most two lines a Node's card leads with, the one that must be dealt with first: what went wrong (an upgrade that
- *  went back; a Node too far behind to upgrade from here), then what wants a step (behind and upgradable, a
+ *  failed or rolled back; a Node too far behind to upgrade from here), then what wants a step (behind and upgradable, a
  *  fingerprint to confirm, offline). An upgrade under way is the status badge's to say. Nothing to say: none. */
 export function nodeAlerts(v: NodeView, hubVersion = "", now = Date.now()): NodeAlert[] {
   const out: NodeAlert[] = []
@@ -381,7 +575,15 @@ export function nodeAlerts(v: NodeView, hubVersion = "", now = Date.now()): Node
     })
   }
   if (s.kind === "rolledBack") out.push({ tone: "bad", kind: "rolledBack", text: t("devices:upgrade.failedTitle", { to: s.version ?? "", from: s.from ?? "" }) })
-  if (isUpgradeOnlyLink(v) && s.kind !== "upgrading" && s.kind !== "rolledBack") {
+  if (s.kind === "upgradeFailed") {
+    const key = s.phase === "unknown"
+      ? "devices:upgrade.failedTitleUnknown"
+      : s.failureStep === "staging"
+        ? "devices:upgrade.failedTitleStaging"
+        : "devices:upgrade.failedTitleNoSwitch"
+    out.push({ tone: "bad", kind: "upgradeFailed", text: t(key, { to: s.version ?? "", from: s.from ?? "" }) })
+  }
+  if (isUpgradeOnlyLink(v) && s.kind !== "upgrading" && s.kind !== "rolledBack" && s.kind !== "upgradeFailed") {
     const older = v.protocolOlder ?? v.node?.protocol_older ?? null
     out.push({
       tone: "bad",
@@ -420,4 +622,195 @@ export function fpSpread(typed: readonly string[], text: string, from: number, g
   const start = d.length >= groups * FP_GROUP ? 0 : from
   for (let i = 0; i * FP_GROUP < d.length && start + i < groups; i++) out[start + i] = d.slice(i * FP_GROUP, (i + 1) * FP_GROUP)
   return out
+}
+
+export type UpgradeTransferView = {
+  waiting: boolean
+  unpacking: boolean
+  percent: number | undefined
+  line: string
+  via: string | undefined
+  restarts: number
+}
+
+export const SHA_PREVIEW_LEN = 12
+
+const tk = (key: string, options?: Record<string, unknown>) => String(t(key as never, options as never))
+
+function formatFailureDur(ms: number): string {
+  const clamped = Math.max(0, ms)
+  if (clamped < MIN) return t("common:dur.seconds", { count: Math.max(1, Math.round(clamped / 1000)) })
+  const totalSecs = Math.round(clamped / 1000)
+  if (totalSecs < 3600) {
+    const m = Math.floor(totalSecs / 60), s = totalSecs % 60
+    return s === 0 ? t("common:dur.minutes", { count: m }) : t("common:dur.minSec", { m, s })
+  }
+  const totalMins = Math.round(clamped / MIN)
+  const h = Math.floor(totalMins / 60), m = totalMins % 60
+  return m === 0 ? t("common:dur.hours", { count: h }) : t("common:dur.hourMin", { h, m })
+}
+
+function failureStepLabel(step: NodeUpgradeStep): string {
+  switch (step) {
+    case "preparing": return t("devices:upgrade.step.preparing")
+    case "staging": return t("devices:upgrade.step.staging")
+    case "draining": return t("devices:upgrade.step.draining")
+    case "switching": return t("devices:upgrade.step.switching")
+    case "linking": return t("devices:upgrade.step.linking")
+    case "unknown": return t("devices:upgrade.step.unknown")
+  }
+}
+
+/** Headline distinguishing pre-switch stops, post-switch rollbacks, and unknown switch outcomes. */
+export function upgradeFailureTitle(
+  run: Pick<RNodeUpgradeRun, "phase" | "version" | "from_version" | "failure">,
+  fallbackFrom?: string | null,
+): string {
+  const from = run.from_version ?? fallbackFrom ?? "?"
+  const to = run.version
+  if (isUpgradeRolledBack(run)) return t("devices:upgrade.failedTitle", { to, from })
+  if (run.phase === "unknown") return t("devices:upgrade.failedTitleUnknown", { to, from })
+  if (run.failure?.step === "staging") return t("devices:upgrade.failedTitleStaging", { to, from })
+  return t("devices:upgrade.failedTitleNoSwitch", { to, from })
+}
+
+function transientErrorLabel(kind: NodeUpgradeTransientError | null | undefined): string | null {
+  switch (kind) {
+    case "tunnel_failed": return t("devices:upgrade.failure.transient.tunnelFailed")
+    case "tls_error": return t("devices:upgrade.failure.transient.tlsError")
+    case "connect_failed": return t("devices:upgrade.failure.transient.connectFailed")
+    case "read_timeout": return t("devices:upgrade.failure.transient.readTimeout")
+    case "rate_limited": return t("devices:upgrade.failure.transient.rateLimited")
+    case "server_error": return t("devices:upgrade.failure.transient.serverError")
+    case "stream_interrupted": return t("devices:upgrade.failure.transient.streamInterrupted")
+    case "unknown":
+    case null:
+    case undefined:
+      return null
+  }
+}
+
+/** Localized plain-prose explanation of a structured upgrade failure (`null` for rows without structured failure metadata). */
+export function upgradeFailureReason(
+  failure: NodeUpgradeFailure | null | undefined,
+): string | null {
+  if (!failure) return null
+  const via = failure.path === "http"
+    ? t("devices:upgrade.transferViaHttp")
+    : failure.path === "link"
+      ? t("devices:upgrade.transferViaLink")
+      : null
+  const dur = failure.duration_ms != null ? formatFailureDur(failure.duration_ms) : "—"
+  const total = failure.total != null ? formatBytes(failure.total) : "—"
+  switch (failure.code) {
+    case "stage_stall": {
+      const done = formatBytes(failure.done ?? 0)
+      return via
+        ? t("devices:upgrade.failure.stageStall", { via, done, total, duration: dur })
+        : t("devices:upgrade.failure.stageStallNoPath", { done, total, duration: dur })
+    }
+    case "unpack_timeout": {
+      const finishedTotal = failure.total != null ? formatBytes(failure.total) : formatBytes(failure.done ?? 0)
+      return via
+        ? t("devices:upgrade.failure.unpackTimeout", { via, total: finishedTotal, duration: dur })
+        : t("devices:upgrade.failure.unpackTimeoutNoPath", { total: finishedTotal, duration: dur })
+    }
+    case "download_stall": {
+      const offset = formatBytes(failure.offset ?? failure.done ?? 0)
+      const cause = transientErrorLabel(failure.transient_error)
+      if (cause) {
+        return via
+          ? t("devices:upgrade.failure.downloadStallCause", { via, offset, total, duration: dur, cause })
+          : t("devices:upgrade.failure.downloadStallCauseNoPath", { offset, total, duration: dur, cause })
+      }
+      return via
+        ? t("devices:upgrade.failure.downloadStall", { via, offset, total, duration: dur })
+        : t("devices:upgrade.failure.downloadStallNoPath", { offset, total, duration: dur })
+    }
+    case "download_failed":
+      return failure.offset != null || failure.done != null
+        ? t("devices:upgrade.failure.downloadFailedAt", { offset: formatBytes(failure.offset ?? failure.done ?? 0), total })
+        : t("devices:upgrade.failure.downloadFailed")
+    case "clock_skew":
+      return failure.skew_ms != null
+        ? t("devices:upgrade.failure.clockSkew", { duration: formatFailureDur(Math.abs(failure.skew_ms)) })
+        : t("devices:upgrade.failure.clockSkewPlain")
+    case "auth_refused":
+      return t("devices:upgrade.failure.authRefused")
+    case "stage_conflict":
+      return t("devices:upgrade.failure.stageConflict")
+    case "redirect_refused":
+      return t("devices:upgrade.failure.redirectRefused")
+    case "local_storage":
+      return t("devices:upgrade.failure.localStorage")
+    case "checksum_mismatch":
+      return failure.expected_sha256 && failure.actual_sha256
+        ? t("devices:upgrade.failure.checksumMismatch", {
+            expected: failure.expected_sha256.slice(0, SHA_PREVIEW_LEN),
+            actual: failure.actual_sha256.slice(0, SHA_PREVIEW_LEN),
+          })
+        : t("devices:upgrade.failure.checksumMismatchPlain")
+    case "size_mismatch":
+      return failure.done != null && failure.total != null
+        ? t("devices:upgrade.failure.sizeMismatch", { done: formatBytes(failure.done), total: formatBytes(failure.total) })
+        : t("devices:upgrade.failure.sizeMismatchPlain")
+    case "unpack_failed":
+      return t("devices:upgrade.failure.unpackFailed")
+    case "prepare_failed":
+      return t("devices:upgrade.failure.prepareFailed")
+    case "stage_refused":
+      return t("devices:upgrade.failure.stageRefused")
+    case "drain_timeout":
+      return t("devices:upgrade.failure.drainTimeout", { count: failure.running_turns ?? 0, duration: dur })
+    case "switch_refused":
+      return t("devices:upgrade.failure.switchRefused")
+    case "switch_unknown":
+      return t("devices:upgrade.failure.switchUnknown")
+    case "rolled_back":
+      return t("devices:upgrade.failure.rolledBack")
+    case "rollback_failed_health":
+      return t("devices:upgrade.failure.rollbackFailedHealth")
+    case "hub_restarted":
+      return t("devices:upgrade.failure.hubRestarted")
+    case "hub_restarted_unknown":
+      return t("devices:upgrade.failure.hubRestartedUnknown")
+    case "node_failed":
+      return t("devices:upgrade.failure.nodeFailed", { step: failureStepLabel(failure.step) })
+    case "unknown":
+      return t("devices:upgrade.failure.unknown", { step: failureStepLabel(failure.step) })
+  }
+}
+
+/** Human-readable initiator phrase resolved strictly from server-supplied requester fields. */
+export function upgradeInitiatorText(
+  run: Pick<RNodeUpgradeRun, "requested_by" | "requested_by_name" | "requested_by_self">,
+): string {
+  if (run.requested_by === NODE_UPGRADE_REQUESTER_HUB) {
+    return t("devices:upgrade.byHub")
+  }
+  if (run.requested_by_self === true) {
+    return t("devices:upgrade.byYou")
+  }
+  const explicitName = run.requested_by_name?.trim()
+  if (explicitName) {
+    return t("devices:upgrade.by", { who: explicitName })
+  }
+  return t("devices:upgrade.byUnknown")
+}
+
+/** Human summary of a Node upgrade's active staging transfer (`bytesLine` + percent + channel). */
+export function upgradeTransferSummary(
+  transfer: RNodeUpgradeTransfer | null | undefined,
+): UpgradeTransferView | null {
+  if (!transfer) return null
+  const waiting = transfer.done === 0 && transfer.path == null
+  const unpacking = transfer.total > 0 && transfer.done >= transfer.total
+  const percent = transfer.total > 0 ? percentOf(transfer) : undefined
+  const line = waiting ? t("devices:upgrade.transferWaiting") : bytesLine(transfer, tk)
+  const via = transfer.path === "http"
+    ? t("devices:upgrade.transferViaHttp")
+    : transfer.path === "link"
+      ? t("devices:upgrade.transferViaLink")
+      : undefined
+  return { waiting, unpacking, percent, line, via, restarts: transfer.restarts }
 }

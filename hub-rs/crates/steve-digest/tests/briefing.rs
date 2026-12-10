@@ -69,9 +69,8 @@ impl Env {
                     ws: WS,
                     owner,
                     text,
-                    source: "you",
                     writer: owner,
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                 };
                 f(&mut t);
                 todo::create(tx, &t, now())
@@ -150,7 +149,13 @@ fn assert_plain(body: &str) {
 fn a_members_first_own_todo_turns_their_brief_on_once_and_never_again_after_they_delete_it() {
     let e = env();
     // recorded by Steve from a message: not the member using their todos
-    e.add(ME, "Steve 记的", |t| t.source = "steve");
+    e.add(ME, "Steve 记的", |t| {
+        t.origin = steve_types::TodoOrigin::inferred(steve_types::SourceRef::FlowSource {
+            connection_id: None,
+            source: "digest".into(),
+            scope_ext_id: Some("space:s1".into()),
+        });
+    });
     assert!(e.brief(ME).is_none());
 
     e.add(ME, "我自己记的", |_| {});
@@ -207,10 +212,9 @@ fn a_brief_fires_once_at_its_time_with_the_members_day_and_is_sent_under_their_p
                     ws: WS,
                     owner: ME,
                     text: "写同步",
-                    source: "you",
                     writer: ME,
                     parent: Some(&goal),
-                    ..Default::default()
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
                 },
                 now(),
             )
@@ -500,4 +504,46 @@ fn one_brief_per_member_and_day() {
     e.round(local(2027, 2, 3, 8, 30));
     e.round(local(2027, 2, 3, 8, 45));
     assert_eq!(e.notes().len(), 1);
+}
+
+#[test]
+fn morning_brief_includes_steve_working_on_section() {
+    let e = env();
+    let goal_id = e.add(ME, "Publish release pipeline", |t| {
+        t.kind = "goal";
+        t.assignee = steve_types::TodoAssignee::Steve;
+    });
+    e.e.store()
+        .write(|tx| {
+            todo::create(
+                tx,
+                &todo::NewTodo {
+                    ws: WS,
+                    owner: ME,
+                    text: "Run canary smoke tests",
+                    kind: "todo",
+                    parent: Some(&goal_id),
+                    assignee: steve_types::TodoAssignee::Steve,
+                    writer: ME,
+                    ..todo::NewTodo::with_origin(steve_types::TodoOrigin::requested_owner())
+                },
+                now(),
+            )
+        })
+        .unwrap();
+
+    let body =
+        e.e.store()
+            .read(|c| {
+                let zone = todo::Zone::for_user(c, WS, Some(ME))?;
+                let agenda = brief::day_agenda(c, WS, ME, zone, now())?;
+                assert_eq!(agenda.steve_goals.len(), 1);
+                assert_eq!(agenda.steve_goals[0].total, 1);
+                assert!(agenda.goals.is_empty());
+                Ok::<_, steve_store::StoreError>(brief::render(&agenda))
+            })
+            .unwrap();
+
+    assert!(body.contains("Steve 在推进") || body.contains("Steve is working on"));
+    assert!(body.contains("Publish release pipeline · 0/1"));
 }

@@ -1,4 +1,4 @@
-/* Single-connection detail view (#/integrations/connections/:id?focus=<domain>):
+/* Single-connection detail view (#/settings/connections/connections/:id?focus=<domain>):
  * one account = one card, showing only the capabilities this connection actually has, direct jumps to its linked data,
  * live capability toggles, and abnormal-only status badges. */
 import { useEffect, useState } from "react"
@@ -26,7 +26,8 @@ import { Spinner } from "@/components/ui/spinner"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Badge } from "@/components/affect/badge-clean"
 import { IntegrationRow } from "@/components/affect/integration-settings-clean"
-import { Disclosure, Empty, go, Group, Page, Row, SectionLabel } from "@/ui"
+import { Disclosure, Empty, go, Group, Row, SectionLabel } from "@/ui"
+import { SettingsFrame } from "@/settings-shell"
 import { Select } from "@/view-shared"
 import { t as tr, useT } from "@/i18n"
 import { tm, toast } from "@/store"
@@ -146,7 +147,7 @@ export function formatLinkedSub(link: ILinkedSummary, t: ReturnType<typeof useT>
 const DOMAIN_LINK_HREF: Partial<Record<DomainId, string>> = {
   calendar: "#/calendar",
   mail: "#/mail",
-  repo: "#/github",
+  repo: "#/settings/connections/github",
   directory: "#/orgs",
   docs: "#/knowledge",
 }
@@ -306,24 +307,25 @@ export function ConnectionDetailView({
   x,
   reload,
   onDisconnect,
+  back: backProp,
+  paneId = "connections",
 }: {
   connId: string
   focus?: string
   x: Integrations
   reload: () => void
   onDisconnect: (req: DisconnectRequest) => void
+  back?: [string, string]
+  paneId?: string
 }) {
   const t = useT()
   const resolved = findResolvedConnection(x, connId)
-  const back: [string, string] = ["#/integrations", t("integrations:page.title")]
+  const back: [string, string] = backProp ?? ["#/settings/connections", t("integrations:page.title")]
   if (!resolved) {
-    return (
-      <Page title={t("integrations:page.title")} back={back}>
-        <Empty title={t("integrations:detail.notFound")} sub={t("integrations:detail.notFoundSub")} />
-      </Page>
-    )
+    const empty = <Empty title={t("integrations:detail.notFound")} sub={t("integrations:detail.notFoundSub")} />
+    return <SettingsFrame title={back[1]} back={back} wide paneId={paneId}>{empty}</SettingsFrame>
   }
-  return <DetailBody resolved={resolved} focus={focus} x={x} reload={reload} onDisconnect={onDisconnect} />
+  return <DetailBody resolved={resolved} focus={focus} x={x} reload={reload} onDisconnect={onDisconnect} back={back} paneId={paneId} />
 }
 
 function DetailBody({
@@ -332,12 +334,16 @@ function DetailBody({
   x,
   reload,
   onDisconnect,
+  back,
+  paneId,
 }: {
   resolved: ResolvedConnection
   focus?: string
   x: Integrations
   reload: () => void
   onDisconnect: (req: DisconnectRequest) => void
+  back: [string, string]
+  paneId: string
 }) {
   const t = useT()
   const c = resolved.connection
@@ -365,8 +371,8 @@ function DetailBody({
 
   const C = useHubQuery(
     ["integrations", "channels", "detail", c.id],
-    () => (hasIm ? channelsApi.accounts() : Promise.resolve([])),
-    { events: ["connection", "space", "channel"] },
+    () => (hasIm ? channelsApi.accounts(x) : Promise.resolve([])),
+    { events: ["connection", "channel", "persona"], refetchOnVisible: true },
   )
   const chans = C.data ?? null
   const chan = chans?.find((a) => a.connection.id === c.id) ?? null
@@ -419,8 +425,10 @@ function DetailBody({
   }
 
   const handle = displayableHandle(c)
+  const tenant = c.tenant_name?.trim()
   const metaParts: string[] = [resolved.providerName]
   if (c.plugin_id && c.plugin_id !== resolved.providerId) metaParts.push(c.plugin_id)
+  if (tenant && tenant !== name && tenant !== resolved.providerName) metaParts.push(tenant)
   if (c.identity === "bot") metaParts.push(t("integrations:view.botTag"))
   if (handle) metaParts.push(handle)
 
@@ -429,44 +437,40 @@ function DetailBody({
   const showPermissions = c.installed && (missing.length > 0 || c.status === "reauth")
   const primaryDomain = resolved.domains[0] ?? "im"
 
-  return (
-    <Page
-      title={
-        <span className="inline-flex flex-wrap items-center gap-2.5">
-          <span>{name}</span>
-          <AttentionBadge attention={resolved.attention} />
-        </span>
-      }
-      sub={metaParts.join(" · ")}
-      lead={
-        <span className="grid size-11 place-items-center rounded-xl bg-card shadow-[var(--lift)]">
-          <DomainGlyph domain={primaryDomain} className="size-5 text-muted-foreground" />
-        </span>
-      }
-      toolbar={
-        <div className="flex flex-wrap items-center gap-1.5">
-          {app?.console_url && (
-            <Button size="sm" variant="ghost" nativeButton={false} render={<a href={app.console_url} target="_blank" rel="noreferrer noopener" />}>
-              {t("integrations:inst.console")}<ExternalLinkIcon className="size-3.5" />
-            </Button>
-          )}
-          {c.installed && c.status !== "revoked" && (
-            <>
-              <Button size="sm" variant="outline" disabled={testBusy} onClick={() => void runTest()} data-conn-test>
-                {testBusy ? <Spinner className="size-3.5" /> : <RefreshCwIcon className="size-3.5" />}
-                {t("integrations:detail.test")}
-              </Button>
-              <Button size="sm" variant="outline" disabled={pauseBusy} onClick={() => void togglePause()} data-conn-pause>
-                {pauseBusy ? <Spinner className="size-3.5" /> : c.status === "paused" ? <PlayIcon className="size-3.5" /> : <PauseIcon className="size-3.5" />}
-                {c.status === "paused" ? t("integrations:detail.resume") : t("integrations:detail.pause")}
-              </Button>
-            </>
-          )}
-        </div>
-      }
-      back={["#/integrations", t("integrations:page.title")]}
-      max={760}
-    >
+  const titleNode = (
+    <span className="inline-flex flex-wrap items-center gap-2.5">
+      <span>{name}</span>
+      <AttentionBadge attention={resolved.attention} />
+    </span>
+  )
+  const leadNode = (
+    <span className="grid size-11 place-items-center rounded-xl bg-card shadow-[var(--lift)]">
+      <DomainGlyph domain={primaryDomain} className="size-5 text-muted-foreground" />
+    </span>
+  )
+  const toolbarNode = (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {app?.console_url && (
+        <Button size="sm" variant="ghost" nativeButton={false} render={<a href={app.console_url} target="_blank" rel="noreferrer noopener" />}>
+          {t("integrations:inst.console")}<ExternalLinkIcon className="size-3.5" />
+        </Button>
+      )}
+      {c.installed && c.status !== "revoked" && (
+        <>
+          <Button size="sm" variant="outline" disabled={testBusy} onClick={() => void runTest()} data-conn-test>
+            {testBusy ? <Spinner className="size-3.5" /> : <RefreshCwIcon className="size-3.5" />}
+            {t("integrations:detail.test")}
+          </Button>
+          <Button size="sm" variant="outline" disabled={pauseBusy} onClick={() => void togglePause()} data-conn-pause>
+            {pauseBusy ? <Spinner className="size-3.5" /> : c.status === "paused" ? <PlayIcon className="size-3.5" /> : <PauseIcon className="size-3.5" />}
+            {c.status === "paused" ? t("integrations:detail.resume") : t("integrations:detail.pause")}
+          </Button>
+        </>
+      )}
+    </div>
+  )
+  const body = (
+    <>
       {clean && <CleanupDialog target={{ connection_id: c.id }} name={name} onClose={() => setClean(false)} onDone={() => setClean(false)} />}
 
       <div className="flex flex-col gap-6" data-connection-detail={c.id} data-connection-focus={focus ?? ""}>
@@ -539,7 +543,7 @@ function DetailBody({
                   hint={t(enabledCaps.includes("msg.send_as_user") ? "accounts:writePolicy.hubOnNote" : "accounts:writePolicy.hubOffNote")}
                   data-hub-write-policy={enabledCaps.includes("msg.send_as_user") ? "on" : "off"}
                 >
-                  <a href={"#/accounts/" + c.account_id} className="inline-flex items-center gap-1 type-footnote text-muted-foreground hover:text-foreground">
+                  <a href={"#/settings/connections/accounts/" + c.account_id} className="inline-flex items-center gap-1 type-footnote text-muted-foreground hover:text-foreground">
                     {t("accounts:writePolicy.manage")}<ChevronRightIcon className="size-4 text-tertiary" />
                   </a>
                 </IntegrationRow>
@@ -659,7 +663,12 @@ function DetailBody({
           </div>
         </div>
       </div>
-    </Page>
+    </>
+  )
+  return (
+    <SettingsFrame title={titleNode} sub={metaParts.join(" · ")} lead={leadNode} toolbar={toolbarNode} back={back} wide paneId={paneId}>
+      {body}
+    </SettingsFrame>
   )
 }
 
@@ -751,7 +760,7 @@ function ChannelSettingsBlock({
   const spaces = allSpaces ?? chan.spaces
 
   return (
-    <div className="mt-4 flex flex-col gap-2" data-channel-settings>
+    <div className="mt-4 flex flex-col gap-2" data-channel-settings data-spaces-loaded={kind !== "you" || !chan.trigger || allSpaces !== null ? "true" : "false"}>
       <SectionLabel className="mb-0">{t("integrations:detail.channelSettings")}</SectionLabel>
       <Group>
         <Row title={kind === "steve" ? t("integrations:inst.defaultNew") : t("integrations:inst.defaultAny")} data-default-role={v}>

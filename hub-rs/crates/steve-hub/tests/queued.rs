@@ -45,12 +45,29 @@ impl Env {
         )
     }
 
-    /// Prompt texts the fake agent received, in order.
-    fn prompts(&self) -> Vec<String> {
+    fn events_log(&self) -> Vec<Value> {
         std::fs::read_to_string(&self.log)
             .unwrap_or_default()
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect()
+    }
+
+    fn first_spawn_pid(&self) -> Option<i32> {
+        self.events_log()
+            .into_iter()
+            .find_map(|m| m["spawn"]["pid"].as_i64())
+            .and_then(|pid| i32::try_from(pid).ok())
+    }
+
+    fn has_method(&self, method: &str) -> bool {
+        self.events_log().into_iter().any(|m| m["method"] == method)
+    }
+
+    /// Prompt texts the fake agent received, in order.
+    fn prompts(&self) -> Vec<String> {
+        self.events_log()
+            .into_iter()
             .filter(|m| m["method"] == "session/prompt")
             .map(|m| {
                 m["params"]["prompt"]
@@ -106,7 +123,15 @@ impl Env {
     }
 }
 
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
 async fn start() -> Env {
+    start_with_env(&[]).await
+}
+
+async fn start_with_env(extra_env: &[(&str, String)]) -> Env {
     steve_modules::net::forbid_in_this_process();
     let home = tempfile::tempdir().expect("tmp");
     let h = home.path().to_path_buf();
@@ -117,9 +142,22 @@ async fn start() -> Env {
     assert_ne!(port, 8440);
     let fake = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../steve-acp/tests/fake-acp.js");
     let log = h.join("acp.log");
-    // the adapter inherits the process env: the log path goes there
-    // SAFETY: this file has one test, so one Hub per process sets it, before any adapter starts
-    unsafe { std::env::set_var("FAKE_ACP_LOG", &log) };
+    let adapter = h.join("fake-acp.sh");
+    let mut script = format!(
+        "#!/bin/sh\nexport FAKE_ACP_LOG={}\n",
+        shell_quote(&log.display().to_string())
+    );
+    for (k, v) in extra_env {
+        script.push_str(&format!("export {k}={}\n", shell_quote(v)));
+    }
+    script.push_str(&format!(
+        "exec node {} \"$@\"\n",
+        shell_quote(&fake.display().to_string())
+    ));
+    std::fs::write(&adapter, script).expect("write adapter wrapper");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod adapter wrapper");
     let mut vars: HashMap<String, String> = HashMap::new();
     for (k, v) in [
         ("HOME", h.display().to_string()),
@@ -136,7 +174,7 @@ async fn start() -> Env {
         // the local Node runs the sessions (the Hub runs none itself)
         ("STEVE_LOCAL_NODE_PORT", "0".into()),
         ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
-        ("STEVE_ADAPTER_CLAUDE", fake.display().to_string()),
+        ("STEVE_ADAPTER_CLAUDE", adapter.display().to_string()),
         ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
         ("STEVE_WEB_DIR", h.join("no-web").display().to_string()),
     ] {
@@ -198,6 +236,7 @@ async fn start() -> Env {
 
 /// An item whose first turn runs `goal` on the fake agent; returns its session id.
 async fn item(e: &Env, goal: &str) -> String {
+    let before = e.prompts().len();
     let (_, state) = e.call("GET", "/api/shell", None).await;
     let bot = state["bots"]
         .as_array()
@@ -228,6 +267,13 @@ async fn item(e: &Env, goal: &str) -> String {
         s["busy"] == true && s["status"] == "running"
     })
     .await;
+    let prompt_diag = steve_runtime::testkit::on_timeout(|| async {
+        format!(
+            "The adapter receives the item's opening prompt before returning: {:?}",
+            e.prompts()
+        )
+    });
+    eventually(prompt_diag, || async { e.prompts().len() == before + 1 }).await;
     sid
 }
 
@@ -368,4 +414,113 @@ async fn edit_withdraw_and_send_now_during_a_slow_turn() {
     ] {
         assert!(k.contains(&x.to_string()), "{x} in {k:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn send_now_during_adapter_startup_delivers_both_prompts_in_order() {
+    let gate_dir = tempfile::tempdir().expect("gate tmp");
+    let gate = gate_dir.path().join("load.gate");
+    let e = start_with_env(&[("FAKE_ACP_LOAD_GATE", gate.display().to_string())]).await;
+
+    let sid = item(&e, "初始 @say ready").await;
+    eventually("The initial turn completes.", || async {
+        e.session(&sid).await["busy"] == false
+    })
+    .await;
+    assert_eq!(e.prompts().len(), 1);
+
+    // Stop the idle adapter process so the next turn must re-open it via `session/load`, which
+    // deterministically stalls on `gate` while the Node is in `Phase::Starting`.
+    let pid = e.first_spawn_pid().expect("first fake-acp pid");
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("kill -TERM fake-acp");
+    assert!(killed.success(), "kill -TERM {pid}: {killed}");
+    eventually("Hub records adapter.exited diagnostic.", || async {
+        steve_store::testkit::hub::api::has_adapter_exited_diagnostic(&e.db, &sid).unwrap()
+    })
+    .await;
+
+    // Start the turn that re-opens the adapter, wait until `session/load` reaches the stalled
+    // handshake, then queue and `send-now` during that startup window.
+    let _ = say(&e, &sid, "第一轮 @sleep 20000").await;
+    eventually("Adapter #2 blocks in session/load startup.", || async {
+        e.has_method("session/load")
+    })
+    .await;
+    assert_eq!(e.session(&sid).await["busy"], true);
+    assert_eq!(e.session(&sid).await["status"], "running");
+    assert_eq!(e.prompts().len(), 1);
+
+    assert_eq!(say(&e, &sid, "第二轮").await, "queued");
+    let q = e.queued(&sid).await;
+    assert_eq!(q.len(), 1);
+    let qid = q[0]["id"].as_str().expect("queued id");
+    let (s, v) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{sid}/queued/{qid}/send-now"),
+            None,
+        )
+        .await;
+    assert_eq!((s, v["result"].as_str()), (200, Some("interrupted")), "{v}");
+
+    eventually(
+        "Cancel command reaches Node while startup is gated.",
+        || async {
+            steve_store::testkit::hub::api::has_finished_cancel_command(&e.db, &sid).unwrap()
+        },
+    )
+    .await;
+    assert_eq!(
+        e.prompts().len(),
+        1,
+        "startup was not aborted and Turn 1 has not started before opening finishes"
+    );
+
+    // Release `session/load` and verify both prompts arrive in order with cancel between them.
+    std::fs::write(&gate, "go").expect("open load gate");
+    let diag = steve_runtime::testkit::on_timeout(|| async {
+        format!(
+            "The adapter receives both prompts after startup interrupt: {:?}",
+            e.prompts()
+        )
+    });
+    eventually(diag, || async { e.prompts().len() == 3 }).await;
+    eventually("The session finishes both turns.", || async {
+        e.session(&sid).await["busy"] == false
+    })
+    .await;
+
+    assert_eq!(e.prompts()[1], "第一轮 @sleep 20000");
+    assert_eq!(e.prompts()[2], "第二轮");
+
+    let log = e.events_log();
+    let load_idx = log
+        .iter()
+        .position(|m| m["method"] == "session/load")
+        .expect("session/load");
+    let after_load = &log[load_idx + 1..];
+    let p1 = after_load
+        .iter()
+        .position(|m| {
+            m["method"] == "session/prompt"
+                && m["params"]["prompt"][0]["text"] == "第一轮 @sleep 20000"
+        })
+        .expect("prompt 1 after session/load");
+    let cancel = after_load
+        .iter()
+        .position(|m| m["method"] == "session/cancel")
+        .expect("cancel after prompt 1");
+    let p2 = after_load
+        .iter()
+        .position(|m| {
+            m["method"] == "session/prompt" && m["params"]["prompt"][0]["text"] == "第二轮"
+        })
+        .expect("prompt 2 after cancel");
+    assert!(
+        p1 < cancel && cancel < p2,
+        "expected prompt1 ({p1}) < cancel ({cancel}) < prompt2 ({p2}) in {after_load:?}"
+    );
 }

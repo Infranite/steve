@@ -16,14 +16,17 @@ pub mod account_rows;
 pub mod accounts;
 pub(crate) mod alarms;
 pub mod approval;
+pub mod attention_intake;
 mod attribute_rows;
 pub mod audit;
+pub mod auto_outputs;
 pub(crate) mod automation;
 mod backend;
 pub mod backup_policy;
 mod bot_rows;
 pub mod bots;
 mod catalog_rows;
+pub mod change_requests;
 pub mod changesets;
 pub mod channel_feed;
 pub mod channel_messages;
@@ -38,6 +41,7 @@ pub mod channel_write_policy;
 mod connection_rows;
 pub mod connections;
 mod contacts;
+pub mod conversation_scopes;
 #[cfg(feature = "testkit")]
 pub mod core_fixture;
 pub mod core_usage;
@@ -56,11 +60,13 @@ mod grant_rows;
 pub mod grants;
 pub mod health_watch;
 pub mod item_delivery;
+pub mod item_proposals;
 pub mod items;
 mod knowledge_references;
 pub mod links;
 pub mod mail;
 mod match_rules;
+pub mod member_settings;
 mod memory_index;
 mod merge_proposals;
 pub(crate) mod message_sources;
@@ -75,10 +81,13 @@ pub mod operations;
 pub mod parties;
 mod party_rows;
 mod passkey_rows;
+pub mod plugin_install_effects;
 #[cfg(test)]
 mod postgres;
+pub mod profile;
 mod project_rows;
 pub mod projects;
+pub mod proposals;
 pub(crate) mod read_models;
 pub mod realtime_output;
 pub mod reply_basis;
@@ -120,7 +129,7 @@ pub(crate) use backend::{Backend, Dialect, Json, Row};
 pub use bot_rows::{BotPrompt, BotRef, BotRows, ReplyBot};
 pub use catalog_rows::{DeviceIdentity, DeviceRows, PersonaIdentity, PersonaRows};
 pub use connection_rows::{ConnRow, ConnectionBrief, DirectoryConnection, HealthState};
-pub use contacts::{AccountIdentity, Contacts};
+pub use contacts::{AccountIdentity, Contacts, MePartyProof};
 pub use decisions::DecisionRows;
 pub use digest_notes::{DigestEntry, DigestNotes};
 pub use flow_rows::{FlowRow, FlowRows, NewFlowRow, NewTrigger, SchedulePatch};
@@ -128,16 +137,27 @@ pub use flow_sources::{FlowSources, SourceConfig};
 pub use flow_triggers::{DueTrigger, FlowTriggers};
 pub use flow_waits::{FlowWaits, NewWait};
 pub use grant_rows::{FlowGrant, GrantRows, NewVaultGrant, VaultGrant, VaultGrantRecord};
+pub use item_proposals::{
+    ItemProposalRow, NewItemProposal, PendingChatOrigin, PendingLinkSpec, ProposalStatus,
+    StoredProposalCandidate,
+};
 pub use knowledge_references::{
-    FileInfo, FileReads, ItemEvidence, MessageEvidence, ProjectRef, References, SessionEvidence,
+    FileInfo, FileReads, ItemEvidence, MessageEvidence, ProjectRef, References, RepoRef,
+    SessionEvidence, match_repo_ref,
 };
 pub use match_rules::{MatchRule, MatchRules, PrefixConfig};
+pub use member_settings::MemberSettings;
 pub use memory_index::{
     Added as AddedMemoryIndex, Index as MemoryIndexData, IndexedRange, MemoryIndex,
     Range as MemoryRange,
 };
-pub use merge_proposals::{ContactMerge, ContactMerges, MergeProposals, NewMergeProposal};
-pub use party_rows::{ContactQuery, NewParty, Party, PartyPatch};
+pub use merge_proposals::{
+    ContactMerge, ContactMerges, MergeProposals, NewMergeProposal, Proposal, ProposalMeta,
+};
+pub use party_rows::{
+    ActiveHumanNameIndex, CANONICAL_PARTY_MAX_HOPS, ContactQuery, NameMatch, NewParty, Party,
+    PartyPatch, normalize_human_name,
+};
 pub use passkey_rows::{PasskeyInfo, PasskeyRows};
 pub use project_rows::{ProjectRows, TagRows};
 pub use revisions::Revisions;
@@ -150,9 +170,9 @@ pub(crate) use sqlite::Sqlite;
 pub use steward_rows::{Key as StewardKey, Steward, Stewards};
 pub use systems::{System, Systems, builtin_system_name, is_builtin_system};
 pub use team_rows::{Details as TeamDetails, MembershipRow, SyncedTeam, TeamRef, Teams};
-pub use user_rows::{AuthSessions, UserRows};
+pub use user_rows::{AuthSessions, HUB_ADMIN_ROLE, UserRows, is_hub_admin_role};
 pub use workspace_settings::{HTTP_ALLOW_PRIVATE, WorkspaceSettings};
-pub use workspaces::{Members, Workspaces};
+pub use workspaces::{Members, WORKSPACE_OWNER_ROLE, Workspaces, is_workspace_owner_role};
 
 use crate::{BusEvent, Result, Store, StoreError};
 
@@ -166,9 +186,9 @@ pub struct R<'a> {
 /// The write transaction (or a scope of it).
 pub struct W<'a> {
     db: &'a mut dyn Backend,
-    store: &'a Store,
+    pub(crate) store: &'a Store,
     // SQLite repositories reuse the writer for SQLite-specific queries and fixtures.
-    pub(super) conn: &'a Connection,
+    pub(crate) conn: &'a Connection,
 }
 
 pub(crate) struct ReadConnection {
@@ -322,15 +342,60 @@ impl Drop for EndRead<'_> {
     }
 }
 
+#[cfg(any(test, feature = "testkit"))]
+impl<'a> R<'a> {
+    pub(crate) fn test_with_backend(conn: &'a Connection, db: &'a mut dyn Backend) -> Self {
+        Self {
+            db,
+            conn,
+            windows: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn split_for_test(&mut self) -> (&Connection, &mut dyn Backend) {
+        (self.conn, self.db)
+    }
+}
+
 impl<'a> W<'a> {
     #[cfg(feature = "testkit")]
     pub(crate) fn fixture_connection(&self) -> &Connection {
         self.conn
     }
 
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn test_with_backend(
+        store: &'a Store,
+        conn: &'a Connection,
+        db: &'a mut dyn Backend,
+    ) -> Self {
+        Self { db, store, conn }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn split_for_test(&mut self) -> (&Store, &Connection, &mut dyn Backend) {
+        (self.store, self.conn, self.db)
+    }
+
     /// Published after the commit; dropped if this write, or the scope it is in, rolls back.
     pub fn emit(&mut self, e: impl Into<BusEvent>) {
         self.store.emit_event(e.into());
+    }
+
+    /// Registers a rollback hook scoped to the current transaction or nested [`W::scope`].
+    ///
+    /// Hooks run in LIFO order if the enclosing scope (`ROLLBACK TO SAVEPOINT`) or root write
+    /// (`ROLLBACK` / panic unwind) aborts. When a nested scope succeeds (`RELEASE SAVEPOINT`), its
+    /// hooks move to the parent scope. Hooks are discarded without running once the root
+    /// transaction commits successfully. Callbacks must not re-enter the same `Store::write`,
+    /// because the writer mutex is still held while root rollback hooks run.
+    pub fn on_rollback(&mut self, f: impl FnOnce() + Send + 'static) {
+        let staged = self.store.try_stage_on_rollback(Box::new(f));
+        debug_assert!(staged, "a contract write has an active transaction");
+        if !staged {
+            tracing::error!("W::on_rollback called without an active write transaction frame");
+        }
     }
 
     pub(crate) fn diagnostic(&self, event: crate::diagnostics::Record) {
@@ -385,8 +450,16 @@ mod sealed {
             s: &S,
             mut visit: impl FnMut(&Row<'_>) -> Result<()>,
         ) -> Result<()> {
+            #[cfg(feature = "testkit")]
+            crate::testkit::record_read_statement();
             let db = self.db();
             let (sql, values) = db.dialect().render(s)?;
+            #[cfg(feature = "testkit")]
+            return db.query(&sql, &values, &mut |row| {
+                crate::testkit::record_read_row();
+                visit(row)
+            });
+            #[cfg(not(feature = "testkit"))]
             db.query(&sql, &values, &mut visit)
         }
 
@@ -474,6 +547,55 @@ impl sealed::Q for W<'_> {
     }
 }
 impl Read for W<'_> {}
+
+#[cfg(test)]
+pub(crate) fn lock_row_exclusive_query(
+    table: &'static str,
+    scope: Option<(&'static str, &str)>,
+    key_col: &'static str,
+    key_val: &str,
+) -> sea_query::SelectStatement {
+    use sea_query::ExprTrait as _;
+    let mut q = sea_query::Query::select();
+    q.column(key_col).from(table);
+    if let Some((ws_col, ws_val)) = scope {
+        q.and_where(sea_query::Expr::col(ws_col).eq(ws_val));
+    }
+    q.and_where(sea_query::Expr::col(key_col).eq(key_val))
+        .lock(sea_query::LockType::NoKeyUpdate);
+    q
+}
+
+impl W<'_> {
+    /// Acquires a row-level `FOR NO KEY UPDATE` lock
+    /// (`SELECT <key_col> FROM <table> WHERE ... FOR NO KEY UPDATE`) on MVCC backends
+    /// (`Dialect::Postgres`, where transactions run at `READ COMMITTED`), serializing row updates
+    /// without blocking or inverting PostgreSQL foreign-key `FOR KEY SHARE` checks. Returns
+    /// `Ok(true)` if the row was locked (or on SQLite, where write transactions already serialize
+    /// globally under `BEGIN IMMEDIATE` and reject row-lock clauses) and `Ok(false)` on
+    /// PostgreSQL when no matching row exists so callers can fail immediately with
+    /// [`StoreError::NotFound`] instead of performing an unlocked follow-up read.
+    pub(crate) fn lock_row_exclusive(
+        &mut self,
+        table: &'static str,
+        scope: Option<(&'static str, &str)>,
+        key_col: &'static str,
+        key_val: &str,
+    ) -> Result<bool> {
+        match sealed::Q::db(self).dialect() {
+            Dialect::Sqlite => {
+                let _ = (table, scope, key_col, key_val);
+                Ok(true)
+            }
+            #[cfg(test)]
+            Dialect::Postgres => {
+                let q = lock_row_exclusive_query(table, scope, key_col, key_val);
+                let found: Option<String> = self.one(&q, |row| row.get(0))?;
+                Ok(found.is_some())
+            }
+        }
+    }
+}
 
 pub mod node_jobs;
 pub mod node_write;

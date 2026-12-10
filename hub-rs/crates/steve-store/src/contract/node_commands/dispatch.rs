@@ -234,6 +234,23 @@ pub fn schedule_turn_retry(w: &mut W<'_>, turn: &str, at: i64) -> Result<()> {
     Ok(())
 }
 
+/// Pulls an unleased, waiting `start_turn` command's `retry_at` forward to `at` when its retry
+/// backoff is still in the future (e.g., when an `AfterPrompt` interrupt arrives during gateway
+/// backoff). Leaves commands already leased (`lease_generation > 0`) on their Node-requested backoff.
+pub fn expedite_start_turn(w: &mut W<'_>, op: &str, at: i64) -> Result<()> {
+    let mut q = Query::update();
+    q.table(TABLE)
+        .value("retry_at", at)
+        .value("updated", at)
+        .and_where(Expr::col("operation_id").eq(op))
+        .and_where(Expr::col("method").eq("start_turn"))
+        .and_where(Expr::col("state").eq("pending"))
+        .and_where(Expr::col("lease_generation").eq(0_i64))
+        .and_where(Expr::col("retry_at").gt(at));
+    w.exec(&q)?;
+    Ok(())
+}
+
 pub fn start_state(c: &mut impl Read, op: &str) -> Result<Option<(String, bool)>> {
     c.one(
         Query::select()
@@ -289,6 +306,34 @@ pub fn stop_commands(c: &mut impl Read, method: &str, attempt: &str) -> Result<(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?
     .unwrap_or_default())
+}
+
+pub struct CancelCommandSummary {
+    pub total: i64,
+    pub immediate: bool,
+}
+
+pub fn cancel_command_summary(c: &mut impl Read, attempt: &str) -> Result<CancelCommandSummary> {
+    let requests = c.all(
+        Query::select()
+            .column(("c", "request"))
+            .from_as(TABLE, "c")
+            .and_where(Expr::col(("c", "method")).eq("cancel"))
+            .and_where(Expr::col(("c", "target_attempt")).eq(attempt)),
+        |r| r.get::<String>(0),
+    )?;
+    let mut immediate = false;
+    for raw in &requests {
+        let cmd: steve_node_api::Command<steve_node_api::Cancel> = serde_json::from_str(raw)?;
+        match cmd.body.mode {
+            steve_node_api::CancelMode::Immediate => immediate = true,
+            steve_node_api::CancelMode::AfterPrompt => {}
+        }
+    }
+    Ok(CancelCommandSummary {
+        total: requests.len() as i64,
+        immediate,
+    })
 }
 
 pub fn exists(c: &mut impl Read, op: &str) -> Result<bool> {

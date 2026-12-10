@@ -8,16 +8,19 @@
 //! 2. after the composer answered, before its draft or question opens ([`crate::replies`]);
 //! 3. before it is sent, unless you approved it yourself ([`crate::outbound`]'s send).
 //!
-//! The send check also holds what the space's `reply_as_you` no longer allows (a draft made before you
-//! changed it). And when your own message comes in, every draft and card about an older message in
-//! that space that you are now there for closes as superseded ([`supersede`], “你已亲自回复”).
+//! The send check also holds what the space's `participation_mode` no longer allows (a draft made
+//! before you changed it). And when your own message comes in, every draft and card about an
+//! older message in that space that you are now there for closes as superseded ([`supersede`],
+//! “你已亲自回复”).
 //!
 //! You are engaged for a message when you said something after it (`Replied`) — in a private chat
 //! anything; in a group only what is linked to it ([`about`]): a reply to it or to its sender's
-//! message in its reply chain or its turn, @-mentioning its sender, or its sender going on right
-//! after you (nobody in between). Merely speaking in the group soon after it is not an answer: in a
-//! busy group your remark to someone else would silence everyone who spoke in the minutes before
-//! (the owner's decision of 2026-11-17, from the drafts they dismissed). Or you are engaged when you
+//! message in its reply chain or its turn, a sibling reply to the same parent message, a
+//! same-thread reply that does not target a message outside the thread, @-mentioning its sender,
+//! its sender going on right after you (nobody in between), or a direct unblocked reply within
+//! [`OWNER_LIVE_MS`] right after a message that @-mentioned you. Merely speaking in a busy group
+//! to someone else or after a third party interrupts is not an answer to earlier unrelated
+//! messages (the owner's decision from the drafts they dismissed). Or you are engaged when you
 //! said something shortly before it ([`OWNER_LIVE_MS`]) and it goes on with that conversation
 //! (`Live`): in a private chat always; in a group when it answers or @-mentions you, is in the reply
 //! chain of one of your messages, or nobody spoke between you and it. Spaces are judged by time, the
@@ -42,13 +45,19 @@
 //! The window lengths were swept with the offline reply eval (`examples/reply_eval.rs sweep`) on the
 //! operator's cases; see the constants. They are provisional: one day of cases.
 
+use std::collections::{HashMap, HashSet};
+
 use serde::Serialize;
 use serde_json::json;
-use steve_store::{Read, W, channel_message_repo::presence as repo};
+use steve_store::decision_repo::DecisionChange;
+use steve_store::{ProposalStatus, Read, StoreError, W, channel_message_repo::presence as repo};
+use steve_types::{
+    DecisionStatus, ITEM_PROPOSAL_SUBJECT_TYPE, ItemIntakePath, ItemProposalSettledChoice,
+};
 
 use crate::ChannelResult;
 use crate::respond::SUBJECT_MESSAGE;
-use crate::spaces::ReplyAsYou;
+use crate::spaces::ParticipationMode;
 
 /// You said something in the space this long before the message, and it goes on with that
 /// conversation: you are there. In a group, its sender answering you within this after you spoke is
@@ -92,7 +101,7 @@ pub const REASON_REPLIED: &str = "owner_replied";
 pub const REASON_REACTED: &str = "owner_reacted";
 pub const REASON_LIVE: &str = "owner_live";
 pub const REASON_MERGED: &str = "merged";
-pub const REASON_SETTING: &str = "reply_as_you";
+pub const REASON_SETTING: &str = "participation_mode";
 
 /// One message of a space, as the presence rules see it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -170,7 +179,9 @@ pub enum Stop {
     /// The sender went on: the message is answered with their later one, `into`.
     Merged { into: String },
     /// The space no longer lets Steve reply for you (gates 3 and 4).
-    Setting { reply_as_you: ReplyAsYou },
+    Setting {
+        participation_mode: ParticipationMode,
+    },
 }
 
 impl Stop {
@@ -245,14 +256,33 @@ fn chain(target: &Said, around: &[&Said]) -> Vec<String> {
 }
 
 /// Is what you said in `o`, after `target`, an answer to it? In a group only by how it is linked,
-/// never by time alone: `o` replies to it or to its sender's message in its reply chain or turn
-/// ([`chain`]), is in its thread without replying to someone else, @-mentions its sender, or its
-/// sender goes on right after `o` (the next message in the space is theirs, within `live_ms`).
+/// never by unrelated chatter alone: `o` replies to it or to its sender's message in its reply
+/// chain or turn ([`chain`]), replies to the same parent message as `target`, is in its thread
+/// without replying outside the thread, @-mentions its sender, its sender goes on right after `o`
+/// (the next message in the space is theirs, within `live_ms`), or `target` @-mentioned you and
+/// `o` follows directly within `live_ms` without quoting/`@`-ing someone else and with no third
+/// party speaking in between.
 fn about(target: &Said, o: &Said, around: &[&Said], live_ms: i64) -> bool {
     let chain = chain(target, around);
     let replies = o.reply_to.as_ref().is_some_and(|r| chain.contains(r));
-    let in_thread =
-        target.thread_key.is_some() && o.thread_key == target.thread_key && o.reply_to.is_none();
+    let sibling_reply = target
+        .reply_to
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .is_some_and(|r| o.reply_to.as_deref() == Some(r));
+    let same_thread = target
+        .thread_key
+        .as_deref()
+        .filter(|tk| !tk.is_empty())
+        .is_some_and(|tk| o.thread_key.as_deref() == Some(tk));
+    let replies_outside_thread = o.reply_to.as_deref().is_some_and(|r| {
+        around.iter().any(|s| {
+            s.external_id.as_deref() == Some(r)
+                && s.thread_key != target.thread_key
+                && !chain.iter().any(|c| c == r)
+        })
+    });
+    let in_thread = same_thread && !replies_outside_thread;
     let mentions = target
         .sender_account
         .as_ref()
@@ -262,7 +292,25 @@ fn about(target: &Said, o: &Said, around: &[&Said], live_ms: i64) -> bool {
         .filter(|s| s.id != o.id && s.at > o.at)
         .min_by_key(|s| s.at)
         .is_some_and(|n| n.sender == target.sender && n.at - o.at <= live_ms);
-    replies || in_thread || mentions || answered_back
+    let direct_unblocked_mention_reply = target.mentions_owner
+        && o.at > target.at
+        && o.at - target.at <= live_ms
+        && o.reply_to.as_deref().is_none_or(str::is_empty)
+        && (o.mentions.is_empty() || mentions)
+        && !around.iter().any(|s| {
+            s.id != target.id
+                && s.id != o.id
+                && !s.owner
+                && (target.sender.is_empty() || s.sender != target.sender)
+                && s.at > target.at
+                && s.at < o.at
+        });
+    replies
+        || sibling_reply
+        || in_thread
+        || mentions
+        || answered_back
+        || direct_unblocked_mention_reply
 }
 
 /// Are you there for `target` at `now`? `around`: the space's other messages from `live_ms` before
@@ -540,6 +588,9 @@ pub enum Answering<'a> {
     YouThere { before: i64, now: i64 },
     /// The answers to these messages (a turn answered as one).
     Messages(&'a [String]),
+    /// The answers and open `item_proposal` cards covered by a qualifying owner reaction on these
+    /// messages at `now`.
+    ReactedMessages { ids: &'a [String], now: i64 },
     /// Every answer in the space (it no longer lets Steve reply for you).
     All,
 }
@@ -548,6 +599,7 @@ pub enum Answering<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupersedeCaller {
     OwnerMessage,
+    PeerFollowUp,
     Reaction,
     LaterTurn,
     Setting,
@@ -557,6 +609,7 @@ impl SupersedeCaller {
     pub const fn code(self) -> &'static str {
         match self {
             Self::OwnerMessage => "owner_message",
+            Self::PeerFollowUp => "peer_follow_up",
             Self::Reaction => "reaction",
             Self::LaterTurn => "later_turn",
             Self::Setting => "setting",
@@ -618,21 +671,136 @@ impl Drop for WriteLockTimer {
     }
 }
 
-/// Pending drafts and hand-off cards selected by [`plan_supersede`] to close.
+/// Open `item_proposal` decision card in a channel space selected by [`plan_supersede`] to close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingProposal {
+    pub proposal_id: String,
+    pub decision_id: String,
+    pub path: ItemIntakePath,
+    pub first_at: i64,
+    pub last_at: i64,
+    pub total_count: i64,
+    pub reason: &'static str,
+    pub source_messages: Vec<String>,
+}
+
+/// Pending drafts, hand-off cards, and `item_proposal` cards selected by [`plan_supersede`] to close.
 #[derive(Default)]
 pub struct SupersessionPlan {
     pub drafts: Vec<repo::PendingAnswer>,
     pub asks: Vec<repo::PendingHandoff>,
+    pub proposals: Vec<PendingProposal>,
 }
 
 impl SupersessionPlan {
     pub fn is_empty(&self) -> bool {
-        self.drafts.is_empty() && self.asks.is_empty()
+        self.drafts.is_empty() && self.asks.is_empty() && self.proposals.is_empty()
     }
 }
 
-/// Read-only phase of supersession: finds pending drafts and open hand-off cards in `space`
-/// covered by `what` without acquiring the SQLite writer lock.
+fn proposal_source_messages(links: &[steve_store::PendingLinkSpec]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for link in links {
+        if link.predicate == "from" && link.object_kind == "chan_message" {
+            let id = link.object_id.trim();
+            if !id.is_empty() && seen.insert(id.to_owned()) {
+                out.push(id.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn cached_owner_engaged<'a>(
+    r: &mut impl Read,
+    ws: &str,
+    src: &str,
+    now: i64,
+    cache: &'a mut HashMap<String, Option<Engaged>>,
+) -> ChannelResult<&'a Option<Engaged>> {
+    if !cache.contains_key(src) {
+        let e = owner_engaged(r, ws, src, now)?;
+        cache.insert(src.to_owned(), e);
+    }
+    Ok(cache.get(src).expect("inserted above"))
+}
+
+fn direct_handled_reason(
+    r: &mut impl Read,
+    ws: &str,
+    src: &str,
+    now: i64,
+    cache: &mut HashMap<String, Option<Engaged>>,
+) -> ChannelResult<Option<&'static str>> {
+    let engaged = cached_owner_engaged(r, ws, src, now, cache)?.clone();
+    match engaged {
+        Some(Engaged::Replied { .. }) => Ok(Some(REASON_REPLIED)),
+        Some(Engaged::Reacted { .. }) => Ok(Some(REASON_REACTED)),
+        // `Engaged::Live` reflects owner speech *before* `src` and must not supersede proposals on
+        // its own, but still re-check reactions in case `engaged` short-circuited on `Live`.
+        Some(Engaged::Live { .. }) => Ok(crate::incoming_reactions::owner_reacted(r, ws, src)?
+            .is_some()
+            .then_some(REASON_REACTED)),
+        None => Ok(None),
+    }
+}
+
+fn owner_handled_proposal_source_with_cache(
+    r: &mut impl Read,
+    ws: &str,
+    src: &str,
+    now: i64,
+    cache: &mut HashMap<String, Option<Engaged>>,
+) -> ChannelResult<Option<&'static str>> {
+    if let Some(reason) = direct_handled_reason(r, ws, src, now, cache)? {
+        return Ok(Some(reason));
+    }
+    if let Some(into) = merged_into(r, src)? {
+        return direct_handled_reason(r, ws, &into, now, cache);
+    }
+    Ok(None)
+}
+
+/// Returns `Some("owner_replied" | "owner_reacted")` when the owner explicitly replied to or
+/// manually reacted to inbound channel message `src` (or the merged turn holding it). Never
+/// treats pre-message [`Engaged::Live`] presence alone as handling an `item_proposal`.
+pub(crate) fn owner_handled_proposal_source(
+    r: &mut impl Read,
+    ws: &str,
+    src: &str,
+    now: i64,
+) -> ChannelResult<Option<&'static str>> {
+    let mut cache = HashMap::new();
+    owner_handled_proposal_source_with_cache(r, ws, src, now, &mut cache)
+}
+
+/// Read-only check for whether `space` has any pending draft/failed reply, open `ask` hand-off
+/// card, or open `item_proposal` card for an inbound message written before `before`. Uses indexed
+/// read queries without loading message history or acquiring the writer lock.
+pub(crate) fn has_pending_supersession(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+    before: i64,
+) -> ChannelResult<bool> {
+    let (drafts, asks) = repo::supersession(
+        r,
+        ws,
+        space,
+        repo::Supersede::Before(before),
+        SUBJECT_MESSAGE,
+    )?;
+    if !drafts.is_empty() || !asks.is_empty() {
+        return Ok(true);
+    }
+    let scope_key = format!("space:{space}");
+    let proposals = steve_store::item_proposal_repo::find_open_for_scope(r, ws, &scope_key)?;
+    Ok(proposals.iter().any(|p| p.item_id.is_none()))
+}
+
+/// Read-only phase of supersession: finds pending drafts, open hand-off cards, and open
+/// `item_proposal` cards in `space` covered by `what` without acquiring the SQLite writer lock.
 pub fn plan_supersede(
     r: &mut impl Read,
     ws: &str,
@@ -641,25 +809,27 @@ pub fn plan_supersede(
 ) -> ChannelResult<SupersessionPlan> {
     let filter = match &what {
         Answering::YouThere { before, .. } => repo::Supersede::Before(*before),
-        Answering::Messages(ids) => repo::Supersede::Messages(ids),
+        Answering::Messages(ids) | Answering::ReactedMessages { ids, .. } => {
+            repo::Supersede::Messages(ids)
+        }
         Answering::All => repo::Supersede::All,
     };
     let (drafts, asks) = repo::supersession(r, ws, space, filter, SUBJECT_MESSAGE)?;
-    if drafts.is_empty() && asks.is_empty() {
+    let open_proposals = match &what {
+        Answering::YouThere { .. } | Answering::ReactedMessages { .. } => {
+            steve_store::item_proposal_repo::find_open_for_scope(r, ws, &format!("space:{space}"))?
+        }
+        Answering::Messages(_) | Answering::All => Vec::new(),
+    };
+    if drafts.is_empty() && asks.is_empty() && open_proposals.is_empty() {
         return Ok(SupersessionPlan::default());
     }
-    // after your message: only what you are there for now (in a group, what you said is about it)
-    let mut there = std::collections::HashMap::new();
+    let mut engagement: HashMap<String, Option<Engaged>> = HashMap::new();
     let mut closes = |r: &mut _, src: &str| -> ChannelResult<bool> {
         let Answering::YouThere { now, .. } = &what else {
             return Ok(true);
         };
-        if let Some(v) = there.get(src) {
-            return Ok(*v);
-        }
-        let v = owner_engaged(r, ws, src, *now)?.is_some();
-        there.insert(src.to_string(), v);
-        Ok(v)
+        Ok(cached_owner_engaged(r, ws, src, *now, &mut engagement)?.is_some())
     };
     let mut planned_drafts = Vec::new();
     for row in drafts {
@@ -673,28 +843,137 @@ pub fn plan_supersede(
             planned_asks.push(row);
         }
     }
+    let mut planned_proposals = Vec::new();
+    for row in open_proposals {
+        if row.status != ProposalStatus::Open
+            || row.item_id.is_some()
+            || row.candidate.chat_origin.is_some()
+        {
+            continue;
+        }
+        let source_messages = proposal_source_messages(&row.candidate.links);
+        if source_messages.is_empty() {
+            continue;
+        }
+        let mut src_ats = Vec::with_capacity(source_messages.len());
+        let mut valid_sources = true;
+        for src in &source_messages {
+            let Some((s, msg_space, _)) = said(r, ws, src)? else {
+                valid_sources = false;
+                break;
+            };
+            if msg_space != space || s.owner {
+                valid_sources = false;
+                break;
+            }
+            src_ats.push((src.clone(), s.at));
+        }
+        if !valid_sources {
+            continue;
+        }
+        let Some(decision) = steve_store::DecisionRows(r).get(&row.decision_id)? else {
+            continue;
+        };
+        if decision.workspace_id != ws
+            || decision.status != DecisionStatus::Open
+            || decision.subject_type != ITEM_PROPOSAL_SUBJECT_TYPE
+            || decision.item_id.is_some()
+        {
+            continue;
+        }
+        let reason = match &what {
+            Answering::YouThere { before, now } => {
+                if !src_ats.iter().any(|(_, at)| *at < *before) {
+                    continue;
+                }
+                let mut any_replied = false;
+                let mut all_covered = true;
+                for (src, _) in &src_ats {
+                    match owner_handled_proposal_source_with_cache(
+                        r,
+                        ws,
+                        src,
+                        *now,
+                        &mut engagement,
+                    )? {
+                        Some(REASON_REPLIED) => any_replied = true,
+                        Some(_) => {}
+                        None => {
+                            all_covered = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_covered {
+                    continue;
+                }
+                if any_replied {
+                    REASON_REPLIED
+                } else {
+                    REASON_REACTED
+                }
+            }
+            Answering::ReactedMessages { ids, now } => {
+                let mut touched_by_reaction = false;
+                let mut all_covered = true;
+                for (src, _) in &src_ats {
+                    let in_reacted_ids = ids.iter().any(|id| id == src)
+                        || merged_into(r, src)?
+                            .is_some_and(|into| ids.iter().any(|id| id == &into));
+                    if in_reacted_ids {
+                        touched_by_reaction = true;
+                        continue;
+                    }
+                    if owner_handled_proposal_source_with_cache(r, ws, src, *now, &mut engagement)?
+                        .is_none()
+                    {
+                        all_covered = false;
+                        break;
+                    }
+                }
+                if !touched_by_reaction || !all_covered {
+                    continue;
+                }
+                REASON_REACTED
+            }
+            Answering::Messages(_) | Answering::All => continue,
+        };
+        planned_proposals.push(PendingProposal {
+            proposal_id: row.id,
+            decision_id: row.decision_id,
+            path: row.path,
+            first_at: row.first_at,
+            last_at: row.last_at,
+            total_count: row.total_count,
+            reason,
+            source_messages,
+        });
+    }
     Ok(SupersessionPlan {
         drafts: planned_drafts,
         asks: planned_asks,
+        proposals: planned_proposals,
     })
 }
 
-/// Counts of drafts discarded and hand-off/approval decisions closed by [`apply_supersede`].
+/// Counts of drafts discarded, hand-off/approval/proposal decisions closed by [`apply_supersede`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AppliedSupersession {
     pub discarded: usize,
     pub closed: usize,
+    pub proposals_closed: usize,
 }
 
 impl AppliedSupersession {
     pub fn any(self) -> bool {
-        self.discarded > 0 || self.closed > 0
+        self.discarded > 0 || self.closed > 0 || self.proposals_closed > 0
     }
 }
 
-/// Write phase of supersession: discards planned drafts and expires planned hand-off cards inside
-/// an active write transaction. Every target is re-checked atomically (`delivery::transition` /
-/// [`settle`]) so concurrent state changes between [`plan_supersede`] and this write stay safe.
+/// Write phase of supersession: discards planned drafts and closes planned hand-off and
+/// `item_proposal` cards inside an active write transaction. Every target is re-checked atomically
+/// (`delivery::transition`, `item_proposals` state/fold identity, and [`DecisionRows::apply`]) so
+/// concurrent state changes between [`plan_supersede`] and this write stay safe.
 pub fn apply_supersede(
     tx: &mut W<'_>,
     ws: &str,
@@ -746,6 +1025,96 @@ pub fn apply_supersede(
             )?;
             steve_store::channel_message_repo::emit(tx, ws, space, src);
         }
+    }
+    let mut settled_proposals: Vec<(ItemIntakePath, i64)> = Vec::new();
+    for prop in &plan.proposals {
+        let Some(current) = steve_store::item_proposal_repo::get(tx, ws, &prop.proposal_id)? else {
+            continue;
+        };
+        if current.status != ProposalStatus::Open
+            || current.item_id.is_some()
+            || current.decision_id != prop.decision_id
+            || current.last_at != prop.last_at
+            || current.total_count != prop.total_count
+        {
+            continue;
+        }
+        let Some(decision) = steve_store::DecisionRows(tx).get(&prop.decision_id)? else {
+            continue;
+        };
+        if decision.workspace_id != ws
+            || decision.status != DecisionStatus::Open
+            || decision.subject_type != ITEM_PROPOSAL_SUBJECT_TYPE
+            || decision.item_id.is_some()
+        {
+            continue;
+        }
+        let prop_why = if prop.reason == REASON_REACTED {
+            BY_REACTED
+        } else {
+            why
+        };
+        let result = json!({
+            "reason": prop.reason,
+            "superseded": prop_why,
+            "by": by,
+        });
+        if !steve_store::DecisionRows(tx).apply(
+            &decision,
+            DecisionChange::Supersede,
+            &result,
+            None,
+        )? {
+            continue;
+        }
+        if !steve_store::item_proposal_repo::mark_status(
+            tx,
+            ws,
+            &prop.proposal_id,
+            ProposalStatus::Superseded,
+        )? {
+            return Err(StoreError::Rejected(format!(
+                "item_proposal {} state changed during supersession",
+                prop.proposal_id
+            ))
+            .into());
+        }
+        applied.closed += 1;
+        applied.proposals_closed += 1;
+        steve_store::audit_repo::record(
+            tx,
+            ws,
+            "steve",
+            "item_proposal.superseded",
+            &prop.proposal_id,
+            &json!({
+                "why": prop_why,
+                "reason": prop.reason,
+                "by": by,
+                "decision": prop.decision_id,
+                "space": space,
+                "messages": prop.source_messages,
+            }),
+        )?;
+        for src in &prop.source_messages {
+            steve_store::channel_message_repo::emit(tx, ws, space, src);
+        }
+        settled_proposals.push((current.path, current.first_at));
+    }
+    if !settled_proposals.is_empty() {
+        let open_count = steve_store::item_proposal_repo::count_open(tx, ws)?;
+        let now = steve_store::now();
+        for (path, first_at) in settled_proposals {
+            metrics::counter!(
+                "steve_item_proposal_settled_total",
+                "path" => path.as_str(),
+                "choice" => ItemProposalSettledChoice::Superseded.as_str(),
+            )
+            .increment(1);
+            metrics::histogram!("steve_item_proposal_age_seconds")
+                .record(((now - first_at).max(0) as f64) / 1000.0);
+        }
+        metrics::gauge!("steve_item_proposals_open").set(open_count as f64);
     }
     Ok(applied)
 }
@@ -888,8 +1257,8 @@ pub fn answered_message(c: &mut impl Read, ws: &str, out: &str) -> ChannelResult
 }
 
 /// Gates 3 and 4 for outbound message `out` in your name answering someone else's message: the
-/// space's `reply_as_you` (a reply in your name is your own account speaking), then [`stop`]. `None`
-/// for anything else.
+/// space's `participation_mode` (a reply in your name is your own account speaking), then [`stop`].
+/// `None` for anything else.
 pub fn stop_out(c: &mut impl Read, ws: &str, out: &str, now: i64) -> ChannelResult<Option<Stop>> {
     let Some(src) = answered_message(c, ws, out)? else {
         return Ok(None);
@@ -897,10 +1266,12 @@ pub fn stop_out(c: &mut impl Read, ws: &str, out: &str, now: i64) -> ChannelResu
     let space = steve_store::channel_message_repo::space_of(c, ws, out)?
         .ok_or_else(|| steve_modules::ApiError::not_found("消息"))?;
     let set = steve_store::channel_spaces::preferences::settings(c, &space)?
-        .and_then(|settings| settings.reply_as_you.as_deref().and_then(ReplyAsYou::parse))
+        .map(|settings| settings.participation_mode)
         .unwrap_or_default();
-    if set != ReplyAsYou::Draft {
-        return Ok(Some(Stop::Setting { reply_as_you: set }));
+    if set != ParticipationMode::Active {
+        return Ok(Some(Stop::Setting {
+            participation_mode: set,
+        }));
     }
     stop(c, ws, &src, now)
 }
@@ -1120,12 +1491,11 @@ mod tests {
         }
     }
 
-    /// Case-shaped: a group of six; someone @-s several people including you; you speak 27 s later
-    /// and again a minute later, quoting nobody and @-ing nobody, and the next voices are other
-    /// people's. That is not an answer to them: the message still reaches you (a card or a draft),
-    /// where the old window rule silenced it. Had you quoted it, it would be answered.
+    /// Direct unblocked group reply after an @-mention counts within `W`; negative bounds
+    /// (third-party interruption, non-@ message, past `W`, mentioning/quoting someone else) stay
+    /// unanswered (`None`).
     #[test]
-    fn in_a_group_a_cc_is_not_answered_by_you_talking_nearby() {
+    fn in_a_group_unblocked_direct_reply_to_mention_counts_and_blockers_hold() {
         let mut t = s("t", 1_000_000, false, "b");
         t.mentions_owner = true;
         t.sender_account = Some("acc_b".into());
@@ -1133,11 +1503,161 @@ mod tests {
         let you2 = s("o2", 1_000_000 + 69_200, true, "me");
         let c = s("c", 1_000_000 + 241_300, false, "c");
         let d = s("d", 1_000_000 + 250_200, false, "d");
-        let around = [you1.clone(), you2.clone(), c.clone(), d.clone()];
-        assert_eq!(engaged(false, &t, &around, 1_000_000 + 600_000, W), None);
+
+        // Positive: nobody spoke strictly between t and you1 -> unblocked direct reply.
+        assert!(matches!(
+            engaged(
+                false,
+                &t,
+                &[you1.clone(), you2.clone(), c.clone(), d.clone()],
+                1_000_000 + 600_000,
+                W,
+            ),
+            Some(Engaged::Replied { .. })
+        ));
+
+        // Positive: same sender sending a burst follow-up before you1 does not block it.
+        let b2 = s("b2", 1_000_000 + 10_000, false, "b");
+        assert!(matches!(
+            engaged(false, &t, &[b2, you1.clone()], 1_000_000 + 600_000, W,),
+            Some(Engaged::Replied { .. })
+        ));
+
+        // Negative 1: third party interrupts strictly between t and you1 -> still unanswered.
+        let blocker = s("blk", 1_000_000 + 12_000, false, "c");
+        assert_eq!(
+            engaged(
+                false,
+                &t,
+                &[blocker.clone(), you1.clone(), c.clone(), d.clone()],
+                1_000_000 + 600_000,
+                W,
+            ),
+            None
+        );
+        // Explicitly quoting t still counts even after an interruption.
         let mut quoted = you2.clone();
         quoted.reply_to = t.external_id.clone();
-        assert!(engaged(false, &t, &[you1, quoted, c, d], 1_000_000 + 600_000, W).is_some());
+        assert!(
+            engaged(
+                false,
+                &t,
+                &[blocker, you1.clone(), quoted, c, d],
+                1_000_000 + 600_000,
+                W,
+            )
+            .is_some()
+        );
+
+        // Negative 2: message did not @-mention you -> talking right after does not count.
+        let mut no_at = t.clone();
+        no_at.mentions_owner = false;
+        assert_eq!(
+            engaged(
+                false,
+                &no_at,
+                std::slice::from_ref(&you1),
+                1_000_000 + 600_000,
+                W
+            ),
+            None
+        );
+
+        // Negative 3: owner reply arrives past OWNER_LIVE_MS -> does not count.
+        let late_you = s("o_late", 1_000_000 + W + 1, true, "me");
+        assert_eq!(
+            engaged(
+                false,
+                &t,
+                std::slice::from_ref(&late_you),
+                1_000_000 + W + 10_000,
+                W,
+            ),
+            None
+        );
+
+        // Negative 4: owner exclusively @-mentions someone else -> does not count for t.
+        let mut at_other = you1.clone();
+        at_other.mentions = vec!["acc_other".into()];
+        assert_eq!(
+            engaged(
+                false,
+                &t,
+                std::slice::from_ref(&at_other),
+                1_000_000 + 600_000,
+                W,
+            ),
+            None
+        );
+
+        // Negative 5: owner quotes someone else's message -> does not count for t.
+        let other = s("other_msg", 1_000_000 - 10_000, false, "c");
+        let mut quote_other = you1;
+        quote_other.reply_to = other.external_id.clone();
+        assert_eq!(
+            engaged(false, &t, &[other, quote_other], 1_000_000 + 600_000, W),
+            None
+        );
+    }
+
+    #[test]
+    fn in_a_group_sibling_reply_and_same_thread_replies_count_as_answers() {
+        let mut t = s("t", 1_000_000, false, "a");
+        t.reply_to = Some("x_parent".into());
+        t.thread_key = Some("th_shared".into());
+
+        // Sibling reply to the same parent `x_parent` counts even when `parent` is absent from
+        // `around` (or authored by anyone) and thread_keys differ or are empty.
+        let mut o_sib = s("o_sib", 1_000_000 + 30_000, true, "me");
+        o_sib.reply_to = Some("x_parent".into());
+        o_sib.thread_key = Some("th_other".into());
+        assert!(matches!(
+            engaged(
+                false,
+                &t,
+                std::slice::from_ref(&o_sib),
+                1_000_000 + 600_000,
+                W
+            ),
+            Some(Engaged::Replied { .. })
+        ));
+
+        // Same parent posted earlier by a third party in `around` also counts as sibling reply.
+        let parent = s("parent", 1_000_000 - 500_000, false, "p");
+        let mut t_p = s("t_p", 1_000_000, false, "a");
+        t_p.reply_to = parent.external_id.clone();
+        let mut o_p = s("o_p", 1_000_000 + 20_000, true, "me");
+        o_p.reply_to = parent.external_id.clone();
+        assert!(matches!(
+            engaged(false, &t_p, &[parent, o_p], 1_000_000 + 600_000, W),
+            Some(Engaged::Replied { .. })
+        ));
+
+        // Same thread_key where `o` quotes another message inside the same thread (`m_in_th`).
+        let mut m_in_th = s("m_in_th", 1_000_000 + 5_000, false, "c");
+        m_in_th.thread_key = Some("th_shared".into());
+        let mut o_in_th = s("o_in_th", 1_000_000 + 20_000, true, "me");
+        o_in_th.thread_key = Some("th_shared".into());
+        o_in_th.reply_to = m_in_th.external_id.clone();
+        assert!(matches!(
+            engaged(false, &t, &[m_in_th, o_in_th], 1_000_000 + 600_000, W),
+            Some(Engaged::Replied { .. })
+        ));
+
+        // Same thread_key where `o` quotes a thread root outside the loaded window also counts.
+        let mut o_old_root = s("o_old_root", 1_000_000 + 20_000, true, "me");
+        o_old_root.thread_key = Some("th_shared".into());
+        o_old_root.reply_to = Some("x_root_outside_window".into());
+        assert!(matches!(
+            engaged(
+                false,
+                &t,
+                std::slice::from_ref(&o_old_root),
+                1_000_000 + 600_000,
+                W
+            ),
+            Some(Engaged::Replied { .. })
+        ));
     }
 
     #[test]

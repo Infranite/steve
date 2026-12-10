@@ -19,14 +19,16 @@
 //! Visibility is the conversation list's: the space must be one the viewer sees
 //! ([`crate::spaces::own`]). Everything here is read-only but the viewer's own read marker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steve_store::Store;
 use steve_store::base::Viewer;
 
-use crate::conversations::{MAIN_CONV, NO_REPLY, conv_space, out_state, shown_space};
+use crate::conversations::{
+    MAIN_CONV, NO_REPLY, conv_space, out_pending_send_at, out_state, shown_space,
+};
 use crate::skip::{SkipAction, SkipDetail, SkipReason};
 use crate::{ChannelResult, Channels, messages, spaces};
 
@@ -61,8 +63,9 @@ pub(crate) fn new_since(read_up_to: Option<i64>, now: i64) -> i64 {
 }
 
 /// New messages of space `space` for user `user` (marker `read_up_to`) at `now`, up to
-/// [`UNREAD_MAX`]: received ones the user may see, live (not history read back), newer than the
-/// marker, not sent by the user themselves.
+/// [`UNREAD_MAX`]: received ones the user may see (live, gap-repair `"backfill"`, and `"late"`
+/// arrivals, while excluding pre-watermark `"before"` history), within [`UNREAD_HORIZON_MS`],
+/// newer than the marker, and not sent by the user themselves.
 pub fn unread(
     r: &mut impl steve_store::Read,
     space: &str,
@@ -77,6 +80,29 @@ pub fn unread(
         new_since(read_up_to, now),
         UNREAD_MAX as u64,
     )?)
+}
+
+/// Batched equivalent of [`unread`] across multiple `(space_id, read_up_to)` targets.
+pub fn unread_batch(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    user: &str,
+    targets: &[(&str, Option<i64>)],
+    now: i64,
+) -> ChannelResult<HashMap<String, i64>> {
+    let mapped: Vec<(&str, i64)> = targets
+        .iter()
+        .map(|&(space, read_up_to)| (space, new_since(read_up_to, now)))
+        .collect();
+    Ok(
+        steve_store::channel_spaces::conversations::count_unseen_batch(
+            r,
+            ws,
+            user,
+            &mapped,
+            UNREAD_MAX as u64,
+        )?,
+    )
 }
 
 /// What Steve did with a received message, as the record shows it.
@@ -141,6 +167,8 @@ pub struct Facts {
     pub turn_answered_in_main: bool,
     /// The turn's Steve reply has a terminal `chan_out.status = "skipped"` record.
     pub turn_skipped: bool,
+    /// Outbound delivery ref is currently claimed and running pre-send checks without `chan_out`.
+    pub turn_checking: bool,
 }
 
 /// A retained outbound result decides delivery. Without one, processing failures, handoffs and
@@ -185,7 +213,7 @@ pub fn handling(f: &Facts) -> Handling {
     if f.turn_answered_in_main {
         return Handling::Local;
     }
-    if f.reaction.as_deref() == Some("ack") || f.turn_open {
+    if f.reaction.as_deref() == Some("ack") || f.turn_open || f.turn_checking {
         return Handling::Working;
     }
     if f.turn {
@@ -204,7 +232,7 @@ pub fn handling(f: &Facts) -> Handling {
 /// - default / `before`+`before_id`: up to `limit` messages strictly before `(before, before_id)`, oldest first;
 /// - `after`+`after_id`: up to `limit` messages strictly after `(after, after_id)`, oldest first;
 /// - `around`: centered window around message `around` (before + target + after, oldest first).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct RecordQuery {
     pub before: Option<i64>,
     pub before_id: Option<String>,
@@ -212,6 +240,72 @@ pub struct RecordQuery {
     pub after_id: Option<String>,
     pub around: Option<String>,
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub include_remote: Option<bool>,
+    pub remote_before: Option<i64>,
+    pub remote_page_token: Option<String>,
+}
+
+impl RecordQuery {
+    pub fn wants_remote(&self) -> bool {
+        self.include_remote == Some(true)
+    }
+
+    pub fn trimmed_remote_page_token(&self) -> Option<String> {
+        self.remote_page_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    pub fn is_initial_open(&self) -> bool {
+        self.before.is_none()
+            && self.before_id.is_none()
+            && self.after.is_none()
+            && self.after_id.is_none()
+            && self.around.is_none()
+            && !self.wants_remote()
+    }
+
+    /// Validates remote backward-paging parameters without performing I/O.
+    pub fn validate_remote(&self) -> ChannelResult<()> {
+        if (self.remote_before.is_some() || self.remote_page_token.is_some())
+            && !self.wants_remote()
+        {
+            return Err(steve_modules::ApiError::invalid("include_remote"));
+        }
+        if self.wants_remote()
+            && (self.after.is_some() || self.after_id.is_some() || self.around.is_some())
+        {
+            return Err(steve_modules::ApiError::invalid("include_remote"));
+        }
+        if let Some(before_ms) = self.remote_before
+            && before_ms <= 0
+        {
+            return Err(steve_modules::ApiError::invalid("remote_before"));
+        }
+        if let Some(ref raw_token) = self.remote_page_token {
+            let trimmed = raw_token.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > crate::history_paging::REMOTE_PAGE_TOKEN_MAX_BYTES
+            {
+                return Err(steve_modules::ApiError::invalid("remote_page_token"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Local SQLite conversation record slice paired with paging facts used by remote fallback.
+pub struct RecordLocalPage {
+    pub body: Value,
+    pub space_id: String,
+    pub has_more: bool,
+    pub is_backward_page: bool,
+    pub record_count: usize,
+    pub limit: usize,
+    pub oldest_local_ms: Option<i64>,
 }
 
 /// The conversation's turns and answers, by the channel messages they stand for; and the turns of the
@@ -227,7 +321,11 @@ struct Turns {
     /// turn → the error its answer was
     failed: HashMap<String, String>,
     /// turns Steve said something to
-    answered: std::collections::HashSet<String>,
+    answered: HashSet<String>,
+    /// turns whose channel Steve reply already recorded `chan_out` or `out`
+    has_chan_out: HashSet<String>,
+    /// turns currently claimed in `thread_delivery_refs` without an outbound `chan_messages` row
+    checking: HashSet<String>,
     /// turn → the item its answer handed it to
     item_of: HashMap<String, String>,
     /// turn → terminal structured skip detail from `messages.meta.chan_out`
@@ -253,6 +351,9 @@ impl Turns {
             if r.author == "steve" {
                 if let Some(o) = &r.origin {
                     self.answered.insert(o.clone());
+                    if !main && (r.chan_out.is_some() || r.out.is_some()) {
+                        self.has_chan_out.insert(o.clone());
+                    }
                     if let Some(i) = &r.item {
                         self.item_of.entry(o.clone()).or_insert_with(|| i.clone());
                     }
@@ -283,6 +384,7 @@ fn turns(r: &mut impl steve_store::Read, ws: &str, space: &str) -> ChannelResult
     let mut turns = Turns::default();
     turns.add(repo::channel_turns(r, ws, &conv_space(space))?, false);
     turns.add(repo::web_turns(r, ws, MAIN_CONV, space)?, true);
+    turns.checking = steve_store::thread::pending_checking_origins(r, ws, &conv_space(space))?;
     Ok(turns)
 }
 
@@ -326,7 +428,10 @@ pub(crate) fn out_error(
 
 fn open_fail(r: &mut impl steve_store::Read, ws: &str, id: &str) -> ChannelResult<Option<String>> {
     Ok(linked_decision(r, ws, id)?
-        .filter(|decision| decision.status == steve_types::DecisionStatus::Open)
+        .filter(|decision| {
+            decision.status == steve_types::DecisionStatus::Open
+                && decision.kind == steve_store::base::DecisionKind::Fail.code()
+        })
         .map(|decision| decision.id))
 }
 
@@ -404,6 +509,13 @@ fn received(
     } else {
         turn_skip.or(ev_skip)
     };
+    let turn_checking = answer.is_none()
+        && turn_error.is_none()
+        && skip_detail.is_none()
+        && item.is_none()
+        && open.is_none()
+        && main_turn.is_none_or(|mt| turn != Some(mt))
+        && turn.is_some_and(|x| t.checking.contains(x) && !t.has_chan_out.contains(x));
     let facts = Facts {
         outcome,
         label: raw_label.clone(),
@@ -417,6 +529,7 @@ fn received(
         turn_open: turn.is_some_and(|x| !t.answered.contains(x)),
         turn_answered_in_main: main_turn.is_some_and(|x| t.answered.contains(x)),
         turn_skipped: skip_detail.is_some(),
+        turn_checking,
     };
     let state = handling(&facts);
     let error = if matches!(
@@ -463,6 +576,14 @@ fn received(
     } else {
         (raw_label, raw_reason, None)
     };
+    let out_status = answer
+        .as_ref()
+        .map(|(status, _)| status.as_str())
+        .or(turn_checking.then_some("checking"));
+    let out_send_at = match (&answer_id, &answer) {
+        (Some(id), Some((status, _))) if status == "pending" => out_pending_send_at(r, ws, id)?,
+        _ => None,
+    };
     Ok(json!({
         "state": state,
         "label": label,
@@ -472,7 +593,8 @@ fn received(
         "decision": open,
         "main_turn": main_turn,
         "out_message_id": answer_id,
-        "out_status": answer.as_ref().map(|(status, _)| status),
+        "out_status": out_status,
+        "out_send_at": out_send_at,
         "skip": skip,
     }))
 }
@@ -509,7 +631,13 @@ fn hydrate_records(
             } else {
                 None
             };
-            v["out"] = json!({"status": status, "decision": decision, "error": error});
+            let send_at = if status == "pending" && m.sent.is_none() {
+                out_pending_send_at(r, ws, &m.id)?
+            } else {
+                None
+            };
+            v["out"] =
+                json!({"status": status, "decision": decision, "error": error, "send_at": send_at});
         }
         out.push(v);
     }
@@ -526,6 +654,18 @@ pub fn record(
     conv: &str,
     q: &RecordQuery,
 ) -> ChannelResult<Value> {
+    Ok(record_local(store, ws, viewer, conv, q)?.body)
+}
+
+/// Reads the local page and paging metadata for `GET /conversations/:space/record`.
+pub fn record_local(
+    store: &Store,
+    ws: &str,
+    viewer: &Viewer,
+    conv: &str,
+    q: &RecordQuery,
+) -> ChannelResult<RecordLocalPage> {
+    q.validate_remote()?;
     store.read(|r| {
         let space = shown_space(r, ws, viewer, conv)?;
         let limit = q.limit.unwrap_or(RECORD_PAGE);
@@ -609,14 +749,24 @@ pub fn record(
                     } else {
                         None
                     };
-                    return Ok(json!({
-                        "records": out,
-                        "has_more": has_more,
-                        "next": next,
-                        "has_newer": has_newer,
-                        "newer": newer,
-                        "around_found": true,
-                    }));
+                    let record_count = page.len();
+                    let oldest_local_ms = page.first().map(|m| m.created);
+                    return Ok(RecordLocalPage {
+                        body: json!({
+                            "records": out,
+                            "has_more": has_more,
+                            "next": next,
+                            "has_newer": has_newer,
+                            "newer": newer,
+                            "around_found": true,
+                        }),
+                        space_id: space.to_owned(),
+                        has_more,
+                        is_backward_page: false,
+                        record_count,
+                        limit,
+                        oldest_local_ms,
+                    });
                 }
                 Some(_) => {
                     metrics::counter!("steve_channel_record_around_total", "outcome" => "purged")
@@ -640,15 +790,25 @@ pub fn record(
             } else {
                 None
             };
-            return Ok(json!({
-                "records": out,
-                "has_more": has_more,
-                "next": next,
-                "has_newer": false,
-                "newer": null,
-                "around_found": false,
-                "around_reason": fallback_reason,
-            }));
+            let record_count = page.len();
+            let oldest_local_ms = page.first().map(|m| m.created);
+            return Ok(RecordLocalPage {
+                body: json!({
+                    "records": out,
+                    "has_more": has_more,
+                    "next": next,
+                    "has_newer": false,
+                    "newer": null,
+                    "around_found": false,
+                    "around_reason": fallback_reason,
+                }),
+                space_id: space.to_owned(),
+                has_more,
+                is_backward_page: false,
+                record_count,
+                limit,
+                oldest_local_ms,
+            });
         }
 
         if let Some(after_cursor) = after {
@@ -662,13 +822,23 @@ pub fn record(
             } else {
                 None
             };
-            return Ok(json!({
-                "records": out,
-                "has_more": false,
-                "next": null,
-                "has_newer": has_newer,
-                "newer": newer,
-            }));
+            let record_count = page.len();
+            let oldest_local_ms = page.first().map(|m| m.created);
+            return Ok(RecordLocalPage {
+                body: json!({
+                    "records": out,
+                    "has_more": false,
+                    "next": null,
+                    "has_newer": has_newer,
+                    "newer": newer,
+                }),
+                space_id: space.to_owned(),
+                has_more: false,
+                is_backward_page: false,
+                record_count,
+                limit,
+                oldest_local_ms,
+            });
         }
 
         let mut page = messages::page_before_on(r, space, before, limit + 1)?;
@@ -682,13 +852,23 @@ pub fn record(
         } else {
             None
         };
-        Ok(json!({
-            "records": out,
-            "has_more": has_more,
-            "next": next,
-            "has_newer": false,
-            "newer": null,
-        }))
+        let record_count = page.len();
+        let oldest_local_ms = page.first().map(|m| m.created);
+        Ok(RecordLocalPage {
+            body: json!({
+                "records": out,
+                "has_more": has_more,
+                "next": next,
+                "has_newer": false,
+                "newer": null,
+            }),
+            space_id: space.to_owned(),
+            has_more,
+            is_backward_page: true,
+            record_count,
+            limit,
+            oldest_local_ms,
+        })
     })
 }
 
@@ -859,6 +1039,14 @@ mod tests {
         assert_eq!(
             handling(&Facts {
                 turn_open: true,
+                ..f()
+            }),
+            Handling::Working
+        );
+        assert_eq!(
+            handling(&Facts {
+                turn: true,
+                turn_checking: true,
                 ..f()
             }),
             Handling::Working

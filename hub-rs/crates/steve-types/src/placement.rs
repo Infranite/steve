@@ -1,6 +1,7 @@
 //! Recorded Bot selection. Execution identity is reported independently by the session.
 use serde::{Deserialize, Serialize};
 
+use crate::thread_routing::OfferRelation;
 use crate::{BotId, ItemId, Millis, NodeId};
 
 /// Decision `subject_type` for workspace-scoped "no eligible executor Bot" cards.
@@ -235,6 +236,24 @@ pub struct BotPlacement {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+pub struct JoinableBotCandidate {
+    pub id: BotId,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub model: Option<String>,
+    pub perm_mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_nodes: Vec<NodeId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct BotProposal {
     pub id: String,
     pub revision: u32,
@@ -244,6 +263,15 @@ pub struct BotProposal {
     pub harness: String,
     pub model: Option<String>,
     pub node: NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub node_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub perm_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub supported_perm_modes: Vec<String>,
     pub team: Option<ProposalTeam>,
 }
 
@@ -262,6 +290,8 @@ pub struct ConfirmBotProposal {
     pub specialties: Vec<String>,
     pub harness: String,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perm_mode: Option<String>,
 }
 
 /// Lifecycle state of a single proposal inside `messages.meta.offers`.
@@ -272,6 +302,7 @@ pub enum OfferState {
     Open,
     Taken,
     Dismissed,
+    Parked,
 }
 
 /// Non-fatal normalization or dependency validation warning attached to a [`ThreadOffer`].
@@ -324,6 +355,9 @@ pub struct ThreadOffer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub deps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<OfferRelation>>", optional))]
+    pub relations: Vec<OfferRelation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub group: Option<String>,
@@ -361,6 +395,9 @@ pub struct ThreadOffer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub item: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub proposal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub folded: Option<bool>,

@@ -31,6 +31,7 @@ pub mod modules;
 pub mod node_binding;
 pub mod node_env;
 pub mod node_files;
+pub mod node_ops_mcp;
 pub mod node_runtime;
 pub mod node_secrets;
 pub mod node_tools;
@@ -41,6 +42,7 @@ pub mod outside_mcp;
 pub mod ports;
 pub mod preflight;
 pub mod principal;
+pub mod project_access;
 pub mod release_exec;
 pub mod research;
 pub mod research_mcp;
@@ -63,6 +65,12 @@ use crate::error::BackendError;
 /// Localize a persisted item-gate blocker at the Hub edge.
 pub(crate) fn item_gate_reason(b: steve_store::item_gate::GateBlocker) -> String {
     match b {
+        steve_store::item_gate::GateBlocker::ItemClosed => {
+            steve_i18n::t!("hub.item_gate.item_closed")
+        }
+        steve_store::item_gate::GateBlocker::StaleCycle => {
+            steve_i18n::t!("hub.item_gate.stale_cycle")
+        }
         steve_store::item_gate::GateBlocker::ItemPaused => {
             steve_i18n::t!("hub.item_gate.item_paused")
         }
@@ -99,6 +107,8 @@ pub struct Wired {
     pub tools: modules::Tools,
     /// Remote Nodes (enabled by default): their routes and the coordinators sessions go to.
     pub nodes: Option<Arc<crate::nodes::NodeService>>,
+    /// Owner-only Node-channel operations shared between MCP tools and decisions.
+    pub node_ops: Option<Arc<crate::nodes::ops::NodeOpsService>>,
     /// The colocated service Node's coordinator, for `/healthz`.
     pub node: Option<Arc<node_runtime::NodeRuntime>>,
     /// Local history discovery via the colocated Node.
@@ -111,6 +121,9 @@ pub struct Wired {
     pub lifecycle: Option<steve_channels::lifecycle::ConnectionRuntime>,
     /// Unified deterministic health watch & silent-failure alert engine (B-24).
     pub health_watch: Option<Arc<crate::health_watch::HealthWatch>>,
+    /// Shared contacts `Ports` assembled once in `domain::accounts` (exposed for wiring verification).
+    #[doc(hidden)]
+    pub ports: steve_modules::contacts::Ports,
     /// Steve's tools as a Node reaches them (in-crate tests drive the bridge with them).
     #[cfg(test)]
     pub(crate) tool_service: Arc<tool_service::ToolService>,
@@ -293,7 +306,6 @@ fn remote_nodes(
             cfg.data_dir.clone(),
             Arc::new(crate::nodes::upgrade::LiveFleet {
                 fleet: svc.fleet.clone(),
-                registry: svc.registry.clone(),
             }),
             crate::nodes::upgrade::Timing::from_vars(|k| vars(k)),
         );
@@ -504,9 +516,10 @@ pub(crate) mod test_local_node {
             svc.registry
                 .install(local_service::NODE_ID, 1, hub_conn.clone())
         );
-        let remote = svc.fleet.remote(&node_id);
-        assert!(remote.attach(hub_conn.clone(), false));
-        svc.fleet.linked(&node_id, steve_node_api::PROTOCOL);
+        assert!(
+            svc.fleet
+                .attach_link(&node_id, hub_conn.clone(), false, steve_node_api::PROTOCOL)
+        );
         if let Some(rt) = svc.fleet.runtime_for(local_service::NODE_ID) {
             rt.notify_linked();
         }
@@ -765,3 +778,5 @@ mod tests {
 mod chan_tests;
 #[cfg(test)]
 mod decisions_acceptance;
+#[cfg(test)]
+mod scope_session_tests;

@@ -3,4 +3,4 @@
 import type { NodeId } from "./NodeId";
 import type { ProposalTeam } from "./ProposalTeam";
 
-export type BotProposal = { id: string, revision: number, name: string, role: string, specialties: Array<string>, harness: string, model: string | null, node: NodeId, team: ProposalTeam | null, };
+export type BotProposal = { id: string, revision: number, name: string, role: string, specialties: Array<string>, harness: string, model: string | null, node: NodeId, node_name?: string, perm_mode?: string, supported_perm_modes?: Array<string>, team: ProposalTeam | null, };

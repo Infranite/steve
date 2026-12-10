@@ -87,7 +87,7 @@ try {
   await page.addInitScript(() => { localStorage.setItem("steve-lang", "zh-CN"); localStorage.setItem("steve-onboarded", "1") })
 
   // 1) Local Node Harness tab: unified list (1 set, 0 RuntimeSetupPanel) + typed AddHarness (0 raw JSON <textarea>)
-  await page.goto(base + "/#/devices/nodes/local/harness")
+  await page.goto(base + "/#/settings/mydevices/nodes/local/harness")
   await page.locator('[data-node-harnesses="local"]').waitFor()
   await page.locator('[data-node-harness-id="claude-code"]').waitFor()
   assert.equal(await page.locator('[data-node-harnesses="local"]').count(), 1)
@@ -126,7 +126,7 @@ try {
   await page.locator("h1").waitFor()
   assert.equal((await page.locator("h1").innerText()).trim(), "后端 Bot")
   assert.doesNotMatch(await page.locator("body").innerText(), /Bot\s+Bot/)
-  await page.locator('[data-slot=tabs-trigger]:has-text("设置")').click()
+  await page.locator('[data-slot=tabs-trigger]:has-text("配置")').click()
   await page.locator("[data-bot-settings-tabs]").waitFor()
   const bodyText = await page.locator("body").innerText()
   assert.doesNotMatch(bodyText, /Agent Robot Avatar|Choose\.\.\.|Choose…/, "no English UI leak in zh-CN Bot Settings")

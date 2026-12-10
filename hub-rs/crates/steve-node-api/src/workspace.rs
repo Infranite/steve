@@ -14,6 +14,17 @@ pub struct RootPath {
     pub rel: RelPath,
 }
 
+/// Hard cap on simultaneously existing git worktrees per repository so runaway items or
+/// unclosed PR worktrees cannot exhaust host disk space or git metadata.
+pub const MAX_CONCURRENT_WORKTREES_PER_REPO: usize = 12;
+
+/// Maximum concurrent shared review checkouts per repository; review branches switch in-place
+/// inside the shared checkout to reuse `CARGO_TARGET_DIR` and incremental build artifacts.
+pub const MAX_CONCURRENT_REVIEW_WORKTREES_PER_REPO: usize = 1;
+
+/// Subdirectory under `worktrees` storing per-repository shared review checkouts and build caches.
+pub const REVIEW_WORKTREES_SUBDIR: &str = ".review";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PrepareKind {
@@ -24,6 +35,8 @@ pub enum PrepareKind {
     /// A worktree of `repository` on `branch` (created from `base` when the branch is new), at
     /// `at` when given (a directory that need not exist yet, under a read-write root; one that is
     /// there already is adopted only if it is that worktree), else where the Node keeps its own.
+    /// When `review` is true, checks out in the per-repository shared review working copy and shares
+    /// toolchain build directories (`CARGO_TARGET_DIR`) across branches/PRs.
     Worktree {
         repository: RootPath,
         branch: String,
@@ -31,6 +44,17 @@ pub enum PrepareKind {
         base: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<RootPath>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        review: bool,
+    },
+    /// A standalone Git checkout created on the Node from a protected bare mirror of `remote_url`,
+    /// checked out on `branch` (created from `base` or the remote default branch).
+    /// Capability-gated behind [`crate::FEATURE_REMOTE_GIT_WORKSPACE`].
+    RemoteGit {
+        remote_url: String,
+        branch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
     },
 }
 
@@ -154,6 +178,14 @@ pub enum GitRead {
     RemoteUrl { remote: String },
     /// The repository's default branch name (`origin/HEAD`, `init.defaultBranch`, or `main`/`master`).
     DefaultBranch,
+    /// Deterministic unpushed-commit and landed status for a local branch (`refs/heads/<branch>`).
+    /// Capability-gated behind [`crate::FEATURE_GIT_UNPUSHED`].
+    BranchUnpushed {
+        branch: String,
+        max_commits: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_branch: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +329,24 @@ pub enum GitAnswer {
     DefaultBranch {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
+    },
+    /// Deterministic answer to [`GitRead::BranchUnpushed`].
+    BranchUnpushed {
+        branch_exists: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_sha: Option<String>,
+        has_remotes: bool,
+        unpushed_commits: u32,
+        landed_on_default: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        commits: Vec<CommitInfo>,
+        files_changed: u32,
+        insertions: u64,
+        deletions: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changed_files: Vec<String>,
     },
 }
 
@@ -727,6 +777,8 @@ pub struct HostRoot {
     pub display: String,
     /// A read-only root is listed, read and scanned; no workspace is prepared in it.
     pub access: crate::discovery::RootAccess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<crate::RootCategory>,
 }
 
 /// Where a prepared workspace lives on the colocated machine.
@@ -787,6 +839,133 @@ pub struct DescribeDirResponse {
     pub files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub readmes: Vec<(String, String)>,
+}
+
+/// Request to register an existing project directory as a persistent read-write root on a Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRootRequest {
+    pub path: String,
+    pub display: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRootResponse {
+    pub root: crate::discovery::RootInfo,
+    pub canonical_path: String,
+}
+
+/// Request to remove a previously registered project root from a Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterRootRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterRootResponse {
+    pub removed: bool,
+}
+
+/// Maximum accepted Git remote URL length (bytes).
+pub const MAX_GIT_REMOTE_LEN: usize = 4096;
+/// Maximum accepted Git branch name length (bytes).
+pub const MAX_GIT_BRANCH_LEN: usize = 255;
+
+/// Deterministic [`RootId`] for a canonical absolute project directory path (trailing slashes
+/// stripped; filesystem root `"/"` is rejected).
+pub fn host_root_id(path: &str) -> Option<RootId> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    RootId::new(derived_id("host-root", trimmed)).ok()
+}
+
+fn is_ext_git_remote(trimmed: &str) -> bool {
+    trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ext::"))
+        || trimmed
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ext://"))
+}
+
+/// True when an `http://` or `https://` URL (case-insensitive) carries an RFC 3986 `userinfo@`
+/// segment inside its authority component (for example `https://user:pass@host/repo.git` or
+/// `https://token@host/repo.git`). SSH URLs (`ssh://git@...`, `git@host:...`) and `@` characters
+/// in the path/query/fragment are not matched.
+pub fn has_http_userinfo(trimmed: &str) -> bool {
+    let rest = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[7..]
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed[8..]
+    } else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest[..authority_end].contains('@')
+}
+
+/// Validate a Git remote URL or local filesystem path before invoking host-side Git.
+/// Rejects empty, oversized, option-like (`-...`), or control-character values, blocks Git's
+/// `ext::` external command transport helper (case-insensitive after trimming), and refuses
+/// `http://` / `https://` URLs with embedded `userinfo@` segments so plaintext credentials are
+/// never persisted to the database or audit trail.
+/// Allows `https://`, `http://` (including non-loopback), `ssh://`, SCP `host:path`,
+/// `git://`, `file://`, and local paths.
+pub fn validate_git_remote(raw: &str) -> Result<String, ProjectSetupError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_GIT_REMOTE_LEN
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_control)
+        || is_ext_git_remote(trimmed)
+        || has_http_userinfo(trimmed)
+    {
+        return Err(ProjectSetupError::Remote);
+    }
+    Ok(trimmed.to_string())
+}
+
+/// True when `target` (already trimmed) names a relative local filesystem path rather than an
+/// absolute path, a `scheme://` URL, a `<helper>::` transport address, or an SCP `host:path`
+/// address (where no `/` precedes the first `:`).
+pub fn is_relative_local_git_remote(target: &str) -> bool {
+    !target.starts_with('/')
+        && !target.contains("://")
+        && !target.contains("::")
+        && target
+            .split_once(':')
+            .is_none_or(|(before, _)| before.contains('/'))
+}
+
+/// Validate a literal Git branch name (never a revision expression, flag, wildcard, or `HEAD`).
+pub fn validate_git_branch(raw: &str) -> Result<String, ProjectSetupError> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw == "HEAD"
+        || raw.len() > MAX_GIT_BRANCH_LEN
+        || raw.contains("..")
+        || raw.contains("@{")
+        || raw.ends_with('.')
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c))
+        || raw
+            .split('/')
+            .any(|p| p.is_empty() || p.starts_with('.') || p.ends_with(".lock"))
+    {
+        return Err(ProjectSetupError::Branch);
+    }
+    Ok(raw.to_string())
 }
 
 /// Colocated path check (canonicalization + directory check, e.g. for knowledge folder policy).
@@ -876,7 +1055,7 @@ impl ProjectSetupStatus {
 }
 
 /// One worktree or scratch directory to measure on the colocated Node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskInspectTarget {
     pub item: String,
     pub path: String,
@@ -884,18 +1063,36 @@ pub struct DiskInspectTarget {
     pub repo: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub branch: String,
+    /// Project-configured relative build artifact directories in addition to toolchain definitions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_artifact_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskInspectRequest {
     pub worktrees_root: String,
     #[serde(default)]
     pub entries: Vec<DiskInspectTarget>,
     #[serde(default)]
     pub scratch: Vec<DiskInspectTarget>,
+    /// Skip cache discovery and recursive byte-size walks; return only existence, `in_use`, and
+    /// branch fields.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_sizes: bool,
+    /// Skip `worktrees_root` orphan enumeration, `.trash` measurement, `git --version`, and
+    /// volume space query.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_orphans: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_root: Option<String>,
+    /// When true, populate deterministic unpushed-branch and worktree-dirty metrics on `entries`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inspect_unsubmitted: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskEntryMeasure {
     pub item: String,
     pub exists: bool,
@@ -909,15 +1106,35 @@ pub struct DiskEntryMeasure {
     pub branch_merged: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpushed_commits: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_landed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_remotes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_tracked: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_untracked: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpushed_subjects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_changed: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insertions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskOrphan {
     pub path: String,
     pub bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskInspectResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free: Option<u64>,
@@ -932,24 +1149,36 @@ pub struct DiskInspectResponse {
     pub scratch: Vec<DiskEntryMeasure>,
     #[serde(default)]
     pub orphans: Vec<DiskOrphan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_point: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<crate::VolumeVitals>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReclaimClosedTarget {
     pub item: String,
     pub path: String,
     pub repo: String,
     pub branch: String,
     pub keep_unmerged: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_artifact_paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReclaimCacheTarget {
     pub item: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_artifact_paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskReclaimRequest {
     pub worktrees_root: String,
     #[serde(default)]
@@ -960,7 +1189,16 @@ pub struct DiskReclaimRequest {
     pub idle_worktrees: Vec<ReclaimCacheTarget>,
     #[serde(default)]
     pub ended_scratch: Vec<ReclaimCacheTarget>,
+    /// Closed items' scratch directories whose build artifacts are always reclaimed while
+    /// preserving source files and deliveries, regardless of free disk space.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_scratch: Vec<ReclaimCacheTarget>,
+    /// Explicit item workspaces/scratch dirs whose build artifacts should be reclaimed immediately.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_targets: Vec<ReclaimCacheTarget>,
     pub low_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_root: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1050,4 +1288,295 @@ pub struct McpStdioCallResponse {
 pub struct McpStdioSweepRequest {
     /// Currently existing `(server_id, updated)` versions in the Hub store.
     pub live: Vec<(String, i64)>,
+}
+
+/// Target verified by [`crate::WorkspaceExecutor::check_repo_access`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum RepoAccessTarget {
+    /// Existing checkout directory on the Node; must stay inside allowed read-write roots and
+    /// never point at sensitive host directories or symlinked `.git`.
+    Directory {
+        path: String,
+        /// When true, also verify the directory is a readable Git repository.
+        #[serde(default)]
+        require_git: bool,
+    },
+    /// Remote Git repository verified with read-only, non-interactive `git ls-remote` from this
+    /// Node's authentication context.
+    RemoteGit {
+        remote_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+}
+
+/// Request payload for `workspace.check_repo_access`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRepoAccessRequest {
+    pub target: RepoAccessTarget,
+}
+
+/// Deterministic access verification verdict returned by a Node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoAccessOutcome {
+    Verified,
+    Denied,
+    Error,
+}
+
+impl RepoAccessOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Denied => "denied",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Machine-readable reason returned when `workspace.check_repo_access` does not verify access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoAccessFailureCode {
+    AuthFailed,
+    RepoNotFound,
+    DirMissing,
+    OutsideRoots,
+    NodeExecDisabled,
+    GitUnavailable,
+    NetworkError,
+    Timeout,
+    InvalidTarget,
+    #[serde(other)]
+    Unknown,
+}
+
+impl RepoAccessFailureCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthFailed => "auth_failed",
+            Self::RepoNotFound => "repo_not_found",
+            Self::DirMissing => "dir_missing",
+            Self::OutsideRoots => "outside_roots",
+            Self::NodeExecDisabled => "node_exec_disabled",
+            Self::GitUnavailable => "git_unavailable",
+            Self::NetworkError => "network_error",
+            Self::Timeout => "timeout",
+            Self::InvalidTarget => "invalid_target",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Deterministic access verification fact returned by `workspace.check_repo_access`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRepoAccessResponse {
+    pub outcome: RepoAccessOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<RepoAccessFailureCode>,
+    /// Static, credential-free diagnostic detail safe to store and display to operators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Canonicalized directory path on this Node (populated for verified `Directory` targets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    /// True when the verified target is a readable Git repository.
+    #[serde(default)]
+    pub is_git: bool,
+    /// Verified branch or remote default branch name when discovered (`ls-remote --symref`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+}
+
+impl CheckRepoAccessResponse {
+    pub fn verified_dir(resolved_path: String, is_git: bool) -> Self {
+        Self {
+            outcome: RepoAccessOutcome::Verified,
+            reason: None,
+            detail: None,
+            resolved_path: Some(resolved_path),
+            is_git,
+            default_branch: None,
+        }
+    }
+
+    pub fn verified_remote(default_branch: Option<String>) -> Self {
+        Self {
+            outcome: RepoAccessOutcome::Verified,
+            reason: None,
+            detail: None,
+            resolved_path: None,
+            is_git: true,
+            default_branch,
+        }
+    }
+
+    pub fn denied(reason: RepoAccessFailureCode, detail: impl Into<String>) -> Self {
+        Self {
+            outcome: RepoAccessOutcome::Denied,
+            reason: Some(reason),
+            detail: Some(detail.into()),
+            resolved_path: None,
+            is_git: false,
+            default_branch: None,
+        }
+    }
+
+    pub fn error(reason: RepoAccessFailureCode, detail: impl Into<String>) -> Self {
+        Self {
+            outcome: RepoAccessOutcome::Error,
+            reason: Some(reason),
+            detail: Some(detail.into()),
+            resolved_path: None,
+            is_git: false,
+            default_branch: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_root_id_requires_absolute_path_and_is_deterministic() {
+        assert!(host_root_id("relative/path").is_none());
+        assert!(host_root_id("/").is_none());
+        assert!(host_root_id("///").is_none());
+        let a = host_root_id("/srv/repos/demo").unwrap();
+        let b = host_root_id("/srv/repos/demo/").unwrap();
+        let c = host_root_id("/srv/repos/other").unwrap();
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn remote_git_prepare_kind_serde_round_trips() {
+        let with_base = PrepareKind::RemoteGit {
+            remote_url: "https://github.com/org/repo.git".into(),
+            branch: "steve/st-1".into(),
+            base: Some("main".into()),
+        };
+        let encoded = serde_json::to_string(&with_base).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PrepareKind>(&encoded).unwrap(),
+            with_base
+        );
+
+        let no_base = PrepareKind::RemoteGit {
+            remote_url: "file:///srv/repos/demo.git".into(),
+            branch: "steve/st-2".into(),
+            base: None,
+        };
+        let encoded_no_base = serde_json::to_string(&no_base).unwrap();
+        assert!(!encoded_no_base.contains("\"base\""));
+        assert_eq!(
+            serde_json::from_str::<PrepareKind>(&encoded_no_base).unwrap(),
+            no_base
+        );
+    }
+
+    #[test]
+    fn validate_git_remote_blocks_only_ext_and_malformed_inputs() {
+        assert_eq!(
+            validate_git_remote("  https://github.com/org/repo.git  ").unwrap(),
+            "https://github.com/org/repo.git"
+        );
+        for ok in [
+            "HTTPS://github.com/org/repo.git",
+            "https://github.com/org/@scope/repo.git",
+            "http://example.com/repo.git",
+            "http://127.0.0.1:8080/repo.git",
+            "http://[::1]:8080/repo.git",
+            "http://localhost:9000/repo.git",
+            "ssh://git@github.com:2222/org/repo.git",
+            "git@github.com:org/repo.git",
+            "git://github.com/org/repo.git",
+            "file:///tmp/repo.git",
+            "file:///tmp/my repo/repo.git",
+            "/tmp/repo.git",
+            "/tmp/项目/repo.git",
+            "../repo.git",
+            "./repo.git",
+        ] {
+            assert!(validate_git_remote(ok).is_ok(), "{ok} should be allowed");
+        }
+        let oversized = "a".repeat(MAX_GIT_REMOTE_LEN + 1);
+        for bad in [
+            "",
+            "   ",
+            "-ufoo",
+            "--upload-pack=sh",
+            "ext::sh -c id",
+            "  EXT::sh -c id  ",
+            "ExT::cmd",
+            "ext::",
+            "ext://helper",
+            "https://user:pass@github.com/org/repo.git",
+            "HTTPS://user:pass@github.com/org/repo.git",
+            "http://user:pass@example.com/repo.git",
+            "https://inline-auth@github.com/org/repo.git",
+            "https://:pass@github.com/org/repo.git",
+            "https://@github.com/org/repo.git",
+            "http://user:pass@[::1]:8080/repo.git",
+            "https://user:pass\\@github.com/org/repo.git",
+            "https://example.com/\nrepo",
+            "a\0b",
+            oversized.as_str(),
+        ] {
+            assert!(
+                matches!(validate_git_remote(bad), Err(ProjectSetupError::Remote)),
+                "{bad:?} must fail"
+            );
+        }
+        for rel in [
+            "../repo.git",
+            "./repo.git",
+            "repo.git",
+            "dir/repo.git",
+            "./a:b.git",
+        ] {
+            assert!(
+                is_relative_local_git_remote(rel),
+                "{rel} should count as relative local path"
+            );
+        }
+        for non_rel in [
+            "/tmp/repo.git",
+            "file:///tmp/repo.git",
+            "file:/tmp/repo.git",
+            "git@github.com:org/repo.git",
+            "ssh-alias:repo.git",
+            "https://github.com/org/repo.git",
+            "ext::cmd",
+        ] {
+            assert!(
+                !is_relative_local_git_remote(non_rel),
+                "{non_rel} must not count as relative local path"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_git_branch_rejects_revs_flags_and_special_names() {
+        assert_eq!(validate_git_branch("main").unwrap(), "main");
+        assert_eq!(
+            validate_git_branch("feat/host-git").unwrap(),
+            "feat/host-git"
+        );
+        for bad in [
+            "", "-main", "HEAD", "a..b", "refs@{0}", "a/", "/a", "a.", "a.lock", "a//b", "a*b",
+        ] {
+            assert!(validate_git_branch(bad).is_err(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn repo_access_failure_code_deserializes_unknown_variants_compatibly() {
+        let decoded: RepoAccessFailureCode =
+            serde_json::from_str("\"some_future_failure_code\"").unwrap();
+        assert_eq!(decoded, RepoAccessFailureCode::Unknown);
+    }
 }

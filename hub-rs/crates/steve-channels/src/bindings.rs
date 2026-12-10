@@ -9,12 +9,11 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use steve_modules::ApiError;
-use steve_store::account_rows::AccountQuery;
 use steve_store::base::Viewer;
 use steve_store::channel_personas::bindings as repo;
 use steve_store::channel_spaces::{account_settings, rows};
 use steve_store::connections::{self, lifecycle};
-use steve_store::{Accounts, Connections, Read, W};
+use steve_store::{Read, W};
 
 use crate::ChannelResult;
 use crate::personas::{self, PersonaRow, UsedAccount, UsedBy, UsedSpace};
@@ -34,11 +33,13 @@ pub fn connection_account(
     let source = connections::Connections::new(r)
         .source(ws, conn)?
         .ok_or_else(|| ApiError::not_found("连接"))?;
-    let mode = match account_settings::channel_mode(r, ws, conn)?.as_deref() {
-        Some("self") => Mode::Own,
-        Some(_) => Mode::Bot,
-        None if lifecycle::personal_user(r, ws, conn)?.is_some() => Mode::Own,
-        None => Mode::Bot,
+    let stored = account_settings::channel_mode(r, ws, conn)?;
+    let mode = match stored.as_deref() {
+        Some(_) => account_settings::resolve_mode(stored.as_deref(), false),
+        None => {
+            let is_personal = lifecycle::personal_user(r, ws, conn)?.is_some();
+            account_settings::resolve_mode(None, is_personal)
+        }
     };
     Ok((source.account_id, mode))
 }
@@ -190,6 +191,7 @@ pub fn set_space(
     w.emit(steve_types::ChannelsEvent::Space {
         id: space.id.clone().into(),
         ws: ws.clone().into(),
+        kind: steve_types::SpaceEventKind::Config,
     });
     Ok(())
 }
@@ -221,12 +223,13 @@ pub fn set_account_default(
     Ok(())
 }
 
-/// Batched `Persona.used_by` for every live persona in the workspace: loads bot connections,
-/// accounts, connections, and active spaces once instead of repeating queries per persona.
-pub fn used_by_all(
+fn used_by_map(
     r: &mut impl Read,
+    account_ws: &str,
+    space_ws: &str,
     viewer: &Viewer,
     personas: &[PersonaRow],
+    space_personas_override: Option<&[PersonaRow]>,
 ) -> ChannelResult<HashMap<String, UsedBy>> {
     let mut out: HashMap<String, UsedBy> = personas
         .iter()
@@ -235,150 +238,152 @@ pub fn used_by_all(
     if personas.is_empty() {
         return Ok(out);
     }
-    let ws = &viewer.ws;
-    let live_ids: HashSet<&str> = personas.iter().map(|p| p.id.as_str()).collect();
-    let default_id: Option<&str> = personas
+
+    let has_acct_bots = account_settings::has_any_bot_connection(r, account_ws)?;
+    let has_space_bots = if space_ws == account_ws {
+        has_acct_bots
+    } else {
+        account_settings::has_any_bot_connection(r, space_ws)?
+    };
+    if !has_acct_bots && !has_space_bots {
+        return Ok(out);
+    }
+
+    let account_live_ids: HashSet<&str> = personas.iter().map(|p| p.id.as_str()).collect();
+    let account_default_id: Option<&str> = personas
         .iter()
         .find(|p| p.is_default)
         .map(|p| p.id.as_str());
 
-    let bot_connections: HashSet<_> = account_settings::bot_connections(r, ws)?
-        .into_iter()
-        .collect();
-    let accounts: HashMap<_, _> = Accounts(r)
-        .list(viewer, &AccountQuery::default())?
-        .into_iter()
-        .map(|account| (account.id.clone(), account))
-        .collect();
-    let mut connections: Vec<_> = Connections(r)
-        .list(ws)?
-        .into_iter()
-        .filter(|conn| conn.status != "revoked" && bot_connections.contains(&conn.id))
-        .filter_map(|conn| accounts.get(&conn.account_id))
-        .collect();
-    connections.sort_by(|a, b| {
-        a.display_name
-            .cmp(&b.display_name)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let space_personas = space_personas_override.unwrap_or(personas);
+    let space_live_ids: HashSet<&str> = space_personas.iter().map(|p| p.id.as_str()).collect();
+    let space_default_id: Option<&str> = space_personas
+        .iter()
+        .find(|p| p.is_default)
+        .map(|p| p.id.as_str());
 
-    let mut account_effective_cache: HashMap<String, Option<String>> = HashMap::new();
-    let resolve_account = |r: &mut _,
-                           cache: &mut HashMap<String, Option<String>>,
-                           account: &str|
-     -> ChannelResult<Option<String>> {
-        if let Some(cached) = cache.get(account) {
-            return Ok(cached.clone());
-        }
-        let resolved = match repo::bound_id(r, ws, account, "")? {
-            Some(id) if live_ids.contains(id.as_str()) => Some(id),
-            _ => default_id.map(str::to_owned),
-        };
-        cache.insert(account.to_owned(), resolved.clone());
-        Ok(resolved)
+    let acct_bindings = if has_acct_bots {
+        Some(repo::list_map(r, account_ws)?)
+    } else {
+        None
+    };
+    let space_bindings_owned = if has_space_bots && space_ws != account_ws {
+        Some(repo::list_map(r, space_ws)?)
+    } else {
+        None
+    };
+    let space_bindings = if space_ws == account_ws {
+        acct_bindings.as_ref()
+    } else {
+        space_bindings_owned.as_ref()
     };
 
-    for account in connections {
-        if let Some(pid) = resolve_account(r, &mut account_effective_cache, &account.id)?
-            && let Some(bucket) = out.get_mut(&pid)
-        {
-            bucket.accounts.push(UsedAccount {
-                account_id: account.id.clone(),
-                name: if account.display_name.is_empty() {
-                    account.handle_display.clone()
-                } else {
-                    account.display_name.clone()
-                },
-            });
+    let resolve_account = |bindings: &HashMap<String, HashMap<String, String>>,
+                           live_ids: &HashSet<&str>,
+                           default_id: Option<&str>,
+                           account: &str|
+     -> Option<String> {
+        match bindings.get(account).and_then(|m| m.get("")) {
+            Some(id) if live_ids.contains(id.as_str()) => Some(id.clone()),
+            _ => default_id.map(str::to_owned),
+        }
+    };
+
+    let mut conn_account_cache: HashMap<String, (String, Mode)> = HashMap::new();
+    if let Some(acct_bindings) = acct_bindings.as_ref() {
+        let bot_rows = account_settings::visible_bot_accounts(r, account_ws, viewer)?;
+        for bot in bot_rows {
+            if space_ws == account_ws {
+                conn_account_cache
+                    .entry(bot.connection_id)
+                    .or_insert_with(|| (bot.account_id.clone(), Mode::Bot));
+            }
+            if let Some(pid) = resolve_account(
+                acct_bindings,
+                &account_live_ids,
+                account_default_id,
+                &bot.account_id,
+            ) && let Some(bucket) = out.get_mut(&pid)
+            {
+                bucket.accounts.push(UsedAccount {
+                    account_id: bot.account_id,
+                    name: if bot.display_name.is_empty() {
+                        bot.handle_display
+                    } else {
+                        bot.display_name
+                    },
+                });
+            }
         }
     }
 
-    let mut conn_account_cache: HashMap<String, (String, Mode)> = HashMap::new();
-    for s in rows::list(r, ws, None, None)? {
-        if s.status != "active" || s.connection_id.is_empty() {
-            continue;
-        }
-        let (account, mode) = match conn_account_cache.get(&s.connection_id) {
-            Some(entry) => entry.clone(),
-            None => {
-                let entry = connection_account(r, ws, &s.connection_id)?;
-                conn_account_cache.insert(s.connection_id.clone(), entry.clone());
-                entry
+    if let Some(space_bindings) = space_bindings {
+        for s in rows::list_active_voices(r, space_ws)? {
+            if s.connection_id.is_empty() {
+                continue;
             }
-        };
-        if mode == Mode::Own {
-            continue;
-        }
-        let (pid, own) = match repo::bound_id(r, ws, &account, &s.id)? {
-            Some(id) if live_ids.contains(id.as_str()) => (Some(id), true),
-            _ => (
-                resolve_account(r, &mut account_effective_cache, &account)?,
-                false,
-            ),
-        };
-        if let Some(pid) = pid
-            && let Some(bucket) = out.get_mut(&pid)
-        {
-            bucket.spaces.push(UsedSpace {
-                own,
-                id: s.id,
-                name: s.name,
-            });
+            let (account, mode) = match conn_account_cache.get(&s.connection_id) {
+                Some(entry) => entry.clone(),
+                None => {
+                    let entry = connection_account(r, space_ws, &s.connection_id)?;
+                    conn_account_cache.insert(s.connection_id.clone(), entry.clone());
+                    entry
+                }
+            };
+            if mode == Mode::Own {
+                continue;
+            }
+            let (pid, own) = match space_bindings.get(&account).and_then(|m| m.get(&s.id)) {
+                Some(id) if space_live_ids.contains(id.as_str()) => (Some(id.clone()), true),
+                _ => (
+                    resolve_account(space_bindings, &space_live_ids, space_default_id, &account),
+                    false,
+                ),
+            };
+            if let Some(pid) = pid
+                && let Some(bucket) = out.get_mut(&pid)
+            {
+                bucket.spaces.push(UsedSpace {
+                    own,
+                    id: s.id,
+                    name: s.name,
+                });
+            }
         }
     }
 
     Ok(out)
 }
 
+/// Batched `Persona.used_by` for every live persona in the workspace: loads bot connections,
+/// visible accounts, active space voices, and persona bindings in fixed O(1) queries.
+pub fn used_by_all(
+    r: &mut impl Read,
+    viewer: &Viewer,
+    personas: &[PersonaRow],
+) -> ChannelResult<HashMap<String, UsedBy>> {
+    used_by_map(r, &viewer.ws, &viewer.ws, viewer, personas, None)
+}
+
 /// `Persona.used_by`: bot accounts whose default it is (for the default persona also those with
 /// no default bound), and the active spaces the viewer sees where it speaks.
 pub fn used_by(r: &mut impl Read, viewer: &Viewer, p: &PersonaRow) -> ChannelResult<UsedBy> {
-    let ws = &p.workspace_id;
-    let bot_connections: HashSet<_> = account_settings::bot_connections(r, ws)?
-        .into_iter()
-        .collect();
-    let accounts: HashMap<_, _> = Accounts(r)
-        .list(viewer, &AccountQuery::default())?
-        .into_iter()
-        .map(|account| (account.id.clone(), account))
-        .collect();
-    let mut connections: Vec<_> = Connections(r)
-        .list(ws)?
-        .into_iter()
-        .filter(|conn| conn.status != "revoked" && bot_connections.contains(&conn.id))
-        .filter_map(|conn| accounts.get(&conn.account_id))
-        .collect();
-    connections.sort_by(|a, b| {
-        a.display_name
-            .cmp(&b.display_name)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    let mut out = UsedBy::default();
-    for account in connections {
-        if account_effective(r, ws, &account.id)?.is_some_and(|e| e.persona.id == p.id) {
-            out.accounts.push(UsedAccount {
-                account_id: account.id.clone(),
-                name: if account.display_name.is_empty() {
-                    account.handle_display.clone()
-                } else {
-                    account.display_name.clone()
-                },
-            });
-        }
+    if p.deleted {
+        return Ok(UsedBy::default());
     }
-    for s in rows::list(r, &viewer.ws, None, None)? {
-        if s.status != "active" {
-            continue;
-        }
-        if let Some(e) = effective(r, &s)?
-            && e.persona.id == p.id
-        {
-            out.spaces.push(UsedSpace {
-                own: !e.inherited(),
-                id: s.id,
-                name: s.name,
-            });
-        }
-    }
-    Ok(out)
+    let account_personas = personas::list(r, &p.workspace_id)?;
+    let space_personas = if p.workspace_id != viewer.ws {
+        Some(personas::list(r, &viewer.ws)?)
+    } else {
+        None
+    };
+    let mut all = used_by_map(
+        r,
+        &p.workspace_id,
+        &viewer.ws,
+        viewer,
+        &account_personas,
+        space_personas.as_deref(),
+    )?;
+    Ok(all.remove(&p.id).unwrap_or_default())
 }

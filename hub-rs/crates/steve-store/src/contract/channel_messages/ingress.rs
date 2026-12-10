@@ -17,6 +17,7 @@ pub struct NewInbound<'a> {
     pub external_id: &'a str,
     pub thread_key: Option<&'a str>,
     pub reply_to: Option<&'a str>,
+    pub root_id: Option<&'a str>,
     pub sender_account_id: Option<&'a str>,
     pub sender_party_id: Option<&'a str>,
     pub text: &'a str,
@@ -44,6 +45,7 @@ pub fn insert(w: &mut W<'_>, n: &NewInbound<'_>) -> Result<Option<String>> {
                 "external_id",
                 "thread_key",
                 "reply_to",
+                "root_id",
                 "direction",
                 "sender_account_id",
                 "sender_party_id",
@@ -64,6 +66,7 @@ pub fn insert(w: &mut W<'_>, n: &NewInbound<'_>) -> Result<Option<String>> {
                 n.external_id.into(),
                 n.thread_key.into(),
                 n.reply_to.into(),
+                n.root_id.map(str::trim).filter(|s| !s.is_empty()).into(),
                 "in".into(),
                 n.sender_account_id.into(),
                 n.sender_party_id.into(),
@@ -89,6 +92,9 @@ pub fn insert(w: &mut W<'_>, n: &NewInbound<'_>) -> Result<Option<String>> {
         None,
     )?;
     super::emit(w, n.ws, n.space_id, &id);
+    if let Some(party_id) = n.sender_party_id {
+        crate::goals::maybe_emit_party_watch(w, n.ws, party_id, &id)?;
+    }
     Ok(Some(id))
 }
 
@@ -159,6 +165,35 @@ pub fn source_space(r: &mut impl Read, ws: &str, message: &str) -> Result<Option
             .and_where(Expr::col("direction").eq("in")),
         |row| row.get(0),
     )
+}
+
+/// Returns `true` when `external_id` exists in `(ws, space_id)` and has neither been purged,
+/// deleted, recalled, blocked, failed, nor left as an unsent draft. Used to fail closed when
+/// resolving reply-tree conversation scope roots.
+pub fn is_live_by_external(
+    r: &mut impl Read,
+    ws: &str,
+    space_id: &str,
+    external_id: &str,
+) -> Result<bool> {
+    let external_id = external_id.trim();
+    if external_id.is_empty() {
+        return Ok(false);
+    }
+    let found: Option<String> = r.one(
+        Query::select()
+            .column("id")
+            .from("chan_messages")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("space_id").eq(space_id))
+            .and_where(Expr::col("external_id").eq(external_id))
+            .and_where(Expr::col("purged").is_null())
+            .and_where(Expr::col("deleted_at").is_null())
+            .and_where(Expr::col("status").is_not_in(["recalled", "blocked", "failed", "draft"]))
+            .limit(1),
+        |row| row.get(0),
+    )?;
+    Ok(found.is_some())
 }
 
 pub fn by_external(r: &mut impl Read, space: &str, external: &str) -> Result<Option<String>> {
@@ -587,14 +622,40 @@ pub fn answered_since_people(r: &mut impl Read, space: &str, bot: &str) -> Resul
     .is_some())
 }
 
+/// A stored `@mention` entry parsed from `chan_messages.mentions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMention {
+    pub account_id: Option<String>,
+    pub name: String,
+}
+
 /// The message context needed to plan a response.
 pub struct Stored {
     pub external_id: String,
     pub thread_key: Option<String>,
+    pub reply_to: Option<String>,
+    pub reply_to_message_id: Option<String>,
     pub text: String,
     pub sender_name: String,
     pub mention_names: Vec<String>,
+    pub mentions: Vec<StoredMention>,
     pub attachments: Value,
+}
+
+impl Stored {
+    /// Whether this message explicitly quote-replies to another message.
+    ///
+    /// A plain thread membership (`thread_key`) without `reply_to` or `reply_to_message_id` is
+    /// not treated as a quote-reply.
+    pub fn is_quote_reply(&self) -> bool {
+        self.reply_to
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .reply_to_message_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
 }
 
 pub fn stored(r: &mut impl Read, message: &str) -> Result<Option<Stored>> {
@@ -603,6 +664,8 @@ pub fn stored(r: &mut impl Read, message: &str) -> Result<Option<Stored>> {
             .columns([
                 "external_id",
                 "thread_key",
+                "reply_to",
+                "reply_to_message_id",
                 "text",
                 "sender_account_id",
                 "sender_party_id",
@@ -615,15 +678,28 @@ pub fn stored(r: &mut impl Read, message: &str) -> Result<Option<Stored>> {
             Ok((
                 row.get::<Option<String>>(0)?.unwrap_or_default(),
                 row.get::<Option<String>>(1)?,
-                row.get::<Option<String>>(2)?.unwrap_or_default(),
+                row.get::<Option<String>>(2)?,
                 row.get::<Option<String>>(3)?,
-                row.get::<Option<String>>(4)?,
+                row.get::<Option<String>>(4)?.unwrap_or_default(),
                 row.get::<Option<String>>(5)?,
                 row.get::<Option<String>>(6)?,
+                row.get::<Option<String>>(7)?,
+                row.get::<Option<String>>(8)?,
             ))
         },
     )?;
-    let Some((external_id, thread_key, text, account, party, mentions, attachments)) = row else {
+    let Some((
+        external_id,
+        thread_key,
+        reply_to,
+        reply_to_message_id,
+        text,
+        account,
+        party,
+        mentions,
+        attachments,
+    )) = row
+    else {
         return Ok(None);
     };
     let sender_name = match account {
@@ -640,21 +716,29 @@ pub fn stored(r: &mut impl Read, message: &str) -> Result<Option<Stored>> {
             .unwrap_or_default(),
         (None, None) => String::new(),
     };
-    let mention_names = mentions
+    let mentions: Vec<StoredMention> = mentions
         .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
         .unwrap_or_default()
         .iter()
-        .filter_map(|m| m["name"].as_str().map(String::from))
+        .filter_map(|m| {
+            let name = m["name"].as_str()?.to_string();
+            let account_id = m["account_id"].as_str().map(String::from);
+            Some(StoredMention { account_id, name })
+        })
         .collect();
+    let mention_names = mentions.iter().map(|m| m.name.clone()).collect();
     let attachments = attachments
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null);
     Ok(Some(Stored {
         external_id,
         thread_key,
+        reply_to,
+        reply_to_message_id,
         text,
         sender_name,
         mention_names,
+        mentions,
         attachments,
     }))
 }
@@ -827,5 +911,49 @@ pub fn latest_source(
                 row.get::<Option<String>>(1)?.unwrap_or_default(),
             ))
         },
+    )
+}
+
+/// Look up the persisted reply-tree root ID for a stored channel message in `space_id`.
+pub fn root_id_of(r: &mut impl Read, space_id: &str, id: &str) -> Result<Option<String>> {
+    Ok(r.one(
+        Query::select()
+            .column("root_id")
+            .from("chan_messages")
+            .and_where(Expr::col("space_id").eq(space_id))
+            .and_where(Expr::col("id").eq(id)),
+        |row| row.get::<Option<String>>(0),
+    )?
+    .flatten())
+}
+
+/// List stored non-purged child/reply channel message IDs (`root_id IS NOT NULL`) belonging to
+/// `root_id` in `space_id`, oldest first with `id ASC` tie-breaking. Does not include the
+/// top-level root message itself (`root_id IS NULL`).
+pub fn list_ids_by_root(
+    r: &mut impl Read,
+    space_id: &str,
+    root_id: &str,
+    limit: u64,
+) -> Result<Vec<String>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let root_id = root_id.trim();
+    if root_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    r.all(
+        Query::select()
+            .column("id")
+            .from("chan_messages")
+            .and_where(Expr::col("space_id").eq(space_id))
+            .and_where(Expr::col("root_id").is_not_null())
+            .and_where(Expr::col("root_id").eq(root_id))
+            .and_where(Expr::col("purged").is_null())
+            .order_by("created", Order::Asc)
+            .order_by("id", Order::Asc)
+            .limit(limit),
+        |row| row.get(0),
     )
 }

@@ -89,9 +89,9 @@ name = "g5"
 required-features = ["fake"]
 
 [[test]]
-name = "unit3_automation"
+name = "b46_ci_triage"
 required-features = ["fake"]
 
 [[test]]
-name = "b46_ci_triage"
+name = "pr_review_merge"
 required-features = ["fake"]

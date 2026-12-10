@@ -7,6 +7,9 @@ use steve_types::{
 
 pub(super) enum Dirty<'a> {
     One(&'a str, ViewKind, &'a str),
+    /// A decision or session view changed alongside an optional parent item id whose summary flags
+    /// (`waits`, `project_pending_next_session`, `release_status`) depend on it.
+    WithItem(&'a str, ViewKind, &'a str, Option<&'a str>),
     /// The decisions about a conversation: a message in space `.1` of workspace `.0` (whether you
     /// spoke there since is part of their tier).
     Chat(&'a str, &'a str),
@@ -20,13 +23,25 @@ pub(super) enum Dirty<'a> {
 pub(super) fn target(e: &DomainEvent) -> Dirty<'_> {
     match e {
         DomainEvent::Work(e) => match e {
-            WorkEvent::Decision { id, ws, .. } => {
-                Dirty::One(ws.as_str(), ViewKind::Decision, id.as_str())
-            }
+            WorkEvent::Decision { id, ws, item_id } => Dirty::WithItem(
+                ws.as_str(),
+                ViewKind::Decision,
+                id.as_str(),
+                item_id
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .map(|i| i.as_str()),
+            ),
             WorkEvent::Item { id, ws } => Dirty::One(ws.as_str(), ViewKind::Item, id.as_str()),
-            WorkEvent::Session { id, ws, .. } => {
-                Dirty::One(ws.as_str(), ViewKind::Session, id.as_str())
-            }
+            WorkEvent::Session { id, ws, item_id } => Dirty::WithItem(
+                ws.as_str(),
+                ViewKind::Session,
+                id.as_str(),
+                item_id
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .map(|i| i.as_str()),
+            ),
             WorkEvent::Message { ws, id, space } if space == "steve" => {
                 Dirty::One(ws.as_str(), ViewKind::Message, id.as_str())
             }
@@ -34,6 +49,7 @@ pub(super) fn target(e: &DomainEvent) -> Dirty<'_> {
             WorkEvent::WorkflowRun { item_id, ws, .. } => {
                 Dirty::One(ws.as_str(), ViewKind::Item, item_id.as_str())
             }
+            WorkEvent::Proposal { .. } => Dirty::None,
         },
         DomainEvent::Config(e) => match e {
             ConfigEvent::Workspace { ws, .. } => Dirty::Chats(ws.as_str()),
@@ -61,15 +77,18 @@ pub(super) fn target(e: &DomainEvent) -> Dirty<'_> {
             ChannelsEvent::Connection { ws, .. }
             | ChannelsEvent::Space { ws, .. }
             | ChannelsEvent::Channel { ws, .. } => Dirty::Chats(ws.as_str()),
-            ChannelsEvent::Persona { .. } | ChannelsEvent::Digest { .. } => Dirty::None,
+            ChannelsEvent::SpaceCleanup { .. }
+            | ChannelsEvent::Persona { .. }
+            | ChannelsEvent::Digest { .. } => Dirty::None,
         },
         DomainEvent::People(e) => match e {
             PeopleEvent::Party { ws, .. } | PeopleEvent::Account { ws, .. } => {
                 Dirty::Chats(ws.as_str())
             }
+            PeopleEvent::AccountConfig { .. } | PeopleEvent::Steward { .. } => Dirty::None,
         },
         DomainEvent::Vault(e) => match e {
-            VaultEvent::Vault { .. } => Dirty::None,
+            VaultEvent::Vault { .. } | VaultEvent::VaultConfig { .. } => Dirty::None,
         },
         DomainEvent::Automation(e) => match e {
             AutomationEvent::Signal { .. }
@@ -88,7 +107,10 @@ pub(super) fn target(e: &DomainEvent) -> Dirty<'_> {
             KnowledgeEvent::Kb { .. } => Dirty::None,
         },
         DomainEvent::Integrations(e) => match e {
-            IntegrationsEvent::Gh { .. } | IntegrationsEvent::Mail { .. } => Dirty::None,
+            IntegrationsEvent::Gh { .. }
+            | IntegrationsEvent::GhConfig { .. }
+            | IntegrationsEvent::Mail { .. }
+            | IntegrationsEvent::MailConfig { .. } => Dirty::None,
         },
     }
 }

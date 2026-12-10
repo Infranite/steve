@@ -34,7 +34,7 @@ use steve_runtime::schedule::CronExpr;
 use steve_store::digest::{Briefings, NewBriefing, Todos};
 use steve_store::outbox::{Applied, ConsumeError, Consumer, Event, Since};
 use steve_store::{
-    Alarms, AttentionReads, FeedReads, ItemReads, Members, Read, Schedules, StoreError, W,
+    Alarms, AttentionReads, FeedReads, ItemReads, Members, Read, Schedules, StoreError, Views, W,
 };
 
 use crate::todo::Zone;
@@ -242,6 +242,31 @@ pub struct ItemLine {
     pub status: String,
 }
 
+/// Active Steve goal shown in the morning brief's "Steve is working on" section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteveGoalLine {
+    pub id: String,
+    pub text: String,
+    pub done: usize,
+    pub total: usize,
+    pub needs_owner: usize,
+    pub stuck: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+/// One Proposal Pool entry surfaced for review in today's morning brief.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalBriefLine {
+    pub id: String,
+    pub code: String,
+    pub title: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+}
+
 /// What a member's brief says, made by rule ([`day_agenda`]). Stored with the brief it was sent as.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agenda {
@@ -257,6 +282,9 @@ pub struct Agenda {
     pub starred: Vec<TodoLine>,
     /// Open goals whose target date is this week or already past.
     pub goals: Vec<GoalLine>,
+    /// Active Steve goals for this member.
+    #[serde(default)]
+    pub steve_goals: Vec<SteveGoalLine>,
     /// 待处理 cards (the same count as the web's).
     pub pending: usize,
     /// Their items running now.
@@ -266,12 +294,18 @@ pub struct Agenda {
     pub finished: usize,
     /// Their unread personal notifications since [`Agenda::since`] (briefs not counted).
     pub unread: usize,
+    /// Attention-due Proposal Pool entries ("要不要现在做").
+    #[serde(default)]
+    pub proposals: Vec<ProposalBriefLine>,
 }
 
 impl Agenda {
     /// Nothing due and no 待处理: not pushed, the feed says so in one line.
     pub fn is_quiet(&self) -> bool {
-        self.overdue.is_empty() && self.today.is_empty() && self.pending == 0
+        self.overdue.is_empty()
+            && self.today.is_empty()
+            && self.pending == 0
+            && self.proposals.is_empty()
     }
 
     fn ids(&self) -> std::collections::BTreeSet<String> {
@@ -283,11 +317,18 @@ impl Agenda {
                     .iter()
                     .map(|g| format!("goal:{}:{}", g.id, g.done)),
             )
+            .chain(self.steve_goals.iter().map(|g| {
+                format!(
+                    "steve_goal:{}:{}:{}:{}",
+                    g.id, g.done, g.needs_owner, g.stuck
+                )
+            }))
             .chain(
                 self.stuck
                     .iter()
                     .map(|i| format!("item:{}:{}", i.id, i.status)),
             )
+            .chain(self.proposals.iter().map(|p| format!("proposal:{}", p.id)))
             .collect()
     }
 
@@ -306,7 +347,13 @@ fn push_line(v: &mut Vec<TodoLine>, t: TodoLine) {
 }
 
 /// What `user`'s brief says at `now`, on `zone`'s clock.
-pub fn day_agenda(c: &mut impl Read, ws: &str, user: &str, zone: Zone, now: i64) -> Result<Agenda> {
+pub fn day_agenda(
+    c: &mut (impl Read + Views),
+    ws: &str,
+    user: &str,
+    zone: Zone,
+    now: i64,
+) -> Result<Agenda> {
     let day = zone.day(now);
     let today = zone
         .local(now)
@@ -325,6 +372,7 @@ pub fn day_agenda(c: &mut impl Read, ws: &str, user: &str, zone: Zone, now: i64)
 
     agenda_todos(c, ws, user, zone, today, end, &mut a)?;
     agenda_goals(c, ws, user, today, &mut a)?;
+    agenda_steve_goals(c, ws, user, now, &mut a)?;
 
     a.pending = AttentionReads(c).pending_count(ws, user, now)?;
     let mut items = ItemReads(c);
@@ -340,6 +388,16 @@ pub fn day_agenda(c: &mut impl Read, ws: &str, user: &str, zone: Zone, now: i64)
         })
         .collect();
     a.unread = FeedReads(c).unread_since(ws, user, since, "briefing")?;
+    a.proposals = steve_store::proposals::brief_attention_proposals(c, ws, now, SECTION_MAX)?
+        .into_iter()
+        .map(|p| ProposalBriefLine {
+            id: p.id.as_str().to_owned(),
+            code: p.code,
+            title: crate::cut(p.title.trim(), crate::todo_alarms::LINE_MAX),
+            project_id: p.project_id.map(|id| id.as_str().to_owned()),
+            project_name: p.project_name,
+        })
+        .collect();
     Ok(a)
 }
 
@@ -450,6 +508,35 @@ fn agenda_goals(
     Ok(())
 }
 
+fn agenda_steve_goals(
+    c: &mut (impl Read + Views),
+    ws: &str,
+    user: &str,
+    now: i64,
+    a: &mut Agenda,
+) -> Result<()> {
+    for goal in Todos(c).steve_goals(ws, user)? {
+        if goal.state != "open" || a.steve_goals.len() >= LIST_MAX {
+            continue;
+        }
+        let summary = crate::goals::compute_goal_summary(c, ws, &goal, now)?;
+        let preview = summary
+            .preview_step
+            .as_ref()
+            .map(|s| crate::cut(s.text.trim(), crate::todo_alarms::LINE_MAX));
+        a.steve_goals.push(SteveGoalLine {
+            id: goal.id,
+            text: crate::cut(goal.fields.text.trim(), crate::todo_alarms::LINE_MAX),
+            done: summary.done_steps,
+            total: summary.total_steps,
+            needs_owner: summary.needs_owner_count,
+            stuck: summary.stuck_count,
+            preview,
+        });
+    }
+    Ok(())
+}
+
 fn section(out: &mut String, head: &str, lines: &[TodoLine]) {
     if lines.is_empty() {
         return;
@@ -525,7 +612,13 @@ pub fn render(a: &Agenda) -> String {
     let mut out = steve_i18n::t!("digest.brief.title", day = shown, weekday = weekday);
     out.push('\n');
     out.push_str(&opener(a));
-    if a.is_quiet() && a.starred.is_empty() && a.goals.is_empty() && a.stuck.is_empty() {
+    if a.is_quiet()
+        && a.starred.is_empty()
+        && a.goals.is_empty()
+        && a.steve_goals.is_empty()
+        && a.stuck.is_empty()
+        && a.proposals.is_empty()
+    {
         return out;
     }
     section(
@@ -540,7 +633,9 @@ pub fn render(a: &Agenda) -> String {
         &a.starred,
     );
     render_goals(&mut out, a);
+    render_steve_goals(&mut out, a);
     render_items(&mut out, a);
+    render_proposals(&mut out, a);
     let mut tail = Vec::new();
     if a.pending > 0 {
         tail.push(steve_i18n::t!("digest.brief.pending", n = a.pending));
@@ -580,6 +675,47 @@ fn render_goals(out: &mut String, a: &Agenda) {
     }
 }
 
+fn render_steve_goals(out: &mut String, a: &Agenda) {
+    if a.steve_goals.is_empty() {
+        return;
+    }
+    out.push_str(&format!(
+        "\n\n{}",
+        steve_i18n::t!("digest.brief.steve_goals")
+    ));
+    for g in a.steve_goals.iter().take(SECTION_MAX) {
+        let mut tags = Vec::new();
+        if g.stuck > 0 {
+            tags.push(steve_i18n::t!("digest.brief.steve_stuck", n = g.stuck));
+        }
+        if g.needs_owner > 0 {
+            tags.push(steve_i18n::t!(
+                "digest.brief.steve_needs_you",
+                n = g.needs_owner
+            ));
+        }
+        if let Some(prev) = &g.preview {
+            tags.push(prev.clone());
+        }
+        let progress = format!("{}/{}", g.done, g.total);
+        if tags.is_empty() {
+            out.push_str(&format!("\n- {} · {progress}", g.text));
+        } else {
+            out.push_str(&format!(
+                "\n- {} · {progress} · {}",
+                g.text,
+                tags.join(&steve_i18n::t!("digest.brief.sep"))
+            ));
+        }
+    }
+    if a.steve_goals.len() > SECTION_MAX {
+        out.push_str(&format!(
+            "\n{}",
+            steve_i18n::t!("digest.brief.more", n = a.steve_goals.len() - SECTION_MAX)
+        ));
+    }
+}
+
 fn render_items(out: &mut String, a: &Agenda) {
     if a.running + a.finished + a.stuck.len() > 0 {
         out.push_str(&format!(
@@ -604,6 +740,40 @@ fn render_items(out: &mut String, a: &Agenda) {
                 "\n{}",
                 steve_i18n::t!("digest.brief.more", n = a.stuck.len() - SECTION_MAX)
             ));
+        }
+    }
+}
+
+fn render_proposals(out: &mut String, a: &Agenda) {
+    if a.proposals.is_empty() {
+        return;
+    }
+    out.push_str(&format!("\n\n{}", steve_i18n::t!("digest.brief.proposals")));
+    let mut project_counts: std::collections::BTreeMap<&str, (usize, &str)> =
+        std::collections::BTreeMap::new();
+    for p in a.proposals.iter().take(SECTION_MAX) {
+        if let Some(proj) = p.project_name.as_deref() {
+            out.push_str(&format!("\n- [{}] {} · {proj}", p.code, p.title));
+        } else {
+            out.push_str(&format!("\n- [{}] {}", p.code, p.title));
+        }
+        if let Some(pid) = p.project_id.as_deref() {
+            let label = p.project_name.as_deref().unwrap_or(pid);
+            let entry = project_counts.entry(pid).or_insert((0, label));
+            entry.0 += 1;
+        }
+    }
+    for (_, (count, label)) in project_counts {
+        if count >= 2 {
+            out.push_str(&format!(
+                "\n{}",
+                steve_i18n::t!(
+                    "digest.brief.proposals_synth_hint",
+                    project = label,
+                    n = count
+                )
+            ));
+            break;
         }
     }
 }
@@ -773,7 +943,7 @@ impl Consumer for BriefIntake {
 
 /// `GET /digest/briefing/today`: the caller's brief made again now, the one sent today (if any) and how
 /// much has changed since, and their brief schedule.
-pub fn today(c: &mut impl Read, ws: &str, user: &str, now: i64) -> Result<Value> {
+pub fn today(c: &mut (impl Read + Views), ws: &str, user: &str, now: i64) -> Result<Value> {
     let zone = Zone::for_user(c, ws, Some(user))?;
     let live = day_agenda(c, ws, user, zone, now)?;
     let sent = match Briefings(c).get(ws, user, &live.day)? {

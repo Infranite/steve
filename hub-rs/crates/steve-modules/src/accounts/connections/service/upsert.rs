@@ -35,9 +35,10 @@ impl Connections {
         let h = normalize(&system, &u.info.handle).ok_or_else(|| {
             ApiError::rule(steve_i18n::t!("modules.connections.verify_no_account"))
         })?;
-        // your own identity, proven by the provider: a contact a channel made for it joins “我” first
-        if u.reauth_of.is_none() && u.info.owner == Owner::Me && p.claims_self() {
-            self.claim_into_me(tx, viewer, actor, &system.id, &u.info)?;
+        // Your own identity, proven by the provider: claim or propose merging matching contacts
+        // on initial connect and re-authorization alike.
+        if u.info.owner == Owner::Me && p.claims_self() {
+            self.reclaim_self_tx(tx, viewer, actor, &system.id, &u.info, None)?;
         }
         let mut run = Upserting {
             conns: self,
@@ -95,28 +96,6 @@ impl Upserting<'_, '_> {
         let system = self.system;
         let ws = self.viewer.ws.as_str();
         let known = Accounts(tx).by_handle(ws, &system.family, &h.handle)?;
-        let owner = match &u.info.owner {
-            Owner::Me => tx.contacts().me(ws, actor)?,
-            Owner::SelfOrg => tx.contacts().own_org(ws)?,
-            Owner::Team(id) => tx
-                .contacts()
-                .party(id)?
-                .filter(|t| t.kind == "team" && t.workspace_id == ws && t.status == "active"),
-            // a new app bot gets its own bot party; a known one keeps its party
-            Owner::Bot if known.is_none() => Some(stewards::new_bot_party(
-                tx,
-                ws,
-                actor,
-                if u.info.display_name.trim().is_empty() {
-                    &h.display
-                } else {
-                    &u.info.display_name
-                },
-                "connect",
-            )?),
-            Owner::Bot => tx.contacts().own_org(ws)?,
-        }
-        .ok_or_else(|| ApiError::not_found("联系人"))?;
         let mut personal_of: Option<String> = None;
         let account = match known {
             Some(id) => {
@@ -157,6 +136,23 @@ impl Upserting<'_, '_> {
                     ))
                     .into());
                 }
+                // Only new accounts need an initial owning party; existing accounts keep their
+                // bound party (`Owner::Bot` must never fall back to `own_org`).
+                let owner = match &u.info.owner {
+                    Owner::Me => tx.contacts().me(ws, actor)?,
+                    Owner::Bot => Some(stewards::new_bot_party(
+                        tx,
+                        ws,
+                        actor,
+                        if u.info.display_name.trim().is_empty() {
+                            &h.display
+                        } else {
+                            &u.info.display_name
+                        },
+                        "connect",
+                    )?),
+                }
+                .ok_or_else(|| ApiError::not_found("联系人"))?;
                 asvc::record(
                     tx,
                     viewer,
@@ -401,34 +397,43 @@ impl Upserting<'_, '_> {
         let ws = self.viewer.ws.as_str();
         steve_store::vault_items::VaultItems(tx).link_account(&u.item, &account.id)?;
         conns.link_stewards(tx, ws, actor, &account, &done.connection_id, &u.info)?;
-        for x in &u.info.extra_handles {
-            if let Some(eh) = normalize(&system, x) {
-                Accounts(tx).add_handle(
+        let target_party = tx.contacts().current_party(&account.party_id)?;
+        let unproven_me_party = match target_party.as_ref() {
+            Some(party) if party.is_me() && !tx.contacts().is_verified_me_party(ws, party)? => {
+                Some(party)
+            }
+            _ => None,
+        };
+        if let Some(party) = unproven_me_party {
+            if !u.info.extra_handles.is_empty() || !u.info.aliases.is_empty() {
+                tracing::warn!(
+                    party = %party.id,
+                    account = %account.id,
+                    connection = %done.connection_id,
+                    actor = %actor,
+                    extra_handles = u.info.extra_handles.len(),
+                    aliases = u.info.aliases.len(),
+                    "connections: skipping unclaimed handle/alias attach on unproven me party"
+                );
+                record_outcome(ReclaimOutcome::UnprovenMeAttachSkipped);
+            }
+        } else {
+            for x in &u.info.extra_handles {
+                attach_account_handle(tx, ws, system, &account.id, Some(&done.connection_id), x)?;
+            }
+            // the same identity in other systems: the owner's accounts too, when nobody holds them
+            for (sys, handle) in &u.info.aliases {
+                attach_alias_handle(
+                    tx,
                     ws,
-                    &system.family,
-                    &eh.handle,
-                    &account.id,
-                    Some(&done.connection_id),
+                    actor,
+                    &account.party_id,
+                    sys,
+                    handle,
+                    &u.info.kind,
+                    &u.info.display_name,
                 )?;
             }
-        }
-        // the same identity in other systems: the owner's accounts too, when nobody holds them
-        for (sys, handle) in &u.info.aliases {
-            attach_handle(
-                tx,
-                ws,
-                actor,
-                &account.party_id,
-                sys,
-                handle,
-                &[],
-                &Attach {
-                    kind: &u.info.kind,
-                    display_name: &u.info.display_name,
-                    source: "connect",
-                    source_label: default_label("connect"),
-                },
-            )?;
         }
         tx.emit(steve_types::DomainEvent::from(
             steve_types::ChannelsEvent::Connection {

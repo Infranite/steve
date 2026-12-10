@@ -4,6 +4,15 @@
  * Days are the browser's local days. A day-only deadline (`due_date`) is a local date the Hub keeps as written; a
  * deadline with a time (`due`) is a moment, shown in the browser's time zone. */
 
+import type { GoalLogEntry } from "../gen/GoalLogEntry.ts"
+import type { GoalSummary } from "../gen/GoalSummary.ts"
+import type { InferredTodoKind } from "../gen/InferredTodoKind.ts"
+import type { StepState } from "../gen/StepState.ts"
+import type { StepWaitRow } from "../gen/StepWaitRow.ts"
+import type { TodoAssignee } from "../gen/TodoAssignee.ts"
+import type { TodoOrigin } from "../gen/TodoOrigin.ts"
+import type { UpstreamState } from "../gen/UpstreamState.ts"
+
 export type TodoState = "open" | "done" | "dropped" | "handed"
 /** a goal's progress as the Hub counts it: `pct` is null when nothing counts (not split yet, or all dropped) */
 export type Progress = { done: number; open: number; dropped: number; total: number; pct: number | null }
@@ -11,22 +20,149 @@ export type Todo = {
   id: string; text: string; state: TodoState; item_id: string | null
   matter: { id: string; title: string | null } | null
   due: number | null; due_quote: string | null; due_kind: "time" | "date" | null; due_date: string | null
-  source: "steve" | "you" | "agent"; writer: string; created: number; updated: number; closed: number | null
+  origin: TodoOrigin; writer: string; created: number; updated: number; closed: number | null
+  inferred_kind?: InferredTodoKind | null
+  source_connection?: string | null
+  source_dedupe_key?: string | null
+  candidate_type?: string | null
+  source_link?: string | null
+  source_link_label?: string | null
+  source_closed_label?: string | null
+  upstream_state?: UpstreamState | null
+  sync_detached?: boolean
+  requester?: string | null
   kind: "todo" | "goal"; parent: { id: string; text: string | null } | null; target_date: string | null
   remind_at: number | null; snooze_until: number | null; block_event: string | null
   pri: number; star: boolean; recur: string | null; progress: Progress | null
-  sources: { conv: string; message: string; name: string | null; href: string | null; excerpt: string | null }[]
+  assignee?: TodoAssignee
+  waits?: StepWaitRow[]
+  step_state?: StepState
+  goal_summary?: GoalSummary | null
+  goal_log?: GoalLogEntry[]
+  sources: {
+    conv: string; message: string; name: string | null; href: string | null; excerpt: string | null
+    account?: { id: string; label: string; adapter: string } | null
+  }[]
   people: { id: string; name: string | null }[]
 }
+
+/** True when a to-do was inferred automatically by a source or digest. */
+export const isInferredTodo = (t: Pick<Todo, "origin">): boolean =>
+  t.origin.kind === "inferred"
+
+/** True when the workspace member explicitly asked for or wrote this to-do themselves. */
+export const isOwnerRequestedTodo = (t: Pick<Todo, "origin">): boolean =>
+  t.origin.kind === "requested" && t.origin.by === "owner"
+
+/** True when an agent wrote this to-do in a session (or derived it under a parent goal). */
+export const isAgentRequestedTodo = (t: Pick<Todo, "origin">): boolean =>
+  (t.origin.kind === "requested" && t.origin.by === "agent") || t.origin.kind === "derived"
+
+/** True when the to-do was closed by an upstream source (`writer = "source:<connection>"`). */
+export const isClosedBySource = (t: Pick<Todo, "writer">): boolean =>
+  t.writer.startsWith("source:")
+
+/** Validates and normalizes a safe navigation URL (`https:`, `http:`, or in-app `#/` route). */
+export function safeTodoLink(raw?: string | null): string | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (trimmed.startsWith("#/")) return trimmed
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null
+  } catch {
+    return null
+  }
+}
+
+/** Whether `href` opens an external website (`http:` / `https:`). */
+export const isExternalTodoLink = (href: string): boolean =>
+  href.startsWith("https://") || href.startsWith("http://")
 /** the send key (`client_id`) of the item a todo is handed to: the same while the todo is unchanged, so the Hub answers
  *  a repeat with the item it already made; once the todo changes (handed, then put back by 撤销) a new hand is new */
 export const handClientId = (x: Pick<Todo, "id" | "updated">) => `todo-hand:${x.id}:${x.updated}`
 /** a goal read on its own: its child todos and the ids of the items linked to it */
-export type Goal = Todo & { children: Todo[]; items: string[] }
+export type Goal = Todo & { children: Todo[]; items: string[]; goal_summary?: GoalSummary | null; goal_log?: GoalLogEntry[] }
+
+/** Whether a todo is a top-level goal assigned to Steve (not a personal goal). */
+export const isSteveGoal = (t: Pick<Todo, "kind" | "assignee">): boolean =>
+  t.kind === "goal" && t.assignee === "steve"
+
+/** Whether a todo is a child step inside a Steve goal. */
+export const isSteveStep = (t: Pick<Todo, "parent" | "assignee">): boolean =>
+  Boolean(t.parent) && t.assignee === "steve"
+
+/** Ordering weight for step states so surfaced exceptions appear first (`Stuck` -> `NeedsOwner` -> `Cancelled`). */
+export function stepStateExceptionRank(s: StepState | undefined): number {
+  if (!s) return 3
+  switch (s.state) {
+    case "stuck":
+      return 0
+    case "needs_owner":
+      return 1
+    case "cancelled":
+      return 2
+    default:
+      return 3
+  }
+}
+
+/** Ordering weight for a Steve goal (exceptions first: `Stuck` -> `NeedsOwner` -> `Cancelled` -> active -> closed). */
+export function goalExceptionRank(
+  g: Pick<Todo, "state" | "goal_summary" | "step_state">,
+): number {
+  const s = g.goal_summary
+  if (s) {
+    if (s.stuck_count > 0) return 0
+    if (s.needs_owner_count > 0) return 1
+    if (s.cancelled_count > 0) return 2
+    return g.state === "open" ? 3 : 4
+  }
+  const stepRank = stepStateExceptionRank(g.step_state)
+  if (stepRank < 3) return stepRank
+  return g.state === "open" ? 3 : 4
+}
+
+/** Whether a Steve goal currently has any surfaced exception (`Stuck`, `NeedsOwner`, or `Cancelled`). */
+export const isGoalException = (
+  g: Pick<Todo, "state" | "goal_summary" | "step_state">,
+): boolean => goalExceptionRank(g) < 3
+
+/** Deterministic exceptions-first order for Steve goals in `Left.Running`. */
+export function sortSteveGoals<
+  T extends Pick<Todo, "id" | "state" | "updated" | "goal_summary" | "step_state">,
+>(goals: readonly T[]): T[] {
+  return [...goals].sort(
+    (a, b) =>
+      goalExceptionRank(a) - goalExceptionRank(b) ||
+      b.updated - a.updated ||
+      a.id.localeCompare(b.id),
+  )
+}
 
 const pad = (n: number) => String(n).padStart(2, "0")
-/** the local day of a moment, "YYYY-MM-DD" */
-export const dayOf = (ms: number | Date) => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` }
+function zonedYmdHm(ms: number | Date, tz: string): { day: string; hm: string } {
+  const d = ms instanceof Date ? ms : new Date(ms)
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(d)
+  const get = (k: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === k)?.value ?? "00"
+  const hh = Number(get("hour")) % 24
+  return { day: `${get("year")}-${get("month")}-${get("day")}`, hm: `${pad(hh)}:${get("minute")}` }
+}
+/** the local day of a moment (in `tz` when supplied), "YYYY-MM-DD" */
+export const dayOf = (ms: number | Date, tz?: string | null) => {
+  const zone = tz?.trim()
+  if (zone) return zonedYmdHm(ms, zone).day
+  const d = ms instanceof Date ? ms : new Date(ms)
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
 /** a local day as the Date of its midnight */
 export const dateOf = (day: string) => { const [y, m, d] = day.split("-").map(Number); return new Date(y, m - 1, d) }
 /** the local day `n` days after `day` */
@@ -34,10 +170,12 @@ export const addDays = (day: string, n: number) => { const d = dateOf(day); d.se
 /** the last day (Sunday) of the week `day` is in; weeks start on Monday */
 export const weekEnd = (day: string) => addDays(day, (7 - dateOf(day).getDay()) % 7)
 
-/** the local day a todo is due on, if it has a deadline */
-export const dueDay = (t: Pick<Todo, "due" | "due_date">) => t.due_date ?? (t.due != null ? dayOf(t.due) : null)
+/** the local day a todo is due on (in `tz` when supplied), if it has a deadline */
+export const dueDay = (t: Pick<Todo, "due" | "due_date">, tz?: string | null) =>
+  t.due_date ?? (t.due != null ? dayOf(t.due, tz) : null)
 /** past its deadline: a day-only one once that day is over, one with a time once the time has passed */
-export const isOverdue = (t: Pick<Todo, "due" | "due_date">, now: number) => t.due_date != null ? t.due_date < dayOf(now) : t.due != null && t.due < now
+export const isOverdue = (t: Pick<Todo, "due" | "due_date">, now: number, tz?: string | null) =>
+  t.due_date != null ? t.due_date < dayOf(now, tz) : t.due != null && t.due < now
 /** put off until later: snoozed to a moment not reached yet */
 export const isSnoozed = (t: Pick<Todo, "snooze_until">, now: number) => t.snooze_until != null && t.snooze_until > now
 
@@ -67,7 +205,7 @@ export type View = "today" | "all"
 export function groups(todos: Todo[], view: View, now: number): [Bucket, Todo[]][] {
   const by = new Map<Bucket, Todo[]>()
   for (const t of todos) {
-    if (t.kind !== "todo") continue
+    if (t.kind !== "todo" || t.assignee === "steve") continue
     const b = bucketOf(t, now)
     if (view === "today" && (b === "later" || b === "snoozed" || b === "closed")) continue
     if (view === "today" && b === "handed" && now - (t.closed ?? t.updated) > RECENT_HANDED_MS) continue
@@ -88,23 +226,28 @@ export function byUrgency(a: Todo, b: Todo) {
 
 /** the sidebar's gray count: open todos due today or overdue, not snoozed */
 export const dueCount = (todos: Todo[], now: number) =>
-  todos.filter((t) => t.kind === "todo" && t.state === "open" && !isSnoozed(t, now) && dueDay(t) != null && (isOverdue(t, now) || dueDay(t)! <= dayOf(now))).length
+  todos.filter((t) => t.kind === "todo" && t.assignee !== "steve" && t.state === "open" && !isSnoozed(t, now) && dueDay(t) != null && (isOverdue(t, now) || dueDay(t)! <= dayOf(now))).length
 
 /** a deadline in words, as parts the page translates: the day relative to today, and the time when it has one */
 export type DueWhen = { rel: "today" | "tomorrow" | "yesterday" | "week" | "date"; day: string; time: string | null; overdue: boolean }
-export function dueWhen(t: Pick<Todo, "due" | "due_date">, now: number): DueWhen | null {
-  const day = dueDay(t)
+export function dueWhen(t: Pick<Todo, "due" | "due_date">, now: number, tz?: string | null): DueWhen | null {
+  const day = dueDay(t, tz)
   if (day == null) return null
-  const today = dayOf(now), d = new Date(t.due ?? 0)
+  const today = dayOf(now, tz), zone = tz?.trim()
   const rel = day === today ? "today" : day === addDays(today, 1) ? "tomorrow" : day === addDays(today, -1) ? "yesterday" : day > today && day <= weekEnd(today) ? "week" : "date"
-  return { rel, day, time: t.due_date == null && t.due != null ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : null, overdue: isOverdue(t, now) }
+  let time: string | null = null
+  if (t.due_date == null && t.due != null) {
+    if (zone) time = zonedYmdHm(t.due, zone).hm
+    else { const d = new Date(t.due); time = `${pad(d.getHours())}:${pad(d.getMinutes())}` }
+  }
+  return { rel, day, time, overdue: isOverdue(t, now, tz) }
 }
 
 /** the open todos with a deadline in the next `days` days (overdue ones too), by deadline: what the calendar page lists
  *  before a calendar is connected */
 export const upcoming = (todos: Todo[], now: number, days = 7) => {
   const end = addDays(dayOf(now), days - 1)
-  return todos.filter((t) => t.kind === "todo" && t.state === "open" && dueDay(t) != null && dueDay(t)! <= end)
+  return todos.filter((t) => t.kind === "todo" && t.assignee !== "steve" && t.state === "open" && dueDay(t) != null && dueDay(t)! <= end)
     .sort((a, b) => dueDay(a)!.localeCompare(dueDay(b)!) || (a.due ?? 0) - (b.due ?? 0))
 }
 

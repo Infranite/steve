@@ -99,9 +99,10 @@ pub(crate) struct Effects {
     /// What people with a say in the repository wrote on a PR linked to an item, for that item
     /// (2026-11-09: a linked PR's comments and reviews reach its item).
     pub(crate) supplements: Vec<crate::after::PrSupplement>,
-    /// Deduplicated workspace notices (owned-PR CI failure summaries and consecutive default-branch
-    /// infrastructure failure alerts).
-    pub(crate) notices: Vec<crate::after::OwnerNotice>,
+    /// Automatic infrastructure CI workflow reruns on the owner's own pull requests.
+    pub(crate) auto_reruns: Vec<crate::after::AutoRerun>,
+    /// Owner to-do candidates and upstream completion sync transitions (`#1207`).
+    pub(crate) attention: Vec<steve_types::AttentionCandidate>,
     /// Processed late (a retry, the recovery after a restart): its view may be older than what is
     /// stored meanwhile, which then stays.
     pub(crate) late: bool,
@@ -109,6 +110,12 @@ pub(crate) struct Effects {
     pub(crate) check_metrics: Vec<(&'static str, &'static str)>,
     /// CI failure classification metrics `(scope, category, action)` recorded after commit.
     pub(crate) triage_metrics: Vec<(&'static str, &'static str, &'static str)>,
+    /// PR owner CI-failure chat notice outcomes recorded after commit.
+    pub(crate) notice_metrics: Vec<&'static str>,
+    /// Automatic owner-PR CI rerun reservation outcomes recorded after commit.
+    pub(crate) auto_rerun_metrics: Vec<crate::ci_triage::AutoRerunOutcome>,
+    /// Typed GitHub thread-notice lifecycle metrics recorded after commit.
+    pub(crate) github_notice_metrics: Vec<crate::ci_triage::NoticeMetric>,
 }
 
 /// Structured GitHub check conclusion values (REST API `2022-11-28`).
@@ -163,7 +170,7 @@ pub(crate) fn row_is_failure(c: &CheckRow) -> bool {
         && CheckConclusion::parse(c.conclusion.as_deref()).is_some_and(CheckConclusion::is_failure)
 }
 
-fn row_is_passing(c: &CheckRow) -> bool {
+pub(crate) fn row_is_passing(c: &CheckRow) -> bool {
     c.status == "completed"
         && CheckConclusion::parse(c.conclusion.as_deref()).is_some_and(CheckConclusion::is_passing)
 }
@@ -290,6 +297,16 @@ pub fn ts(v: &Value) -> Option<i64> {
         Value::Number(n) => n.as_i64().map(|s| s * 1000),
         _ => None,
     }
+}
+
+/// GitHub REST and webhook `updated_at` timestamps use RFC 3339 with 1-second resolution.
+const GITHUB_TIMESTAMP_PRECISION_MS: i64 = 1_000;
+
+/// Truncates a Unix-ms timestamp down to GitHub's 1-second precision so local millisecond
+/// updates to `gh_prs.updated` (e.g. from `check_run`, `review`, or linking) do not make a
+/// same-second GitHub `pull_request` webhook appear stale.
+fn floor_to_github_sec_ms(ms: i64) -> i64 {
+    ms.div_euclid(GITHUB_TIMESTAMP_PRECISION_MS) * GITHUB_TIMESTAMP_PRECISION_MS
 }
 
 fn s(v: &Value) -> String {
@@ -513,23 +530,34 @@ struct Fetched {
     output_text: BTreeMap<String, (Option<String>, Option<String>)>,
     /// Freshly fetched repository-declared required check contexts per branch.
     required_checks: BTreeMap<String, BTreeSet<String>>,
-    /// Whether an Actions job ran at least one step (`true` = steps non-empty, `false` = `steps: []`),
-    /// keyed by check-run/job `ext_id` (matches `scripts/rerun-unacquired.py`).
-    job_has_steps: BTreeMap<String, bool>,
+    /// Structured per-job step facts extracted from Actions `/jobs` (`has_steps`,
+    /// `has_failed_step`, `has_cancelled_step`, `has_timed_out_step`), keyed by check-run `ext_id`.
+    job_steps: BTreeMap<String, crate::ci_triage::JobStepFacts>,
     /// Live latest-attempt workflow run state (`status`, `conclusion`, `run_attempt`) keyed by
     /// Actions `run_id` (from `GET /repos/{o}/{r}/actions/runs/{id}`).
     live_runs: BTreeMap<i64, crate::ci_triage::LiveRunState>,
     /// `workflow_run.run_attempt` from the incoming webhook payload (if any).
     webhook_run_attempts: BTreeMap<i64, u64>,
+    /// `workflow_run.path` from the incoming webhook payload (if any).
+    webhook_workflow_paths: BTreeMap<i64, String>,
     /// Complete latest-attempt Actions job rows fetched for failing workflow runs so out-of-order
     /// webhooks observe cancelled/unacquired siblings and newer attempts.
     run_jobs: BTreeMap<i64, Vec<CheckRow>>,
+    /// Structured workflow YAML `jobs.<id>.needs` graph resolved onto job display names, keyed by
+    /// Actions `run_id`.
+    job_needs: BTreeMap<i64, BTreeMap<String, Vec<String>>>,
+    /// Structured workflow YAML `jobs.<id>.timeout-minutes` limits (ms) resolved onto job display
+    /// names, keyed by Actions `run_id`.
+    job_timeouts_ms: BTreeMap<i64, BTreeMap<String, i64>>,
+    /// Workflow `run_id`s whose Contents API workflow YAML fetch failed with a transient error
+    /// (HTTP 408/429/5xx, rate limit, unreachable, or network timeout).
+    workflow_yaml_transient_errors: BTreeSet<i64>,
 }
 
 impl GitHub {
     /// Applies one change. Never panics on odd payloads: what cannot be read is `ignored`.
     pub async fn apply(&self, src: &Source, event: &str, payload: &Value) -> Outcome {
-        self.apply_as(src, event, payload, false, None).await
+        self.apply_as(src, event, payload, false).await
     }
 
     /// [`GitHub::apply`]; `late`: processed after it was received (a retry, the recovery), so an
@@ -540,7 +568,6 @@ impl GitHub {
         event: &str,
         payload: &Value,
         late: bool,
-        delivery: Option<&str>,
     ) -> Outcome {
         // Which connection, and in which workspace.
         let resolved = match src {
@@ -618,9 +645,15 @@ impl GitHub {
         let note = fetched.as_ref().err().map(|(e, _)| e.clone());
         let mut fetched = fetched.unwrap_or_default();
         let now = self.now();
-        let flow = self.flow();
         let mut retries = 0usize;
-        let (out, staged, check_metrics, triage_metrics) = loop {
+        let (
+            out,
+            check_metrics,
+            triage_metrics,
+            notice_metrics,
+            auto_rerun_metrics,
+            github_notice_metrics,
+        ) = loop {
             let res = self.store().write(|tx| {
                 // Re-read under the writer lock: a settings change while fetching must win.
                 let Some(repo) = steve_store::github::repo_get(tx, &repo.id)?
@@ -628,21 +661,19 @@ impl GitHub {
                 else {
                     return Ok((
                         Outcome::ignored(Some(&ws), None, "这个仓库没有关联"),
-                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
                         Vec::new(),
                         Vec::new(),
                     ));
                 };
-                let staged = match delivery {
-                    Some(id) => {
-                        crate::automation::stage(tx, flow.as_ref(), &repo, id, event, payload, now)?
-                    }
-                    None => None,
-                };
                 if !repo.enabled {
                     return Ok((
                         Outcome::ignored(Some(&ws), Some(&repo.id), "这个仓库已停用"),
-                        staged,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
                         Vec::new(),
                         Vec::new(),
                     ));
@@ -659,7 +690,14 @@ impl GitHub {
                 crate::after::emit(tx, &repo.workspace_id, &repo.connection_id, &mut fx)?;
                 let mut out = Outcome::ok(&ws, Some(&repo.id));
                 out.error = fx.note.clone();
-                Ok::<_, ApplyTxError>((out, staged, fx.check_metrics, fx.triage_metrics))
+                Ok::<_, ApplyTxError>((
+                    out,
+                    fx.check_metrics,
+                    fx.triage_metrics,
+                    fx.notice_metrics,
+                    fx.auto_rerun_metrics,
+                    fx.github_notice_metrics,
+                ))
             });
             match res {
                 Ok(done) => break done,
@@ -696,8 +734,14 @@ impl GitHub {
         for (scope, category, action) in triage_metrics {
             record_ci_triage(scope, category, action);
         }
-        if let (Some(commit), Some(flow)) = (staged, flow.as_ref()) {
-            commit.dispatch(flow, &ws);
+        for outcome in notice_metrics {
+            record_ci_owner_notice(outcome);
+        }
+        for outcome in auto_rerun_metrics {
+            outcome.record_metric();
+        }
+        for metric in github_notice_metrics {
+            metric.record();
         }
         out
     }
@@ -774,6 +818,7 @@ impl GitHub {
         let now = self.now();
         let res = self.store().write(|tx| {
             let mut fx = Effects::default();
+            let mut closed_notices = 0u64;
             for c in conns {
                 for mut r in steve_store::github::repos_of_connection(tx, c)? {
                     if target.as_ref().is_some_and(|t| !t.contains(&r.gh_id)) {
@@ -794,18 +839,36 @@ impl GitHub {
                     } else {
                         r.enabled = false;
                         r.poll_state["lost_access"] = json!(true);
+                        crate::ci_triage::clear_default_branch_infra_streak(
+                            &mut r.poll_state,
+                            &r.default_branch,
+                        );
                     }
                     r.updated = now;
                     steve_store::github::update_repo(tx, &r)?;
+                    if !enable {
+                        closed_notices += crate::ci_triage::close_repo_infra_streak_notices(
+                            tx,
+                            ws,
+                            &r.id,
+                            crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
+                            now,
+                        )?;
+                    }
                     fx.gh.insert(r.id.clone());
                 }
             }
             let first = conns.first().map(String::as_str).unwrap_or_default();
             crate::after::emit(tx, ws, first, &mut fx)?;
-            Ok::<_, ApiError>(())
+            Ok::<_, ApiError>(closed_notices)
         });
         match res {
-            Ok(()) => {
+            Ok(closed_notices) => {
+                crate::ci_triage::NoticeMetric::closed_infra(
+                    crate::ci_triage::InfraNoticeCloseReason::RepoDisabled,
+                    closed_notices,
+                )
+                .record();
                 if event == "installation" {
                     for c in conns {
                         if let Ok(cx) = self.connections().cx(ws, c) {
@@ -1006,16 +1069,235 @@ fn simulate_checks(existing: &[CheckRow], incoming: &[CheckRow], sha: &str) -> V
     out
 }
 
+fn extract_job_step_facts(v: &Value) -> crate::ci_triage::JobStepFacts {
+    let steps = v["steps"].as_array();
+    let has_steps = steps.is_some_and(|a| !a.is_empty());
+    let has_failed_step = steps.is_some_and(|a| {
+        a.iter()
+            .any(|s| s["conclusion"].as_str() == Some("failure"))
+    });
+    let has_cancelled_step = steps.is_some_and(|a| {
+        a.iter()
+            .any(|s| s["conclusion"].as_str() == Some("cancelled"))
+    });
+    let has_timed_out_step = steps.is_some_and(|a| {
+        a.iter()
+            .any(|s| s["conclusion"].as_str() == Some("timed_out"))
+    });
+    crate::ci_triage::JobStepFacts {
+        has_steps,
+        has_failed_step,
+        has_cancelled_step,
+        has_timed_out_step,
+    }
+}
+
+fn record_workflow_yaml_metric(outcome: &'static str) {
+    metrics::counter!(
+        "steve_github_workflow_yaml_fetch_total",
+        "outcome" => outcome,
+    )
+    .increment(1);
+}
+
+#[derive(Clone)]
+enum WorkflowYamlFetch {
+    Loaded(crate::workflow_yaml::WorkflowDef),
+    Unavailable,
+    TransientError,
+}
+
+fn is_transient_yaml_fetch_error(err: &crate::api::GhError) -> bool {
+    is_transient_gh_error(err)
+        || matches!(
+            err,
+            crate::api::GhError::Status {
+                status: 408 | 429,
+                ..
+            }
+        )
+}
+
+async fn fetch_workflow_def(
+    conn: &crate::api::GhConn,
+    repo: &RepoRow,
+    wf_path: &str,
+    ref_sha: &str,
+    cache: &mut BTreeMap<(String, String), WorkflowYamlFetch>,
+) -> WorkflowYamlFetch {
+    let key = (wf_path.to_owned(), ref_sha.to_owned());
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+    let Some(url) = crate::workflow_yaml::contents_api_path(&repo.full_name, wf_path, ref_sha)
+    else {
+        tracing::warn!(
+            repo = %repo.full_name,
+            wf_path,
+            ref_sha,
+            "skipping unsafe or empty workflow YAML path"
+        );
+        record_workflow_yaml_metric("invalid_path");
+        cache.insert(key, WorkflowYamlFetch::Unavailable);
+        return WorkflowYamlFetch::Unavailable;
+    };
+    let parsed = match conn.get(&url).await {
+        Ok(body) => match crate::workflow_yaml::decode_github_contents_yaml(&body) {
+            Ok(yaml) => {
+                record_workflow_yaml_metric("ok");
+                WorkflowYamlFetch::Loaded(crate::workflow_yaml::parse_workflow_yaml(&yaml))
+            }
+            Err(crate::workflow_yaml::ContentsDecodeError::TooLarge) => {
+                tracing::warn!(
+                    repo = %repo.full_name,
+                    wf_path,
+                    ref_sha,
+                    "workflow YAML exceeded max byte cap"
+                );
+                record_workflow_yaml_metric("too_large");
+                WorkflowYamlFetch::Unavailable
+            }
+            Err(crate::workflow_yaml::ContentsDecodeError::InvalidPayload) => {
+                tracing::warn!(
+                    repo = %repo.full_name,
+                    wf_path,
+                    ref_sha,
+                    "unexpected GitHub contents payload for workflow YAML"
+                );
+                record_workflow_yaml_metric("decode_error");
+                WorkflowYamlFetch::Unavailable
+            }
+        },
+        Err(crate::api::GhError::Status { status: 404, .. }) => {
+            tracing::debug!(
+                repo = %repo.full_name,
+                wf_path,
+                ref_sha,
+                "workflow YAML not found at ref"
+            );
+            record_workflow_yaml_metric("not_found");
+            WorkflowYamlFetch::Unavailable
+        }
+        Err(err) => {
+            tracing::debug!(
+                repo = %repo.full_name,
+                wf_path,
+                ref_sha,
+                %err,
+                "failed to fetch workflow YAML"
+            );
+            record_workflow_yaml_metric("error");
+            if is_transient_yaml_fetch_error(&err) {
+                WorkflowYamlFetch::TransientError
+            } else {
+                WorkflowYamlFetch::Unavailable
+            }
+        }
+    };
+    cache.insert(key, parsed.clone());
+    parsed
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_prioritized_annotations(
+    conn: &crate::api::GhConn,
+    repo: &RepoRow,
+    f: &mut Fetched,
+    failing_run_ids: &[String],
+    cancelled_run_ids: &[String],
+    seen_ann: &mut BTreeSet<String>,
+    known_required_lower: &BTreeSet<String>,
+) {
+    let find_check = |ext_id: &str| -> Option<&CheckRow> {
+        f.run_jobs
+            .values()
+            .flatten()
+            .chain(f.checks.iter())
+            .find(|c| c.ext_id == ext_id)
+    };
+    let has_dag_needs = |c: &CheckRow| -> bool {
+        let Some(rid) = c.run_id else {
+            return false;
+        };
+        let lower = c.name.trim().to_ascii_lowercase();
+        f.job_needs
+            .get(&rid)
+            .and_then(|m| {
+                m.get(&lower).or_else(|| {
+                    m.iter()
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case(&lower))
+                        .map(|(_, v)| v)
+                })
+            })
+            .is_some_and(|deps| !deps.is_empty())
+    };
+    let is_gate_id = |ext_id: &str| -> bool {
+        find_check(ext_id).is_some_and(|c| {
+            known_required_lower.contains(&c.name.trim().to_ascii_lowercase()) || has_dag_needs(c)
+        })
+    };
+    let mut prioritized_ids: Vec<String> = Vec::new();
+    for id in failing_run_ids.iter().filter(|id| !is_gate_id(id)) {
+        prioritized_ids.push(id.clone());
+    }
+    prioritized_ids.extend(failing_run_ids.iter().cloned());
+
+    // Fetch annotations on `cancelled` jobs ONLY when positively observed with `steps: []`
+    // (supporting pre-existing `#870` `is_unacquired_job` detection, follow-up F1). Step-running
+    // cancelled jobs are classified strictly via structured workflow `timeout-minutes` & step enums.
+    let empty_step_priority = |ext_id: &str| -> (u8, u8) {
+        let waited = find_check(ext_id)
+            .is_some_and(|c| matches!((c.started, c.completed), (Some(s), Some(e)) if e > s));
+        let root_job = find_check(ext_id).is_some_and(|c| !has_dag_needs(c));
+        (u8::from(!root_job), u8::from(!waited))
+    };
+    let mut empty_step_cancelled: Vec<&String> = cancelled_run_ids
+        .iter()
+        .filter(|id| f.job_steps.get(id.as_str()).is_some_and(|s| !s.has_steps))
+        .collect();
+    empty_step_cancelled.sort_by_key(|id| empty_step_priority(id));
+    for id in empty_step_cancelled {
+        prioritized_ids.push(id.clone());
+    }
+
+    let remaining = crate::ci_triage::MAX_ANNOTATIONS_FETCH_PER_SYNC.saturating_sub(seen_ann.len());
+    for ext_id in prioritized_ids
+        .into_iter()
+        .filter(|id| seen_ann.insert(id.clone()))
+        .take(remaining)
+    {
+        if ext_id.parse::<i64>().is_err() {
+            continue;
+        }
+        let ann_path = format!(
+            "/repos/{}/check-runs/{ext_id}/annotations?per_page={}",
+            repo.full_name,
+            crate::ci_triage::ANNOTATIONS_PER_PAGE
+        );
+        if let Ok(body) = conn.get(&ann_path).await {
+            let parsed = crate::ci_triage::parse_annotations(&body);
+            if !parsed.is_empty() {
+                f.annotations.insert(ext_id, parsed);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn inspect_actions_run(
     conn: &crate::api::GhConn,
     repo: &RepoRow,
     rid: i64,
     now: i64,
+    fallback_sha: &str,
     f: &mut Fetched,
     failing_run_ids: &mut Vec<String>,
     cancelled_run_ids: &mut Vec<String>,
+    workflow_cache: &mut BTreeMap<(String, String), WorkflowYamlFetch>,
 ) {
     let run_path = format!("/repos/{}/actions/runs/{rid}", repo.full_name);
+    let mut wf_path = f.webhook_workflow_paths.get(&rid).cloned();
+    let mut ref_sha = (!fallback_sha.is_empty()).then(|| fallback_sha.to_owned());
     if let Ok(run_body) = conn.get(&run_path).await {
         let status = run_body["status"]
             .as_str()
@@ -1038,6 +1320,20 @@ async fn inspect_actions_run(
                 },
             );
         }
+        if let Some(p) = run_body["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            wf_path = Some(p.to_owned());
+        }
+        if let Some(s) = run_body["head_sha"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ref_sha = Some(s.to_owned());
+        }
     }
     if !f.run_jobs.contains_key(&rid) {
         let jobs_path = format!(
@@ -1047,11 +1343,9 @@ async fn inspect_actions_run(
         if let Ok(job_list) = conn.get_all(&jobs_path, Some("jobs")).await {
             let mut rows = Vec::with_capacity(job_list.len());
             for v in &job_list {
-                if let Some(id) = v["id"].as_i64() {
-                    let has_steps = v["steps"].as_array().is_some_and(|a| !a.is_empty());
-                    f.job_has_steps.insert(id.to_string(), has_steps);
-                }
+                let step_facts = extract_job_step_facts(v);
                 if let Some(row) = check_from_job(repo, v, now) {
+                    f.job_steps.insert(row.ext_id.clone(), step_facts);
                     if crate::ci_triage::is_actionable_failure(&row)
                         && !failing_run_ids.contains(&row.ext_id)
                     {
@@ -1068,6 +1362,66 @@ async fn inspect_actions_run(
             f.run_jobs.insert(rid, rows);
         }
     }
+    if !f.job_needs.contains_key(&rid)
+        && let (Some(wf_path), Some(ref_sha)) = (wf_path.as_deref(), ref_sha.as_deref())
+        && let Some(jobs) = f.run_jobs.get(&rid)
+        && !jobs.is_empty()
+    {
+        let job_names: Vec<&str> = jobs.iter().map(|j| j.name.as_str()).collect();
+        match fetch_workflow_def(conn, repo, wf_path, ref_sha, workflow_cache).await {
+            WorkflowYamlFetch::Loaded(def) => {
+                let resolved = def.resolve_for_jobs(&job_names);
+                f.job_needs.insert(rid, resolved.job_needs);
+                if !resolved.job_timeouts_ms.is_empty() {
+                    f.job_timeouts_ms.insert(rid, resolved.job_timeouts_ms);
+                }
+            }
+            WorkflowYamlFetch::TransientError => {
+                f.workflow_yaml_transient_errors.insert(rid);
+            }
+            WorkflowYamlFetch::Unavailable => {}
+        }
+    }
+}
+
+fn expire_stale_cr_decisions(
+    tx: &mut steve_store::W<'_>,
+    ws: &str,
+    cr_id: &str,
+    reason: &str,
+    now: i64,
+) -> Result<usize, ApiError> {
+    let prefix = format!("{cr_id}:");
+    let open = steve_store::decision_repo::open_for_type(
+        tx,
+        ws,
+        steve_flow::change_request::ESCALATION_SUBJECT_TYPE,
+    )?;
+    let mut expired = 0;
+    for d in open {
+        if d.subject_id != cr_id && !d.subject_id.starts_with(&prefix) {
+            continue;
+        }
+        if d.result.get("expire_reason").is_some() {
+            continue;
+        }
+        let mut meta = match d.result.clone() {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        meta.insert("expire_reason".into(), json!(reason));
+        meta.insert("expired_at".into(), json!(now));
+        let meta_val = Value::Object(meta);
+        if steve_store::DecisionRows(tx).apply(
+            &d,
+            steve_store::decision_repo::DecisionChange::Expire,
+            &meta_val,
+            None,
+        )? {
+            expired += 1;
+        }
+    }
+    Ok(expired)
 }
 
 impl GitHub {
@@ -1186,6 +1540,13 @@ impl GitHub {
                 if let Some(attempt) = ev_attempt {
                     f.webhook_run_attempts.insert(run, attempt);
                 }
+                if let Some(wf_path) = payload["workflow_run"]["path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    f.webhook_workflow_paths.insert(run, wf_path.to_owned());
+                }
                 let concl = payload["workflow_run"]["conclusion"]
                     .as_str()
                     .map(str::trim)
@@ -1266,16 +1627,15 @@ impl GitHub {
                         is_transient_gh_error(&e),
                     )
                 })?;
+                let mut checks = Vec::with_capacity(list.len());
                 for v in &list {
-                    if let Some(id) = v["id"].as_i64() {
-                        let has_steps = v["steps"].as_array().is_some_and(|a| !a.is_empty());
-                        f.job_has_steps.insert(id.to_string(), has_steps);
+                    let step_facts = extract_job_step_facts(v);
+                    if let Some(row) = check_from_job(repo, v, now) {
+                        f.job_steps.insert(row.ext_id.clone(), step_facts);
+                        checks.push(row);
                     }
                 }
-                f.checks = list
-                    .iter()
-                    .filter_map(|v| check_from_job(repo, v, now))
-                    .collect();
+                f.checks = checks;
                 if let Some(run) = payload["workflow_run"]["id"].as_i64() {
                     f.run_jobs.insert(run, f.checks.clone());
                 }
@@ -1397,10 +1757,11 @@ impl GitHub {
             return Ok(f);
         };
 
-        // 0. For failing Actions workflow runs, always fetch live run state (`status`, `conclusion`,
-        //    `run_attempt` — matching `ops/cut-release.py` taking the run's latest attempt) and
-        //    latest-attempt job list (for `scripts/rerun-unacquired.py`'s `not j.get("steps")`
-        //    guard, cancelled siblings, and stale Attempt 1 `CI gate` detection).
+        // 0. For failing Actions workflow runs — and completed runs with cancelled jobs when
+        //    inspection slots remain — fetch live run state (`status`, `conclusion`, `run_attempt`
+        //    matching `ops/cut-release.py`), latest-attempt job/step facts, and workflow YAML
+        //    (`jobs.<id>.needs` + `timeout-minutes`) at `head_sha` without text heuristics.
+        let mut workflow_cache = BTreeMap::new();
         let mut inspected_runs: BTreeSet<i64> = BTreeSet::new();
         for rid in failing_actions_runs
             .iter()
@@ -1413,74 +1774,108 @@ impl GitHub {
                 repo,
                 rid,
                 now,
+                &sha,
                 &mut f,
                 &mut failing_run_ids,
                 &mut cancelled_run_ids,
+                &mut workflow_cache,
             )
             .await;
         }
 
-        // 1. Failing and cancelled check-run annotations (Rule ③ typed infrastructure classifier,
-        //    timeout-minutes cancelled job evidence, and `scripts/rerun-unacquired.py` detection).
-        let mut seen_ann: BTreeSet<String> = BTreeSet::new();
-        for ext_id in failing_run_ids
-            .iter()
-            .chain(cancelled_run_ids.iter())
-            .filter(|id| seen_ann.insert((*id).clone()))
-            .take(crate::ci_triage::MAX_ANNOTATIONS_FETCH_PER_SYNC)
-        {
-            if ext_id.parse::<i64>().is_err() {
-                continue;
-            }
-            let ann_path = format!(
-                "/repos/{}/check-runs/{ext_id}/annotations?per_page={}",
-                repo.full_name,
-                crate::ci_triage::ANNOTATIONS_PER_PAGE
-            );
-            if let Ok(body) = conn.get(&ann_path).await {
-                let parsed = crate::ci_triage::parse_annotations(&body);
-                if !parsed.is_empty() {
-                    f.annotations.insert(ext_id.clone(), parsed);
-                }
-            }
-        }
-
-        // 1b. If a workflow run had no failing gate check yet one of its cancelled jobs hit
-        //     `timeout-minutes`, inspect its live run state and latest-attempt jobs too so
-        //     superseded attempts are still suppressed and timeout evidence is complete.
-        let mut timeout_cancelled_runs: BTreeSet<i64> = BTreeSet::new();
-        for (ext_id, row) in &cancelled_rows_by_ext {
+        let mut cancelled_run_candidates: BTreeMap<i64, u8> = BTreeMap::new();
+        for row in cancelled_rows_by_ext.values() {
             let Some(rid) = row.run_id else {
                 continue;
             };
             if inspected_runs.contains(&rid) {
                 continue;
             }
-            let anns = f.annotations.get(ext_id).map(Vec::as_slice).unwrap_or(&[]);
-            let (title, summary) = f
-                .output_text
-                .get(ext_id)
-                .map(|(t, s)| (t.as_deref(), s.as_deref()))
-                .unwrap_or((None, None));
-            if crate::ci_triage::has_max_execution_time_evidence(row, title, summary, anns) {
-                timeout_cancelled_runs.insert(rid);
-            }
+            let rank = if f
+                .job_steps
+                .get(&row.ext_id)
+                .is_some_and(|s| s.has_timed_out_step)
+            {
+                0
+            } else if matches!((row.started, row.completed), (Some(s), Some(e)) if e > s)
+                || row.started.is_none()
+                || row.completed.is_none()
+            {
+                1
+            } else {
+                2
+            };
+            cancelled_run_candidates
+                .entry(rid)
+                .and_modify(|prev| *prev = (*prev).min(rank))
+                .or_insert(rank);
         }
-        for rid in timeout_cancelled_runs
+        if event == "workflow_run"
+            && let Some(rid) = payload["workflow_run"]["id"].as_i64()
+            && payload["workflow_run"]["conclusion"].as_str() == Some("cancelled")
+            && !inspected_runs.contains(&rid)
+        {
+            cancelled_run_candidates.entry(rid).or_insert(1);
+        }
+        let mut ordered_cancelled_runs: Vec<(u8, i64)> = cancelled_run_candidates
+            .into_iter()
+            .map(|(rid, rank)| (rank, rid))
+            .collect();
+        ordered_cancelled_runs.sort();
+        for (_, rid) in ordered_cancelled_runs
             .into_iter()
             .take(crate::ci_triage::MAX_RUNS_INSPECT_PER_SYNC.saturating_sub(inspected_runs.len()))
         {
+            inspected_runs.insert(rid);
             inspect_actions_run(
                 &conn,
                 repo,
                 rid,
                 now,
+                &sha,
                 &mut f,
                 &mut failing_run_ids,
                 &mut cancelled_run_ids,
+                &mut workflow_cache,
             )
             .await;
         }
+
+        // 1. Check-run annotations for failing checks and empty-step cancelled checks
+        //    (`scripts/rerun-unacquired.py` / F1), strictly prioritized so required gates and
+        //    downstream aggregators never starve root failing jobs.
+        let settings_req = Settings::of(&repo.settings).required_checks;
+        let mut known_required_lower: BTreeSet<String> =
+            crate::ci_triage::effective_required_checks(
+                &repo.poll_state,
+                &settings_req,
+                &repo.default_branch,
+            )
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        if let Some(obj) = repo.poll_state["required_checks"].as_object() {
+            for entry in obj.values() {
+                if let Some(arr) = entry["contexts"].as_array() {
+                    for v in arr {
+                        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            known_required_lower.insert(s.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+        let mut seen_ann: BTreeSet<String> = BTreeSet::new();
+        fetch_prioritized_annotations(
+            &conn,
+            repo,
+            &mut f,
+            &failing_run_ids,
+            &cancelled_run_ids,
+            &mut seen_ann,
+            &known_required_lower,
+        )
+        .await;
 
         // 2. Repository-declared required/gate checks (Rule ⑤: rulesets + classic branch protection).
         let mut rule_branches = BTreeSet::new();
@@ -1553,23 +1948,24 @@ impl GitHub {
         let action = p["action"].as_str().unwrap_or_default();
         match event {
             "pull_request" => {
-                let requested: Vec<String> = if action == "review_requested" {
-                    p["requested_reviewer"]["login"]
-                        .as_str()
-                        .map(|l| vec![l.to_string()])
-                        .unwrap_or_default()
-                } else if action == "poll" {
-                    p["pull_request"]["requested_reviewers"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|u| u["login"].as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                let requested: Vec<String> =
+                    if action == "review_requested" || action == "review_request_removed" {
+                        p["requested_reviewer"]["login"]
+                            .as_str()
+                            .map(|l| vec![l.to_string()])
+                            .unwrap_or_default()
+                    } else if action == "poll" {
+                        p["pull_request"]["requested_reviewers"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|u| u["login"].as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                 self.sync_pr(
                     tx,
                     repo,
@@ -1680,7 +2076,7 @@ impl GitHub {
         // nothing: GitHub's `updated_at` orders them
         if fx.late
             && let (Some(p), Some(t)) = (&prev, ts(&v["updated_at"]))
-            && t < p.updated
+            && t < floor_to_github_sec_ms(p.updated)
         {
             return Ok(Some(p.clone()));
         }
@@ -1691,6 +2087,12 @@ impl GitHub {
             Some("closed") => "closed",
             _ => "open",
         };
+        if let Some(p) = &prev
+            && p.state == "merged"
+            && state != "merged"
+        {
+            return Ok(Some(p.clone()));
+        }
         let author = s(&v["user"]["login"]);
         let (adapter, bot) = self.conn_login(tx, repo);
         let opened_by = match &prev {
@@ -1757,11 +2159,14 @@ impl GitHub {
             merged_at: ts(&v["merged_at"]),
             closed_at: ts(&v["closed_at"]),
         };
+        let is_fork = v["head"]["repo"].is_null()
+            || v["base"]["repo"]["id"].as_i64().is_none()
+            || v["head"]["repo"]["id"].as_i64() != v["base"]["repo"]["id"].as_i64();
         // Steve's own PR, else a match for one nobody linked (or unlinked) yet.
         let linked = match steve {
             Some(item) => Some((item.to_string(), "steve")),
             None if row.item_id.is_none() && row.link_source.is_none() => {
-                link::match_item(tx, repo, &row)?
+                link::match_item(tx, repo, &row, is_fork)?
             }
             None => None,
         };
@@ -1792,22 +2197,152 @@ impl GitHub {
             };
             link::attach(tx, repo, &row, item, Some(&line), now)?;
         }
-        // Persist explicit GitHub PR assignees (Rule ④ owner resolution) when present or cleared.
-        if let Some(arr) = v["assignees"].as_array() {
-            let assignees: Vec<String> = arr
-                .iter()
+        // Persist explicit GitHub PR assignees (Rule ④ owner resolution) and clear notice state on close.
+        let assignees_opt: Option<Vec<String>> = v["assignees"].as_array().map(|arr| {
+            arr.iter()
                 .filter_map(|u| u["login"].as_str().map(String::from))
-                .collect();
-            let mut repos = steve_store::github::Repositories::new(tx);
-            if let Some(mut st) = repos.poll_state(&repo.id)?
-                && crate::ci_triage::update_pr_assignees_in_poll_state(
-                    &mut st,
+                .collect()
+        });
+        let is_open = row.state == "open";
+        let is_fresh_pr_view = match (&prev, ts(&v["updated_at"])) {
+            (Some(p), Some(t)) => t >= floor_to_github_sec_ms(p.updated),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        let has_review_payload = v["requested_reviewers"].is_array()
+            || matches!(action, "review_requested" | "review_request_removed");
+        if assignees_opt.is_some() || has_review_payload || (!is_open && is_fresh_pr_view) {
+            let poll_opt = steve_store::github::Repositories::new(tx).poll_state(&repo.id)?;
+            if let Some(mut st) = poll_opt {
+                let mut dirty = false;
+                if is_fresh_pr_view {
+                    let removed_rev = (action == "review_request_removed")
+                        .then(|| requested.first().map(String::as_str))
+                        .flatten();
+                    let added_rev = if action == "review_request_removed" {
+                        &[]
+                    } else {
+                        requested
+                    };
+                    dirty |= crate::attention::sync_pr_attention(
+                        tx,
+                        repo,
+                        &row,
+                        v,
+                        action,
+                        added_rev,
+                        removed_rev,
+                        sender["login"].as_str(),
+                        &mut st,
+                        &mut fx.attention,
+                    )?;
+                } else if let Some(assignees) = assignees_opt.as_deref() {
+                    dirty |= crate::ci_triage::update_pr_assignees_in_poll_state(
+                        &mut st, &row.id, is_open, assignees,
+                    );
+                }
+                if !is_open && is_fresh_pr_view {
+                    dirty |= crate::ci_triage::clear_pr_auto_rerun_state(&mut st, &row.id);
+                }
+                if dirty {
+                    steve_store::github::Repositories::new(tx).set_poll_state(&repo.id, &st)?;
+                }
+            }
+        }
+        if !is_open && is_fresh_pr_view {
+            crate::ci_triage::expire_stale_ci_decisions(
+                tx,
+                &repo.workspace_id,
+                crate::ci_triage::CiCardInvalidation::PrClosed {
+                    repo: &repo.full_name,
+                    number: row.number,
+                    merged: row.state == "merged",
+                },
+                now,
+            )?;
+            expire_stale_cr_decisions(
+                tx,
+                &repo.workspace_id,
+                &row.id,
+                if row.state == "merged" {
+                    "pr_merged"
+                } else {
+                    "pr_closed"
+                },
+                now,
+            )?;
+        }
+        let head_changed = prev.as_ref().is_some_and(|p| p.head_sha != row.head_sha);
+        let draft_to_ready = prev.as_ref().is_some_and(|p| p.draft) && !row.draft;
+        let auto_rm = Settings::of(&repo.settings).auto_review_merge;
+        if is_open && is_fresh_pr_view {
+            let mut tracked = steve_store::change_requests::ChangeRequests(tx)
+                .get(&repo.workspace_id, &row.id)?
+                .is_some();
+            if head_changed {
+                expire_stale_cr_decisions(tx, &repo.workspace_id, &row.id, "head_updated", now)?;
+            }
+            if head_changed && (tracked || auto_rm) {
+                let mut cr_repo = steve_store::change_requests::ChangeRequests(tx);
+                let trusted_origin_item_id = (!is_fork
+                    && matches!(
+                        row.link_source.as_deref(),
+                        Some("steve" | "rework" | "branch" | "manual")
+                    ))
+                .then_some(row.item_id.as_deref())
+                .flatten();
+                cr_repo.reset_for_new_head(
+                    &repo.workspace_id,
+                    "github",
+                    &repo.id,
                     &row.id,
-                    row.state == "open",
-                    &assignees,
-                )
+                    row.number,
+                    &row.head_sha,
+                    trusted_origin_item_id,
+                    now,
+                )?;
+                let short_sha: String = row.head_sha.chars().take(8).collect();
+                cr_repo.append_timeline(
+                    &repo.workspace_id,
+                    &row.id,
+                    steve_types::ChangeRequestStage::WaitingCi,
+                    "head_updated",
+                    &format!("New head commit pushed ({short_sha})"),
+                    &json!({ "head_ref": row.head_ref, "head_sha": row.head_sha }),
+                    Some(&row.head_sha),
+                    "github",
+                    now,
+                )?;
+                tracked = true;
+                fx.signals.push(self.pr_signal(
+                    repo,
+                    &row,
+                    "github.pr_synchronized",
+                    format!("pr_sync:{}:{}", row.id, row.head_sha),
+                    format!(
+                        "{} · PR #{} 有新提交：{}",
+                        repo.full_name, row.number, row.title
+                    ),
+                    actor(sender).or_else(|| actor(&v["user"])),
+                    updated,
+                    json!([]),
+                ));
+            }
+            if (draft_to_ready || head_changed || prev.is_none())
+                && !row.draft
+                && row.checks_state == "success"
+                && (tracked || auto_rm)
             {
-                repos.set_poll_state(&repo.id, &st)?;
+                fx.signals.push(self.pr_signal(
+                    repo,
+                    &row,
+                    "github.pr_ready",
+                    format!("pr_ready:{}:{}", row.id, row.head_sha),
+                    format!("{} · PR #{} 已就绪且检查通过", repo.full_name, row.number),
+                    actor(sender).or_else(|| actor(&v["user"])),
+                    updated,
+                    json!([]),
+                ));
             }
         }
         // Closed: after being open here, or new but closed since the repo was linked.
@@ -1831,6 +2366,31 @@ impl GitHub {
                 "{} · PR #{} {verb}：{}",
                 repo.full_name, row.number, row.title
             );
+            let mut cr_repo = steve_store::change_requests::ChangeRequests(tx);
+            if cr_repo.get(&repo.workspace_id, &row.id)?.is_some() {
+                let cr_stage = if row.state == "merged" {
+                    steve_types::ChangeRequestStage::Merged
+                } else {
+                    steve_types::ChangeRequestStage::Closed
+                };
+                if cr_repo.mark_terminal(&repo.workspace_id, &row.id, cr_stage, now)? {
+                    cr_repo.append_timeline(
+                        &repo.workspace_id,
+                        &row.id,
+                        cr_stage,
+                        if row.state == "merged" {
+                            "merged_on_host"
+                        } else {
+                            "closed_on_host"
+                        },
+                        &summary,
+                        &json!({ "state": row.state }),
+                        Some(&row.head_sha),
+                        "github",
+                        now,
+                    )?;
+                }
+            }
             fx.signals.push(self.pr_signal(
                 repo,
                 &row,
@@ -1845,7 +2405,7 @@ impl GitHub {
         // Review requested from one of the workspace's users.
         let fresh = prev.is_none() && updated >= repo.created;
         let newly = prev.as_ref().is_some_and(|p| p.review_state != "requested") || fresh;
-        if row.state == "open" && newly {
+        if row.state == "open" && newly && action != "review_request_removed" {
             for login in requested {
                 if steve_store::accounts::is_user_handle(tx, &repo.workspace_id, login)? {
                     let summary = format!(
@@ -1888,6 +2448,22 @@ impl GitHub {
         occurred: i64,
         failed: Value,
     ) -> SignalEvent {
+        let ci_state = match pr.checks_state.as_str() {
+            "success" => "passed",
+            "failure" => "failed",
+            "pending" => "pending",
+            _ => "none",
+        };
+        let also = match ty {
+            "github.check_passed" | "github.pr_ready" => {
+                vec![steve_flow::change_request::CHECKS_PASSED.to_string()]
+            }
+            "github.check_failed" => vec![steve_flow::change_request::CHECKS_FAILED.to_string()],
+            "github.pr_synchronized" => vec![steve_flow::change_request::UPDATED.to_string()],
+            "github.pr_merged" => vec![steve_flow::change_request::MERGED.to_string()],
+            "github.pr_closed" => vec![steve_flow::change_request::CLOSED.to_string()],
+            _ => Vec::new(),
+        };
         SignalEvent {
             type_key: ty.into(),
             external_id,
@@ -1898,10 +2474,21 @@ impl GitHub {
             actor,
             summary: cut(&summary, 200),
             payload: json!({
+                "platform": "github",
+                "cr_id": pr.id,
+                "repo_id": repo.id,
+                "repo_name": repo.full_name,
+                "head_branch": pr.head_ref,
+                "base_branch": pr.base_ref,
+                "default_branch": repo.default_branch,
+                "is_draft": pr.draft,
+                "ci_state": ci_state,
+                "origin_item_id": pr.item_id,
                 "repo": repo.full_name, "number": pr.number, "title": pr.title, "url": pr.url,
                 "head_ref": pr.head_ref, "head_sha": pr.head_sha, "item_id": pr.item_id,
                 "failed": failed, "ci_fail": Settings::of(&repo.settings).ci_fail,
             }),
+            also,
             record_only: false,
         }
     }
@@ -1949,6 +2536,7 @@ impl GitHub {
         }
         let (_, bot) = self.conn_login(tx, repo);
         let reviewer = s(&r["user"]["login"]);
+        crate::attention::on_review_submitted(tx, repo, &pr, &reviewer, &mut fx.attention)?;
         let watched = pr.opened_by == "steve" || pr.item_id.is_some();
         let body = r["body"].as_str().unwrap_or_default().trim();
         let verb = match state.as_str() {
@@ -2143,6 +2731,14 @@ impl GitHub {
             steve_store::github::upsert_issue(tx, &row)?;
             fx.gh.insert(row.id.clone());
         }
+        crate::attention::sync_issue_attention(
+            tx,
+            repo,
+            &row,
+            v,
+            sender["login"].as_str(),
+            &mut fx.attention,
+        )?;
         if prev.is_none() && row.state == "open" && created >= repo.created {
             fx.signals.push(SignalEvent {
                 type_key: "github.issue_opened".into(),
@@ -2161,6 +2757,7 @@ impl GitHub {
                     "url": row.url, "head_ref": null, "head_sha": null, "item_id": row.item_id,
                     "failed": [],
                 }),
+                also: Vec::new(),
                 record_only: false,
             });
         }
@@ -2258,14 +2855,20 @@ impl GitHub {
         fx: &mut Effects,
     ) -> Result<(), ApplyTxError> {
         use crate::ci_triage::{
-            CheckEvidence, CiFailureOwner, SignalCheckOutcome, build_ci_failure_prompt,
-            cached_default_branch_head, ci_failure_external_id_for_branch,
-            ci_failure_external_id_for_pr, classify_ci_failure, effective_required_checks,
-            evaluate_checks_for_signal, evaluate_checks_for_signal_with_context,
-            filter_gate_checks, has_emitted_ci_failure, is_sha_superseded,
-            open_or_merge_ci_rerun_decision, record_default_branch_infra_streak,
-            record_emitted_ci_failure, resolve_pr_owner, store_required_checks,
-            update_default_branch_head,
+            AutoRerunOutcome, CI_INFRA_STREAK_NOTICE_CODE, CheckEvidence, CiCardInvalidation,
+            CiFailureOwner, GithubNoticeCode, InfraNoticeCloseReason, NoticeMetric,
+            OWNER_PR_AUTO_RERUN_BUDGET, OwnedPrCiAction, OwnedPrCiFacts, SignalCheckOutcome,
+            WriteCapability, build_ci_failure_prompt, cached_default_branch_head,
+            ci_failure_external_id_for_branch, ci_failure_external_id_for_pr, classify_ci_failure,
+            classify_owned_pr_ci_notice_suppression, close_repo_infra_streak_notices,
+            decide_owned_pr_ci_action, default_branch_infra_streak_causal_key,
+            effective_required_checks, evaluate_checks_for_signal,
+            evaluate_checks_for_signal_with_context, expire_stale_ci_decisions, filter_gate_checks,
+            has_emitted_ci_failure, is_auto_rerun_eligible_failure, is_sha_superseded,
+            max_prior_run_reruns, merge_open_ci_item_proposal, open_or_merge_ci_rerun_decision,
+            owner_pr_auto_reruns_used, record_default_branch_infra_streak,
+            record_emitted_ci_failure, reserve_owner_pr_auto_rerun, resolve_pr_owner,
+            store_required_checks, update_default_branch_head,
         };
         use steve_types::{CiFailureTarget, CiSuggestedAction};
 
@@ -2299,6 +2902,8 @@ impl GitHub {
                     && b.conclusion == r.conclusion
                     && b.name == r.name
                     && (r.job_id.is_none() || b.job_id == r.job_id)
+                    && (r.started.is_none() || b.started == r.started)
+                    && (r.completed.is_none() || b.completed == r.completed)
             });
             if !same {
                 steve_store::github::upsert_check(tx, r)?;
@@ -2314,8 +2919,10 @@ impl GitHub {
 
         fn build_evidence<'a>(
             failing: &[&'a CheckRow],
+            ctx: &crate::ci_triage::RunTriageContext<'a>,
             fetched: &'a Fetched,
         ) -> Vec<CheckEvidence<'a>> {
+            let aggregators = crate::ci_triage::dependent_aggregator_ext_ids(failing, Some(ctx));
             failing
                 .iter()
                 .map(|c| {
@@ -2334,6 +2941,8 @@ impl GitHub {
                         output_title: title,
                         output_summary: summary,
                         annotations,
+                        is_aggregator: aggregators.contains(&c.ext_id),
+                        is_timed_out: crate::ci_triage::is_structured_timeout_job(c, Some(ctx)),
                     }
                 })
                 .collect()
@@ -2351,10 +2960,13 @@ impl GitHub {
         let triage_ctx = crate::ci_triage::RunTriageContext {
             annotations: Some(&fetched.annotations),
             output_text: Some(&fetched.output_text),
-            job_has_steps: Some(&fetched.job_has_steps),
+            job_steps: Some(&fetched.job_steps),
             live_runs: Some(&fetched.live_runs),
             webhook_run_attempts: Some(&fetched.webhook_run_attempts),
             run_jobs: Some(&fetched.run_jobs),
+            job_needs: Some(&fetched.job_needs),
+            job_timeouts_ms: Some(&fetched.job_timeouts_ms),
+            workflow_yaml_transient_errors: Some(&fetched.workflow_yaml_transient_errors),
         };
         let prs: Vec<PrRow> = steve_store::github::prs_with_head(tx, &repo.id, sha)?
             .into_iter()
@@ -2377,6 +2989,16 @@ impl GitHub {
                     sha,
                     "github check signal suppressed: PR head superseded"
                 );
+                expire_stale_ci_decisions(
+                    tx,
+                    &repo.workspace_id,
+                    CiCardInvalidation::PrShaSuperseded {
+                        repo: &repo.full_name,
+                        number: pr.number,
+                        stale_sha: sha,
+                    },
+                    now,
+                )?;
                 if let SignalCheckOutcome::Failed { failing } = &after_eval {
                     let external_id =
                         ci_failure_external_id_for_pr(&pr.id, sha, &fail_key_of(failing));
@@ -2406,18 +3028,33 @@ impl GitHub {
             fx.gh.insert(pr.id.clone());
 
             match after_eval {
-                SignalCheckOutcome::Passed if !before_passed => {
-                    fx.check_metrics.push(("pr", "passed"));
-                    fx.signals.push(self.pr_signal(
-                        repo,
-                        &pr,
-                        "github.check_passed",
-                        format!("checks:{}:{sha}:success", pr.id),
-                        format!("PR #{} 检查通过", pr.number),
-                        None,
+                SignalCheckOutcome::Passed => {
+                    expire_stale_ci_decisions(
+                        tx,
+                        &repo.workspace_id,
+                        CiCardInvalidation::PrChecksPassed {
+                            repo: &repo.full_name,
+                            number: pr.number,
+                            sha,
+                        },
                         now,
-                        json!([]),
-                    ));
+                    )?;
+                    crate::attention::on_pr_checks_passed(tx, repo, &pr, &mut fx.attention)?;
+                    if !before_passed {
+                        fx.check_metrics.push(("pr", "passed"));
+                        fx.signals.push(self.pr_signal(
+                            repo,
+                            &pr,
+                            "github.check_passed",
+                            format!("checks:{}:{sha}:success", pr.id),
+                            format!("PR #{} 检查通过", pr.number),
+                            None,
+                            now,
+                            json!([]),
+                        ));
+                    } else if non_failing_settled {
+                        fx.check_metrics.push(("pr", "non_failing"));
+                    }
                 }
                 SignalCheckOutcome::Failed { failing } => {
                     let fail_key = fail_key_of(&failing);
@@ -2436,7 +3073,7 @@ impl GitHub {
                     }
                     let failed = failed_entries(&failing, Some(&fetched.annotations));
                     let names: Vec<&str> = failing.iter().map(|c| c.name.as_str()).collect();
-                    let evidence = build_evidence(&failing, fetched);
+                    let evidence = build_evidence(&failing, &triage_ctx, fetched);
                     let classification = classify_ci_failure(&evidence);
                     let owner = resolve_pr_owner(tx, &repo_view, &pr)?;
                     let prompt = build_ci_failure_prompt(
@@ -2461,6 +3098,13 @@ impl GitHub {
                         CiFailureOwner::Item { item_id } => Some(item_id.clone()),
                         _ => pr.item_id.clone(),
                     };
+                    crate::attention::on_pr_checks_failed(
+                        tx,
+                        repo,
+                        &pr,
+                        resolved_item_id.as_deref(),
+                        &mut fx.attention,
+                    )?;
                     let mut ev = self.pr_signal(
                         repo,
                         &pr,
@@ -2499,29 +3143,123 @@ impl GitHub {
                         CiFailureOwner::External {
                             owner: owner_name,
                             notify_owner,
+                            opened_by_workspace_user,
                         } => {
                             // Rule ④: PR already has an owner / external lane -> never open a new item.
                             ev.record_only = true;
-                            if wants_rerun && notify_owner {
-                                open_or_merge_ci_rerun_decision(
+                            let prior_reruns = max_prior_run_reruns(
+                                &classification.rerun_run_ids,
+                                &fetched.live_runs,
+                                &fetched.webhook_run_attempts,
+                            );
+                            let local_used = owner_pr_auto_reruns_used(&poll_state, &pr.id, sha);
+                            let effective_used = local_used.max(prior_reruns);
+                            let write_capability =
+                                match steve_modules::accounts::connections::may_write_in(
                                     tx,
-                                    repo,
-                                    &prompt,
-                                    &ev.payload,
-                                    &fail_key,
-                                )?;
-                            } else if notify_owner {
-                                fx.notices.push(crate::after::OwnerNotice {
-                                    external_id: format!("ci_owner:{}:{sha}:{fail_key}", pr.id),
-                                    text: steve_i18n::t!(
-                                        "github.ci.external_owner_notice",
-                                        repo = repo.full_name,
-                                        number = pr.number,
-                                        branch = pr.head_ref,
-                                        checks = names.join("、"),
-                                        owner = owner_name
-                                    ),
-                                });
+                                    &repo.workspace_id,
+                                    &repo.connection_id,
+                                    Some(crate::adapters::WRITE_CAP),
+                                )
+                                .map_err(ApplyTxError::Api)?
+                                {
+                                    Err(
+                                        steve_modules::accounts::connections::WriteRefusal::Never(
+                                            _,
+                                        ),
+                                    ) => WriteCapability::Disabled,
+                                    Ok(())
+                                    | Err(
+                                        steve_modules::accounts::connections::WriteRefusal::Later(
+                                            _,
+                                        ),
+                                    ) => WriteCapability::Available,
+                                };
+                            let facts = OwnedPrCiFacts {
+                                opened_by_workspace_user,
+                                notify_owner,
+                                category: classification.category,
+                                infra_reasons: &classification.infra_reasons,
+                                wants_rerun,
+                                write_capability,
+                                effective_reruns_used: effective_used,
+                            };
+                            match decide_owned_pr_ci_action(&facts) {
+                                OwnedPrCiAction::AutoRerun => {
+                                    let decision_payload = ev.payload.clone();
+                                    let budget_used = reserve_owner_pr_auto_rerun(
+                                        &mut poll_state,
+                                        &pr.id,
+                                        sha,
+                                        effective_used,
+                                        &external_id,
+                                        now,
+                                    );
+                                    poll_state_dirty = true;
+                                    if let Some(obj) = ev.payload.as_object_mut() {
+                                        obj.insert(
+                                            "auto_rerun".into(),
+                                            json!({
+                                                "budget_used": budget_used,
+                                                "budget_limit": OWNER_PR_AUTO_RERUN_BUDGET,
+                                            }),
+                                        );
+                                    }
+                                    fx.auto_reruns.push(crate::after::AutoRerun {
+                                        external_id: external_id.clone(),
+                                        repo_id: repo.id.clone(),
+                                        repo_full_name: repo.full_name.clone(),
+                                        pr_id: pr.id.clone(),
+                                        pr_number: pr.number,
+                                        pr_url: pr.url.clone(),
+                                        head_sha: sha.to_owned(),
+                                        run_ids: classification.rerun_run_ids.clone(),
+                                        budget_used,
+                                        budget_limit: OWNER_PR_AUTO_RERUN_BUDGET,
+                                        prompt: prompt.clone(),
+                                        decision_payload,
+                                        fail_key: fail_key.clone(),
+                                    });
+                                }
+                                OwnedPrCiAction::AskOwnerRerun => {
+                                    if opened_by_workspace_user
+                                        && wants_rerun
+                                        && is_auto_rerun_eligible_failure(
+                                            classification.category,
+                                            &classification.infra_reasons,
+                                        )
+                                        && write_capability == WriteCapability::Available
+                                        && effective_used >= OWNER_PR_AUTO_RERUN_BUDGET
+                                    {
+                                        fx.auto_rerun_metrics
+                                            .push(AutoRerunOutcome::BudgetExhausted);
+                                    }
+                                    open_or_merge_ci_rerun_decision(
+                                        tx,
+                                        repo,
+                                        &prompt,
+                                        &ev.payload,
+                                        &fail_key,
+                                    )?;
+                                }
+                                OwnedPrCiAction::SuppressNotice => {
+                                    if notify_owner {
+                                        let decision = classify_owned_pr_ci_notice_suppression(
+                                            &poll_state,
+                                            &pr,
+                                        );
+                                        fx.notice_metrics.push(decision.metric_label());
+                                        tracing::debug!(
+                                            repo = %repo.full_name,
+                                            pr = pr.number,
+                                            sha,
+                                            owner = %owner_name,
+                                            checks = %names.join(", "),
+                                            reason = decision.metric_label(),
+                                            "github PR owner CI notice suppressed"
+                                        );
+                                    }
+                                }
                             }
                         }
                         CiFailureOwner::None => {
@@ -2534,8 +3272,41 @@ impl GitHub {
                                     &fail_key,
                                 )?;
                                 ev.record_only = true;
+                            } else if merge_open_ci_item_proposal(
+                                tx,
+                                &repo.workspace_id,
+                                &prompt,
+                                &ev.payload,
+                            )?
+                            .is_some()
+                            {
+                                ev.record_only = true;
                             }
                         }
+                    }
+                    let mut cr_repo = steve_store::change_requests::ChangeRequests(tx);
+                    if cr_repo.get(&repo.workspace_id, &pr.id)?.is_some()
+                        && cr_repo.set_stage_if_head(
+                            &repo.workspace_id,
+                            &pr.id,
+                            sha,
+                            steve_types::ChangeRequestStage::WaitingCi,
+                            None,
+                            None,
+                            now,
+                        )?
+                    {
+                        cr_repo.append_timeline(
+                            &repo.workspace_id,
+                            &pr.id,
+                            steve_types::ChangeRequestStage::WaitingCi,
+                            "checks_failed",
+                            &ev.summary,
+                            &json!({ "failed": failed }),
+                            Some(sha),
+                            "github",
+                            now,
+                        )?;
                     }
                     poll_state_dirty |= record_emitted_ci_failure(&mut poll_state, &external_id);
                     fx.triage_metrics.push((
@@ -2570,40 +3341,81 @@ impl GitHub {
                 .as_deref()
                 .or_else(|| cached_default_branch_head(&poll_state));
             match after_eval {
-                SignalCheckOutcome::Passed if !before_passed => {
-                    let (dirty, _) = record_default_branch_infra_streak(
-                        &mut poll_state,
-                        b,
-                        &format!("{sha}:passed"),
-                        false,
-                        true,
-                    );
-                    poll_state_dirty |= dirty;
-                    fx.check_metrics.push(("branch", "passed"));
-                    fx.signals.push(SignalEvent {
-                        type_key: "github.check_passed".into(),
-                        external_id: format!("checks:{}:{b}:{sha}:success", repo.id),
-                        occurred: now,
-                        thread_key: Some(format!("branch:{}:{b}", repo.id)),
-                        group_key: Some(format!("repo:{}", repo.id)),
-                        scope_ext_id: Some(repo.full_name.clone()),
-                        actor: None,
-                        summary: cut(&format!("{} · {b} 检查通过", repo.full_name), 200),
-                        payload: json!({
-                            "repo": repo.full_name, "repo_id": repo.id, "number": null, "title": null,
-                            "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
-                            "head_ref": b, "head_sha": sha, "item_id": null, "failed": [],
-                        }),
-                        record_only: false,
-                    });
-                    fx.gh.insert(repo.id.clone());
+                SignalCheckOutcome::Passed => {
+                    expire_stale_ci_decisions(
+                        tx,
+                        &repo.workspace_id,
+                        CiCardInvalidation::BranchChecksPassed {
+                            repo: &repo.full_name,
+                            branch: b,
+                            sha,
+                        },
+                        now,
+                    )?;
+                    if !before_passed {
+                        let (dirty, _) = record_default_branch_infra_streak(
+                            &mut poll_state,
+                            b,
+                            &format!("{sha}:passed"),
+                            false,
+                            true,
+                        );
+                        poll_state_dirty |= dirty;
+                        let closed = close_repo_infra_streak_notices(
+                            tx,
+                            &repo.workspace_id,
+                            &repo.id,
+                            InfraNoticeCloseReason::Recovered,
+                            now,
+                        )?;
+                        if closed > 0 {
+                            fx.github_notice_metrics.push(NoticeMetric::closed_infra(
+                                InfraNoticeCloseReason::Recovered,
+                                closed,
+                            ));
+                        }
+                        fx.check_metrics.push(("branch", "passed"));
+                        fx.signals.push(SignalEvent {
+                            type_key: "github.check_passed".into(),
+                            external_id: format!("checks:{}:{b}:{sha}:success", repo.id),
+                            occurred: now,
+                            thread_key: Some(format!("branch:{}:{b}", repo.id)),
+                            group_key: Some(format!("repo:{}", repo.id)),
+                            scope_ext_id: Some(repo.full_name.clone()),
+                            actor: None,
+                            summary: cut(&format!("{} · {b} 检查通过", repo.full_name), 200),
+                            payload: json!({
+                                "repo": repo.full_name, "repo_id": repo.id, "number": null, "title": null,
+                                "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
+                                "head_ref": b, "head_sha": sha, "item_id": null, "failed": [],
+                            }),
+                            also: Vec::new(),
+                            record_only: false,
+                        });
+                        fx.gh.insert(repo.id.clone());
+                    } else if non_failing_settled {
+                        fx.check_metrics.push(("branch", "non_failing"));
+                    }
                 }
                 SignalCheckOutcome::Failed { failing } => {
                     let fail_key = fail_key_of(&failing);
                     let external_id =
                         ci_failure_external_id_for_branch(&repo.id, b, sha, &fail_key);
+                    let branch_state = heads.branch_state(b, sha);
+                    if branch_state == Some(HeadState::Superseded) {
+                        expire_stale_ci_decisions(
+                            tx,
+                            &repo.workspace_id,
+                            CiCardInvalidation::BranchShaSuperseded {
+                                repo: &repo.full_name,
+                                branch: b,
+                                stale_sha: sha,
+                            },
+                            now,
+                        )?;
+                    }
                     if !has_emitted_ci_failure(&poll_state, &external_id) {
-                        match heads.branch_state(b, sha) {
+                        match branch_state {
                             Some(HeadState::Superseded) => {
                                 tracing::info!(
                                     repo = %repo.full_name,
@@ -2631,7 +3443,7 @@ impl GitHub {
                                         failed_entries(&failing, Some(&fetched.annotations));
                                     let names: Vec<&str> =
                                         failing.iter().map(|c| c.name.as_str()).collect();
-                                    let evidence = build_evidence(&failing, fetched);
+                                    let evidence = build_evidence(&failing, &triage_ctx, fetched);
                                     let classification = classify_ci_failure(&evidence);
                                     let commit_url = format!(
                                         "https://github.com/{}/commit/{sha}",
@@ -2683,19 +3495,37 @@ impl GitHub {
                                             } else {
                                                 infra_reasons.join(", ")
                                             };
-                                            fx.notices.push(crate::after::OwnerNotice {
-                                                external_id: format!(
-                                                    "ci_infra_streak:{}:{b}:{attempt_key}",
-                                                    repo.id
-                                                ),
-                                                text: steve_i18n::t!(
-                                                    "github.ci.consecutive_infra_alert",
-                                                    repo = repo.full_name,
-                                                    branch = b,
-                                                    count = count,
-                                                    reasons = reasons_text
-                                                ),
+                                            let text = steve_i18n::t!(
+                                                "github.ci.consecutive_infra_alert",
+                                                repo = repo.full_name,
+                                                branch = b,
+                                                count = count,
+                                                reasons = reasons_text
+                                            );
+                                            let params = json!({
+                                                "repo": repo.full_name,
+                                                "branch": b,
+                                                "count": count,
+                                                "reasons": reasons_text,
                                             });
+                                            let causal_key =
+                                                default_branch_infra_streak_causal_key(&repo.id);
+                                            steve_store::thread::post_notice_with_causal_key(
+                                                tx,
+                                                &repo.workspace_id,
+                                                "system",
+                                                "warn",
+                                                &text,
+                                                Some(CI_INFRA_STREAK_NOTICE_CODE),
+                                                Some(&params),
+                                                None,
+                                                Some(&causal_key),
+                                                false,
+                                                now,
+                                            )?;
+                                            fx.github_notice_metrics.push(NoticeMetric::emitted(
+                                                GithubNoticeCode::CiConsecutiveInfraAlert,
+                                            ));
                                         }
                                         open_or_merge_ci_rerun_decision(
                                             tx, repo, &prompt, &payload, &fail_key,
@@ -2710,6 +3540,31 @@ impl GitHub {
                                             true,
                                         );
                                         poll_state_dirty |= dirty;
+                                        let closed = close_repo_infra_streak_notices(
+                                            tx,
+                                            &repo.workspace_id,
+                                            &repo.id,
+                                            InfraNoticeCloseReason::Reset,
+                                            now,
+                                        )?;
+                                        if closed > 0 {
+                                            fx.github_notice_metrics.push(
+                                                NoticeMetric::closed_infra(
+                                                    InfraNoticeCloseReason::Reset,
+                                                    closed,
+                                                ),
+                                            );
+                                        }
+                                        if merge_open_ci_item_proposal(
+                                            tx,
+                                            &repo.workspace_id,
+                                            &prompt,
+                                            &payload,
+                                        )?
+                                        .is_some()
+                                        {
+                                            record_only = true;
+                                        }
                                     }
                                     poll_state_dirty |=
                                         record_emitted_ci_failure(&mut poll_state, &external_id);
@@ -2736,6 +3591,7 @@ impl GitHub {
                                             200,
                                         ),
                                         payload,
+                                        also: Vec::new(),
                                         record_only,
                                     });
                                     fx.gh.insert(repo.id.clone());
@@ -2770,7 +3626,6 @@ fn ci_category_label(category: steve_types::CiFailureCategory) -> &'static str {
     match category {
         steve_types::CiFailureCategory::Infrastructure => "infrastructure",
         steve_types::CiFailureCategory::CodeFailure => "code_failure",
-        steve_types::CiFailureCategory::Timeout => "timeout",
         steve_types::CiFailureCategory::Unknown => "unknown",
     }
 }
@@ -2789,6 +3644,14 @@ fn record_ci_triage(scope: &'static str, category: &'static str, action: &'stati
         "scope" => scope,
         "category" => category,
         "action" => action,
+    )
+    .increment(1);
+}
+
+fn record_ci_owner_notice(outcome: &'static str) {
+    metrics::counter!(
+        "steve_github_ci_owner_notice_total",
+        "outcome" => outcome,
     )
     .increment(1);
 }
@@ -3116,5 +3979,47 @@ mod tests {
         assert_eq!(mergeable(&json!("behind")).as_deref(), Some("blocked"));
         assert_eq!(mergeable(&json!("unknown")).as_deref(), Some("unknown"));
         assert_eq!(mergeable(&Value::Null), None);
+    }
+
+    #[test]
+    fn extract_job_step_facts_collects_timed_out_failed_and_cancelled_steps() {
+        let empty = extract_job_step_facts(&json!({"steps": []}));
+        assert!(!empty.has_steps);
+        assert!(!empty.has_failed_step);
+        assert!(!empty.has_cancelled_step);
+        assert!(!empty.has_timed_out_step);
+
+        let timed_out = extract_job_step_facts(&json!({
+            "steps": [
+                {"name": "Checkout", "conclusion": "success"},
+                {"name": "Slow step", "conclusion": "timed_out"}
+            ]
+        }));
+        assert!(timed_out.has_steps);
+        assert!(!timed_out.has_failed_step);
+        assert!(!timed_out.has_cancelled_step);
+        assert!(timed_out.has_timed_out_step);
+
+        let mixed = extract_job_step_facts(&json!({
+            "steps": [
+                {"name": "Build", "conclusion": "failure"},
+                {"name": "Test", "conclusion": "cancelled"}
+            ]
+        }));
+        assert!(mixed.has_steps);
+        assert!(mixed.has_failed_step);
+        assert!(mixed.has_cancelled_step);
+        assert!(!mixed.has_timed_out_step);
+    }
+
+    #[test]
+    fn floor_to_github_sec_ms_matches_github_second_precision() {
+        let local_ms = 1_796_722_554_054;
+        let floored = floor_to_github_sec_ms(local_ms);
+        assert_eq!(floored, 1_796_722_554_000);
+        // Same-second GitHub `updated_at` is treated as fresh (`>=`).
+        assert!(1_796_722_554_000 >= floored);
+        // Strictly older second remains rejected (`<`).
+        assert!(1_796_722_553_000 < floored);
     }
 }

@@ -200,7 +200,23 @@ pub fn which_in(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option<PathBu
 }
 
 pub fn default_claude_executable(path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    which_in("claude", path_env)
+    default_claude_executable_for_home(&home_dir(), path_env)
+}
+
+/// Resolves the `claude` CLI executable from `PATH`, then native user/Homebrew locations.
+pub fn default_claude_executable_for_home(
+    user_home: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    which_in("claude", path_env).or_else(|| {
+        [
+            user_home.join(".local/bin/claude"),
+            PathBuf::from("/opt/homebrew/bin/claude"),
+            PathBuf::from("/usr/local/bin/claude"),
+        ]
+        .into_iter()
+        .find(|candidate| is_executable_file(candidate))
+    })
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -304,8 +320,8 @@ impl AcpConfig {
                 .or_else(|| which("node"))
                 .unwrap_or_else(|| PathBuf::from("node")),
             claude_executable: var("CLAUDE_CODE_EXECUTABLE")
-                .or_else(|| which("claude"))
-                .unwrap_or_else(|| PathBuf::from("/opt/homebrew/bin/claude")),
+                .or_else(|| default_claude_executable_for_home(&home, path_env.as_deref()))
+                .unwrap_or_default(),
             claude_config_dir: var("CLAUDE_CONFIG_DIR"),
             steve_home,
             codex_home: var("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
@@ -331,11 +347,21 @@ impl AcpConfig {
         harness: &str,
         mode: Option<steve_node_api::PermissionMode>,
     ) -> Result<(std::path::PathBuf, Vec<std::ffi::OsString>), String> {
+        self.adapter_command_for_call(harness, mode, false)
+    }
+
+    /// [`Self::adapter_command`] with per-mode (`mode_args`) and `tools_off_args` flags appended.
+    pub fn adapter_command_for_call(
+        &self,
+        harness: &str,
+        mode: Option<steve_node_api::PermissionMode>,
+        tools_off: bool,
+    ) -> Result<(std::path::PathBuf, Vec<std::ffi::OsString>), String> {
         let cmd = self
             .adapters
             .get(harness)
             .ok_or_else(|| format!("no adapter for harness {harness}"))?;
-        let extra = self.launch_args(harness, mode);
+        let extra = self.launch_args(harness, mode, tools_off);
         Ok(if is_node_script(cmd) {
             (
                 self.node.clone(),
@@ -545,4 +571,37 @@ pub fn probe_harnesses(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_claude_executable_for_home;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn default_claude_executable_for_home_checks_local_bin_after_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join(".local/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let local_claude = bin_dir.join("claude");
+        fs::write(&local_claude, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&local_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolved =
+            default_claude_executable_for_home(dir.path(), Some(std::ffi::OsStr::new("")));
+        assert_eq!(resolved.as_deref(), Some(local_claude.as_path()));
+
+        let path_dir = dir.path().join("custom-path");
+        fs::create_dir_all(&path_dir).unwrap();
+        let path_claude = path_dir.join("claude");
+        fs::write(&path_claude, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let from_path = default_claude_executable_for_home(dir.path(), Some(path_dir.as_os_str()));
+        assert_eq!(from_path.as_deref(), Some(path_claude.as_path()));
+    }
 }

@@ -841,6 +841,7 @@ mod on_node {
                     path: project.to_path_buf(),
                     display: "prj".into(),
                     access: RootAccess::ReadWrite,
+                    category: None,
                 }],
                 capacity: Capacity {
                     sessions: 0,

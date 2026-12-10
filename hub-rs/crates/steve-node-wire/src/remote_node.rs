@@ -155,6 +155,17 @@ impl RemoteNode {
         self.conn(true).ok().map(|c| c.generation())
     }
 
+    /// Generation and mode of the currently attached open (not yet closed) link, if any.
+    pub fn live_link(&self) -> Option<(u64, steve_node_api::upgrade_v1::Mode)> {
+        self.slot
+            .lock()
+            .unwrap()
+            .link
+            .as_ref()
+            .filter(|l| !l.conn.is_closed())
+            .map(|l| (l.conn.generation(), l.conn.mode()))
+    }
+
     fn live_conn(&self) -> ApiResult<Arc<Conn>> {
         self.slot
             .lock()
@@ -369,6 +380,14 @@ impl ExecutionControl for RemoteNode {
 #[async_trait]
 impl WorkspaceExecutor for RemoteNode {
     async fn prepare_workspace(&self, c: Command<Prepare>) -> ApiResult<Receipt> {
+        if matches!(c.body.kind, PrepareKind::RemoteGit { .. })
+            && !self
+                .ensure_capabilities()
+                .await?
+                .supports_remote_git_workspace()
+        {
+            return Err(self.capability_unavailable("workspace.prepare(remote_git)"));
+        }
         self.cmd(WORKSPACE_PREPARE, &c, false).await
     }
     async fn workspace(&self, w: WorkspaceRef) -> ApiResult<WorkspaceView> {
@@ -382,13 +401,18 @@ impl WorkspaceExecutor for RemoteNode {
             .reads
             .iter()
             .any(|r| matches!(r, GitRead::DiffSummary { .. } | GitRead::FileDiff { .. }));
-        if needs_bounded_diff
-            && !self
-                .ensure_capabilities()
-                .await?
-                .supports_git_bounded_diff()
-        {
-            return Err(self.capability_unavailable("git.bounded_diff"));
+        let needs_unpushed = q
+            .reads
+            .iter()
+            .any(|r| matches!(r, GitRead::BranchUnpushed { .. }));
+        if needs_bounded_diff || needs_unpushed {
+            let caps = self.ensure_capabilities().await?;
+            if needs_bounded_diff && !caps.supports_git_bounded_diff() {
+                return Err(self.capability_unavailable("git.bounded_diff"));
+            }
+            if needs_unpushed && !caps.supports_git_unpushed() {
+                return Err(self.capability_unavailable("git.unpushed"));
+            }
         }
         self.go(GIT_INSPECT, &q, None, false).await
     }
@@ -451,28 +475,52 @@ impl WorkspaceExecutor for RemoteNode {
         self.go(SCAN_PAGE, &a, None, false).await
     }
     async fn browse_dir(&self, q: BrowseDirRequest) -> ApiResult<BrowseDirResponse> {
-        if !self.is_colocated() {
-            return Err(Error::new(
-                Code::Forbidden,
-                "host directory browsing is limited to the colocated node",
-            ));
-        }
-        if !self.ensure_capabilities().await?.supports_colocated_host() {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
             return Err(self.capability_unavailable("host.browse_dir"));
         }
         self.go(HOST_BROWSE_DIR, &q, None, false).await
     }
     async fn describe_dir(&self, q: DescribeDirRequest) -> ApiResult<DescribeDirResponse> {
-        if !self.is_colocated() {
-            return Err(Error::new(
-                Code::Forbidden,
-                "host directory inspection is limited to the colocated node",
-            ));
-        }
-        if !self.ensure_capabilities().await?.supports_colocated_host() {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
             return Err(self.capability_unavailable("host.describe_dir"));
         }
         self.go(HOST_DESCRIBE_DIR, &q, None, false).await
+    }
+    async fn register_root(&self, q: RegisterRootRequest) -> ApiResult<RegisterRootResponse> {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
+            return Err(self.capability_unavailable("host.register_root"));
+        }
+        self.go(HOST_REGISTER_ROOT, &q, None, false).await
+    }
+    async fn unregister_root(&self, q: UnregisterRootRequest) -> ApiResult<UnregisterRootResponse> {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
+            return Err(self.capability_unavailable("host.unregister_root"));
+        }
+        self.go(HOST_UNREGISTER_ROOT, &q, None, false).await
     }
     async fn path_check(&self, q: PathCheckRequest) -> ApiResult<PathCheckResponse> {
         if !self.is_colocated() {
@@ -490,13 +538,13 @@ impl WorkspaceExecutor for RemoteNode {
         &self,
         q: ProjectSetupPreviewRequest,
     ) -> ApiResult<ProjectSetupPreview> {
-        if !self.is_colocated() {
-            return Err(Error::new(
-                Code::Forbidden,
-                "host project setup is limited to the colocated node",
-            ));
-        }
-        if !self.ensure_capabilities().await?.supports_colocated_host() {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
             return Err(self.capability_unavailable("host.project_setup_preview"));
         }
         self.go(HOST_PROJECT_SETUP_PREVIEW, &q, None, false).await
@@ -505,26 +553,26 @@ impl WorkspaceExecutor for RemoteNode {
         &self,
         c: Command<ProjectSetupRequest>,
     ) -> ApiResult<ProjectSetupStatus> {
-        if !self.is_colocated() {
-            return Err(Error::new(
-                Code::Forbidden,
-                "host project setup is limited to the colocated node",
-            ));
-        }
-        if !self.ensure_capabilities().await?.supports_colocated_host() {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
             return Err(self.capability_unavailable("host.project_setup_start"));
         }
         let op = c.id.clone();
         self.go(HOST_PROJECT_SETUP_START, &c, Some(&op), true).await
     }
     async fn project_setup_status(&self, op: OperationId) -> ApiResult<ProjectSetupStatus> {
-        if !self.is_colocated() {
-            return Err(Error::new(
-                Code::Forbidden,
-                "host project setup is limited to the colocated node",
-            ));
-        }
-        if !self.ensure_capabilities().await?.supports_colocated_host() {
+        let caps = self.ensure_capabilities().await?;
+        let allowed = if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        };
+        if !allowed {
             return Err(self.capability_unavailable("host.project_setup_status"));
         }
         self.go(HOST_PROJECT_SETUP_STATUS, &op, None, false).await
@@ -589,6 +637,19 @@ impl WorkspaceExecutor for RemoteNode {
         }
         self.go(MCP_STDIO_SWEEP, &req, None, false).await
     }
+    async fn check_repo_access(
+        &self,
+        q: CheckRepoAccessRequest,
+    ) -> ApiResult<CheckRepoAccessResponse> {
+        if !self
+            .ensure_capabilities()
+            .await?
+            .supports_repo_access_check()
+        {
+            return Err(self.capability_unavailable(WORKSPACE_CHECK_REPO_ACCESS));
+        }
+        self.go(WORKSPACE_CHECK_REPO_ACCESS, &q, None, false).await
+    }
 }
 
 #[async_trait]
@@ -639,6 +700,32 @@ impl Discovery for RemoteNode {
         state.try_into().map_err(Error::from)
     }
     async fn upgrade_status(&self, operation: OperationId) -> ApiResult<NodeUpgradeState> {
+        // `upgrade_v1::UPGRADE_STATUS` is the permanent minimum upgrade protocol channel (required
+        // for mismatched-protocol upgrade links and peers without `FEATURE_NODE_UPGRADE_STATUS`).
+        // `NODE_UPGRADE_STATUS` is the full same-protocol form returning structured failure details;
+        // both channels stay permanently supported.
+        let use_ordinary = match self.cached_capabilities() {
+            Some(c) => c.supports_node_upgrade_status(),
+            None => {
+                if self.is_upgrade() {
+                    false
+                } else {
+                    match self.ensure_capabilities().await {
+                        Ok(c) => c.supports_node_upgrade_status(),
+                        Err(e) => {
+                            tracing::debug!(
+                                error = %e,
+                                "node capabilities unavailable; querying permanent v1 upgrade_status channel"
+                            );
+                            false
+                        }
+                    }
+                }
+            }
+        };
+        if use_ordinary {
+            return self.go(NODE_UPGRADE_STATUS, &operation, None, false).await;
+        }
         let state: upgrade_v1::StatusResponse = self
             .upgrade_go(
                 upgrade_v1::UPGRADE_STATUS,

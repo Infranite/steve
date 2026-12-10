@@ -43,8 +43,11 @@ await page.route("**/*", async (route) => {
   if (path === "/api/nodes/tailcat") return json(route, { available: true, enabled: tailcatEnabled, running: tailcatEnabled, hub_url: tailcatEnabled ? "tailcat:tcHUBfixture0123456789:22" : null })
   if (path === "/api/nodes/pairings") return json(route, { code: "stv1-fixture-code", expires: Date.now() + 600000 })
   if (path === "/api/nodes") return json(route, { nodes: [] })
+  if (path === "/api/nodes/maintenance-log") return json(route, { entries: [] })
   if (path === "/api/vitals") return json(route, { nodes: {} })
   if (path === "/api/access") return json(route, { tokens: [], clients: [], current: null, hub: {} })
+  if (path === "/api/vault/status") return json(route, { initialized: false })
+  if (path === "/api/me") return json(route, { user: { id: "u1", name: "Owner", email: null, role: "owner" }, version: "0.2.112", web_version: "0.2.112" })
   return json(route, {}, 404)
 })
 const dialog = page.locator("[data-add-device]")
@@ -60,7 +63,7 @@ const shot = async (name) => {
   await page.screenshot({ path: `${shots}/${name}.png`, fullPage: true, animations: "disabled" })
 }
 try {
-  await page.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes")
+  await page.goto(base + "/test/fixtures/devices.html?strict#/settings/mydevices")
   await open()
   await page.locator("[data-install-failed]").getByText(/exit status: 255/).waitFor()
   assert.equal(await page.locator("[data-install-address]").inputValue(), first.address)

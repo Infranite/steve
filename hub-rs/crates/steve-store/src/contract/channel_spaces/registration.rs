@@ -82,7 +82,7 @@ pub struct Space<'a> {
     pub membership_verified_conn: Option<&'a str>,
     pub has_external: bool,
     pub disclosure: &'a str,
-    pub muted: bool,
+    pub participation_mode: steve_types::ParticipationMode,
     pub platform: Option<&'a str>,
     pub now: i64,
 }
@@ -141,15 +141,23 @@ pub fn create(w: &mut W<'_>, n: &Space<'_>) -> Result<bool> {
             |row| row.get::<String>(0),
         )? {
             see(w, n.ws, &existing, n.connection, n.platform, n.now)?;
-            ensure_settings(w, n.ws, &existing, n.disclosure, n.muted, n.now)?;
+            ensure_settings(
+                w,
+                n.ws,
+                &existing,
+                n.disclosure,
+                n.participation_mode,
+                n.now,
+            )?;
         }
         return Ok(false);
     }
     see(w, n.ws, &id, n.connection, n.platform, n.now)?;
-    ensure_settings(w, n.ws, &id, n.disclosure, n.muted, n.now)?;
+    ensure_settings(w, n.ws, &id, n.disclosure, n.participation_mode, n.now)?;
     w.emit(steve_types::ChannelsEvent::Space {
         id: id.into(),
         ws: n.ws.into(),
+        kind: steve_types::SpaceEventKind::Config,
     });
     Ok(true)
 }
@@ -161,7 +169,7 @@ pub fn ensure_settings(
     ws: &str,
     space: &str,
     disclosure: &str,
-    muted: bool,
+    participation_mode: steve_types::ParticipationMode,
     now: i64,
 ) -> Result<bool> {
     Ok(w.exec(
@@ -171,7 +179,7 @@ pub fn ensure_settings(
                 "space_id",
                 "workspace_id",
                 "disclosure",
-                "muted",
+                "participation_mode",
                 "item_defaults",
                 "updated",
             ])
@@ -179,7 +187,7 @@ pub fn ensure_settings(
                 space.into(),
                 ws.into(),
                 disclosure.into(),
-                i64::from(muted).into(),
+                participation_mode.code().into(),
                 json!({"tags": [], "project_id": null, "bot_id": null})
                     .to_string()
                     .into(),
@@ -225,6 +233,20 @@ pub fn restore_connection(
     )? > 0)
 }
 
+/// Outcome of recording a passive connection sighting in `space_identities`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sighting {
+    /// No prior row existed for `(space, connection)`; inserted a new active identity row.
+    Inserted,
+    /// An active row already existed and its `owner_user` or `platform` metadata was updated.
+    MetadataUpdated,
+    /// An active row already existed with matching metadata.
+    Unchanged,
+    /// A departed row (`left_at IS NOT NULL`) already existed; `left_at` was kept intact so
+    /// delayed or backfilled messages do not reactivate a connection that left the space.
+    Left,
+}
+
 pub fn see(
     w: &mut W<'_>,
     ws: &str,
@@ -232,7 +254,7 @@ pub fn see(
     connection: &str,
     platform: Option<&str>,
     now: i64,
-) -> Result<bool> {
+) -> Result<Sighting> {
     let owner = connections::lifecycle::personal_user(w, ws, connection)?;
     let existing = w.one(
         Query::select()
@@ -249,20 +271,30 @@ pub fn see(
         },
     )?;
     if let Some((left_at, old_owner, old_platform)) = existing {
+        let owner = if left_at.is_some() {
+            owner.or_else(|| old_owner.clone())
+        } else {
+            owner
+        };
         let platform = platform.or(old_platform.as_deref());
-        if left_at.is_none() && old_owner == owner && platform == old_platform.as_deref() {
-            return Ok(false);
+        let meta_changed = old_owner != owner || platform != old_platform.as_deref();
+        if meta_changed {
+            w.exec(
+                Query::update()
+                    .table("space_identities")
+                    .value("owner_user", owner)
+                    .value("platform", platform)
+                    .and_where(Expr::col("space_id").eq(space))
+                    .and_where(Expr::col("connection_id").eq(connection)),
+            )?;
         }
-        w.exec(
-            Query::update()
-                .table("space_identities")
-                .value("left_at", Option::<i64>::None)
-                .value("owner_user", owner)
-                .value("platform", platform)
-                .and_where(Expr::col("space_id").eq(space))
-                .and_where(Expr::col("connection_id").eq(connection)),
-        )?;
-        return Ok(true);
+        return Ok(if left_at.is_some() {
+            Sighting::Left
+        } else if meta_changed {
+            Sighting::MetadataUpdated
+        } else {
+            Sighting::Unchanged
+        });
     }
     let (count, last): (i64, Option<i64>) = w
         .one(
@@ -297,7 +329,7 @@ pub fn see(
                 platform.into(),
             ]),
     )?;
-    Ok(true)
+    Ok(Sighting::Inserted)
 }
 
 pub fn describe(
@@ -411,19 +443,84 @@ pub fn clear_membership_verified_for_connection(
 }
 
 /// Updates only the display name of `space` without altering membership counts or verification.
-pub fn rename_only(w: &mut W<'_>, space: &str, name: &str, now: i64) -> Result<()> {
+pub fn rename_only(w: &mut W<'_>, space: &str, name: &str, now: i64) -> Result<bool> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    w.exec(
+    let updated = w.exec(
         Query::update()
             .table("spaces")
             .value("name", trimmed)
             .value("updated", now)
-            .and_where(Expr::col("id").eq(space)),
+            .and_where(Expr::col("id").eq(space))
+            .and_where(Expr::col("name").ne(trimmed)),
     )?;
-    Ok(())
+    Ok(updated > 0)
+}
+
+/// Result of attempting a compare-and-swap backfill of an empty-name space row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptySpaceFill {
+    Updated,
+    Unchanged,
+    Stale,
+}
+
+/// Snapshot and replacement fields for [`fill_empty_metadata_cas`].
+pub struct EmptySpaceMetadataCas<'a> {
+    pub ws: &'a str,
+    pub space_id: &'a str,
+    pub external_id: &'a str,
+    pub expected_name: &'a str,
+    pub expected_kind: &'a str,
+    pub expected_status: &'a str,
+    pub expected_updated: i64,
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub now: i64,
+}
+
+/// Fills `name` and `kind` on an existing empty-name space row only when identity, empty name,
+/// kind, status, and `updated` timestamp still match the pre-RPC snapshot.
+///
+/// Uses a strictly monotonic `updated` timestamp (`now.max(expected_updated + 1)`) so concurrent
+/// writes in the same millisecond cannot pass the CAS. Does not alter membership counts or live
+/// membership verification state.
+pub fn fill_empty_metadata_cas(
+    w: &mut W<'_>,
+    p: &EmptySpaceMetadataCas<'_>,
+) -> Result<EmptySpaceFill> {
+    if !p.expected_name.trim().is_empty() {
+        return Ok(EmptySpaceFill::Stale);
+    }
+    let trimmed = p.name.trim();
+    if trimmed.is_empty() && p.kind == p.expected_kind {
+        return Ok(EmptySpaceFill::Unchanged);
+    }
+    let next_updated = std::cmp::max(p.now, p.expected_updated.saturating_add(1));
+    let mut update = Query::update();
+    update
+        .table("spaces")
+        .value("kind", p.kind)
+        .value("updated", next_updated)
+        .and_where(Expr::col("id").eq(p.space_id))
+        .and_where(Expr::col("workspace_id").eq(p.ws))
+        .and_where(Expr::col("external_id").eq(p.external_id))
+        .and_where(Expr::col("name").eq(p.expected_name))
+        .and_where(Expr::col("kind").eq(p.expected_kind))
+        .and_where(Expr::col("status").eq(p.expected_status))
+        .and_where(Expr::col("updated").eq(p.expected_updated));
+    if !trimmed.is_empty() {
+        update.value("name", trimmed);
+    }
+    if w.exec(&update)? == 0 {
+        return Ok(EmptySpaceFill::Stale);
+    }
+    // Both `name` and `kind` belong to config-plane space identity (`kind` drives DM/group rules,
+    // quiet-group heuristics, and empty-name fallback titles), and `:467` already skipped no-ops.
+    emit(w, p.ws, p.space_id, steve_types::SpaceEventKind::Config);
+    Ok(EmptySpaceFill::Updated)
 }
 
 /// Marks `conn` as having left `space` (`space_identities.left_at = now`).
@@ -435,6 +532,19 @@ pub fn leave_identity(w: &mut W<'_>, space: &str, conn: &str, now: i64) -> Resul
             .and_where(Expr::col("space_id").eq(space))
             .and_where(Expr::col("connection_id").eq(conn))
             .and_where(Expr::col("left_at").is_null()),
+    )? != 0)
+}
+
+/// Clears `space_identities.left_at` when `conn` explicitly rejoins `space`
+/// (e.g. `SpaceEvent::Joined`).
+pub fn rejoin_identity(w: &mut W<'_>, space: &str, conn: &str) -> Result<bool> {
+    Ok(w.exec(
+        Query::update()
+            .table("space_identities")
+            .value("left_at", Option::<i64>::None)
+            .and_where(Expr::col("space_id").eq(space))
+            .and_where(Expr::col("connection_id").eq(conn))
+            .and_where(Expr::col("left_at").is_not_null()),
     )? != 0)
 }
 
@@ -544,14 +654,15 @@ pub fn name_direct_message(w: &mut W<'_>, ws: &str, space: &str, name: &str) -> 
             .and_where(Expr::col("id").eq(space))
             .and_where(Expr::col("workspace_id").eq(ws)),
     )?;
-    emit(w, ws, space);
+    emit(w, ws, space, steve_types::SpaceEventKind::Config);
     Ok(())
 }
 
-pub fn emit(w: &mut W<'_>, ws: &str, space: &str) {
+pub fn emit(w: &mut W<'_>, ws: &str, space: &str, kind: steve_types::SpaceEventKind) {
     w.emit(steve_types::ChannelsEvent::Space {
         id: space.into(),
         ws: ws.into(),
+        kind,
     });
 }
 

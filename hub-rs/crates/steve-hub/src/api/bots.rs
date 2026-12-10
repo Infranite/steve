@@ -91,7 +91,7 @@ fn record_workspace_bot_refusal(reason: &'static str) {
 fn is_bot_owner(owner: Option<&str>, caller: &Ctx) -> bool {
     match owner.filter(|s| !s.is_empty()) {
         Some(owner) => owner == caller.me,
-        None => caller.user.get("role").and_then(Value::as_str) == Some("owner"),
+        None => super::is_hub_admin(caller),
     }
 }
 
@@ -583,6 +583,16 @@ pub async fn draft(
         .await
 }
 
+fn main_bot_model_admin_err() -> ApiError {
+    metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "main_bot_model",
+        "reason" => "instance_owner_required"
+    )
+    .increment(1);
+    ApiError::Json(403, steve_i18n::t!("hub.bot.main_model_owner_only"))
+}
+
 pub async fn patch_one(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
@@ -590,27 +600,60 @@ pub async fn patch_one(
     b: Bytes,
 ) -> ApiResult {
     check_bot(&st, &c.ws, &id).await?;
+    let raw = body(&b)?;
+    let raw_touches_model = raw
+        .as_object()
+        .is_some_and(steve_core::models::touches_main_bot_model);
+    if raw_touches_model {
+        let (check_id, me) = (id.clone(), c.me.clone());
+        let refused = st
+            .read(move |r| {
+                let Some(cur) = r.bot_get(&check_id)? else {
+                    return Err(ApiError::not_found(Noun::Bot.missing()));
+                };
+                if !steve_core::models::is_main_bot_obj(&cur) {
+                    return Ok(false);
+                }
+                let is_admin = r
+                    .raw_store()
+                    .read(|db| steve_core::models::is_instance_admin(db, &me))
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                Ok(!is_admin)
+            })
+            .await?;
+        if refused {
+            return Err(main_bot_model_admin_err());
+        }
+    }
     let harnesses = st.domain.bot_harnesses(Some(&id)).await?;
     let allowed = known_harness_ids(&st.cfg, &harnesses);
-    let mut p = bot_in(&body(&b)?, false, &allowed)?;
+    let mut p = bot_in(&raw, false, &allowed)?;
     st.write(move |r| {
-        own_bot(r, &id, &c.ws)?;
-        let Some(cur) = r.bot_get(&id)? else {
-            return Err(ApiError::not_found(Noun::Bot.missing()));
-        };
-        steve_core::models::reconcile_bot_perm_mode(Some(&cur), &mut p, &harnesses)
-            .map_err(|f| ApiError::Invalid(vec![f.into()]))?;
-        if let Some(Value::String(dp)) = p.get("default_project")
-            && !dp.is_empty()
-        {
-            check_default_project(r, &c.ws, dp)?;
-        }
-        let b = r.bot_patch_checked(&c.ws, &id, &p, &c.me, &harnesses)?;
-        let allowed_ws = user_workspace_ids(r, &c.me)?;
-        ok(Value::Object(selection_out(
-            bot_out(r, b, &c.ws, &allowed_ws)?,
-            &harnesses,
-        )))
+        r.raw_store().write::<_, ApiError>(|w| {
+            own_bot(r, &id, &c.ws)?;
+            let Some(cur) = r.bot_get(&id)? else {
+                return Err(ApiError::not_found(Noun::Bot.missing()));
+            };
+            if steve_core::models::is_main_bot_obj(&cur)
+                && (raw_touches_model || steve_core::models::touches_main_bot_model(&p))
+                && !steve_core::models::is_instance_admin(w, &c.me)?
+            {
+                return Err(main_bot_model_admin_err());
+            }
+            steve_core::models::reconcile_bot_perm_mode(Some(&cur), &mut p, &harnesses)
+                .map_err(|f| ApiError::Invalid(vec![f.into()]))?;
+            if let Some(Value::String(dp)) = p.get("default_project")
+                && !dp.is_empty()
+            {
+                check_default_project(r, &c.ws, dp)?;
+            }
+            let b = r.bot_patch_checked(&c.ws, &id, &p, &c.me, &harnesses)?;
+            let allowed_ws = user_workspace_ids(r, &c.me)?;
+            ok(Value::Object(selection_out(
+                bot_out(r, b, &c.ws, &allowed_ws)?,
+                &harnesses,
+            )))
+        })
     })
     .await
 }
@@ -777,46 +820,16 @@ pub async fn remove_from_workspace(
     b: Bytes,
 ) -> ApiResult {
     let req: DeleteBody = json_body(&b)?;
-    let memory = req.memory.unwrap_or_else(|| "export".into());
-    if !matches!(memory.as_str(), "delete" | "export" | "keep") {
-        return Err(ApiError::Invalid(vec!["memory".into()]));
-    }
-    let to = req.to;
-    let (i, t, ws) = (id.clone(), to.clone(), c.ws.clone());
-    let mem = st
-        .read(move |r| {
-            own_bot(r, &i, &ws)?;
-            if t == i || r.bot_get(&t)?.is_none() {
-                return Err(ApiError::not_found(Noun::Bot.missing()));
-            }
-            if !r.bot_in_workspace(&t, &ws)? {
-                record_workspace_bot_refusal("heir_outside_workspace");
-                return Err(ApiError::Contract(
-                    ConfigReason::bot_heir_outside_workspace(
-                        "handover bot must belong to the current workspace",
-                    ),
-                ));
-            }
-            Ok(r.memories_list(&i, &ws)?)
-        })
-        .await?;
+    let mode = match req.memory.as_deref().unwrap_or("export") {
+        "delete" => steve_core::WorkspaceBotMemoryMode::Delete,
+        "export" => steve_core::WorkspaceBotMemoryMode::Export,
+        "keep" => steve_core::WorkspaceBotMemoryMode::Keep,
+        _ => return Err(ApiError::Invalid(vec!["memory".into()])),
+    };
     let mut out = st
         .domain
-        .remove_bot_from_workspace(&c.ws, &id, &to, &c.me)
+        .remove_bot_from_workspace(&c.ws, &id, &req.to, &c.me, mode)
         .await?;
-    if memory == "delete" {
-        let (i, ws) = (id.clone(), c.ws.clone());
-        st.write(move |r| Ok(r.memories_delete_of_bot_in_workspace(&i, &ws)?))
-            .await?;
-    }
-    let exported: Vec<Value> = if memory == "export" {
-        mem.iter()
-            .map(|m| json!({ "text": m.get("text"), "source": m.get("source"), "created": m.get("created") }))
-            .collect()
-    } else {
-        vec![]
-    };
-    out.insert("memories".into(), Value::Array(exported));
     out.insert("removed_workspace".into(), json!(c.ws));
     ok(Value::Object(out))
 }
@@ -907,6 +920,22 @@ pub async fn memory_remove(
 
 pub async fn memories_clear(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {
     st.write(move |r| {
+        let is_owner = r
+            .raw_store()
+            .read(|db| steve_store::Members::new(db).is_owner(&c.ws, &c.me))
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        if !is_owner {
+            metrics::counter!(
+                "steve_security_refusals_total",
+                "boundary" => "bot_memories",
+                "reason" => "workspace_owner_required"
+            )
+            .increment(1);
+            return Err(ApiError::Json(
+                403,
+                steve_i18n::t!("hub.memories.owner_only"),
+            ));
+        }
         r.memories_clear(&c.ws)?;
         ok_true()
     })
@@ -1109,6 +1138,157 @@ mod tests {
                 "missing metric workspace_bot/{reason} in:\n{text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn patch_one_requires_live_instance_admin_in_write_tx() {
+        use axum::{
+            Router,
+            body::{Body, to_bytes},
+            http::Request,
+            routing::patch,
+        };
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().to_string();
+        let cfg = Arc::new(
+            crate::config::Config::from_vars(|k: &str| match k {
+                "HOME" | "STEVE_HOME" => Some(home.clone()),
+                "STEVE_VAULT_KEYSTORE" => Some("file".into()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        let store = steve_store::Store::open(
+            dir.path().join("steve.sqlite3"),
+            steve_store::FnPublisher(|_| {}),
+        )
+        .unwrap();
+        store.ensure_workspace().unwrap();
+        let bus = crate::bus::Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+        let domain = crate::wire::core::CoreDomain::for_test(&cfg, store.clone(), &bus, None);
+        domain.seed().await.unwrap();
+        let mut h = steve_core::harnesses::Harness::declared("claude-code", None);
+        h.ready = Some(true);
+        h.efforts = vec!["low".into(), "medium".into(), "high".into(), "max".into()];
+        domain
+            .core
+            .models()
+            .set_bot_harnesses(Arc::new(move |_| vec![h.clone()]));
+        let st = AppState::new(cfg, StoreBackend(store.clone()), domain, bus);
+        let app = Router::new()
+            .route("/bots/{id}", patch(patch_one))
+            .with_state(st);
+
+        let demoted_uid = store
+            .users()
+            .create("sub-demoted", "Demoted", None, "member")
+            .unwrap();
+        let owner_uid = store
+            .users()
+            .create("sub-owner", "Owner", None, "owner")
+            .unwrap();
+
+        let call = |ctx: Ctx, body: Value| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("PATCH")
+                            .uri("/bots/steve")
+                            .header("content-type", "application/json")
+                            .extension(ctx)
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status().as_u16();
+                let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let json: Value = serde_json::from_slice(&bytes).unwrap();
+                (status, json)
+            }
+        };
+
+        let mut member_user = Obj::new();
+        member_user.insert("id".into(), json!(demoted_uid));
+        member_user.insert("role".into(), json!("member"));
+        let member_ctx = Ctx {
+            user: member_user,
+            me: demoted_uid.clone(),
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+
+        let mut stale_owner_user = Obj::new();
+        stale_owner_user.insert("id".into(), json!(demoted_uid));
+        stale_owner_user.insert("role".into(), json!("owner"));
+        let stale_ctx = Ctx {
+            user: stale_owner_user,
+            me: demoted_uid.clone(),
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+
+        // 1. Plain member and stale `Ctx` snapshot (`c.user["role"] == "owner"` while SQLite
+        //    `users.role == "member"`) must both be refused before mutating the main bot.
+        let before = store.bots().get("steve").unwrap().unwrap();
+        for (label, ctx) in [("member", member_ctx), ("stale_owner", stale_ctx.clone())] {
+            let (status, out) = call(ctx, json!({ "reasoning_effort": "high" })).await;
+            assert_eq!(
+                (status, out["error"].as_str()),
+                (
+                    403,
+                    Some(steve_i18n::t!("hub.bot.main_model_owner_only").as_str())
+                ),
+                "{label} caller must be refused live in write tx: {out}"
+            );
+            assert_eq!(
+                store.bots().get("steve").unwrap().unwrap().reasoning_effort,
+                before.reasoning_effort
+            );
+        }
+
+        // 2. Non-model patch by the same caller still succeeds.
+        let (status, out) = call(stale_ctx, json!({ "persona": "简明直接" })).await;
+        assert_eq!(status, 200, "non-model patch should succeed: {out}");
+
+        // 3. Live DB instance admin succeeds.
+        let mut live_owner_user = Obj::new();
+        live_owner_user.insert("id".into(), json!(owner_uid));
+        live_owner_user.insert("role".into(), json!("owner"));
+        let live_ctx = Ctx {
+            user: live_owner_user,
+            me: owner_uid.clone(),
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+        let (status, out) = call(live_ctx, json!({ "reasoning_effort": "high" })).await;
+        assert_eq!(status, 200, "live admin patch should succeed: {out}");
+        assert_eq!(out["reasoning_effort"], "high");
+
+        // 4. Newly promoted instance admin (`users.role == "owner"`) whose session `Ctx` still
+        //    carries `role == "member"` must succeed without consulting stale `c.user["role"]`.
+        let mut promoted_stale_user = Obj::new();
+        promoted_stale_user.insert("id".into(), json!(owner_uid));
+        promoted_stale_user.insert("role".into(), json!("member"));
+        let promoted_stale_ctx = Ctx {
+            user: promoted_stale_user,
+            me: owner_uid,
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+        let (status, out) = call(promoted_stale_ctx, json!({ "reasoning_effort": "low" })).await;
+        assert_eq!(
+            status, 200,
+            "newly promoted admin with stale Ctx role must succeed: {out}"
+        );
+        assert_eq!(out["reasoning_effort"], "low");
     }
 }
 

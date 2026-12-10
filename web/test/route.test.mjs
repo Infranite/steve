@@ -133,8 +133,8 @@ test("routeHash stays synchronized across arrival stripping, declined guards, an
 
     // 3. Declined hashchange stops propagation, restores location.hash without intermediate arrival stripping,
     //    leaves pairing/hubs payloads unconsumed, and does NOT notify route or arrival subscribers.
-    env.dispatchHashChange("#/devices/hub")
-    assert.equal(routeMod.getRouteHash(), "#/devices/hub")
+    env.dispatchHashChange("#/settings/devices")
+    assert.equal(routeMod.getRouteHash(), "#/settings/devices")
     assert.equal(notifications, 3)
 
     let downstreamCalls = 0
@@ -148,42 +148,42 @@ test("routeHash stays synchronized across arrival stripping, declined guards, an
       hubMod.setHubNavigationGuard(() => false)
 
       env.dispatchHashChange(`#/pair?v=1&code=${code}&lan=http%3A%2F%2F192.168.1.25%3A8440`)
-      assert.equal(env.locationObj.hash, "#/devices/hub")
-      assert.equal(routeMod.getRouteHash(), "#/devices/hub")
+      assert.equal(env.locationObj.hash, "#/settings/devices")
+      assert.equal(routeMod.getRouteHash(), "#/settings/devices")
       assert.equal(hubMod.pairRequest(), null, "declined navigation must not consume pairing arrival payload")
       assert.equal(arrivals, arrivalsBeforeDecline, "declined pairing navigation must not notify arrival listeners")
-      assert.deepEqual(env.replaceCalls, ["/#/devices/hub"])
+      assert.deepEqual(env.replaceCalls, ["/#/settings/devices"])
       assert.equal(notifications, 3)
       assert.equal(downstreamCalls, 0, "stopImmediatePropagation blocks downstream window listeners")
 
       env.replaceCalls.length = 0
       env.dispatchHashChange("#/?hubs=%5B%5B%22http%3A%2F%2Fb%3A2%22%5D%5D")
-      assert.equal(env.locationObj.hash, "#/devices/hub")
-      assert.equal(routeMod.getRouteHash(), "#/devices/hub")
+      assert.equal(env.locationObj.hash, "#/settings/devices")
+      assert.equal(routeMod.getRouteHash(), "#/settings/devices")
       assert.deepEqual(hubMod.hubsOffer(), [], "declined navigation must not consume hubs offer payload")
       assert.equal(arrivals, arrivalsBeforeDecline, "declined hubs navigation must not notify arrival listeners")
-      assert.deepEqual(env.replaceCalls, ["/#/devices/hub"])
+      assert.deepEqual(env.replaceCalls, ["/#/settings/devices"])
       assert.equal(notifications, 3)
       assert.equal(downstreamCalls, 0)
     } finally {
       env.windowObj.removeEventListener("hashchange", downstreamListener)
     }
 
-    // 4. Silent replaceRoute("#/devices") updates both location.hash and routeHash and notifies
+    // 4. Silent replaceRoute("#/settings/mydevices") updates both location.hash and routeHash and notifies
     //    subscribers without invoking the navigation guard.
     let guardCallsBeforeReplace = 0
     hubMod.setHubNavigationGuard(() => {
       guardCallsBeforeReplace += 1
       return true
     })
-    env.dispatchHashChange("#/devices/monitor")
+    env.dispatchHashChange("#/settings/health")
     assert.equal(guardCallsBeforeReplace, 1)
     assert.equal(notifications, 4)
 
-    routeMod.replaceRoute("#/devices")
+    routeMod.replaceRoute("#/settings/mydevices")
     assert.equal(guardCallsBeforeReplace, 1, "replaceRoute does not re-trigger navigation guard")
-    assert.equal(env.locationObj.hash, "#/devices")
-    assert.equal(routeMod.getRouteHash(), "#/devices")
+    assert.equal(env.locationObj.hash, "#/settings/mydevices")
+    assert.equal(routeMod.getRouteHash(), "#/settings/mydevices")
     assert.equal(notifications, 5)
 
     // 5. replaceRoute(..., { notify: false }) updates routeHash silently without notifying,

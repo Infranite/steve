@@ -89,7 +89,7 @@ async fn nav(r: &Router, who: Option<&Caller>, uri: &str) -> (u16, String) {
     (res.status().as_u16(), loc)
 }
 
-/// The `error` of a `/#/github?error=…` location.
+/// The `error` of a `/#/settings/connections/github?error=…` location.
 fn decode(loc: &str) -> String {
     let q = loc.split_once('?').map(|x| x.1).unwrap_or_default();
     url::form_urlencoded::parse(q.as_bytes())
@@ -128,7 +128,10 @@ async fn create_and_install(h: &H) -> String {
         &format!("/github/app/manifest/callback?code={code}&state={state}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
     let (s, loc) = nav(
         &h.api,
         Some(&me),
@@ -138,7 +141,7 @@ async fn create_and_install(h: &H) -> String {
         ),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
     scalar(h, Inspect::ConnectionsId, "github_app")
         .as_str()
         .expect("connection")
@@ -220,7 +223,10 @@ async fn manifest_install_and_connection_on_the_fake() {
         &format!("/github/app/manifest/callback?code={code}&state={state}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
     assert_eq!(
         h.fake.calls_to("POST", "/app-manifests/")[0].authorization,
         None,
@@ -302,7 +308,7 @@ async fn manifest_install_and_connection_on_the_fake() {
         ),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
     let con = scalar(&h, Inspect::ConnectionsId, "github_app");
     let con = con.as_str().expect("connection").to_string();
     let cfg: Value = serde_json::from_str(
@@ -321,8 +327,8 @@ async fn manifest_install_and_connection_on_the_fake() {
         json!(r#"["repo.read","repo.write","events"]"#)
     );
     assert_eq!(
-        scalar(&h, Inspect::ConnectionsAHandleAKindPOrgKind, &con),
-        json!(format!("{}[bot]|app_bot|self", defaults::APP_SLUG))
+        scalar(&h, Inspect::ConnectionsAHandleAKindPContactKind, &con),
+        json!(format!("{}[bot]|app_bot|bot|", defaults::APP_SLUG))
     );
     // the connection's own credential: key and webhook secret, encrypted as well
     let citem = scalar(&h, Inspect::ConnectionsCredentialItem, &con);
@@ -347,7 +353,7 @@ async fn manifest_install_and_connection_on_the_fake() {
         ),
     )
     .await;
-    assert_eq!(loc, "/#/github");
+    assert_eq!(loc, "/#/settings/connections/github");
     assert_eq!(
         scalar(&h, Inspect::ConnectionsCount, "github_app"),
         json!(1)
@@ -764,14 +770,17 @@ async fn multiple_apps_personal_and_org_coexist() {
         &format!("/github/app/manifest/callback?code={code1}&state={state1}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
     let (s, loc) = nav(
         &h.api,
         Some(&me),
         &format!("/github/app/installed?installation_id={PERSONAL_INST}&setup_action=install"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
 
     // 2. Create and install the organization App
     let v2 = start(&h, &me, json!({"owner": "acme-org"})).await;
@@ -790,7 +799,10 @@ async fn multiple_apps_personal_and_org_coexist() {
         &format!("/github/app/manifest/callback?code={code2}&state={state2}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
 
     // Simulate the first App failing its probe while searching for the org installation.
     h.fake.fail_next_on(
@@ -803,7 +815,7 @@ async fn multiple_apps_personal_and_org_coexist() {
         &format!("/github/app/installed?installation_id={ORG_INST}&setup_action=install"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
 
     assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(2));
     assert_eq!(
@@ -891,6 +903,53 @@ async fn multiple_apps_personal_and_org_coexist() {
             .expect("org repos");
     assert_eq!(org_repos.len(), 1);
     assert_eq!(org_repos[0]["full_name"], json!("acme-org/core-app"));
+
+    // Simulate an IM directory sync renaming the workspace's self-org party: the two GitHub App
+    // bot connections must keep their own bot owners and report their respective `account_login`
+    // as `tenant_name`, never the unrelated self-org name.
+    h.env
+        .store()
+        .write(|w| {
+            let mut contacts = w.contacts();
+            let org = contacts.own_org(WS)?.expect("self org");
+            contacts.update(
+                &org.id,
+                &steve_store::PartyPatch {
+                    name: Some("Acme Enterprise".into()),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("rename self org");
+
+    let (s, integrations) = call(&h.api, Some(&me), "GET", "/connections/integrations", None).await;
+    assert_eq!(s, 200, "{integrations}");
+    let gh_conns = integrations["providers"]
+        .as_array()
+        .expect("providers")
+        .iter()
+        .find(|p| p["id"] == "github")
+        .and_then(|p| p["connections"].as_array())
+        .expect("github connections");
+    assert_eq!(gh_conns.len(), 2);
+    let mut tenants: Vec<&str> = gh_conns
+        .iter()
+        .map(|c| {
+            assert_ne!(
+                c["owner"]["name"],
+                json!("Acme Enterprise"),
+                "github_app connection owner leaked workspace self-org: {c}"
+            );
+            assert_eq!(c["owner"]["name"], c["name"]);
+            c["tenant_name"].as_str().expect(
+                "github_app connection must expose installation account_login as tenant_name",
+            )
+        })
+        .collect();
+    tenants.sort_unstable();
+    assert_eq!(tenants, vec!["acme-org", "alice-dev"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -944,7 +1003,7 @@ async fn manifest_callback_rejects_mismatched_owner_and_accepts_case_insensitive
     .await;
     assert_eq!(s, 302);
     assert!(
-        loc.starts_with("/#/github?error="),
+        loc.starts_with("/#/settings/connections/github?error="),
         "mismatched personal owner should redirect with error: {loc}"
     );
     assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(0));
@@ -961,7 +1020,7 @@ async fn manifest_callback_rejects_mismatched_owner_and_accepts_case_insensitive
     .await;
     assert_eq!(s, 302);
     assert!(
-        loc.starts_with("/#/github?error="),
+        loc.starts_with("/#/settings/connections/github?error="),
         "mismatched org owner should redirect with error: {loc}"
     );
     assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(0));
@@ -976,6 +1035,130 @@ async fn manifest_callback_rejects_mismatched_owner_and_accepts_case_insensitive
         &format!("/github/app/manifest/callback?code={code_org_ok}&state={state3}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
     assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnected_github_app_reconnects_to_bot_party_and_rejects_self_org_resurrection() {
+    let h = setup().await;
+    let me = caller(WS, ME);
+
+    let v = start(&h, &me, json!({})).await;
+    let state = v["state"].as_str().expect("state");
+    let code = h.fake.manifest_code();
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!("/github/app/manifest/callback?code={code}&state={state}"),
+    )
+    .await;
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!(
+            "/github/app/installed?installation_id={}&setup_action=install",
+            defaults::INSTALLATION_ID
+        ),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
+
+    let con1 = scalar(&h, Inspect::ConnectionsId, "github_app")
+        .as_str()
+        .expect("con1")
+        .to_string();
+    assert_eq!(
+        scalar(&h, Inspect::ConnectionsAHandleAKindPContactKind, &con1),
+        json!(format!("{}[bot]|app_bot|bot|", defaults::APP_SLUG))
+    );
+
+    // 1. Disconnect deletes the connection while keeping the account; reconnecting preserves its bot party.
+    let (s, _) = call(
+        &h.api,
+        Some(&me),
+        "DELETE",
+        &format!("/connections/{con1}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        scalar(&h, Inspect::ConnectionsCount, "github_app"),
+        json!(0)
+    );
+
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!(
+            "/github/app/installed?installation_id={}&setup_action=install",
+            defaults::INSTALLATION_ID
+        ),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
+    let con2 = scalar(&h, Inspect::ConnectionsId, "github_app")
+        .as_str()
+        .expect("con2")
+        .to_string();
+    assert_eq!(
+        scalar(&h, Inspect::ConnectionsAHandleAKindPContactKind, &con2),
+        json!(format!("{}[bot]|app_bot|bot|", defaults::APP_SLUG))
+    );
+
+    // 2. If a stale account points at self_org, strict_identity_owner refuses reconnecting onto it.
+    let (s, _) = call(
+        &h.api,
+        Some(&me),
+        "DELETE",
+        &format!("/connections/{con2}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    h.env
+        .store()
+        .write(|w| {
+            let org = w.contacts().own_org(WS)?.expect("self org");
+            let acc_id = steve_store::Accounts(w)
+                .by_handle(WS, "github_user", &format!("{}[bot]", defaults::APP_SLUG))?
+                .expect("bot account");
+            steve_store::Accounts(w).update(
+                &acc_id,
+                &steve_store::account_rows::AccountPatch {
+                    party_id: Some(org.id),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("attach stale account to self_org");
+
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!(
+            "/github/app/installed?installation_id={}&setup_action=install",
+            defaults::INSTALLATION_ID
+        ),
+    )
+    .await;
+    assert_eq!(s, 302);
+    assert!(
+        decode(&loc).contains("account identity kind differs from the verified credential"),
+        "expected fail-closed strict_identity_owner refusal, got: {loc}"
+    );
+    assert_eq!(
+        scalar(&h, Inspect::ConnectionsCount, "github_app"),
+        json!(0)
+    );
 }

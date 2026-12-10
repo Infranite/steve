@@ -111,11 +111,12 @@ pub fn owner_reacted_chat(
     owner_reacted(r, ws, target)
 }
 
-/// Close waiting drafts and hand-off cards covered by a qualifying owner reaction on `message`.
+/// Close waiting drafts, hand-off cards, and open `item_proposal` cards covered by a qualifying
+/// owner reaction on `message`.
 pub(crate) fn supersede(w: &mut W<'_>, ws: &str, message: &str) -> ChannelResult<usize> {
-    if owner_reacted(w, ws, message)?.is_none() {
+    let Some(engaged) = owner_reacted(w, ws, message)? else {
         return Ok(0);
-    }
+    };
     let Some((_, space, dm)) = presence::said(w, ws, message)? else {
         return Ok(0);
     };
@@ -139,11 +140,12 @@ pub(crate) fn supersede(w: &mut W<'_>, ws: &str, message: &str) -> ChannelResult
     if ids.is_empty() {
         return Ok(0);
     }
+    let now = engaged.at().max(steve_store::now());
     presence::supersede(
         w,
         ws,
         &space,
-        presence::Answering::Messages(&ids),
+        presence::Answering::ReactedMessages { ids: &ids, now },
         presence::BY_REACTED,
         message,
         presence::SupersedeCaller::Reaction,

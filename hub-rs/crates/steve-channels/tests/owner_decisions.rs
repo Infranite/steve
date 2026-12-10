@@ -850,7 +850,7 @@ async fn a_starred_contact_always_reaches_you_unless_you_are_there() {
         .as_str()
         .unwrap()
         .to_string();
-    seed::spaces::seed_space_preference(h.env.store(), &space).unwrap();
+    seed::spaces::seed_space_participation_record(h.env.store(), &space).unwrap();
     h.env.clock.advance(10 * 60_000);
     let n = compose_prompts(&h).len();
     let r = push(&h, msg(&h, "D_A", "s3", "ua", "到了吗", 0))
@@ -865,7 +865,7 @@ async fn a_starred_contact_always_reaches_you_unless_you_are_there() {
     assert_eq!(compose_prompts(&h).len(), n);
 
     // you are there yourself: nothing
-    seed::spaces::set_space_preference_reply_as_you_draft(h.env.store(), &space).unwrap();
+    seed::spaces::set_space_participation_active(h.env.store(), &space).unwrap();
     h.env.clock.advance(10 * 60_000);
     push(&h, msg(&h, "D_A", "y1", "upx", "我到了", 0)).await;
     let r = push(&h, msg(&h, "D_A", "s4", "ua", "看到你了", 30))
@@ -917,7 +917,8 @@ async fn a_bots_notice_becomes_an_item_by_its_structure_not_its_words() {
         .unwrap();
     assert!(r.item_id.is_none(), "{r:?}");
     assert!(h.core.created().is_empty());
-    // a card with an action link in the private chat: a proposed item, nothing said as you
+    assert!(h.core.candidates().is_empty());
+    // a card with an action link in the private chat: opens item-less proposal card, zero items row
     h.env.clock.advance(60_000);
     let r = push(
         &h,
@@ -927,11 +928,27 @@ async fn a_bots_notice_becomes_an_item_by_its_structure_not_its_words() {
     .response
     .unwrap();
     assert_eq!(r.label, LABEL_BOT_ITEM);
-    let made = h.core.created();
-    assert_eq!(made.len(), 1);
-    assert!(made[0].propose, "proposed, not started");
+    assert!(
+        r.item_id.is_none(),
+        "item-less proposal must not pre-create items"
+    );
+    let d1 = r.decision_id.expect("proposal decision_id");
+    assert_eq!(h.core.candidates().len(), 1);
+    assert!(h.core.created().is_empty());
     assert!(h.fake.sent.lock().unwrap().is_empty());
     assert!(compose_prompts(&h).is_empty());
+    let dec_row = h
+        .env
+        .store()
+        .read(|r| steve_store::DecisionRows(r).get(&d1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dec_row.subject_type,
+        steve_types::ITEM_PROPOSAL_SUBJECT_TYPE
+    );
+    assert!(dec_row.item_id.is_none());
+
     // the same link again: once
     h.env.clock.advance(60_000);
     let r = push(
@@ -947,25 +964,22 @@ async fn a_bots_notice_becomes_an_item_by_its_structure_not_its_words() {
     .response
     .unwrap();
     assert_eq!(r.label, LABEL_BOT_SEEN);
-    assert_eq!(h.core.created().len(), 1);
+    assert_eq!(h.core.candidates().len(), 1);
 
-    // your setting: record only — or every message of this bot
+    // your setting: participation_mode = record stops G0 notices; bot_notices = item enables all messages
     let space = inspect::spaces::space_id_by_d_alert(h.env.store()).unwrap()[0]
         .as_str()
         .unwrap()
         .to_string();
-    seed::spaces::seed_space_preference_for_a_bots_notice_becomes_an_item_by_it(
-        h.env.store(),
-        &space,
-    )
-    .unwrap();
+    seed::spaces::seed_space_participation_record(h.env.store(), &space).unwrap();
     h.env.clock.advance(60_000);
     push(
         &h,
         bot_msg(&h, "b4", "新的一项", Some("https://example.com/task/8")),
     )
     .await;
-    assert_eq!(h.core.created().len(), 1);
+    assert_eq!(h.core.candidates().len(), 1);
+    seed::spaces::set_space_participation_active(h.env.store(), &space).unwrap();
     seed::spaces::set_space_preference_bot_notices_item(h.env.store(), &space).unwrap();
     h.env.clock.advance(60_000);
     let r = push(&h, bot_msg(&h, "b5", "日报已生成", None))
@@ -973,7 +987,7 @@ async fn a_bots_notice_becomes_an_item_by_its_structure_not_its_words() {
         .response
         .unwrap();
     assert_eq!(r.label, LABEL_BOT_ITEM);
-    assert_eq!(h.core.created().len(), 2);
+    assert_eq!(h.core.candidates().len(), 2);
 }
 
 // ---------------------------------------------------------------- what a draft keeps for your decision
@@ -1000,4 +1014,285 @@ async fn a_draft_keeps_what_the_composer_said_about_it() {
     assert_eq!(composed["needs_commitment"], true);
     let (_, q, ..) = card(&h, &r.decision_id.unwrap());
     assert!(q.ends_with(COMMITS), "{q}");
+}
+
+fn bot_card_msg(
+    h: &H,
+    id: &str,
+    text: &str,
+    template: Option<&str>,
+    link: Option<&str>,
+) -> InboundMessage {
+    let mut m = bot_msg(h, id, text, link);
+    if let Some(t) = template {
+        m.attachments[0]["template"] = json!(t);
+    }
+    m
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bot_notices_with_same_structure_emit_matching_fold_keys_and_open_itemless_cards() {
+    let h = setup().await;
+    let first_in = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "f1",
+            "Server CPU spike on host-alpha",
+            Some("blue"),
+            Some("https://ops.example.com/alerts/1"),
+        ),
+    )
+    .await;
+    let first = first_in.response.unwrap();
+    assert_eq!(first.label, LABEL_BOT_ITEM);
+    assert!(first.item_id.is_none());
+
+    h.env.clock.advance(10_000);
+    let second = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "f2",
+            "Completely unrelated wording sample #2",
+            Some("blue"),
+            Some("https://ops.example.com/deploys/2"),
+        ),
+    )
+    .await
+    .response
+    .unwrap();
+    assert_eq!(second.label, LABEL_BOT_ITEM);
+    assert!(second.item_id.is_none());
+
+    // Exact repeat link still returns Seen without submitting another intake candidate.
+    h.env.clock.advance(10_000);
+    let repeat = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "f2_repeat",
+            "Repeated alert 2",
+            Some("blue"),
+            Some("https://ops.example.com/deploys/2"),
+        ),
+    )
+    .await
+    .response
+    .unwrap();
+    assert_eq!(repeat.label, LABEL_BOT_SEEN);
+
+    // Different structural kind (template or host) produces a distinct fold_key_override.
+    h.env.clock.advance(10_000);
+    let diff_tpl = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "f_diff",
+            "Payment gateway outage",
+            Some("red"),
+            Some("https://ops.example.com/alerts/8"),
+        ),
+    )
+    .await
+    .response
+    .unwrap();
+    assert_eq!(diff_tpl.label, LABEL_BOT_ITEM);
+
+    h.env.clock.advance(10_000);
+    let diff_host = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "f_diff_host",
+            "Billing host outage",
+            Some("blue"),
+            Some("https://billing.example.com/alerts/1"),
+        ),
+    )
+    .await
+    .response
+    .unwrap();
+    assert_eq!(diff_host.label, LABEL_BOT_ITEM);
+
+    let candidates = h.core.candidates();
+    assert_eq!(candidates.len(), 4);
+    assert_eq!(
+        candidates[0].fold_key_override,
+        candidates[1].fold_key_override
+    );
+    assert_ne!(
+        candidates[0].fold_key_override,
+        candidates[2].fold_key_override
+    );
+    assert_ne!(
+        candidates[0].fold_key_override,
+        candidates[3].fold_key_override
+    );
+    assert!(h.core.created().is_empty(), "zero pre-created items");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_item_source_provider_gates_capabilities_owner_patch_and_links() {
+    use steve_modules::item_sources::{ItemSourceProvider, SourceIntakeState};
+    use steve_types::{ItemIntakeMode, ParticipationMode, SourceRef};
+
+    let h = setup().await;
+    let provider = steve_channels::item_source::ChannelItemSourceProvider;
+    let first = push(
+        &h,
+        bot_card_msg(
+            &h,
+            "p1",
+            "Disk check",
+            Some("blue"),
+            Some("https://ops.example.com/a/1"),
+        ),
+    )
+    .await;
+    let space_id = first.space_id.clone();
+    let msg_id = first.message_id.clone();
+    let src = SourceRef::ChannelSpace {
+        connection_id: h.me.clone(),
+        adapter: FakeChannel::SYSTEM.into(),
+        space_id: space_id.clone(),
+        thread_id: None,
+        sender_id: None,
+    };
+    assert!(provider.supports(&src));
+
+    // Active space with `msg.receive` cap offers both quick options, gated on owner.
+    let (mode, opts) = h
+        .env
+        .store()
+        .write(|w| -> ApiResult<_> {
+            Ok((
+                provider.intake_mode(w, WS, &src)?,
+                provider.proposal_options(w, WS, &src)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(mode, SourceIntakeState::Propose);
+    let ids: Vec<&str> = opts.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            steve_channels::item_source::OPTION_SPACE_RECORD_ONLY,
+            steve_channels::item_source::OPTION_SPACE_DIRECT_ITEMS,
+        ]
+    );
+    assert!(opts.iter().all(|o| o.requires_owner));
+
+    // Non-owner cannot enable `direct`.
+    let err = h
+        .env
+        .store()
+        .write(|w| {
+            provider.apply_option(
+                w,
+                WS,
+                steve_modules::testkit::OTHER,
+                &src,
+                steve_channels::item_source::OPTION_SPACE_DIRECT_ITEMS,
+                h.ch.now(),
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.status(), 403);
+
+    // Owner enables `direct` -> intake_mode returns `Direct { authorized_by: ME }` and
+    // `channel.space_direct_items` disappears from `proposal_options`.
+    let res = h
+        .env
+        .store()
+        .write(|w| {
+            provider.apply_option(
+                w,
+                WS,
+                ME,
+                &src,
+                steve_channels::item_source::OPTION_SPACE_DIRECT_ITEMS,
+                h.ch.now(),
+            )
+        })
+        .unwrap();
+    assert!(res.changed);
+    assert_eq!(res.supersede_scope, None);
+    let (mode, opts) = h
+        .env
+        .store()
+        .write(|w| -> ApiResult<_> {
+            Ok((
+                provider.intake_mode(w, WS, &src)?,
+                provider.proposal_options(w, WS, &src)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        mode,
+        SourceIntakeState::Direct {
+            authorized_by: ME.into()
+        }
+    );
+    assert_eq!(
+        opts.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+        vec![steve_channels::item_source::OPTION_SPACE_RECORD_ONLY]
+    );
+
+    // `on_item_materialized` sets `chan_messages.work_item_id`.
+    h.env
+        .store()
+        .write(|w| {
+            provider.on_item_materialized(
+                w,
+                WS,
+                &src,
+                &[steve_store::PendingLinkSpec {
+                    predicate: "from".into(),
+                    object_kind: "chan_message".into(),
+                    object_id: msg_id.clone(),
+                    props: json!({}),
+                    source: "chan".into(),
+                    confidence: 1.0,
+                }],
+                "itm_direct_test",
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        inspect::messages::message_work_item_id_row(h.env.store(), &msg_id).unwrap()[0],
+        json!("itm_direct_test")
+    );
+
+    // Record-only option updates `participation_mode = Record` through `spaces::patch` and asks to
+    // supersede open proposals in the space scope.
+    let res = h
+        .env
+        .store()
+        .write(|w| {
+            provider.apply_option(
+                w,
+                WS,
+                ME,
+                &src,
+                steve_channels::item_source::OPTION_SPACE_RECORD_ONLY,
+                h.ch.now(),
+            )
+        })
+        .unwrap();
+    assert!(res.changed);
+    assert_eq!(res.supersede_scope, Some(src.scope_key()));
+    let (mode, set) = h
+        .env
+        .store()
+        .write(|w| -> ApiResult<_> {
+            Ok((
+                provider.intake_mode(w, WS, &src)?,
+                steve_channels::spaces::settings(w, &space_id)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(mode, SourceIntakeState::RecordOnly);
+    assert_eq!(set.participation_mode, ParticipationMode::Record);
+    assert_eq!(set.item_intake, ItemIntakeMode::Direct);
 }

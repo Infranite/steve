@@ -7,13 +7,14 @@ import { Markdown } from "@/components/markdown"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { cn } from "cn"
 import { ChevronDownIcon, LoaderIcon, ExternalLinkIcon, SquareIcon } from "lucide-react"
-import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvMessage, type ConvRecord, type Handling, type RecordAfterCursor, type RecordAroundFallback, type RecordBeforeCursor, type SkipDetail } from "@/api/conversations"
-import { handlingDetail, handlingTone, hasSkipBasis, hasSkipDetails, shownUpTo, skipConnectionHref } from "@/thread/channel-record"
+import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvMessage, type ConvRecord, type Handling, type RecordAfterCursor, type RecordAroundFallback, type RecordBeforeCursor, type RecordRemoteCursor, type RecordRemoteStatus, type SkipDetail } from "@/api/conversations"
+import { deriveOlderPagingState, handlingDetail, handlingTone, hasSkipBasis, hasSkipDetails, mergeLiveRecordReload, mergeNewerRecords, mergeOlderRecords, shownUpTo, skipConnectionHref, UNDO_TICK_MS, workingHandlingLabel } from "@/thread/channel-record"
 import { st, msgOf, discardOut, decide, editReplyDraft, optionLabel, toast, useHubEvents, type Msg } from "@/store"
 import { Badge } from "@/components/ui/badge"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { OutContext } from "@/channels/out-context"
 import { matchesSpace } from "@/live-utils"
+import { inboxDecisionHref } from "@/inbox-link"
 import { go } from "@/ui"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
@@ -22,21 +23,29 @@ import { HubError } from "@/api"
 import { hubBase } from "@/hub"
 import { MessageOpenInSourceApp } from "@/channels/open-in-app"
 
-/** records asked for at a time, and the most kept in view when the conversation reloads on a live update */
-const RECORD_PAGE = 100, RECORD_KEEP = 500
+/** records asked for at a time when paging a channel conversation */
+const RECORD_PAGE = 100
 /** fired once you were shown a conversation up to its newest message: the switcher's counts change */
 export const READ_EV = "steve-conversation-read"
 
 /** one IM conversation, its messages as the chat renders them plus what only IM turns have, and its full record (#243):
  *  every message of the chat you may see, newest page first (or centered around `focusMessage` when anchored from a
  *  decision card), with older and newer pages on demand. Showing up to the newest end moves your read marker. */
-export function useConversation(space: string | undefined, focusMessage?: string) {
+export function useConversation(
+  space: string | undefined,
+  focusMessage?: string,
+  opts?: { readingOlder?: () => boolean },
+) {
   type Data = {
     badge: ConvBadge
     msgs: Msg[]
     raw: Map<string, ConvMessage>
     records: ConvRecord[]
     next: RecordBeforeCursor | null
+    remoteMore: boolean
+    remoteNext: RecordRemoteCursor | null
+    historyEnd: boolean
+    remoteStatus?: RecordRemoteStatus
     newer: RecordAfterCursor | null
     aroundFallback: RecordAroundFallback | null
     anchoredTo?: string
@@ -44,12 +53,15 @@ export function useConversation(space: string | undefined, focusMessage?: string
   const focus = focusMessage?.trim() || undefined
   const workspace = st.workspace?.id, hub = hubBase()
   const scope = JSON.stringify([hub, workspace, space])
-  const [state, setState] = useState<{ scope: string; data?: Data | null; error: boolean; loading: boolean; older: boolean; newer: boolean }>({ scope, error: false, loading: !!space, older: false, newer: false })
-  const request = useRef(0), current = useRef(scope), kept = useRef(RECORD_PAGE), marked = useRef({ scope, at: 0 })
+  const [state, setState] = useState<{ scope: string; data?: Data | null; error: boolean; loading: boolean; older: boolean; olderError: string; emptyAutoAttempts: number; newer: boolean }>({ scope, error: false, loading: !!space, older: false, olderError: "", emptyAutoAttempts: 0, newer: false })
+  const request = useRef(0), scopeEpoch = useRef(0), current = useRef(scope), marked = useRef({ scope, at: 0 }), olderInFlight = useRef(false)
+  const readingOlderRef = useRef(opts?.readingOlder)
+  readingOlderRef.current = opts?.readingOlder
   current.current = scope
   /* what is on screen now, for a reload whose record failed */
-  const shown = useRef<{ scope: string; data?: Data | null }>(state); shown.current = state
-  const active = useCallback((id: number) => id === request.current && current.current === scope && st.workspace?.id === workspace && hubBase() === hub, [scope, workspace, hub])
+  const shown = useRef<typeof state>(state); shown.current = state
+  const sameScope = useCallback(() => current.current === scope && st.workspace?.id === workspace && hubBase() === hub, [scope, workspace, hub])
+  const active = useCallback((id: number) => id === request.current && sameScope(), [sameScope])
   const markRead = useCallback((d: Data) => {
     if (!space || d.newer) return
     const at = shownUpTo(d.msgs, d.records)
@@ -58,83 +70,221 @@ export function useConversation(space: string | undefined, focusMessage?: string
     marked.current.at = at
     conversationsApi.read(space, at).then(() => window.dispatchEvent(new CustomEvent(READ_EV, { detail: { space } })), () => {})
   }, [space, scope])
-  const load = useCallback(() => {
+  const load = useCallback((loadOpts?: { reset?: boolean }) => {
     const id = ++request.current
     if (!space) return
-    setState(old => ({ scope, data: old.scope === scope ? old.data : undefined, error: false, loading: true, older: false, newer: false }))
-    if (current.current !== scope) kept.current = RECORD_PAGE
+    const reset = !!loadOpts?.reset
+    if (reset) {
+      scopeEpoch.current++
+      olderInFlight.current = false
+    }
+    setState(old => old.scope === scope
+      ? { ...old, error: false, loading: true, newer: false, ...(reset ? { older: false, olderError: "", emptyAutoAttempts: 0 } : {}) }
+      : { scope, data: undefined, error: false, loading: true, older: false, olderError: "", emptyAutoAttempts: 0, newer: false })
     /* the record only adds to the conversation: when it fails, what was shown of it stays and the turns still load */
     const recordReq = focus
       ? conversationsApi.recordAround(space, focus)
-      : conversationsApi.record(space, undefined, Math.min(RECORD_KEEP, kept.current))
+      : conversationsApi.record(space, undefined, RECORD_PAGE)
     const record = recordReq.then((r) => ({ ok: true as const, r }), () => ({ ok: false as const }))
     Promise.all([conversationsApi.messages(space), record]).then(([r, rec]) => {
       if (!active(id)) return
-      const before = shown.current?.scope === scope ? shown.current.data : undefined
-      const records = rec.ok ? rec.r?.records ?? [] : before?.records ?? []
-      const next = rec.ok ? (rec.r?.has_more ? rec.r.next : null) : before?.next ?? null
-      const newer = rec.ok ? (rec.r?.has_newer ? rec.r.newer ?? null : null) : before?.newer ?? null
-      const aroundFallback: RecordAroundFallback | null = !!focus && rec.ok && rec.r?.around_found === false
-        ? (rec.r.around_reason === "purged" ? "purged" : "missing")
-        : null
-      const data: Data = {
-        badge: r.conversation,
-        msgs: r.messages.map(msgOf),
-        raw: new Map(r.messages.map((m) => [m.id, m])),
-        records,
-        next,
-        newer,
-        aroundFallback,
-        anchoredTo: focus,
-      }
-      setState({ scope, data, error: false, loading: false, older: false, newer: false })
-      markRead(data)
+      let bumpedHead = false
+      setState(old => {
+        const before = !reset && old.scope === scope ? old.data ?? undefined : undefined
+        const keepOldest = !reset && readingOlderRef.current?.() === true
+        const merged = !rec.ok
+          ? {
+              records: before?.records ?? [],
+              next: before?.next ?? null,
+              remoteMore: before?.remoteMore ?? false,
+              remoteNext: before?.remoteNext ?? null,
+              historyEnd: before?.historyEnd ?? false,
+              remoteStatus: before?.remoteStatus,
+              newer: before?.newer ?? null,
+            }
+          : focus
+            ? { records: rec.r?.records ?? [], ...deriveOlderPagingState(rec.r), newer: null }
+            : mergeLiveRecordReload(before && before.anchoredTo === focus ? before : undefined, rec.r, undefined, keepOldest)
+        const headChanged = !reset && rec.ok && !!before && (before.records[0]?.id ?? null) !== (merged.records[0]?.id ?? null)
+        if (headChanged && !bumpedHead) {
+          bumpedHead = true
+          scopeEpoch.current++
+          olderInFlight.current = false
+        }
+        const invalidatesOlder = reset || headChanged
+        const newer = rec.ok ? (merged.newer ?? (rec.r?.has_newer ? rec.r.newer ?? null : null)) : before?.newer ?? null
+        const aroundFallback: RecordAroundFallback | null = !!focus && rec.ok && rec.r?.around_found === false
+          ? (rec.r.around_reason === "purged" ? "purged" : "missing")
+          : null
+        const data: Data = {
+          badge: r.conversation,
+          msgs: r.messages.map(msgOf),
+          raw: new Map(r.messages.map((m) => [m.id, m])),
+          records: merged.records,
+          next: merged.next,
+          remoteMore: merged.remoteMore,
+          remoteNext: merged.remoteNext,
+          historyEnd: merged.historyEnd,
+          remoteStatus: merged.remoteStatus,
+          newer,
+          aroundFallback,
+          anchoredTo: focus,
+        }
+        queueMicrotask(() => markRead(data))
+        return {
+          scope,
+          data,
+          error: false,
+          loading: false,
+          older: old.scope === scope && !invalidatesOlder ? old.older : false,
+          olderError: old.scope === scope && !invalidatesOlder ? old.olderError : "",
+          emptyAutoAttempts: old.scope === scope && !reset ? old.emptyAutoAttempts : 0,
+          newer: false,
+        }
+      })
     }).catch((e) => {
       if (!active(id)) return
       // Other failures are retryable and retain the loaded messages.
-      if (e instanceof HubError && e.status === 404) setState({ scope, data: null, error: false, loading: false, older: false, newer: false })
-      else setState(old => ({ scope, data: old.scope === scope ? old.data : undefined, error: true, loading: false, older: false, newer: false }))
+      if (e instanceof HubError && e.status === 404) setState({ scope, data: null, error: false, loading: false, older: false, olderError: "", emptyAutoAttempts: 0, newer: false })
+      else setState(old => old.scope === scope
+        ? { ...old, error: true, loading: false, newer: false }
+        : { scope, data: undefined, error: true, loading: false, older: false, olderError: "", emptyAutoAttempts: 0, newer: false })
     })
   }, [space, scope, focus, active, markRead])
-  /** the page before the oldest record shown */
-  const older = useCallback(() => {
-    const d = state.scope === scope ? state.data : undefined
-    if (!space || !d?.next || state.older) return
-    const id = request.current
-    setState(old => ({ ...old, older: true }))
-    conversationsApi.record(space, d.next).then((rec) => {
-      if (!active(id)) return
+  /** the page before the oldest record shown (local first, then bounded remote cursor paging) */
+  const older = useCallback((opts?: { manual?: boolean }) => {
+    const s = shown.current
+    const d = s?.scope === scope ? s.data : undefined
+    if (!space || !d || olderInFlight.current) return
+    const manual = !!opts?.manual
+    const isRemote = !d.next && d.remoteMore
+    if (!d.next && !isRemote) return
+    const expectedHeadId = d.records[0]?.id ?? null
+    const localBefore = d.next ?? (d.records[0] ? { before: d.records[0].created, before_id: d.records[0].id } : null)
+    const remoteCursor: RecordRemoteCursor | undefined = isRemote
+      ? (d.remoteNext ?? (d.records[0] ? { before_ms: d.records[0].created, page_token: null } : undefined))
+      : undefined
+    const myEpoch = scopeEpoch.current
+    olderInFlight.current = true
+    setState(old => ({
+      ...old,
+      older: true,
+      olderError: "",
+      ...(manual ? { emptyAutoAttempts: 0 } : {}),
+    }))
+    const req = isRemote
+      ? conversationsApi.record(space, localBefore, RECORD_PAGE, {
+          includeRemote: true,
+          before: remoteCursor?.before_ms,
+          pageToken: remoteCursor?.page_token,
+        })
+      : conversationsApi.record(space, d.next, RECORD_PAGE)
+    req.then((rec) => {
+      if (myEpoch !== scopeEpoch.current || !sameScope()) return
+      olderInFlight.current = false
       setState(old => {
+        if (myEpoch !== scopeEpoch.current) return old
         if (old.scope !== scope || !old.data) return { ...old, older: false }
-        const have = new Set(old.data.records.map((r) => r.id))
-        const records = [...(rec?.records ?? []).filter((r) => !have.has(r.id)), ...old.data.records]
-        kept.current = records.length
-        return { ...old, older: false, data: { ...old.data, records, next: rec?.has_more ? rec.next : null } }
+        if ((old.data.records[0]?.id ?? null) !== expectedHeadId) return { ...old, older: false }
+        if (isRemote && (rec?.remote_status === "error" || rec?.remote_status === "unavailable")) {
+          const { records, trimmedNewer } = mergeOlderRecords(old.data.records, rec?.records ?? [])
+          return {
+            ...old,
+            older: false,
+            olderError: tr("thread:record.olderFailed"),
+            data: {
+              ...old.data,
+              records,
+              remoteMore: true,
+              remoteNext: rec.remote_next ?? remoteCursor ?? old.data.remoteNext,
+              historyEnd: false,
+              remoteStatus: rec.remote_status,
+              newer: trimmedNewer ?? old.data.newer,
+            },
+          }
+        }
+        const { records, addedCount, trimmedNewer } = mergeOlderRecords(old.data.records, rec?.records ?? [])
+        const paging = deriveOlderPagingState(rec)
+        const emptyAutoAttempts = addedCount > 0 || manual
+          ? 0
+          : !paging.historyEnd && (!!paging.next || paging.remoteMore)
+            ? old.emptyAutoAttempts + 1
+            : old.emptyAutoAttempts
+        return {
+          ...old,
+          older: false,
+          olderError: "",
+          emptyAutoAttempts,
+          data: {
+            ...old.data,
+            records,
+            next: paging.next,
+            remoteMore: paging.remoteMore,
+            remoteNext: paging.remoteNext,
+            historyEnd: paging.historyEnd,
+            remoteStatus: paging.remoteStatus,
+            newer: trimmedNewer ?? old.data.newer,
+          },
+        }
       })
-    }).catch(() => { if (active(id)) setState(old => ({ ...old, older: false })) })
-  }, [space, scope, state, active])
+    }).catch(() => {
+      if (myEpoch !== scopeEpoch.current || !sameScope()) return
+      olderInFlight.current = false
+      setState(old => (myEpoch === scopeEpoch.current && old.scope === scope
+        ? { ...old, older: false, olderError: tr("thread:record.olderFailed") }
+        : old))
+    })
+  }, [space, scope, sameScope])
   /** the page after the newest record shown when viewing a historical anchored slice */
   const loadNewer = useCallback(() => {
-    const d = state.scope === scope ? state.data : undefined
-    if (!space || !d?.newer || state.newer) return
+    const s = shown.current
+    const d = s?.scope === scope ? s.data : undefined
+    if (!space || !d?.newer || s.newer) return
     const id = request.current
     setState(old => ({ ...old, newer: true }))
     conversationsApi.recordAfter(space, d.newer).then((rec) => {
       if (!active(id)) return
       let updatedForRead: Data | null = null
+      let bumpedTrim = false
       setState(old => {
         if (old.scope !== scope || !old.data) return { ...old, newer: false }
-        const have = new Set(old.data.records.map((r) => r.id))
-        const records = [...old.data.records, ...(rec?.records ?? []).filter((r) => !have.has(r.id))]
+        const { records, trimmedOlder } = mergeNewerRecords(old.data.records, rec?.records ?? [])
+        if (trimmedOlder && !bumpedTrim) {
+          bumpedTrim = true
+          scopeEpoch.current++
+          olderInFlight.current = false
+        }
         const nextNewer = rec?.has_newer ? rec.newer ?? null : null
-        const nextData: Data = { ...old.data, records, newer: nextNewer }
+        const nextData: Data = {
+          ...old.data,
+          records,
+          newer: nextNewer,
+          ...(trimmedOlder ? {
+            next: trimmedOlder,
+            remoteMore: false,
+            remoteNext: null,
+            historyEnd: false,
+            remoteStatus: "idle" as const,
+          } : {}),
+        }
         if (!nextNewer) updatedForRead = nextData
-        return { ...old, newer: false, data: nextData }
+        return { ...old, newer: false, ...(trimmedOlder ? { older: false } : {}), data: nextData }
       })
       if (updatedForRead) markRead(updatedForRead)
     }).catch(() => { if (active(id)) setState(old => ({ ...old, newer: false })) })
-  }, [space, scope, state, active, markRead])
-  useEffect(() => { load(); return () => { request.current++ } }, [load])
+  }, [space, scope, active, markRead])
+  useEffect(() => {
+    olderInFlight.current = false
+    scopeEpoch.current++
+    load()
+    return () => {
+      scopeEpoch.current++
+      request.current++
+      olderInFlight.current = false
+    }
+  }, [load])
+  const reload = useCallback(() => load(), [load])
+  const jumpToLatest = useCallback(() => load({ reset: true }), [load])
   const liveReload = useCallback(() => {
     if (shown.current?.scope === scope && shown.current.data?.newer) return
     load()
@@ -148,10 +298,13 @@ export function useConversation(space: string | undefined, focusMessage?: string
     data: mine ? state.data : undefined,
     error: mine && state.error,
     loading: mine ? state.loading : !!space,
-    reload: load,
+    reload,
     older,
     loadingOlder: mine && state.older,
+    olderError: mine ? state.olderError : "",
+    emptyAutoAttempts: mine ? state.emptyAutoAttempts : 0,
     loadNewer,
+    jumpToLatest,
     loadingNewer: mine && state.newer,
   }
 }
@@ -177,7 +330,24 @@ export function useChannels() {
 }
 
 /* a chan_out status from the Hub to its label; an unknown status shows as it is */
-const CHAN_OUT = { sent: "thread:chanOut.sent", pending: "thread:chanOut.pending", draft: "thread:chanOut.draft", failed: "thread:chanOut.failed", blocked: "thread:chanOut.blocked", unknown: "thread:chanOut.unknown", discarded: "thread:chanOut.discarded", disconnected: "thread:chanOut.disconnected", skipped: "thread:chanOut.notSent" } as const
+const CHAN_OUT = { sent: "thread:chanOut.sent", checking: "thread:chanOut.checking", pending: "thread:chanOut.pending", draft: "thread:chanOut.draft", failed: "thread:chanOut.failed", blocked: "thread:chanOut.blocked", unknown: "thread:chanOut.unknown", discarded: "thread:chanOut.discarded", disconnected: "thread:chanOut.disconnected", skipped: "thread:chanOut.notSent" } as const
+
+/** Keeps wall-clock `now` fresh once per second only while an approved outbound `send_at` countdown is active. */
+export function useUndoCountdown(active: boolean, sendAt?: number | null): number {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const start = Date.now()
+    setNow(start)
+    if (!active || sendAt == null || !Number.isFinite(sendAt) || sendAt <= start) return
+    const id = window.setInterval(() => {
+      const tick = Date.now()
+      setNow(tick)
+      if (tick >= sendAt) window.clearInterval(id)
+    }, UNDO_TICK_MS)
+    return () => window.clearInterval(id)
+  }, [active, sendAt])
+  return now
+}
 
 /** Open channel reply drafts living directly inside the conversation (#213, #268 multi-topic splits).
  *  Shows every open `tier === "draft"` decision for this space with recipient/speaker/why/disclosure context,
@@ -260,12 +430,15 @@ export function HandlingLine({ h, side = "end", spaceId, connectionId, onReload,
 }) {
   const t = useT()
   const [open, setOpen] = useState(false)
+  const now = useUndoCountdown(h?.state === "working" && h.out_status === "pending", h?.out_send_at)
   if (!h || h.state === "none") return null
   const tone = handlingTone(h.state, h.skip) ?? "neutral", detail = handlingDetail(h)
   const skip = h.state === "skipped" && hasSkipDetails(h.skip) ? h.skip! : null
+  const badgeLabel = h.state === "working" ? workingHandlingLabel(h, now) : t(HANDLING[h.state] as "thread:record.answered")
+  const decisionId = h.decision
   const row = (
-    <div className={cn("flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 type-footnote", side === "end" ? "justify-end self-end text-right" : "self-start")} data-handling={h.state}>
-      <Badge tone={tone} dot live={h.state === "working"}>{t(HANDLING[h.state] as "thread:record.answered")}</Badge>
+    <div className={cn("flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 type-footnote", side === "end" ? "justify-end self-end text-right" : "self-start")} data-handling={h.state} data-handling-out-status={h.out_status ?? undefined}>
+      <Badge tone={tone} dot live={h.state === "working"}>{badgeLabel}</Badge>
       {h.state === "working" && onStop && (
         <Button size="xs" variant="outline" className="shrink-0 whitespace-nowrap" disabled={stopping} onClick={onStop} data-handling-stop>
           {stopping ? <Spinner className="size-3" /> : <SquareIcon className="size-3" />}
@@ -283,7 +456,7 @@ export function HandlingLine({ h, side = "end", spaceId, connectionId, onReload,
         } />
       )}
       {h.item && <Button size="xs" variant="ghost" className="font-mono tabular-nums" onClick={() => go("#/items/" + h.item)} data-handling-item={h.item}>{h.item}</Button>}
-      {h.decision && <Button size="xs" variant="outline" onClick={() => go("#/inbox")} data-handling-decision={h.decision}>{t("thread:record.open")}</Button>}
+      {decisionId && <Button size="xs" variant="outline" onClick={() => go(inboxDecisionHref(decisionId))} data-handling-decision={decisionId}>{t("thread:record.open")}</Button>}
       {h.main_turn && <Button size="xs" variant="ghost" onClick={() => go("#/")} data-handling-main={h.main_turn}>{t("thread:record.inMain", { name: st.bots.steve?.n ?? "Steve" })}</Button>}
     </div>
   )
@@ -407,15 +580,48 @@ export function outStatusLabel(status: string): string {
 }
 
 /** the top of a channel conversation: earlier messages of the chat, a page at a time */
-export function OlderRecords({ more, loading, onMore }: { more: boolean; loading: boolean; onMore: () => void }) {
+export function OlderRecords({
+  more,
+  remote,
+  loading,
+  historyEnd,
+  error,
+  hasRecords,
+  onMore,
+}: {
+  more: boolean
+  remote?: boolean
+  loading: boolean
+  historyEnd?: boolean
+  error?: string
+  hasRecords?: boolean
+  onMore: () => void
+}) {
   const t = useT()
-  if (!more) return null
-  return (
-    <div className="-mb-4 flex min-h-5 justify-center type-footnote text-tertiary" data-record-older={loading ? "loading" : "more"}>
-      {loading ? <span className="flex items-center gap-2"><LoaderIcon className="size-3.5 animate-spin" />{t("pages:chat.loadingOlder")}</span>
-        : <button type="button" className="hover:text-foreground" onClick={onMore}>{t("thread:record.older")}</button>}
-    </div>
-  )
+  if (more || error) {
+    return (
+      <div className="my-2 flex flex-col items-center justify-center gap-1.5" data-record-older={loading ? "loading" : error ? "error" : "more"}>
+        {loading
+          ? <span className="flex items-center gap-2 type-footnote text-muted-foreground"><LoaderIcon className="size-3.5 animate-spin" />{t("pages:chat.loadingOlder")}</span>
+          : <>
+            {error && <p role="alert" className="type-footnote text-destructive" data-record-older-error>{error}</p>}
+            <Button size="xs" variant="outline" onClick={onMore}>
+              {error ? t("common:action.retry") : t(remote ? "thread:record.olderRemote" : "thread:record.older")}
+            </Button>
+          </>}
+      </div>
+    )
+  }
+  if (historyEnd && hasRecords) {
+    return (
+      <div className="my-2 flex items-center justify-center gap-2 type-footnote text-tertiary" data-record-history-end>
+        <span className="h-px w-8 bg-border/70" />
+        <span>{t("thread:record.historyEnd")}</span>
+        <span className="h-px w-8 bg-border/70" />
+      </div>
+    )
+  }
+  return null
 }
 
 /** bottom of an anchored historical slice: load newer messages or jump back to the latest end */

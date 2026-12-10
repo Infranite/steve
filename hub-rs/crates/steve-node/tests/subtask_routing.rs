@@ -181,6 +181,7 @@ async fn child_session_updates_are_routed_and_single_subtask_cancel_keeps_parent
             path: root.join("work"),
             display: "~/work".into(),
             access: RootAccess::ReadWrite,
+            category: None,
         }],
         capacity: Capacity {
             sessions: 2,

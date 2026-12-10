@@ -455,6 +455,7 @@ mod tests {
             }],
             entries: vec![],
             check_model: Some("m".into()),
+            skipped: None,
         };
         let detail = SkipDetail::disclosure_nothing_left(
             &audience,

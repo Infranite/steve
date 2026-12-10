@@ -35,6 +35,7 @@ export default {
     isHanded: "Handed to a Bot as item {{id}}.",
     created: "Noted {{when}}",
     matter: "Matter",
+    syncDetached: "Reopened by you — upstream completion will no longer close this to-do.",
   },
   field: {
     due: "Due",
@@ -58,6 +59,8 @@ export default {
     more: "More for “{{text}}”",
     open: "Open",
     hand: "Hand to a Bot",
+    keep: "Keep",
+    removeInferred: "Not mine — stop suggesting similar",
     star: "Star",
     unstar: "Remove star",
     drop: "Drop",
@@ -75,6 +78,8 @@ export default {
     doneNext: "Done: {{text}}; the next one is set",
     reopened: "Reopened",
     dropped: "Dropped: {{text}}",
+    notMine: "Removed “{{text}}” (not mine)",
+    kept: "Kept",
     snoozed: "Snoozed",
     unsnoozed: "No longer snoozed",
     linked: "Linked {{id}}",
@@ -94,7 +99,13 @@ export default {
     rules: "Read by fixed rules, no model",
   },
   due: { tomorrow: "Tomorrow" },
-  origin: { you: "Noted by you", steve: "Noted by Steve", agent: "Noted by an agent", from: "{{who}} · from {{from}}" },
+  origin: { you: "Noted by you", steve: "Noted by Steve", agent: "Noted by an agent", derived: "Step from a goal" },
+  closedBy: { replied: "replied", mergedOnGitHub: "merged on GitHub" },
+  inferred: {
+    self_commitment: "Inferred · Your commitment",
+    request_to_owner: "Inferred · Requested of you",
+    approval_waiting: "Inferred · Waiting approval",
+  },
   row: {
     openItem: "Open item {{id}}",
     handed: "{{id}} · {{title}}",
@@ -105,6 +116,7 @@ export default {
     matter: "A matter",
     snoozedUntil: "Snoozed to {{when}}",
     before: "by {{time}}",
+    detached: "detached from source",
   },
   goal: {
     notSplit: "Not split yet",

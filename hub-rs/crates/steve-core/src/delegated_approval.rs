@@ -75,6 +75,12 @@ pub fn classify_decision(d: &Decision) -> CandidateClassification {
         (_, steve_types::NO_EXECUTOR) => {
             CandidateClassification::SkipUnsupported("no_executor cards are owner decisions")
         }
+        (_, steve_types::DISK_LOW) => CandidateClassification::SkipUnsupported(
+            "low-disk cleanup cards require owner confirmation",
+        ),
+        (_, steve_types::UNPUSHED_COMMITS) => CandidateClassification::SkipUnsupported(
+            "unpushed_commits cards require owner confirmation",
+        ),
         _ => CandidateClassification::SkipUnsupported("unsupported decision kind or subject_type"),
     }
 }
@@ -1208,6 +1214,7 @@ mod tests {
             revision: 0,
             source_revision: None,
             resolved_by: None,
+            card: None,
             wait: WaitContract::bounded(
                 WaitOwner::Owner,
                 1,
@@ -1272,7 +1279,7 @@ mod tests {
             star: false,
             due: None,
             snooze: None,
-            source: ("web".into(), "manual".into()),
+            source: ("web".into(), steve_types::ItemSourceKind::Manual),
             parent: None,
             design_gate: false,
             phase: ItemPhase::Closing,
@@ -1300,6 +1307,9 @@ mod tests {
             closed_at: None,
             closed_reason: None,
             title_fallback: false,
+            origin: "requested".into(),
+            proposal_id: None,
+            origin_source_ref: None,
         }
     }
 

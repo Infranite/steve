@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { CHECK_RATE_LIMITED_STALE_MS, CHECK_TRANSIENT_STALE_MS, checkStale, committedFailure, downloadPercent, enableOneClick, installLabel, macosConfirmCommand, macosOneShotUpgradeCommand, macosRollbackCommand, operationTitle, restoredVersion, serviceCommands, stageIndex, stageLabel, upgradeGuide, upgradeStages, verifyUpgrade } from "../src/upgrade-guide.ts"
+import { CHECK_RATE_LIMITED_STALE_MS, CHECK_TRANSIENT_STALE_MS, checkStale, committedFailure, downloadPercent, installLabel, operationTitle, restoredVersion, serviceCommands, showUpgradeDrain, stageIndex, stageLabel, summarizeDrainRequests, upgradeGuide, upgradeStages, verifyUpgrade } from "../src/upgrade-guide.ts"
 import i18n from "../src/i18n/index.ts"
 
 const home = "/Users/example/.steve", repo = "/Users/example/Agents/steve"
@@ -20,16 +20,12 @@ test("a local signing identity uses release packages and has an offline diagnost
 })
 
 test("each other installation gets its own way, never legacy scripts", () => {
-  const script = upgradeGuide({ kind: "release_script", home, repo }, "0.2.20")
-  assert.ok(script.steps.some(s => s.command === `steve hub doctor --home ${home}`))
-  assert.ok(script.steps.some(s => s.command === `steve setup --home ${home}`))
-  assert.match(script.recovery.join("\n"), /steve hub restart --home/)
   const source = upgradeGuide({ kind: "source", home, repo }, "0.2.20")
   assert.match(source.steps[0].command, /steve-hub --admin backup --reason pre-upgrade/, "source runs back up before anything else")
   assert.ok(source.steps.some(s => s.command?.includes("git -C /Users/example/Agents/steve checkout v0.2.20")))
   const external = upgradeGuide({ kind: "external", home }, "0.2.20")
   assert.equal(external.steps.filter(s => s.command).length, 0, "nothing to run when Steve can't tell who owns the files")
-  for (const g of [script, source, external]) {
+  for (const g of [source, external]) {
     const serialized = JSON.stringify(g)
     assert.ok(!serialized.includes("local-release.py"))
     assert.ok(!serialized.includes("ops/release.sh"))
@@ -71,9 +67,8 @@ test("only measured download bytes supply a percentage", () => {
   }
   assert.equal(stageLabel("staging"), "下载并校验")
   assert.equal(stageLabel("backingUp"), "备份数据库")
-  assert.equal(enableOneClick("local_release"), undefined, "no Keychain migration asked of a local build any more")
-  assert.match(enableOneClick("release_script"), /steve setup/)
-  assert.doesNotMatch(enableOneClick("release_script"), /run-managed\.sh/)
+  assert.ok(installLabel("source").length > 0)
+  assert.ok(installLabel("external").length > 0)
 })
 
 test("the instance manager's page checks by itself when the last answer is missing or old, never during an upgrade", () => {
@@ -94,27 +89,6 @@ test("a failure after the switch is recognised by typed error_code regardless of
   assert.equal(committedFailure({ phase: "failed", error: "Upgrade committed without code" }), false)
   assert.equal(committedFailure({ phase: "failed", error: "部署在切换前停止", error_code: null }), false)
   assert.equal(committedFailure({ phase: "rolled_back", error: "x", error_code: "committed_startup_failed" }), false)
-})
-
-test("legacy macOS launchd service provides the Rust one-shot upgrade command and manual rollback", () => {
-  assert.ok(installLabel("legacy_macos_service").length > 0)
-  const gWithVer = upgradeGuide({ kind: "legacy_macos_service", home, legacy_service: "run_sh" }, "v0.13.0", "Infranite/steve")
-  assert.equal(
-    gWithVer.steps[0].command,
-    macosOneShotUpgradeCommand(home, "v0.13.0", "Infranite/steve"),
-  )
-  assert.match(gWithVer.steps[0].command, /\/tmp\/steve-upgrade\/bin\/steve-hub --local-release upgrade-macos --home \/Users\/example\/\.steve/)
-  assert.match(gWithVer.steps[0].command, /releases\/download\/v0\.13\.0\/steve-0\.13\.0-aarch64-apple-darwin\.tar\.gz/)
-  assert.equal(gWithVer.steps.length, 2)
-  assert.ok(gWithVer.recovery.join("\n").includes(macosRollbackCommand(home)))
-  assert.ok(gWithVer.recovery.join("\n").includes(macosConfirmCommand(home)))
-  const gUnchecked = upgradeGuide({ kind: "legacy_macos_service", home, legacy_service: "run_managed_sh" }, "")
-  assert.match(gUnchecked.steps[0].command, /brew upgrade steve && "\$\(brew --prefix steve\)\/libexec\/bin\/steve-hub" --local-release upgrade-macos --home \/Users\/example\/\.steve/)
-  assert.equal(gUnchecked.steps.length, 1)
-  const serialized = JSON.stringify([gWithVer, gUnchecked])
-  assert.ok(!serialized.includes("ops/run.sh"))
-  assert.ok(!serialized.includes("run-managed.sh"))
-  assert.ok(!serialized.includes("steve-service.py"))
 })
 
 test("transient unavailable checks become stale sooner than healthy checks", () => {
@@ -146,4 +120,28 @@ test("rolled-back and terminal-deploy titles name the exact target and restored 
   } finally {
     await i18n.changeLanguage("zh-CN")
   }
+})
+
+test("summarizeDrainRequests groups by route with oldest age first and showUpgradeDrain preserves timed-out blockers", () => {
+  const now = 1_000_000
+  const reqs = [
+    { method: "POST", route: "/api/other", started_at: now - 15_000, age_ms: 15_000 },
+    { method: "POST", route: "/api/channels/cleanup/preview", started_at: now - 300_000, age_ms: 250_000 },
+    { method: "POST", route: "/api/channels/cleanup/preview", started_at: now - 90_000, age_ms: 90_000 },
+  ]
+  assert.deepEqual(summarizeDrainRequests(reqs, { active: true, now }), [
+    { method: "POST", route: "/api/channels/cleanup/preview", count: 2, oldestAgeMs: 300_000 },
+    { method: "POST", route: "/api/other", count: 1, oldestAgeMs: 15_000 },
+  ])
+  assert.deepEqual(summarizeDrainRequests(reqs, { active: false, now: now + 600_000 }), [
+    { method: "POST", route: "/api/channels/cleanup/preview", count: 2, oldestAgeMs: 250_000 },
+    { method: "POST", route: "/api/other", count: 1, oldestAgeMs: 15_000 },
+  ])
+
+  const blockedDrain = { maintenance: true, ready: false, running: { http_mutation: 1 }, acp: 0, node: 0, adapters_stopped: true, unknown_mail: 0, source_release_busy: false }
+  const readyDrain = { ...blockedDrain, ready: true }
+  assert.equal(showUpgradeDrain({ phase: "draining", drain: blockedDrain }), true)
+  assert.equal(showUpgradeDrain({ phase: "failed", drain: blockedDrain }), true)
+  assert.equal(showUpgradeDrain({ phase: "failed", drain: readyDrain }), false)
+  assert.equal(showUpgradeDrain({ phase: "succeeded", drain: blockedDrain }), false)
 })

@@ -16,7 +16,7 @@ import { isOverdue, type Todo } from "@/todos/model"
 import { CalendarColorPicker } from "./color-picker"
 import { dayLabel, daysLabel, dayLong, monthLabel, weekdayLabel, weekdayNarrow } from "./format"
 import {
-  awaitsReply, dayIn, declined, eventDays, FULL_DAY_HOURS, groupCalendars, hmIn, initialScrollMinutes, isBannerEvent, isoWeekNumber, layoutMonth, layoutTimeGrid, marksOn, monthGrid, onDay, plusDays, tzOffsetForRange, zoned,
+  awaitsReply, dayIn, declined, eventDays, FULL_DAY_HOURS, groupCalendars, hmIn, initialScrollMinutes, isBannerEvent, isoWeekNumber, isSourcePaused, isSourceReadOnly, layoutMonth, layoutTimeGrid, marksOn, monthGrid, onDay, plusDays, tzOffsetForRange, zoned,
   type CalEvent, type DayMark, type MonthDayCell, type Placed, type SpanBar,
 } from "./model"
 
@@ -741,11 +741,19 @@ export function MiniMonth({ day, today, shown, nav }: { day: string; today: stri
 }
 
 /** how fresh one calendar is, in a few words */
-function fresh(c: CalSource["calendars"][number], t: ReturnType<typeof useT>, now: number) {
-  if (!c.enabled) return { text: t("calendar:rail.off"), bad: false }
-  if (c.sync_state === "error") return { text: t("calendar:rail.failed"), bad: true }
-  if (!c.synced_at) return { text: t("calendar:rail.notYet"), bad: false }
-  return { text: ago(c.synced_at, { now }), bad: false }
+function fresh(c: CalSource["calendars"][number], s: CalSource, t: ReturnType<typeof useT>, now: number) {
+  if (!c.enabled) return { text: t("calendar:rail.off"), state: c.sync_state, bad: false, title: c.sync_error ?? undefined }
+  if (isSourcePaused(s)) {
+    return {
+      text: t("calendar:rail.paused"),
+      state: "paused" as const,
+      bad: false,
+      title: c.synced_at ? t("calendar:rail.pausedAt", { ago: ago(c.synced_at, { now }) }) : t("calendar:rail.notYet"),
+    }
+  }
+  if (c.sync_state === "error") return { text: t("calendar:rail.failed"), state: c.sync_state, bad: true, title: c.sync_error ?? undefined }
+  if (!c.synced_at) return { text: t("calendar:rail.notYet"), state: c.sync_state, bad: false, title: undefined }
+  return { text: ago(c.synced_at, { now }), state: c.sync_state, bad: false, title: undefined }
 }
 /** The calendar rail grouped into Managed (mine), Subscribed (default shown, toggleable & colorable),
  *  each contact's free/busy calendars (used for finding common time), and any unassigned free/busy-only calendars.
@@ -779,9 +787,17 @@ export function SourcesRail({
   const subscribedVisible = subscribed.filter((x) => x.c.enabled && !hidden.has(x.c.id)).length
 
   const line = ({ c, s }: (typeof all)[number], toggle: boolean) => {
-    const f = fresh(c, t, now), color = colors.get(c.id) ?? "var(--series-other)"
+    const f = fresh(c, s, t, now), color = colors.get(c.id) ?? "var(--series-other)"
+    const paused = isSourcePaused(s), readOnly = isSourceReadOnly(s)
     return (
-      <li key={c.id} className="group flex min-h-8 items-center gap-1.5 rounded-md px-1 hover:bg-accent/50" data-cal-source={c.id} data-cal-source-scope={c.scope}>
+      <li
+        key={c.id}
+        className="group flex min-h-8 items-center gap-1.5 rounded-md px-1 hover:bg-accent/50"
+        data-cal-source={c.id}
+        data-cal-source-scope={c.scope}
+        data-cal-source-paused={paused ? "true" : undefined}
+        data-cal-source-readonly={readOnly ? "true" : undefined}
+      >
         {toggle ? (
           <span className="flex shrink-0" style={{ "--aui-primary": color } as CSSProperties}>
             <Checkbox
@@ -795,18 +811,19 @@ export function SourcesRail({
         ) : (
           <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: color }} aria-hidden />
         )}
-        <a href={`#/integrations/connections/${encodeURIComponent(s.connection_id)}?focus=calendar`} className="min-w-0 flex-1 truncate type-footnote text-foreground/85 hover:text-foreground" title={c.name}>{c.name}</a>
-        {toggle && onColor && (
+        <a href={`#/settings/connections/connections/${encodeURIComponent(s.connection_id)}?focus=calendar`} className="min-w-0 flex-1 truncate type-footnote text-foreground/85 hover:text-foreground" title={c.name}>{c.name}</a>
+        {toggle && onColor && !readOnly && (
           <CalendarColorPicker
             id={c.id}
             name={c.name}
             color={color}
             colorSet={c.color_set}
+            disabled={readOnly}
             onPick={(hex) => onColor(c.id, hex)}
             triggerClassName="opacity-70 transition-opacity [@media(hover:hover)]:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 data-[popup-open]:opacity-100"
           />
         )}
-        <span className={cn("shrink-0 type-label", f.bad ? "text-destructive" : "text-tertiary")} title={c.sync_error ?? undefined} data-cal-source-state={c.sync_state}>{f.text}</span>
+        <span className={cn("shrink-0 type-label", f.bad ? "text-destructive" : paused ? "text-muted-foreground" : "text-tertiary")} title={f.title} data-cal-source-state={f.state}>{f.text}</span>
       </li>
     )
   }
@@ -854,7 +871,7 @@ export function SourcesRail({
         </section>
       )}
 
-      <a href="#/integrations" className="inline-flex items-center gap-1 px-1 type-footnote text-muted-foreground hover:text-foreground" data-cal-manage>{t("calendar:rail.manage")}</a>
+      <a href="#/settings/connections" className="inline-flex items-center gap-1 px-1 type-footnote text-muted-foreground hover:text-foreground" data-cal-manage>{t("calendar:rail.manage")}</a>
     </div>
   )
 }

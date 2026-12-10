@@ -23,17 +23,10 @@ fn for_principal(node: &str, principal: &str) -> Expr {
         .and(Expr::col("principal").eq(principal))
 }
 
-/// The owner used for a local run's environment. The identifier breaks equal creation times.
+/// The earliest Hub admin used as the fallback owner for a local run's environment.
+/// Delegates to [`crate::UserRows::first_owner`] so tie-breaking (`created ASC, id ASC`) stays identical.
 pub fn local_owner(c: &mut impl Read) -> Result<Option<String>> {
-    c.one(
-        Query::select()
-            .column("id")
-            .from("users")
-            .and_where(Expr::col("role").eq("owner"))
-            .order_by_columns([("created", Order::Asc), ("id", Order::Asc)])
-            .limit(1),
-        |r| r.get(0),
-    )
+    crate::UserRows(c).first_owner()
 }
 
 pub fn has_other_member(c: &mut impl Read, ws: &str, user: &str) -> Result<bool> {

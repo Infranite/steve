@@ -112,7 +112,7 @@ try {
     const page = await open(1440, "light")
     await next(page)
     await card(page).locator('[data-onboard-opt="devices"]').click()
-    assert.equal(await page.evaluate(() => location.hash), "#/devices")
+    assert.equal(await page.evaluate(() => location.hash), "#/settings/mydevices")
     assert.equal(await step(page), "1")
     await page.close()
   }

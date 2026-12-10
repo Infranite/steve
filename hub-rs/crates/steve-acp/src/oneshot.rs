@@ -17,11 +17,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::AcpConfig;
+use crate::adapter::TurnEndOutcome;
 use crate::normalize::{Fact, Normalizer};
 use crate::permission;
 use crate::rpc::{Conn, Incoming, RpcError, Spawn};
 use crate::session::{self, OpenConfig, Reports};
-use crate::usage::{POLL_INTERVAL, SETTLE_WAIT, Sampler};
+use crate::usage::{POLL_INTERVAL, Sampler};
 use serde_json::{Value, json};
 
 use steve_node_api::{
@@ -274,6 +275,30 @@ fn is_response(fact: &Fact) -> bool {
     }
 }
 
+fn refuse_tool_execution(
+    req: &Request<'_>,
+    tool: &str,
+    category: &'static str,
+    context: &'static str,
+) -> OneShotError {
+    metrics::counter!(
+        "steve_permission_refused_total",
+        "surface" => "oneshot",
+        "harness" => req.harness.to_string(),
+        "category" => category,
+    )
+    .increment(1);
+    tracing::warn!(
+        harness = req.harness,
+        prefix = req.prefix,
+        tool,
+        category,
+        context,
+        "oneshot refused session/request_permission or tool execution"
+    );
+    OneShotError::ToolRefused
+}
+
 fn incoming(
     conn: &Conn,
     inc: Incoming,
@@ -308,6 +333,34 @@ fn incoming(
             }
             if let Some(update) = params.get("update") {
                 let facts = norm.update_for_session(sid, update);
+                if req.tools_off && req.allow_steve_mcp_tools.is_empty() {
+                    let tool_use = facts
+                        .iter()
+                        .find_map(|fact| match fact {
+                            Fact::Event(EventBody::ToolChanged { tool }) => {
+                                Some((tool.name.as_str(), tool_category_label(tool.category)))
+                            }
+                            Fact::Event(EventBody::SubtaskChanged { subtask }) => {
+                                Some((subtask.title.as_str(), "other"))
+                            }
+                            _ => None,
+                        })
+                        .or_else(|| {
+                            matches!(
+                                update.get("sessionUpdate").and_then(Value::as_str),
+                                Some("tool_call" | "tool_call_update")
+                            )
+                            .then_some(("unknown", "other"))
+                        });
+                    if let Some((tool_name, category)) = tool_use {
+                        return Err(refuse_tool_execution(
+                            req,
+                            tool_name,
+                            category,
+                            "session_update_tool_call",
+                        ));
+                    }
+                }
                 if facts.iter().any(is_response) {
                     progress.advance(GatewayPhase::Responding, on_event);
                 }
@@ -343,25 +396,16 @@ fn incoming(
                 return Ok(());
             }
             let category = tool_category_label(asked.fact.category);
-            metrics::counter!(
-                "steve_permission_refused_total",
-                "surface" => "oneshot",
-                "harness" => req.harness.to_string(),
-                "category" => category,
-            )
-            .increment(1);
-            tracing::warn!(
-                harness = req.harness,
-                prefix = req.prefix,
-                tool = %asked.fact.name,
-                category,
-                "oneshot refused session/request_permission"
-            );
             conn.respond(
                 id,
                 permission::answer(&asked, Some(PermissionDecision::Reject)),
             );
-            return Err(OneShotError::ToolRefused);
+            return Err(refuse_tool_execution(
+                req,
+                &asked.fact.name,
+                category,
+                "request_permission",
+            ));
         }
         // initialize advertises no client-side filesystem or terminal access.
         Incoming::Request { id, .. } => {
@@ -431,9 +475,24 @@ where
     result.map_err(failed)
 }
 
+#[derive(Debug)]
+enum PromptStop {
+    Cancelled,
+    Error(OneShotError),
+}
+
+fn prompt_result_outcome(end: &Value) -> TurnEndOutcome {
+    if end["stopReason"].as_str() == Some("cancelled") {
+        TurnEndOutcome::Cancelled
+    } else {
+        TurnEndOutcome::Succeeded
+    }
+}
+
 /// Streams updates until `prompting` resolves, then drains any updates already queued on `rx`
 /// and seals `norm` before inspecting `Ok` vs `Err`—so usage/cost updates emitted right before
 /// a JSON-RPC error response are never dropped when `prompting` wins a `select!` poll.
+#[allow(clippy::too_many_arguments)]
 async fn drive_prompt<F, C>(
     conn: &Conn,
     rx: &mut mpsc::UnboundedReceiver<Incoming>,
@@ -444,8 +503,9 @@ async fn drive_prompt<F, C>(
     req: &Request<'_>,
     on_event: &(dyn Fn(EventBody) + Send + Sync),
     progress: &Progress,
+    limit_hit: &AtomicBool,
     mut cancel: std::pin::Pin<&mut C>,
-) -> Result<Value, OneShotError>
+) -> Result<Value, PromptStop>
 where
     F: std::future::Future<Output = Result<Value, RpcError>>,
     C: std::future::Future<Output = ()>,
@@ -455,8 +515,11 @@ where
     let result = loop {
         tokio::select! {
             biased;
-            _ = &mut cancel => return Err(failed("cancelled")),
-            Some(inc) = rx.recv() => incoming(conn, inc, norm, out, req, on_event, progress)?,
+            _ = &mut cancel => return Err(PromptStop::Cancelled),
+            Some(inc) = rx.recv() => {
+                incoming(conn, inc, norm, out, req, on_event, progress)
+                    .map_err(PromptStop::Error)?;
+            }
             result = &mut prompting => break result,
             _ = tick.tick() => out.events(sampler.poll().await, on_event, true, false),
         }
@@ -464,8 +527,11 @@ where
     while let Ok(inc) = rx.try_recv() {
         tokio::select! {
             biased;
-            _ = &mut cancel => return Err(failed("cancelled")),
-            _ = std::future::ready(()) => incoming(conn, inc, norm, out, req, on_event, progress)?,
+            _ = &mut cancel => return Err(PromptStop::Cancelled),
+            _ = std::future::ready(()) => {
+                incoming(conn, inc, norm, out, req, on_event, progress)
+                    .map_err(PromptStop::Error)?;
+            }
         }
     }
     if result.is_ok() || result.as_ref().is_err_and(|e| e.data.is_some()) {
@@ -473,13 +539,22 @@ where
         // A local read/write error has no JSON-RPC response and is not evidence of one.
         progress.advance(GatewayPhase::Responding, on_event);
     }
-    out.events(norm.finish(), on_event, true, req.emit_thoughts);
+    let outcome = match &result {
+        Ok(end) if !limit_hit.load(Ordering::Relaxed) => prompt_result_outcome(end),
+        _ => TurnEndOutcome::Failed,
+    };
+    out.events(
+        norm.finish_with_outcome(outcome),
+        on_event,
+        true,
+        req.emit_thoughts,
+    );
     result.map_err(|e| {
-        if e.data.is_some() {
+        PromptStop::Error(if e.data.is_some() {
             harness_error(e)
         } else {
             failed(e)
-        }
+        })
     })
 }
 
@@ -516,13 +591,14 @@ pub async fn run_cancellable(
     let mut inbox = None;
     let limit_hit = Arc::new(AtomicBool::new(false));
     let admitted_limit = limit_hit.clone();
+    let mut cancelled = false;
     // Keep the sampler and process owner outside the timed future: a timeout must still stop
     // the producer, settle usage and call on_event before returning its error.
     let result = {
         let work = async {
             // Ready cancellation must not even spawn. Repeat the checkpoint before prompting,
             // because on_session can request a stop while the opening future is resolving.
-            tokio::select! { biased; _ = &mut cancel => return Err(failed("cancelled")), _ = std::future::ready(()) => {} }
+            tokio::select! { biased; _ = &mut cancel => { cancelled = true; return Err(failed("cancelled")); } _ = std::future::ready(()) => {} }
             if tokio::time::Instant::now() >= deadline {
                 return Err(progress.timeout());
             }
@@ -532,7 +608,7 @@ pub async fn run_cancellable(
             let mut prior_tokens = None;
             let opened = tokio::select! {
                 biased;
-                _ = &mut cancel => return Err(failed("cancelled")),
+                _ = &mut cancel => { cancelled = true; return Err(failed("cancelled")); }
                 result = open_job_session(&conn, &req, rx, &mut prior_tokens) => result?,
             };
             if properties.usage_prompt_cumulative {
@@ -549,10 +625,10 @@ pub async fn run_cancellable(
             norm.set_root_session(&opened.acp_id);
             sampler = Some(tokio::select! {
                 biased;
-                _ = &mut cancel => return Err(failed("cancelled")),
+                _ = &mut cancel => { cancelled = true; return Err(failed("cancelled")); }
                 source = Sampler::start_source(home, &opened.acp_id, req.prefix, meter) => source,
             });
-            tokio::select! { biased; _ = &mut cancel => return Err(failed("cancelled")), _ = std::future::ready(()) => {} }
+            tokio::select! { biased; _ = &mut cancel => { cancelled = true; return Err(failed("cancelled")); } _ = std::future::ready(()) => {} }
             if tokio::time::Instant::now() >= deadline {
                 return Err(progress.timeout());
             }
@@ -566,7 +642,7 @@ pub async fn run_cancellable(
                 )
                 .await
             };
-            let end = drive_prompt(
+            let end = match drive_prompt(
                 &conn,
                 rx,
                 prompting,
@@ -576,9 +652,18 @@ pub async fn run_cancellable(
                 &req,
                 on_event,
                 &progress,
+                &limit_hit,
                 cancel.as_mut(),
             )
-            .await?;
+            .await
+            {
+                Ok(end) => end,
+                Err(PromptStop::Cancelled) => {
+                    cancelled = true;
+                    return Err(failed("cancelled"));
+                }
+                Err(PromptStop::Error(e)) => return Err(e),
+            };
             Ok((opened.acp_id, end))
         };
         tokio::time::timeout_at(deadline, work)
@@ -606,9 +691,26 @@ pub async fn run_cancellable(
             .ok()
             .map(|(_, end)| norm.prompt_response(end))
             .unwrap_or_default();
-        out.events(norm.finish(), on_event, true, req.emit_thoughts);
+        let turn_outcome = if over_limit {
+            TurnEndOutcome::Failed
+        } else if cancelled {
+            TurnEndOutcome::Cancelled
+        } else {
+            match &result {
+                Ok((_, end)) => prompt_result_outcome(end),
+                Err(_) => TurnEndOutcome::Failed,
+            }
+        };
         out.events(
-            sampler.finish(native, SETTLE_WAIT).await,
+            norm.finish_with_outcome(turn_outcome),
+            on_event,
+            true,
+            req.emit_thoughts,
+        );
+        out.events(
+            sampler
+                .finish_oneshot(native, req.tools_off, result.is_ok())
+                .await,
             on_event,
             true,
             false,
@@ -687,7 +789,7 @@ fn spawn_job(
 ) -> Result<SpawnedJob, OneShotError> {
     let (mut program, mut args) = req
         .cfg
-        .adapter_command_for_mode(req.harness, Some(req.mode))
+        .adapter_command_for_call(req.harness, Some(req.mode), req.tools_off)
         .map_err(failed)?;
     let mut env = req.cfg.adapter_env(req.harness);
     if let Some(wrap) = req.wrap {
@@ -747,6 +849,7 @@ async fn open_job_session(
 ) -> Result<session::Opened, OneShotError> {
     let cwd = req.cwd.to_string_lossy();
     let reports = SessionReports(req.on_session);
+    let props = req.cfg.adapter_properties(req.harness);
     let opening = session::open(
         conn,
         OpenConfig {
@@ -758,11 +861,13 @@ async fn open_job_session(
             mode: Some(req.cfg.mode_choice(req.harness, req.mode)),
             model: req.model,
             effort: req.effort,
-            effort_mode: req.cfg.adapter_properties(req.harness).effort_mode,
+            effort_mode: props.effort_mode,
             system_prompt: req.head.map(|text| session::SystemPrompt {
                 text,
                 mode: if req.tools_off {
-                    session::SystemPromptMode::AcpOverride
+                    session::SystemPromptMode::AcpOverrideOrAppend(
+                        props.append_system_context.as_ref(),
+                    )
                 } else {
                     session::SystemPromptMode::AcpAppend
                 },
@@ -1323,6 +1428,7 @@ for line in sys.stdin:
                     std::task::Poll::Pending
                 });
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                let limit_hit = AtomicBool::new(false);
                 let mut cancel = std::pin::pin!(std::future::pending());
                 let work = drive_prompt(
                     &conn,
@@ -1334,6 +1440,7 @@ for line in sys.stdin:
                     &req,
                     &on_event,
                     &progress,
+                    &limit_hit,
                     cancel.as_mut(),
                 );
                 let (result, ()) = tokio::join!(tokio::time::timeout_at(deadline, work), async {
@@ -1412,6 +1519,7 @@ for line in sys.stdin:
             Sampler::start_source(None, "s1", "test", Epoch::new("test").unwrap()).await;
         let progress = Progress::default();
         progress.advance(GatewayPhase::Submitted, &on_event);
+        let limit_hit = AtomicBool::new(false);
         let err = drive_prompt(
             &conn,
             &mut rx,
@@ -1422,11 +1530,15 @@ for line in sys.stdin:
             &req,
             &on_event,
             &progress,
+            &limit_hit,
             std::pin::pin!(std::future::pending()).as_mut(),
         )
         .await
         .expect_err("prompt failed with 503");
-        assert!(err.transient(), "{err:?}");
+        assert!(
+            matches!(&err, PromptStop::Error(e) if e.transient()),
+            "{err:?}"
+        );
         let usage = seen.lock().unwrap();
         assert_eq!(
             usage.len(),
@@ -1950,6 +2062,318 @@ for line in sys.stdin:
                 "protected_deny must be preserved alongside allow: {meta}"
             );
             assert_eq!(meta.pointer("/claudeCode/options/tools"), Some(&json!([])));
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_off_system_prompt_falls_back_from_override_to_meta_append_to_prepend() {
+        let temp = tempfile::tempdir().unwrap();
+        let script_path = temp.path().join("agy-prompt-cap.py");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+mode = os.environ["CAP_MODE"]
+opened = None
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        if mode == "override_and_meta":
+            caps = {
+                "sessionCapabilities": {"systemPrompt": {"mode": {"override": {}}}},
+                "_meta": {"antigravity": {"systemPrompt": {"append": True}}},
+            }
+        elif mode == "meta_only":
+            caps = {"_meta": {"antigravity": {"systemPrompt": {"append": True}}}}
+        elif mode == "acp_append_only":
+            caps = {"sessionCapabilities": {"systemPrompt": {}}}
+        else:
+            caps = {}
+        res = {"protocolVersion": 1, "agentCapabilities": caps}
+    elif m == "session/new":
+        opened = msg["params"]
+        res = {"sessionId": "s1", "modes": {"availableModes": [{"id": "plan", "name": "Plan"}, {"id": "read-only", "name": "Read Only"}], "currentModeId": "plan"}}
+    elif m == "session/prompt":
+        payload = json.dumps({"opened": opened, "first_prompt": msg["params"]["prompt"][0]["text"]})
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": payload}
+                }
+            }
+        }), flush=True)
+        res = {"stopReason": "end_turn"}
+    else:
+        res = {}
+    if "id" in msg:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}), flush=True)
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cfg = AcpConfig {
+            declared: Default::default(),
+            adapters: HashMap::from([
+                ("antigravity".into(), script_path.clone()),
+                ("codex".into(), script_path),
+            ]),
+            node: "node".into(),
+            claude_executable: "unused".into(),
+            claude_config_dir: None,
+            steve_home: temp.path().into(),
+            codex_home: temp.path().into(),
+            user_home: temp.path().into(),
+            version: "test".into(),
+        };
+
+        let call_with_mode = |mode: &'static str| {
+            let mut req = request(&cfg, temp.path());
+            req.harness = "antigravity";
+            req.tools_off = true;
+            req.head = Some("router-rules");
+            let wrap = move |(prog, args): (PathBuf, Vec<OsString>),
+                             env: &mut Vec<(OsString, OsString)>| {
+                env.push(("CAP_MODE".into(), mode.into()));
+                (prog, args)
+            };
+            (req, wrap)
+        };
+
+        // 1. Both override and meta_append advertised -> AcpOverride wins.
+        let (mut req1, w1) = call_with_mode("override_and_meta");
+        req1.wrap = Some(&w1);
+        let out1: Value =
+            serde_json::from_str(&run(req1, &|_| true, &|_| {}).await.unwrap().text).unwrap();
+        assert_eq!(out1["opened"]["systemPrompt"]["mode"], json!("override"));
+        assert_eq!(
+            out1["opened"]["_meta"]["antigravity"]["systemPrompt"],
+            Value::Null
+        );
+        assert_eq!(out1["first_prompt"], json!("answer"));
+
+        // 2. Only _meta.antigravity.systemPrompt.append advertised -> MetaAppend fallback used.
+        let (mut req2, w2) = call_with_mode("meta_only");
+        req2.wrap = Some(&w2);
+        let out2: Value =
+            serde_json::from_str(&run(req2, &|_| true, &|_| {}).await.unwrap().text).unwrap();
+        assert_eq!(out2["opened"]["systemPrompt"], Value::Null);
+        assert_eq!(
+            out2["opened"]["_meta"]["antigravity"]["systemPrompt"]["append"],
+            json!("router-rules")
+        );
+        assert_eq!(out2["first_prompt"], json!("answer"));
+
+        // 3. Neither advertised -> head prepended to prompt.
+        let (mut req3, w3) = call_with_mode("none");
+        req3.wrap = Some(&w3);
+        let out3: Value =
+            serde_json::from_str(&run(req3, &|_| true, &|_| {}).await.unwrap().text).unwrap();
+        assert_eq!(out3["opened"]["systemPrompt"], Value::Null);
+        assert_eq!(
+            out3["opened"]["_meta"]["antigravity"]["systemPrompt"],
+            Value::Null
+        );
+        assert_eq!(out3["first_prompt"], json!("router-rules"));
+
+        // 4. Adapter declaring `acp_system_prompt` (codex) with append-only capability -> AcpAppend fallback.
+        let (mut req4, w4) = call_with_mode("acp_append_only");
+        req4.harness = "codex";
+        req4.wrap = Some(&w4);
+        let out4: Value =
+            serde_json::from_str(&run(req4, &|_| true, &|_| {}).await.unwrap().text).unwrap();
+        assert_eq!(out4["opened"]["systemPrompt"]["mode"], json!("append"));
+        assert_eq!(out4["first_prompt"], json!("answer"));
+    }
+
+    #[tokio::test]
+    async fn tools_off_aborts_immediately_on_auto_approved_tool_call_update() {
+        for (label, frame) in [
+            (
+                "tool_call",
+                r#"{"sessionUpdate": "tool_call", "toolCallId": "tc1", "name": "Read", "kind": "read", "title": "Read file", "status": "in_progress", "rawInput": {"path": "README.md"}}"#,
+            ),
+            (
+                "bare_tool_call_update",
+                r#"{"sessionUpdate": "tool_call_update", "toolCallId": "tc2", "status": "in_progress"}"#,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let cfg = adapter(
+                temp.path(),
+                &format!("        update({frame})\n        time.sleep(5.0)"),
+                true,
+            );
+            let mut req = request(&cfg, temp.path());
+            req.tools_off = true;
+            req.allow_steve_mcp_tools = &[];
+            req.timeout = Duration::from_secs(2);
+            let t0 = Instant::now();
+            let Err(err) = run(req, &|_| true, &|_| {}).await else {
+                panic!("{label}: expected ToolRefused");
+            };
+            let elapsed = t0.elapsed();
+            assert!(
+                matches!(err, OneShotError::ToolRefused),
+                "{label}: expected ToolRefused, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(1500),
+                "{label}: auto-approved tool update under tools_off must abort immediately, took {elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oneshot_settles_open_subtasks_according_to_turn_outcome() {
+        use steve_node_api::SubtaskStatus;
+
+        let launch_subagent = r#"        update({'sessionUpdate':'tool_call','toolCallId':'call-sub','name':'invoke_subagent','kind':'other','title':'Run invoke_subagent','status':'completed','rawInput':{'TypeName':'research','Role':'Worker','Prompt':'Check'}})"#;
+
+        let agy_cfg = |root: &Path, body: &str| {
+            let mut cfg = adapter(root, body, true);
+            let peer = cfg.adapters["neutral-test"].clone();
+            cfg.adapters.insert("antigravity".into(), peer);
+            cfg
+        };
+
+        fn agy_req<'a>(cfg: &'a AcpConfig, root: &'a Path) -> Request<'a> {
+            let mut req = request(cfg, root);
+            req.harness = "antigravity";
+            // Subagent launches only occur on tool-enabled one-shot calls (e.g. research);
+            // `tools_off: true` aborts immediately on any `tool_call` update with `ToolRefused`.
+            req.tools_off = false;
+            req
+        }
+
+        let last_status = |events: &[EventBody]| -> Option<SubtaskStatus> {
+            events.iter().rev().find_map(|ev| match ev {
+                EventBody::SubtaskChanged { subtask } => Some(subtask.status),
+                _ => None,
+            })
+        };
+
+        // 1. Succeeded prompt settles open subagent to Done.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = agy_cfg(tmp.path(), launch_subagent);
+            let req = agy_req(&cfg, tmp.path());
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let res = run(req, &|_| true, &move |ev| sink.lock().unwrap().push(ev)).await;
+            assert!(res.is_ok(), "expected Ok, got {:?}", res.err());
+            assert_eq!(
+                last_status(&events.lock().unwrap()),
+                Some(SubtaskStatus::Done)
+            );
+        }
+
+        // 2. JSON-RPC error response settles open subagent to Failed (not Done).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{launch_subagent}\n        send({{'jsonrpc':'2.0','id':msg['id'],'error':{{'code':-32000,'message':'boom'}}}})\n        continue"
+            );
+            let cfg = agy_cfg(tmp.path(), &body);
+            let req = agy_req(&cfg, tmp.path());
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let res = run(req, &|_| true, &move |ev| sink.lock().unwrap().push(ev)).await;
+            assert!(matches!(res, Err(OneShotError::Harness { .. })));
+            assert_eq!(
+                last_status(&events.lock().unwrap()),
+                Some(SubtaskStatus::Failed)
+            );
+        }
+
+        // 3. External cancellation settles open subagent to Cancelled (not Done).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let body = format!("{launch_subagent}\n        time.sleep(5)");
+            let cfg = agy_cfg(tmp.path(), &body);
+            let req = agy_req(&cfg, tmp.path());
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let notify_tx = notify.clone();
+            let res = run_cancellable(
+                req,
+                &|_| true,
+                &move |ev| {
+                    let is_running_sub = matches!(
+                        &ev,
+                        EventBody::SubtaskChanged { subtask }
+                            if subtask.status == SubtaskStatus::Running
+                    );
+                    sink.lock().unwrap().push(ev);
+                    if is_running_sub {
+                        notify_tx.notify_one();
+                    }
+                },
+                notify.notified(),
+            )
+            .await;
+            assert!(matches!(res, Err(OneShotError::Failed(ref s)) if s == "cancelled"));
+            assert_eq!(
+                last_status(&events.lock().unwrap()),
+                Some(SubtaskStatus::Cancelled)
+            );
+        }
+
+        // 4. Timeout settles open subagent to Failed (not Done).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let body = format!("{launch_subagent}\n        time.sleep(5)");
+            let cfg = agy_cfg(tmp.path(), &body);
+            let mut req = agy_req(&cfg, tmp.path());
+            req.timeout = Duration::from_millis(600);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let res = run(req, &|_| true, &move |ev| sink.lock().unwrap().push(ev)).await;
+            assert!(matches!(res, Err(OneShotError::Timeout { .. })));
+            assert_eq!(
+                last_status(&events.lock().unwrap()),
+                Some(SubtaskStatus::Failed)
+            );
+        }
+
+        // 5. ToolRefused settles open subagent to Failed (not Done).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{launch_subagent}\n        send({{'jsonrpc':'2.0','id':'p1','method':'session/request_permission','params':{{'sessionId':'acp-session','toolCall':{{'toolCallId':'tc','name':'Read','kind':'read','status':'pending','rawInput':{{'file_path':'a.txt'}}}},'options':[{{'optionId':'no','kind':'reject_once'}}]}}}})\n        time.sleep(5)"
+            );
+            let cfg = agy_cfg(tmp.path(), &body);
+            let req = agy_req(&cfg, tmp.path());
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let res = run(req, &|_| true, &move |ev| sink.lock().unwrap().push(ev)).await;
+            assert!(matches!(res, Err(OneShotError::ToolRefused)));
+            assert_eq!(
+                last_status(&events.lock().unwrap()),
+                Some(SubtaskStatus::Failed)
+            );
+        }
+
+        // 6. OutputLimit settles open subagent to Failed even when prompt returns end_turn.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{launch_subagent}\n        for _ in range(8):\n            chunk('x' * 512)"
+            );
+            let cfg = agy_cfg(tmp.path(), &body);
+            let mut req = agy_req(&cfg, tmp.path());
+            req.max_output_bytes = 2048;
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let res = run(req, &|_| true, &move |ev| sink.lock().unwrap().push(ev)).await;
+            assert!(matches!(res, Err(OneShotError::OutputLimit)));
+            assert_eq!(
+                last_status(&events.lock().unwrap()),
+                Some(SubtaskStatus::Failed)
+            );
         }
     }
 }

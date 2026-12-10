@@ -58,6 +58,8 @@ pub mod void {
     pub const REWORK: &str = "rework";
     /// You said it was done after all: accepted again.
     pub const REACCEPT: &str = "reaccept";
+    /// Automatic acceptance was blocked due to unpushed commits without a covering PR.
+    pub const UNPUSHED_COMMITS: &str = "unpushed_commits";
 }
 
 pub const READY: ItemPhase = ItemPhase::Ready;
@@ -210,6 +212,37 @@ struct ClosedPlan {
     note: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) enum ProposeStopAbort {
+    AlreadyHandled,
+    CycleStarted,
+    Core(CoreError),
+}
+
+impl From<CoreError> for ProposeStopAbort {
+    fn from(e: CoreError) -> Self {
+        Self::Core(e)
+    }
+}
+
+impl From<steve_store::StoreError> for ProposeStopAbort {
+    fn from(e: steve_store::StoreError) -> Self {
+        Self::Core(e.into())
+    }
+}
+
+/// `true` when `item`'s current cycle has not started work yet (`ready`, or `paused` with no
+/// session started/active in the current cycle).
+pub(crate) fn is_unstarted_cycle_in(r: &mut impl steve_store::Read, item: &Item) -> Result<bool> {
+    match item.phase {
+        READY => Ok(true),
+        PAUSED => Ok(!steve_store::item_repo::has_current_cycle_session(
+            r, &item.id, item.cycle,
+        )?),
+        _ => Ok(false),
+    }
+}
+
 impl Tx<'_> {
     /* ── writes ── */
 
@@ -217,37 +250,55 @@ impl Tx<'_> {
     fn change_cycle(
         &self,
         i: &Item,
-        mut w: LifecycleWrite,
+        w: LifecycleWrite,
         change: CycleChange,
         reason: &str,
         extra: impl FnOnce(&mut steve_store::W<'_>, &Item) -> Result<()>,
     ) -> Result<Item> {
+        self.change_cycle_with(i, w, change, reason, extra)
+    }
+
+    fn change_cycle_with<E: From<CoreError> + From<steve_store::StoreError>>(
+        &self,
+        i: &Item,
+        mut w: LifecycleWrite,
+        change: CycleChange,
+        reason: &str,
+        extra: impl FnOnce(&mut steve_store::W<'_>, &Item) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Item, E> {
         let ws = i.workspace_id.clone();
         let id = i.id.clone();
         let transition = change.apply(i, &mut w)?;
-        self.db().store().write(|tx| -> Result<Item> {
-            steve_store::require_item_revision_in(tx, &id, i.cycle, i.cas_revision, i.phase)?;
-            let item = steve_store::lifecycle_write_in(tx, &id, &w)?
-                .ok_or_else(|| msg(steve_i18n::t!("core.item.not_found")))?;
-            steve_store::outbox::append(
-                tx,
-                &ws,
-                ITEM_LIFECYCLE,
-                ITEM_LIFECYCLE_V,
-                &serde_json::to_value(ItemLifecycle {
-                    item_id: item.id.clone(),
-                    cycle: item.cycle,
-                    revision: item.delivery_revision,
-                    transition: transition.into(),
-                    phase: item.phase.as_str().into(),
-                    outcome: item.outcome.clone(),
-                    acceptance: item.acceptance.clone(),
-                    reason: reason.into(),
-                })?,
-            )?;
-            extra(tx, &item)?;
-            Ok(item)
-        })
+        self.db()
+            .store()
+            .write(|tx| -> std::result::Result<Item, E> {
+                steve_store::require_item_revision_in(tx, &id, i.cycle, i.cas_revision, i.phase)
+                    .map_err(CoreError::from)?;
+                let item = steve_store::lifecycle_write_in(tx, &id, &w)
+                    .map_err(CoreError::from)?
+                    .ok_or_else(|| msg(steve_i18n::t!("core.item.not_found")))
+                    .map_err(E::from)?;
+                steve_store::outbox::append(
+                    tx,
+                    &ws,
+                    ITEM_LIFECYCLE,
+                    ITEM_LIFECYCLE_V,
+                    &serde_json::to_value(ItemLifecycle {
+                        item_id: item.id.clone(),
+                        cycle: item.cycle,
+                        revision: item.delivery_revision,
+                        transition: transition.into(),
+                        phase: item.phase.as_str().into(),
+                        outcome: item.outcome.clone(),
+                        acceptance: item.acceptance.clone(),
+                        reason: reason.into(),
+                    })
+                    .map_err(CoreError::from)?,
+                )
+                .map_err(CoreError::from)?;
+                extra(tx, &item)?;
+                Ok(item)
+            })
     }
 
     fn base(i: &Item) -> LifecycleWrite {
@@ -273,13 +324,23 @@ impl Tx<'_> {
     }
 
     /// The first actual work of the cycle was taken up: `ready` → `active` (no-op otherwise).
+    /// Also supersedes any still-open `propose` card on this item so started work is not later
+    /// cancelled if that proposal expires.
     pub(crate) fn start_item_work(&mut self, item_id: &str) -> Result<()> {
         let i = self.item(item_id)?;
         if i.phase != READY {
             return Ok(());
         }
         let w = Self::base(&i);
-        self.change_cycle(&i, w, CycleChange::Start, "work_started", |_, _| Ok(()))?;
+        self.change_cycle(&i, w, CycleChange::Start, "work_started", |_, _| {
+            crate::lifecycle::supersede_where(
+                self.db(),
+                item_id,
+                |d| d.subject_type == "item" && d.kind == "propose",
+                "你直接开始了",
+            )?;
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -633,16 +694,34 @@ impl Tx<'_> {
         rule: Option<&str>,
         extra: impl FnOnce(&mut steve_store::W<'_>, &Item) -> Result<()>,
     ) -> Result<Vec<(crate::runtime::Running, String)>> {
+        self.stage_cycle_stop_with(item_id, kind, by, reason, rule, |tx, pre_item, item| {
+            let _ = pre_item;
+            extra(tx, item)
+        })
+    }
+
+    /// Variant of [`Self::stage_cycle_stop_in`] whose `extra` closure receives both the pre-close
+    /// item snapshot (verified against `require_item_revision_in`) and the written `closing` row,
+    /// and may abort with a typed error `E` to roll back the closing transition atomically.
+    pub(crate) fn stage_cycle_stop_with<E: From<CoreError> + From<steve_store::StoreError>>(
+        &mut self,
+        item_id: &str,
+        kind: CloseKind,
+        by: &str,
+        reason: &str,
+        rule: Option<&str>,
+        extra: impl FnOnce(&mut steve_store::W<'_>, &Item, &Item) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Vec<(crate::runtime::Running, String)>, E> {
         let i = self.item(item_id)?;
         if i.phase == CLOSED {
-            return Err(conflict(closed_msg()));
+            return Err(conflict(closed_msg()).into());
         }
         if let Some(c) = i.closing.clone().filter(|c| c.kind != CloseKind::Complete) {
             if c.kind == kind {
-                self.db().store().write(|tx| extra(tx, &i))?;
+                self.db().store().write(|tx| extra(tx, &i, &i))?;
                 return Ok(vec![]);
             }
-            return Err(conflict(steve_i18n::t!("core.item.already_ending")));
+            return Err(conflict(steve_i18n::t!("core.item.already_ending")).into());
         }
         let c = CloseRequest {
             kind,
@@ -661,8 +740,9 @@ impl Tx<'_> {
             rule: rule.map(String::from),
         };
         let w = Self::base(&i);
-        self.change_cycle(&i, w, CycleChange::Close(c), reason, |tx, item| {
-            extra(tx, item)?;
+        let pre_item = i.clone();
+        self.change_cycle_with(&i, w, CycleChange::Close(c), reason, |tx, item| {
+            extra(tx, &pre_item, item)?;
             /* the acceptance, question and failure cards of the work being stopped no longer apply, except a card
              * asking you to check an effect nobody knows: the stop waits on that one */
             crate::lifecycle::supersede_where(
@@ -671,7 +751,7 @@ impl Tx<'_> {
                 |d| matches!(d.kind.as_str(), "accept" | "ask" | "fail") && !unknown_effect_card(d),
                 reason,
             )?;
-            Ok(())
+            Ok::<(), E>(())
         })?;
         let mut cancels = vec![];
         for s in self.db().sessions_of_item(item_id)? {
@@ -706,6 +786,11 @@ impl Tx<'_> {
             steve_store::item_repo::unarchive(tx, item_id)?;
             Ok(())
         })?;
+        for s in self.db().sessions_of_item(item_id)? {
+            if s.status != "ended" && s.cycle != i.cycle + 1 {
+                self.end_and_release(&s.id)?;
+            }
+        }
         self.archive_cycle_plan(&i, by)?;
         self.db().timeline_add(
             item_id,
@@ -976,6 +1061,100 @@ impl Tx<'_> {
         if !g.clear() {
             return Ok(false);
         }
+        if !verified_manifest
+            && c.kind == CloseKind::Complete
+            && matches!(
+                c.policy,
+                Some(ClosePolicy::Automatic | ClosePolicy::Delegated)
+            )
+        {
+            let guard =
+                self.branch_delivery_guard_with_seen(&i, seen.as_ref().and_then(|s| s.as_ref()))?;
+            if guard.is_blocked() {
+                metrics::counter!(
+                    "steve_auto_accept_blocked_total",
+                    "reason" => guard.reason_label()
+                )
+                .increment(1);
+                self.invalidate_delivery(
+                    item_id,
+                    void::UNPUSHED_COMMITS,
+                    "检测到本地分支存在未推送提交或未验证状态，已阻止自动验收",
+                )?;
+                let has_open_pr = self.has_open_gh_pr_open_decision(&i)?;
+                if matches!(
+                    guard,
+                    crate::unpushed_guard::BranchDeliveryGuard::UnpushedWithoutPr(_)
+                        | crate::unpushed_guard::BranchDeliveryGuard::UnpushedAheadOfPr { .. }
+                ) && !has_open_pr
+                {
+                    if !self.has_open_unpushed_commits_decision(&i)? {
+                        let d = self.open_unpushed_commits_decision(&i, None, &c.by, "", &guard)?;
+                        let _ = self.db().timeline_add(
+                            item_id,
+                            "steve",
+                            "sys",
+                            "自动验收已阻止：分支存在未推送提交且无对应 PR，请决定是否开 PR 或放弃",
+                            None,
+                        );
+                        self.mark_deliver(&i.workspace_id, item_id, &c.by, Some(&d.id));
+                    }
+                } else {
+                    let has_open_accept = self
+                        .db()
+                        .decisions_open(&i.workspace_id)?
+                        .into_iter()
+                        .any(|d| {
+                            d.status == steve_types::DecisionStatus::Open
+                                && d.kind == "accept"
+                                && d.item_id.as_deref() == Some(item_id)
+                        });
+                    if !has_open_accept {
+                        let warning = crate::unpushed_guard::format_manual_accept_warning(
+                            &guard,
+                            has_open_pr,
+                        )
+                        .unwrap_or_default();
+                        let d = self.db().decision_create(steve_store::NewDecision {
+                            workspace_id: i.workspace_id.clone(),
+                            kind: "accept".into(),
+                            subject_type: "item".into(),
+                            subject_id: item_id.into(),
+                            item_id: Some(item_id.into()),
+                            session_id: None,
+                            question: "做完了，请验收".into(),
+                            question_template: None,
+                            draft: Some(warning.trim_start().to_string()),
+                            options: Some(vec!["pass".into(), "rework".into()]),
+                            requested_by: c.by.clone(),
+                            source: Some(steve_store::DecisionSource::Delivery {
+                                cycle: i.cycle,
+                                revision: self
+                                    .db()
+                                    .item(item_id)?
+                                    .map(|it| it.delivery_revision)
+                                    .unwrap_or(i.delivery_revision)
+                                    + 1,
+                            }),
+                            wait: None,
+                            card: None,
+                        })?;
+                        self.mark_deliver(&i.workspace_id, item_id, &c.by, Some(&d.id));
+                        self.request_delivery_close_in(
+                            item_id,
+                            &c.by,
+                            ClosePolicy::Human,
+                            false,
+                            "交付，等你验收",
+                            Some(d.id),
+                            c.evidence.clone(),
+                            |_, _| Ok(()),
+                        )?;
+                    }
+                }
+                return Ok(false);
+            }
+        }
         self.commit_cycle(&i, &c, None, proof)
     }
 
@@ -1068,6 +1247,11 @@ impl Tx<'_> {
             None,
         )?;
         /* observers: after the commit, never deciding anything about this cycle any more */
+        for s in self.db().sessions_of_item(&i.id)? {
+            if s.status != "ended" {
+                self.end_and_release(&s.id)?;
+            }
+        }
         match outcome {
             "completed" => {
                 flow_quiet(
@@ -1103,9 +1287,6 @@ impl Tx<'_> {
                         ..Default::default()
                     },
                 );
-                if let Some(s) = self.active_session(&i.id)? {
-                    self.end_and_release(&s.id)?;
-                }
                 self.hook(crate::modules::Point::Dropped, &i.id)?;
             }
         }
@@ -1157,13 +1338,27 @@ impl Tx<'_> {
         self.item(&item.id)
     }
 
-    fn commit_cycle(
+    pub(crate) fn commit_cycle(
         &mut self,
         i: &Item,
         c: &CloseRequest,
         owner: Option<&str>,
         proof: Option<&steve_types::DeliveryProof>,
     ) -> Result<bool> {
+        self.commit_cycle_with_guard(i, c, owner, proof, |_| Ok(true))
+    }
+
+    pub(crate) fn commit_cycle_with_guard<F>(
+        &mut self,
+        i: &Item,
+        c: &CloseRequest,
+        owner: Option<&str>,
+        proof: Option<&steve_types::DeliveryProof>,
+        guard: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce(&mut steve_store::W<'_>) -> Result<bool>,
+    {
         let ClosedPlan {
             outcome,
             acceptance,
@@ -1176,130 +1371,150 @@ impl Tx<'_> {
         let (ws, id) = (i.workspace_id.clone(), i.id.clone());
         let cycle = i.cycle;
         let rev = i.delivery_revision;
-        let (committed, wf_finalized, cancelled_wf_runs) = self.db().store().write(|tx| {
-            steve_store::require_item_revision_in(tx, &id, cycle, i.cas_revision, i.phase)?;
-            if let Some(proof) = proof {
-                if !steve_store::item_delivery::record_proof(tx, &ws, proof)? {
-                    metrics::counter!("steve_item_stale_delivery_total").increment(1);
-                    return Ok::<_, CoreError>((false, None, Vec::new()));
+        let (committed, wf_finalized, cancelled_wf_runs, immediate_cancels) =
+            self.db().store().write(|tx| {
+                steve_store::require_item_revision_in(tx, &id, cycle, i.cas_revision, i.phase)?;
+                if !guard(tx)? {
+                    return Ok::<_, CoreError>((false, None, Vec::new(), 0));
                 }
-            }
-            if owner.is_none()
-                && c.kind == CloseKind::Complete
-                && steve_store::item_delivery::unsettled_github_writes(tx, &id)?
-            {
-                return Ok((false, None, Vec::new()));
-            }
-            if let Some(actor) = owner {
-                steve_store::finish_item_dispatch_in(tx, &id, cycle)?;
-                tx.audit(
-                    &ws,
-                    actor,
-                    "item.lifecycle.finish",
+                if let Some(proof) = proof {
+                    if !steve_store::item_delivery::record_proof(tx, &ws, proof)? {
+                        metrics::counter!("steve_item_stale_delivery_total").increment(1);
+                        return Ok::<_, CoreError>((false, None, Vec::new(), 0));
+                    }
+                }
+                if owner.is_none()
+                    && c.kind == CloseKind::Complete
+                    && steve_store::item_delivery::unsettled_github_writes(tx, &id)?
+                {
+                    return Ok((false, None, Vec::new(), 0));
+                }
+                let mut immediate_cancels = 0_u64;
+                if let Some(actor) = owner {
+                    immediate_cancels = steve_store::finish_item_dispatch_in(tx, &id, cycle)?;
+                    tx.audit(
+                        &ws,
+                        actor,
+                        "item.lifecycle.finish",
+                        &id,
+                        &json!({
+                            "cycle": cycle, "revision": i.cas_revision,
+                        }),
+                    )?;
+                }
+                /* a cycle closes once: a repeated or concurrent commit changes nothing */
+                if !steve_store::item_cycle_add_in(
+                    tx,
                     &id,
-                    &json!({
-                        "cycle": cycle, "revision": i.cas_revision,
-                    }),
+                    cycle,
+                    rev,
+                    outcome,
+                    acceptance.as_deref(),
+                    Some(&reason),
+                    closed,
+                    owner.map(|_| i.cas_revision),
+                )? {
+                    return Ok((false, None, Vec::new(), 0));
+                }
+                if let Some(n) = &note {
+                    steve_store::item_repo::append_system_note(tx, &id, n)?;
+                }
+                let item = steve_store::lifecycle_write_in(tx, &id, &w)?
+                    .ok_or_else(|| msg(steve_i18n::t!("core.item.not_found")))?;
+                if outcome == "completed" {
+                    steve_store::item_repo::set_closed_plan(tx, &id, plan)?;
+                }
+                /* nothing productive runs any more: what was still open for this item is moot */
+                steve_store::decision_repo::expire_open_for_item(
+                    tx,
+                    &id,
+                    &json!({"closed": outcome}),
                 )?;
-            }
-            /* a cycle closes once: a repeated or concurrent commit changes nothing */
-            if !steve_store::item_cycle_add_in(
-                tx,
-                &id,
-                cycle,
-                rev,
-                outcome,
-                acceptance.as_deref(),
-                Some(&reason),
-                closed,
-                owner.map(|_| i.cas_revision),
-            )? {
-                return Ok((false, None, Vec::new()));
-            }
-            if let Some(n) = &note {
-                steve_store::item_repo::append_system_note(tx, &id, n)?;
-            }
-            let item = steve_store::lifecycle_write_in(tx, &id, &w)?
-                .ok_or_else(|| msg(steve_i18n::t!("core.item.not_found")))?;
-            if outcome == "completed" {
-                steve_store::item_repo::set_closed_plan(tx, &id, plan)?;
-            }
-            /* nothing productive runs any more: what was still open for this item is moot */
-            steve_store::decision_repo::expire_open_for_item(tx, &id, &json!({"closed": outcome}))?;
-            // Phase 2 of atomic WF-3 settlement (BEFORE ITEM_LIFECYCLE / ITEM_DONE outbox).
-            let wf_finalize_started = std::time::Instant::now();
-            let wf_finalized = if let Some(attempt) =
-                steve_store::WorkflowRuns(tx).attempt_by_child_item(&id)?
-                && attempt.status.is_active()
-            {
-                let is_review = steve_store::WorkflowRuns(tx)
-                    .get_call(&attempt.call_id)?
-                    .is_some_and(|call| call.is_review);
-                let run_is_running = steve_store::WorkflowRuns(tx)
-                    .get_run(&attempt.run_id)?
-                    .is_some_and(|r| r.status == steve_store::workflow_runs::WfRunStatus::Running);
-                let wf_outcome = match c.kind {
-                    CloseKind::Complete => steve_store::workflow_runs::WfChildOutcome::Completed,
-                    CloseKind::Fail => steve_store::workflow_runs::WfChildOutcome::Failed,
-                    CloseKind::Cancel => steve_store::workflow_runs::WfChildOutcome::Cancelled,
+                // Phase 2 of atomic WF-3 settlement (BEFORE ITEM_LIFECYCLE / ITEM_DONE outbox).
+                let wf_finalize_started = std::time::Instant::now();
+                let wf_finalized = if let Some(attempt) =
+                    steve_store::WorkflowRuns(tx).attempt_by_child_item(&id)?
+                    && attempt.status.is_active()
+                {
+                    let is_review = steve_store::WorkflowRuns(tx)
+                        .get_call(&attempt.call_id)?
+                        .is_some_and(|call| call.is_review);
+                    let run_is_running = steve_store::WorkflowRuns(tx)
+                        .get_run(&attempt.run_id)?
+                        .is_some_and(|r| {
+                            r.status == steve_store::workflow_runs::WfRunStatus::Running
+                        });
+                    let wf_outcome = match c.kind {
+                        CloseKind::Complete => {
+                            steve_store::workflow_runs::WfChildOutcome::Completed
+                        }
+                        CloseKind::Fail => steve_store::workflow_runs::WfChildOutcome::Failed,
+                        CloseKind::Cancel => steve_store::workflow_runs::WfChildOutcome::Cancelled,
+                    };
+                    steve_store::WorkflowRuns(tx)
+                        .finalize_attempt(&id, rev, wf_outcome, c.rule.as_deref(), Some(&reason))?
+                        .map(|fin| {
+                            (
+                                fin,
+                                attempt.attempt_no,
+                                is_review,
+                                run_is_running,
+                                wf_finalize_started.elapsed(),
+                            )
+                        })
+                } else {
+                    None
                 };
-                steve_store::WorkflowRuns(tx)
-                    .finalize_attempt(&id, rev, wf_outcome, c.rule.as_deref(), Some(&reason))?
-                    .map(|fin| {
-                        (
-                            fin,
-                            attempt.attempt_no,
-                            is_review,
-                            run_is_running,
-                            wf_finalize_started.elapsed(),
-                        )
-                    })
-            } else {
-                None
-            };
-            let cancelled_wf_runs =
-                steve_store::WorkflowRuns(tx).cancel_runs_for_parent_cycle(&id, cycle)?;
-            steve_store::WorkflowRuns(tx).clear_deferred_wakeup(&id, cycle)?;
-            steve_store::outbox::append(
-                tx,
-                &ws,
-                ITEM_LIFECYCLE,
-                ITEM_LIFECYCLE_V,
-                &serde_json::to_value(ItemLifecycle {
-                    item_id: id.clone(),
-                    cycle,
-                    revision: rev,
-                    transition: "closed".into(),
-                    phase: CLOSED.as_str().into(),
-                    outcome: Some(outcome.into()),
-                    acceptance: acceptance.clone(),
-                    reason: reason.clone(),
-                })?,
-            )?;
-            if outcome == "completed" {
-                let p = ItemDone {
-                    item_id: item.id.clone(),
-                    title: item.title.clone(),
-                    status: "done".into(),
-                    bot_id: item.bot_id.clone(),
-                    project_id: item.project_id.clone(),
-                    source: serde_json::to_value(&item.source)?,
-                    cycle,
-                    revision: rev,
-                    acceptance: acceptance.clone(),
-                };
+                let cancelled_wf_runs =
+                    steve_store::WorkflowRuns(tx).cancel_runs_for_parent_cycle(&id, cycle)?;
+                steve_store::WorkflowRuns(tx).clear_deferred_wakeup(&id, cycle)?;
                 steve_store::outbox::append(
                     tx,
                     &ws,
-                    ITEM_DONE,
-                    ITEM_DONE_V,
-                    &serde_json::to_value(p)?,
+                    ITEM_LIFECYCLE,
+                    ITEM_LIFECYCLE_V,
+                    &serde_json::to_value(ItemLifecycle {
+                        item_id: id.clone(),
+                        cycle,
+                        revision: rev,
+                        transition: "closed".into(),
+                        phase: CLOSED.as_str().into(),
+                        outcome: Some(outcome.into()),
+                        acceptance: acceptance.clone(),
+                        reason: reason.clone(),
+                    })?,
                 )?;
-            }
-            Ok((true, wf_finalized, cancelled_wf_runs))
-        })?;
+                if outcome == "completed" {
+                    let p = ItemDone {
+                        item_id: item.id.clone(),
+                        title: item.title.clone(),
+                        status: "done".into(),
+                        bot_id: item.bot_id.clone(),
+                        project_id: item.project_id.clone(),
+                        source: serde_json::to_value(&item.source)?,
+                        cycle,
+                        revision: rev,
+                        acceptance: acceptance.clone(),
+                    };
+                    steve_store::outbox::append(
+                        tx,
+                        &ws,
+                        ITEM_DONE,
+                        ITEM_DONE_V,
+                        &serde_json::to_value(p)?,
+                    )?;
+                }
+                Ok((true, wf_finalized, cancelled_wf_runs, immediate_cancels))
+            })?;
         if !committed {
             return Ok(false);
+        }
+        if immediate_cancels > 0 {
+            metrics::counter!(
+                "steve_hub_node_cancel_requested_total",
+                "mode" => steve_node_api::CancelMode::Immediate.metric_label()
+            )
+            .increment(immediate_cancels);
         }
         for run_id in cancelled_wf_runs {
             self.cancel_wf_run_and_children(&run_id, "parent", &reason)?;

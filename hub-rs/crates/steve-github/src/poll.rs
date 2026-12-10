@@ -225,8 +225,7 @@ impl GitHub {
         // 4. Remember where we are (re-read: the row may have changed meanwhile).
         self.store()
             .write(|w| {
-                let mut repositories = Repositories::new(w);
-                if let Some(mut st) = repositories.poll_state(&r.id)? {
+                if let Some(mut st) = Repositories::new(w).poll_state(&r.id)? {
                     if !st.is_object() {
                         st = json!({});
                     }
@@ -245,7 +244,7 @@ impl GitHub {
                         st["last_issues_poll"] = json!(now);
                         st["issues_since"] = json!(since);
                     }
-                    repositories.set_poll_state(&r.id, &st)?;
+                    Repositories::new(w).set_poll_state(&r.id, &st)?;
                 }
                 Ok::<_, ApiError>(())
             })
@@ -496,9 +495,7 @@ impl GitHub {
         if !self.take_delivery(key) {
             return Ok(());
         }
-        let out = self
-            .apply_as(&source, event, payload, false, Some(key))
-            .await;
+        let out = self.apply_as(&source, event, payload, false).await;
         self.delivered(source.kind(), key, event, &out);
         self.release_delivery(key);
         Ok(())

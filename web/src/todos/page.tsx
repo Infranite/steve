@@ -6,23 +6,25 @@ import { getItems, getItem } from "@/store"
  *   #/todos?view=all     全部: also later, snoozed, everything handed and the latest closed
  *   #/todos?view=goals   目标: every goal as a card
  *   #/todos/<id>         a todo's details, or a goal's page */
-import { useEffect, useMemo, useState, type ReactNode } from "react"
-import { BotIcon, CheckIcon, CircleSlashIcon, LinkIcon, TargetIcon, UnlinkIcon, UndoIcon } from "lucide-react"
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { BotIcon, CheckIcon, CircleSlashIcon, LinkIcon, TargetIcon, UnlinkIcon, UndoIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 import { HubError } from "@/api"
+import { inferredTodoBadgeLabel } from "@/digest/digest-rollup-card"
 import { Button } from "@/components/ui/button"
 import { DateField, TimeField } from "@/components/ui/pickers"
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Switch } from "@/components/ui/switch"
 import { useT } from "@/i18n"
-import { useHubEvents, useStore } from "@/store"
+import { st, toast, useHubEvents, useStore } from "@/store"
 import { Blank, Card, Empty, go, Loading, Note, Panel, Row, Section, Segmented, SearchField, Status, Page } from "@/ui"
 import { Count, Select } from "@/view-shared"
 import { change, isTodoEvent, loadTodos, todosApi, useMinute, useTodos } from "./data"
 import { takeQuickAdd } from "./quick"
-import { dayOf, groups, RECURS, type Bucket, type Goal, type Todo } from "./model"
-import { complete, daysLeft, drop, GoalCard, GoalProgress, handing, handToBot, QuickAdd, recurKey, setStar, SnoozeMenu, TodoMenu, TodoRow, useDueText } from "./parts"
+import { dayOf, groups, isClosedBySource, isExternalTodoLink, isInferredTodo, isOwnerRequestedTodo, RECURS, safeTodoLink, type Bucket, type Goal, type Todo } from "./model"
+import { AttentionNotedRows, formatClosedByLabel } from "./noted"
+import { complete, daysLeft, drop, dropNotMine, GoalCard, GoalProgress, handing, handToBot, QuickAdd, recurKey, setStar, SnoozeMenu, TodoMenu, TodoRow, useDueText } from "./parts"
 
 type Tab = "today" | "all" | "goals"
 const TABS: Tab[] = ["today", "all", "goals"]
@@ -47,7 +49,7 @@ export function TodosView({ query }: { query?: string }) {
   const tab: Tab = view === "all" || view === "goals" ? view : "today"
   const { todos, gate } = useListState()
   const [autoFocus] = useState(takeQuickAdd)
-  const goals = useMemo(() => (todos ?? []).filter((x) => x.kind === "goal"), [todos])
+  const goals = useMemo(() => (todos ?? []).filter((x) => x.kind === "goal" && x.assignee !== "steve"), [todos])
   const open = goals.filter((g) => g.state === "open")
   const gs = todos ? groups(todos, tab === "all" ? "all" : "today", now) : []
   const goalColumn = (
@@ -68,6 +70,7 @@ export function TodosView({ query }: { query?: string }) {
               <QuickAdd goals={goals} autoFocus={autoFocus} />
               {gs.length ? gs.map(([b, xs]) => <TodoGroup key={b} b={b} xs={xs} now={now} recent={tab === "today"} />)
                 : <Empty compact icon={<CheckIcon />} title={tab === "today" ? t("todos:list.clearToday") : t("todos:list.none")} sub={t("todos:list.noneSub")} data-todos-empty />}
+              <AttentionNotedRows workspace={st.workspace?.id} />
             </div>
             {goalColumn}
           </div>
@@ -90,7 +93,7 @@ function TodoGroup({ b, xs, now, recent }: { b: Bucket; xs: Todo[]; now: number;
 
 function GoalsTab({ todos, now }: { todos: Todo[]; now: number }) {
   const t = useT()
-  const goals = todos.filter((x) => x.kind === "goal"), open = goals.filter((g) => g.state === "open"), closed = goals.filter((g) => g.state !== "open")
+  const goals = todos.filter((x) => x.kind === "goal" && x.assignee !== "steve"), open = goals.filter((g) => g.state === "open"), closed = goals.filter((g) => g.state !== "open")
   return (
     <div className="flex flex-col gap-8">
       <QuickAdd goals={goals} kind="goal" />
@@ -138,7 +141,26 @@ function Line({ label, children, k }: { label: string; children: ReactNode; k: s
 
 function TodoDetail({ x }: { x: Todo }) {
   const t = useT(), now = useMinute(), due = useDueText(), s = useTodos()
-  const goals = (s.todos ?? []).filter((g) => g.kind === "goal" && (g.state === "open" || g.id === x.parent?.id))
+  const activeIdRef = useRef(x.id)
+  activeIdRef.current = x.id
+  const [keeping, setKeeping] = useState(false)
+  const [kept, setKept] = useState(false)
+  useEffect(() => { setKept(false); setKeeping(false) }, [x.id])
+  const keep = async () => {
+    if (keeping || kept) return
+    const targetId = x.id
+    setKeeping(true)
+    try {
+      await todosApi.keep(targetId)
+      if (activeIdRef.current === targetId) setKept(true)
+      toast(t("todos:toast.kept"))
+    } catch (e) {
+      toast((e as Error)?.message || t("core:error.generic"))
+    } finally {
+      if (activeIdRef.current === targetId) setKeeping(false)
+    }
+  }
+  const goals = (s.todos ?? []).filter((g) => g.kind === "goal" && g.assignee !== "steve" && (g.state === "open" || g.id === x.parent?.id))
   const save = (p: Parameters<typeof todosApi.patch>[1], done = t("common:state.saved")) => change(todosApi.patch(x.id, p), done)
   const time = x.due != null ? new Date(x.due) : null, day = x.due_date ?? (time ? dayOf(time) : null)
   const hm = time ? `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}` : null
@@ -156,10 +178,31 @@ function TodoDetail({ x }: { x: Todo }) {
         <Button size="sm" onClick={() => void complete(x, true)} data-detail-done><CheckIcon />{t("todos:action.done")}</Button>
         <Button size="sm" variant="outline" disabled={handing(x)} onClick={() => void handToBot(x)} data-detail-hand><BotIcon />{t("todos:action.hand")}</Button>
         <SnoozeMenu x={x} now={now} />
+        {isInferredTodo(x) && !kept && (
+          <Button size="sm" variant="outline" disabled={keeping} onClick={() => void keep()} data-todo-keep={x.id}>{t("todos:action.keep")}</Button>
+        )}
+        {isInferredTodo(x) && (
+          <Button size="sm" variant="ghost" className="text-muted-foreground hover:text-destructive" onClick={() => void dropNotMine(x)} data-todo-remove={x.id}><XIcon />{t("todos:action.removeInferred")}</Button>
+        )}
       </> : x.state === "handed" ? <Button size="sm" variant="outline" onClick={() => go("#/items/" + x.item_id)}><BotIcon />{t("todos:action.openItem")}</Button>
         : <Button size="sm" variant="outline" onClick={() => void complete(x, false)} data-detail-reopen><UndoIcon />{t("todos:action.reopen")}</Button>}>
       <div className="flex flex-col gap-8" data-todo-detail={x.id}>
-        {x.state !== "open" && <Blank data-todo-closed>{x.state === "done" ? t("todos:detail.isDone", { when: x.closed ? due({ due: x.closed, due_date: null }, now) : "" }) : x.state === "dropped" ? t("todos:detail.isDropped") : t("todos:detail.isHanded", { id: x.item_id })}</Blank>}
+        {x.state !== "open" && (
+          <Blank data-todo-closed>
+            {x.state === "done"
+              ? (() => {
+                  const closedBy = isClosedBySource(x) ? formatClosedByLabel(t, x.source_closed_label) : null
+                  const base = t("todos:detail.isDone", { when: x.closed ? due({ due: x.closed, due_date: null }, now) : "" })
+                  return closedBy ? `${base} · ✓ ${closedBy}` : base
+                })()
+              : x.state === "dropped"
+                ? t("todos:detail.isDropped")
+                : t("todos:detail.isHanded", { id: x.item_id })}
+          </Blank>
+        )}
+        {x.state === "open" && x.sync_detached && (
+          <Blank data-todo-detached>{t("todos:detail.syncDetached")}</Blank>
+        )}
         <Card className="p-1">
           <Line label={t("todos:field.due")} k="due">
             <DateField value={day} onChange={(d) => void setDue(d, hm)} size="sm" className="w-48" aria-label={t("todos:field.dueDay")} />
@@ -185,9 +228,22 @@ function TodoDetail({ x }: { x: Todo }) {
         </Card>
         <Section label={t("todos:field.origin")}>
           <Panel>
-            <Row title={x.source === "you" ? t("todos:origin.you") : x.source === "steve" ? t("todos:origin.steve") : t("todos:origin.agent")} sub={t("todos:detail.created", { when: due({ due: x.created, due_date: null }, now) })} />
+            <Row title={isOwnerRequestedTodo(x) ? t("todos:origin.you") : inferredTodoBadgeLabel(t, x.inferred_kind, x.origin)} sub={t("todos:detail.created", { when: due({ due: x.created, due_date: null }, now) })} />
+            {(() => {
+              const linkHref = safeTodoLink(x.source_link)
+              if (!linkHref) return null
+              const external = isExternalTodoLink(linkHref)
+              const label = x.source_link_label?.trim() || linkHref
+              return (
+                <Row
+                  title={label}
+                  sub={x.requester ?? undefined}
+                  onClick={external ? () => { window.open(linkHref, "_blank", "noopener,noreferrer") } : () => go(linkHref)}
+                />
+              )
+            })()}
             {x.matter && <Row title={x.matter.title ?? t("todos:row.matter")} sub={t("todos:detail.matter")} />}
-            {x.sources.map((s) => <Row key={s.conv + s.message} title={s.name ?? s.conv} sub={s.excerpt ?? undefined} onClick={s.href ? () => { location.hash = s.href! } : undefined} />)}
+            {x.sources.map((s) => <Row key={s.conv + s.message} title={s.name ?? s.conv} sub={s.excerpt ?? undefined} onClick={s.href ? () => go(s.href!) : undefined} />)}
           </Panel>
         </Section>
       </div>

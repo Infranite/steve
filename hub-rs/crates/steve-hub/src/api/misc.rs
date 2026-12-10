@@ -26,6 +26,11 @@ struct WorkspaceBody {
     item_prefix: Option<String>,
 }
 
+/// Maximum character length allowed in a structured `ThreadRef::Item.id`.
+const MAX_THREAD_REF_ID_LEN: usize = 80;
+/// Maximum character length allowed in structured `ThreadRef` display `title` / `why` fields.
+const MAX_THREAD_REF_TEXT_LEN: usize = 200;
+
 #[derive(serde::Deserialize)]
 struct SayBody {
     text: String,
@@ -33,6 +38,8 @@ struct SayBody {
     mentions: Option<Value>,
     item: Option<String>,
     reply_to: Option<String>,
+    #[serde(default)]
+    refs: Vec<steve_types::ThreadRef>,
     client_id: Option<String>,
 }
 
@@ -52,6 +59,12 @@ struct RerouteBody {
 }
 
 #[derive(serde::Deserialize)]
+struct RouteActionBody {
+    item_id: String,
+    action: steve_types::ThreadRouteAction,
+}
+
+#[derive(serde::Deserialize)]
 struct OfferItemBody {
     offer_id: String,
     #[serde(default)]
@@ -66,7 +79,12 @@ struct OfferItemBody {
 
 #[derive(serde::Deserialize)]
 struct OfferBody {
+    #[serde(default)]
     take: bool,
+    #[serde(default)]
+    park: bool,
+    #[serde(default)]
+    why_parked: Option<String>,
     #[serde(default)]
     offer_id: Option<String>,
     #[serde(default)]
@@ -175,8 +193,19 @@ pub(crate) fn now_ms() -> i64 {
 pub(crate) use crate::js::num_value as js_num;
 
 pub async fn me(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {
+    me_with_build(st, c, crate::build_commit(), crate::build_channel()).await
+}
+
+async fn me_with_build(
+    st: AppState,
+    c: Ctx,
+    build_commit: Option<&str>,
+    build_channel: Option<&str>,
+) -> ApiResult {
     let version = st.cfg.version.clone();
     let web_version = crate::web::web_version(&st.cfg);
+    let build_commit = crate::normalize_build_value(build_commit).map(str::to_owned);
+    let build_channel = crate::normalize_build_value(build_channel).map(str::to_owned);
     st.read(move |r| {
         let ws = super::workspaces_out(r.workspaces_of_user(&c.me)?);
         let person = r.member_identity(&c.ws, &c.me)?;
@@ -196,7 +225,23 @@ pub async fn me(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> Api
                 user.insert("subtitle".into(), json!(sub));
             }
         }
-        ok(json!({ "user": user, "person": person, "timezone": timezone, "version": version, "web_version": web_version, "workspaces": objs(ws), "workspace": c.ws, "client": c.client }))
+        let mut body = json!({
+            "user": user,
+            "person": person,
+            "timezone": timezone,
+            "version": version,
+            "web_version": web_version,
+            "build_commit": build_commit,
+            "workspaces": objs(ws),
+            "workspace": c.ws,
+            "client": c.client
+        });
+        if let Some(channel) = build_channel {
+            body.as_object_mut()
+                .expect("me response is a JSON object")
+                .insert("build_channel".into(), json!(channel));
+        }
+        ok(body)
     })
     .await
 }
@@ -233,16 +278,10 @@ pub async fn me_timezone_put(
         ),
     };
     let mode_label = if canonical.is_some() { "user" } else { "hub" };
-    let (tz, owned, raw_store) = st
-        .write(move |r| {
-            let (tz, owned) = r.set_user_timezone(&c.ws, &c.me, canonical.as_deref())?;
-            Ok((tz, owned, r.raw_store()))
-        })
+    let tz = st
+        .write(move |r| Ok(r.set_user_timezone(&c.ws, &c.me, canonical.as_deref())?))
         .await?;
     metrics::counter!("steve_user_timezone_updates_total", "source" => mode_label).increment(1);
-    for ws_id in owned {
-        super::stats::spawn_rebuild(raw_store.clone(), ws_id);
-    }
     ok(serde_json::to_value(tz).map_err(|e| ApiError::internal(e.to_string()))?)
 }
 
@@ -283,6 +322,10 @@ struct Shell {
     version: String,
     #[serde(rename = "web_version")]
     web_version: String,
+    #[serde(rename = "build_commit")]
+    build_commit: Option<String>,
+    #[serde(rename = "build_channel", skip_serializing_if = "Option::is_none")]
+    build_channel: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     update: Option<UpdateNotice>,
     owner: bool,
@@ -308,10 +351,29 @@ pub async fn shell(
     Extension(c): Extension<Ctx>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let owner = c.user.get("role").and_then(Value::as_str) == Some("owner");
+    shell_with_build(
+        st,
+        c,
+        headers,
+        crate::build_commit(),
+        crate::build_channel(),
+    )
+    .await
+}
+
+async fn shell_with_build(
+    st: AppState,
+    c: Ctx,
+    headers: HeaderMap,
+    build_commit: Option<&str>,
+    build_channel: Option<&str>,
+) -> ApiResult {
+    let owner = super::is_hub_admin(&c);
     let update = update(&st, owner);
     let version = st.cfg.version.clone();
     let web_version = crate::web::web_version(&st.cfg);
+    let build_commit = crate::normalize_build_value(build_commit).map(str::to_owned);
+    let build_channel = crate::normalize_build_value(build_channel).map(str::to_owned);
     let modules = st.optional_modules;
     let harness_names = st
         .cfg
@@ -343,7 +405,18 @@ pub async fn shell(
         let mut settings: Obj = steve_types::settings::defaults()
             .map(|(k, v)| (k.into(), json!(v)))
             .collect();
-        settings.extend(r.settings_all(ws)?);
+        for (key, value) in r.settings_all(ws)? {
+            if !steve_types::settings::is_member_scoped(&key) {
+                settings.insert(key, value);
+            }
+        }
+        let away_hours = r
+            .member_away_hours(ws, &c.me)?
+            .unwrap_or_else(|| steve_types::settings::AWAY_HOURS_DEFAULT.into());
+        settings.insert(
+            steve_types::settings::AWAY_HOURS_KEY.into(),
+            json!(away_hours),
+        );
         let members = r.member_identities(ws)?;
         let me = members
             .iter()
@@ -356,6 +429,8 @@ pub async fn shell(
             &Shell {
                 version,
                 web_version,
+                build_commit,
+                build_channel,
                 update,
                 owner,
                 me,
@@ -370,7 +445,7 @@ pub async fn shell(
                 settings,
                 harness_names,
                 modules,
-                notify_seen: crate::notify::seen(r, ws)?,
+                notify_seen: crate::notify::seen(r, ws, &c.me)?,
                 dismissed_alerts: crate::notify::dismissed(r, ws)?,
             },
         )
@@ -403,7 +478,7 @@ pub async fn summary(
     Extension(c): Extension<Ctx>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let owner = c.user.get("role").and_then(Value::as_str) == Some("owner");
+    let owner = super::is_hub_admin(&c);
     let ws = c.ws;
     let snap = async {
         if let Some(projection) = st.projection.as_ref() {
@@ -638,6 +713,21 @@ pub async fn thread_say(
     {
         bad.push("reply_to".into());
     }
+    if req.refs.len() > steve_types::MAX_THREAD_REFS
+        || req.refs.iter().any(|r| match r {
+            steve_types::ThreadRef::Item { id, title, why, .. } => {
+                !check_len(id.as_str(), 1, MAX_THREAD_REF_ID_LEN)
+                    || title
+                        .as_deref()
+                        .is_some_and(|s| s.chars().count() > MAX_THREAD_REF_TEXT_LEN)
+                    || why
+                        .as_deref()
+                        .is_some_and(|s| s.chars().count() > MAX_THREAD_REF_TEXT_LEN)
+            }
+        })
+    {
+        bad.push("refs".into());
+    }
     if req
         .client_id
         .as_deref()
@@ -655,8 +745,17 @@ pub async fn thread_say(
         mentions,
         item,
         reply_to,
+        refs: item_refs,
         client_id,
     } = req;
+    for r in &item_refs {
+        let norm_id = r.item_id().trim().trim_start_matches('#').to_uppercase();
+        if let Err(err) = super::items::own_item(&st, &c.ws, &norm_id).await {
+            metrics::counter!("steve_thread_route_ref_rejected_total", "source" => "structured")
+                .increment(1);
+            return Err(err);
+        }
+    }
     // `@` mentions (contacts P3): checked like the module does before anything happens
     let mut checked = Vec::new();
     if let Some(ms) = mentions.filter(|v| !v.is_null()) {
@@ -671,12 +770,18 @@ pub async fn thread_say(
         checked = ms;
     }
     let refs = super::files::refs(&st, &c.ws, files).await?;
-    st.domain
+    let receipt = st
+        .domain
         .say_to(
-            &c.ws, &c.me, &text, refs, checked, item, reply_to, client_id,
+            &c.ws, &c.me, &text, refs, checked, item, reply_to, item_refs, client_id,
         )
         .await?;
-    ok(json!({ "ok": true }))
+    ok(json!({
+        "ok": true,
+        "message_id": receipt.message_id,
+        "duplicate": receipt.duplicate,
+        "in_flight": receipt.in_flight_duplicate,
+    }))
 }
 
 pub async fn thread_stop(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {
@@ -754,8 +859,16 @@ pub async fn notifications_read(
     let now = now_ms();
     let at = req.at.map(|a| a.min(now)).unwrap_or(now);
     let bus = st.bus.clone();
-    st.write(move |r| ok(json!({ "seen": crate::notify::mark_seen(r, &bus, &c.ws, at)? })))
-        .await
+    let seen = st
+        .write(move |r| Ok(crate::notify::mark_seen(r, &bus, &c.ws, &c.me, at)?))
+        .await?;
+    metrics::counter!(
+        "steve_member_settings_updates_total",
+        "setting" => "notify_seen",
+        "source" => "api",
+    )
+    .increment(1);
+    ok(json!({ "seen": seen }))
 }
 
 /// Notifications: the user closes one (its id, or its line in the conversation).
@@ -809,6 +922,25 @@ pub async fn thread_reroute(
         return Err(ApiError::Invalid(vec!["to".into()]));
     }
     thread_result(st.domain.reroute(&c.ws, &id, &to, &c.me).await?)
+}
+
+/// `POST /api/thread/:id/route-action {item_id, action}`.
+pub async fn thread_route_action(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path(id): Path<String>,
+    b: Bytes,
+) -> ApiResult {
+    let req: RouteActionBody = json_body(&b)?;
+    let item_id = req.item_id.trim();
+    if !check_len(item_id, 1, MAX_THREAD_REF_ID_LEN) {
+        return Err(ApiError::Invalid(vec!["item_id".into()]));
+    }
+    ok(json!(
+        st.domain
+            .thread_route_action(&c.ws, &id, item_id, req.action, &c.me)
+            .await?
+    ))
 }
 
 /// Maximum length of an explicit Bot identifier accepted by `POST /api/thread/:id/offer`.
@@ -901,7 +1033,31 @@ fn validate_offer_override(
     })
 }
 
-/// `POST /api/thread/:id/offer {take: bool, offer_id?, bot?, node?, node_tags?, project?, items?}`.
+fn collect_offer_ids(
+    offer_id: Option<String>,
+    items: &[OfferItemBody],
+) -> Result<Vec<String>, ApiError> {
+    if offer_id.is_some() && !items.is_empty() {
+        return Err(ApiError::Invalid(vec!["offer_id".into(), "items".into()]));
+    }
+    if let Some(oid) = offer_id {
+        return Ok(vec![oid]);
+    }
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    for entry in items {
+        let oid = entry.offer_id.trim().to_owned();
+        if !check_len(&oid, 1, MAX_OFFER_ID_LEN) {
+            return Err(ApiError::Invalid(vec!["items".into()]));
+        }
+        ids.push(oid);
+    }
+    Ok(ids)
+}
+
+/// `POST /api/thread/:id/offer {take: bool, park?: bool, why_parked?, offer_id?, bot?, node?, node_tags?, project?, items?}`.
 pub async fn thread_offer(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
@@ -924,25 +1080,24 @@ pub async fn thread_offer(
     if req.items.len() > steve_core::gateway::MAX_OFFERS_PER_REPLY {
         return Err(ApiError::Invalid(vec!["items".into()]));
     }
-    let action = if !req.take {
-        if offer_id.is_some() && !req.items.is_empty() {
-            return Err(ApiError::Invalid(vec!["offer_id".into(), "items".into()]));
+    if req.take && req.park {
+        return Err(ApiError::Invalid(vec!["take".into(), "park".into()]));
+    }
+    let action = if req.park {
+        if req
+            .why_parked
+            .as_deref()
+            .is_some_and(|w| crate::api::proposals::validate_reason_bound(w).is_err())
+        {
+            return Err(ApiError::Invalid(vec!["why_parked".into()]));
         }
-        let offer_ids = if let Some(oid) = offer_id {
-            vec![oid]
-        } else if !req.items.is_empty() {
-            let mut ids = Vec::with_capacity(req.items.len());
-            for entry in req.items {
-                let oid = entry.offer_id.trim().to_owned();
-                if !check_len(&oid, 1, MAX_OFFER_ID_LEN) {
-                    return Err(ApiError::Invalid(vec!["items".into()]));
-                }
-                ids.push(oid);
-            }
-            ids
-        } else {
-            Vec::new()
-        };
+        let offer_ids = collect_offer_ids(offer_id, &req.items)?;
+        steve_core::thread::OfferAction::Park {
+            offer_ids,
+            reason: req.why_parked,
+        }
+    } else if !req.take {
+        let offer_ids = collect_offer_ids(offer_id, &req.items)?;
         steve_core::thread::OfferAction::Dismiss { offer_ids }
     } else if !req.items.is_empty() {
         let mut items = Vec::with_capacity(req.items.len());
@@ -1049,6 +1204,26 @@ fn decision_revision(body: &Value) -> Result<Option<i64>, ApiError> {
         .transpose()
 }
 
+fn attach_decision_release_status(out: &mut Obj) {
+    out.remove("release_status");
+    if out.get("kind").and_then(Value::as_str) != Some("approve")
+        || out.get("subject_type").and_then(Value::as_str) != Some("release")
+    {
+        return;
+    }
+    let Some(dec_id) = out.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(status) = out.get("status").and_then(Value::as_str) else {
+        return;
+    };
+    if let Some(rel) = steve_store::views::decode_release_status(dec_id, status, out.get("result"))
+        && let Ok(val) = serde_json::to_value(rel)
+    {
+        out.insert("release_status".into(), val);
+    }
+}
+
 async fn settle_decision(
     st: &AppState,
     c: &Ctx,
@@ -1056,6 +1231,16 @@ async fn settle_decision(
     revision: Option<i64>,
     command: steve_core::DecisionCommand,
 ) -> Result<Obj, ApiError> {
+    let command = match crate::wire::project_access::ProjectAccessService::from_state(st)
+        .try_settle_decision(c, &id, revision, command)
+        .await?
+    {
+        crate::wire::project_access::SettleOutcome::Handled(mut out) => {
+            super::slim::strip_decision_obj_fences(&mut out);
+            return Ok(out);
+        }
+        crate::wire::project_access::SettleOutcome::Unhandled(cmd) => cmd,
+    };
     let caller = steve_modules::Caller {
         ws: c.ws.clone(),
         me: c.me.clone(),
@@ -1064,6 +1249,7 @@ async fn settle_decision(
         .domain
         .settle_decision(caller, id, revision, command)
         .await?;
+    attach_decision_release_status(&mut out);
     super::slim::strip_decision_obj_fences(&mut out);
     Ok(out)
 }
@@ -1251,53 +1437,122 @@ pub async fn settings_patch(
     Extension(c): Extension<Ctx>,
     b: Bytes,
 ) -> ApiResult {
+    settings_patch_with_schema(st, c, b, steve_types::settings::schema()).await
+}
+
+async fn settings_patch_with_schema(
+    st: AppState,
+    c: Ctx,
+    b: Bytes,
+    schema: &steve_types::settings::WorkspaceSettingsSchema,
+) -> ApiResult {
     let Value::Object(p) = body(&b)? else {
         return Err(ApiError::Invalid(vec![String::new()]));
     };
-    let mut values = Obj::new();
+    let owner_only_msg = if steve_core::models::touches_workspace_owner_setting_in(schema, &p) {
+        let msg = steve_i18n::t!("hub.settings.owner_only");
+        let (ws, me) = (c.ws.clone(), c.me.clone());
+        let owner = st
+            .read(move |r| {
+                r.raw_store()
+                    .read(|db| steve_core::models::is_workspace_owner(db, &ws, &me))
+                    .map_err(|e| ApiError::internal(e.to_string()))
+            })
+            .await?;
+        if !owner {
+            metrics::counter!(
+                "steve_security_refusals_total",
+                "boundary" => "workspace_settings",
+                "reason" => "workspace_owner_required"
+            )
+            .increment(1);
+            return Err(ApiError::Json(403, msg));
+        }
+        Some(msg)
+    } else {
+        None
+    };
+    let mut workspace_values = Obj::new();
+    let mut away_hours: Option<String> = None;
     for (key, val) in &p {
         let s = crate::js::string(val);
-        if steve_types::settings::allowed(key, &s) {
-            values.insert(key.clone(), json!(s));
-        } else {
+        if !schema.allowed(key, &s) {
             return Err(ApiError::bad_request(steve_i18n::t!(
                 "hub.settings.bad_key",
                 key = key
             )));
         }
-    }
-    if values.contains_key(steve_store::bot_dispatch::NO_EXECUTOR_SETTING)
-        && let Some(store) = super::bot_dispatch::store(&st).cloned()
-    {
-        let ws = c.ws.clone();
-        let me = c.me.clone();
-        let owner = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
-                Ok::<_, steve_store::StoreError>(
-                    steve_store::Members::new(r).role(&ws, &me)?.as_deref() == Some("owner"),
-                )
-            })
-        })
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-        if !owner {
-            return Err(ApiError::Json(
-                403,
-                steve_i18n::t!("hub.dispatch.owner_only"),
-            ));
+        if schema.is_member_scoped(key) {
+            match key.as_str() {
+                steve_types::settings::AWAY_HOURS_KEY => away_hours = Some(s),
+                _ => {
+                    return Err(ApiError::bad_request(steve_i18n::t!(
+                        "hub.settings.bad_key",
+                        key = key
+                    )));
+                }
+            }
+        } else {
+            workspace_values.insert(key.clone(), json!(s));
         }
     }
+    let updated_away = away_hours.is_some();
     st.write(move |r| {
-        r.settings_set(&c.ws, &values, &c.me)?;
+        if let Err(err) = r.patch_settings(
+            &c.ws,
+            &c.me,
+            away_hours.as_deref(),
+            &workspace_values,
+            owner_only_msg.as_deref(),
+        ) {
+            if err.status == 403 && owner_only_msg.is_some() {
+                metrics::counter!(
+                    "steve_security_refusals_total",
+                    "boundary" => "workspace_settings",
+                    "reason" => "workspace_owner_required"
+                )
+                .increment(1);
+            }
+            return Err(err.into());
+        }
         ok_true()
     })
-    .await
+    .await?;
+    if updated_away {
+        metrics::counter!(
+            "steve_member_settings_updates_total",
+            "setting" => "away_hours",
+            "source" => "api",
+        )
+        .increment(1);
+    }
+    ok_true()
 }
 
 /// 设置 · 模型: which models each of Steve's own decisions uses, and the agent defaults.
 pub async fn models_get(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> ApiResult {
     ok(st.domain.models_view(&c.ws).await?)
+}
+
+async fn require_models_workspace_owner(st: &AppState, c: &Ctx) -> Result<(), ApiError> {
+    let (ws, me) = (c.ws.clone(), c.me.clone());
+    let owner = st
+        .read(move |r| {
+            r.raw_store()
+                .read(|db| steve_core::models::is_workspace_owner(db, &ws, &me))
+                .map_err(|e| ApiError::internal(e.to_string()))
+        })
+        .await?;
+    if owner {
+        return Ok(());
+    }
+    metrics::counter!(
+        "steve_security_refusals_total",
+        "boundary" => "models_settings",
+        "reason" => "workspace_owner_required"
+    )
+    .increment(1);
+    Err(ApiError::Json(403, steve_i18n::t!("hub.models.owner_only")))
 }
 
 /// `{"purposes": {"route": {"models": [...], "effort": "high"} | null}, "agents": {"codex": "id" | null}}`;
@@ -1307,10 +1562,23 @@ pub async fn models_patch(
     Extension(c): Extension<Ctx>,
     b: Bytes,
 ) -> ApiResult {
+    require_models_workspace_owner(&st, &c).await?;
     let v = body(&b)?;
     let harnesses = st.domain.harnesses(false).await?;
     let values = steve_core::models::validate(&v, &harnesses).map_err(ApiError::bad_request)?;
-    st.domain.models_write(&c.ws, &values, &c.me).await?;
+    if !st
+        .domain
+        .models_write_if_owner(&c.ws, &values, &c.me)
+        .await?
+    {
+        metrics::counter!(
+            "steve_security_refusals_total",
+            "boundary" => "models_settings",
+            "reason" => "workspace_owner_required"
+        )
+        .increment(1);
+        return Err(ApiError::Json(403, steve_i18n::t!("hub.models.owner_only")));
+    }
     ok(st.domain.models_view(&c.ws).await?)
 }
 
@@ -1442,7 +1710,7 @@ pub async fn config_draft(
         );
     }
     ok(Value::Object(
-        st.domain.config_draft(&c.ws, &target, &text).await?,
+        st.domain.config_draft(&c.ws, &c.me, &target, &text).await?,
     ))
 }
 
@@ -1631,8 +1899,8 @@ fn instance_owner(c: &Ctx) -> Result<(), ApiError> {
     owner_or(c, || steve_i18n::t!("hub.workspaces.owner_only"))
 }
 
-fn owner_or(c: &Ctx, why: impl FnOnce() -> String) -> Result<(), ApiError> {
-    if c.user.get("role").and_then(Value::as_str) == Some("owner") {
+pub(super) fn owner_or(c: &Ctx, why: impl FnOnce() -> String) -> Result<(), ApiError> {
+    if super::is_hub_admin(c) {
         Ok(())
     } else {
         Err(ApiError::Json(403, why()))
@@ -1649,13 +1917,28 @@ pub async fn system_workspaces(
     ok(st.domain.disk_report().await?)
 }
 
+/// `GET /api/system/workspaces/unsubmitted`: closed git items whose branch still has unpushed
+/// commits (excluding branches landed on mainline or waived for the current head SHA) or whose
+/// worktree still has uncommitted changes.
+#[allow(clippy::result_large_err)]
+pub async fn system_workspaces_unsubmitted(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+) -> ApiResult {
+    instance_owner(&c)?;
+    ok(st.domain.closed_unsubmitted_report().await?)
+}
+
 /// `POST /api/system/workspaces/reclaim`: one reclaim pass now (what the ten-minute watcher does).
 pub async fn system_workspaces_reclaim(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
 ) -> ApiResult {
     instance_owner(&c)?;
-    ok(st.domain.reclaim_workspaces().await?)
+    ok(st
+        .domain
+        .reclaim_workspaces_as(steve_core::ReclaimTrigger::Manual, &c.me)
+        .await?)
 }
 
 #[derive(serde::Serialize)]
@@ -1791,6 +2074,8 @@ pub(crate) async fn system_health(
 const WEB_SAMPLES: usize = 500;
 const WEB_NAV_KEYS_MAX: usize = 64;
 const WEB_NAV_COUNT_MAX: u32 = 10_000;
+/// Maximum tracked web first-action duration (5 minutes), preventing runaway timer outliers.
+const WEB_FIRST_ACTION_MAX_MS: f64 = 300_000.0;
 
 #[derive(Debug, serde::Deserialize)]
 struct WebPerfReport {
@@ -1800,7 +2085,9 @@ struct WebPerfReport {
     patch_apply: Option<Vec<f64>>,
     snapshots: Option<Vec<f64>>,
     transcript_open: Option<Vec<f64>>,
+    first_action_ms: Option<Vec<f64>>,
     dom_nodes: Option<u64>,
+    attention_rows: Option<std::collections::BTreeMap<String, u32>>,
     nav_opens: Option<std::collections::BTreeMap<String, u32>>,
     errors: Option<std::collections::BTreeMap<String, u32>>,
     sse_reconnects: Option<std::collections::BTreeMap<String, u32>>,
@@ -1811,7 +2098,7 @@ struct WebPerfReport {
 pub(crate) fn record_web_perf(b: &Bytes) -> Result<Vec<(&'static str, u32)>, ApiError> {
     let report: WebPerfReport =
         serde_json::from_slice(b).map_err(|_| ApiError::Invalid(vec!["body".to_string()]))?;
-    let seconds = |k: &str, list: Option<Vec<f64>>| -> Result<Vec<f64>, ApiError> {
+    let seconds = |k: &str, list: Option<Vec<f64>>, max_ms: f64| -> Result<Vec<f64>, ApiError> {
         let bad = || ApiError::Invalid(vec![k.to_string()]);
         let Some(list) = list else {
             return Ok(vec![]);
@@ -1821,13 +2108,21 @@ pub(crate) fn record_web_perf(b: &Bytes) -> Result<Vec<(&'static str, u32)>, Api
         }
         list.into_iter()
             .map(|ms| {
-                (0.0..=60_000.0)
+                (0.0..=max_ms)
                     .contains(&ms)
                     .then_some(ms / 1000.0)
                     .ok_or_else(bad)
             })
             .collect()
     };
+    let attention_rows = report.attention_rows.unwrap_or_default();
+    if attention_rows.len() > WEB_NAV_KEYS_MAX
+        || attention_rows
+            .values()
+            .any(|&count| count > WEB_NAV_COUNT_MAX)
+    {
+        return Err(ApiError::Invalid(vec!["attention_rows".to_string()]));
+    }
     let nav_opens = report.nav_opens.unwrap_or_default();
     if nav_opens.len() > WEB_NAV_KEYS_MAX
         || nav_opens.values().any(|&count| count > WEB_NAV_COUNT_MAX)
@@ -1849,12 +2144,18 @@ pub(crate) fn record_web_perf(b: &Bytes) -> Result<Vec<(&'static str, u32)>, Api
     let page = report.page.as_deref().unwrap_or("other");
     Ok(crate::metrics::web_report(
         page,
-        &seconds("long_tasks", report.long_tasks)?,
-        &seconds("interactions", report.interactions)?,
-        &seconds("patch_apply", report.patch_apply)?,
-        &seconds("snapshots", report.snapshots)?,
-        &seconds("transcript_open", report.transcript_open)?,
+        &seconds("long_tasks", report.long_tasks, 60_000.0)?,
+        &seconds("interactions", report.interactions, 60_000.0)?,
+        &seconds("patch_apply", report.patch_apply, 60_000.0)?,
+        &seconds("snapshots", report.snapshots, 60_000.0)?,
+        &seconds("transcript_open", report.transcript_open, 60_000.0)?,
+        &seconds(
+            "first_action_ms",
+            report.first_action_ms,
+            WEB_FIRST_ACTION_MAX_MS,
+        )?,
         report.dom_nodes.filter(|n| *n <= 1_000_000),
+        &attention_rows,
         &nav_opens,
         &errors,
         &sse_reconnects,
@@ -1930,11 +2231,11 @@ pub struct Fresh {
 
 fn device_connected(st: &AppState) -> bool {
     st.node.as_ref().is_some_and(|node| {
-        node.connection_ready(
-            st.nodes
-                .as_ref()
-                .is_some_and(|s| s.registry.current("local").is_some()),
-        )
+        node.connection_ready(st.nodes.as_ref().is_some_and(|s| {
+            s.fleet
+                .link_snapshot(crate::wire::local_service::NODE_ID)
+                .linked()
+        }))
     })
 }
 
@@ -1978,7 +2279,7 @@ pub async fn devices(
 ) -> ApiResult {
     let local = st.node.is_some();
     let connected = device_connected(&st);
-    let owner = c.user.get("role").and_then(Value::as_str) == Some("owner");
+    let owner = super::is_hub_admin(&c);
     st.read(move |r| {
         conditional_json(
             &headers,
@@ -2049,7 +2350,7 @@ pub async fn device_patch(
     super::blocking(move || {
         store.write(|w| {
             // Check current ownership after taking the writer lock.
-            let owner = steve_store::UserRows(w).role(&c.me)?.as_deref() == Some("owner");
+            let owner = super::is_hub_admin_in_db(w, &c.me)?;
             if !owner {
                 return Err(ApiError::Json(403, "device_owner_required".into()));
             }
@@ -2115,6 +2416,7 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         )
         .route("/thread/{id}/promote", post(misc::thread_promote))
         .route("/thread/{id}/reroute", post(misc::thread_reroute))
+        .route("/thread/{id}/route-action", post(misc::thread_route_action))
         .route("/thread/{id}/offer", post(misc::thread_offer))
         .route("/thread/{id}/a2ui", post(misc::thread_a2ui))
         .route("/thread/runs/{id}/stop", post(misc::thread_run_stop))
@@ -2171,6 +2473,10 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         )
         .route("/system/workspaces", get(misc::system_workspaces))
         .route(
+            "/system/workspaces/unsubmitted",
+            get(misc::system_workspaces_unsubmitted),
+        )
+        .route(
             "/system/workspaces/reclaim",
             post(misc::system_workspaces_reclaim),
         )
@@ -2184,4 +2490,776 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route("/system/outbox/revive", post(misc::system_outbox_revive))
         .route("/system/health", get(misc::system_health))
         .route("/system/web-perf", post(misc::system_web_perf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::Bus;
+    use crate::config::Config;
+    use crate::wire::{core::CoreDomain, store::StoreBackend};
+    use std::sync::Arc;
+
+    fn test_app_state_inner(publish_to_bus: bool) -> (tempfile::TempDir, AppState, Ctx) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().to_string();
+        let cfg = Arc::new(
+            Config::from_vars(|k: &str| match k {
+                "HOME" | "STEVE_HOME" => Some(home.clone()),
+                "STEVE_VERSION" => Some("0.24.2".into()),
+                "STEVE_WEB_DIR" => Some(dir.path().join("web").to_string_lossy().into_owned()),
+                "STEVE_VAULT_KEYSTORE" => Some("file".into()),
+                "STEVE_FORBID_REAL_HOSTS" => Some("1".into()),
+                "STEVE_NO_RESUME" => Some("1".into()),
+                "STEVE_ADAPTER_CLAUDE" | "STEVE_ADAPTER_CODEX" => Some("unused".into()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        let bus = Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+        let store = if publish_to_bus {
+            steve_store::Store::open(
+                dir.path().join("steve.sqlite3"),
+                crate::wire::store::BusPublisher(bus.clone()),
+            )
+        } else {
+            steve_store::Store::open(
+                dir.path().join("steve.sqlite3"),
+                steve_store::FnPublisher(|_| {}),
+            )
+        }
+        .unwrap();
+        store.ensure_workspace().unwrap();
+        let uid = store
+            .users()
+            .create("owner", "Owner", None, "owner")
+            .unwrap();
+        let domain = CoreDomain::for_test(&cfg, store.clone(), &bus, None);
+        let st = AppState::new(cfg, StoreBackend(store), domain, bus);
+        let cx = Ctx {
+            user: serde_json::from_value(json!({"id": uid, "role": "owner"})).unwrap(),
+            me: uid,
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+        (dir, st, cx)
+    }
+
+    fn test_app_state() -> (tempfile::TempDir, AppState, Ctx) {
+        test_app_state_inner(false)
+    }
+
+    async fn resp_json(resp: axum::response::Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn me_and_shell_expose_build_commit_and_channel() {
+        let (_dir, st, cx) = test_app_state();
+        let sha_a = "afdc761960000000000000000000000000000000";
+        let sha_b = "b01dface70000000000000000000000000000000";
+        let expected_commit = serde_json::to_value(crate::build_commit()).unwrap();
+        let expected_channel = crate::build_channel();
+
+        let me_default =
+            resp_json(me(State(st.clone()), Extension(cx.clone())).await.unwrap()).await;
+        assert_eq!(me_default["version"], "0.24.2");
+        assert_eq!(me_default["build_commit"], expected_commit);
+        assert_eq!(
+            me_default
+                .as_object()
+                .unwrap()
+                .get("build_channel")
+                .and_then(Value::as_str),
+            expected_channel
+        );
+
+        let shell_default = resp_json(
+            shell(State(st.clone()), Extension(cx.clone()), HeaderMap::new())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(shell_default["version"], "0.24.2");
+        assert_eq!(shell_default["build_commit"], expected_commit);
+        assert_eq!(
+            shell_default
+                .as_object()
+                .unwrap()
+                .get("build_channel")
+                .and_then(Value::as_str),
+            expected_channel
+        );
+
+        let etag_of = |resp: &axum::response::Response| {
+            resp.headers()
+                .get(header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        // Dev / empty / whitespace-only inputs serialize `build_commit: null`, omit `build_channel`,
+        // and produce an identical `/api/shell` ETag.
+        let mut dev_etags = Vec::new();
+        for (commit_in, channel_in) in [
+            (None, None),
+            (Some(""), Some("")),
+            (Some("   "), Some(" \t ")),
+        ] {
+            let me_v = resp_json(
+                me_with_build(st.clone(), cx.clone(), commit_in, channel_in)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(me_v["build_commit"], Value::Null);
+            assert!(!me_v.as_object().unwrap().contains_key("build_channel"));
+
+            let sh_resp = shell_with_build(
+                st.clone(),
+                cx.clone(),
+                HeaderMap::new(),
+                commit_in,
+                channel_in,
+            )
+            .await
+            .unwrap();
+            dev_etags.push(etag_of(&sh_resp));
+            let sh_v = resp_json(sh_resp).await;
+            assert_eq!(sh_v["build_commit"], Value::Null);
+            assert!(!sh_v.as_object().unwrap().contains_key("build_channel"));
+        }
+        assert_eq!(dev_etags[0], dev_etags[1]);
+        assert_eq!(dev_etags[0], dev_etags[2]);
+
+        // Official release: `build_commit` present, `build_channel` omitted, distinct ETag from dev.
+        let me_rel = resp_json(
+            me_with_build(st.clone(), cx.clone(), Some(sha_a), None)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(me_rel["build_commit"], json!(sha_a));
+        assert!(!me_rel.as_object().unwrap().contains_key("build_channel"));
+
+        let sh_rel_resp =
+            shell_with_build(st.clone(), cx.clone(), HeaderMap::new(), Some(sha_a), None)
+                .await
+                .unwrap();
+        let etag_rel = etag_of(&sh_rel_resp);
+        let sh_rel = resp_json(sh_rel_resp).await;
+        assert_eq!(sh_rel["build_commit"], json!(sha_a));
+        assert!(!sh_rel.as_object().unwrap().contains_key("build_channel"));
+        assert_ne!(etag_rel, dev_etags[0]);
+
+        // Pre-online with and without surrounding whitespace produces identical JSON and ETag.
+        let mut pre_a_etags = Vec::new();
+        for ch_in in ["pre-online", "  pre-online  "] {
+            let me_pre = resp_json(
+                me_with_build(st.clone(), cx.clone(), Some(sha_a), Some(ch_in))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(me_pre["build_commit"], json!(sha_a));
+            assert_eq!(me_pre["build_channel"], json!("pre-online"));
+
+            let sh_pre_resp = shell_with_build(
+                st.clone(),
+                cx.clone(),
+                HeaderMap::new(),
+                Some(sha_a),
+                Some(ch_in),
+            )
+            .await
+            .unwrap();
+            pre_a_etags.push(etag_of(&sh_pre_resp));
+            let sh_pre = resp_json(sh_pre_resp).await;
+            assert_eq!(sh_pre["build_commit"], json!(sha_a));
+            assert_eq!(sh_pre["build_channel"], json!("pre-online"));
+        }
+        assert_eq!(pre_a_etags[0], pre_a_etags[1]);
+        let etag_a = &pre_a_etags[0];
+        assert_ne!(etag_a, &etag_rel);
+        assert_ne!(etag_a, &dev_etags[0]);
+
+        // Switching commit SHA under the same pre-online channel changes ETag.
+        let sh_b_resp = shell_with_build(
+            st.clone(),
+            cx.clone(),
+            HeaderMap::new(),
+            Some(sha_b),
+            Some("pre-online"),
+        )
+        .await
+        .unwrap();
+        let etag_b = etag_of(&sh_b_resp);
+        let sh_b = resp_json(sh_b_resp).await;
+        assert_eq!(sh_b["build_commit"], json!(sha_b));
+        assert_eq!(sh_b["build_channel"], json!("pre-online"));
+        assert_ne!(etag_b, *etag_a);
+
+        // Conditional GET returns 304 for matching pre-online ETag and 200 after commit changes.
+        let mut if_none_match = HeaderMap::new();
+        if_none_match.insert(
+            header::IF_NONE_MATCH,
+            axum::http::HeaderValue::from_str(etag_a).unwrap(),
+        );
+        let resp_304 = shell_with_build(
+            st.clone(),
+            cx.clone(),
+            if_none_match.clone(),
+            Some(sha_a),
+            Some("pre-online"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(etag_of(&resp_304), *etag_a);
+        let body_304 = axum::body::to_bytes(resp_304.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body_304.is_empty());
+
+        let resp_200 = shell_with_build(
+            st.clone(),
+            cx.clone(),
+            if_none_match,
+            Some(sha_b),
+            Some("pre-online"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_200.status(), StatusCode::OK);
+        assert_eq!(etag_of(&resp_200), etag_b);
+        let sh_200 = resp_json(resp_200).await;
+        assert_eq!(sh_200["build_commit"], json!(sha_b));
+        assert_eq!(sh_200["build_channel"], json!("pre-online"));
+    }
+
+    #[tokio::test]
+    async fn away_hours_and_notify_seen_are_per_member_with_no_workspace_fallback() {
+        let (_dir, st, owner_cx) = test_app_state();
+        let raw_store = st.backend.raw_store();
+        let member_id = raw_store
+            .users()
+            .create("member-sub", "Member", None, "member")
+            .unwrap();
+        let member_cx = Ctx {
+            user: serde_json::from_value(json!({"id": member_id, "role": "member"})).unwrap(),
+            me: member_id.clone(),
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+
+        st.backend
+            .notices_post(
+                steve_store::WS,
+                "system",
+                steve_store::notify::NoticeClass::info(None),
+                "Notice",
+            )
+            .unwrap();
+
+        // Both members start with default awayH ("4") and independent initial notifySeen cursors.
+        let sh_owner_0 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(owner_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let sh_member_0 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(member_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let owner_seen_0 = sh_owner_0["notifySeen"].as_i64().unwrap();
+        let member_seen_0 = sh_member_0["notifySeen"].as_i64().unwrap();
+        assert_eq!(sh_owner_0["settings"]["awayH"], "4");
+        assert_eq!(sh_member_0["settings"]["awayH"], "4");
+        assert!(owner_seen_0 >= 0);
+        assert!(member_seen_0 > 0);
+
+        // Owner sets awayH = "8"; member stays on "4".
+        let resp = settings_patch(
+            State(st.clone()),
+            Extension(owner_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"8"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let sh_owner_1 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(owner_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let sh_member_1 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(member_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(sh_owner_1["settings"]["awayH"], "8");
+        assert_eq!(sh_member_1["settings"]["awayH"], "4");
+
+        // Non-owner member sets their own awayH = "2"; succeeds and leaves owner at "8".
+        let resp = settings_patch(
+            State(st.clone()),
+            Extension(member_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"2"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let sh_owner_2 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(owner_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let sh_member_2 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(member_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(sh_owner_2["settings"]["awayH"], "8");
+        assert_eq!(sh_member_2["settings"]["awayH"], "2");
+
+        // Invalid value returns 400; mixed member + owner-only key from non-owner fails 403 atomically.
+        let bad_resp = settings_patch(
+            State(st.clone()),
+            Extension(member_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"99"}"#),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let forbidden_resp = settings_patch(
+            State(st.clone()),
+            Extension(member_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"0","noExecutor":"steve"}"#),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+        let sh_member_after_err = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(member_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(sh_member_after_err["settings"]["awayH"], "2");
+
+        // Notifications read cursor: owner advances past both initial cursors; member remains unchanged.
+        let base_seen = owner_seen_0.max(member_seen_0);
+        for _ in 0..50 {
+            if now_ms() >= base_seen + 10 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(
+            now_ms() >= base_seen + 5,
+            "clock did not advance past initial cursor"
+        );
+        let next_seen = base_seen + 5;
+        let read_owner = resp_json(
+            notifications_read(
+                State(st.clone()),
+                Extension(owner_cx.clone()),
+                Bytes::from(json!({"at": next_seen}).to_string()),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(read_owner, json!({"seen": next_seen}));
+
+        // Monotonic cursor: an older tab sending a lower timestamp never moves owner's cursor backward.
+        let stale_seen = next_seen - 2;
+        let stale_owner = resp_json(
+            notifications_read(
+                State(st.clone()),
+                Extension(owner_cx.clone()),
+                Bytes::from(json!({"at": stale_seen}).to_string()),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(stale_owner, json!({"seen": next_seen}));
+
+        let sh_owner_3 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(owner_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let sh_member_3 = resp_json(
+            shell(
+                State(st.clone()),
+                Extension(member_cx.clone()),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(sh_owner_3["notifySeen"], next_seen);
+        assert_eq!(sh_member_3["notifySeen"], member_seen_0);
+
+        // No workspace-level rows are written to `settings`; stray rows in `settings` are ignored.
+        assert!(
+            !raw_store
+                .settings()
+                .all(steve_store::WS)
+                .unwrap()
+                .contains_key("awayH")
+        );
+        assert!(
+            !raw_store
+                .settings()
+                .all(steve_store::WS)
+                .unwrap()
+                .contains_key("notifySeen")
+        );
+
+        let stray: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+            "awayH": "0",
+            "notifySeen": 9_999_999_999_999_i64,
+        }))
+        .unwrap();
+        raw_store
+            .settings()
+            .set(steve_store::WS, &stray, "test")
+            .unwrap();
+        let sh_member_stray = resp_json(
+            shell(State(st.clone()), Extension(member_cx), HeaderMap::new())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(sh_member_stray["settings"]["awayH"], "2");
+        assert_eq!(sh_member_stray["notifySeen"], member_seen_0);
+    }
+
+    #[tokio::test]
+    async fn settings_patch_mixed_write_rolls_back_member_setting_on_workspace_failure() {
+        let (_dir, st, owner_cx) = test_app_state_inner(true);
+        let raw_store = st.backend.raw_store();
+        let mut commits = st.bus.commits();
+
+        // Seed owner's initial awayH = "8".
+        let seed_resp = settings_patch(
+            State(st.clone()),
+            Extension(owner_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"8"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seed_resp.status(), StatusCode::OK);
+        while commits.try_recv().is_ok() {}
+
+        let audit_count = || {
+            st.backend
+                .audit_page(steve_store::WS, &owner_cx.me, None, 50)
+                .unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["action"] == "member.settings.updated")
+                .count()
+        };
+        let baseline_audits = audit_count();
+
+        // Force the workspace settings write (`quiet`) to fail during mixed PATCH /api/settings.
+        steve_store::testkit::install_settings_write_failure_trigger(&raw_store, "quiet").unwrap();
+        let err = settings_patch(
+            State(st.clone()),
+            Extension(owner_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"0","quiet":"off"}"#),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert!(
+            err.status().is_server_error(),
+            "unexpected status {}",
+            err.status()
+        );
+        assert_eq!(
+            st.backend
+                .member_away_hours(steve_store::WS, &owner_cx.me)
+                .unwrap()
+                .as_deref(),
+            Some("8"),
+            "away_hours must roll back when the workspace settings write fails"
+        );
+        assert_eq!(
+            audit_count(),
+            baseline_audits,
+            "member.settings.updated audit row must roll back with the transaction"
+        );
+        assert!(
+            !st.backend
+                .settings_all(steve_store::WS)
+                .unwrap()
+                .contains_key("quiet")
+        );
+        let mut rolled_back_settings_events = 0usize;
+        while let Ok(commit) = commits.try_recv() {
+            for env in &commit.events {
+                if matches!(
+                    &env.event,
+                    steve_types::BusEvent::Domain(steve_types::DomainEvent::Config(
+                        steve_types::ConfigEvent::Settings { .. }
+                    ))
+                ) {
+                    rolled_back_settings_events += 1;
+                }
+            }
+        }
+        assert_eq!(
+            rolled_back_settings_events, 0,
+            "failed mixed settings patch must emit zero ConfigEvent::Settings"
+        );
+
+        // Once the failure is cleared, a succeeding mixed patch writes both halves and emits once.
+        steve_store::testkit::clear_settings_write_failure_trigger(&raw_store).unwrap();
+        let ok_resp = settings_patch(
+            State(st.clone()),
+            Extension(owner_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"0","quiet":"off"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            st.backend
+                .member_away_hours(steve_store::WS, &owner_cx.me)
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+        let invalid = settings_patch(
+            State(st.clone()),
+            Extension(owner_cx.clone()),
+            Bytes::from_static("{\"quiet\":\"关闭\"}".as_bytes()),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        assert_eq!(
+            st.backend
+                .settings_all(steve_store::WS)
+                .unwrap()
+                .get("quiet"),
+            Some(&json!("off"))
+        );
+        assert_eq!(audit_count(), baseline_audits + 1);
+        let mut committed_settings_events = 0usize;
+        while let Ok(commit) = commits.try_recv() {
+            for env in &commit.events {
+                if matches!(
+                    &env.event,
+                    steve_types::BusEvent::Domain(steve_types::DomainEvent::Config(
+                        steve_types::ConfigEvent::Settings { .. }
+                    ))
+                ) {
+                    committed_settings_events += 1;
+                }
+            }
+        }
+        assert_eq!(
+            committed_settings_events, 1,
+            "mixed settings patch must emit ConfigEvent::Settings exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn member_settings_rejects_non_member_and_skips_stale_notice_event() {
+        let (_dir, st, owner_cx) = test_app_state_inner(true);
+        let initial_seen = st
+            .backend
+            .member_notify_seen_at(steve_store::WS, &owner_cx.me)
+            .unwrap();
+
+        let mut rx = st.bus.tap(|e| {
+            matches!(
+                e,
+                steve_types::BusEvent::Domain(steve_types::DomainEvent::Config(
+                    steve_types::ConfigEvent::Settings { .. }
+                ))
+            )
+        });
+        // Re-submitting an equal/lower cursor does not advance and must not broadcast Settings.
+        let seen = crate::notify::mark_seen(
+            &st.backend,
+            &st.bus,
+            steve_store::WS,
+            &owner_cx.me,
+            initial_seen,
+        )
+        .unwrap();
+        assert_eq!(seen, initial_seen);
+        tokio::task::yield_now().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "non-advancing mark_seen must not emit Settings"
+        );
+
+        // Advancing the cursor does publish Settings.
+        let higher = initial_seen + 100;
+        let seen =
+            crate::notify::mark_seen(&st.backend, &st.bus, steve_store::WS, &owner_cx.me, higher)
+                .unwrap();
+        assert_eq!(seen, higher);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Missing/removed workspace membership returns 403 instead of a foreign-key 500.
+        let ghost_cx = Ctx {
+            user: serde_json::from_value(json!({"id": "usr_ghost", "role": "member"})).unwrap(),
+            me: "usr_ghost".into(),
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+        let patch_err = settings_patch(
+            State(st.clone()),
+            Extension(ghost_cx.clone()),
+            Bytes::from_static(br#"{"awayH":"2"}"#),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(patch_err.status(), StatusCode::FORBIDDEN);
+
+        let notify_err = notifications_read(
+            State(st.clone()),
+            Extension(ghost_cx),
+            Bytes::from(json!({ "at": higher + 1 }).to_string()),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(notify_err.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn schema_editor_alone_gates_settings_patch_without_allowlists() {
+        let (_dir, st, owner_cx) = test_app_state();
+        let member_id = st
+            .backend
+            .raw_store()
+            .users()
+            .create("schema-member", "Member", None, "member")
+            .unwrap();
+        let member_cx = Ctx {
+            user: serde_json::from_value(json!({"id": member_id, "role": "member"})).unwrap(),
+            me: member_id,
+            ws: steve_store::WS.into(),
+            client: None,
+        };
+
+        let mut schema = steve_types::settings::schema().clone();
+        schema.items.push(steve_types::settings::SettingSpec {
+            key: "customGuard".into(),
+            label: "Custom guard".into(),
+            values: vec!["off".into(), "on".into()],
+            def: "off".into(),
+            live: true,
+            scope: steve_types::settings::SettingScope::Workspace,
+            editor: steve_types::settings::SettingEditor::WorkspaceOwner,
+            labels: None,
+        });
+
+        let denied = settings_patch_with_schema(
+            st.clone(),
+            member_cx,
+            Bytes::from_static(br#"{"customGuard":"on"}"#),
+            &schema,
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !st.backend
+                .settings_all(steve_store::WS)
+                .unwrap()
+                .contains_key("customGuard"),
+            "rejected customGuard must not persist"
+        );
+
+        let allowed = settings_patch_with_schema(
+            st.clone(),
+            owner_cx,
+            Bytes::from_static(br#"{"customGuard":"on"}"#),
+            &schema,
+        )
+        .await
+        .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(
+            st.backend
+                .settings_all(steve_store::WS)
+                .unwrap()
+                .get("customGuard"),
+            Some(&json!("on"))
+        );
+    }
 }

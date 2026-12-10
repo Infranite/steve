@@ -455,7 +455,7 @@ fn build_child_opening_prompt(call: &WfCall) -> String {
     parts.push(call.prompt.clone());
     if call.is_review {
         parts.push(
-            "Independent review requirement: deliver a structured JSON `result` via `steve_deliver` containing `\"approved\": true` or `\"approved\": false`.".into(),
+            "Independent review requirement: deliver a structured JSON `result` via `steve_deliver` containing `\"approved\": true` or `\"approved\": false`. Work in the shared review checkout and shared `CARGO_TARGET_DIR` (switch branches in-place for incremental builds rather than cloning another checkout or building in `scratch`).".into(),
         );
     }
     if let Some(schema) = &call.schema_json {
@@ -675,7 +675,8 @@ async fn verify_node_git_candidate(
 
     let cwd = c.git_cwd.as_deref().filter(|d| !d.is_empty());
     let project_path = c.project_path.as_deref().filter(|d| !d.is_empty());
-    let is_shared_repo = !c.project_worktree
+    let is_shared_repo = c.is_review
+        || !c.project_worktree
         || match (cwd, project_path) {
             (Some(d), Some(p)) => d == p,
             _ => false,
@@ -2916,6 +2917,13 @@ impl Tx<'_> {
             .map(|s| s.identity.identity_hash.as_str())
             .collect();
         let prev_len = prev_version_calls.len();
+        let review_mutex_key = self
+            .db()
+            .item(&run.parent_item_id)?
+            .and_then(|item| item.project_id)
+            .and_then(|pid| self.db().project(Some(&pid)).ok().flatten())
+            .filter(|p| p.kind == "git" && p.worktree)
+            .map(|p| format!("review:{}", p.id));
 
         let (children_to_cancel, hydrated_metrics) = store.write(|w| {
             let mut repo = WorkflowRuns(w);
@@ -2929,6 +2937,11 @@ impl Tx<'_> {
                         .as_ref()
                         .map(serde_json::to_string)
                         .transpose()?;
+                    let mutex_key = if options.is_review() {
+                        review_mutex_key.as_deref().or(options.mutex_key.as_deref())
+                    } else {
+                        options.mutex_key.as_deref()
+                    };
                     repo.ensure_call(&NewWfCall {
                         run_id: &run.id,
                         workspace_id: &run.workspace_id,
@@ -2940,7 +2953,7 @@ impl Tx<'_> {
                         schema_json: schema_json.as_deref(),
                         occurrence: i64::from(spec.identity.occurrence),
                         is_review: options.is_review(),
-                        mutex_key: options.mutex_key.as_deref(),
+                        mutex_key,
                     })?
                 } else {
                     let existing = repo
@@ -3237,13 +3250,25 @@ impl Tx<'_> {
             required_specialties: options.specialties.clone().unwrap_or_default(),
             excluded_bots,
             project: project_opt,
-            source: Some(("workflow".into(), "script".into())),
+            branch: None,
+            source: Some(("workflow".into(), steve_types::ItemSourceKind::Script)),
             parent: Some(parent_ref(&parent.id)),
             tag_ids,
+            deps: Vec::new(),
+            propose: false,
+            proposal_prompt: None,
+            proposal_draft: None,
+            accept_auto: false,
             opening: Some(opening),
+            files: Vec::new(),
             actor: Some("steve".into()),
             requester: parent_requester,
-            ..Default::default()
+            placement_reason: None,
+            placement_why: None,
+            title_fallback: false,
+            origin: crate::intake::CoreItemOrigin::Derived {
+                parent: run.parent_item_id.clone(),
+            },
         };
 
         let mut dispatch_rev = run.run_revision;
@@ -3518,6 +3543,18 @@ impl Tx<'_> {
             let source = DecisionSource::Revision {
                 revision: format!("{reason_code}:{}", run.run_revision),
             };
+            let card = steve_store::card_fallback::synthesize_card(
+                kind,
+                WF_RUN_SUBJECT,
+                &run.id,
+                Some(&run.parent_item_id),
+                parent_session.as_deref(),
+                "",
+                Some(&template),
+                &draft,
+                &option_strings,
+                false,
+            );
             let (dec, _) = DecisionRows(w).open_in(&NewDecision {
                 workspace_id: run.workspace_id.clone(),
                 kind: kind.into(),
@@ -3532,6 +3569,7 @@ impl Tx<'_> {
                 question_template: Some(template),
                 source: Some(source),
                 wait: None,
+                card: Some(card),
             })?;
             Ok((dec.id, run))
         })?;

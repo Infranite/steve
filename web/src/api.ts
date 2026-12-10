@@ -1,6 +1,12 @@
 import type { MessageView } from "@/gen"
 import type {
   AdapterCapabilities,
+  AdminNodeAction,
+  AdminNodeLifecycle,
+  AdminNodeOwnerKind,
+  AdminNodePauseReason,
+  AdminNodesResponse,
+  AdminNodeView,
   BackgroundTaskCapability,
   Code,
   CreateNodePolicyRequest,
@@ -10,14 +16,21 @@ import type {
   InstallNodeHarnessResponse,
   ItemGitFileDiffResponse,
   ItemGitResponse,
+  ItemRelation,
+  ItemRelationDirection,
+  ItemRelationInput,
+  ItemRelationKind,
+  ItemReleaseStatus,
   ItemWorkflowResponse,
   LocalNodeUpdating,
   MissingCommandDiagnostic,
+  NodeDispatchEligibilityView,
   NodeHarnessRefreshResponse,
   NodeHarnessReportView,
   NodeHarnessesResponse,
   NodeHarnessView,
   NodeLinkMode,
+  NodeMaintenanceLogResponse,
   NodeOffline,
   NodePolicyChange,
   NodePolicyKey,
@@ -27,16 +40,36 @@ import type {
   NodePolicyState,
   NodePolicyView,
   NodeProtocolOlder,
+  NodeUpgradeFailure,
+  NodeUpgradeFailureCode,
+  NodeUpgradeStep,
+  NodeUpgradeTransferPath,
+  NodeUpgradeTransientError,
   Params,
+  PreMergeCheckRule,
+  ProjectNodeAccessReason,
+  ProjectNodeAccessStatus,
   Reason,
   ReasoningEffort,
   ResumeCapability,
+  SessionSubtaskSummary,
+  SetNodeBotBinding,
+  SetNodeHarnessState,
   SubagentCapability,
+  ThreadRef,
+  ThreadRouteAction,
+  ThreadRouteActionResponse,
   UpgradeCapability,
   UsageAttribution,
   UserTimezone,
 } from "./gen"
 export type {
+  AdminNodeAction,
+  AdminNodeLifecycle,
+  AdminNodeOwnerKind,
+  AdminNodePauseReason,
+  AdminNodesResponse,
+  AdminNodeView,
   CreateNodePolicyRequest,
   NodePolicyChange,
   NodePolicyKey,
@@ -45,6 +78,11 @@ export type {
   NodePolicyRequestView,
   NodePolicyState,
   NodePolicyView,
+  NodeUpgradeFailure,
+  NodeUpgradeFailureCode,
+  NodeUpgradeStep,
+  NodeUpgradeTransferPath,
+  NodeUpgradeTransientError,
 }
 import type { BusEvent, Envelope, StreamControl, ById, DecisionView, PageOf, Snapshot, ItemView, SessionView, OptionalModules, BotAccessory, BotProposal, PlacementBlocked, MemberIdentity, ThreadLiveSnapshot } from "./gen"
 /* Hub API: raw shapes (as the Hub's store returns them) and calls. store.ts maps them onto the view model. */
@@ -55,9 +93,12 @@ import { resumableStream } from "./stream-cursor"
 import { clientInfo, hello, hubBase, hubUrl, signedIn } from "./hub"
 import type { ItemDispatch } from "./bot-dispatch"
 import type { Delivery, DeliveryShare } from "./delivery"
+import type { Reclaimed } from "./disk"
 export type OfferOverrideReq = { bot?: string; node?: string | null; node_tags?: string[]; project?: string | null }
 export type OfferActionReq = {
   take: boolean
+  park?: boolean
+  why_parked?: string
   offer_id?: string
   bot?: string
   node?: string | null
@@ -75,15 +116,22 @@ export type DependencyWait = {
   waiting: boolean; wait_state: string | null; reason: string | null; active_turn: boolean
   can_register: boolean; register_blocker: string | null
 }
-export type RItemDetail = { id: string; source?: [string, string]; cwd?: string | null; branch?: string | null; plan: PlanStep[]; goalsList: { version: number; text: string; created: number; has_untrusted?: boolean; editable_text?: string; untrusted_context?: string }[]; planRounds?: { round: number; steps: PlanStep[]; end: "done" | "replaced"; created: number }[]; timeline: { id: number; ts: number; actor: string; kind: string; text: string; session_id: string | null; files?: RFile[]; via?: string }[]; artifacts: { id: string; kind: string; title: string; location: string | null; created: number; delivery_id: string | null }[]; decisions: DecisionView[]; dependents: string[]
+export type ItemDiskUsage = { bytes: number; cache_bytes: number; caches: string[]; warn_bytes: number; exceeds_warn: boolean; measured_at: number }
+export type RItemDetail = { id: string; source?: [string, string]; cwd?: string | null; branch?: string | null; plan: PlanStep[]; goalsList: { version: number; text: string; created: number; has_untrusted?: boolean; editable_text?: string; untrusted_context?: string }[]; planRounds?: { round: number; steps: PlanStep[]; end: "done" | "replaced"; created: number }[]; timeline: { id: number; ts: number; actor: string; kind: string; text: string; session_id: string | null; files?: RFile[]; via?: string }[]; artifacts: { id: string; kind: string; title: string; location: string | null; created: number; delivery_id: string | null }[]; decisions: DecisionView[]; dependents: string[]; relations?: ItemRelation[]
   dependency_wait?: DependencyWait | null
   dispatch?: ItemDispatch
+  disk_usage?: ItemDiskUsage | null
   /** outputs delivered as records of the work (self-check screenshots, logs): `{artifact id: "record"}` */
   artifactRoles?: Record<string, string>
   /** the user's notes on the outputs, drafts and sent (ST-38) */
   annotations?: RAnnotation[]
   /** the item came from the main conversation (thread-routing §5): whether it reports back there */
-  thread?: { follow: boolean; origin_msg: string } | null }
+  thread?: { follow: boolean; origin_msg: string } | null
+  origin_view?: import("@/gen").ItemOriginView | null
+  digest_rollup?: import("@/gen").DigestRollup | null
+  digest_batch?: import("@/gen").DigestBatchSummary | null
+  /** session-layer subagents / background tasks grouped by session id */
+  sessionSubtasks?: Record<string, SessionSubtaskSummary[]> }
 /** a message waiting for the session's next turn */
 export type RQueued = { id: string; session_id?: string; text: string; via: string; created: number; files?: RFile[] }
 export type SendNowResult = { result: "interrupted" | "sent" | "waiting"; reason?: string }
@@ -91,9 +139,9 @@ export type RExecutionSurface = { harness: string; model?: string | null; reason
 export type RBot = { selection_validation?: "supported" | "unsupported" | "unknown" | "default"; id: string; owner?: string | null; name: string; role: string; specialties?: string[]; main: boolean; harness: string; model: string | null; reasoning_effort?: ReasoningEffort | null; fallback_surfaces?: RExecutionSurface[]; rules: string; persona: string; proactive: number; accept_mode: string; perm_mode: string; avatar: { color?: string; round?: number; accessory?: BotAccessory | null }; default_project: string | null; prompt: string | null; device: string | null; enabled: boolean; revision: number; updated: number; workspaces: string[] }
 /** GET /sessions/:id/resume: the harness's own session, how to resume it there, and whether its transcript is on the Hub's machine */
 export type RResume = { harness: string; id: string | null; cwd: string; cwd_exists: boolean; command: string | null; fork_command?: string | null; transcript_checked?: boolean; transcript: { path: string; updated: number | null; id: string | null; cwd: string | null; matches: boolean } | null }
-export type RProject = { id: string; workspace_id: string; name: string; description: string; device_id: string; path: string; kind: "git" | "dir"; worktree: boolean; default_bot: string | null; release: { kind: string; cmd: string } | null; archived: boolean; created: number; updated: number }
-export type NewProjectInput = { name: string; path: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string }
-export type ProjectDestination = { parent: string; directory: string; node: "hub" }
+export type RProject = { id: string; workspace_id: string; name: string; description: string; device_id: string; path: string; kind: "git" | "dir"; worktree: boolean; default_bot: string | null; remote_url?: string | null; default_branch?: string | null; release: { kind: string; cmd: string } | null; build_artifact_paths?: string[]; review_skill_id?: string | null; pre_merge_checks?: PreMergeCheckRule[]; archived: boolean; created: number; updated: number }
+export type NewProjectInput = { name: string; path?: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string; remote_url?: string; default_branch?: string; build_artifact_paths?: string[] }
+export type ProjectDestination = { parent: string; directory: string; node: string }
 export type ProjectSetup = Omit<NewProjectInput, "path"> & ProjectDestination & { preview: string } & (
   { mode: "empty" } | { mode: "clone"; remote: string; branch?: string }
 )
@@ -104,6 +152,10 @@ export type ConversationMessage = { id: string; author: "me" | "steve"; text: st
 /** a device's room for sessions as the Hub keeps to it: running now, at most `max` (its saved concurrent-turn limit, 1–256), the rest waiting */
 /** the most a device may be set to run at once */
 export const SESSIONS_MAX = 256
+/** Lower bound for per-Node Hub-enforced upgrade download rate limit (64 KB/s). */
+export const NODE_UPGRADE_RATE_LIMIT_MIN_BPS = 64 * 1024
+/** Upper bound for per-Node Hub-enforced upgrade download rate limit (1 GB/s). */
+export const NODE_UPGRADE_RATE_LIMIT_MAX_BPS = 1024 * 1024 * 1024
 export type RDevice = { id: string; name: string; roles: string[]; os: string; version: string; status: string; max_sessions: number; seen: number; created: number; revision?: number; node_id?: string | null; can_configure?: boolean; connected?: boolean | null; config_reason?: string; eligibility?: { state: "eligible" | "ineligible" | "unknown"; reason: string }; occupancy?: number | null; running?: number; waiting?: number }
 /** one directory of a Node's machine, for choosing a project's directory: `path` and `parent` show the home directory as `~`;
  *  `denied`: it exists but the Hub is not allowed to read it */
@@ -112,9 +164,27 @@ export type RBuild = { version: string; commit: string; target: string }
 export type RUpgradePolicy = "auto" | "notify" | "off"
 export type RUpgradeDefault = { policy: RUpgradePolicy; hub?: RBuild | null; drain_secs?: number | null; health_secs?: number | null }
 /** one Hub-managed upgrade of a Node, as the Hub records it */
-export type RNodeUpgradeRun = { operation_id: string; version: string; from_version?: string | null; phase: string; error?: string | null; requested_by: string; force: boolean; created: number; updated: number }
+export type RNodeUpgradeRun = {
+  operation_id: string
+  version: string
+  from_version?: string | null
+  phase: string
+  cancelled_from?: string | null
+  error?: string | null
+  failure?: NodeUpgradeFailure | null
+  requested_by: string
+  requested_by_name?: string | null
+  requested_by_self?: boolean
+  force: boolean
+  created: number
+  updated: number
+}
+/** live archive transfer progress during `staging`, kept in memory on the Hub */
+export type RNodeUpgradeTransfer = { done: number; total: number; rate: number | null; last_byte_at: number | null; path: NodeUpgradeTransferPath | null; restarts: number }
+/** automatic retry progress for failed staging transfers targeting the Hub's current build */
+export type RNodeUpgradeAutoRetry = { attempts: number; max_attempts: number; will_retry: boolean }
 /** what the Hub knows of a Node's build and whether it can upgrade it (`reason`: outdated | current | manual | unknown | hub_dev_build) */
-export type RNodeUpgrade = { build?: RBuild | null; policy: RUpgradePolicy; own_policy?: RUpgradePolicy | null; can: boolean; reason: string; link_mode?: NodeLinkMode; protocol_older?: NodeProtocolOlder | null; latest?: RNodeUpgradeRun | null }
+export type RNodeUpgrade = { build?: RBuild | null; checked_at?: number | null; stale?: boolean; policy: RUpgradePolicy; own_policy?: RUpgradePolicy | null; rate_limit_bps?: number | null; auto_retry?: RNodeUpgradeAutoRetry | null; can: boolean; reason: string; link_mode?: NodeLinkMode; protocol_older?: NodeProtocolOlder | null; latest?: RNodeUpgradeRun | null; transfer?: RNodeUpgradeTransfer | null }
 /** how a Node's latest link reached the Hub, as the Hub saw it arrive (kept while it is away; `linked` says whether it is up):
  * `route` where its machine is, `via` what it came through, `latency_ms` the latest round trip of a call while it is linked */
 export type RNodeLink = { route: "loopback" | "lan" | "tailnet" | "public" | "unknown"; tls: boolean; via: "direct" | "proxy" | "tailcat"; peer?: string; since: number; latency_ms: number | null; latency_at: number | null }
@@ -129,7 +199,8 @@ export type RNodeRemovalRun = { operation_id: string; phase: string; error?: str
 /** whether the Hub can ask a Node to remove itself from its machine (`reason`: ok | offline | manual | unknown | local |
  * unpaired), its latest removal, and the command to run on its machine instead */
 export type RNodeRemoval = { reason: string; latest?: RNodeRemovalRun | null; command: string; grace_secs?: number }
-export type RNode = { node_id: string; name: string; fingerprint: string; state: "pending" | "active" | "paused" | "revoked"; linked: boolean; local: boolean; link_mode?: NodeLinkMode; protocol?: number | null; protocol_older?: NodeProtocolOlder | null; node_version?: string | null; hub_version?: string | null; local_updating?: RLocalNodeUpdating | null; last_seen?: number | null; offline?: NodeOffline | null; link_error?: { at: number; error: string }; max_sessions?: number; running?: number; waiting?: number; owner_context?: boolean | null; upgrade?: RNodeUpgrade; removal?: RNodeRemoval; link?: RNodeLink | null; host?: RNodeHost | null }
+export type RNodeBoundBot = { id: string; name: string; harness: string; model?: string | null }
+export type RNode = { node_id: string; name: string; fingerprint: string; state: "pending" | "active" | "paused" | "revoked"; linked: boolean; local: boolean; link_mode?: NodeLinkMode; protocol?: number | null; protocol_older?: NodeProtocolOlder | null; node_version?: string | null; hub_version?: string | null; local_updating?: RLocalNodeUpdating | null; last_seen?: number | null; offline?: NodeOffline | null; link_error?: { at: number; error: string }; max_sessions?: number; running?: number; waiting?: number; owner_context?: boolean | null; upgrade?: RNodeUpgrade; removal?: RNodeRemoval; link?: RNodeLink | null; host?: RNodeHost | null; auto_archived?: boolean; sessions_30d?: number; queued_sessions?: number; exclusive_bot_count?: number; bound_bots?: RNodeBoundBot[] }
 /** A Node's latest sample and day of vitals. Network rates are bytes per second. */
 export type RVitals = import("./gen/NodeVitalsDay").NodeVitalsDay
 export type RPairing = { code: string; expires: number; pin: string | null; hub_id: string }
@@ -222,13 +293,13 @@ export type RNodeHarnessReport = NodeHarnessReportView
 export type RMissingCommandDiagnostic = MissingCommandDiagnostic
 export type RTranscriptPage = { events: REvent[]; next: number | null }
 export type REvent = { seq: number; ts: number; kind: string; data: any }
-export type Proposal = { id: string; title: string; target: { kind: string; id?: string }; href: string; changes: { label: string; from: string; to: string }[]; patch?: Record<string, unknown> }
+export type Proposal = { id: string; title: string; target: { kind: string; id?: string }; href: string; changes: { label: string; from: string; to: string }[]; created_by?: string; patch?: Record<string, unknown> }
 export type LocalSession = { key: string; harness: string; title: string; cwd: string; when: number; size: number; imported: boolean }
 /** a newer Steve release the Hub's last version check found (`owner`: this user may install it) */
 export type StateUpdate = { version: string; owner: boolean }
 export type Shell = {
   modules: OptionalModules
-  version: string; web_version: string; /** the user is the instance's owner */ owner?: boolean; update?: StateUpdate | null
+  version: string; web_version: string; build_commit?: string | null; build_channel?: string | null; /** the user is the instance's owner */ owner?: boolean; update?: StateUpdate | null
   me?: MemberIdentity | null; members?: MemberIdentity[]; timezone?: UserTimezone
   workspace: RWorkspace; workspaces: RWorkspace[]; bots: RBot[]; allBots: { id: string; name: string; owner?: string | null; workspaces: string[] }[]
   projects: RProject[]; tags: RTag[]; settings: Record<string, string>
@@ -294,7 +365,7 @@ async function refused(e: unknown): Promise<never> {
   }
   throw e
 }
-async function apiFetch(method: string, path: string, body?: unknown, signal?: AbortSignal, scope?: ModuleScope): Promise<Response> {
+async function apiFetch(method: string, path: string, body?: unknown, signal?: AbortSignal, scope?: ModuleScope, keepalive?: boolean): Promise<Response> {
   /* a read that stalls (proxy, dropped connection) must fail, not leave a view loading forever; a delete (no body) is
    * keepalive so one sent as the page goes away, like a forget whose Undo ran out, still reaches the Hub */
   const headers = { ...wsHeaders(body !== undefined ? { "content-type": "application/json" } : {}), ...(scope ? { "x-steve-ws": scope.workspace } : {}) }
@@ -305,12 +376,21 @@ async function apiFetch(method: string, path: string, body?: unknown, signal?: A
     credentials: "include",
     cache: "no-store",
     signal: signal ?? (method === "GET" ? AbortSignal.timeout(30_000) : undefined),
-    keepalive: method === "DELETE" && body === undefined,
+    keepalive: keepalive ?? (method === "DELETE" && body === undefined),
   })
   return scope ? p : p.catch(refused)
 }
 /** what a command on a decision answers: the decision as it now stands */
-export type DecisionAnswer = { id: string; revision: number; status: string; kind: string; subject_type: string; result?: any }
+export type DecisionAnswer = {
+  id: string
+  revision: number
+  status: string
+  kind: string
+  subject_type: string
+  release_status?: ItemReleaseStatus
+  result?: any
+  undo?: { operation: string } | null
+}
 /* the newest revision a command committed (`x-steve-rev`), by its answer: the views catch up to it (data/sync.ts) */
 const writeRevs = new WeakMap<object, number>()
 export const revOf = (answer: unknown): number => (answer && typeof answer === "object" ? writeRevs.get(answer) ?? 0 : 0)
@@ -370,6 +450,27 @@ export class BotPlacementError extends Error {
   }
 }
 
+/** Structured per-Node repository/directory access refusal returned by binding endpoints. */
+export class ProjectAccessError extends Error {
+  readonly status: number
+  readonly accessStatus: ProjectNodeAccessStatus
+  readonly accessReason: ProjectNodeAccessReason
+  readonly accessDetail?: string | null
+  constructor(
+    status: number,
+    message: string,
+    accessStatus: ProjectNodeAccessStatus,
+    accessReason: ProjectNodeAccessReason,
+    accessDetail?: string | null,
+  ) {
+    super(message)
+    this.status = status
+    this.accessStatus = accessStatus
+    this.accessReason = accessReason
+    this.accessDetail = accessDetail
+  }
+}
+
 /** A Hub HTTP failure, including a missing resource or route. */
 export class HubError extends Error {
   status: number
@@ -388,8 +489,8 @@ export class HubError extends Error {
 /** A resource that outlives a workspace/Hub switch can bind requests to the scope it was loaded in. */
 export type ModuleScope = { workspace: string; hub: string }
 /** Single JSON HTTP transport for both core and module Hub API endpoints. */
-export async function modReq<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, scope?: ModuleScope): Promise<T> {
-  const r = await apiFetch(method, path, body, signal, scope)
+export async function modReq<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, scope?: ModuleScope, opts?: { keepalive?: boolean }): Promise<T> {
+  const r = await apiFetch(method, path, body, signal, scope, opts?.keepalive)
   const json = (r.headers.get("content-type") ?? "").includes("application/json")
   const j: any = json ? await r.json().catch(() => undefined) : undefined
   /* the session's own 401 carries `login`; a 401 from a module (e.g. 请重新登录后再登记) is an ordinary error */
@@ -399,6 +500,15 @@ export async function modReq<T>(method: string, path: string, body?: unknown, si
   }
   if (!r.ok) {
     if (j?.placement) throw new BotPlacementError(j.error, j.placement, j.proposal, j.offer_id)
+    if (typeof j?.access_reason === "string") {
+      throw new ProjectAccessError(
+        r.status,
+        j.error ?? t("shell:http.failed", { status: r.status }),
+        (j.access_status as ProjectNodeAccessStatus | undefined) ?? "denied",
+        j.access_reason as ProjectNodeAccessReason,
+        j.access_detail ?? null,
+      )
+    }
     throw new HubError(r.status, j?.error ?? t("shell:http.failed", { status: r.status }), j?.code, j?.reason, j?.params)
   }
   if (!json && method !== "GET" && (await r.text()) === "") return {} as T
@@ -431,9 +541,9 @@ export const api = {
   notifications: () => get<RNotice[]>("/notifications"),
   runtimes: (fresh = false) => get<RRuntime[]>(`/runtimes${qs({ fresh: fresh ? 1 : undefined })}`),
   tags: () => get<{ tags: RTag[]; uses: Record<string, number> }>("/tags?uses=1"),
-  me: () => get<{ user: { id: string; name: string; email: string | null; role: string }; version: string; web_version: string }>("/me"),
+  me: () => get<{ user: { id: string; name: string; email: string | null; role: string }; version: string; web_version: string; build_commit?: string | null; build_channel?: string | null }>("/me"),
   switchWs: (id: string) => post(`/workspaces/${id}/switch`), newWs: (p: { name: string; description?: string; item_prefix?: string }) => post<RWorkspace>("/workspaces", p), patchWs: (id: string, p: Partial<RWorkspace>) => patch(`/workspaces/${id}`, p),
-  say: (text: string, files: string[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], to: { item?: string; reply_to?: string; client_id?: string } = {}) => post("/thread", { text, files, ...(mentions.length ? { mentions } : {}), ...(to.item ? { item: to.item } : {}), ...(to.reply_to ? { reply_to: to.reply_to } : {}), ...(to.client_id ? { client_id: to.client_id } : {}) }),
+  say: (text: string, files: string[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], to: { item?: string; reply_to?: string; client_id?: string; refs?: ThreadRef[] } = {}) => post<{ ok?: boolean; message_id?: string; duplicate?: boolean; in_flight?: boolean }>("/thread", { text, files, ...(mentions.length ? { mentions } : {}), ...(to.item ? { item: to.item } : {}), ...(to.reply_to ? { reply_to: to.reply_to } : {}), ...(to.client_id ? { client_id: to.client_id } : {}), ...(to.refs?.length ? { refs: to.refs } : {}) }),
   stop: () => post("/thread/stop"),
   /* a message said while Steve was on a turn waits for it; until then it can be changed or withdrawn (409 once it went) */
   threadQueuedEdit: (msg: string, text: string) => patch<{ ok: boolean }>(`/thread/queued/${msg}`, { text }),
@@ -442,10 +552,12 @@ export const api = {
   /* the first meeting (the instance owner's): Steve's welcome opens it in the main conversation; skip ends it or says there is none */
   onboardStart: () => post<{ message: string }>("/onboard/start"), onboardSkip: () => post("/onboard/skip"),
   /* thread routing (§3.4–3.5, §7.2): offers, corrections, research runs */
-  offer: (msg: string, body: OfferActionReq) => post<{ message_id: string; item?: { id: string }; items?: { id: string }[] }>(`/thread/${msg}/offer`, body),
+  offer: (msg: string, body: OfferActionReq) => post<{ message_id: string; item?: { id: string }; items?: { id: string }[]; proposal_ids?: string[] }>(`/thread/${msg}/offer`, body),
   /* an A2UI button in a reply (ST-46): the Hub keeps one submission per surface and says it in the conversation */
   a2ui: (msg: string, a: A2uiSubmit) => post<{ already: boolean; message_id?: string; action: A2uiRecord }>(`/thread/${msg}/a2ui`, a),
   reroute: (msg: string, to: string) => post<{ message_id: string; item?: { id: string } }>(`/thread/${msg}/reroute`, { to }),
+  threadRouteAction: (msg: string, itemId: string, action: ThreadRouteAction) =>
+    post<ThreadRouteActionResponse>(`/thread/${msg}/route-action`, { item_id: itemId, action }),
   stopRun: (run: string) => post<{ ok: boolean }>(`/thread/runs/${run}/stop`), cancelRun: (run: string) => del<{ ok: boolean }>(`/thread/runs/${run}`),
   threadFollow: (item: string, follow: boolean) => patch(`/items/${item}/thread`, { follow }),
   readNotifications: (at?: number) => post<{ seen: number }>("/notifications/read", { at }),
@@ -482,12 +594,18 @@ export const api = {
   designGate: (id: string, on: boolean) => put<{ id: string }>(`/items/${encodeURIComponent(id)}/design-gate`, { on }),
   deleteItem: (id: string) => del(`/items/${id}`),
   supplement: (id: string, text: string, mode: "auto" | "steer" | "new", files: string[] = []) => post(`/items/${id}/supplement`, { text, mode, files }), deliver: (id: string) => post(`/items/${id}/deliver`),
+  reclaimItemArtifacts: (id: string) => post<Reclaimed>(`/items/${encodeURIComponent(id)}/reclaim-artifacts`, {}),
   reassign: (id: string, bot: string) => post(`/items/${id}/reassign`, { bot }),
   handoffItem: (id: string, p: { bot?: string; harness?: string; model?: string; effort?: ReasoningEffort; make_bot_default?: boolean }) =>
-    post<{ session: string; bot_default_updated?: { bot: string; previous: { harness: string; model: string | null; reasoning_effort: ReasoningEffort | null } } }>(`/items/${id}/handoff`, p),
+    post<{ session: string; bot_default_updated?: { bot: string; previous: { harness: string; model: string | null; reasoning_effort: ReasoningEffort | null } }; bot_default_skipped?: "instance_owner_required" }>(`/items/${id}/handoff`, p),
   dependencyWait: (id: string) => get<DependencyWait>(`/items/${id}/dependency-wait`),
   saveDependencyWait: (id: string, body: { expected_cycle: number; resume: DependencyWait["resume_override"]; reason: string }) => post<DependencyWait>(`/items/${id}/dependency-wait`, body),
   addDep: (id: string, dep: string) => post(`/items/${id}/deps`, { dep }), rmDep: (id: string, dep: string) => del(`/items/${id}/deps/${dep}`),
+  addItemRelation: (id: string, body: ItemRelationInput) => post(`/items/${encodeURIComponent(id)}/relations`, body),
+  retypeItemRelation: (id: string, target: string, body: { from_kind: ItemRelationKind; to_kind: ItemRelationKind; direction?: ItemRelationDirection; reason?: string }) =>
+    patch(`/items/${encodeURIComponent(id)}/relations/${encodeURIComponent(target)}`, body),
+  rmItemRelation: (id: string, target: string, kind: ItemRelationKind, direction: ItemRelationDirection = "outgoing") =>
+    del(`/items/${encodeURIComponent(id)}/relations/${encodeURIComponent(target)}?kind=${encodeURIComponent(kind)}&direction=${encodeURIComponent(direction)}`),
   snooze: (id: string, label: string | null, until: number | null) => post(`/items/${id}/snooze`, { label, until }),
   transcript: (id: string, before?: number, signal?: AbortSignal) =>
     get<RTranscriptPage>(`/sessions/${encodeURIComponent(id)}/events?align=turn${before == null ? "" : "&before=" + before}`, signal),
@@ -495,7 +613,7 @@ export const api = {
     get<RTranscriptPage>(`/sessions/${encodeURIComponent(id)}/events?after=${after}${through == null ? "" : "&through=" + through}`, signal),
   transcriptMarks: (id: string) => get<{ marks: number[] }>(`/sessions/${encodeURIComponent(id)}/events/marks`),
   searchSessions: (q: string) => get<string[]>(`/sessions/search?q=${encodeURIComponent(q)}`),
-  sessionSay: (id: string, text: string, mode: "steer" | "queue", files: string[] = []) => post(`/sessions/${id}/messages`, { text, mode, files }), cancel: (id: string) => post(`/sessions/${id}/cancel`), cancelSubtask: (id: string, subtaskId: string) => post<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}/subtasks/${encodeURIComponent(subtaskId)}/cancel`), endSession: (id: string) => post(`/sessions/${id}/end`), continueSession: (id: string) => post<{ session: string }>(`/sessions/${id}/continue`), handoffSession: (id: string, p: { bot?: string; harness?: string; model?: string; effort?: ReasoningEffort; make_bot_default?: boolean }) => post<{ session: string; bot_default_updated?: { bot: string; previous: { harness: string; model: string | null; reasoning_effort: ReasoningEffort | null } } }>(`/sessions/${id}/handoff`, p),
+  sessionSay: (id: string, text: string, mode: "steer" | "queue", files: string[] = []) => post(`/sessions/${id}/messages`, { text, mode, files }), cancel: (id: string) => post(`/sessions/${id}/cancel`), cancelSubtask: (id: string, subtaskId: string) => post<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}/subtasks/${encodeURIComponent(subtaskId)}/cancel`), endSession: (id: string) => post(`/sessions/${id}/end`), continueSession: (id: string) => post<{ session: string }>(`/sessions/${id}/continue`), handoffSession: (id: string, p: { bot?: string; harness?: string; model?: string; effort?: ReasoningEffort; make_bot_default?: boolean }) => post<{ session: string; bot_default_updated?: { bot: string; previous: { harness: string; model: string | null; reasoning_effort: ReasoningEffort | null } }; bot_default_skipped?: "instance_owner_required" }>(`/sessions/${id}/handoff`, p),
   renameSession: (id: string, title: string) => patch(`/sessions/${id}`, { title }), removeSession: (id: string) => del(`/sessions/${id}`), dropQueued: (id: string) => del("/queued/" + id),
   queued: (sid: string) => get<RQueued[]>(`/sessions/${sid}/queued`), resumeInfo: (sid: string) => get<RResume>(`/sessions/${sid}/resume`),
   queuedEdit: (sid: string, qid: string, text: string) => patch<RQueued>(`/sessions/${sid}/queued/${qid}`, { text }),
@@ -515,7 +633,7 @@ export const api = {
   projectDestination: (p: ProjectDestination, signal: AbortSignal) => post<{ path: string }>("/projects/setup/preview", p, signal),
   setupProject,
    patchProject: (id: string, p: Partial<RProject>) => patch<RProject>("/projects/" + id, p),
-  describeProject: (path: string) => post<{ name: string; description: string; git: boolean }>("/projects/describe", { path }),
+  describeProject: (path: string, node?: string) => post<{ name: string; description: string; git: boolean }>("/projects/describe", { path, ...(node ? { node } : {}) }),
   browse: (path: string, node = "hub") => get<RBrowse>(`/fs/browse?path=${encodeURIComponent(path)}&node=${encodeURIComponent(node)}`),
   newTag: (p: { name: string; cat: string; description: string }) => post<RTag>("/tags", p), patchTag: (id: string, p: Partial<RTag>) => patch("/tags/" + id, p), deleteTag: (id: string) => del("/tags/" + id), mergeTag: (id: string, into: string) => post(`/tags/${id}/merge`, { into }),
   settings: (p: Record<string, string>) => patch("/settings", p),
@@ -535,11 +653,27 @@ export const api = {
   addHarness: (p: AddHarnessInput) => post<{ saved: boolean; restart: boolean }>("/system/harnesses", p),
   removeHarness: (id: string) => del<{ removed: boolean; restart: boolean }>("/system/harnesses/" + encodeURIComponent(id)), patchDevice: (id: string, p: { revision: number; name?: string; status?: string; max_sessions?: number }) => modReq<{ device: RDevice }>("PATCH", "/devices/" + encodeURIComponent(id), p, AbortSignal.timeout(30_000)),
   /** `off`: this Hub does not listen for remote Nodes (STEVE_NODE_LISTEN=0, or a read-only copy) */
-  nodes: () => get<{ nodes: RNode[]; off?: boolean; hub_version?: string }>("/nodes"),
+  nodes: (includeArchived = false) => get<{ nodes: RNode[]; off?: boolean; hub_version?: string; archived_count?: number }>("/nodes" + (includeArchived === true ? "?include_archived=1" : "")),
+  adminNodes: () => get<AdminNodesResponse>("/admin/nodes"),
+  adminNodeAction: (id: string, action: AdminNodeAction) =>
+    post<{ ok: boolean }>(`/admin/nodes/${encodeURIComponent(id)}/${action}`, {}),
   nodeHarnesses: () => get<NodeHarnessesResponse>("/node-harnesses"),
   refreshNodeHarnesses: (id: string) => get<NodeHarnessRefreshResponse>(`/node-harnesses/${encodeURIComponent(id)}?fresh=1`),
   installNodeHarness: (node: string, harness: string) =>
     post<InstallNodeHarnessResponse>(`/node-harnesses/${encodeURIComponent(node)}/${encodeURIComponent(harness)}/install`, {}),
+  setNodeHarnessState: (node: string, harness: string, body: SetNodeHarnessState) =>
+    put<{ ok: boolean }>(`/node-harnesses/${encodeURIComponent(node)}/${encodeURIComponent(harness)}/state`, body),
+  nodeDispatch: (id: string) =>
+    get<NodeDispatchEligibilityView>(`/nodes/${encodeURIComponent(id)}/dispatch`),
+  setNodeBotBinding: (id: string, botId: string, body: SetNodeBotBinding) =>
+    put<NodeDispatchEligibilityView>(`/nodes/${encodeURIComponent(id)}/bots/${encodeURIComponent(botId)}`, body),
+  nodeMaintenanceLog: (nodeId?: string, limit = 50) => {
+    const q = new URLSearchParams()
+    if (nodeId) q.set("node_id", nodeId)
+    if (limit > 0) q.set("limit", String(limit))
+    const qs = q.toString()
+    return get<NodeMaintenanceLogResponse>("/nodes/maintenance-log" + (qs ? `?${qs}` : ""))
+  },
   createPairing: () => post<RPairing>("/nodes/pairings"),
   vitals: () => get<import("./gen/VitalsResponse").VitalsResponse>("/vitals"),
   nodeTags: () => get<{ tags: Record<string, string[]> }>("/node-tags"),
@@ -570,6 +704,11 @@ export const api = {
   nodeOwnerContext: (id: string, owner_context: "inherit" | "on" | "off") => post<{ ok: boolean }>(`/nodes/${encodeURIComponent(id)}/context`, { owner_context }),
   nodeUpgradePolicy: (id: string, policy: RUpgradePolicy | "") => post<{ ok: boolean }>(`/nodes/${encodeURIComponent(id)}/upgrade_policy`, { policy }),
   upgradeNode: (id: string, force = false) => post<{ operation: string }>(`/nodes/${encodeURIComponent(id)}/upgrade`, { force }),
+  /** cancels an active pre-switch Node upgrade, marks it `abandoned`, and preserves any partial download */
+  cancelNodeUpgrade: (id: string) => post<{ operation: string }>(`/nodes/${encodeURIComponent(id)}/upgrade/cancel`, {}),
+  /** sets or clears (`null`) the Hub-enforced download rate limit for a paired Node in bytes/sec */
+  setNodeUpgradeRateLimit: (id: string, bytes_per_sec: number | null) =>
+    put<{ bytes_per_sec: number | null }>(`/nodes/${encodeURIComponent(id)}/upgrade/rate-limit`, { bytes_per_sec }),
   /** the Node's upgrade under way stops waiting for its running sessions and switches now; never starts one */
   switchNodeUpgrade: (id: string) => post<{ operation: string }>(`/nodes/${encodeURIComponent(id)}/upgrade/switch`, {}),
   /** `drain_secs`: how long an upgrade waits for running turns; `health_secs`: how long the new release has to link before the Node goes back */

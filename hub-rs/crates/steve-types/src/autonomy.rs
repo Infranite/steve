@@ -38,10 +38,168 @@ impl ApprovalMode {
     }
 }
 
+/// Actor identifier recorded on item timelines and audit entries for routine Bot actions that
+/// ran under a workspace pre-authorization without opening a per-action approval card.
+pub const PREAUTHORIZED_APPROVAL_ACTOR: &str = "steve:preauthorized";
+
+/// Item timeline entry kind for visible, non-folded pre-authorized execution traces.
+pub const PREAUTHORIZED_TIMELINE_KIND: &str = "preauthorized";
+
+/// Named routine Bot action classes that the workspace owner may pre-authorize so execution
+/// proceeds without a per-action approval card while still leaving a visible item trace.
+/// Credential, sandbox, and permission changes are intentionally absent and always ask the owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum PreauthorizedActionClass {
+    /// Pushing a branch (and opening a PR) to a linked public repository.
+    PublicRepoPush,
+    /// Merging a ready pull request in a repository configured as a plugin library store.
+    PluginRepoMerge,
+    /// Installing or upgrading a plugin from an already-configured plugin store.
+    PluginInstall,
+}
+
+impl PreauthorizedActionClass {
+    pub const ALL: [Self; 3] = [
+        Self::PublicRepoPush,
+        Self::PluginRepoMerge,
+        Self::PluginInstall,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PublicRepoPush => "public_repo_push",
+            Self::PluginRepoMerge => "plugin_repo_merge",
+            Self::PluginInstall => "plugin_install",
+        }
+    }
+
+    pub const fn trace_code(self) -> &'static str {
+        match self {
+            Self::PublicRepoPush => "preauthorized.public_repo_push",
+            Self::PluginRepoMerge => "preauthorized.plugin_repo_merge",
+            Self::PluginInstall => "preauthorized.plugin_install",
+        }
+    }
+
+    pub fn from_trace_code(code: &str) -> Option<Self> {
+        match code {
+            "preauthorized.public_repo_push" => Some(Self::PublicRepoPush),
+            "preauthorized.plugin_repo_merge" => Some(Self::PluginRepoMerge),
+            "preauthorized.plugin_install" => Some(Self::PluginInstall),
+            _ => None,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "public_repo_push" => Some(Self::PublicRepoPush),
+            "plugin_repo_merge" => Some(Self::PluginRepoMerge),
+            "plugin_install" => Some(Self::PluginInstall),
+            _ => None,
+        }
+    }
+}
+
+/// Named, owner-editable workspace pre-authorization switches for routine Bot actions
+/// (all default to allowed; turning a switch off restores the per-action approval card).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct RoutinePreauthorizations {
+    pub public_repo_push: bool,
+    pub plugin_repo_merge: bool,
+    pub plugin_install: bool,
+}
+
+impl Default for RoutinePreauthorizations {
+    fn default() -> Self {
+        Self {
+            public_repo_push: true,
+            plugin_repo_merge: true,
+            plugin_install: true,
+        }
+    }
+}
+
+/// Typed Bot action kind evaluated deterministically against [`RoutinePreauthorizations`].
+/// Classification depends strictly on the action variant and verified target metadata, never on
+/// free-form prompt, title, or command text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BotActionKind {
+    /// Pushing a non-default item branch (and optionally opening a PR) in a linked repository.
+    PushBranch { public_repo: bool },
+    /// Merging a ready pull request in a linked repository.
+    MergePullRequest { plugin_repo: bool },
+    /// Installing or upgrading a plugin from a plugin store.
+    InstallPlugin { configured_store: bool },
+    /// Accessing, injecting, creating, or modifying credentials/secrets (always asks).
+    CredentialAccess,
+    /// Modifying or widening sandbox boundaries or execution isolation (always asks).
+    SandboxChange,
+    /// Modifying permissions, grants, or approval policies (always asks).
+    PermissionChange,
+    /// Any other tool, release, or free-form approval request (always asks).
+    Other,
+}
+
+/// Deterministic approval gate verdict for a typed [`BotActionKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreauthorizationVerdict {
+    /// Allowed to execute without an approval card under this named pre-authorization class
+    /// (must still leave a visible trace on the item).
+    Preauthorized(PreauthorizedActionClass),
+    /// Must open a per-action owner approval card.
+    RequireApproval,
+}
+
+impl RoutinePreauthorizations {
+    pub const fn allows(&self, class: PreauthorizedActionClass) -> bool {
+        match class {
+            PreauthorizedActionClass::PublicRepoPush => self.public_repo_push,
+            PreauthorizedActionClass::PluginRepoMerge => self.plugin_repo_merge,
+            PreauthorizedActionClass::PluginInstall => self.plugin_install,
+        }
+    }
+
+    /// Deterministically evaluates whether `action` may run without a per-action approval card.
+    /// Sensitive classes (`CredentialAccess`, `SandboxChange`, `PermissionChange`, `Other`) and
+    /// out-of-scope targets always return [`PreauthorizationVerdict::RequireApproval`].
+    pub const fn evaluate(&self, action: BotActionKind) -> PreauthorizationVerdict {
+        let class = match action {
+            BotActionKind::PushBranch { public_repo: true } => {
+                Some(PreauthorizedActionClass::PublicRepoPush)
+            }
+            BotActionKind::MergePullRequest { plugin_repo: true } => {
+                Some(PreauthorizedActionClass::PluginRepoMerge)
+            }
+            BotActionKind::InstallPlugin {
+                configured_store: true,
+            } => Some(PreauthorizedActionClass::PluginInstall),
+            BotActionKind::PushBranch { public_repo: false }
+            | BotActionKind::MergePullRequest { plugin_repo: false }
+            | BotActionKind::InstallPlugin {
+                configured_store: false,
+            }
+            | BotActionKind::CredentialAccess
+            | BotActionKind::SandboxChange
+            | BotActionKind::PermissionChange
+            | BotActionKind::Other => None,
+        };
+        match class {
+            Some(c) if self.allows(c) => PreauthorizationVerdict::Preauthorized(c),
+            _ => PreauthorizationVerdict::RequireApproval,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct ApprovalPolicy {
     pub mode: ApprovalMode,
+    #[serde(default)]
+    pub preauthorized: RoutinePreauthorizations,
     pub revision: i64,
     // No actor until the owner has changed the default.
     pub actor: Option<UserId>,
@@ -343,5 +501,84 @@ impl AutonomyEvent {
 
     pub fn entity_id(&self) -> Option<&str> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_preauthorizations_allow_three_routine_classes_and_block_sensitive_actions() {
+        let p = RoutinePreauthorizations::default();
+        assert_eq!(
+            p.evaluate(BotActionKind::PushBranch { public_repo: true }),
+            PreauthorizationVerdict::Preauthorized(PreauthorizedActionClass::PublicRepoPush)
+        );
+        assert_eq!(
+            p.evaluate(BotActionKind::MergePullRequest { plugin_repo: true }),
+            PreauthorizationVerdict::Preauthorized(PreauthorizedActionClass::PluginRepoMerge)
+        );
+        assert_eq!(
+            p.evaluate(BotActionKind::InstallPlugin {
+                configured_store: true
+            }),
+            PreauthorizationVerdict::Preauthorized(PreauthorizedActionClass::PluginInstall)
+        );
+
+        // Out-of-scope targets and sensitive actions always require an approval card.
+        for action in [
+            BotActionKind::PushBranch { public_repo: false },
+            BotActionKind::MergePullRequest { plugin_repo: false },
+            BotActionKind::InstallPlugin {
+                configured_store: false,
+            },
+            BotActionKind::CredentialAccess,
+            BotActionKind::SandboxChange,
+            BotActionKind::PermissionChange,
+            BotActionKind::Other,
+        ] {
+            assert_eq!(
+                p.evaluate(action),
+                PreauthorizationVerdict::RequireApproval,
+                "{action:?} must require approval"
+            );
+        }
+    }
+
+    #[test]
+    fn disabling_each_preauthorization_switch_restores_approval_requirement() {
+        let mut p = RoutinePreauthorizations {
+            public_repo_push: false,
+            ..RoutinePreauthorizations::default()
+        };
+        assert_eq!(
+            p.evaluate(BotActionKind::PushBranch { public_repo: true }),
+            PreauthorizationVerdict::RequireApproval
+        );
+        assert_eq!(
+            p.evaluate(BotActionKind::MergePullRequest { plugin_repo: true }),
+            PreauthorizationVerdict::Preauthorized(PreauthorizedActionClass::PluginRepoMerge)
+        );
+
+        p.plugin_repo_merge = false;
+        assert_eq!(
+            p.evaluate(BotActionKind::MergePullRequest { plugin_repo: true }),
+            PreauthorizationVerdict::RequireApproval
+        );
+        assert_eq!(
+            p.evaluate(BotActionKind::InstallPlugin {
+                configured_store: true
+            }),
+            PreauthorizationVerdict::Preauthorized(PreauthorizedActionClass::PluginInstall)
+        );
+
+        p.plugin_install = false;
+        assert_eq!(
+            p.evaluate(BotActionKind::InstallPlugin {
+                configured_store: true
+            }),
+            PreauthorizationVerdict::RequireApproval
+        );
     }
 }

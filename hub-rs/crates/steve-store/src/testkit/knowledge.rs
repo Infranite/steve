@@ -299,6 +299,28 @@ pub fn seed_scoped_mail_threads(s: &Store) -> Result<()> {
     })
 }
 
+pub fn seed_profile_exclusion_origins(s: &Store) -> Result<()> {
+    s.write_locked(|c| {
+        c.execute_batch(
+            "INSERT INTO spaces (id, workspace_id, system_id, connection_id, kind, external_id, name, created, updated)
+             VALUES ('sp_excl', 'default', 'test', 'mail_conn', 'group', 'ext_sp_excl', 'Excluded Space 1', 1, 1),
+                    ('sp_excl2', 'default', 'test', 'scoped_mail_conn', 'group', 'ext_sp_excl2', 'Excluded Space 2', 1, 1);
+             INSERT INTO chan_messages (id, workspace_id, space_id, direction, on_behalf, status, created)
+             VALUES ('cm_excl', 'default', 'sp_excl', 'out', 'proxy', 'draft', 1),
+                    ('cm_excl2', 'default', 'sp_excl2', 'out', 'proxy', 'draft', 1);
+             INSERT INTO mail_drafts (id, workspace_id, connection_id, thread_id, mode, to_addrs, subject, body, author, content_hash, status, created, updated)
+             VALUES ('md_excl', 'default', 'mail_conn', 'private_mail', 'reply', '[]', 'Draft 1', 'Body 1', 'me', 'h1', 'draft', 1, 1),
+                    ('md_excl2', 'default', 'scoped_mail_conn', 'team_mail', 'reply', '[]', 'Draft 2', 'Body 2', 'me', 'h2', 'draft', 1, 1);
+             INSERT INTO digest_packets (id, workspace_id, conv, seq, kind, trigger, first_id, last_id, first_at, last_at, count, tokens, priority, facts, state, created, updated)
+             VALUES ('dp_space_excl', 'default', 'space:sp_excl', 1, 'window', 'quiet', 'm1', 'm1', 1, 1, 1, 10, 1, '{}', 'done', 1, 1),
+                    ('dp_mail_excl', 'default', 'mail_thread:private_mail', 1, 'window', 'quiet', 'm2', 'm2', 1, 1, 1, 10, 1, '{}', 'done', 1, 1),
+                    ('dp_space_excl2', 'default', 'space:sp_excl2', 1, 'window', 'quiet', 'm3', 'm3', 1, 1, 1, 10, 1, '{}', 'done', 1, 1),
+                    ('dp_mail_excl2', 'default', 'mail_thread:team_mail', 1, 'window', 'quiet', 'm4', 'm4', 1, 1, 1, 10, 1, '{}', 'done', 1, 1);",
+        )?;
+        Ok(())
+    })
+}
+
 pub fn stored_search_hits(s: &Store, user: &str) -> Result<(i64, String)> {
     s.sqlite_read(|c| {
             Ok(c.query_row(
@@ -459,5 +481,49 @@ pub fn candidate_count(s: &Store, origin: &str) -> Result<i64> {
             [origin],
             |r| r.get(0),
         )?)
+    })
+}
+
+pub fn seed_repo_subject_fixtures(s: &Store) -> Result<()> {
+    s.write(|w| {
+        crate::Systems(w).upsert_declared("github", "GitHub", "github", 1)?;
+        crate::Systems(w).upsert_declared("chat", "Chat", "feishu", 1)
+    })?;
+    s.write_locked(|c| {
+        c.execute_batch(
+            "INSERT OR IGNORE INTO workspaces(id, name, created) VALUES ('ws_other', 'Other WS', 1);
+             INSERT INTO projects(id, workspace_id, name, path, kind, archived, created, updated) VALUES
+               ('prj_atlas', 'default', 'Atlas', '/tmp/atlas', 'git', 0, 1, 1),
+               ('prj_dup', 'default', 'Dup Project', '/tmp/dup', 'git', 0, 1, 1),
+               ('prj_foreign', 'ws_other', 'Foreign Project', '/tmp/foreign', 'git', 0, 1, 1);
+             INSERT INTO parties(id, workspace_id, type, name, status, created_by, created, updated) VALUES
+               ('pt_gh_default', 'default', 'org', 'Acme', 'active', 'usr_dev', 1, 1),
+               ('pt_gh_other', 'ws_other', 'org', 'OtherOrg', 'active', 'usr_other', 1, 1);
+             INSERT INTO accounts(id, workspace_id, system_id, family, party_id, kind, handle, handle_display, source, created, updated) VALUES
+               ('acc_gh_default', 'default', 'github', 'git', 'pt_gh_default', 'bot', 'gh_def', 'gh_def', 'connect', 1, 1),
+               ('acc_gh_other', 'ws_other', 'github', 'git', 'pt_gh_other', 'bot', 'gh_oth', 'gh_oth', 'connect', 1, 1);
+             INSERT INTO connections(id, workspace_id, account_id, adapter, auth, status, created_by, created, updated) VALUES
+               ('cn_gh_default', 'default', 'acc_gh_default', 'github', 'oauth', 'ok', 'usr_dev', 1, 1),
+               ('cn_gh_other', 'ws_other', 'acc_gh_other', 'github', 'oauth', 'ok', 'usr_other', 1, 1);
+             INSERT INTO gh_repos(id, workspace_id, connection_id, gh_id, owner, name, full_name, default_branch, private, project_id, created, updated) VALUES
+               ('ghr_linked', 'default', 'cn_gh_default', 1001, 'acme', 'widget', 'acme/widget', 'main', 1, 'prj_atlas', 1, 1),
+               ('ghr_unbound', 'default', 'cn_gh_default', 1002, 'acme', 'sandbox', 'acme/sandbox', 'main', 1, NULL, 1, 1),
+               ('ghr_dup_a', 'default', 'cn_gh_default', 1003, 'acme', 'dup', 'acme/dup', 'main', 1, 'prj_dup', 1, 1),
+               ('ghr_dup_b', 'default', 'cn_gh_default', 1004, 'Acme', 'Dup', 'Acme/Dup', 'main', 1, NULL, 1, 1),
+               ('ghr_cross_prj', 'default', 'cn_gh_default', 1005, 'acme', 'cross', 'acme/cross', 'main', 1, 'prj_foreign', 1, 1),
+               ('ghr_foreign', 'ws_other', 'cn_gh_other', 2001, 'otherorg', 'secret', 'otherorg/secret', 'main', 1, 'prj_foreign', 1, 1),
+               ('ghr_foreign_nomem', 'ws_other', 'cn_gh_other', 2002, 'otherorg', 'hidden', 'otherorg/hidden', 'main', 1, NULL, 1, 1);
+             INSERT INTO bots(id, workspace_id, name, harness, updated) VALUES
+               ('bot_helper', 'default', 'Helper Bot', 'claude', 1);
+             INSERT INTO bot_workspaces(bot_id, workspace_id, created) VALUES
+               ('bot_helper', 'default', 1);
+             INSERT INTO spaces(id, workspace_id, system_id, kind, external_id, name, created, updated) VALUES
+               ('sp_ops', 'default', 'chat', 'group', 'ext_ops', 'Ops Room', 1, 1);
+             INSERT INTO matters(id, workspace_id, title, created_by, created, updated) VALUES
+               ('mat_q4', 'default', 'Q4 Launch', 'steve', 1, 1);
+             INSERT INTO items(id, workspace_id, no, title, phase, created, updated) VALUES
+               ('ST-42', 'default', 42, 'Wire repo subjects', 'active', 1, 1);",
+        )?;
+        Ok(())
     })
 }

@@ -86,12 +86,12 @@ export function ConnectDialog({ adapter, onClose, done }: { adapter: RAdapter; o
   const goCred = async () => {
     const r = await act(() => accountsApi.connect(adapter.id, withDefaults(fields, vals)), t("accounts:connect.connected"))
     setVals({}) // the values are not kept once sent
-    if (r) { onClose(); done ? done(r.account_id) : go("#/accounts/" + r.account_id) }
+    if (r) { onClose(); done ? done(r.account_id) : go("#/settings/connections/accounts/" + r.account_id) }
   }
   if (device) return <DeviceDialog adapter={adapter} d={device} onClose={onClose} done={done} />
   if (noVault) return (
     <Modal title={t("accounts:connect.title", { name: adapter.name })} desc={t("accounts:connect.noVault")} onClose={onClose} w={440}
-      footer={<><Button variant="outline" onClick={onClose}>{t("common:action.cancel")}</Button><Button onClick={() => { onClose(); go("#/vault") }} data-go-enable-vault>{t("accounts:connect.enableVault")}</Button></>}><span hidden /></Modal>
+      footer={<><Button variant="outline" onClick={onClose}>{t("common:action.cancel")}</Button><Button onClick={() => { onClose(); go("#/settings/vault") }} data-go-enable-vault>{t("accounts:connect.enableVault")}</Button></>}><span hidden /></Modal>
   )
   return (
     <Modal title={t("accounts:connect.title", { name: adapter.name })} onClose={onClose}
@@ -127,7 +127,7 @@ function DeviceDialog({ adapter, d, onClose, done }: { adapter: RAdapter; d: RDe
       try {
         const s = await accountsApi.deviceStatus(d.id)
         if (stop) return
-        if (s.status === "ok") { toast(t("accounts:connect.connected")); onClose(); done ? done(s.account_id) : go("#/accounts/" + s.account_id); return }
+        if (s.status === "ok") { toast(t("accounts:connect.connected")); onClose(); done ? done(s.account_id) : go("#/settings/connections/accounts/" + s.account_id); return }
         if (s.status === "error") { setErr(s.error); return }
       } catch (e) { report(e); return }
       timer = setTimeout(tick, Math.max(2, d.interval) * 1000)

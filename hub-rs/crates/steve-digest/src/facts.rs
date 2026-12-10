@@ -5,11 +5,14 @@
 //! message, each party (contact), each reply chain or topic, each referenced item. The digest Bot only ever
 //! writes positions and ids it read here or in a tool's answer; the Hub checks them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use steve_store::{ItemReads, Read, StoreError};
+use steve_store::base::{ObjRef, links::Links};
+use steve_store::connections;
+use steve_store::digest::Segments;
+use steve_store::{Contacts, ItemReads, ProjectRows, Read, StoreError, Teams};
 
 use crate::conv::{self, ConvInfo, Msg};
 use crate::normalize::{self, Ref};
@@ -19,6 +22,256 @@ type Result<T> = std::result::Result<T, StoreError>;
 
 /// How much of a quoted message outside the window is shown.
 const QUOTE_CHARS: usize = 60;
+
+pub const SUBJECT_VIA_PARTICIPANT: &str = "participant";
+pub const SUBJECT_VIA_SPACE_TEAM: &str = "space_team";
+pub const SUBJECT_VIA_CONNECTION_ORG: &str = "connection_org";
+pub const SUBJECT_VIA_ITEM_PROJECT: &str = "item_project";
+pub const SUBJECT_VIA_MATTER_PROJECT: &str = "matter_project";
+pub const SUBJECT_VIA_MATTER_ITEM_PROJECT: &str = "matter_item_project";
+pub const SUBJECT_VIA_INFERRED: &str = "inferred";
+
+const RANK_PARTICIPANT: u8 = 0;
+const RANK_SPACE_TEAM: u8 = 1;
+const RANK_CONNECTION_ORG: u8 = 2;
+const RANK_ITEM_PROJECT: u8 = 3;
+const RANK_MATTER_PROJECT: u8 = 4;
+const RANK_MATTER_ITEM_PROJECT: u8 = 5;
+
+/// Maps a serialized candidate provenance string to its fixed low-cardinality rank and label.
+pub(crate) fn parse_subject_via(raw: &str) -> Option<(u8, &'static str)> {
+    match raw {
+        SUBJECT_VIA_PARTICIPANT => Some((RANK_PARTICIPANT, SUBJECT_VIA_PARTICIPANT)),
+        SUBJECT_VIA_SPACE_TEAM => Some((RANK_SPACE_TEAM, SUBJECT_VIA_SPACE_TEAM)),
+        SUBJECT_VIA_CONNECTION_ORG => Some((RANK_CONNECTION_ORG, SUBJECT_VIA_CONNECTION_ORG)),
+        SUBJECT_VIA_ITEM_PROJECT => Some((RANK_ITEM_PROJECT, SUBJECT_VIA_ITEM_PROJECT)),
+        SUBJECT_VIA_MATTER_PROJECT => Some((RANK_MATTER_PROJECT, SUBJECT_VIA_MATTER_PROJECT)),
+        SUBJECT_VIA_MATTER_ITEM_PROJECT => {
+            Some((RANK_MATTER_ITEM_PROJECT, SUBJECT_VIA_MATTER_ITEM_PROJECT))
+        }
+        _ => None,
+    }
+}
+
+/// One structured workspace entity that a digest memory may target via `memories[].about`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateSubject {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub party_kind: Option<String>,
+    pub via: String,
+}
+
+fn insert_candidate(
+    out: &mut BTreeMap<(String, String), (u8, CandidateSubject)>,
+    rank: u8,
+    candidate: CandidateSubject,
+) {
+    let key = (candidate.kind.clone(), candidate.id.clone());
+    match out.get(&key) {
+        Some((existing_rank, _)) if *existing_rank <= rank => {}
+        _ => {
+            out.insert(key, (rank, candidate));
+        }
+    }
+}
+
+const ORG_PARTY_KINDS: &[&str] = &["org", "team"];
+
+fn add_party_candidate(
+    c: &mut impl Read,
+    ws: &str,
+    raw_id: &str,
+    allowed_kinds: Option<&[&str]>,
+    rank: u8,
+    via: &'static str,
+    out: &mut BTreeMap<(String, String), (u8, CandidateSubject)>,
+) -> Result<()> {
+    let cid = Contacts::new(c).canonical_party_id(ws, raw_id)?;
+    let Some(party) = Contacts::new(c).party(&cid)? else {
+        return Ok(());
+    };
+    if party.workspace_id != ws || party.status != "active" {
+        return Ok(());
+    }
+    if let Some(allowed) = allowed_kinds
+        && !allowed.contains(&party.kind.as_str())
+    {
+        return Ok(());
+    }
+    let name = if party.name.trim().is_empty() {
+        cid.clone()
+    } else {
+        party.name.trim().to_string()
+    };
+    insert_candidate(
+        out,
+        rank,
+        CandidateSubject {
+            kind: "party".to_string(),
+            id: cid,
+            name,
+            party_kind: Some(party.kind),
+            via: via.to_string(),
+        },
+    );
+    Ok(())
+}
+
+fn add_project_candidate(
+    c: &mut impl Read,
+    ws: &str,
+    project_id: &str,
+    rank: u8,
+    via: &'static str,
+    out: &mut BTreeMap<(String, String), (u8, CandidateSubject)>,
+) -> Result<()> {
+    let Some(name) = ProjectRows(c).active_name(ws, project_id)? else {
+        return Ok(());
+    };
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    insert_candidate(
+        out,
+        rank,
+        CandidateSubject {
+            kind: "project".to_string(),
+            id: project_id.to_string(),
+            name: trimmed.to_string(),
+            party_kind: None,
+            via: via.to_string(),
+        },
+    );
+    Ok(())
+}
+
+/// Resolves active same-workspace project IDs reachable from `matter_id` via direct
+/// `links(matter, about, project)` and two-hop `links(matter, about, item)` -> `items.project_id`.
+pub(crate) fn collect_matter_projects(
+    c: &mut impl Read,
+    ws: &str,
+    matter_id: &str,
+) -> Result<Vec<(String, u8, &'static str)>> {
+    let Some((resolved_mid, _, _)) = crate::matter::resolve(c, ws, matter_id)? else {
+        return Ok(Vec::new());
+    };
+    let links = Links(c).from(ws, &ObjRef::new("matter", &resolved_mid), Some("about"))?;
+    let mut found: BTreeMap<String, (u8, &'static str)> = BTreeMap::new();
+    for link in &links {
+        if link.object_type == "project"
+            && ProjectRows(c)
+                .active_name(ws, &link.object_id)?
+                .is_some_and(|n| !n.trim().is_empty())
+        {
+            found.insert(
+                link.object_id.clone(),
+                (RANK_MATTER_PROJECT, SUBJECT_VIA_MATTER_PROJECT),
+            );
+        }
+    }
+    for link in &links {
+        if link.object_type == "item"
+            && let Some(Some(pid)) = ItemReads(c).project_id(ws, &link.object_id)?
+            && !found.contains_key(&pid)
+            && ProjectRows(c)
+                .active_name(ws, &pid)?
+                .is_some_and(|n| !n.trim().is_empty())
+        {
+            found.insert(
+                pid,
+                (RANK_MATTER_ITEM_PROJECT, SUBJECT_VIA_MATTER_ITEM_PROJECT),
+            );
+        }
+    }
+    Ok(found
+        .into_iter()
+        .map(|(pid, (rank, via))| (pid, rank, via))
+        .collect())
+}
+
+fn build_subject_candidates(
+    c: &mut impl Read,
+    ws: &str,
+    info: &ConvInfo,
+    all: &Positioned<'_>,
+    chains: &BTreeMap<String, Vec<i64>>,
+    parties: &[Party],
+    items: &[String],
+) -> Result<Vec<CandidateSubject>> {
+    let mut out = BTreeMap::new();
+    for p in parties {
+        add_party_candidate(
+            c,
+            ws,
+            &p.id,
+            None,
+            RANK_PARTICIPANT,
+            SUBJECT_VIA_PARTICIPANT,
+            &mut out,
+        )?;
+    }
+    if info.conv.kind == "space" {
+        for pid in Teams(c).parties_in_space(ws, &info.conv.id)? {
+            add_party_candidate(
+                c,
+                ws,
+                &pid,
+                Some(ORG_PARTY_KINDS),
+                RANK_SPACE_TEAM,
+                SUBJECT_VIA_SPACE_TEAM,
+                &mut out,
+            )?;
+        }
+        for oid in connections::v2::active_space_enterprise_org_parties(c, ws, &info.conv.id)? {
+            add_party_candidate(
+                c,
+                ws,
+                &oid,
+                Some(ORG_PARTY_KINDS),
+                RANK_CONNECTION_ORG,
+                SUBJECT_VIA_CONNECTION_ORG,
+                &mut out,
+            )?;
+        }
+    }
+    for item_id in items {
+        if let Some(Some(pid)) = ItemReads(c).project_id(ws, item_id)? {
+            add_project_candidate(
+                c,
+                ws,
+                &pid,
+                RANK_ITEM_PROJECT,
+                SUBJECT_VIA_ITEM_PROJECT,
+                &mut out,
+            )?;
+        }
+    }
+    let conv_key = info.conv.key();
+    let mut matter_ids = BTreeSet::new();
+    if !chains.is_empty() {
+        for mid in
+            Segments::new(c).matters_by_chains(ws, &conv_key, chains.keys().map(String::as_str))?
+        {
+            matter_ids.insert(mid);
+        }
+    }
+    for (_, m) in all {
+        for mid in Segments::new(c).matters_at(ws, &conv_key, m.at, &m.id)? {
+            matter_ids.insert(mid);
+        }
+    }
+    for mid in matter_ids {
+        for (pid, rank, via) in collect_matter_projects(c, ws, &mid)? {
+            add_project_candidate(c, ws, &pid, rank, via, &mut out)?;
+        }
+    }
+    Ok(out.into_values().map(|(_, subject)| subject).collect())
+}
 
 /// One position of a window: its rendered text and what chunking needs.
 #[derive(Debug, Clone, Serialize)]
@@ -58,6 +311,8 @@ pub struct Built {
     pub chains: BTreeMap<String, Vec<i64>>,
     /// Items the window names (checked to exist).
     pub items: Vec<String>,
+    /// Closed, deduplicated, deterministically sorted subject candidates for `memories[].about`.
+    pub subjects: Vec<CandidateSubject>,
     pub mentions_me: bool,
     pub my_messages: i64,
 }
@@ -448,6 +703,7 @@ pub fn build(
         .collect();
     let (first, last) = (msgs.first(), msgs.last());
     let parties: Vec<Party> = parties.into_values().collect();
+    let subjects = build_subject_candidates(c, ws, info, &all, &chains, &parties, &items)?;
     let facts = json!({
         "conv": {
             "key": info.conv.key(), "type": info.conv.kind, "id": info.conv.id, "name": info.name,
@@ -462,6 +718,7 @@ pub fn build(
         },
         "messages": facts_msgs,
         "parties": parties,
+        "subjects": subjects,
         "chains": chains.iter().map(|(k, v)| json!({"id": k, "positions": v})).collect::<Vec<_>>(),
         "me": { "party": me, "participated": !wrote.is_empty(), "wrote": wrote, "mentioned": mentioned },
         "refs": refs,
@@ -474,6 +731,7 @@ pub fn build(
         parties,
         chains,
         items,
+        subjects,
         mentions_me,
         my_messages,
     })

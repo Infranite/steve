@@ -24,12 +24,12 @@ export function RuntimeBadge({ runtime }: { runtime?: RRuntime }) {
 }
 
 /** Every entry comes from the registry, including unavailable entries, with the same setup path. */
-export function RuntimeSelect({ value, onChange, testId, eligible }: { value: string; onChange: (id: string) => void; testId: string; eligible?: string[] }) {
+export function RuntimeSelect({ value, onChange, testId, eligible, disabled }: { value: string; onChange: (id: string) => void; testId: string; eligible?: string[]; disabled?: boolean }) {
   const t = useT()
   const options = useRuntimes().map(r => ({ v: r.id, l: `${r.name} · ${t("shell:runtimeSetup.localState", { state: t(`shell:runtimeSetup.state.${runtimeState(r)}`) })}`, icon: <HarnessMark harness={r.id} />,
     description: runtimeReason(r) || (!r.ok ? t("manage:form.unavailable", { name: r.name }) : undefined) || (eligible && !eligible.includes(r.id) ? t("shell:runtimeSetup.notForPurpose") : undefined), disabled: !!eligible && !eligible.includes(r.id) }))
   if (value && !options.some(o => o.v === value)) options.push({ v: value, l: `${value} · ${t("shell:runtimeSetup.state.unknown")}`, icon: <HarnessMark harness={value} />, description: t("shell:runtimeSetup.unknown"), disabled: !!eligible && !eligible.includes(value) })
-  return <SetSelect wide label={t("shell:devices.runtimes")} testId={testId} value={value} onChange={onChange} options={options} />
+  return <SetSelect wide label={t("shell:devices.runtimes")} testId={testId} value={value} onChange={onChange} options={options} disabled={disabled} />
 }
 
 export function RuntimeAvailability({ harness }: { harness: string }) {

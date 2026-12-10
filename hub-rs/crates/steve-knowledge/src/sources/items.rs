@@ -52,7 +52,7 @@ pub fn facts(c: &mut impl Read, id: &str) -> ApiResult<Option<ItemFacts>> {
     };
     let project_id = ItemEvidence(c).project_id(id)?;
     let project_name = match project_id.as_deref() {
-        Some(pid) => References(c).name(&ObjRef::new("project", pid))?,
+        Some(pid) => References(c).name_in_workspace(&ws, &ObjRef::new("project", pid))?,
         None => None,
     };
     let goals = ItemEvidence(c).goals(id)?;

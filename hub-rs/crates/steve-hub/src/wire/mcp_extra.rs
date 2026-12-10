@@ -23,21 +23,28 @@ pub struct Extra {
     pub modules: Modules,
     pub ports: Ports,
     pub kb: steve_knowledge::Knowledge,
+    pub plugins: crate::plugins::Plugins,
     pub tools: super::modules::Tools,
     /// The Hub's connections to the library's MCP servers.
     pub library: std::sync::Arc<super::library_mcp::LibraryMcp>,
     /// Live Node and harness facts for Steve's read-only dispatch inspection tools.
     pub dispatch_facts: Option<super::research_mcp::DispatchFacts>,
+    /// Shared project/workspace coordinator (for binding proposal tools).
+    pub workspaces: std::sync::Arc<super::workspaces::Workspaces>,
+    /// Owner-only Node-channel operations (direct reads, sandboxed exec, maintenance).
+    pub node_ops: Option<std::sync::Arc<crate::nodes::ops::NodeOpsService>>,
 }
 
 /// Which module answers a tool name.
 #[derive(Clone, Copy)]
 pub(crate) enum Owner {
     Devices,
+    ProjectBindPropose,
     Diagnostics,
     Items,
     WorkflowRun,
     Upgrade,
+    Plugins,
     Contacts,
     Knowledge,
     Digest,
@@ -50,6 +57,7 @@ pub(crate) enum Owner {
     Flow,
     ReplySource,
     Im,
+    Proposals,
     A2a,
 }
 
@@ -60,7 +68,7 @@ pub const DEVICES: &str = "steve_devices";
 fn devices_tool() -> Value {
     json!({
         "name": DEVICES,
-        "description": "List the devices (Nodes) Steve can run work on, with their tags and whether they are online; the Hub's own machine is `local`. With action `require`, `tags` (an array of strings) is required and adds all supplied tags to any tags already required on this item (AND match across continuations and handoffs); pass `tags: []` explicitly to clear required tags.",
+        "description": "List the devices (Nodes) Steve can run work on over the Steve Node channel (remote machines always run through the Node channel, never SSH; tailcat SSH is only for initial remote Node installation), with their tags and whether they are online; the Hub's own machine is `local`. With action `require`, `tags` (an array of strings) is required and adds all supplied tags to any tags already required on this item (AND match across continuations and handoffs); pass `tags: []` explicitly to clear required tags.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -162,9 +170,81 @@ fn reply_source_tool() -> Value {
     })
 }
 
+/// `steve_project_bind_propose`: let Steve propose binding a project to a Node (`status=proposed`)
+/// for the workspace owner to confirm and verify before activation.
+pub const PROJECT_BIND_PROPOSE: &str = "steve_project_bind_propose";
+
+fn project_bind_propose_tool() -> Value {
+    json!({
+        "name": PROJECT_BIND_PROPOSE,
+        "description": "Propose binding a workspace project to an execution Node (creates a status=proposed binding and an owner confirmation card; never activates directly without owner confirmation and live repository access verification).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": { "type": "string", "minLength": 1, "description": "Target project ID in this workspace." },
+                "node_id": { "type": "string", "minLength": 1, "description": "Target Node ID (`local` or paired remote Node ID)." },
+                "mode": { "type": "string", "enum": ["directory", "remote_git"], "description": "How the Node accesses the project repository." },
+                "path": { "type": "string", "description": "Absolute directory path on the Node (required for mode=directory; omit for mode=remote_git)." },
+                "reason": { "type": "string", "description": "Short rationale shown to the owner on the confirmation card." }
+            },
+            "required": ["project_id", "node_id", "mode"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn parse_project_bind_propose_args(
+    args: &Value,
+) -> Result<
+    (
+        String,
+        String,
+        steve_types::ProposeProjectNodeBindingRequest,
+    ),
+    String,
+> {
+    let mut map = args
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "arguments must be an object".to_string())?;
+    let project_id = match map.remove("project_id") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        _ => return Err("project_id is required".to_string()),
+    };
+    let node_id = match map.remove("node_id") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        _ => return Err("node_id is required".to_string()),
+    };
+    let req =
+        serde_json::from_value::<steve_types::ProposeProjectNodeBindingRequest>(Value::Object(map))
+            .map_err(|e| format!("invalid project binding proposal arguments: {e}"))?;
+    Ok((project_id, node_id, req))
+}
+
+async fn project_bind_propose(x: &Extra, cx: &mcp::McpCx, args: &Value) -> Result<String, String> {
+    let (project_id, node_id, req) = parse_project_bind_propose_args(args)?;
+    let proposed_by = format!("bot:{}", cx.bot_id);
+    let svc = super::project_access::ProjectAccessService::from_workspaces(x.workspaces.clone());
+    let (binding, decision_id) = svc
+        .propose_binding(&cx.ws, &cx.user, &proposed_by, &project_id, &node_id, req)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::to_string(&json!({
+        "status": binding.status.as_str(),
+        "project_id": binding.project_id,
+        "node_id": binding.node_id,
+        "mode": binding.mode.as_str(),
+        "path": binding.path,
+        "decision_id": decision_id,
+    }))
+    .unwrap_or_default())
+}
+
 pub(crate) fn owner_of(name: &str) -> Option<Owner> {
     if name == DEVICES {
         Some(Owner::Devices)
+    } else if name == PROJECT_BIND_PROPOSE {
+        Some(Owner::ProjectBindPropose)
     } else if name == super::diagnostics::TOOL {
         Some(Owner::Diagnostics)
     } else if super::item_mcp::handles(name) {
@@ -173,6 +253,8 @@ pub(crate) fn owner_of(name: &str) -> Option<Owner> {
         Some(Owner::WorkflowRun)
     } else if name == "steve_upgrade" {
         Some(Owner::Upgrade)
+    } else if crate::plugins::mcp::handles(name) {
+        Some(Owner::Plugins)
     } else if name == steve_knowledge::candidates::REMEMBER || name == mcp::REMEMBER {
         Some(Owner::Remember)
     } else if mcp::handles(name) {
@@ -197,6 +279,11 @@ pub(crate) fn owner_of(name: &str) -> Option<Owner> {
         Some(Owner::ReplySource)
     } else if steve_channels::im_mcp::handles(name) {
         Some(Owner::Im)
+    } else if matches!(
+        name,
+        "steve_proposals_search" | "steve_proposal_add" | "steve_proposal_return"
+    ) {
+        Some(Owner::Proposals)
     } else if name.starts_with(steve_modules::caps::a2a::TOOL_PREFIX) {
         Some(Owner::A2a)
     } else {
@@ -221,7 +308,10 @@ fn extra_tools() -> Vec<Value> {
     v.extend(steve_flow::mcp::tools().iter().cloned());
     v.push(reply_source_tool());
     v.push(devices_tool());
+    v.push(project_bind_propose_tool());
     v.extend(steve_channels::im_mcp::tools());
+    v.extend(proposal_tools());
+    v.extend(crate::plugins::mcp::tools());
     v.push(json!({"name":"steve_upgrade","description":"Check Steve GitHub releases, inspect an upgrade, or request an instance upgrade. A request requires instance owner approval in Settings / Versions before execution. Never grants approval through an agent token.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["check","status","request"]},"version":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["action"]}}));
     v
 }
@@ -309,6 +399,7 @@ fn session_cx(store: &Store, s: &steve_store::Session) -> Result<mcp::McpCx, Str
         bot_id: s.bot_id.clone().unwrap_or_else(|| "agent".into()),
         item_id: s.item_id.clone(),
         session_id: Some(s.id.clone()),
+        ..Default::default()
     })
 }
 
@@ -571,6 +662,10 @@ async fn call_owned_inner(
         Owner::WorkflowRun => unreachable!("workflow_run preserves the session above"),
         Owner::A2a => unreachable!("remote agents are answered above"),
         Owner::Upgrade => call_upgrade(x, &cx, &args).await,
+        Owner::Plugins => {
+            let out = crate::plugins::mcp::call(&x.plugins, &x.store, &cx, name, &args).await;
+            approval(x, &cx, out)
+        }
         Owner::Contacts => mcp::call(&x.modules, &x.ports, &cx, name, &args).await,
         Owner::Digest => steve_digest::tools::call(&x.modules, &cx, name, &args).await,
         // the person's own todos: refused for a service session, applied at once and undoable
@@ -597,6 +692,7 @@ async fn call_owned_inner(
                 .await
                 .map_err(|e| e.to_string())?
         }
+        Owner::ProjectBindPropose => project_bind_propose(x, &cx, &args).await,
         Owner::ReplySource => reply_source(x, &cx, &args).await,
         Owner::Remember => {
             let m = x.modules.clone();
@@ -612,22 +708,301 @@ async fn call_owned_inner(
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
         }
+        Owner::Proposals => call_proposals(x, &cx, name, &args).await,
     };
     out
 }
 
+/// Instance-owner authority for MCP upgrade operations: the workspace must belong solely to an
+/// instance owner (transcripts are workspace-visible), and any user principal must carry `owner`.
+fn is_upgrade_owner(r: &mut impl steve_store::Read, cx: &mcp::McpCx) -> bool {
+    if !steve_store::Workspaces(r)
+        .sole_instance_owner(&cx.ws)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    match super::principal::Principal::parse(&cx.user) {
+        super::principal::Principal::Svc(ws) => ws == cx.ws,
+        super::principal::Principal::User(uid) => {
+            crate::api::is_hub_admin_in_db(r, &uid).unwrap_or(false)
+        }
+    }
+}
+
+const PROPOSALS_SEARCH_DEFAULT: usize = 8;
+const PROPOSALS_SEARCH_MAX: usize = 25;
+const PROPOSALS_SEARCH_QUERY_MAX_CHARS: usize = 200;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpProposalAddArgs {
+    title: String,
+    #[serde(default)]
+    source_kind: Option<steve_types::ProposalSourceKind>,
+    #[serde(default)]
+    source_quote: String,
+    #[serde(default)]
+    source_link: String,
+    #[serde(default)]
+    source_thread_key: Option<String>,
+    #[serde(default)]
+    source_external_ref: Option<String>,
+    #[serde(default)]
+    project_id: Option<steve_types::ProjectId>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    proposer_name: String,
+    #[serde(default)]
+    conclusion: String,
+    #[serde(default)]
+    known_context: String,
+    #[serde(default)]
+    recommendation: String,
+    #[serde(default)]
+    why_parked: String,
+    #[serde(default)]
+    wake_kind: Option<steve_types::ProposalWakeKind>,
+    #[serde(default)]
+    wake_at: Option<i64>,
+    #[serde(default)]
+    wake_condition_label: String,
+    #[serde(default)]
+    wake_target_ref: Option<String>,
+    #[serde(default)]
+    is_maintenance: bool,
+    #[serde(default)]
+    maintenance_reason: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpProposalReturnArgs {
+    proposal_id: String,
+    reason: String,
+    #[serde(default)]
+    parent_item_id: Option<String>,
+}
+
+fn proposal_tools() -> [Value; 3] {
+    [
+        json!({
+            "name": "steve_proposals_search",
+            "description": "Search the Proposal Pool for historical or parked proposals (classified strictly as records, never knowledge).",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords or phrase to search." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": PROPOSALS_SEARCH_MAX }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "steve_proposal_add",
+            "description": "Record a new proposal in the Proposal Pool, or merge a repeated mention into an existing proposal.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "source_kind": { "type": "string", "enum": ["chat_offer", "item_delivery", "channel_msg", "mail", "feedback", "review", "flow", "steve_found", "manual", "import"] },
+                    "source_quote": { "type": "string" },
+                    "source_link": { "type": "string" },
+                    "source_thread_key": { "type": "string" },
+                    "source_external_ref": { "type": "string" },
+                    "project_id": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "proposer_name": { "type": "string" },
+                    "conclusion": { "type": "string" },
+                    "known_context": { "type": "string" },
+                    "recommendation": { "type": "string" },
+                    "why_parked": { "type": "string" },
+                    "wake_kind": { "type": "string", "enum": ["none", "date", "calendar_day", "person_reply", "doc_change", "item_done", "mention_again"] },
+                    "wake_at": { "type": "integer" },
+                    "wake_condition_label": { "type": "string" },
+                    "wake_target_ref": { "type": "string" },
+                    "is_maintenance": { "type": "boolean" },
+                    "maintenance_reason": { "type": "string" }
+                },
+                "additionalProperties": false,
+                "required": ["title"]
+            }
+        }),
+        json!({
+            "name": "steve_proposal_return",
+            "description": "Return a source proposal from a parent synthesis item back to the Proposal Pool with an explicit reason.",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {
+                    "proposal_id": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "parent_item_id": { "type": "string" }
+                },
+                "additionalProperties": false,
+                "required": ["proposal_id", "reason"]
+            }
+        }),
+    ]
+}
+
+async fn call_proposals(
+    x: &Extra,
+    cx: &mcp::McpCx,
+    name: &str,
+    args: &Value,
+) -> Result<String, String> {
+    let store = x.store.clone();
+    let ws = cx.ws.clone();
+    let actor = cx.user.clone();
+    let item_id = cx.item_id.clone();
+    let now = x.modules.clock.now();
+    let tool_name = name.to_owned();
+    let args = args.clone();
+    tokio::task::spawn_blocking(move || match tool_name.as_str() {
+        "steve_proposals_search" => {
+            let query: String = args["query"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(PROPOSALS_SEARCH_QUERY_MAX_CHARS)
+                .collect();
+            let limit = args["limit"]
+                .as_u64()
+                .map(|n| (n as usize).clamp(1, PROPOSALS_SEARCH_MAX))
+                .unwrap_or(PROPOSALS_SEARCH_DEFAULT);
+            let rows = store
+                .read(|r| steve_store::proposals::search_records(r, &ws, &query, limit, now))
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string(&json!({
+                "kind": "records",
+                "proposals": rows,
+            }))
+            .map_err(|e| e.to_string())
+        }
+        "steve_proposal_add" => {
+            let parsed: McpProposalAddArgs =
+                serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+            let req = steve_types::CreateProposalRequest {
+                title: parsed.title,
+                source_kind: parsed
+                    .source_kind
+                    .unwrap_or(steve_types::ProposalSourceKind::SteveFound),
+                source_quote: parsed.source_quote,
+                source_link: parsed.source_link,
+                source_thread_key: parsed.source_thread_key,
+                source_external_ref: parsed.source_external_ref,
+                project_id: parsed.project_id,
+                project_assign_mode: None,
+                tags: parsed.tags,
+                suggested_tag: None,
+                proposer_party_id: None,
+                proposer_name: parsed.proposer_name,
+                beneficiary_party_id: None,
+                beneficiary_name: String::new(),
+                owner_party_id: None,
+                owner_name: String::new(),
+                conclusion: parsed.conclusion,
+                known_context: parsed.known_context,
+                options: Vec::new(),
+                recommendation: parsed.recommendation,
+                why_parked: parsed.why_parked,
+                capability_kind: None,
+                capability_hint: String::new(),
+                capability_connect_target: None,
+                wake_kind: parsed.wake_kind,
+                wake_at: parsed.wake_at,
+                wake_lead_ms: None,
+                wake_condition_label: parsed.wake_condition_label,
+                wake_target_ref: parsed.wake_target_ref,
+                link_reason: String::new(),
+                related_item_id: None,
+                related_proposal_id: None,
+                origin_offer_message_id: None,
+                origin_offer_id: None,
+                // Agent/MCP ingests are always subject to weekly auto-ingest caps and filter rules.
+                is_auto: true,
+                is_maintenance: parsed.is_maintenance,
+                maintenance_reason: parsed.maintenance_reason,
+            };
+            if let Err(fields) = crate::api::proposals::validate_create_proposal(&req) {
+                return Err(format!("invalid proposal fields: {}", fields.join(", ")));
+            }
+            let res = store
+                .write(|w| steve_store::proposals::ingest_proposal(w, &ws, &actor, &req, now))
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string(&res).map_err(|e| e.to_string())
+        }
+        "steve_proposal_return" => {
+            let parsed: McpProposalReturnArgs =
+                serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+            let proposal_id = parsed.proposal_id.trim();
+            if proposal_id.is_empty() {
+                return Err("proposal_id is required".to_owned());
+            }
+            let reason = parsed.reason.trim().to_owned();
+            if let Err(msg) = crate::api::proposals::validate_reason_bound(&reason) {
+                return Err(msg.to_owned());
+            }
+            let requested_parent = parsed
+                .parent_item_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let effective_parent = match (item_id.as_deref(), requested_parent.as_deref()) {
+                (Some(bound_item), Some(req_parent)) if bound_item != req_parent => {
+                    return Err(
+                        "parent_item_id must match the active item bound to this session"
+                            .to_owned(),
+                    );
+                }
+                (Some(bound_item), _) => bound_item.to_owned(),
+                (None, Some(req_parent)) => req_parent.to_owned(),
+                (None, None) => {
+                    return Err(
+                        "parent_item_id is required when session is not bound to an item"
+                            .to_owned(),
+                    );
+                }
+            };
+            let updated = store
+                .write(|w| {
+                    steve_store::proposals::return_from_parent(
+                        w,
+                        &ws,
+                        &actor,
+                        proposal_id,
+                        Some(effective_parent.as_str()),
+                        &reason,
+                        now,
+                    )
+                })
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string(&updated).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("unknown proposal tool: {tool_name}")),
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
+}
+
 /// Enforce the workspace's upgrade authority before consulting the assembled updater.
 async fn call_upgrade(x: &Extra, cx: &mcp::McpCx, args: &Value) -> Result<String, String> {
-    let ws = cx.ws.clone();
+    let check_cx = cx.clone();
     let store = x.store.clone();
-    let may_request = tokio::task::spawn_blocking(move || {
+    let is_owner = tokio::task::spawn_blocking(move || {
         store
-            .read(|r| steve_store::Workspaces(r).sole_instance_owner(&ws))
+            .read(|r| Ok::<_, steve_store::StoreError>(is_upgrade_owner(r, &check_cx)))
             .unwrap_or(false)
     })
     .await
     .unwrap_or(false);
-    if args["action"] == "request" && !may_request {
+    if args["action"] == "request" && !is_owner {
         Err(
             "共享工作空间或非实例管理员的工作空间目前只能检查/查看升级；请实例管理员从设置发起升级"
                 .into(),
@@ -635,7 +1010,11 @@ async fn call_upgrade(x: &Extra, cx: &mcp::McpCx, args: &Value) -> Result<String
     } else {
         match crate::upgrades::Updates::new(&x.cfg).map_err(|e| e.to_string()) {
             Ok(u) => u
-                .agent(cx.session_id.as_deref().unwrap_or_default(), &args)
+                .agent(
+                    cx.session_id.as_deref().unwrap_or_default(),
+                    &args,
+                    is_owner,
+                )
                 .await
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
@@ -748,9 +1127,18 @@ mod session_identity_tests {
                                 .id,
                         ],
                         title: "Digest fixture".into(),
+                        goal: String::new(),
                         bot_id: "steve".into(),
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
                         requested_by: user.map(str::to_string),
-                        ..Default::default()
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member { id: ME.into() },
+                        },
                     },
                 )
                 .unwrap()
@@ -858,8 +1246,18 @@ mod devices_tests {
                 &steve_store::NewItem {
                     tags: vec![feat_tag],
                     title: "Device tag test".into(),
+                    goal: String::new(),
                     bot_id: "steve".into(),
-                    ..Default::default()
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: ME.into() },
+                    },
                 },
             )
             .unwrap()
@@ -870,6 +1268,7 @@ mod devices_tests {
             bot_id: "steve".into(),
             item_id: Some(item.id.clone()),
             session_id: None,
+            ..Default::default()
         };
         let schema = devices_tool();
         assert_eq!(schema["inputSchema"]["properties"]["tags"]["type"], "array");
@@ -1045,5 +1444,377 @@ mod upgrade_tests {
             assert_eq!(saved.idempotency_key, "assembled-home");
             wired.domain.shutdown().await;
         });
+    }
+
+    #[tokio::test]
+    async fn mcp_upgrade_status_redacts_drain_and_error_outside_sole_owner_workspace() {
+        use crate::upgrades::{Operation, OperationSource, Updates, runner};
+
+        steve_modules::net::forbid_in_this_process();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("hub");
+        let vars: std::collections::HashMap<&str, String> = [
+            ("HOME", dir.path().display().to_string()),
+            ("STEVE_HOME", home.display().to_string()),
+            ("STEVE_PORT", "0".into()),
+            ("STEVE_VERSION", "0.24.0".into()),
+            ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+            ("STEVE_NO_RESUME", "1".into()),
+            ("STEVE_VAULT_KEYSTORE", "file".into()),
+            ("STEVE_BACKUP", "off".into()),
+            (
+                "STEVE_REPO",
+                dir.path().join("no-repo").display().to_string(),
+            ),
+            (
+                "STEVE_WEB_DIR",
+                dir.path().join("no-web").display().to_string(),
+            ),
+            ("CODEX_HOME", dir.path().join("codex").display().to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let get = move |k: &str| {
+            vars.get(k).cloned().or_else(|| {
+                k.starts_with("STEVE_ADAPTER_")
+                    .then(|| "/usr/bin/false".into())
+            })
+        };
+        let cfg = Arc::new(crate::config::Config::from_vars(&get).unwrap());
+        for path in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let wired = super::super::wire_with(
+            &cfg,
+            &crate::bus::Bus::new(Arc::new(steve_runtime::cache::Caches::new(cfg.cache))),
+            Arc::new(get),
+        )
+        .unwrap();
+        let store = &wired.tool_service.extra.store;
+        store.ensure_workspace().unwrap();
+        let owner_id = store
+            .users()
+            .create("owner", "Owner", None, "owner")
+            .unwrap();
+        let member_id = store
+            .users()
+            .create("member", "Member", None, "member")
+            .unwrap();
+        let ws_owner = store
+            .workspaces()
+            .create(
+                &steve_store::NewWorkspace {
+                    name: "Owner only".into(),
+                    ..Default::default()
+                },
+                &owner_id,
+            )
+            .unwrap()
+            .id;
+        let ws_member = store
+            .workspaces()
+            .create(
+                &steve_store::NewWorkspace {
+                    name: "Member only".into(),
+                    ..Default::default()
+                },
+                &member_id,
+            )
+            .unwrap()
+            .id;
+
+        let cur_id = "11111111-1111-4111-8111-111111111111";
+        let hist_id = "22222222-2222-4222-8222-222222222222";
+        let snap: crate::backup::SnapshotId =
+            serde_json::from_value(json!("a".repeat(64))).unwrap();
+        let updates = Updates::new(&cfg).unwrap();
+        let home_str = home.display().to_string();
+        updates
+            .save(&Operation {
+                id: cur_id.into(),
+                idempotency_key: "web-upgrade:Infranite/steve:0.24.2".into(),
+                version: "0.24.2".into(),
+                phase: "failed".into(),
+                created_at: 2_000,
+                updated_at: 2_500,
+                requested_by: "owner".into(),
+                approved_by: Some("owner".into()),
+                approved_at: Some(2_100),
+                error: Some(
+                    "drain failed (120s); blocking: POST /api/test/hang/{id} (x2, oldest 2m), node:ST-23"
+                        .into(),
+                ),
+                error_code: None,
+                failed_phase: Some("drain".into()),
+                previous: Some(format!("{home_str}/releases/0.24.0")),
+                previous_version: Some("0.24.0".into()),
+                target: Some(format!("{home_str}/releases/0.24.2")),
+                source: OperationSource::InApp,
+                runner: Some(runner::Spec {
+                    kind: "release_bundle".into(),
+                    source: "https://github.com/Infranite/steve.git".into(),
+                    commit: Some("deadbeef".into()),
+                    log: Some(format!("{home_str}/logs/upgrade-current.log")),
+                    launched_at: Some(2_200),
+                }),
+                backup_snapshot: Some(snap.clone()),
+                progress: None,
+                drain: Some(json!({
+                    "maintenance": true,
+                    "ready": false,
+                    "blockers": [
+                        {
+                            "kind": "activity",
+                            "state": "http_mutation",
+                            "count": 2,
+                            "requests": [{"method": "POST", "route": "/api/test/hang/{id}", "started_at": 1000, "age_ms": 120_000}]
+                        },
+                        {
+                            "kind": "node_turn",
+                            "item_id": "ST-23",
+                            "state": "running"
+                        }
+                    ]
+                })),
+            })
+            .unwrap();
+        updates
+            .save(&Operation {
+                id: hist_id.into(),
+                idempotency_key: "web-upgrade:Infranite/steve:0.24.1".into(),
+                version: "0.24.1".into(),
+                phase: "failed".into(),
+                created_at: 1_000,
+                updated_at: 1_500,
+                requested_by: "owner".into(),
+                approved_by: Some("owner".into()),
+                approved_at: Some(1_100),
+                error: Some(
+                    "drain failed (120s); blocking: POST /api/old/route (1m), node:ST-11".into(),
+                ),
+                error_code: None,
+                failed_phase: Some("drain".into()),
+                previous: Some(format!("{home_str}/releases/0.23.9")),
+                previous_version: Some("0.23.9".into()),
+                target: Some(format!("{home_str}/releases/0.24.1")),
+                source: OperationSource::InApp,
+                runner: Some(runner::Spec {
+                    kind: "release_bundle".into(),
+                    source: "https://github.com/Infranite/steve.git".into(),
+                    commit: Some("cafebabe".into()),
+                    log: Some(format!("{home_str}/logs/upgrade-hist.log")),
+                    launched_at: Some(1_200),
+                }),
+                backup_snapshot: Some(snap),
+                progress: None,
+                drain: Some(json!({
+                    "maintenance": true,
+                    "ready": false,
+                    "blockers": [{"kind": "node_turn", "item_id": "ST-11", "state": "running"}]
+                })),
+            })
+            .unwrap();
+
+        let owner_expected = serde_json::to_value(updates.status_for(true).unwrap()).unwrap();
+        let member_expected = serde_json::to_value(updates.status_for(false).unwrap()).unwrap();
+
+        // 1. Sole instance owner (both user principal and workspace service principal) keeps full details.
+        let owner_session = store
+            .sessions()
+            .create(&steve_store::NewSession {
+                workspace_id: ws_owner.clone(),
+                harness: "fixture".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let via_service = wired
+            .tool_service
+            .call(owner_session, "steve_upgrade", json!({"action": "status"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&via_service).unwrap(),
+            owner_expected
+        );
+
+        let owner_personal = call_upgrade(
+            &wired.tool_service.extra,
+            &mcp::McpCx {
+                ws: ws_owner.clone(),
+                user: owner_id.clone(),
+                bot_id: "steve".into(),
+                item_id: None,
+                session_id: Some("sess-owner".into()),
+                ..Default::default()
+            },
+            &json!({"action": "status"}),
+        )
+        .await
+        .unwrap();
+        let owner_val: Value = serde_json::from_str(&owner_personal).unwrap();
+        assert_eq!(owner_val, owner_expected);
+        assert_eq!(owner_val["capability"]["owner"], true);
+        assert!(owner_val["operation"]["drain"].is_object());
+        assert!(
+            owner_val["operation"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("POST /api/test/hang/{id}")
+        );
+        assert!(
+            owner_val["operation"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("node:ST-23")
+        );
+
+        // 2. Non-owner workspace (including via real ToolService dispatch) gets the redacted member view.
+        let member_session = store
+            .sessions()
+            .create(&steve_store::NewSession {
+                workspace_id: ws_member.clone(),
+                harness: "fixture".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let member_via_service = wired
+            .tool_service
+            .call(member_session, "steve_upgrade", json!({"action": "status"}))
+            .await
+            .unwrap();
+        let assert_redacted = |raw: &str, label: &str| {
+            let v: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                v, member_expected,
+                "{label} must match HTTP member redaction"
+            );
+            assert_eq!(v["capability"]["owner"], false, "{label}: owner flag");
+            assert_eq!(
+                v["capability"]["can_execute"], false,
+                "{label}: can_execute"
+            );
+            assert!(v["backup"].is_null(), "{label}: backup");
+            assert!(v["install"]["home"].is_null(), "{label}: install.home");
+            assert_eq!(v["operation"]["phase"], "failed", "{label}: phase");
+            assert_eq!(v["operation"]["version"], "0.24.2", "{label}: version");
+            assert!(
+                v["operation"]["drain"].is_null(),
+                "{label}: operation.drain"
+            );
+            assert!(
+                v["operation"]["error"].is_null(),
+                "{label}: operation.error"
+            );
+            assert!(v["history"][0]["drain"].is_null(), "{label}: history.drain");
+            assert!(v["history"][0]["error"].is_null(), "{label}: history.error");
+            for leaked in [
+                "/api/test/hang",
+                "/api/old/route",
+                "ST-23",
+                "ST-11",
+                "upgrade-current.log",
+                "upgrade-hist.log",
+            ] {
+                assert!(!raw.contains(leaked), "{label} leaked `{leaked}`: {raw}");
+            }
+        };
+        assert_redacted(&member_via_service, "member workspace session");
+
+        let member_personal = call_upgrade(
+            &wired.tool_service.extra,
+            &mcp::McpCx {
+                ws: ws_member,
+                user: member_id.clone(),
+                bot_id: "steve".into(),
+                item_id: None,
+                session_id: Some("sess-member".into()),
+                ..Default::default()
+            },
+            &json!({"action": "status"}),
+        )
+        .await
+        .unwrap();
+        assert_redacted(&member_personal, "member workspace personal");
+
+        // 3. Shared workspace (`default` holds both `owner` and `member`) redacts for everyone.
+        for (label, user) in [
+            ("shared workspace owner", owner_id),
+            (
+                "shared workspace service",
+                format!("svc:{}", steve_store::WS),
+            ),
+        ] {
+            let raw = call_upgrade(
+                &wired.tool_service.extra,
+                &mcp::McpCx {
+                    ws: steve_store::WS.into(),
+                    user,
+                    bot_id: "steve".into(),
+                    item_id: None,
+                    session_id: Some("sess-shared".into()),
+                    ..Default::default()
+                },
+                &json!({"action": "status"}),
+            )
+            .await
+            .unwrap();
+            assert_redacted(&raw, label);
+        }
+
+        // 4. Spoofed non-owner or foreign service principal inside `ws_owner` still gets redacted.
+        for (label, user) in [
+            ("spoofed member in owner ws", member_id),
+            ("spoofed foreign svc in owner ws", "svc:other".into()),
+        ] {
+            let raw = call_upgrade(
+                &wired.tool_service.extra,
+                &mcp::McpCx {
+                    ws: ws_owner.clone(),
+                    user,
+                    bot_id: "steve".into(),
+                    item_id: None,
+                    session_id: Some("sess-spoof".into()),
+                    ..Default::default()
+                },
+                &json!({"action": "status"}),
+            )
+            .await
+            .unwrap();
+            assert_redacted(&raw, label);
+        }
+
+        wired.domain.shutdown().await;
+    }
+
+    #[test]
+    fn parse_project_bind_propose_args_enforces_typed_request_contract() {
+        let (pid, nid, req) = parse_project_bind_propose_args(&json!({
+            "project_id": " prj_1 ",
+            "node_id": " local ",
+            "mode": "directory",
+            "path": "/srv/work/repo",
+            "reason": "move checkout",
+        }))
+        .unwrap();
+        assert_eq!(pid, "prj_1");
+        assert_eq!(nid, "local");
+        assert_eq!(req.mode, steve_types::ProjectNodeBindingMode::Directory);
+        assert_eq!(req.path.as_deref(), Some("/srv/work/repo"));
+        assert_eq!(req.reason.as_deref(), Some("move checkout"));
+
+        for bad in [
+            json!("not an object"),
+            json!({ "node_id": "local", "mode": "directory" }),
+            json!({ "project_id": "   ", "node_id": "local", "mode": "directory" }),
+            json!({ "project_id": "prj_1", "mode": "directory" }),
+            json!({ "project_id": "prj_1", "node_id": "local", "mode": "invalid" }),
+            json!({ "project_id": "prj_1", "node_id": "local", "mode": "directory", "path": 123 }),
+            json!({ "project_id": "prj_1", "node_id": "local", "mode": "directory", "extra": true }),
+        ] {
+            assert!(
+                parse_project_bind_propose_args(&bad).is_err(),
+                "{bad} must fail typed arg parsing"
+            );
+        }
     }
 }

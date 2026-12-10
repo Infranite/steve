@@ -113,7 +113,14 @@ async fn initialize_list_and_call() {
         call(
             3,
             "steve_ask",
-            json!({"question":"哪个？","options":["a","b"]}),
+            json!({
+                "question":"选哪个方案？",
+                "impact":"确认后立即按所选方案继续开发",
+                "options":[
+                    {"label":"用方案 A","effect":"采用结构化卡片渲染并折叠长文","recommended":true},
+                    {"label":"用方案 B","effect":"保持精简视图仅展开重点摘要"}
+                ]
+            }),
         ),
     )
     .await;
@@ -140,7 +147,7 @@ async fn initialize_list_and_call() {
         call(
             5,
             "steve_request_approval",
-            json!({"action":"推送","detail":"git push"}),
+            json!({"action":"允许推送分支？","impact":"同意后将推送代码到远端特性分支","detail":"- 分支：`steve/st-274`"}),
         ),
     )
     .await;
@@ -172,9 +179,9 @@ async fn initialize_list_and_call() {
     assert_eq!(
         calls,
         [
-            r#"s1 ask {"question":"哪个？","options":["a","b"]}"#,
+            r#"s1 ask {"question":"选哪个方案？","impact":"确认后立即按所选方案继续开发","options":[{"id":null,"label":"用方案 A","effect":"采用结构化卡片渲染并折叠长文","recommended":true},{"id":null,"label":"用方案 B","effect":"保持精简视图仅展开重点摘要","recommended":false}]}"#,
             r#"s1 update {"now":"写代码","plan":[{"step":"a","done":true}]}"#,
-            r#"s1 request_approval {"action":"推送","detail":"git push"}"#,
+            r#"s1 request_approval {"action":"允许推送分支？","impact":"同意后将推送代码到远端特性分支","detail":"- 分支：`steve/st-274`"}"#,
             r#"s1 deliver {"summary":"好了","outputs":[{"kind":"PR","title":"t"}],"checks":[{"name":"test","passed":true}],"unfinished":["b"]}"#,
             r#"s1 publish {"branch":"steve/st-12","summary":"新版本"}"#,
         ]
@@ -195,7 +202,7 @@ async fn errors_are_tool_results() {
         call(
             1,
             "steve_request_approval",
-            json!({"action":"a","detail":"d"}),
+            json!({"action":"允许推送？","impact":"同意后将执行推送","detail":"- 目标：origin"}),
         ),
     )
     .await;

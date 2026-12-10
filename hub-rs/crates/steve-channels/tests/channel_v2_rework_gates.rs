@@ -103,9 +103,15 @@ impl CapturingThread {
 }
 
 impl Thread for CapturingThread {
-    fn say(&self, _ws: &str, turn: Turn) -> Result<String, String> {
+    fn say(
+        &self,
+        _ws: &str,
+        turn: Turn,
+    ) -> Result<steve_channels::conversations::SayReceipt, String> {
         self.turns.lock().unwrap().push(turn);
-        Ok(format!("m_turn_{}", self.turns.lock().unwrap().len()))
+        Ok(steve_channels::conversations::SayReceipt::accepted(
+            format!("m_turn_{}", self.turns.lock().unwrap().len()),
+        ))
     }
 }
 
@@ -125,6 +131,7 @@ fn setup_harness() -> GateHarness {
         flow_setup.register(r);
         connections::register(r);
     });
+    env.gateway.script("", r#"{"verdict":"safe","why":"ok"}"#);
     let keys = tempfile::tempdir().expect("tmp");
     let vault = Vault::new(
         env.store().clone(),
@@ -196,7 +203,7 @@ fn seed_space_and_msg(
                     membership_verified_conn: None,
                     has_external: false,
                     disclosure: "internal",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("example"),
                     now: now_ms,
                 },
@@ -214,6 +221,7 @@ fn seed_space_and_msg(
                     external_id: ext_msg_id,
                     thread_key: None,
                     reply_to: None,
+                    root_id: None,
                     sender_account_id: None,
                     sender_party_id: None,
                     text: "trigger text",
@@ -289,7 +297,7 @@ fn seed_private_dm_space_and_msg(
                     membership_verified_conn: Some(conn_id),
                     has_external: false,
                     disclosure: "private",
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     platform: Some("example"),
                     now: now_ms,
                 },
@@ -313,6 +321,7 @@ fn seed_private_dm_space_and_msg(
                     bot_member_count: Some(1),
                     verified_conn: Some(conn_id),
                 },
+                steve_types::SpaceEventKind::Data,
                 now_ms,
             )?;
             let empty = serde_json::json!([]);
@@ -324,6 +333,7 @@ fn seed_private_dm_space_and_msg(
                     external_id: ext_msg_id,
                     thread_key: None,
                     reply_to: None,
+                    root_id: None,
                     sender_account_id: None,
                     sender_party_id: None,
                     text: "trigger text",
@@ -441,8 +451,18 @@ async fn b3_proactive_outbox_lease_recovery_atomic_claim_and_terminal_fallback()
             &NewItem {
                 title: "B3 Fallback Item".into(),
                 goal: "Test terminal fallback".into(),
+                bot_id: String::new(),
+                project_id: None,
+                kind: None,
                 phase: Some(ItemPhase::Active),
-                ..NewItem::default()
+                source: None,
+                parent: None,
+                tags: Vec::new(),
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -499,7 +519,26 @@ async fn b3_proactive_outbox_lease_recovery_atomic_claim_and_terminal_fallback()
         .await
         .unwrap();
 
-    // Finish the item in SQLite.
+    // Finish the item with a real `accept` decision (internal `closed_reason` is ignored).
+    store
+        .decisions()
+        .create(&steve_store::NewDecision {
+            workspace_id: WS.to_owned(),
+            kind: "accept".to_owned(),
+            subject_type: "item".to_owned(),
+            subject_id: item.id.clone(),
+            item_id: Some(item.id.clone()),
+            session_id: None,
+            question: "交付验收".to_owned(),
+            question_template: None,
+            draft: Some("Final summary preserved via outbox fallback".into()),
+            options: None,
+            requested_by: "steve".to_owned(),
+            source: None,
+            wait: None,
+            card: None,
+        })
+        .unwrap();
     store
         .write(|w| {
             lifecycle_write_in(
@@ -513,7 +552,7 @@ async fn b3_proactive_outbox_lease_recovery_atomic_claim_and_terminal_fallback()
                     acceptance: None,
                     closing: None,
                     closed_at: Some(now + 500),
-                    closed_reason: Some("Final summary preserved via outbox fallback".into()),
+                    closed_reason: Some("owner_finished".into()),
                 },
             )?;
             Ok::<_, StoreError>(())
@@ -709,6 +748,7 @@ async fn b4_audience_completeness_fail_closed_and_store_web_s2_verified_clear() 
                     members_complete: false,
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 10,
             )
         })
@@ -873,6 +913,7 @@ async fn b4_audience_completeness_fail_closed_and_store_web_s2_verified_clear() 
                     members_complete: true,
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 50,
             )
         })
@@ -888,7 +929,9 @@ async fn b4_audience_completeness_fail_closed_and_store_web_s2_verified_clear() 
                 &space_prefs::Settings {
                     duty: "",
                     rules: Some(&rules_json),
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
+                    item_intake: None,
+                    item_intake_set_by: None,
                     collab: false,
                     memory_scope: "space",
                     disclosure: "internal",
@@ -1102,7 +1145,7 @@ async fn b5_unified_write_gates_block_forbidden_policy_auth_caps_blocks_and_spac
         "refused close must never leak final_markdown"
     );
 
-    // 3. DelegatedUser proxy gates: `ReplyAsYou::Off`, `Attention::Blocked`, and disabled
+    // 3. DelegatedUser proxy gates: `ParticipationMode::Off`, `Attention::Blocked`, and disabled
     //    `msg.send_as_user` MUST block `enforce_write_gate(DelegatedUserProxy)` & `thread_append`!
     let gate_cx = WriteGateCx {
         ws: WS,
@@ -1115,9 +1158,18 @@ async fn b5_unified_write_gates_block_forbidden_policy_auth_caps_blocks_and_spac
     // Initially allowed (FakeChannel::seed_connection enables msg.send_as_user).
     assert!(enforce_write_gate(WriteGatePath::ThreadAppend, store, &own_bound, &gate_cx).is_ok());
 
-    // ReplyAsYou::Off blocks proxy writes!
+    // ParticipationMode::Off blocks proxy writes!
     store
-        .write(|w| space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("off"), now + 11))
+        .write(|w| {
+            space_prefs::set_participation_mode(
+                w,
+                &own_space,
+                steve_types::ParticipationMode::Off,
+                true,
+                1,
+                now + 11,
+            )
+        })
         .unwrap();
     assert_eq!(
         enforce_write_gate(WriteGatePath::ThreadAppend, store, &own_bound, &gate_cx)
@@ -1126,7 +1178,16 @@ async fn b5_unified_write_gates_block_forbidden_policy_auth_caps_blocks_and_spac
         ChannelErrorCode::WriteForbidden
     );
     store
-        .write(|w| space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("draft"), now + 12))
+        .write(|w| {
+            space_prefs::set_participation_mode(
+                w,
+                &own_space,
+                steve_types::ParticipationMode::Active,
+                true,
+                2,
+                now + 12,
+            )
+        })
         .unwrap();
 
     // Attention::Blocked blocks writes!
@@ -2043,6 +2104,7 @@ async fn r2_b2_bot_live_streaming_requires_strict_private_audience_and_halts_on_
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -2078,6 +2140,7 @@ async fn r2_b2_bot_live_streaming_requires_strict_private_audience_and_halts_on_
                     bot_member_count: Some(1),
                     verified_conn: Some(&h.bot_con),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -2272,6 +2335,7 @@ async fn r2_b2_bot_live_streaming_requires_strict_private_audience_and_halts_on_
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 17,
             )
         })
@@ -2526,6 +2590,7 @@ async fn r2_s2_metadata_none_invalidates_and_disconnect_clears_unverified_intern
                     bot_member_count: Some(1),
                     verified_conn: Some(&h.bot_con),
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )
         })
@@ -2589,6 +2654,7 @@ async fn r2_s2_metadata_none_invalidates_and_disconnect_clears_unverified_intern
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now + 20,
             )?;
             registration::clear_membership_verified_for_connection(w, &h.bot_con, now + 30)?;
@@ -2602,11 +2668,13 @@ async fn r2_s2_metadata_none_invalidates_and_disconnect_clears_unverified_intern
     assert_eq!(after_clear.external_boundary, ExternalBoundary::Unknown);
 }
 
-/// R2-S3 regression: `ReplyAsYou::Record`, `Attention::Quiet`, and `muted = true` block automated
+/// R2-S3 regression: `ParticipationMode::Record` and `Attention::Quiet` block automated
 /// writes (`ThreadAppend` / `ProactiveOutbox`) and `DelegatedUserProxy` writes while permitting
 /// explicit manual `SendIntent` (`MatchingHubMode`).
 #[tokio::test]
 async fn r2_s3_reply_as_you_record_attention_quiet_and_muted_write_gates() {
+    use steve_channels::outbound_v2::{WriteGateReason, enforce_write_gate_detailed};
+
     let h = setup_harness();
     let store = h.env.store();
     let now = h.ch.now();
@@ -2616,10 +2684,19 @@ async fn r2_s3_reply_as_you_record_attention_quiet_and_muted_write_gates() {
     let own_hello = own_fake.hello().await.unwrap();
     let own_bound = h.ch.drivers().register(&h.own_con, own_fake, own_hello);
 
-    // 1. ReplyAsYou::Record blocks ThreadAppend (automated) and DelegatedUserProxy SendIntent,
+    // 1. ParticipationMode::Record blocks ThreadAppend (automated) and DelegatedUserProxy SendIntent,
     //    but permits manual SendIntent (`MatchingHubMode`).
     store
-        .write(|w| space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("record"), now + 1))
+        .write(|w| {
+            space_prefs::set_participation_mode(
+                w,
+                &own_space,
+                steve_types::ParticipationMode::Record,
+                true,
+                1,
+                now + 1,
+            )
+        })
         .unwrap();
     let cx_proxy = WriteGateCx {
         ws: WS,
@@ -2630,16 +2707,16 @@ async fn r2_s3_reply_as_you_record_attention_quiet_and_muted_write_gates() {
         text: Some("hi"),
     };
     assert_eq!(
-        enforce_write_gate(WriteGatePath::ThreadAppend, store, &own_bound, &cx_proxy)
+        enforce_write_gate_detailed(WriteGatePath::ThreadAppend, store, &own_bound, &cx_proxy)
             .unwrap_err()
-            .code,
-        ChannelErrorCode::WriteForbidden
+            .reason,
+        WriteGateReason::SpaceRecordOnly
     );
     assert_eq!(
-        enforce_write_gate(WriteGatePath::SendIntent, store, &own_bound, &cx_proxy)
+        enforce_write_gate_detailed(WriteGatePath::SendIntent, store, &own_bound, &cx_proxy)
             .unwrap_err()
-            .code,
-        ChannelErrorCode::WriteForbidden
+            .reason,
+        WriteGateReason::SpaceRecordOnly
     );
     let cx_manual = WriteGateCx {
         requirement: WriteGateRequirement::MatchingHubMode,
@@ -2653,13 +2730,20 @@ async fn r2_s3_reply_as_you_record_attention_quiet_and_muted_write_gates() {
     );
     assert!(
         enforce_write_gate(WriteGatePath::SendIntent, store, &own_bound, &cx_manual).is_ok(),
-        "manual user SendIntent must still work under ReplyAsYou::Record"
+        "manual user SendIntent must still work under ParticipationMode::Record"
     );
 
     // 2. Attention::Quiet blocks automated writes (`ThreadAppend`) while permitting manual `SendIntent`.
     store
         .write(|w| {
-            space_prefs::set(w, WS, &own_space, Preference::ReplyAsYou("draft"), now + 3)?;
+            space_prefs::set_participation_mode(
+                w,
+                &own_space,
+                steve_types::ParticipationMode::Active,
+                true,
+                2,
+                now + 3,
+            )?;
             space_prefs::set(w, WS, &own_space, Preference::Attention("quiet"), now + 4)
         })
         .unwrap();
@@ -2673,28 +2757,2578 @@ async fn r2_s3_reply_as_you_record_attention_quiet_and_muted_write_gates() {
         enforce_write_gate(WriteGatePath::SendIntent, store, &own_bound, &cx_manual).is_ok(),
         "manual SendIntent must still work under Attention::Quiet"
     );
+}
 
-    // 3. `muted = true` blocks automated writes while permitting manual `SendIntent`.
-    store
-        .write(|w| {
-            space_prefs::set(
-                w,
-                WS,
-                &own_space,
-                Preference::Attention("realtime"),
-                now + 5,
-            )?;
-            space_prefs::set_flags(w, &own_space, true, true, 1, now + 5)
+/// Owner `/a` command turns on unverified internal/DM spaces (`members_incomplete` /
+/// `ExternalBoundary::Unknown`) keep `AudienceScope::SpaceOnly` fail-closed while enabling
+/// read-only `research` and live `cal.read`-gated `conv_calendar_scope` (scoped only to the
+/// triggering connection and owner); non-owner `/a`, confirmed `HasExternal`, `cal.read` off,
+/// `reauth`/`revoked`, and `Mode::Bot` all stay refused.
+#[tokio::test]
+async fn owner_command_in_unverified_v2_dm_enables_research_and_scopes_calendar_only() {
+    use steve_channels::adapters::ext_ws::{self, ExtWs};
+    use steve_channels::conversations::{
+        CONV_CALENDAR_TOOLS_NOTE, CONV_EXTERNAL_AUDIT_NOTE, CONV_REGISTRY_TOOLS_NOTE,
+        CONV_SPACE_ONLY_NOTE, CalendarCommandScope, CommandBoundary, CommandToolTier,
+    };
+    use steve_channels::disclosure::AudienceReason;
+    use steve_store::channel_spaces::account_settings::{self, Mode};
+
+    let core = Arc::new(FakeCore::default());
+    let flow_setup = FlowSetup::new(core);
+    let env = TestEnv::new(|r| {
+        flow_setup.register(r);
+        connections::register(r);
+    });
+    env.gateway.script("", r#"{"verdict":"safe","why":"ok"}"#);
+    env.gateway.script("", r#"{"verdict":"safe","why":"ok"}"#);
+    let keys = tempfile::tempdir().expect("tmp");
+    let vault = Vault::new(
+        env.store().clone(),
+        Arc::new(FileKeyStore::open(keys.path()).expect("keys")),
+    );
+    let fake = Arc::new(FakeChannel::new());
+    let ext = Arc::new(ExtWs::new());
+    let conns = Connections::builder(
+        env.modules.clone(),
+        vault,
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .provider(fake.clone())
+    .provider(ext)
+    .build();
+    let flow = flow_setup
+        .connections(conns.clone())
+        .build(env.modules.clone(), Arc::new(LinearExecutor));
+    struct StoreRecordingThread {
+        store: Store,
+        turns: Mutex<Vec<(String, Turn)>>,
+    }
+    impl Thread for StoreRecordingThread {
+        fn say(
+            &self,
+            ws: &str,
+            turn: Turn,
+        ) -> Result<steve_channels::conversations::SayReceipt, String> {
+            let id = self
+                .store
+                .messages()
+                .add(ws, "me", &turn.text, None, &turn.meta, &turn.space)
+                .map_err(|e| e.to_string())?;
+            self.turns.lock().unwrap().push((id.clone(), turn));
+            Ok(steve_channels::conversations::SayReceipt::accepted(id))
+        }
+    }
+    let thread = Arc::new(StoreRecordingThread {
+        store: env.store().clone(),
+        turns: Mutex::new(Vec::new()),
+    });
+    let ch = Channels::builder(env.modules.clone(), conns.clone(), Arc::new(flow))
+        .adapter(fake)
+        .thread(thread.clone())
+        .build();
+    let store = env.store();
+    let now = ch.now();
+
+    let colleague_uid = "u_colleague_cmd";
+    steve_store::testkit::channels::seed::people::seed_member_user(
+        store,
+        WS,
+        colleague_uid,
+        "Colleague",
+    )
+    .unwrap();
+    let (own_con, im_only_con, owner_handle, peer_handle) = store
+        .write(
+            |w| -> steve_store::Result<(String, String, String, String)> {
+                let me_party = steve_modules::contacts::service::ensure_base(w, &caller(WS, ME))
+                    .expect("owner base party");
+                let mut peer_new = steve_store::NewParty::new("contact", "Colleague", ME);
+                peer_new.user_id = Some(colleague_uid.to_owned());
+                let peer_party = w.contacts().insert(WS, &peer_new)?;
+
+                let owner_handle = "ou_owner_cal_cmd".to_owned();
+                let peer_handle = "ou_peer_cal_cmd".to_owned();
+                let owner_v2_handle = format!("fake-realm-1:id:{owner_handle}");
+                let peer_v2_handle = format!("fake-realm-1:id:{peer_handle}");
+                steve_store::Systems(w).upsert_declared(
+                    ext_ws::SYSTEM,
+                    ext_ws::SYSTEM_LABEL,
+                    "ext_ws",
+                    now,
+                )?;
+                let owner_acc = steve_store::Accounts(w).insert(
+                    WS,
+                    &steve_store::account_rows::NewAccount {
+                        system_id: ext_ws::SYSTEM.into(),
+                        family: ext_ws::SYSTEM.into(),
+                        party_id: me_party.id.clone(),
+                        kind: "personal".into(),
+                        handle: owner_v2_handle.clone(),
+                        handle_display: owner_v2_handle,
+                        display_name: "Owner".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "connect".into(),
+                        source_label: String::new(),
+                    },
+                )?;
+                let _peer_acc = steve_store::Accounts(w).insert(
+                    WS,
+                    &steve_store::account_rows::NewAccount {
+                        system_id: ext_ws::SYSTEM.into(),
+                        family: ext_ws::SYSTEM.into(),
+                        party_id: peer_party.id,
+                        kind: "personal".into(),
+                        handle: peer_v2_handle.clone(),
+                        handle_display: peer_v2_handle,
+                        display_name: "Colleague".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "connect".into(),
+                        source_label: String::new(),
+                    },
+                )?;
+                let own_con = steve_store::uid("con");
+                steve_store::Connections(w).insert(&steve_store::ConnRow {
+                id: own_con.clone(),
+                workspace_id: WS.into(),
+                account_id: owner_acc.id,
+                adapter: ext_ws::SYSTEM.into(),
+                auth: "credential".into(),
+                granted_scopes: Vec::new(),
+                caps: vec![
+                    "msg.receive".into(),
+                    "msg.send_as_user".into(),
+                    "cal.read".into(),
+                ],
+                disabled_caps: Vec::new(),
+                credential_item: None,
+                status: "ok".into(),
+                health: steve_store::HealthState::default(),
+                config: serde_json::json!({
+                    "channel_messaging": true,
+                    "connector": {
+                        "version": 2,
+                        "id": "feishu_cal_test",
+                        "profiles": [{"id": "calendar.v1", "caps": ["cal.read"], "features": []}]
+                    }
+                }),
+                last_sync: None,
+                created_by: ME.into(),
+                revision: 1,
+                created: now,
+                updated: now,
+            })?;
+                account_settings::initialize(
+                    w,
+                    WS,
+                    &own_con,
+                    Mode::Own.code(),
+                    &serde_json::json!([]),
+                    now,
+                )?;
+
+                let im_acc = steve_store::Accounts(w)
+                    .insert(
+                        WS,
+                        &steve_store::account_rows::NewAccount {
+                            system_id: FakeChannel::SYSTEM.into(),
+                            family: "slack_user".into(),
+                            party_id: me_party.id.clone(),
+                            kind: "user".into(),
+                            handle: "u_im_only_owner".into(),
+                            handle_display: "Owner IM".into(),
+                            display_name: "Owner IM".into(),
+                            verified: true,
+                            confidence: 1.0,
+                            source: "test".into(),
+                            source_label: "test".into(),
+                        },
+                    )?
+                    .id;
+                let im_only_con = steve_store::uid("con");
+                steve_store::Connections(w).insert(&steve_store::ConnRow {
+                    id: im_only_con.clone(),
+                    workspace_id: WS.into(),
+                    account_id: im_acc,
+                    adapter: FakeChannel::ID.into(),
+                    auth: "none".into(),
+                    granted_scopes: Vec::new(),
+                    caps: vec![
+                        "msg.receive".into(),
+                        "msg.send".into(),
+                        "msg.send_as_user".into(),
+                    ],
+                    disabled_caps: Vec::new(),
+                    credential_item: None,
+                    status: "ok".into(),
+                    health: steve_store::HealthState::default(),
+                    config: serde_json::json!({}),
+                    last_sync: None,
+                    created_by: ME.into(),
+                    revision: 1,
+                    created: now,
+                    updated: now,
+                })?;
+                account_settings::initialize(
+                    w,
+                    WS,
+                    &im_only_con,
+                    Mode::Own.code(),
+                    &serde_json::json!([]),
+                    now,
+                )?;
+                Ok((own_con, im_only_con, owner_handle, peer_handle))
+            },
+        )
+        .unwrap();
+
+    for cid in [&own_con, &im_only_con] {
+        steve_store::testkit::channels::seed::connections::set_channel_trigger(
+            store,
+            &serde_json::json!({
+                "on": true,
+                "words": ["/a"],
+                "where": ["*"],
+                "who": ["*"],
+                "reply": "thread",
+                "mark": true
+            })
+            .to_string(),
+            cid,
+        )
+        .unwrap();
+    }
+
+    let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let bound = v2_session::register_v2_driver(&ch, WS, &own_con, driver, Duration::from_secs(5))
+        .await
+        .expect("register v2 own driver");
+
+    // 1. Unverified v2 DM (`members_complete = false`, `ExternalBoundary::Unknown`, counts omitted):
+    //    `evaluate_space_audience` MUST stay fail-closed (`SpaceOnly`, `MembersIncomplete`, 0).
+    let remote_dm = RemoteSpaceId::new("oc_v2_self_dm");
+    let InboundV2Outcome::SpaceSynced { space_id: dm_id } = inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_dm_sync",
+            now + 1,
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: remote_dm.clone(),
+                change: SpaceChangeKind::MetadataChanged,
+                metadata: Some(SpaceMetadata {
+                    space_id: remote_dm.clone(),
+                    kind: V2SpaceKind::Direct,
+                    name: String::new(),
+                    topic: None,
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    member_count: None,
+                    human_member_count: None,
+                    bot_member_count: None,
+                    external_boundary: ExternalBoundary::Unknown,
+                    shared_space_key: None,
+                    archived: false,
+                    native_url: None,
+                }),
+            }),
+        ),
+    )
+    .await
+    .expect("dm space") else {
+        panic!("expected SpaceSynced");
+    };
+    let aud = store
+        .read(|r| {
+            let row = channel_spaces::rows::get(r, &dm_id)?.unwrap();
+            assert_eq!(row.kind, "dm");
+            let (acc, _) = steve_channels::bindings::connection_account(r, WS, &own_con).unwrap();
+            evaluate_space_audience(r, &row, &acc, ME, now + 2)
         })
         .unwrap();
+    assert_eq!(aud.scope, AudienceScope::SpaceOnly);
+    assert_eq!(aud.reason, AudienceReason::MembersIncomplete);
+    assert_eq!(aud.expected_people, 0);
+
+    // 2. Owner `/a` in that unverified v2 DM enables `research` while keeping `items=false, owner_only=false`.
+    let (owner_turn, owner_turn_id) = match inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_owner_cal",
+            now + 3,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_platform(
+                    remote_dm.clone(),
+                    PlatformMessageId::new("om_owner_cal_1"),
+                ),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human(owner_handle, "Owner"),
+                actor_origin: ActorOrigin::SelfManual,
+                content: MessageContent::plain("/a 看下我今天的日程"),
+                created_at: TimestampMs::new(now + 3),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("owner /a")
+    {
+        InboundV2Outcome::StoredMessage { .. } => {
+            let turns = thread.turns.lock().unwrap();
+            assert_eq!(turns.len(), 1);
+            let (ref id, ref turn) = turns[0];
+            assert!(
+                turn.research,
+                "owner /a in unverified DM must enable research"
+            );
+            assert!(!turn.items, "items must stay fail-closed");
+            assert!(!turn.owner_only, "owner_only must stay fail-closed");
+            assert!(turn.start);
+            assert!(turn.hands_on);
+            assert_eq!(turn.user.as_deref(), Some(ME));
+            (turn.space.clone(), id.clone())
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    };
     assert_eq!(
-        enforce_write_gate(WriteGatePath::ThreadAppend, store, &own_bound, &cx_proxy)
-            .unwrap_err()
-            .code,
-        ChannelErrorCode::WriteForbidden
+        ch.conv_calendar_scope(WS, &owner_turn_id).unwrap(),
+        Some(CalendarCommandScope {
+            user_id: ME.into(),
+            connection_id: own_con.clone(),
+            allowed_connections: std::collections::HashSet::from([own_con.clone()]),
+        })
     );
+    let scope_on = ch
+        .conv_command_tool_scope(WS, &owner_turn_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(scope_on.tier, CommandToolTier::FullReadOnly);
+    assert_eq!(scope_on.boundary, CommandBoundary::Unknown);
+    assert!(!ch.conv_is_space_only_research(WS, &owner_turn_id).unwrap());
+    let ctx_on = ch.conv_research_context(WS, &owner_turn, &owner_turn_id);
+    assert!(ctx_on.contains(CONV_CALENDAR_TOOLS_NOTE));
+    assert!(ctx_on.contains(CONV_REGISTRY_TOOLS_NOTE));
+    assert!(ctx_on.contains(CONV_EXTERNAL_AUDIT_NOTE));
+
+    // When Tier C switch is OFF, unverified DM stays fail-closed (R2a: SpaceOnly / MembersIncomplete).
+    ch.set_allow_external_command_cross_source_tools(false);
+    let scope_off = ch
+        .conv_command_tool_scope(WS, &owner_turn_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(scope_off.tier, CommandToolTier::SpaceOnly);
+    assert!(ch.conv_is_space_only_research(WS, &owner_turn_id).unwrap());
+    assert_eq!(ch.conv_calendar_scope(WS, &owner_turn_id).unwrap(), None);
+    let ctx_off = ch.conv_research_context(WS, &owner_turn, &owner_turn_id);
+    assert!(ctx_off.contains(CONV_SPACE_ONLY_NOTE));
+    assert!(!ctx_off.contains(CONV_CALENDAR_TOOLS_NOTE));
+    assert!(!ctx_off.contains(CONV_REGISTRY_TOOLS_NOTE));
+    ch.set_allow_external_command_cross_source_tools(true);
+
+    // 3. Disabling `cal.read`, or moving connection to `reauth` / `revoked`, revokes scope & note live.
+    conns
+        .patch(
+            &caller(WS, ME),
+            &own_con,
+            None,
+            Some(vec!["msg.receive".into(), "msg.send_as_user".into()]),
+        )
+        .unwrap();
+    assert_eq!(ch.conv_calendar_scope(WS, &owner_turn_id).unwrap(), None);
     assert!(
-        enforce_write_gate(WriteGatePath::SendIntent, store, &own_bound, &cx_manual).is_ok(),
-        "manual SendIntent must still work when space is muted"
+        !ch.conv_research_context(WS, &owner_turn, &owner_turn_id)
+            .contains(CONV_CALENDAR_TOOLS_NOTE)
     );
+    conns
+        .patch(
+            &caller(WS, ME),
+            &own_con,
+            None,
+            Some(vec![
+                "msg.receive".into(),
+                "msg.send_as_user".into(),
+                "cal.read".into(),
+            ]),
+        )
+        .unwrap();
+    assert!(
+        ch.conv_calendar_scope(WS, &owner_turn_id)
+            .unwrap()
+            .is_some()
+    );
+
+    for bad_status in ["reauth", "revoked"] {
+        steve_store::testkit::channels::seed::connections::set_connection_status(
+            store, &own_con, bad_status,
+        )
+        .unwrap();
+        assert_eq!(
+            ch.conv_calendar_scope(WS, &owner_turn_id).unwrap(),
+            None,
+            "status {bad_status} must revoke calendar scope"
+        );
+    }
+    steve_store::testkit::channels::seed::connections::set_connection_status(store, &own_con, "ok")
+        .unwrap();
+
+    // 4. Non-owner `/a` in the same space stays `research = false` and gets `conv_calendar_scope == None`.
+    inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_peer_cal",
+            now + 6,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_platform(
+                    remote_dm.clone(),
+                    PlatformMessageId::new("om_peer_cal_1"),
+                ),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human(peer_handle, "Colleague"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("/a 看下我今天的日程"),
+                created_at: TimestampMs::new(now + 6),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("peer /a");
+    let (peer_turn_id, peer_turn) = {
+        let turns = thread.turns.lock().unwrap();
+        assert_eq!(turns.len(), 2);
+        turns[1].clone()
+    };
+    assert!(!peer_turn.research);
+    assert!(!peer_turn.items);
+    assert!(!peer_turn.start);
+    assert_eq!(ch.conv_calendar_scope(WS, &peer_turn_id).unwrap(), None);
+
+    // 5. Confirmed `HasExternal` v2 space: Tier C default-ON opens `FullReadOnly` with External
+    //    boundary + disclosure audit; turning Tier C OFF drops to `SpaceOnly`.
+    let remote_ext = RemoteSpaceId::new("oc_v2_ext_cmd");
+    let InboundV2Outcome::SpaceSynced { space_id: _ext_id } = inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_ext_sync",
+            now + 7,
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: remote_ext.clone(),
+                change: SpaceChangeKind::Joined,
+                metadata: Some(SpaceMetadata {
+                    space_id: remote_ext.clone(),
+                    kind: V2SpaceKind::Group,
+                    name: "External".into(),
+                    topic: None,
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    member_count: Some(3),
+                    human_member_count: Some(2),
+                    bot_member_count: Some(1),
+                    external_boundary: ExternalBoundary::HasExternal,
+                    shared_space_key: None,
+                    archived: false,
+                    native_url: None,
+                }),
+            }),
+        ),
+    )
+    .await
+    .expect("ext space") else {
+        panic!("expected SpaceSynced");
+    };
+    inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_ext_owner",
+            now + 8,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_platform(
+                    remote_ext,
+                    PlatformMessageId::new("om_ext_owner_1"),
+                ),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("ou_owner_cal_cmd", "Owner"),
+                actor_origin: ActorOrigin::SelfManual,
+                content: MessageContent::plain("/a 看下我今天的日程"),
+                created_at: TimestampMs::new(now + 8),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("ext owner /a");
+    let (ext_turn_id, ext_turn) = {
+        let turns = thread.turns.lock().unwrap();
+        assert_eq!(turns.len(), 3);
+        turns[2].clone()
+    };
+    assert!(ext_turn.research);
+    assert!(!ext_turn.items);
+    assert!(!ext_turn.owner_only);
+    let ext_scope_on = ch
+        .conv_command_tool_scope(WS, &ext_turn_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ext_scope_on.tier, CommandToolTier::FullReadOnly);
+    assert_eq!(ext_scope_on.boundary, CommandBoundary::External);
+    assert!(ch.conv_calendar_scope(WS, &ext_turn_id).unwrap().is_some());
+    ch.set_allow_external_command_cross_source_tools(false);
+    assert_eq!(
+        ch.conv_command_tool_scope(WS, &ext_turn_id)
+            .unwrap()
+            .unwrap()
+            .tier,
+        CommandToolTier::SpaceOnly
+    );
+    assert!(ch.conv_is_space_only_research(WS, &ext_turn_id).unwrap());
+    assert_eq!(ch.conv_calendar_scope(WS, &ext_turn_id).unwrap(), None);
+    ch.set_allow_external_command_cross_source_tools(true);
+
+    // 6. Connection without `cal.read` (`FakeChannel`) cannot pass `conv_calendar_scope`.
+    let im_bound = v2_session::register_v2_driver(
+        &ch,
+        WS,
+        &im_only_con,
+        Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser)),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("im driver");
+    let im_remote = RemoteSpaceId::new("oc_im_only_dm");
+    let InboundV2Outcome::SpaceSynced { space_id: im_sp } = inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &im_bound,
+        env_of(
+            "ev_im_sync",
+            now + 9,
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: im_remote.clone(),
+                change: SpaceChangeKind::MetadataChanged,
+                metadata: Some(SpaceMetadata {
+                    space_id: im_remote.clone(),
+                    kind: V2SpaceKind::Direct,
+                    name: "IM Only".into(),
+                    topic: None,
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    member_count: None,
+                    human_member_count: None,
+                    bot_member_count: None,
+                    external_boundary: ExternalBoundary::Unknown,
+                    shared_space_key: None,
+                    archived: false,
+                    native_url: None,
+                }),
+            }),
+        ),
+    )
+    .await
+    .expect("im space") else {
+        panic!("expected SpaceSynced");
+    };
+    let im_row = store
+        .read(|r| channel_spaces::rows::get(r, &im_sp))
+        .unwrap()
+        .unwrap();
+    assert_eq!(im_row.kind, "dm");
+    inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &im_bound,
+        env_of(
+            "ev_im_owner",
+            now + 10,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_platform(
+                    im_remote,
+                    PlatformMessageId::new("om_im_owner_1"),
+                ),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_im_only_owner", "Owner IM"),
+                actor_origin: ActorOrigin::SelfManual,
+                content: MessageContent::plain("/a 看下我今天的日程"),
+                created_at: TimestampMs::new(now + 10),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("im owner /a");
+    let im_turn_id = {
+        let turns = thread.turns.lock().unwrap();
+        assert_eq!(turns.len(), 4);
+        assert!(
+            turns[3].1.research,
+            "IM-only owner /a still gets IM research"
+        );
+        turns[3].0.clone()
+    };
+    assert_eq!(ch.conv_calendar_scope(WS, &im_turn_id).unwrap(), None);
+
+    // 7. Mode::Bot message turn referencing a connection with `cal.read` is also refused.
+    let me_party_id = store
+        .read(|r| {
+            steve_store::Contacts::new(r)
+                .me(WS, ME)
+                .map(|p| p.map(|p| p.id))
+        })
+        .unwrap()
+        .unwrap();
+    let bot_msg_id = store
+        .messages()
+        .add(
+            WS,
+            "me",
+            "/a 看下我今天的日程",
+            None,
+            &serde_json::json!({
+                "chan": {
+                    "message": "cm_bot_check",
+                    "space": im_sp,
+                    "connection": own_con,
+                    "mode": "bot",
+                    "party": me_party_id,
+                    "start": true,
+                    "owner_only": false,
+                    "command": true
+                }
+            }),
+            &format!("chan:{dm_id}"),
+        )
+        .unwrap();
+    assert_eq!(ch.conv_calendar_scope(WS, &bot_msg_id).unwrap(), None);
+
+    // 8. Unverified v2 group (`ExternalBoundary::Unknown`, `members_complete = false`) stays
+    //    fail-closed even for the owner's `/a` command.
+    let remote_unverified_group = RemoteSpaceId::new("oc_v2_unverified_grp_cmd");
+    let InboundV2Outcome::SpaceSynced {
+        space_id: unverified_grp_id,
+    } = inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_unverified_grp_sync",
+            now + 11,
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: remote_unverified_group.clone(),
+                change: SpaceChangeKind::Joined,
+                metadata: Some(SpaceMetadata {
+                    space_id: remote_unverified_group.clone(),
+                    kind: V2SpaceKind::Group,
+                    name: "Unverified Internal Group".into(),
+                    topic: None,
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    member_count: None,
+                    human_member_count: None,
+                    bot_member_count: None,
+                    external_boundary: ExternalBoundary::Unknown,
+                    shared_space_key: None,
+                    archived: false,
+                    native_url: None,
+                }),
+            }),
+        ),
+    )
+    .await
+    .expect("unverified group")
+    else {
+        panic!("expected SpaceSynced");
+    };
+    let unverified_grp_row = store
+        .read(|r| channel_spaces::rows::get(r, &unverified_grp_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(unverified_grp_row.kind, "group");
+    inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_unverified_grp_owner",
+            now + 12,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_platform(
+                    remote_unverified_group,
+                    PlatformMessageId::new("om_unverified_grp_1"),
+                ),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("ou_owner_cal_cmd", "Owner"),
+                actor_origin: ActorOrigin::SelfManual,
+                content: MessageContent::plain("/a 看下我今天的日程"),
+                created_at: TimestampMs::new(now + 12),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("unverified group owner /a");
+    let (grp_turn_id, grp_turn) = {
+        let turns = thread.turns.lock().unwrap();
+        assert_eq!(turns.len(), 5);
+        turns[4].clone()
+    };
+    assert!(
+        grp_turn.research,
+        "unverified group owner /a enables research (Tier C / Tier A)"
+    );
+    assert!(!grp_turn.items);
+    assert!(!grp_turn.owner_only);
+    let grp_scope_on = ch
+        .conv_command_tool_scope(WS, &grp_turn_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(grp_scope_on.tier, CommandToolTier::FullReadOnly);
+    assert_eq!(grp_scope_on.boundary, CommandBoundary::Unknown);
+    assert!(ch.conv_calendar_scope(WS, &grp_turn_id).unwrap().is_some());
+    let grp_ctx_on =
+        ch.conv_research_context(WS, &format!("chan:{unverified_grp_id}"), &grp_turn_id);
+    assert!(grp_ctx_on.contains(CONV_CALENDAR_TOOLS_NOTE));
+    assert!(grp_ctx_on.contains(CONV_EXTERNAL_AUDIT_NOTE));
+    ch.set_allow_external_command_cross_source_tools(false);
+    assert_eq!(
+        ch.conv_command_tool_scope(WS, &grp_turn_id)
+            .unwrap()
+            .unwrap()
+            .tier,
+        CommandToolTier::SpaceOnly
+    );
+    assert!(ch.conv_is_space_only_research(WS, &grp_turn_id).unwrap());
+    assert_eq!(ch.conv_calendar_scope(WS, &grp_turn_id).unwrap(), None);
+    assert!(
+        !ch.conv_research_context(WS, &format!("chan:{unverified_grp_id}"), &grp_turn_id)
+            .contains(CONV_CALENDAR_TOOLS_NOTE)
+    );
+    ch.set_allow_external_command_cross_source_tools(true);
+
+    // 9. Unverified v2 DM with a recorded non-owner human stays fail-closed on owner `/a` AND
+    //    revokes earlier unverified DM calendar scope live.
+    let remote_mixed_dm = RemoteSpaceId::new("oc_v2_mixed_dm_cmd");
+    let InboundV2Outcome::SpaceSynced {
+        space_id: mixed_dm_id,
+    } = inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_mixed_dm_sync",
+            now + 13,
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: remote_mixed_dm.clone(),
+                change: SpaceChangeKind::MetadataChanged,
+                metadata: Some(SpaceMetadata {
+                    space_id: remote_mixed_dm.clone(),
+                    kind: V2SpaceKind::Direct,
+                    name: String::new(),
+                    topic: None,
+                    avatar_url: None,
+                    avatar_asset_id: None,
+                    member_count: None,
+                    human_member_count: None,
+                    bot_member_count: None,
+                    external_boundary: ExternalBoundary::Unknown,
+                    shared_space_key: None,
+                    archived: false,
+                    native_url: None,
+                }),
+            }),
+        ),
+    )
+    .await
+    .expect("mixed dm space")
+    else {
+        panic!("expected SpaceSynced");
+    };
+    let mixed_dm_row = store
+        .read(|r| channel_spaces::rows::get(r, &mixed_dm_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(mixed_dm_row.kind, "dm");
+    inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_mixed_dm_before_peer",
+            now + 14,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_platform(
+                    remote_mixed_dm.clone(),
+                    PlatformMessageId::new("om_mixed_dm_before_1"),
+                ),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("ou_owner_cal_cmd", "Owner"),
+                actor_origin: ActorOrigin::SelfManual,
+                content: MessageContent::plain("/a 看下我今天的日程"),
+                created_at: TimestampMs::new(now + 14),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("dm before peer owner /a");
+    let (mixed_before_turn_id, mixed_before_turn) = {
+        let turns = thread.turns.lock().unwrap();
+        assert_eq!(turns.len(), 6);
+        turns[5].clone()
+    };
+    assert!(mixed_before_turn.research);
+    assert!(
+        ch.conv_calendar_scope(WS, &mixed_before_turn_id)
+            .unwrap()
+            .is_some()
+    );
+
+    inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_dm_add_peer",
+            now + 15,
+            InboundEvent::MembershipChanged(MembershipEvent {
+                space_id: remote_mixed_dm.clone(),
+                change: MembershipChangeKind::Added,
+                members: vec![SpaceMember {
+                    principal: PrincipalRef::human("ou_peer_cal_cmd", "Colleague"),
+                    role: MemberRole::Member,
+                    joined_at: Some(TimestampMs::new(now + 15)),
+                }],
+                external_boundary: Some(ExternalBoundary::Unknown),
+                member_count: None,
+            }),
+        ),
+    )
+    .await
+    .expect("dm membership added");
+    inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_cmd_dm_with_peer_owner",
+            now + 16,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_platform(
+                    remote_mixed_dm,
+                    PlatformMessageId::new("om_dm_with_peer_1"),
+                ),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("ou_owner_cal_cmd", "Owner"),
+                actor_origin: ActorOrigin::SelfManual,
+                content: MessageContent::plain("/a 看下我今天的日程"),
+                created_at: TimestampMs::new(now + 16),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("dm with peer owner /a");
+    let (mixed_dm_turn_id, mixed_dm_turn) = {
+        let turns = thread.turns.lock().unwrap();
+        assert_eq!(turns.len(), 7);
+        turns[6].clone()
+    };
+    assert!(
+        mixed_dm_turn.research,
+        "owner /a in mixed DM keeps Tier A/C read-only research with owner_only=false"
+    );
+    assert!(!mixed_dm_turn.items);
+    assert!(!mixed_dm_turn.owner_only);
+    // Both turns carry `Unknown` boundary (never `Private`); Tier C OFF revokes both to `SpaceOnly`.
+    assert_eq!(
+        ch.conv_command_tool_scope(WS, &mixed_before_turn_id)
+            .unwrap()
+            .unwrap()
+            .boundary,
+        CommandBoundary::Unknown
+    );
+    assert_eq!(
+        ch.conv_command_tool_scope(WS, &mixed_dm_turn_id)
+            .unwrap()
+            .unwrap()
+            .boundary,
+        CommandBoundary::Unknown
+    );
+    ch.set_allow_external_command_cross_source_tools(false);
+    assert_eq!(ch.conv_calendar_scope(WS, &mixed_dm_turn_id).unwrap(), None);
+    assert_eq!(
+        ch.conv_calendar_scope(WS, &mixed_before_turn_id).unwrap(),
+        None,
+        "when Tier C is OFF, unverified DM stays fail-closed on cross-source tools"
+    );
+    ch.set_allow_external_command_cross_source_tools(true);
+
+    // 10. Mismatched `space.connection_id != chan.connection` is refused even when another owner
+    //     connection holds `cal.read`.
+    let mismatched_conn_msg_id = store
+        .messages()
+        .add(
+            WS,
+            "me",
+            "/a 看下我今天的日程",
+            None,
+            &serde_json::json!({
+                "chan": {
+                    "message": "cm_mismatch_conn",
+                    "space": im_sp,
+                    "connection": own_con,
+                    "mode": "self",
+                    "party": me_party_id,
+                    "start": true,
+                    "owner_only": false,
+                    "command": true
+                }
+            }),
+            &format!("chan:{im_sp}"),
+        )
+        .unwrap();
+    assert_eq!(
+        ch.conv_calendar_scope(WS, &mismatched_conn_msg_id).unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn command_turn_audience_classification_and_tier_c_audit_follow_disclosure_truth() {
+    use steve_channels::conversations::{CommandBoundary, CommandToolTier};
+    use steve_store::channel_spaces::{
+        account_settings::{self, Mode},
+        registration, v2 as space_v2,
+    };
+
+    let core = Arc::new(FakeCore::default());
+    let flow_setup = FlowSetup::new(core);
+    let env = TestEnv::new(|r| {
+        flow_setup.register(r);
+        connections::register(r);
+    });
+    env.gateway.script("", r#"{"verdict":"safe","why":"ok"}"#);
+    let keys = tempfile::tempdir().expect("tmp");
+    let vault = Vault::new(
+        env.store().clone(),
+        Arc::new(FileKeyStore::open(keys.path()).expect("keys")),
+    );
+    let fake = Arc::new(FakeChannel::new());
+    let conns = Connections::builder(
+        env.modules.clone(),
+        vault,
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .provider(fake.clone())
+    .build();
+    let flow = flow_setup
+        .connections(conns.clone())
+        .build(env.modules.clone(), Arc::new(LinearExecutor));
+    let ch = Channels::builder(env.modules.clone(), conns, Arc::new(flow))
+        .adapter(fake)
+        .build();
+    let store = env.store();
+    let now = ch.now();
+
+    let (conn_id, own_acc_id) =
+        FakeChannel::seed_connection(store, &caller(WS, ME), Some("u_aud")).expect("own conn");
+    let me_party_id = store
+        .write(|w| {
+            let me = steve_modules::contacts::service::ensure_base(w, &caller(WS, ME))
+                .expect("owner base party");
+            account_settings::initialize(
+                w,
+                WS,
+                &conn_id,
+                Mode::Own.code(),
+                &serde_json::json!([]),
+                now,
+            )?;
+            Ok::<_, steve_store::StoreError>(me.id)
+        })
+        .unwrap();
+    let seed_dm = |ext: &str,
+                   verified_conn: Option<&str>,
+                   boundary: ExternalBoundary,
+                   members_complete: bool,
+                   human_member_count: Option<u32>,
+                   bot_member_count: Option<u32>,
+                   member_count: i64,
+                   bot_count: Option<i64>|
+     -> String {
+        let sp = store
+            .write(|w| -> steve_store::Result<String> {
+                registration::create(
+                    w,
+                    &registration::Space {
+                        ws: WS,
+                        system: FakeChannel::SYSTEM,
+                        connection: &conn_id,
+                        kind: "dm",
+                        external: ext,
+                        name: "",
+                        member_count,
+                        bot_count,
+                        membership_verified_conn: verified_conn,
+                        has_external: false,
+                        disclosure: "internal",
+                        participation_mode: steve_types::ParticipationMode::Active,
+                        platform: Some("fake"),
+                        now,
+                    },
+                )?;
+                let sp = steve_store::channel_spaces::rows::by_chat(w, WS, ext)?
+                    .into_iter()
+                    .find(|s| s.connection_id == conn_id)
+                    .unwrap()
+                    .id;
+                let update = space_v2::SpaceV2MetaUpdate {
+                    avatar_asset_id: None,
+                    native_url: None,
+                    external_boundary: boundary,
+                    members_complete,
+                    member_count: u32::try_from(member_count).ok(),
+                    human_member_count,
+                    bot_member_count,
+                    verified_conn,
+                };
+                space_v2::update_meta(w, WS, &sp, &update, steve_types::SpaceEventKind::Data, now)?;
+                Ok(sp)
+            })
+            .unwrap();
+        let conv = format!("chan:{sp}");
+        store
+            .messages()
+            .add(
+                WS,
+                "me",
+                "/a 测试受众判断",
+                None,
+                &serde_json::json!({
+                    "chan": {
+                        "message": format!("cm_{ext}"),
+                        "space": sp,
+                        "connection": conn_id,
+                        "mode": "self",
+                        "party": me_party_id,
+                        "start": true,
+                        "owner_only": false,
+                        "command": true
+                    }
+                }),
+                &conv,
+            )
+            .unwrap()
+    };
+
+    // R2a: Empty `people` with `members_complete = false` -> Unknown, owner_only=false, OFF -> SpaceOnly.
+    let orig_empty = seed_dm(
+        "dm_empty_people",
+        None,
+        ExternalBoundary::Unknown,
+        false,
+        None,
+        None,
+        0,
+        None,
+    );
+    // R2a: `member_count = 2, bot_count = 0` with only owner recorded -> Incomplete -> Unknown, owner_only=false.
+    let orig_two_only_owner = seed_dm(
+        "dm_two_incomplete",
+        Some(&conn_id),
+        ExternalBoundary::InternalOnly,
+        true,
+        Some(2),
+        Some(0),
+        2,
+        Some(0),
+    );
+    // R2b: Foreign bot (`bot_count = Some(1)`) or missing `bot_count` in DM -> Unknown, owner_only=false.
+    let orig_foreign_bot = seed_dm(
+        "dm_foreign_bot",
+        Some(&conn_id),
+        ExternalBoundary::InternalOnly,
+        true,
+        Some(1),
+        Some(1),
+        2,
+        Some(1),
+    );
+    let orig_none_bot = seed_dm(
+        "dm_none_bot",
+        None,
+        ExternalBoundary::InternalOnly,
+        false,
+        Some(1),
+        None,
+        1,
+        None,
+    );
+    // Verified 1-human self-DM (`members_complete = true`, `human_member_count = 1`, `bot_member_count = 0`, owner recorded).
+    let orig_priv = seed_dm(
+        "dm_verified_self",
+        Some(&conn_id),
+        ExternalBoundary::InternalOnly,
+        true,
+        Some(1),
+        Some(0),
+        1,
+        Some(0),
+    );
+    // Record owner membership on `dm_two_incomplete`, `dm_foreign_bot`, and `dm_verified_self`.
+    store
+        .write(|w| {
+            for ext in ["dm_two_incomplete", "dm_foreign_bot", "dm_verified_self"] {
+                let sp = steve_store::channel_spaces::rows::by_chat(w, WS, ext)?
+                    .into_iter()
+                    .find(|s| s.connection_id == conn_id)
+                    .unwrap()
+                    .id;
+                steve_store::channel_spaces::members::add(w, WS, &sp, &own_acc_id, "member", now)?;
+            }
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    for (label, orig) in [
+        ("empty_people", &orig_empty),
+        ("two_only_owner", &orig_two_only_owner),
+        ("foreign_bot", &orig_foreign_bot),
+        ("missing_bot_count", &orig_none_bot),
+    ] {
+        let on = ch.conv_command_tool_scope(WS, orig).unwrap().unwrap();
+        assert!(!on.owner_only, "{label} must NEVER be owner_only");
+        assert_eq!(on.boundary, CommandBoundary::Unknown, "{label}");
+        assert_eq!(on.tier, CommandToolTier::FullReadOnly, "{label}");
+    }
+    ch.set_allow_external_command_cross_source_tools(false);
+    for (label, orig) in [
+        ("empty_people", &orig_empty),
+        ("two_only_owner", &orig_two_only_owner),
+        ("foreign_bot", &orig_foreign_bot),
+        ("missing_bot_count", &orig_none_bot),
+    ] {
+        let off = ch.conv_command_tool_scope(WS, orig).unwrap().unwrap();
+        assert_eq!(off.tier, CommandToolTier::SpaceOnly, "{label} OFF");
+    }
+    ch.set_allow_external_command_cross_source_tools(true);
+
+    let priv_scope = ch.conv_command_tool_scope(WS, &orig_priv).unwrap().unwrap();
+    assert!(priv_scope.owner_only);
+    assert_eq!(priv_scope.boundary, CommandBoundary::Private);
+    assert_eq!(priv_scope.tier, CommandToolTier::FullReadOnly);
+}
+
+#[tokio::test]
+async fn command_im_history_e2e_pages_1050_remote_messages_backfill_and_forwards() {
+    use steve_channel_api::{
+        ContentBlock, ContentProvenance, ForwardExpandRef, ForwardedBundle, ForwardedItem,
+        MessageContent,
+    };
+    use steve_channels::adapters::ext_ws::ExtWs;
+    use steve_channels::im_conv_mcp::{HISTORY, Scope, call};
+    use steve_store::channel_spaces::account_settings::{self, Mode};
+
+    let core = Arc::new(FakeCore::default());
+    let flow_setup = FlowSetup::new(core);
+    let env = TestEnv::new(|r| {
+        flow_setup.register(r);
+        connections::register(r);
+    });
+    env.gateway.script("", r#"{"verdict":"safe","why":"ok"}"#);
+    let keys = tempfile::tempdir().expect("tmp");
+    let vault = Vault::new(
+        env.store().clone(),
+        Arc::new(FileKeyStore::open(keys.path()).expect("keys")),
+    );
+    let ext = Arc::new(ExtWs::new());
+    let conns = Connections::builder(
+        env.modules.clone(),
+        vault,
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .provider(ext.clone())
+    .build();
+    let flow = flow_setup
+        .connections(conns.clone())
+        .build(env.modules.clone(), Arc::new(LinearExecutor));
+
+    struct CountingThread {
+        store: Store,
+        turns: Mutex<Vec<String>>,
+    }
+    impl steve_channels::conversations::Thread for CountingThread {
+        fn say(
+            &self,
+            ws: &str,
+            turn: steve_channels::conversations::Turn,
+        ) -> Result<steve_channels::conversations::SayReceipt, String> {
+            let id = self
+                .store
+                .messages()
+                .add(ws, "me", &turn.text, None, &turn.meta, &turn.space)
+                .map_err(|e| e.to_string())?;
+            self.turns.lock().unwrap().push(id.clone());
+            Ok(steve_channels::conversations::SayReceipt::accepted(id))
+        }
+    }
+
+    let thread = Arc::new(CountingThread {
+        store: env.store().clone(),
+        turns: Mutex::new(Vec::new()),
+    });
+    let ch = Channels::builder(env.modules.clone(), conns.clone(), Arc::new(flow))
+        .adapter(ext)
+        .thread(thread.clone())
+        .build();
+    let store = env.store();
+    let total = 1050usize;
+    let now = ch.now();
+    let base_ms = now - (total as i64) * 1_000 - 10_000;
+    let me_id = ME.to_string();
+
+    let (conn_id, _owner_party_id) = store
+        .write(|w| -> steve_store::Result<(String, String)> {
+            let me_party = steve_modules::contacts::service::ensure_base(w, &caller(WS, ME))
+                .expect("owner base party");
+            steve_store::Systems(w).upsert_declared(
+                steve_channels::adapters::ext_ws::SYSTEM,
+                steve_channels::adapters::ext_ws::SYSTEM_LABEL,
+                "ext_ws",
+                now,
+            )?;
+            let acc = steve_store::Accounts(w).insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: steve_channels::adapters::ext_ws::SYSTEM.into(),
+                    family: steve_channels::adapters::ext_ws::SYSTEM.into(),
+                    party_id: me_party.id.clone(),
+                    kind: "personal".into(),
+                    handle: "fake-realm-1:id:ou_owner".into(),
+                    handle_display: "fake-realm-1:id:ou_owner".into(),
+                    display_name: "Owner".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let cid = steve_store::uid("con");
+            steve_store::Connections(w).insert(&steve_store::ConnRow {
+                id: cid.clone(),
+                workspace_id: WS.into(),
+                account_id: acc.id,
+                adapter: "ext_ws".into(),
+                auth: "credential".into(),
+                granted_scopes: Vec::new(),
+                caps: vec!["msg.receive".into(), "msg.send_as_user".into()],
+                disabled_caps: Vec::new(),
+                credential_item: None,
+                status: "ok".into(),
+                health: steve_store::HealthState::default(),
+                config: serde_json::json!({"channel_messaging": true}),
+                last_sync: None,
+                created_by: me_id.clone(),
+                revision: 1,
+                created: now,
+                updated: now,
+            })?;
+            account_settings::initialize(
+                w,
+                WS,
+                &cid,
+                Mode::Own.code(),
+                &serde_json::json!([]),
+                now,
+            )?;
+            Ok((cid, me_party.id))
+        })
+        .unwrap();
+
+    steve_store::testkit::channels::seed::connections::set_channel_trigger(
+        store,
+        &serde_json::json!({
+            "on": true, "words": ["/a"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true
+        })
+        .to_string(),
+        &conn_id,
+    )
+    .unwrap();
+
+    let driver = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    driver.set_self_principal(PrincipalRef::human("ou_owner", "Owner"));
+    let mut caps_no_expand = CapabilityProfile::DelegatedUser.capabilities();
+    if let steve_channel_api::CapabilityState::Available { ref mut spec, .. } =
+        caps_no_expand.history
+    {
+        spec.supports_forward_expand = false;
+    }
+    driver.set_capabilities(caps_no_expand.clone());
+    let bound =
+        v2_session::register_v2_driver(&ch, WS, &conn_id, driver.clone(), Duration::from_secs(5))
+            .await
+            .expect("v2 driver");
+
+    let remote_sp = RemoteSpaceId::new("oc_hist_1050");
+    let space_meta = SpaceMetadata {
+        space_id: remote_sp.clone(),
+        kind: V2SpaceKind::Group,
+        name: "1050-msg Group".into(),
+        topic: None,
+        avatar_url: None,
+        avatar_asset_id: None,
+        member_count: Some(2),
+        human_member_count: Some(2),
+        bot_member_count: Some(0),
+        external_boundary: ExternalBoundary::InternalOnly,
+        shared_space_key: None,
+        archived: false,
+        native_url: None,
+    };
+    driver.upsert_space(
+        space_meta.clone(),
+        vec![
+            SpaceMember {
+                principal: PrincipalRef::human("ou_owner", "Owner"),
+                role: MemberRole::Owner,
+                joined_at: None,
+            },
+            SpaceMember {
+                principal: PrincipalRef::human("ou_peer", "李雷"),
+                role: MemberRole::Member,
+                joined_at: None,
+            },
+        ],
+        true,
+    );
+    let InboundV2Outcome::SpaceSynced { space_id } = inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_hist_sp",
+            now,
+            InboundEvent::SpaceUpdated(SpaceUpdatedEvent {
+                space_id: remote_sp.clone(),
+                change: SpaceChangeKind::Joined,
+                metadata: Some(space_meta),
+            }),
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected SpaceSynced");
+    };
+
+    // Seed 1,050 remote messages in FakeChannelDriver including a 12-message same-ms burst (idx 500..512).
+    // Only the newest 20 (idx 1030..1050) are delivered as initial local SQLite messages.
+    let burst_ts = base_ms + 500_000;
+    for idx in 0..total {
+        let ts = if (500..512).contains(&idx) {
+            burst_ts
+        } else {
+            base_ms + (idx as i64) * 1_000
+        };
+        let pid = format!("om_h_{idx:04}");
+        let content = if idx == 42 {
+            MessageContent::from_blocks(
+                vec![ContentBlock::ForwardedBundle {
+                    bundle: ForwardedBundle {
+                        title: Some("合并转发标题".into()),
+                        item_count: 1,
+                        items: vec![ForwardedItem {
+                            sender: PrincipalRef::human("ou_peer_f", "王五"),
+                            created_at: TimestampMs::new(ts),
+                            content: MessageContent::plain("FORWARDED_INLINE_BODY"),
+                        }],
+                        expand_ref: None,
+                        native_url: None,
+                    },
+                }],
+                ContentProvenance::default(),
+            )
+        } else if idx == 43 {
+            MessageContent::from_blocks(
+                vec![ContentBlock::ForwardedBundle {
+                    bundle: ForwardedBundle {
+                        title: Some("待展开转发".into()),
+                        item_count: 1,
+                        items: Vec::new(),
+                        expand_ref: Some(ForwardExpandRef::new("fwd_exp_43")),
+                        native_url: None,
+                    },
+                }],
+                ContentProvenance::default(),
+            )
+        } else {
+            MessageContent::plain(format!("HIST_TAG_{idx:04}"))
+        };
+        let ev = MessageCreatedEvent {
+            locator: MessageLocator::from_platform(
+                remote_sp.clone(),
+                PlatformMessageId::new(pid.clone()),
+            ),
+            thread_id: None,
+            root_locator: None,
+            reply_to: None,
+            sender: PrincipalRef::human("ou_peer", "李雷"),
+            actor_origin: ActorOrigin::Peer,
+            content,
+            created_at: TimestampMs::new(ts),
+            edited_at: None,
+            mentions_self: false,
+            is_backfill: false,
+            reactions: vec![],
+            deleted: None,
+        };
+        driver.seed_history_message(ev.clone());
+        if idx >= total - 20 {
+            inbound_v2::handle_envelope(
+                &ch,
+                WS,
+                &bound,
+                env_of(
+                    &format!("ev_in_{idx}"),
+                    now,
+                    InboundEvent::MessageCreated(ev),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    driver.seed_forward(
+        ForwardExpandRef::new("fwd_exp_43"),
+        ForwardedBundle {
+            title: Some("展开后的合并转发".into()),
+            item_count: 1,
+            items: vec![ForwardedItem {
+                sender: PrincipalRef::human("ou_peer_f2", "赵六"),
+                created_at: TimestampMs::new(base_ms + 43_000),
+                content: MessageContent::plain("EXPANDED_FORWARD_SECRET_LINE"),
+            }],
+            expand_ref: None,
+            native_url: None,
+        },
+    );
+
+    // Owner `/a` triggers 1 turn in the group.
+    let cmd_ts = now + 5_000;
+    let cmd_outcome = inbound_v2::handle_envelope(
+        &ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_hist_cmd",
+            cmd_ts,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_platform(
+                    remote_sp.clone(),
+                    PlatformMessageId::new("om_hist_cmd"),
+                ),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("ou_owner", "Owner"),
+                actor_origin: ActorOrigin::SelfManual,
+                content: MessageContent::plain("/a 总结这 1050 条消息"),
+                created_at: TimestampMs::new(cmd_ts),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(cmd_outcome, InboundV2Outcome::StoredMessage { .. }),
+        "expected StoredMessage for owner /a, got {cmd_outcome:?}"
+    );
+    let turns_before = thread.turns.lock().unwrap().len();
+    assert_eq!(turns_before, 1);
+
+    let scope = Scope {
+        ws: WS.into(),
+        space_id: space_id.clone(),
+        owner_only: false,
+        viewer_user: Some(ME.into()),
+    };
+
+    // Unknown/foreign `space` arg is refused.
+    assert!(
+        call(
+            &ch,
+            &scope,
+            HISTORY,
+            &serde_json::json!({"space": "spc_other"})
+        )
+        .await
+        .is_err()
+    );
+
+    // Page backward with `limit: 200` until end marker -> recovers all 1,050 unique remote messages
+    // including the same-ms burst, with inline ForwardedBundle + unexpanded fallback note.
+    let mut seen_indices = std::collections::BTreeSet::new();
+    let mut saw_unexpanded_forward = false;
+    let mut before: Option<String> = None;
+    let mut remote_page_token: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        let mut args = serde_json::json!({"limit": 200});
+        if let Some(ref b) = before {
+            args["before"] = serde_json::json!(b);
+        }
+        if let Some(ref t) = remote_page_token {
+            args["remote_page_token"] = serde_json::json!(t);
+        }
+        let ans = call(&ch, &scope, HISTORY, &args).await.unwrap();
+        assert!(
+            pages < 60,
+            "infinite paging loop detected: seen={} before={before:?} token={remote_page_token:?} ans=\n{}",
+            seen_indices.len(),
+            ans.text
+        );
+        for line in ans.text.lines() {
+            if let Some(pos) = line.find("HIST_TAG_") {
+                let code = &line[pos + "HIST_TAG_".len()..pos + "HIST_TAG_".len() + 4];
+                let idx: usize = code.parse().unwrap();
+                assert!(
+                    seen_indices.insert(idx),
+                    "duplicate index {idx} returned across history pages"
+                );
+            }
+            if line.contains("FORWARDED_INLINE_BODY") {
+                assert!(seen_indices.insert(42));
+            }
+            if line.contains("待展开转发") {
+                assert!(seen_indices.insert(43));
+                saw_unexpanded_forward = line.contains("插件暂未提供展开内容");
+            }
+        }
+        let next_before = ans
+            .text
+            .split("before=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .map(str::to_string);
+        let next_token = ans
+            .text
+            .split("remote_page_token=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .map(str::to_string);
+        if next_before.is_none() || ans.text.contains("已到本会话最早可见消息") {
+            break;
+        }
+        before = next_before;
+        remote_page_token = next_token;
+    }
+    assert_eq!(
+        seen_indices.len(),
+        total,
+        "missing indices across 1050 history messages (got {})",
+        seen_indices.len()
+    );
+    assert!(saw_unexpanded_forward);
+    assert!(driver.history_call_count() > 0);
+    // Backfill must never fire extra trigger/reply turns.
+    assert_eq!(thread.turns.lock().unwrap().len(), turns_before);
+
+    // Pass 2: under `#1050` OP-1, Pass 1's token-driven exhausted fetch did not poison the shared
+    // `page_token: None` exhausted cache. Interior SQLite pages use 0 RPCs; the oldest-boundary
+    // page uses 1 clean no-token RPC to confirm exhaustion and warm `slot.exhausted`, after which
+    // Pass 3 serves the entire synced range from SQLite with 0 extra RPCs.
+    let rpcs_after_pass1 = driver.history_call_count();
+    for pass in [2u8, 3u8] {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut before_p: Option<String> = None;
+        let mut remote_token_p: Option<String> = None;
+        for _ in 0..60 {
+            let mut args = serde_json::json!({"limit": 200});
+            if let Some(ref b) = before_p {
+                args["before"] = serde_json::json!(b);
+            }
+            if let Some(ref t) = remote_token_p {
+                args["remote_page_token"] = serde_json::json!(t);
+            }
+            let ans = call(&ch, &scope, HISTORY, &args).await.unwrap();
+            for line in ans.text.lines() {
+                if let Some(pos) = line.find("HIST_TAG_") {
+                    let code = &line[pos + "HIST_TAG_".len()..pos + "HIST_TAG_".len() + 4];
+                    let idx: usize = code.parse().unwrap();
+                    seen.insert(idx);
+                } else if line.contains("FORWARDED_INLINE_BODY") {
+                    seen.insert(42);
+                } else if line.contains("待展开转发") {
+                    seen.insert(43);
+                }
+            }
+            let next_before = ans
+                .text
+                .split("before=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .map(str::to_string);
+            let next_token = ans
+                .text
+                .split("remote_page_token=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .map(str::to_string);
+            if next_before.is_none() || ans.text.contains("已到本会话最早可见消息") {
+                break;
+            }
+            before_p = next_before;
+            remote_token_p = next_token;
+        }
+        assert_eq!(seen.len(), total, "pass {pass} missing indices");
+        assert_eq!(
+            driver.history_call_count(),
+            rpcs_after_pass1 + 1,
+            "pass {pass}: OP-1 warms no-token exhausted cache on pass 2 (+1 RPC) and pass 3 must serve from SQLite with 0 extra RPCs"
+        );
+    }
+
+    // Verify all 1,050+ synced messages are stored locally in `chan_messages` and triggered 0 rules.
+    let local_count = store
+        .read(|r| steve_store::channel_message_repo::history::page_before(r, &space_id, None, 2000))
+        .unwrap()
+        .len();
+    assert!(
+        local_count >= total,
+        "expected >=1050 stored rows in chan_messages after paging, got {local_count}"
+    );
+
+    // Enabling `supports_forward_expand` lets `steve_im_history` expand `ForwardExpandRef` live.
+    let mut caps_expand = caps_no_expand;
+    if let steve_channel_api::CapabilityState::Available { ref mut spec, .. } = caps_expand.history
+    {
+        spec.supports_forward_expand = true;
+    }
+    bound.update_capabilities(caps_expand.clone());
+    driver.set_capabilities(caps_expand);
+    let forward_ts = base_ms + 43_500;
+    let expanded_page = call(
+        &ch,
+        &scope,
+        HISTORY,
+        &serde_json::json!({"before": format!("{forward_ts}:z"), "limit": 5}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        expanded_page.text.contains("EXPANDED_FORWARD_SECRET_LINE"),
+        "supports_forward_expand=true should render expanded forward items:\n{}",
+        expanded_page.text
+    );
+}
+
+#[derive(Default)]
+struct WarnCapture {
+    entries: Mutex<Vec<(Option<String>, Option<String>)>>,
+}
+
+struct WarnFieldVisitor {
+    reason: Option<String>,
+    detail: Option<String>,
+}
+
+impl tracing::field::Visit for WarnFieldVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "reason" && self.reason.is_none() {
+            self.reason = Some(format!("{value:?}").trim_matches('"').to_string());
+        } else if field.name() == "detail" && self.detail.is_none() {
+            self.detail = Some(format!("{value:?}").trim_matches('"').to_string());
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "reason" {
+            self.reason = Some(value.to_string());
+        } else if field.name() == "detail" {
+            self.detail = Some(value.to_string());
+        }
+    }
+}
+
+struct WarnSubscriber(Arc<WarnCapture>);
+
+impl tracing::Subscriber for WarnSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() <= tracing::Level::WARN {
+            let mut visitor = WarnFieldVisitor {
+                reason: None,
+                detail: None,
+            };
+            event.record(&mut visitor);
+            if visitor.reason.is_some() || visitor.detail.is_some() {
+                self.0
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .push((visitor.reason, visitor.detail));
+            }
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+type LocalMetricCounts =
+    Arc<Mutex<std::collections::BTreeMap<(String, Vec<(String, String)>), u64>>>;
+
+struct LocalCounterHandle {
+    counts: LocalMetricCounts,
+    key: (String, Vec<(String, String)>),
+}
+
+impl metrics::CounterFn for LocalCounterHandle {
+    fn increment(&self, value: u64) {
+        *self
+            .counts
+            .lock()
+            .unwrap()
+            .entry(self.key.clone())
+            .or_insert(0) += value;
+    }
+
+    fn absolute(&self, value: u64) {
+        self.counts.lock().unwrap().insert(self.key.clone(), value);
+    }
+}
+
+#[derive(Clone, Default)]
+struct LocalMetricRecorder {
+    counts: LocalMetricCounts,
+}
+
+impl metrics::Recorder for LocalMetricRecorder {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        let mut labels: Vec<(String, String)> = key
+            .labels()
+            .map(|l| (l.key().to_owned(), l.value().to_owned()))
+            .collect();
+        labels.sort();
+        metrics::Counter::from_arc(Arc::new(LocalCounterHandle {
+            counts: self.counts.clone(),
+            key: (key.name().to_owned(), labels),
+        }))
+    }
+    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+    fn register_histogram(
+        &self,
+        _: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+fn local_metric_count(counts: &LocalMetricCounts, path: &str, result: &str) -> u64 {
+    let mut labels = vec![
+        ("path".to_string(), path.to_string()),
+        ("result".to_string(), result.to_string()),
+    ];
+    labels.sort();
+    counts
+        .lock()
+        .unwrap()
+        .get(&("steve_channel_v2_write_gate_total".to_string(), labels))
+        .copied()
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn enforce_write_gate_detailed_records_reasons_logs_metrics_and_owner_command_precedence() {
+    use steve_channels::outbound_v2::{WriteGateReason, enforce_write_gate_detailed};
+
+    let h = setup_harness();
+    let store = h.env.store();
+    let now = h.ch.now();
+
+    let (own_space, _) = seed_space_and_msg(store, &h.own_con, "oc_det_own", "om_det_own", now);
+    // Second distinct space triggers DisclosureBlocked when mentioned in a non-Private space.
+    store
+        .write(|w| {
+            registration::create(
+                w,
+                &registration::Space {
+                    ws: WS,
+                    system: FakeChannel::SYSTEM,
+                    connection: &h.own_con,
+                    kind: "group",
+                    external: "oc_det_secret",
+                    name: "ConfidentialProjectAlpha",
+                    member_count: 3,
+                    bot_count: Some(1),
+                    membership_verified_conn: None,
+                    has_external: false,
+                    disclosure: "internal",
+                    participation_mode: steve_types::ParticipationMode::Active,
+                    platform: Some("example"),
+                    now: now + 1,
+                },
+            )
+        })
+        .unwrap();
+
+    let own_fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let own_hello = own_fake.hello().await.unwrap();
+    let own_bound =
+        h.ch.drivers()
+            .register(&h.own_con, own_fake.clone(), own_hello);
+
+    let recorder = LocalMetricRecorder::default();
+    let counts = recorder.counts.clone();
+    let warn_capture = Arc::new(WarnCapture::default());
+    let subscriber = WarnSubscriber(warn_capture.clone());
+
+    tracing::subscriber::with_default(subscriber, || {
+        metrics::with_local_recorder(&recorder, || {
+            // 1. ParticipationMode::Off blocks MatchingHubMode, DelegatedUserProxy, and ThreadAppend,
+            //    while permitting SendIntent + OwnerCommand.
+            store
+                .write(|w| {
+                    space_prefs::set_participation_mode(
+                        w,
+                        &own_space,
+                        steve_types::ParticipationMode::Off,
+                        true,
+                        1,
+                        now + 2,
+                    )
+                })
+                .unwrap();
+
+            for (path, req) in [
+                (
+                    WriteGatePath::SendIntent,
+                    WriteGateRequirement::MatchingHubMode,
+                ),
+                (
+                    WriteGatePath::SendIntent,
+                    WriteGateRequirement::DelegatedUserProxy,
+                ),
+                (
+                    WriteGatePath::ThreadAppend,
+                    WriteGateRequirement::DelegatedUserProxy,
+                ),
+            ] {
+                let err = enforce_write_gate_detailed(
+                    path,
+                    store,
+                    &own_bound,
+                    &WriteGateCx {
+                        ws: WS,
+                        connection_id: &h.own_con,
+                        hub_space_id: &own_space,
+                        now_ms: now + 3,
+                        requirement: req,
+                        text: Some("normal text"),
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(err.reason, WriteGateReason::SpaceOff);
+                assert!(err.user_message().contains("[hub_write_gate space_off]"));
+            }
+            assert_eq!(local_metric_count(&counts, "send_intent", "space_off"), 2);
+            assert_eq!(local_metric_count(&counts, "thread_append", "space_off"), 1);
+
+            let ok_hello = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 4,
+                    requirement: WriteGateRequirement::OwnerCommand,
+                    text: Some("owner /a reply"),
+                },
+            )
+            .expect("OwnerCommand allowed when participation_mode=off");
+            assert_eq!(ok_hello.auth_state, AuthState::Ready);
+            assert_eq!(local_metric_count(&counts, "send_intent", "allowed"), 1);
+
+            // Attention::Blocked outranks OwnerCommand (屏蔽 > /bot).
+            store
+                .write(|w| {
+                    space_prefs::set(w, WS, &own_space, Preference::Attention("blocked"), now + 5)
+                })
+                .unwrap();
+            let blocked_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 6,
+                    requirement: WriteGateRequirement::OwnerCommand,
+                    text: Some("owner /a reply"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(blocked_err.reason, WriteGateReason::SpaceAttentionBlocked);
+            assert!(
+                blocked_err
+                    .user_message()
+                    .contains("[hub_write_gate space_attention_blocked]")
+            );
+            assert_eq!(
+                local_metric_count(&counts, "send_intent", "space_attention_blocked"),
+                1
+            );
+
+            // Restore normal prefs.
+            store
+                .write(|w| {
+                    space_prefs::set(
+                        w,
+                        WS,
+                        &own_space,
+                        Preference::Attention("realtime"),
+                        now + 7,
+                    )?;
+                    space_prefs::set_participation_mode(
+                        w,
+                        &own_space,
+                        steve_types::ParticipationMode::Active,
+                        true,
+                        2,
+                        now + 7,
+                    )
+                })
+                .unwrap();
+
+            // 2. WriteBlocked with polluted raw why: user_message suppresses raw "-32006" /
+            //    "只读：渠道服务不允许发送" while tracing::warn! logs the cached detail.
+            let polluted_why = "只读：渠道服务不允许发送 [ext_ws write_forbidden (-32006)]";
+            store
+                .write(|w| {
+                    steve_channels::write_blocks::record(
+                        w,
+                        WS,
+                        &h.own_con,
+                        &own_space,
+                        BlockScope::Target,
+                        polluted_why,
+                        now + 8,
+                    )
+                })
+                .unwrap();
+            let wb_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 9,
+                    requirement: WriteGateRequirement::MatchingHubMode,
+                    text: Some("hello"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(wb_err.reason, WriteGateReason::WriteBlocked);
+            let wb_msg = wb_err.user_message();
+            assert!(wb_msg.contains("[hub_write_gate write_blocked]"));
+            assert!(!wb_msg.contains("只读：渠道服务不允许发送"));
+            assert!(!wb_msg.contains("-32006"));
+            assert_eq!(
+                local_metric_count(&counts, "send_intent", "write_blocked"),
+                1
+            );
+            assert!(
+                warn_capture
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(r, d)| r.as_deref() == Some("write_blocked")
+                        && d.as_deref().is_some_and(|s| s.contains(polluted_why)))
+            );
+            store
+                .write(|w| steve_channels::write_blocks::lift_connection(w, &h.own_con, true))
+                .unwrap();
+
+            // 3. DisclosureBlocked.
+            let disc_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 10,
+                    requirement: WriteGateRequirement::MatchingHubMode,
+                    text: Some("Please check ConfidentialProjectAlpha details"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(disc_err.reason, WriteGateReason::DisclosureBlocked);
+            assert!(
+                disc_err
+                    .user_message()
+                    .contains("[hub_write_gate disclosure_blocked]")
+            );
+            assert_eq!(
+                local_metric_count(&counts, "send_intent", "disclosure_blocked"),
+                1
+            );
+
+            // 4. SpaceInactive.
+            store
+                .write(|w| {
+                    registration::set_state(w, &own_space, registration::State::Archived, now + 11)
+                })
+                .unwrap();
+            let inactive_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 12,
+                    requirement: WriteGateRequirement::MatchingHubMode,
+                    text: Some("hi"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(inactive_err.reason, WriteGateReason::SpaceInactive);
+            assert!(
+                inactive_err
+                    .user_message()
+                    .contains("[hub_write_gate space_inactive]")
+            );
+            assert_eq!(
+                local_metric_count(&counts, "send_intent", "space_inactive"),
+                1
+            );
+            store
+                .write(|w| {
+                    registration::set_state(w, &own_space, registration::State::Active, now + 13)
+                })
+                .unwrap();
+
+            // 5. MissingCap.
+            store
+                .write(|w| {
+                    let mut row = steve_store::Connections(w).get(&h.own_con)?.unwrap();
+                    row.caps.retain(|c| c != "msg.send_as_user");
+                    steve_store::Connections(w).update(&row, now + 14)
+                })
+                .unwrap();
+            let cap_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 15,
+                    requirement: WriteGateRequirement::MatchingHubMode,
+                    text: Some("hi"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(cap_err.reason, WriteGateReason::MissingCap);
+            assert!(
+                cap_err
+                    .user_message()
+                    .contains("[hub_write_gate missing_cap]")
+            );
+            assert_eq!(local_metric_count(&counts, "send_intent", "missing_cap"), 1);
+
+            // 6. ConfigWritePolicyForbidden.
+            store
+                .write(|w| {
+                    let mut row = steve_store::Connections(w).get(&h.own_con)?.unwrap();
+                    row.config["write_policy"] = serde_json::json!("forbidden");
+                    steve_store::Connections(w).update(&row, now + 16)
+                })
+                .unwrap();
+            let cfg_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &own_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: &h.own_con,
+                    hub_space_id: &own_space,
+                    now_ms: now + 17,
+                    requirement: WriteGateRequirement::MatchingHubMode,
+                    text: Some("hi"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(cfg_err.reason, WriteGateReason::ConfigWritePolicyForbidden);
+            assert!(
+                cfg_err
+                    .user_message()
+                    .contains("[hub_write_gate config_write_policy_forbidden]")
+            );
+            assert_eq!(
+                local_metric_count(&counts, "send_intent", "config_write_policy_forbidden"),
+                1
+            );
+
+            // 7. AuthNotReady(AuthState::Degraded) maps to UpstreamUnavailable + Backoff.
+            let mut deg_hello = own_bound.effective_hello();
+            deg_hello.auth_state = AuthState::Degraded;
+            let deg_bound =
+                DriverRegistry::new().register("c_deg_only", own_fake.clone(), deg_hello);
+            let deg_err = enforce_write_gate_detailed(
+                WriteGatePath::SendIntent,
+                store,
+                &deg_bound,
+                &WriteGateCx {
+                    ws: WS,
+                    connection_id: "c_deg_only",
+                    hub_space_id: &own_space,
+                    now_ms: now + 18,
+                    requirement: WriteGateRequirement::MatchingHubMode,
+                    text: Some("hi"),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(deg_err.reason, WriteGateReason::AuthNotReady);
+            assert_eq!(deg_err.auth_state, Some(AuthState::Degraded));
+            assert_eq!(
+                deg_err.channel_error.code,
+                ChannelErrorCode::UpstreamUnavailable
+            );
+            assert_eq!(deg_err.channel_error.retry, RetryDirective::Backoff);
+            assert!(
+                deg_err
+                    .user_message()
+                    .contains("[hub_write_gate auth_not_ready]")
+            );
+            assert_eq!(
+                local_metric_count(&counts, "send_intent", "auth_not_ready"),
+                1
+            );
+        });
+    });
+
+    let reasons: Vec<String> = warn_capture
+        .entries
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(r, _)| r.clone())
+        .collect();
+    for expected in [
+        "space_off",
+        "space_attention_blocked",
+        "write_blocked",
+        "disclosure_blocked",
+        "space_inactive",
+        "missing_cap",
+        "config_write_policy_forbidden",
+        "auth_not_ready",
+    ] {
+        assert!(
+            reasons.iter().any(|r| r == expected),
+            "expected warn log with reason={expected}, got {reasons:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn auth_state_changed_keeps_write_policy_and_blocks_until_ready() {
+    let h = setup_harness();
+    let store = h.env.store();
+    let now = h.ch.now();
+
+    let (own_space, _) = seed_space_and_msg(store, &h.own_con, "oc_add1_own", "om_add1_own", now);
+    let (sib_space, _) = seed_space_and_msg(store, &h.own_con, "oc_add1_sib", "om_add1_sib", now);
+
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let hello = fake.hello().await.unwrap();
+    let bound = h.ch.drivers().register(&h.own_con, fake, hello);
+
+    store
+        .write(|w| {
+            let mut row = steve_store::Connections(w).get(&h.own_con)?.unwrap();
+            row.config["write_policy"] = serde_json::json!("forbidden");
+            steve_store::Connections(w).update(&row, now + 1)?;
+            steve_channels::write_blocks::record(
+                w,
+                WS,
+                &h.own_con,
+                &own_space,
+                BlockScope::Connection,
+                "external -32006 readonly",
+                now + 1,
+            )?;
+            steve_channels::write_blocks::record(
+                w,
+                WS,
+                &h.own_con,
+                &own_space,
+                BlockScope::Target,
+                "target -32016 forbidden",
+                now + 1,
+            )
+        })
+        .unwrap();
+
+    // Non-Ready AuthStateChanged events must update `bound` in memory immediately while
+    // preserving persisted `config["write_policy"] = "forbidden"` and BOTH `write_blocks`.
+    for (idx, (auth_state, write_policy)) in [
+        (AuthState::Degraded, WritePolicy::Restricted),
+        (AuthState::Locked, WritePolicy::Restricted),
+        (AuthState::AuthRequired, WritePolicy::Allowed),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ev_id = format!("ev_add1_non_ready_{idx}");
+        inbound_v2::handle_envelope(
+            &h.ch,
+            WS,
+            &bound,
+            env_of(
+                &ev_id,
+                now + 10 + idx as i64,
+                InboundEvent::AuthStateChanged(AuthStateEvent {
+                    auth_state,
+                    write_policy,
+                    reason_code: Some("transient".into()),
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bound.effective_hello().auth_state, auth_state);
+        assert_eq!(bound.effective_hello().write_policy, write_policy);
+
+        let row = store
+            .read(|r| steve_store::Connections(r).get(&h.own_con))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.config.get("write_policy").and_then(|v| v.as_str()),
+            Some("forbidden"),
+            "non-ready {auth_state:?}/{write_policy:?} must not overwrite write_policy"
+        );
+        store
+            .read(|r| -> steve_store::Result<()> {
+                assert!(
+                    steve_channels::write_blocks::active(r, &h.own_con, &sib_space, now + 100)?
+                        .is_some(),
+                    "non-ready {auth_state:?} must keep EVERY_CHAT block on sibling space"
+                );
+                assert!(
+                    steve_channels::write_blocks::active(r, &h.own_con, &own_space, now + 100)?
+                        .is_some(),
+                    "non-ready {auth_state:?} must keep Target block"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // Ready + Forbidden persists "forbidden" and keeps BOTH blocks.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_add1_ready_forbidden",
+            now + 20,
+            InboundEvent::AuthStateChanged(AuthStateEvent {
+                auth_state: AuthState::Ready,
+                write_policy: WritePolicy::Forbidden,
+                reason_code: Some("confirmed_readonly".into()),
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    store
+        .read(|r| -> steve_store::Result<()> {
+            assert!(
+                steve_channels::write_blocks::active(r, &h.own_con, &sib_space, now + 100)?
+                    .is_some()
+            );
+            assert!(
+                steve_channels::write_blocks::active(r, &h.own_con, &own_space, now + 100)?
+                    .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // Ready + Restricted updates write_policy="restricted" and lifts EVERY_CHAT only, keeping Target.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_add1_ready_restricted",
+            now + 21,
+            InboundEvent::AuthStateChanged(AuthStateEvent {
+                auth_state: AuthState::Ready,
+                write_policy: WritePolicy::Restricted,
+                reason_code: None,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let row = store
+        .read(|r| steve_store::Connections(r).get(&h.own_con))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.config.get("write_policy").and_then(|v| v.as_str()),
+        Some("restricted")
+    );
+    store
+        .read(|r| -> steve_store::Result<()> {
+            assert_eq!(
+                steve_channels::write_blocks::active(r, &h.own_con, &sib_space, now + 100)?,
+                None,
+                "Ready + Restricted must lift EVERY_CHAT connection block"
+            );
+            assert!(
+                steve_channels::write_blocks::active(r, &h.own_con, &own_space, now + 100)?
+                    .is_some(),
+                "Ready + Restricted must preserve Target block"
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // Re-record EVERY_CHAT, then Ready + Allowed lifts BOTH EVERY_CHAT and Target blocks.
+    store
+        .write(|w| {
+            steve_channels::write_blocks::record(
+                w,
+                WS,
+                &h.own_con,
+                &own_space,
+                BlockScope::Connection,
+                "external -32006 readonly again",
+                now + 22,
+            )
+        })
+        .unwrap();
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &bound,
+        env_of(
+            "ev_add1_ready_allowed",
+            now + 23,
+            InboundEvent::AuthStateChanged(AuthStateEvent {
+                auth_state: AuthState::Ready,
+                write_policy: WritePolicy::Allowed,
+                reason_code: None,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let row = store
+        .read(|r| steve_store::Connections(r).get(&h.own_con))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.config.get("write_policy").and_then(|v| v.as_str()),
+        Some("allowed")
+    );
+    store
+        .read(|r| -> steve_store::Result<()> {
+            assert_eq!(
+                steve_channels::write_blocks::active(r, &h.own_con, &sib_space, now + 100)?,
+                None
+            );
+            assert_eq!(
+                steve_channels::write_blocks::active(r, &h.own_con, &own_space, now + 100)?,
+                None
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_v2_persists_root_id_without_backfilling_thread_key() {
+    let h = setup_harness();
+    let store = h.env.store();
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let (space_id, root_msg_id) = seed_space_and_msg(
+        store,
+        &h.own_con,
+        DEFAULT_GROUP_SPACE,
+        "om_v2_root_origin",
+        now,
+    );
+
+    let fake = Arc::new(FakeChannelDriver::new(CapabilityProfile::DelegatedUser));
+    let v2_bound =
+        v2_session::register_v2_driver(&h.ch, WS, &h.own_con, fake, Duration::from_secs(5))
+            .await
+            .expect("register v2 driver");
+
+    let remote_space = RemoteSpaceId::new(DEFAULT_GROUP_SPACE);
+    let outcome = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &v2_bound,
+        env_of(
+            "ev_v2_root_reply_1",
+            now + 10,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_platform(
+                    remote_space.clone(),
+                    PlatformMessageId::new("om_v2_reply_child"),
+                ),
+                thread_id: None,
+                root_locator: Some(MessageLocator::from_platform(
+                    remote_space.clone(),
+                    PlatformMessageId::new("om_v2_root_origin"),
+                )),
+                reply_to: Some(MessageLocator::from_platform(
+                    remote_space,
+                    PlatformMessageId::new("om_v2_root_origin"),
+                )),
+                sender: PrincipalRef::human(DEFAULT_PEER_ID, "Ada"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("plain quote reply without native thread"),
+                created_at: TimestampMs::new(now + 10),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("ingest v2 quoted reply");
+
+    let InboundV2Outcome::StoredMessage { message_id, .. } = outcome else {
+        panic!("expected StoredMessage, got {outcome:?}");
+    };
+    assert_ne!(message_id, root_msg_id);
+
+    let (persisted_root, src, by_root) = store
+        .read(|r| {
+            let root = ingress::root_id_of(r, &space_id, &message_id)?;
+            let src = ingress::source(r, WS, &message_id)?;
+            let ids = ingress::list_ids_by_root(r, &space_id, "om_v2_root_origin", 10)?;
+            Ok::<_, StoreError>((root, src, ids))
+        })
+        .expect("read persisted root_id via store contract");
+
+    assert_eq!(persisted_root.as_deref(), Some("om_v2_root_origin"));
+    assert_eq!(
+        src.and_then(|s| s.thread),
+        None,
+        "quote reply without native thread_id must keep thread_key = NULL"
+    );
+    assert_eq!(by_root, vec![message_id]);
 }

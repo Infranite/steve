@@ -1,35 +1,27 @@
-/* Devices · Nodes (#/devices/nodes): every computer that runs sessions for this Hub, one card each, its own Node first.
- * A card leads with what needs doing (at most two lines), then four figures with their last hour: CPU load, memory,
- * network throughput and session tokens, and at the foot what its agents are doing and its harnesses.
- * The whole card opens the Node's page. Unpaired Nodes fold away under the cards. */
-import type { ReactNode } from "react"
-import { ChevronRightIcon, LaptopIcon, MonitorIcon, PlusIcon, ServerIcon } from "lucide-react"
+/* Settings · My devices · Machines list (#/settings/mydevices): one 2-line clickable row/card per Node (local first),
+ * strictly obeying: 1 card = 1 entry, zero decorative machine icons, compact inline load bars,
+ * HoverCard on bound Bots, and collapsible archived-empty-device footer. */
+import { PlusIcon } from "lucide-react"
 import { useT } from "@/i18n"
 import { num } from "@/i18n/format"
-import { useNow } from "@/lib/use-now"
+import { ActorAvatar } from "@/components/actor-avatar"
 import { Button } from "@/components/ui/button"
-import { Card } from "@/components/affect/card-clean"
 import { HoverCard } from "@/components/affect/hover-card-clean"
+import { Tooltip } from "@/components/affect/tooltip-clean"
 import { go, Loading, openSheet } from "@/ui"
 import { deviceWorkEvidence, useStore } from "@/store"
-import type { RVitals } from "@/api"
-import { hostLine, hostOf, linkRoute, loadPct, memPct, nodeAlerts, nodeStatus, one, type HostKind, type NodeView } from "@/device-model"
+import type { RNodeBoundBot, RVitals } from "@/api"
+import { fillTone, hostLine, hostOf, linkRoute, loadPct, memPct, nodeStatus, statusText, type NodeView } from "@/device-model"
 import { useDevices } from "@/devices-data"
 import { deviceGroups } from "@/devices-work"
 import { harnessSummary } from "@/node-harness-model"
-import { Alert, Chip, Spark, StatusBadge } from "@/devices-ui"
-import { nodeHref } from "@/node-detail-model"
+import { Chip, StatusDot } from "@/devices-ui"
+import { nodeHref, type NodeTab } from "@/node-detail-model"
 import { cn } from "cn"
 
-/** how many of the latest samples a card draws: the last hour at one a minute */
-const SPARK_POINTS = 60
-const GIB = 2 ** 30
-
-export const hostIcon = (k: HostKind) => (k === "mac" ? <LaptopIcon /> : k === "linux" ? <ServerIcon /> : <MonitorIcon />)
 export { nodeHref }
-/** a short reason a Node went offline: the first part of its last connection error */
 
-/** what its agents are doing, from the sessions the Hub tracks on it: none, or how many and how many at work */
+/** Active agent/session counts tracked on one Node. */
 export function agentsLine(v: NodeView): { n: number; working: number } {
   if (v.device && deviceWorkEvidence().loaded) {
     const g = deviceGroups(v.device.id)
@@ -38,131 +30,220 @@ export function agentsLine(v: NodeView): { n: number; working: number } {
   return { n: v.running ?? 0, working: v.running ?? 0 }
 }
 
-/** one of a card's four figures: its label, the value large, one quiet line and its last hour */
-function Metric({ label, value, sub, children, ...rest }: { label: ReactNode; value: ReactNode; sub?: ReactNode; children?: ReactNode } & { [k: `data-${string}`]: unknown }) {
+function LoadMeter({ label, pct }: { label: string; pct: number | null }) {
+  const fill = pct != null ? pct / 100 : null
+  const tone = fillTone(fill)
+  const clamped = pct == null ? 0 : Math.max(0, Math.min(100, pct))
   return (
-    <div className="flex min-w-0 flex-col gap-0.5" {...rest}>
-      <span className="type-footnote text-muted-foreground">{label}</span>
-      <span className="truncate type-headline tabular-nums text-foreground">{value}</span>
-      <span className="truncate type-footnote tabular-nums text-muted-foreground">{sub ?? " "}</span>
-      <div className="mt-1.5">{children}</div>
+    <span className="inline-flex items-center gap-1.5 tabular-nums text-muted-foreground">
+      <span>{label}</span>
+      <span className="text-foreground">{pct != null ? `${num(pct)}%` : "—"}</span>
+      <span className="devices-meter-track" aria-hidden>
+        <span
+          className="devices-meter-fill"
+          data-tone={tone}
+          style={{ width: `${pct != null ? clamped : 0}%` }}
+        />
+      </span>
+    </span>
+  )
+}
+
+function BoundBotsCard({ bots }: { bots: RNodeBoundBot[] }) {
+  const t = useT()
+  if (bots.length === 0) {
+    return (
+      <div className="max-w-72 type-footnote text-muted-foreground" data-node-bot-hovercard>
+        {t("devices:card.noBoundBots")}
+      </div>
+    )
+  }
+  return (
+    <div className="flex max-w-72 flex-col gap-2" data-node-bot-hovercard>
+      <div className="type-footnote font-medium text-foreground">{t("devices:card.boundBotsTitle")}</div>
+      <ul className="flex flex-col gap-1.5">
+        {bots.map((bot) => (
+          <li key={bot.id} className="flex items-center gap-2 type-footnote">
+            <ActorAvatar actorId={bot.id} name={bot.name} size={20} tooltip={false} />
+            <span className="min-w-0 flex-1 truncate text-foreground">{bot.name}</span>
+            <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+              {bot.harness}
+            </span>
+          </li>
+        ))}
+      </ul>
     </div>
   )
 }
 
-const tail = <T,>(xs: T[]) => xs.slice(-SPARK_POINTS)
-
-function bytesPerSecond(bytes: number) {
-  const [unit, divisor] = bytes >= 1e6 ? ["MB/s", 1e6] : bytes >= 1e3 ? ["KB/s", 1e3] : ["B/s", 1]
-  return `${num(bytes / divisor, { maximumFractionDigits: 1 })} ${unit}`
+function MachineTooltipContent({ v, host, facts }: { v: NodeView; host: ReturnType<typeof hostOf>; facts: string }) {
+  const t = useT(), route = linkRoute(v)
+  const parts = [
+    facts,
+    host.hostname,
+    route ? t(`devices:route.${route}`) + (v.node?.link?.tls ? " · TLS" : "") : "",
+    v.version ? `v${v.version}` : "",
+  ].filter(Boolean)
+  if (!parts.length) return v.id
+  return <span className="tabular-nums">{parts.join(" · ")}</span>
 }
 
-const compactTokens = (n: number) => num(n, { notation: "compact", maximumFractionDigits: 1 })
-
-/** one Node as a card */
-export function NodeCard({ v }: { v: NodeView }) {
+/** One Node card: strictly 2 lines, entire card clickable to open the Node page. */
+export function NodeCard({
+  v,
+  hrefFor = nodeHref,
+}: {
+  v: NodeView
+  hrefFor?: (id: string, tab?: NodeTab) => string
+}) {
   const t = useT(), { hubVersion, vitals, harnesses, harnessesError } = useDevices()
   useStore()
   const vit: RVitals | undefined = vitals?.[v.id]
   const l = v.linked ? vit?.latest : undefined
   const s = nodeStatus(v, hubVersion), host = hostOf(v, vit?.latest), facts = hostLine(host)
-  const now = useNow(v.local && !!v.localUpdating && !v.localUpdating.switching && v.localUpdating.running > 0)
-  const alerts = nodeAlerts(v, hubVersion, now)
   const lp = loadPct(l), mp = memPct(l)
-  const series = tail(vit?.series ?? [])
-  const network = l?.network
-  const received = series.map((p) => p.network?.rx_bytes_per_second ?? null)
-  const sent = series.map((p) => p.network?.tx_bytes_per_second ?? null)
-  const networkMax = Math.max(1, ...received.map((n) => n ?? 0), ...sent.map((n) => n ?? 0))
-  const tokens = vit?.tokens
-  const agents = agentsLine(v), harness = harnessesError ? t("devices:harness.readFailed") : harnessSummary(v, harnesses?.[v.id])
+  const harness = harnessesError ? t("devices:harness.readFailed") : harnessSummary(v, harnesses?.[v.id], hubVersion)
   const name = v.local ? t("devices:map.localNode") : v.name
-  const open = () => go(nodeHref(v.id))
+  const boundBots = v.boundBots ?? []
+  const running = v.running ?? 0
+  const max = v.max
+  const sess30d = v.sessions30d ?? 0
+  const open = () => go(hrefFor(v.id))
+
   return (
-    <Card interactive className={cn("steve-card flex min-w-0 cursor-pointer flex-col gap-3 p-4", !v.linked && "opacity-75")} onClick={open} data-node-row={v.id} data-node-card={s.kind}>
-      <header className="flex min-w-0 items-start gap-3">
-        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground [&_svg]:size-4.5 [&_svg]:stroke-[1.75]" aria-hidden>{hostIcon(host.kind)}</span>
-        <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <button type="button" className="min-w-0 truncate text-left type-headline text-foreground focus-visible:underline focus-visible:outline-none" onClick={(e) => { e.stopPropagation(); open() }}>{name}</button>
-            {v.local && <Chip>{t("devices:map.builtIn")}</Chip>}
-            <StatusBadge status={s} />
-          </div>
-          {(facts || v.local) && <HoverCard side="bottom" align="start" content={<HostCard v={v} facts={facts} host={host} />}>
-            <span tabIndex={0} className="block truncate type-footnote text-muted-foreground outline-none focus-visible:underline" data-node-host>{facts || v.device?.name}</span>
-          </HoverCard>}
+    <div
+      role="button"
+      tabIndex={0}
+      className={cn("devices-node-row", !v.linked && "opacity-75")}
+      onClick={open}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault()
+          open()
+        }
+      }}
+      data-node-row={v.id}
+      data-node-card={s.kind}
+    >
+      {/* Line 1: name + status on left, compact sessions + CPU + Memory load bars on right */}
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-1">
+        <div className="flex min-w-48 max-w-full flex-1 items-center gap-2">
+          <Tooltip content={<MachineTooltipContent v={v} host={host} facts={facts} />}>
+            <span className="min-w-0 truncate type-headline text-foreground" data-node-name>{name}</span>
+          </Tooltip>
+          {v.local && <Chip>{t("devices:map.builtIn")}</Chip>}
+          <span className="inline-flex shrink-0 items-center gap-1.5 type-footnote text-muted-foreground" data-node-status={s.kind}>
+            <StatusDot status={s} />
+            <span>{s.kind === "online" ? t("devices:status.online") : statusText(s)}</span>
+          </span>
         </div>
-      </header>
-      {alerts.length > 0 && <div className="flex flex-col gap-1.5">{alerts.map((a) => <Alert key={a.kind} tone={a.tone} data-node-alert={a.kind}>{a.text}</Alert>)}</div>}
-      <div className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4">
-        <Metric label={t("devices:vitals.cpu")} value={lp != null ? `${lp}%` : "—"} sub={l?.load ? t("devices:card.load", { load: num(one(l.load[0]), { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }) : undefined} data-metric="cpu">
-          <Spark values={series.map((p) => (p.load == null ? null : p.load * 100))} max={100} color="var(--series-1)" />
-        </Metric>
-        <Metric label={t("devices:vitals.mem")} value={mp != null ? `${mp}%` : "—"} data-metric="memory"
-          sub={l?.mem_total && l.mem_available != null ? t("devices:vitals.memSub", { used: num((l.mem_total - l.mem_available) / GIB, { maximumFractionDigits: 1 }), total: num(l.mem_total / GIB, { maximumFractionDigits: 1 }) }) : undefined}>
-          <Spark values={series.map((p) => p.mem)} max={1} color="var(--series-2)" />
-        </Metric>
-        <Metric label={t("devices:vitals.network")} data-metric="network"
-          value={network ? <span title={t("devices:vitals.receive")}>↓ {bytesPerSecond(network.rx_bytes_per_second)}</span> : "—"}
-          sub={network && <span title={t("devices:vitals.send")}>↑ {bytesPerSecond(network.tx_bytes_per_second)}</span>}>
-          {series.some((p) => p.network) && <div className="relative">
-            <Spark values={received} max={networkMax} color="var(--series-3)" data-network="receive" />
-            <Spark values={sent} max={networkMax} color="var(--series-4)" className="absolute inset-0" data-network="send" />
-          </div>}
-        </Metric>
-        <Metric label={t("devices:vitals.tokens")} data-metric="tokens"
-          value={tokens ? t("devices:vitals.tokensMinute", { n: compactTokens(tokens.per_minute) }) : "—"}
-          sub={tokens && t("devices:vitals.tokensToday", { n: compactTokens(tokens.today) })} />
+
+        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 type-footnote tabular-nums">
+          <span className="text-muted-foreground" data-node-agents={running}>
+            {t("devices:card.runningCount")} <span className="text-foreground">{max != null ? `${running}/${max}` : running}</span>
+          </span>
+          <span data-metric="cpu"><LoadMeter label={t("devices:vitals.cpuShort")} pct={lp} /></span>
+          <span data-metric="memory"><LoadMeter label={t("devices:vitals.memShort")} pct={mp} /></span>
+        </div>
       </div>
-      <footer className="-mx-4 -mb-4 mt-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/70 px-4 py-2.5 type-footnote text-muted-foreground">
-        <span className="min-w-0 flex-1 truncate" data-node-agents={agents.n}>{agents.n ? t("devices:card.agents", { count: agents.n, working: agents.working }) : t("devices:card.noAgents")}</span>
-        <span className="order-last w-full min-w-0 truncate" title={harness} data-node-harness>{harness}</span>
-        <span className="inline-flex shrink-0 items-center text-foreground/80">{t("devices:card.details")}<ChevronRightIcon className="size-3.5" aria-hidden /></span>
-      </footer>
-    </Card>
+
+      {/* Line 2: active AI tools on left, bound Bots (HoverCard) + 30d sessions on right */}
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 type-footnote">
+        <span className="min-w-0 flex-1 truncate text-muted-foreground" title={harness} data-node-harness>
+          {harness}
+        </span>
+        <span className="flex shrink-0 items-center gap-2 tabular-nums">
+          <HoverCard side="bottom" align="end" content={<BoundBotsCard bots={boundBots} />}>
+            <span
+              tabIndex={0}
+              className="devices-link"
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => e.stopPropagation()}
+              data-node-bound-bots={boundBots.length}
+            >
+              {t("devices:card.boundBots", { count: boundBots.length })}
+            </span>
+          </HoverCard>
+          <span className="text-tertiary" aria-hidden>·</span>
+          <span className="text-muted-foreground" data-node-sessions-30d={sess30d}>
+            {t("devices:card.sessions30d", { count: sess30d })}
+          </span>
+        </span>
+      </div>
+    </div>
   )
 }
 
-/** the hover card on a Node's machine line: everything known about the machine and how it is reached */
-function HostCard({ v, facts, host }: { v: NodeView; facts: string; host: ReturnType<typeof hostOf> }) {
-  const t = useT(), route = linkRoute(v)
-  const rows: [string, string][] = [
-    [t("devices:card.machine"), facts || "—"],
-    ...(host.hostname ? [[t("devices:card.hostname"), host.hostname] as [string, string]] : []),
-    ...(route ? [[t("devices:card.route"), t(`devices:route.${route}`) + (v.node?.link?.tls ? " · TLS" : "")] as [string, string]] : []),
-    [t("devices:node.nodeId"), v.id],
-    ...(v.version ? [[t("devices:card.version"), v.version] as [string, string]] : []),
-  ]
-  return <dl className="grid max-w-80 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 type-footnote" data-node-hostcard>
-    {rows.map(([k, val]) => <div key={k} className="contents"><dt className="text-muted-foreground">{k}</dt><dd className="[overflow-wrap:anywhere] text-foreground">{val}</dd></div>)}
-  </dl>
-}
+/** Machine list with compact header, archived ghost-device toggle, and revoked foldout. */
+export function NodesGrid({
+  action = true,
+  hrefFor = nodeHref,
+}: {
+  action?: boolean
+  hrefFor?: (id: string, tab?: NodeTab) => string
+}) {
+  const t = useT(), { views, archivedCount, includeArchived, setIncludeArchived, nodesRead, nodesError } = useDevices()
+  const live = views.filter((v) => v.state !== "revoked" && !v.autoArchived)
+  const gone = views.filter((v) => v.state === "revoked")
 
-/** the Nodes as cards: the Hub's own first, the unpaired ones folded under them */
-export function NodesGrid({ action = true }: { action?: boolean }) {
-  const t = useT(), { views, nodesRead, nodesError, upgradeDefault } = useDevices()
-  const live = views.filter((v) => v.state !== "revoked"), gone = views.filter((v) => v.state === "revoked")
   return (
     <section className="flex min-w-0 flex-col gap-3" data-nodes>
-      <header className="flex flex-wrap items-end gap-x-4 gap-y-2">
-        <div className="min-w-0 flex-1">
-          <h2 className="type-headline text-foreground">{t("devices:nodes.title", { n: live.length })}</h2>
-          <p className="type-footnote text-pretty text-muted-foreground">{t("devices:nodes.sub")}</p>
-        </div>
-        {action && <Button size="sm" variant="outline" onClick={() => openSheet("addDevice", { kind: "node" })} data-pair><PlusIcon />{t("devices:nodes.add")}</Button>}
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="type-headline text-foreground">{t("devices:nodes.title", { n: live.length })}</h2>
+        {action && (
+          <Button size="sm" variant="outline" onClick={() => openSheet("addDevice", { kind: "node" })} data-pair>
+            <PlusIcon />{t("devices:nodes.add")}
+          </Button>
+        )}
       </header>
-      {nodesError && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 type-callout text-destructive" data-node-error>{t("devices:nodes.unavailable")} · {nodesError}</p>}
-      {!nodesRead && !nodesError && !live.length ? <Loading className="py-8" /> : <div className="grid gap-4 lg:grid-cols-2">{live.map((v) => <NodeCard key={v.id} v={v} />)}</div>}
-      {upgradeDefault && <p className="type-footnote text-muted-foreground" data-nodes-policy>{t("devices:nodes.policyNote", { policy: t(`device:upgrade.policy.${upgradeDefault.policy}`) })} <a className="steve-link" href="#/devices/hub">{t("devices:tab.hub")}</a></p>}
-      {gone.length > 0 && <details className="rounded-xl px-1 py-1" data-nodes-revoked>
-        <summary className="cursor-pointer py-1.5 type-footnote text-muted-foreground hover:text-foreground">{t("devices:nodes.revokedN", { count: gone.length })}</summary>
-        <div className="mt-2 flex flex-col gap-1 opacity-70">{gone.map((v) => <button key={v.id} type="button" className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-left type-callout hover:bg-accent/60" onClick={() => go(nodeHref(v.id))} data-node-row={v.id}>
-          <span className="min-w-0 flex-1 truncate">{v.name}</span><StatusBadge status={nodeStatus(v)} /></button>)}</div>
-      </details>}
+      {nodesError && (
+        <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 type-callout text-destructive" data-node-error>
+          {t("devices:nodes.unavailable")} · {nodesError}
+        </p>
+      )}
+      {!nodesRead && !nodesError && !live.length ? (
+        <Loading className="py-8" />
+      ) : (
+        <div className="flex flex-col gap-2">
+          {live.map((v) => <NodeCard key={v.id} v={v} hrefFor={hrefFor} />)}
+        </div>
+      )}
+
+      {(archivedCount > 0 || includeArchived || gone.length > 0) && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-1 type-footnote text-muted-foreground">
+          {(archivedCount > 0 || includeArchived) && (
+            <button
+              type="button"
+              className="devices-link"
+              onClick={() => setIncludeArchived(!includeArchived)}
+              data-nodes-archived-toggle
+            >
+              {includeArchived ? t("devices:nodes.hideArchived") : t("devices:nodes.showArchived", { count: archivedCount })}
+            </button>
+          )}
+          {gone.length > 0 && (
+            <details className="w-full" data-nodes-revoked>
+              <summary className="cursor-pointer py-1 hover:text-foreground">
+                {t("devices:nodes.revokedN", { count: gone.length })}
+              </summary>
+              <div className="mt-2 flex flex-col gap-1 opacity-75">
+                {gone.map((v) => (
+                  <button
+                    key={v.id}
+                    type="button"
+                    className="flex items-center justify-between rounded-lg px-3 py-1.5 text-left type-callout hover:bg-accent/60"
+                    onClick={() => go(hrefFor(v.id))}
+                    data-node-row={v.id}
+                  >
+                    <span className="min-w-0 flex-1 truncate">{v.name}</span>
+                    <span className="type-footnote text-muted-foreground">{t(`devices:status.${nodeStatus(v).kind}`)}</span>
+                  </button>
+                ))}
+              </div>
+            </details>
+          )}
+        </div>
+      )}
     </section>
   )
-}
-
-export function NodesTab() {
-  return <NodesGrid />
 }

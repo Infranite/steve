@@ -41,8 +41,7 @@ export default {
     none: "None",
   },
   settings: {
-    language: "Language",
-    languageSub: "Only affects this device",
+    language: "UI language",
   },
   lang: {
     "zh-CN": "简体中文",
@@ -107,6 +106,7 @@ export default {
     hover: "{{name}} · {{kind}}",
     disambiguated: "{{name}} ({{extra}})",
     delegatedApproval: "Delegated approval",
+    preauthorizedApproval: "Pre-authorized",
   },
   imageViewer: {
     zoomIn: "Zoom in",

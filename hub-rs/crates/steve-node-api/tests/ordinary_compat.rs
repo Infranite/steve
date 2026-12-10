@@ -208,6 +208,12 @@ fn every_baseline_fixture_deserializes_and_ignores_unknown_fields() {
         &["", "/body", "/body/choice", "/body/policy"],
         &mut covered,
     );
+    assert_compat::<Command<Cancel>>("command_cancel.json", &["", "/body"], &mut covered);
+    assert_compat::<Command<Cancel>>(
+        "command_cancel_after_prompt.json",
+        &["", "/body"],
+        &mut covered,
+    );
 
     // Every file in the baseline directory must be either protocol.txt or an exercised JSON fixture.
     let mut on_disk = BTreeSet::new();
@@ -289,4 +295,43 @@ fn host_info_policy_is_additive_and_round_trips() {
     let round: HostInfo =
         serde_json::from_value(serde_json::to_value(&with_policy).unwrap()).unwrap();
     assert_eq!(round, with_policy);
+}
+
+#[test]
+fn cancel_baseline_fixtures_lock_mode_and_immediate_digest() {
+    let immediate: Command<Cancel> =
+        serde_json::from_value(load_fixture_json("command_cancel.json")).unwrap();
+    assert_eq!(immediate.body.mode, CancelMode::Immediate);
+    let immediate_json = serde_json::to_value(&immediate).unwrap();
+    assert!(
+        immediate_json["body"]
+            .as_object()
+            .unwrap()
+            .get("mode")
+            .is_none(),
+        "Immediate Cancel must omit `mode` on serialization so v17 command digests stay invariant"
+    );
+
+    let after_prompt: Command<Cancel> =
+        serde_json::from_value(load_fixture_json("command_cancel_after_prompt.json")).unwrap();
+    assert_eq!(after_prompt.body.mode, CancelMode::AfterPrompt);
+    let after_prompt_json = serde_json::to_value(&after_prompt).unwrap();
+    assert_eq!(after_prompt_json["body"]["mode"], json!("after_prompt"));
+
+    let counterpart = Command {
+        id: immediate.id.clone(),
+        issued_at: immediate.issued_at,
+        accept_before: immediate.accept_before,
+        grant: immediate.grant.clone(),
+        body: Cancel {
+            target: immediate.body.target.clone(),
+            reason: immediate.body.reason.clone(),
+            mode: CancelMode::AfterPrompt,
+        },
+    };
+    assert_ne!(
+        immediate.digest("cancel").unwrap(),
+        counterpart.digest("cancel").unwrap(),
+        "CancelMode::AfterPrompt must produce a distinct Command::digest from Immediate"
+    );
 }

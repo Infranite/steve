@@ -79,7 +79,7 @@ fn guide(kind: &str) -> Option<&'static str> {
         }
         "approve" => "approve {question, draft, options:[label]}：问你，你选的 label 就是分支",
         "action" => {
-            "action {action, …}：item.create {mode:\"start\"|\"propose\", bot?, project?, tags?, title?, goal?, accept?:\"auto\"|\"inherit\"}、item.link {by:\"branch\"|\"ref\"|\"thread\", fallback:\"create\"|\"none\"}、notify {text}、digest {text}、ignore {reason}；渠道模块另有 reply_as、send_to_space"
+            "action {action, …}：item.create {bot?, project?, tags?, title?, goal?, accept?:\"auto\"|\"inherit\"}、item.link {by:\"branch\"|\"ref\"|\"thread\", fallback:\"create\"|\"none\"}、notify {text}、digest {text}、ignore {reason}；渠道模块另有 reply_as、send_to_space"
         }
         _ => return None,
     })
@@ -454,7 +454,7 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("fields 不能叫 branch、reason"), "{prompt}");
-        assert!(prompt.contains("item.create 的 mode 只能是 start、propose"));
+        assert!(!prompt.contains("item.create 的 mode"), "{prompt}");
         assert!(prompt.contains("item.link 的 by 只能是 branch、ref、thread"));
         assert!(prompt.contains("method 只能是 GET、POST、PUT、PATCH、DELETE、HEAD"));
     }

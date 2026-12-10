@@ -10,7 +10,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { openSheet } from "@/ui"
 import { st, toast } from "@/store"
 import { useT } from "@/i18n"
-import { isUpgradeOnlyLink, type NodeView } from "@/device-model"
+import { isUpgradeOnlyLink, formatUpgradeRateLimit, type NodeView } from "@/device-model"
 import { useDevices } from "@/devices-data"
 import { useWorkSettings } from "@/devices-config"
 import { useNodeHarnessUpdates } from "@/devices-harness-updates"
@@ -24,6 +24,7 @@ export function useNodeActions(v: NodeView) {
   const [harnessBusy, setHarnessBusy] = useState(false)
   const [harnessError, setHarnessError] = useState("")
   const [upgradeBusy, setUpgradeBusy] = useState(false)
+  const [rateLimitBusy, setRateLimitBusy] = useState(false)
 
   const remote = !!v.node && !v.local
   const pairable = remote && (v.state === "active" || v.state === "paused")
@@ -101,6 +102,38 @@ export function useNodeActions(v: NodeView) {
     }
   }
 
+  const cancelUpgrade = async () => {
+    if (upgradeBusy || !v.node) return
+    setUpgradeBusy(true)
+    try {
+      await api.cancelNodeUpgrade(v.node.node_id)
+      toast(t("devices:upgrade.cancelled"))
+      reloadNodes()
+    } catch (e) {
+      toast((e as Error).message)
+    } finally {
+      setUpgradeBusy(false)
+    }
+  }
+
+  const setUpgradeRateLimit = async (bytesPerSec: number | null) => {
+    if (rateLimitBusy || !v.node) return
+    setRateLimitBusy(true)
+    try {
+      await api.setNodeUpgradeRateLimit(v.node.node_id, bytesPerSec)
+      toast(
+        bytesPerSec == null
+          ? t("devices:upgrade.rateLimitCleared")
+          : t("devices:upgrade.rateLimitSaved", { rate: formatUpgradeRateLimit(bytesPerSec) }),
+      )
+      reloadNodes()
+    } catch (e) {
+      toast((e as Error).message)
+    } finally {
+      setRateLimitBusy(false)
+    }
+  }
+
   return {
     hubVersion,
     remote,
@@ -118,9 +151,12 @@ export function useNodeActions(v: NodeView) {
     harnessError,
     probeHarnesses,
     upgradeBusy,
+    rateLimitBusy,
     startUpgrade,
     switchUpgradeNow,
+    cancelUpgrade,
     setUpgradePolicy,
+    setUpgradeRateLimit,
   }
 }
 

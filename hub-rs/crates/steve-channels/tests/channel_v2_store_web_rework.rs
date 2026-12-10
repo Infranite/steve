@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use steve_channel_api::{
     ActionId, ActorOrigin, AssetId, AttachmentRef, CardAction, CardActionStyle, CardHeader,
     CardTone, ContentBlock, EmojiRef, EventId, InboundEnvelope, InboundEvent, MediaKind,
-    MessageContent, MessageCreatedEvent, MessageLocator, PrincipalRef, ReactionChangedEvent,
+    MessageContent, MessageContentUpdatedEvent, MessageCreatedEvent, MessageEditedEvent,
+    MessageLocator, MessageReactionSummary, PrincipalId, PrincipalRef, ReactionChangedEvent,
     ReactionOp, SemanticCard, TimestampMs,
 };
 use steve_channels::channel::{HandleRef, InboundMessage, MessageRef};
@@ -540,6 +541,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
                     bot_member_count: Some(1),
                     verified_conn: None,
                 },
+                steve_types::SpaceEventKind::Data,
                 now,
             )?;
             let m = steve_store::channel_message_repo::projection::get(w, &msg1_id)?.unwrap();
@@ -747,6 +749,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
             after_id: None,
             around: None,
             limit: Some(20),
+            ..Default::default()
         },
     )
     .expect("default record page");
@@ -789,6 +792,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
             after_id: None,
             around: Some(sys_id.clone()),
             limit: Some(10),
+            ..Default::default()
         },
     )
     .expect("around record page");
@@ -815,6 +819,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
             after_id: None,
             around: None,
             limit: Some(10),
+            ..Default::default()
         },
     )
     .expect("before record page");
@@ -837,6 +842,7 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
             after_id: Some(msg1_id.clone()),
             around: None,
             limit: Some(10),
+            ..Default::default()
         },
     )
     .expect("after record page");
@@ -869,4 +875,1333 @@ async fn r2_b3_conv_record_hydrates_v2_fields_reactions_sanitized_avatars_and_pu
         .expect("get purged")
         .expect("row exists");
     assert!(after_purge.content_v2.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conversation_list_projects_structured_previews_for_system_and_unsupported_messages() {
+    use steve_channel_api::{
+        RemoteSpaceId, SystemNoticeEvent, SystemNoticeKind, UnsupportedBlock, UnsupportedCategory,
+    };
+    use steve_channels::conversations::{self, ListQuery};
+
+    let h = setup().await;
+    let now = h.ch.now();
+    let viewer = Viewer::bare(WS, ME);
+    let fetch_row = |space_id: &str| {
+        conversations::list_page(
+            h.env.store(),
+            WS,
+            &viewer,
+            &ListQuery::default(),
+            h.ch.now(),
+        )
+        .expect("list_page")
+        .conversations
+        .into_iter()
+        .find(|c| c["space_id"] == space_id)
+        .unwrap_or_else(|| panic!("conversation row missing for {space_id}"))
+    };
+
+    // 1. Legacy/already-stored MessageCreated carrying untitled UnsupportedCategory::System from a
+    //    system chatter ("系统消息"): emits structured `unsupported/system` and clears `last_sender_name`.
+    let legacy_sys = MessageContent::unsupported(UnsupportedBlock {
+        platform_type: "system".into(),
+        category: UnsupportedCategory::System,
+        title: None,
+        summary: Some("Feishu system message".into()),
+        native_url: None,
+    });
+    let InboundV2Outcome::StoredMessage { space_id, .. } = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_prev_legacy_sys",
+            now + 100,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_prev_1"),
+                sender: PrincipalRef::human("0", "系统消息"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: legacy_sys,
+                created_at: TimestampMs::new(now + 100),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("legacy sys") else {
+        panic!("expected StoredMessage");
+    };
+    let row = fetch_row(&space_id);
+    assert_eq!(row["last_sender_name"], Value::Null);
+    assert_eq!(
+        row["last_preview"],
+        json!({"kind": "unsupported", "category": "system", "platform_type": "system"})
+    );
+    let search_hits = conversations::list_page(
+        h.env.store(),
+        WS,
+        &viewer,
+        &ListQuery {
+            q: Some("Feishu system".into()),
+            ..ListQuery::default()
+        },
+        h.ch.now(),
+    )
+    .expect("search list_page");
+    let search_row = search_hits
+        .conversations
+        .into_iter()
+        .find(|c| c["space_id"] == space_id)
+        .expect("legacy sys found via LIST_SEARCH_CTE");
+    assert_eq!(search_row["last_sender_name"], Value::Null);
+    assert_eq!(
+        search_row["last_preview"],
+        json!({"kind": "unsupported", "category": "system", "platform_type": "system"})
+    );
+
+    // 2. Untitled SystemNotice emits structured `{kind: "system_notice"}` (no raw English fallback text).
+    let untitled_sys = MessageContent::unsupported(UnsupportedBlock {
+        platform_type: "feishu_system_99".into(),
+        category: UnsupportedCategory::System,
+        title: None,
+        summary: Some("Feishu system notice (type 99)".into()),
+        native_url: None,
+    });
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_prev_sys_untitled",
+            now + 200,
+            InboundEvent::SystemNotice(SystemNoticeEvent {
+                space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                thread_id: None,
+                notice_kind: SystemNoticeKind::Other,
+                actor: None,
+                content: untitled_sys,
+            }),
+        ),
+    )
+    .await
+    .expect("untitled sys notice");
+    let row = fetch_row(&space_id);
+    assert_eq!(row["last_sender_name"], Value::Null);
+    assert_eq!(row["last_preview"], json!({"kind": "system_notice"}));
+
+    // 3. Resolved SystemNotice preserves real text with null `last_sender_name`.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_prev_sys_resolved",
+            now + 300,
+            InboundEvent::SystemNotice(SystemNoticeEvent {
+                space_id: RemoteSpaceId::new(DEFAULT_GROUP_SPACE),
+                thread_id: None,
+                notice_kind: SystemNoticeKind::MemberJoined,
+                actor: Some(PrincipalRef::human("u_alice", "Alice")),
+                content: MessageContent::plain("Alice 邀请 Bob 加入群聊"),
+            }),
+        ),
+    )
+    .await
+    .expect("resolved sys notice");
+    let row = fetch_row(&space_id);
+    assert_eq!(row["last_sender_name"], Value::Null);
+    assert_eq!(
+        row["last_preview"],
+        json!({"kind": "system_notice", "text": "Alice 邀请 Bob 加入群聊"})
+    );
+
+    // 4. Peer financial unsupported block without title preserves sender name & emits category.
+    let hongbao = MessageContent::unsupported(UnsupportedBlock {
+        platform_type: "hongbao".into(),
+        category: UnsupportedCategory::Financial,
+        title: None,
+        summary: Some("Feishu hongbao message".into()),
+        native_url: None,
+    });
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_prev_hongbao",
+            now + 400,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_prev_4"),
+                sender: PrincipalRef::human("u_lilei", "李雷"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: hongbao,
+                created_at: TimestampMs::new(now + 400),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("hongbao");
+    let row = fetch_row(&space_id);
+    assert_eq!(row["last_sender_name"], "李雷");
+    assert_eq!(
+        row["last_preview"],
+        json!({"kind": "unsupported", "category": "financial", "platform_type": "hongbao"})
+    );
+
+    // 5. Peer unsupported block with real title keeps title in structured `last_preview`.
+    let vote = MessageContent::unsupported(UnsupportedBlock {
+        platform_type: "custom_vote".into(),
+        category: UnsupportedCategory::AppObject,
+        title: Some("Team Lunch Poll".into()),
+        summary: Some("3 options".into()),
+        native_url: None,
+    });
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_prev_vote",
+            now + 500,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_prev_5"),
+                sender: PrincipalRef::human("u_lilei", "李雷"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: vote,
+                created_at: TimestampMs::new(now + 500),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("vote");
+    let row = fetch_row(&space_id);
+    assert_eq!(row["last_sender_name"], "李雷");
+    assert_eq!(
+        row["last_preview"],
+        json!({
+            "kind": "unsupported",
+            "category": "app_object",
+            "platform_type": "custom_vote",
+            "title": "Team Lunch Poll"
+        })
+    );
+
+    // 6. Normal plain message omits `last_preview`.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_prev_plain",
+            now + 600,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "src_prev_6"),
+                sender: PrincipalRef::human("u_lilei", "李雷"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: MessageContent::plain("正常文本消息"),
+                created_at: TimestampMs::new(now + 600),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("plain");
+    let row = fetch_row(&space_id);
+    assert_eq!(row["last_text"], "正常文本消息");
+    assert_eq!(row["last_sender_name"], "李雷");
+    assert!(row.get("last_preview").is_none(), "{row}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_reactions_persist_and_monotonic_upsert_prevents_resurrection() {
+    use steve_store::channel_message_repo::v2::{self as cm_v2, UpsertReactionV2};
+
+    let h = setup().await;
+    let now = h.ch.now();
+    let loc = MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450235637");
+
+    // 1. Fresh `MessageCreated` carrying `reactions` persists immediately (`count = 1`, 👌).
+    let fresh = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_hist_fresh",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc.clone(),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Shipping check"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👍"),
+                    count: 1,
+                    reactors: vec![PrincipalId::from("u_bob")],
+                    reactor_profiles: Vec::new(),
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("fresh history message");
+    let InboundV2Outcome::StoredMessage {
+        space_id,
+        message_id,
+        duplicate: false,
+    } = fresh
+    else {
+        panic!("expected fresh StoredMessage, got {fresh:?}");
+    };
+    let got1 = messages::get(h.env.store(), &message_id)
+        .expect("get")
+        .expect("row");
+    assert_eq!(got1.reactions.len(), 1);
+    assert_eq!(got1.reactions[0].emoji, "👍");
+
+    // 2. Duplicate re-read (`list_history`) carrying an extra reactor (`u_carol`) ALSO persists.
+    let dup = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_hist_dup",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc.clone(),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Shipping check"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👍"),
+                    count: 2,
+                    reactors: vec![PrincipalId::from("u_bob"), PrincipalId::from("u_carol")],
+                    reactor_profiles: Vec::new(),
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("duplicate history message");
+    assert!(matches!(
+        dup,
+        InboundV2Outcome::StoredMessage {
+            duplicate: true,
+            ..
+        }
+    ));
+    let got2 = messages::get(h.env.store(), &message_id)
+        .expect("get")
+        .expect("row");
+    assert_eq!(got2.reactions.len(), 2);
+
+    // 3. Live removal at `now + 200` sets `removed = 1`; older history snapshot (`now`) MUST NOT resurrect it.
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_rx_rem_bob",
+            now + 200,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: loc.clone(),
+                actor: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::unicode("👍"),
+                op: ReactionOp::Remove,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("remove reaction");
+
+    let stale_resync = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_hist_stale",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc.clone(),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Shipping check"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👍"),
+                    count: 2,
+                    reactors: vec![PrincipalId::from("u_bob"), PrincipalId::from("u_carol")],
+                    reactor_profiles: Vec::new(),
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("stale history resync");
+    assert!(matches!(
+        stale_resync,
+        InboundV2Outcome::StoredMessage {
+            duplicate: true,
+            ..
+        }
+    ));
+    let got3 = messages::get(h.env.store(), &message_id)
+        .expect("get")
+        .expect("row");
+    assert_eq!(
+        got3.reactions.len(),
+        1,
+        "stale history snapshot must not resurrect removed reaction"
+    );
+
+    // 4. Orphan `upsert_v2_reaction(message_id: None)` at newer timestamp must preserve non-null `message_id`.
+    let carol_acc = got3.reactions[0].actor.account_id.clone().unwrap();
+    h.env
+        .store()
+        .write(|w| {
+            cm_v2::upsert_v2_reaction(
+                w,
+                &UpsertReactionV2 {
+                    ws: WS,
+                    conn: &h.con,
+                    space_ext_id: DEFAULT_GROUP_SPACE,
+                    message_ext_id: "",
+                    message_source_id: "7715418368450235637",
+                    message_id: None,
+                    actor_account_id: &carol_acc,
+                    emoji: &EmojiRef::unicode("👍"),
+                    origin: "manual",
+                    removed: false,
+                    at: now + 500,
+                    time_source: "provider",
+                    revision: None,
+                },
+            )
+        })
+        .expect("coalesce message_id");
+    let got4 = messages::get(h.env.store(), &message_id)
+        .expect("get")
+        .expect("row");
+    assert_eq!(got4.reactions.len(), 1);
+
+    // 5. `resolve_locator` resolves `source_id`-only locator via `external_id` fallback on another conn.
+    let resolved_other_conn = h
+        .env
+        .store()
+        .read(|r| cm_v2::resolve_locator(r, "con_other", &space_id, &loc))
+        .expect("resolve_locator");
+    assert_eq!(resolved_other_conn.as_deref(), Some(message_id.as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_mixed_locator_reactions_converge_and_resist_clock_skew() {
+    use steve_store::channel_message_repo::v2::{self as cm_v2, UpsertReactionV2};
+
+    let h = setup().await;
+    let now = h.ch.now();
+
+    let loc_full = |ext: &str, src: &str| MessageLocator {
+        space_id: steve_channel_api::RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        source_id: Some(steve_channel_api::MessageSourceId::from(src)),
+        platform_id: Some(steve_channel_api::PlatformMessageId::from(ext)),
+    };
+
+    // (a) History (`om_mix_1` + `7715418368450999001`) followed by live source-only removal:
+    //     both locators must converge onto one row so the live removal deletes the reaction.
+    let hist_a = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_a_hist",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc_full("om_mix_1", "7715418368450999001"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Mixed locator msg A"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👍"),
+                    count: 1,
+                    reactors: vec![PrincipalId::from("u_bob")],
+                    reactor_profiles: Vec::new(),
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("hist A");
+    let InboundV2Outcome::StoredMessage {
+        message_id: mid_a, ..
+    } = hist_a
+    else {
+        panic!("expected StoredMessage");
+    };
+
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_a_live_rem",
+            now + 200,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450999001"),
+                actor: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::unicode("👍"),
+                op: ReactionOp::Remove,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("live remove A");
+
+    assert!(
+        messages::get(h.env.store(), &mid_a)
+            .unwrap()
+            .unwrap()
+            .reactions
+            .is_empty(),
+        "source-only remove must tombstoned history om_+source_id reaction"
+    );
+
+    // (b) Reverse order: live source-only reaction arrives BEFORE history (`om_mix_2` + `7715...002`).
+    let live_b = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_b_msg",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450999002"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Mixed locator msg B"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("live B msg");
+    let InboundV2Outcome::StoredMessage {
+        message_id: mid_b, ..
+    } = live_b
+    else {
+        panic!("expected StoredMessage");
+    };
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_b_live_add",
+            now + 100,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450999002"),
+                actor: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::unicode("👌"),
+                op: ReactionOp::Add,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("live B add");
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_b_hist_dup",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc_full("om_mix_2", "7715418368450999002"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Mixed locator msg B"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👌"),
+                    count: 1,
+                    reactors: vec![PrincipalId::from("u_bob")],
+                    reactor_profiles: Vec::new(),
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("hist B dup");
+    let got_b = h
+        .env
+        .store()
+        .read(|r| cm_v2::load_v2_by_ids(r, std::slice::from_ref(&mid_b), -1))
+        .expect("load_v2_by_ids b");
+    assert_eq!(got_b[&mid_b].reactions.len(), 1);
+    assert_eq!(got_b[&mid_b].reactions[0].origin, "manual");
+    assert_eq!(got_b[&mid_b].reactions[0].at, now + 100);
+
+    // (c) Clock skew (`occurred_at = created_at - 500`) in BOTH directions:
+    //     real live removal beats observed history snapshot baseline without resurrection.
+    let hist_c = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_c_hist",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc_full("om_mix_3", "7715418368450999003"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Skew msg C"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👌"),
+                    count: 1,
+                    reactors: vec![PrincipalId::from("u_bob")],
+                    reactor_profiles: Vec::new(),
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("hist C");
+    let InboundV2Outcome::StoredMessage {
+        message_id: mid_c, ..
+    } = hist_c
+    else {
+        panic!("expected StoredMessage");
+    };
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_c_skew_rem",
+            now - 500,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450999003"),
+                actor: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::unicode("👌"),
+                op: ReactionOp::Remove,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("skew remove C");
+    assert!(
+        messages::get(h.env.store(), &mid_c)
+            .unwrap()
+            .unwrap()
+            .reactions
+            .is_empty(),
+        "clock-skewed live removal must supersede history baseline"
+    );
+
+    let live_d = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_d_msg",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc_full("om_mix_4", "7715418368450999004"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Skew msg D"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: false,
+                reactions: vec![],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("live D");
+    let InboundV2Outcome::StoredMessage {
+        message_id: mid_d, ..
+    } = live_d
+    else {
+        panic!("expected StoredMessage");
+    };
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_d_skew_rem",
+            now - 500,
+            InboundEvent::ReactionChanged(ReactionChangedEvent {
+                target: MessageLocator::from_source(DEFAULT_GROUP_SPACE, "7715418368450999004"),
+                actor: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                emoji: EmojiRef::unicode("👌"),
+                op: ReactionOp::Remove,
+                reaction_id: None,
+            }),
+        ),
+    )
+    .await
+    .expect("skew remove D");
+    inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_mix_d_stale_hist",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc_full("om_mix_4", "7715418368450999004"),
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Skew msg D"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👌"),
+                    count: 1,
+                    reactors: vec![PrincipalId::from("u_bob")],
+                    reactor_profiles: Vec::new(),
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("stale hist D");
+    assert!(
+        messages::get(h.env.store(), &mid_d)
+            .unwrap()
+            .unwrap()
+            .reactions
+            .is_empty(),
+        "stale history snapshot must not resurrect clock-skewed removal"
+    );
+
+    // (d) Direct mixed-locator upsert at equal timestamp must keep manual over unknown.
+    let bob_acc = got_b[&mid_b].reactions[0].actor_account_id.clone();
+    h.env
+        .store()
+        .write(|w| {
+            cm_v2::upsert_v2_reaction(
+                w,
+                &UpsertReactionV2 {
+                    ws: WS,
+                    conn: &h.con,
+                    space_ext_id: DEFAULT_GROUP_SPACE,
+                    message_ext_id: "om_mix_2",
+                    message_source_id: "",
+                    message_id: Some(&mid_b),
+                    actor_account_id: &bob_acc,
+                    emoji: &EmojiRef::unicode("👌"),
+                    origin: "unknown",
+                    removed: false,
+                    at: now + 100,
+                    time_source: "provider",
+                    revision: None,
+                },
+            )
+        })
+        .expect("mixed upsert must preserve manual over unknown");
+    let got_b2 = h
+        .env
+        .store()
+        .read(|r| cm_v2::load_v2_by_ids(r, std::slice::from_ref(&mid_b), -1))
+        .expect("load_v2_by_ids b2");
+    assert_eq!(got_b2[&mid_b].reactions.len(), 1);
+    assert_eq!(got_b2[&mid_b].reactions[0].origin, "manual");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_reaction_reactor_profiles_persist_cold_reactor_names() {
+    let h = setup().await;
+    let now = h.ch.now();
+    let loc = MessageLocator {
+        space_id: steve_channel_api::RemoteSpaceId::from(DEFAULT_GROUP_SPACE),
+        platform_id: Some(steve_channel_api::PlatformMessageId::from("om_cold_rx_1")),
+        source_id: Some(steve_channel_api::MessageSourceId::from(
+            "7715418368450999100",
+        )),
+    };
+    let mut cold_actor = PrincipalRef::human("u_cold_reactor", "Linus");
+    cold_actor.avatar_url = Some("https://cdn.example.invalid/linus.png".to_string());
+
+    let out = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_cold_reactor_profile",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                sender: PrincipalRef::human("u_bob", "Bob"),
+                actor_origin: ActorOrigin::Peer,
+                content: MessageContent::plain("Cold reactor snapshot"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                mentions_self: false,
+                is_backfill: true,
+                reactions: vec![MessageReactionSummary {
+                    emoji: EmojiRef::unicode("👍"),
+                    count: 1,
+                    reactors: vec![PrincipalId::from("u_cold_reactor")],
+                    reactor_profiles: vec![cold_actor],
+                    includes_self: false,
+                }],
+                deleted: None,
+            }),
+        ),
+    )
+    .await
+    .expect("cold reactor history message");
+    let InboundV2Outcome::StoredMessage { message_id, .. } = out else {
+        panic!("expected StoredMessage");
+    };
+    let got = messages::get(h.env.store(), &message_id)
+        .expect("get message")
+        .expect("message exists");
+    assert_eq!(got.reactions.len(), 1);
+    assert_eq!(got.reactions[0].actor.name, "Linus");
+
+    // Backward compatibility: JSON without `reactor_profiles` still deserializes cleanly.
+    let legacy_json = json!({
+        "emoji": { "kind": "unicode", "glyph": "👍" },
+        "count": 1,
+        "reactors": ["u_legacy"],
+        "includes_self": false
+    });
+    let parsed: MessageReactionSummary =
+        serde_json::from_value(legacy_json).expect("legacy summary JSON must deserialize");
+    assert!(parsed.reactor_profiles.is_empty());
+    assert_eq!(parsed.reactors.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s8_content_updated_preserves_edited_at_skips_unchanged_and_interops_on_wire() {
+    use std::time::Duration;
+    use steve_channel_api::{ChannelDriver, SubscribeFrom, SubscribeReq};
+    use steve_channel_wire::{
+        MediaChannel, WireChannelDriver, WireTiming, serve_ndjson_connection,
+    };
+    use steve_types::{BusEvent, ChannelsEvent, DomainEvent};
+
+    let h = setup().await;
+    let now = h.ch.now();
+    let count_chan_msg_events = |msg_id: &str| -> usize {
+        h.env
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    BusEvent::Domain(DomainEvent::Channels(ChannelsEvent::ChanMessage { id, .. }))
+                        if id.as_str() == msg_id
+                )
+            })
+            .count()
+    };
+
+    // 1. Ingest initial unedited card message.
+    let loc = MessageLocator::both(DEFAULT_GROUP_SPACE, "src_s8_1", "plat_s8_1");
+    let InboundV2Outcome::StoredMessage {
+        space_id,
+        message_id,
+        ..
+    } = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_s8_create",
+            now,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: loc.clone(),
+                sender: PrincipalRef::human("u_card", "Card Bot"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: MessageContent::plain("Card v1"),
+                created_at: TimestampMs::new(now),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("create s8 message")
+    else {
+        panic!("expected StoredMessage");
+    };
+    let created_row = messages::get(h.env.store(), &message_id)
+        .unwrap()
+        .expect("created row");
+    assert_eq!(created_row.edited_at, None);
+
+    // 2. Non-edit content refresh updates text/content_v2 and emits ChanMessage, without touching edited_at.
+    let card_v2 = MessageContent::from_blocks(
+        vec![ContentBlock::Card {
+            card: SemanticCard {
+                header: Some(CardHeader {
+                    title: "Build Progress".to_owned(),
+                    subtitle: Some("Running".to_owned()),
+                    tone: CardTone::Info,
+                }),
+                body: vec![ContentBlock::Paragraph {
+                    inlines: vec![steve_channel_api::InlineNode::text("Card v2 chunk")],
+                }],
+                fields: Vec::new(),
+                actions: Vec::new(),
+                footer: None,
+            },
+        }],
+        Default::default(),
+    );
+    let emits_before_v2 = count_chan_msg_events(&message_id);
+    let out_v2 = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_s8_refresh_v2",
+            now + 100,
+            InboundEvent::MessageContentUpdated(MessageContentUpdatedEvent {
+                target: loc.clone(),
+                updated_at: TimestampMs::new(now + 100),
+                revision: Some(2),
+                actor: Some(PrincipalRef::human("u_card", "Card Bot")),
+                actor_origin: ActorOrigin::Peer,
+                new_content: card_v2.clone(),
+            }),
+        ),
+    )
+    .await
+    .expect("content updated v2");
+    assert_eq!(
+        out_v2,
+        InboundV2Outcome::ContentUpdated {
+            space_id: space_id.clone(),
+            message_id: message_id.clone(),
+        }
+    );
+    let row_after_v2 = messages::get(h.env.store(), &message_id)
+        .unwrap()
+        .expect("after v2");
+    assert_eq!(
+        row_after_v2.edited_at, None,
+        "non-edit refresh must not set edited_at"
+    );
+    assert_eq!(
+        row_after_v2.text.as_deref(),
+        Some(card_v2.plain_fallback.as_str())
+    );
+    assert_eq!(row_after_v2.content_v2.as_ref(), Some(&card_v2));
+    assert_eq!(count_chan_msg_events(&message_id), emits_before_v2 + 1);
+
+    // 3. Identical content MUST complete via read-only hash check without acquiring `store.write`
+    //    and MUST emit 0 new `ChanMessage` (SSE) events. Hold the writer lock on another thread.
+    struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let store_holder = h.env.store().clone();
+    let write_holder = std::thread::spawn(move || {
+        store_holder
+            .write(|_w| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                Ok::<_, steve_store::StoreError>(())
+            })
+            .unwrap();
+    });
+    let _release_guard = ReleaseOnDrop(Some(release_tx));
+    tokio::time::timeout(Duration::from_secs(3), entered_rx)
+        .await
+        .expect("writer barrier entered")
+        .expect("writer signal");
+
+    let emits_before_dup = count_chan_msg_events(&message_id);
+    let out_dup = tokio::time::timeout(
+        Duration::from_secs(2),
+        inbound_v2::handle_envelope(
+            &h.ch,
+            WS,
+            &h.bound,
+            envelope(
+                "ev_s8_refresh_dup",
+                now + 200,
+                InboundEvent::MessageContentUpdated(MessageContentUpdatedEvent {
+                    target: loc.clone(),
+                    updated_at: TimestampMs::new(now + 200),
+                    revision: Some(3),
+                    actor: None,
+                    actor_origin: ActorOrigin::Peer,
+                    new_content: card_v2.clone(),
+                }),
+            ),
+        ),
+    )
+    .await
+    .expect("unchanged content_updated must not block on store.write lock")
+    .expect("unchanged content_updated ok");
+    assert_eq!(
+        out_dup,
+        InboundV2Outcome::ContentUnchanged {
+            space_id: space_id.clone(),
+            message_id: message_id.clone(),
+        }
+    );
+    assert_eq!(count_chan_msg_events(&message_id), emits_before_dup);
+    drop(_release_guard);
+    write_holder.join().unwrap();
+
+    // 4. Genuine `MessageEdited` sets `edited_at`.
+    let real_edit_at = now + 500;
+    let out_edit = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_s8_real_edit",
+            real_edit_at,
+            InboundEvent::MessageEdited(MessageEditedEvent {
+                target: loc.clone(),
+                edited_at: TimestampMs::new(real_edit_at),
+                revision: Some(4),
+                editor: Some(PrincipalRef::human("u_card", "Card Bot")),
+                actor_origin: ActorOrigin::Peer,
+                new_content: MessageContent::plain("Manual user edit"),
+            }),
+        ),
+    )
+    .await
+    .expect("real edit");
+    assert_eq!(
+        out_edit,
+        InboundV2Outcome::Edited {
+            space_id: space_id.clone(),
+            message_id: message_id.clone(),
+        }
+    );
+    let row_after_edit = messages::get(h.env.store(), &message_id)
+        .unwrap()
+        .expect("after real edit");
+    assert_eq!(row_after_edit.edited_at, Some(real_edit_at));
+
+    // 5. Subsequent `MessageContentUpdated` updates text & emits ChanMessage, preserving `edited_at`.
+    let emits_before_post_edit = count_chan_msg_events(&message_id);
+    let post_edit_content = MessageContent::plain("Post-edit streaming refresh");
+    let out_post = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_s8_post_edit_refresh",
+            now + 900,
+            InboundEvent::MessageContentUpdated(MessageContentUpdatedEvent {
+                target: loc.clone(),
+                updated_at: TimestampMs::new(now + 900),
+                revision: Some(5),
+                actor: None,
+                actor_origin: ActorOrigin::Peer,
+                new_content: post_edit_content.clone(),
+            }),
+        ),
+    )
+    .await
+    .expect("post-edit content updated");
+    assert_eq!(
+        out_post,
+        InboundV2Outcome::ContentUpdated {
+            space_id: space_id.clone(),
+            message_id: message_id.clone(),
+        }
+    );
+    let row_after_post = messages::get(h.env.store(), &message_id)
+        .unwrap()
+        .expect("after post-edit refresh");
+    assert_eq!(
+        row_after_post.text.as_deref(),
+        Some("Post-edit streaming refresh")
+    );
+    assert_eq!(
+        row_after_post.edited_at,
+        Some(real_edit_at),
+        "content refresh after genuine edit must preserve original edited_at"
+    );
+    assert_eq!(
+        count_chan_msg_events(&message_id),
+        emits_before_post_edit + 1
+    );
+
+    // 6. Purged message ignores `MessageContentUpdated` without rewriting or emitting SSE.
+    steve_store::testkit::channels::seed::messages::mark_message_purged(h.env.store(), &message_id)
+        .expect("mark purged");
+    let emits_before_purged = count_chan_msg_events(&message_id);
+    let out_purged = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_s8_purged",
+            now + 1100,
+            InboundEvent::MessageContentUpdated(MessageContentUpdatedEvent {
+                target: loc.clone(),
+                updated_at: TimestampMs::new(now + 1100),
+                revision: Some(6),
+                actor: None,
+                actor_origin: ActorOrigin::Peer,
+                new_content: MessageContent::plain("Should not resurrect"),
+            }),
+        ),
+    )
+    .await
+    .expect("purged content update");
+    assert_eq!(
+        out_purged,
+        InboundV2Outcome::Ignored("content_update_target_not_found")
+    );
+    assert_eq!(count_chan_msg_events(&message_id), emits_before_purged);
+
+    // 7. End-to-end wire test through `serve_ndjson_connection` + `WireChannelDriver` -> `handle_envelope`.
+    let fake_v2 = Arc::new(FakeChannelDriver::new(CapabilityProfile::FullBot));
+    let (hub_io, plugin_io) = tokio::io::duplex(64 * 1024);
+    let srv_task = tokio::spawn(serve_ndjson_connection(
+        plugin_io,
+        fake_v2.clone(),
+        steve_channel_api::MAX_FRAME_BYTES_CEILING,
+        Duration::from_secs(5),
+    ));
+    let wire_driver = Arc::new(
+        WireChannelDriver::connect_ndjson_stream(
+            hub_io,
+            MediaChannel::Disabled,
+            WireTiming::default(),
+        )
+        .await
+        .expect("wire driver connect"),
+    );
+    let (_, mut wire_rx) = wire_driver
+        .subscribe(SubscribeReq {
+            from: SubscribeFrom::Now,
+        })
+        .await
+        .expect("wire subscribe");
+    let wire_loc = MessageLocator::both(DEFAULT_GROUP_SPACE, "src_s8_wire", "plat_s8_wire");
+    let wire_msg_res = inbound_v2::handle_envelope(
+        &h.ch,
+        WS,
+        &h.bound,
+        envelope(
+            "ev_s8_wire_seed",
+            now + 1200,
+            InboundEvent::MessageCreated(MessageCreatedEvent {
+                locator: wire_loc.clone(),
+                sender: PrincipalRef::human("u_wire", "Wire Card"),
+                actor_origin: ActorOrigin::Peer,
+                thread_id: None,
+                root_locator: None,
+                reply_to: None,
+                content: MessageContent::plain("Wire card v1"),
+                created_at: TimestampMs::new(now + 1200),
+                edited_at: None,
+                deleted: None,
+                reactions: vec![],
+                mentions_self: false,
+                is_backfill: false,
+            }),
+        ),
+    )
+    .await
+    .expect("seed wire msg");
+    let InboundV2Outcome::StoredMessage {
+        message_id: wire_mid,
+        ..
+    } = wire_msg_res
+    else {
+        panic!("expected StoredMessage");
+    };
+
+    fake_v2.inject_event(InboundEvent::MessageContentUpdated(
+        MessageContentUpdatedEvent {
+            target: wire_loc.clone(),
+            updated_at: TimestampMs::new(now + 1300),
+            revision: Some(2),
+            actor: None,
+            actor_origin: ActorOrigin::Peer,
+            new_content: MessageContent::plain("Wire card v2 via RPC"),
+        },
+    ));
+    fake_v2.inject_event(InboundEvent::MessageEdited(MessageEditedEvent {
+        target: wire_loc.clone(),
+        edited_at: TimestampMs::new(now + 1400),
+        revision: Some(3),
+        editor: None,
+        actor_origin: ActorOrigin::Peer,
+        new_content: MessageContent::plain("Wire card real edit"),
+    }));
+
+    let b1 = tokio::time::timeout(Duration::from_secs(3), wire_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let out_wire_cu = inbound_v2::handle_envelope(&h.ch, WS, &h.bound, b1.events[0].clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        out_wire_cu,
+        InboundV2Outcome::ContentUpdated { .. }
+    ));
+    assert_eq!(
+        messages::get(h.env.store(), &wire_mid)
+            .unwrap()
+            .unwrap()
+            .edited_at,
+        None
+    );
+
+    let b2 = tokio::time::timeout(Duration::from_secs(3), wire_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let out_wire_ed = inbound_v2::handle_envelope(&h.ch, WS, &h.bound, b2.events[0].clone())
+        .await
+        .unwrap();
+    assert!(matches!(out_wire_ed, InboundV2Outcome::Edited { .. }));
+    assert_eq!(
+        messages::get(h.env.store(), &wire_mid)
+            .unwrap()
+            .unwrap()
+            .edited_at,
+        Some(now + 1400)
+    );
+
+    drop(wire_rx);
+    wire_driver.close();
+    drop(wire_driver);
+    let _ = srv_task.await;
 }

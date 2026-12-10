@@ -7,7 +7,7 @@ import { Row, Panel, Section, Notice, Chevron, Tile, go } from "@/ui"
 import { useT } from "@/i18n"
 import { checkCounts, overallStatus, sortedWarnings, warningText, type HubHealth } from "@/health"
 
-/** Settings · 关于 · 运行状况摘要: concise instance-health status linking to Devices · Monitor (#/devices/monitor).
+/** Settings · 关于 · 运行状况摘要: concise instance-health status linking to Settings · Health (#/settings/health).
  *  Owner-only (the Hub answers 403 to anyone else, and the section is hidden). */
 export function HubHealthSection() {
   const [h, setH] = useState<HubHealth | null>(null), [error, setError] = useState(""), t = useT()
@@ -48,7 +48,7 @@ export function HubHealthSection() {
           icon={<Tile I={ActivityIcon} />}
           title={<span className="inline-flex flex-wrap items-center gap-2"><span>{title}</span><Badge tone={badgeTone} size="sm" dot data-health-summary-badge={status}>{badgeLabel}</Badge></span>}
           sub={sub}
-          onClick={() => go("#/devices/monitor")}
+          onClick={() => go("#/settings/health")}
           data-health-summary-row
         >
           <span className="mr-1 type-footnote text-muted-foreground">{t("shell:health.summary.openMonitor")}</span>

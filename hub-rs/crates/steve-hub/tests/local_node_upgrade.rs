@@ -187,8 +187,10 @@ async fn attach_legacy_service_node(
             .install(local_service::NODE_ID, generation, hub_conn.clone())
     );
     let remote = svc.fleet.remote(&node_id);
-    assert!(remote.attach(hub_conn.clone(), false));
-    svc.fleet.linked(&node_id, steve_node_api::PROTOCOL);
+    assert!(
+        svc.fleet
+            .attach_link(&node_id, hub_conn.clone(), false, steve_node_api::PROTOCOL)
+    );
 
     // Populate the cached capability view (as listener::learn_capabilities does on attach).
     let caps = remote
@@ -597,8 +599,10 @@ async fn old_zero_jobs_service_node_surfaces_updating_state_and_recovers_on_repl
                 .install(local_service::NODE_ID, 2, hub_conn.clone())
         );
         let remote = svc.fleet.remote(&node_id);
-        assert!(remote.attach(hub_conn.clone(), false));
-        svc.fleet.linked(&node_id, steve_node_api::PROTOCOL);
+        assert!(
+            svc.fleet
+                .attach_link(&node_id, hub_conn.clone(), false, steve_node_api::PROTOCOL)
+        );
         let caps = remote
             .probe(false)
             .await
@@ -610,11 +614,16 @@ async fn old_zero_jobs_service_node_surfaces_updating_state_and_recovers_on_repl
         assert!(caps.supports_git_bounded_diff());
         (local, hub_conn, node_conn)
     };
+    let upgraded_pid = steve_node_api::LocalServicePid {
+        pid: std::process::id(),
+        version: Some(cfg.version.clone()),
+        commit: steve_hub::build_commit().map(str::to_owned),
+    };
     std::fs::write(
         node_home.join(steve_node_api::LOCAL_SERVICE_PID_FILE),
-        format!("{}\n{}\n", std::process::id(), cfg.version),
+        upgraded_pid.format(),
     )
-    .expect("update service.pid to upgraded Hub version");
+    .expect("update service.pid to upgraded Hub build");
     let updating_after =
         local_service::sync_updating_status(&node_home, &svc, &node_rt, &cfg.version);
     assert!(

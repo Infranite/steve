@@ -488,7 +488,7 @@ fn drafted() -> Value {
             "nodes": [
                 {"id": "t", "kind": "trigger", "title": "GitHub · 检查失败", "config": {"types": ["github.check_failed"]}},
                 {"id": "b", "kind": "bot", "title": "判断要不要处理", "config": {"bot_id": "ops", "instruction": "是不是主分支上的失败", "branches": ["要处理", "不用"]}},
-                {"id": "a", "kind": "action", "title": "建事项", "config": {"action": "item.create", "mode": "start"}},
+                {"id": "a", "kind": "action", "title": "建事项", "config": {"action": "item.create"}},
                 {"id": "i", "kind": "action", "title": "忽略", "config": {"action": "ignore", "reason": "不是主分支"}}
             ],
             "edges": [
@@ -679,7 +679,7 @@ async fn draft_renames_reserved_bot_fields() {
             "nodes": [
                 {"id": "t", "kind": "trigger", "title": "GitHub · PR 检查失败", "config": {"source": "github", "types": ["github.check_failed"], "scopes": ["acme/acme-web"]}},
                 {"id": "kind", "kind": "bot", "title": "判断失败类型", "config": {"instruction": "是 lint/格式问题还是测试失败", "branches": ["lint", "测试失败"]}},
-                {"id": "fix", "kind": "action", "title": "交给前端 Bot 修", "config": {"action": "item.create", "mode": "start", "bot": "ops", "title": "修 lint：{{event.summary}}"}},
+                {"id": "fix", "kind": "action", "title": "交给前端 Bot 修", "config": {"action": "item.create", "bot": "ops", "title": "修 lint：{{event.summary}}"}},
                 {"id": "flaky", "kind": "bot", "title": "判断测试是否偶发", "config": {"bot_id": "ops", "instruction": "看日志判断是不是偶发失败，并给出分支名", "branches": ["偶发", "不是偶发"], "fields": ["branch", "reason"]}},
                 {"id": "rerun", "kind": "http", "title": "重跑检查", "config": {"method": "POST", "url": "https://api.github.com/repos/acme/acme-web/actions/runs/{{event.payload.run_id}}/rerun", "effect": true}},
                 {"id": "item", "kind": "action", "title": "建事项给前端 Bot", "config": {"action": "item.create", "bot": "ops", "title": "测试失败：{{steps.flaky.branch}}", "goal": "{{steps.flaky.reason}}"}},
@@ -773,7 +773,7 @@ async fn draft_maps_an_unknown_acceptance_to_inherit() {
                 {"id": "t", "kind": "trigger", "title": "GitHub · 检查失败", "config": {"source": "github", "types": ["github.check_failed"]}},
                 {"id": "why", "kind": "bot", "title": "看一下失败原因", "config": {"instruction": "偶发还是真的失败", "branches": ["偶发", "真的失败"], "fields": ["summary"]}},
                 {"id": "note", "kind": "action", "title": "记一笔", "config": {"action": "digest", "text": "偶发失败：{{event.summary}}"}},
-                {"id": "item", "kind": "action", "title": "建事项交给前端 Bot", "config": {"action": "item.create", "mode": "start", "bot": "frontend", "accept": "manual", "title": "{{steps.why.summary}}"}},
+                {"id": "item", "kind": "action", "title": "建事项交给前端 Bot", "config": {"action": "item.create", "bot": "frontend", "accept": "manual", "title": "{{steps.why.summary}}"}},
                 {"id": "ok", "kind": "approve", "title": "等你批准", "config": {"question": "在 PR 里留言说明？", "options": ["留言", "不用"]}},
                 {"id": "say", "kind": "http", "title": "在 PR 里留言", "config": {"method": "POST", "url": "https://api.github.com/repos/acme/acme-web/issues/{{event.payload.number}}/comments", "body": {"body": "{{steps.why.reason}}"}}}
             ],

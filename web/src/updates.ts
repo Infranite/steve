@@ -1,19 +1,12 @@
 import type { SnapshotId } from "./gen"
 import { hubUrl } from "@/hub"
 import { modReq } from "@/api"
-import type { CapabilityReasonCode, Health, Install } from "@/upgrade-guide"
+import type { Health, Install } from "@/upgrade-guide"
 import { t } from "@/i18n"
 
-/** Release builds are named `YYYYMMDD-HHMMSS-<commit>`; anything else (dev, a hand-set STEVE_VERSION) is shown as is. */
-export function readableVersion(v: string): { when?: string; commit?: string; raw: string } {
-  const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})\d{2}-([0-9a-f]{6,40})(.*)$/i.exec(v)
-  return m ? { when: `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}`, commit: m[6].slice(0, 8) + m[7], raw: v } : { raw: v }
-}
+import { formatBuildVersion, formatBuildVersionTitle, formatSidebarVersionLines, isPreOnlineBuild, BUILD_COMMIT_SHORT_LEN, PRE_ONLINE_CHANNEL, type BuildMeta, type SidebarVersionCopy, type SidebarVersionLabels } from "@/version-label"
 
-/** A version short enough for one line (the sidebar, ST-21): a release build by its commit, anything else as is. */
-export function shortVersion(v: string): string {
-  return readableVersion(v).commit ?? v
-}
+export { BUILD_COMMIT_SHORT_LEN, PRE_ONLINE_CHANNEL, formatBuildVersion, formatBuildVersionTitle, formatSidebarVersionLines, isPreOnlineBuild, type BuildMeta, type SidebarVersionCopy, type SidebarVersionLabels }
 
 export type UpdatePhase = "awaiting_approval" | "staging" | "ready" | "draining" | "stopping" | "backing_up" | "restarting" | "verifying" | "committed" | "succeeded" | "rolling_back" | "rolled_back_pending_health" | "rolled_back" | "failed"
 export type UpdateErrorCode = "committed_startup_failed" | "database_recovery_required" | "rollback_failed"
@@ -21,12 +14,14 @@ export type UpdateCheckStatus = "available" | "up_to_date" | "ahead" | "unknown_
 export type UpdateCheckErrorKind = "upstream_server" | "timeout" | "connect" | "rate_limited" | "invalid_manifest" | "invalid_release" | "other"
 export type UpdateCheck = { status: UpdateCheckStatus; checked_at: number; version: string | null; release_url: string | null; notes: string | null; error_kind?: UpdateCheckErrorKind | null; error: string | null }
 export type UpdateProgress = { step: string; started_at: number; updated_at: number; download?: { received_bytes: number; total_bytes: number }; detail?: string }
-export type UpdateDrain = { maintenance: boolean; ready: boolean; running: Record<string, number>; acp: number; node: number; adapters_stopped: boolean; unknown_mail: number; source_release_busy: boolean; blockers?: { kind: "node_turn" | "node_session" | "activity" | "source_release"; reason: string; node_id?: string; item_id?: string | null; session_id?: string; attempt_id?: string | null; state: string; count?: number }[] }
+export type UpdateDrainRequest = { method: string; route: string; started_at: number; age_ms: number }
+export type UpdateDrainBlocker = { kind: "node_turn" | "node_session" | "activity" | "source_release"; reason: string; node_id?: string; item_id?: string | null; session_id?: string; attempt_id?: string | null; state: string; count?: number; requests?: UpdateDrainRequest[]; omitted_requests?: number }
+export type UpdateDrain = { maintenance: boolean; ready: boolean; running: Record<string, number>; acp: number; node: number; adapters_stopped: boolean; unknown_mail: number; source_release_busy: boolean; blockers?: UpdateDrainBlocker[] }
 export type UpdateOperationSource = "in_app" | "terminal_deploy"
 export type UpdateOperation = { id: string; idempotency_key: string; version: string; phase: UpdatePhase; created_at: number; updated_at: number; requested_by: string; approved_by?: string | null; approved_at?: number | null; error: string | null; error_code?: UpdateErrorCode | null; previous: string | null; previous_version?: string | null; target: string | null; source?: UpdateOperationSource; runner?: { kind: string; log?: string | null } | null; backup_snapshot?: SnapshotId | null; progress?: UpdateProgress; drain?: UpdateDrain }
 /** The verified pre-upgrade snapshot and its repository. */
 export type UpdateBackup = { snapshot_id: SnapshotId | null; dir: string }
-export type UpdateState = { repository: string; current: { hub: string; web: string }; capability: { managed: boolean; can_execute: boolean; reason: string; reason_code?: CapabilityReasonCode | null; owner?: boolean }; check: UpdateCheck | null; operation: UpdateOperation | null; history?: UpdateOperation[]; install?: Install; backup?: UpdateBackup | null }
+export type UpdateState = { repository: string; current: { hub: string; web: string; build_commit?: string | null; build_channel?: string | null }; capability: { managed: boolean; can_execute: boolean; reason: string; owner?: boolean }; check: UpdateCheck | null; operation: UpdateOperation | null; history?: UpdateOperation[]; install?: Install; backup?: UpdateBackup | null }
 export const updates = {
   status: () => modReq<UpdateState>("GET", "/updates", undefined, AbortSignal.timeout(8000)),
   check: () => modReq<UpdateCheck>("POST", "/updates/check", {}, AbortSignal.timeout(30_000)),
@@ -40,7 +35,7 @@ export const updates = {
     return r.json()
   },
 }
-export { CHECK_RATE_LIMITED_STALE_MS, CHECK_STALE_MS, CHECK_TRANSIENT_STALE_MS, checkStale, committedFailure, operationTitle, restoredVersion } from "@/upgrade-guide"
+export { CHECK_RATE_LIMITED_STALE_MS, CHECK_STALE_MS, CHECK_TRANSIENT_STALE_MS, checkStale, committedFailure, operationTitle, restoredVersion, showUpgradeDrain, summarizeDrainRequests, type DrainRequestGroup } from "@/upgrade-guide"
 export const updateActive = (op: UpdateOperation | null) => !!op && !["succeeded", "rolled_back", "failed"].includes(op.phase)
 // A retry, another tab, or a reload must refer to the same intended version upgrade.
 export const updateKey = (repository: string, version: string, retryOf?: string) => `web-upgrade:${repository}:${version}${retryOf ? `:retry:${retryOf}` : ""}`

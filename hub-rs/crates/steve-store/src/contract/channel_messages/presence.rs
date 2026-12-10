@@ -1,27 +1,39 @@
 //! Storage facts for participation in a channel conversation.
 
+use std::sync::LazyLock;
+
 use sea_query::{Expr, ExprTrait, Query, Value, Values};
 
 use crate::contract::Row;
 use crate::{Read, Result};
 
-const MINE: &str = "WITH RECURSIVE mine(id) AS (
+static MINE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH RECURSIVE mine(id) AS (
        SELECT p.id FROM parties p JOIN workspace_members wm
-           ON wm.user_id = p.user_id AND wm.workspace_id = ?1 AND wm.role = 'owner'
+           ON wm.user_id = p.user_id AND wm.workspace_id = ?1 AND wm.role = '{}'
         WHERE p.workspace_id = ?1 AND p.user_id IS NOT NULL
        UNION SELECT a.party_id FROM spaces s JOIN connections c ON c.id = s.connection_id
            JOIN accounts a ON a.id = c.account_id
            JOIN channel_settings cs ON cs.connection_id = c.id AND cs.mode = 'self'
         WHERE s.id = ?2
+       UNION SELECT a.party_id FROM space_identities si JOIN connections c ON c.id = si.connection_id
+           JOIN accounts a ON a.id = c.account_id
+           JOIN channel_settings cs ON cs.connection_id = c.id AND cs.mode = 'self'
+        WHERE si.space_id = ?2
        UNION SELECT p.id FROM parties p JOIN mine ON p.merged_into = mine.id
         WHERE p.merged_into IS NOT NULL
      ), my_accounts(id) AS MATERIALIZED (
        SELECT a.id FROM accounts a
         WHERE a.workspace_id = ?1 AND a.party_id IN (SELECT id FROM mine)
-     )";
+     )",
+        crate::WORKSPACE_OWNER_ROLE
+    )
+});
 
-const IS_MINE: &str = "(m.sender_party_id IN (SELECT id FROM mine)
-    OR m.sender_account_id IN (SELECT id FROM my_accounts))";
+const IS_MINE: &str =
+    "((m.sender_party_id IS NOT NULL AND m.sender_party_id IN (SELECT id FROM mine))
+    OR (m.sender_account_id IS NOT NULL AND m.sender_account_id IN (SELECT id FROM my_accounts)))";
 
 pub(super) fn owner_view<T>(
     r: &mut impl Read,
@@ -34,7 +46,7 @@ pub(super) fn owner_view<T>(
     let values = Values([ws.into(), space.into()].into_iter().chain(args).collect());
     let mut rows = Vec::new();
     r.db()
-        .query(&format!("{MINE} {tail}"), &values, &mut |row| {
+        .query(&format!("{} {tail}", &*MINE), &values, &mut |row| {
             rows.push(decode(row)?);
             Ok(())
         })?;

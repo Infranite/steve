@@ -13,12 +13,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use steve_channel_api::{
-    AccountMode, AssetId, AuthState, CHANNEL_PROFILE_ID, ChannelDriver, ChannelError,
-    ChannelErrorCode, ChannelHello, ContentBlock, DeleteMessageReq, DisconnectReq, DisconnectRes,
-    ErrorDetail, HistoryOrder, HistoryReq, IdempotencyKey, IdentityKeyKind, InlineNode,
-    MediaDownloadReq, MemberListReq, MentionTarget, MessageLocator, MessageSourceId,
-    PlatformMessageId, PrincipalId, PrincipalRef, ProfileCallReq, ProfileLookupReq, RawJson,
-    ReactionId, ReactionOp, ReactionReq, ReactionValue, RemoteSpaceId, RevokeStatus,
+    AccountMode, AssetId, AuthState, CHANNEL_PROFILE_ID, CapabilityGapReason, ChannelDriver,
+    ChannelError, ChannelErrorCode, ChannelHello, ContentBlock, DeleteMessageReq, DisconnectReq,
+    DisconnectRes, ErrorDetail, HistoryOrder, HistoryReq, IdempotencyKey, IdentityKeyKind,
+    InlineNode, MediaDownloadReq, MemberListReq, MessageLocator, MessageSourceId,
+    PlatformMessageId, PrincipalId, PrincipalKind, PrincipalRef, ProfileCallReq, ProfileLookupReq,
+    RawJson, ReactionId, ReactionOp, ReactionReq, ReactionValue, RemoteSpaceId, RevokeStatus,
     SemanticReaction, SpaceKind as V2SpaceKind, ThreadId, ThreadTarget, TimestampMs, UpstreamState,
     WritePolicy,
 };
@@ -32,6 +32,7 @@ use steve_modules::accounts::connections::{
     FieldOut, Health, Integration, Owner, ProviderError, StartCx, UpstreamCredentialInfo,
     UpstreamRevoke, area_of, cap_state,
 };
+use steve_modules::vault::VaultError;
 
 use super::wire::{self, Identity};
 use super::{ADAPTER, BOT_ADAPTER, SYSTEM};
@@ -40,6 +41,7 @@ use crate::channel::{
     OutContent, Profile, ProfileAdapter, ProfileAnswer, ProfileQuery, ReactionKind, SendKey, Sent,
     SpaceInfo,
 };
+use crate::connector::ProfileCallError;
 use crate::drivers::BoundDriver;
 use crate::history::HistoryRead;
 use crate::inbound_v2;
@@ -376,7 +378,13 @@ impl ExtWs {
             driver.close();
             return Err(e);
         }
-        Self::remember_write_policy(cx, hello.write_policy).await;
+        Self::remember_write_policy_if_ready(cx, hello.auth_state, hello.write_policy).await;
+        super::feed::lift_connection_refusals_in_store(
+            &cx.connections().modules().store,
+            cx.id(),
+            hello.auth_state,
+            hello.write_policy,
+        );
         Ok(Use {
             driver,
             connector: None,
@@ -407,6 +415,26 @@ impl ExtWs {
                 true
             })
             .await;
+    }
+
+    /// Persists `write_policy` only when `auth_state == AuthState::Ready`, so degraded / offline
+    /// cached-identity handshakes (`Degraded` + `Restricted`) or unauthenticated states never
+    /// overwrite an authoritative `"forbidden"` (or `"allowed"`) policy.
+    pub(crate) async fn remember_write_policy_if_ready(
+        cx: &ConnCx,
+        auth_state: AuthState,
+        policy: WritePolicy,
+    ) {
+        if auth_state != AuthState::Ready {
+            tracing::debug!(
+                conn = %cx.id(),
+                auth_state = ?auth_state,
+                policy = write_policy_name(policy),
+                "ext_ws: skipping persisted write_policy update while auth_state is not ready"
+            );
+            return;
+        }
+        Self::remember_write_policy(cx, policy).await;
     }
 
     /// Runtime write capability code gating non-read-only connector operations.
@@ -446,7 +474,7 @@ fn refusal_message(r: EndpointRefusal) -> String {
 fn classify_provider_err(e: ProviderError) -> OpenFail {
     match e {
         e @ ProviderError::Auth(_) => OpenFail::Auth(e),
-        e @ ProviderError::Transient(_) => OpenFail::Transient(e),
+        e @ (ProviderError::Transient(_) | ProviderError::Deferred(_)) => OpenFail::Transient(e),
         e => OpenFail::Fatal(e),
     }
 }
@@ -547,7 +575,63 @@ fn map_write_err(err: ChannelError) -> ProviderError {
     map_channel_err(err)
 }
 
+/// Translates a Hub-local [`outbound_v2::WriteGateDenial`] into a [`ProviderError`] without
+/// impersonating an external channel `-32006` (`WriteForbidden`) or triggering a 24h
+/// connection-wide [`ProviderError::Blocked`] cache entry.
+pub(crate) fn map_write_gate_denial(denial: outbound_v2::WriteGateDenial) -> ProviderError {
+    use outbound_v2::WriteGateReason;
+
+    let msg = denial.user_message();
+    match denial.reason {
+        WriteGateReason::AuthNotReady => match denial.auth_state {
+            Some(AuthState::Degraded) => ProviderError::Deferred(msg),
+            Some(AuthState::Locked) => ProviderError::Rejected(msg),
+            Some(AuthState::AuthRequired | AuthState::Ready) | None => ProviderError::Auth(msg),
+        },
+        WriteGateReason::StoreError => ProviderError::Deferred(msg),
+        WriteGateReason::ConnectionMismatch
+        | WriteGateReason::ModeMismatch
+        | WriteGateReason::LockedModeMismatch
+        | WriteGateReason::RealmMismatch
+        | WriteGateReason::PrincipalMismatch
+        | WriteGateReason::AccountHandleMismatch => ProviderError::Auth(msg),
+        WriteGateReason::WritePolicyForbidden
+        | WriteGateReason::ConfigWritePolicyForbidden
+        | WriteGateReason::ConnectionMissing
+        | WriteGateReason::BotModeRequired
+        | WriteGateReason::DelegatedModeRequired
+        | WriteGateReason::MissingCap
+        | WriteGateReason::SpaceNotFound
+        | WriteGateReason::SpaceInactive
+        | WriteGateReason::WriteBlocked
+        | WriteGateReason::SpaceAttentionBlocked
+        | WriteGateReason::SpaceAttentionQuiet
+        | WriteGateReason::SpaceOff
+        | WriteGateReason::SpaceRecordOnly
+        | WriteGateReason::LiveTurnNonPrivateAudience
+        | WriteGateReason::DisclosureBlocked => ProviderError::Rejected(msg),
+    }
+}
+
 fn check_writable(hello: &ChannelHello) -> Result<(), ProviderError> {
+    match hello.auth_state {
+        AuthState::Ready => {}
+        AuthState::AuthRequired => {
+            return Err(ProviderError::Auth(steve_i18n::t!(
+                "channels.ext_ws.unauthorized"
+            )));
+        }
+        AuthState::Locked => {
+            return Err(ProviderError::Rejected(steve_i18n::t!(
+                "channels.ext_ws.session_locked"
+            )));
+        }
+        AuthState::Degraded => {
+            return Err(ProviderError::Deferred(steve_i18n::t!(
+                "channels.ext_ws.session_degraded"
+            )));
+        }
+    }
     if hello.write_policy == WritePolicy::Forbidden {
         return Err(ProviderError::Blocked(
             BlockScope::Connection,
@@ -557,18 +641,7 @@ fn check_writable(hello: &ChannelHello) -> Result<(), ProviderError> {
             ),
         ));
     }
-    match hello.auth_state {
-        AuthState::Ready => Ok(()),
-        AuthState::AuthRequired => Err(ProviderError::Auth(steve_i18n::t!(
-            "channels.ext_ws.unauthorized"
-        ))),
-        AuthState::Locked => Err(ProviderError::Rejected(steve_i18n::t!(
-            "channels.ext_ws.session_locked"
-        ))),
-        AuthState::Degraded => Err(ProviderError::Rejected(steve_i18n::t!(
-            "channels.ext_ws.session_expired"
-        ))),
-    }
+    Ok(())
 }
 
 /// Checks that the live `ChannelHello` still belongs to the same realm, identity mode, and
@@ -608,6 +681,75 @@ fn strip_realm_principal(realm: &str, handle: &str) -> Option<PrincipalId> {
         return Some(PrincipalId::from(handle));
     }
     None
+}
+
+fn principal_kind_from_account(raw: &str) -> PrincipalKind {
+    match raw {
+        "bot" | "app_bot" => PrincipalKind::Bot,
+        "external_guest" => PrincipalKind::ExternalGuest,
+        "system" => PrincipalKind::System,
+        _ => PrincipalKind::Human,
+    }
+}
+
+/// Resolves a peer mention target into a [`PrincipalRef`] whose `display_name` is either a real
+/// human-readable name or `None` (never an empty string or raw `realm:id:...` handle).
+fn resolve_mention_principal(
+    store: &steve_store::Store,
+    ws: &str,
+    realm: &str,
+    raw_handle: &str,
+    id: PrincipalId,
+) -> PrincipalRef {
+    let qualified = format!("{realm}:id:{}", id.as_str());
+    let clean_name = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()
+            && trimmed != raw_handle
+            && trimmed != id.as_str()
+            && trimmed != qualified)
+            .then(|| trimmed.to_owned())
+    };
+    let mut kind = PrincipalKind::Human;
+    let mut resolved_name = None;
+
+    if let Ok(Some((acc_kind, name))) = store.read(|r| -> steve_store::Result<_> {
+        let acc_id = match steve_store::accounts::by_any_handle(r, ws, raw_handle)? {
+            Some(found) => Some(found),
+            None if raw_handle != qualified => {
+                steve_store::accounts::by_any_handle(r, ws, &qualified)?
+            }
+            None => None,
+        };
+        let Some(acc_id) = acc_id else {
+            return Ok(None);
+        };
+        let Some(acc) = steve_store::Accounts(r).get(&acc_id)? else {
+            return Ok(None);
+        };
+        let name = clean_name(&acc.display_name)
+            .or_else(|| clean_name(&acc.handle_display))
+            .or_else(|| {
+                steve_store::parties::names(r, &[acc.party_id.as_str()])
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next().and_then(|(_, n)| clean_name(&n)))
+            });
+        Ok(Some((acc.kind, name)))
+    }) {
+        kind = principal_kind_from_account(&acc_kind);
+        resolved_name = name;
+    }
+
+    PrincipalRef {
+        id,
+        kind,
+        display_name: resolved_name,
+        name_source: None,
+        avatar_url: None,
+        avatar_asset_id: None,
+        is_external: false,
+        cross_app_keys: Vec::new(),
+    }
 }
 
 /// Whether `hello` advertises IM messaging (not solely non-IM connector profiles).
@@ -1165,14 +1307,6 @@ impl ConnectionProvider for ExtWs {
         driver.close();
 
         let has_messaging = hello_has_messaging(&hello);
-        let display = hello
-            .self_principal
-            .display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| hello.self_principal.id.as_str())
-            .to_owned();
         let platform = {
             let p = hello.platform_code.as_str().trim();
             if p.is_empty() || p == SYSTEM {
@@ -1181,7 +1315,7 @@ impl ConnectionProvider for ExtWs {
                 Value::String(p.to_owned())
             }
         };
-        let mut info = AccountInfo::new(account_handle(&hello), display).config(json!({
+        let mut cfg = json!({
             "identity": self.identity.name(),
             REALM: hello.realm.as_str(),
             ME: hello.self_principal.id.as_str(),
@@ -1190,36 +1324,25 @@ impl ConnectionProvider for ExtWs {
             CHANNEL_MESSAGING: has_messaging,
             PLATFORM: platform,
             SUPPORTS_REVOKE: true,
-            WRITE_POLICY: write_policy_name(hello.write_policy),
-            WRITE_POLICY_AT: cx.connections().modules().clock.now(),
-        }));
-        info.strict_identity_owner = true;
-        if self.identity == Identity::Bot {
-            info = info.owner(Owner::Bot).kind("app_bot");
+        });
+        if hello.auth_state == AuthState::Ready {
+            cfg[WRITE_POLICY] = Value::from(write_policy_name(hello.write_policy));
+            cfg[WRITE_POLICY_AT] = cx.connections().modules().clock.now().into();
         }
-        for key in &hello.self_principal.cross_app_keys {
-            match key.kind {
-                IdentityKeyKind::Email => {
-                    info = info.alias("mail", &key.value.to_lowercase());
-                }
-                IdentityKeyKind::UnionId
-                | IdentityKeyKind::GlobalHandle
-                | IdentityKeyKind::TenantUserId => {
-                    info = info.alias(
-                        SYSTEM,
-                        &format!("{}:stable:{}", hello.realm.as_str(), key.value),
-                    );
-                }
-            }
-        }
-        Ok(info)
+        Ok(self.self_identity(&hello).config(cfg))
     }
 
     async fn health(&self, cx: &ConnCx) -> Health {
         if let Some(live) = self.live(cx.id()) {
             match live.driver.health().await {
                 Ok(h) => {
-                    Self::remember_write_policy(cx, h.write_policy).await;
+                    Self::remember_write_policy_if_ready(cx, h.auth_state, h.write_policy).await;
+                    super::feed::lift_connection_refusals_in_store(
+                        &cx.connections().modules().store,
+                        cx.id(),
+                        h.auth_state,
+                        h.write_policy,
+                    );
                     return match (h.auth_state, h.upstream_state) {
                         (AuthState::AuthRequired, _) => {
                             Health::Auth(steve_i18n::t!("channels.ext_ws.unauthorized"))
@@ -1228,7 +1351,7 @@ impl ConnectionProvider for ExtWs {
                             Health::Failed(steve_i18n::t!("channels.ext_ws.session_locked"))
                         }
                         (AuthState::Degraded, _) => {
-                            Health::Failed(steve_i18n::t!("channels.ext_ws.session_expired"))
+                            Health::Failed(steve_i18n::t!("channels.ext_ws.session_degraded"))
                         }
                         (_, UpstreamState::Down) => Health::Failed(steve_i18n::t!(
                             "channels.ext_ws.unavailable",
@@ -1247,7 +1370,18 @@ impl ConnectionProvider for ExtWs {
                 let hello = driver.handshake().clone();
                 let res = match same_identity(cx.config(), &hello) {
                     Ok(()) => {
-                        Self::remember_write_policy(cx, hello.write_policy).await;
+                        Self::remember_write_policy_if_ready(
+                            cx,
+                            hello.auth_state,
+                            hello.write_policy,
+                        )
+                        .await;
+                        super::feed::lift_connection_refusals_in_store(
+                            &cx.connections().modules().store,
+                            cx.id(),
+                            hello.auth_state,
+                            hello.write_policy,
+                        );
                         match hello.auth_state {
                             AuthState::Ready => Health::Ok,
                             AuthState::AuthRequired => {
@@ -1257,7 +1391,7 @@ impl ConnectionProvider for ExtWs {
                                 Health::Failed(steve_i18n::t!("channels.ext_ws.session_locked"))
                             }
                             AuthState::Degraded => {
-                                Health::Failed(steve_i18n::t!("channels.ext_ws.session_expired"))
+                                Health::Failed(steve_i18n::t!("channels.ext_ws.session_degraded"))
                             }
                         }
                     }
@@ -1326,6 +1460,46 @@ impl ConnectionProvider for ExtWs {
 }
 
 impl ExtWs {
+    /// Builds the structured [`AccountInfo`] asserted by `hello.self_principal`.
+    ///
+    /// Shared between initial/reauth [`ConnectionProvider::verify`] and reconnect handshakes in
+    /// [`super::feed::ExtWsHook`] so self-reclamation always uses identical structured keys.
+    pub(super) fn self_identity(&self, hello: &ChannelHello) -> AccountInfo {
+        let display = hello
+            .self_principal
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| hello.self_principal.id.as_str())
+            .to_owned();
+        let mut info = AccountInfo::new(account_handle(hello), display);
+        info.strict_identity_owner = true;
+        if self.identity == Identity::Bot {
+            info = info.owner(Owner::Bot).kind("app_bot");
+        }
+        for key in &hello.self_principal.cross_app_keys {
+            let value = key.value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            match key.kind {
+                IdentityKeyKind::Email => {
+                    info = info.alias("mail", &value.to_lowercase());
+                }
+                IdentityKeyKind::UnionId
+                | IdentityKeyKind::GlobalHandle
+                | IdentityKeyKind::TenantUserId => {
+                    info = info.alias(
+                        SYSTEM,
+                        &format!("{}:stable:{}", hello.realm.as_str(), value),
+                    );
+                }
+            }
+        }
+        info
+    }
+
     async fn send_message_inner(
         &self,
         cx: &ConnCx,
@@ -1379,29 +1553,56 @@ impl ExtWs {
             }
         };
 
-        let mentions: Vec<PrincipalRef> = content
-            .at
-            .iter()
-            .filter_map(|h| strip_realm_principal(&realm, h))
-            .map(|id| PrincipalRef::human(id, ""))
-            .collect();
+        let store = &cx.connections().modules().store;
+        let hub_space = store
+            .read(|r| crate::spaces::find_as(r, cx.ws(), cx.id(), space_id.as_str(), None))
+            .ok()
+            .flatten();
+        let resolved_space_kind = hub_space.as_ref().map_or(V2SpaceKind::Group, |s| {
+            crate::conversations::v2_space_kind(&s.kind)
+        });
 
-        let body = if mentions.is_empty() {
+        let mut resolved_mentions: Vec<PrincipalRef> = Vec::with_capacity(content.at.len());
+        if !matches!(
+            resolved_space_kind,
+            V2SpaceKind::Direct | V2SpaceKind::SelfNote
+        ) {
+            for raw_handle in &content.at {
+                let Some(id) = strip_realm_principal(&realm, raw_handle) else {
+                    continue;
+                };
+                if id == hello.self_principal.id || resolved_mentions.iter().any(|p| p.id == id) {
+                    continue;
+                }
+                resolved_mentions.push(resolve_mention_principal(
+                    store,
+                    cx.ws(),
+                    &realm,
+                    raw_handle,
+                    id,
+                ));
+            }
+        }
+        let mut mention_iter = resolved_mentions.into_iter();
+        let requester = mention_iter.next();
+        let extra_mentions: Vec<PrincipalRef> = mention_iter.collect();
+
+        let body = if extra_mentions.is_empty() {
             OutboundBody::Markdown(content.text.clone())
         } else {
-            let mut prefix: Vec<InlineNode> = Vec::with_capacity(mentions.len() * 2);
-            for p in mentions {
-                prefix.push(InlineNode::Mention {
-                    target: MentionTarget::User {
-                        principal: p,
-                        is_self: false,
-                    },
-                });
+            let mut prefix: Vec<InlineNode> = Vec::with_capacity(extra_mentions.len() * 2);
+            for p in extra_mentions {
+                prefix.push(InlineNode::mention_user(p, false));
                 prefix.push(InlineNode::Text {
                     text: " ".to_owned(),
                 });
             }
             let mut blocks = outbound_v2::parse_markdown_blocks(&content.text);
+            if blocks.is_empty() && !content.text.trim().is_empty() {
+                blocks.push(ContentBlock::Paragraph {
+                    inlines: vec![InlineNode::text(content.text.trim())],
+                });
+            }
             match blocks.first_mut() {
                 Some(ContentBlock::Paragraph { inlines }) => {
                     prefix.append(inlines);
@@ -1414,21 +1615,15 @@ impl ExtWs {
             OutboundBody::Blocks(blocks)
         };
 
-        let store = &cx.connections().modules().store;
-        let hub_space = store
-            .read(|r| crate::spaces::find_as(r, cx.ws(), cx.id(), space_id.as_str(), None))
-            .ok()
-            .flatten();
-        let resolved_space_kind = hub_space.as_ref().map_or(V2SpaceKind::Group, |s| {
-            crate::conversations::v2_space_kind(&s.kind)
-        });
-
         if let Some(space) = hub_space.as_ref() {
             let requirement = match self.identity {
                 Identity::Bot => outbound_v2::WriteGateRequirement::BotOnly,
+                Identity::Self_ if content.owner_command => {
+                    outbound_v2::WriteGateRequirement::OwnerCommand
+                }
                 Identity::Self_ => outbound_v2::WriteGateRequirement::MatchingHubMode,
             };
-            outbound_v2::enforce_write_gate(
+            outbound_v2::enforce_write_gate_detailed(
                 outbound_v2::WriteGatePath::SendIntent,
                 store,
                 &bound,
@@ -1441,7 +1636,7 @@ impl ExtWs {
                     text: Some(&content.text),
                 },
             )
-            .map_err(map_write_err)?;
+            .map_err(map_write_gate_denial)?;
         }
 
         let intent = OutboundIntent {
@@ -1451,16 +1646,19 @@ impl ExtWs {
             reply_to,
             broadcast_to_space: false,
             body,
-            requester: None,
+            requester,
             attribution: OutboundAttribution::default(),
             idempotency_key: wire::idempotency_key(&key.0),
             silent: false,
             suppress_link_previews: false,
         };
 
-        let delivery = match outbound_v2::send_intent(&bound, None, None, &intent).await {
+        let delivery = match outbound_v2::send_intent_detailed(&bound, None, None, &intent).await {
             Ok(d) => d,
-            Err(err) => {
+            Err(outbound_v2::SendIntentError::LocalGate(denial)) => {
+                return Err(map_write_gate_denial(denial).into());
+            }
+            Err(outbound_v2::SendIntentError::Driver(err)) => {
                 if err.code == ChannelErrorCode::WriteForbidden {
                     Self::remember_write_policy(cx, WritePolicy::Forbidden).await;
                 }
@@ -1834,25 +2032,164 @@ impl ProfileAdapter for ExtWs {
     }
 }
 
+fn profile_call_error_for_auth_state(state: AuthState) -> ProfileCallError {
+    match state {
+        AuthState::AuthRequired => {
+            ProfileCallError::Auth(steve_i18n::t!("channels.ext_ws.unauthorized"))
+        }
+        AuthState::Locked => {
+            ProfileCallError::Transient(steve_i18n::t!("channels.ext_ws.session_locked"))
+        }
+        AuthState::Degraded | AuthState::Ready => {
+            ProfileCallError::Transient(steve_i18n::t!("channels.ext_ws.session_degraded"))
+        }
+    }
+}
+
+fn profile_call_error_from_provider(err: ProviderError) -> ProfileCallError {
+    match err {
+        ProviderError::Auth(m) => ProfileCallError::Auth(m),
+        ProviderError::Unsupported => ProfileCallError::Unsupported(err.to_string()),
+        ProviderError::Blocked(_, m) => ProfileCallError::MissingPermission {
+            scope: None,
+            message: m,
+        },
+        ProviderError::Rejected(m) => ProfileCallError::Invalid(m),
+        ProviderError::Transient(m) | ProviderError::Deferred(m) | ProviderError::Config(m) => {
+            ProfileCallError::Transient(m)
+        }
+    }
+}
+
+fn profile_call_error_for_cap(cx: &ConnCx, cap: &str, err: VaultError) -> ProfileCallError {
+    match err {
+        VaultError::Api(_) => {
+            let status = cx
+                .connections()
+                .modules()
+                .store
+                .read(|r| steve_store::Connections(r).get(cx.id()))
+                .ok()
+                .flatten()
+                .map(|r| r.status);
+            match status.as_deref() {
+                Some("reauth") => {
+                    ProfileCallError::Auth(steve_i18n::t!("channels.ext_ws.unauthorized"))
+                }
+                Some("paused") => {
+                    ProfileCallError::Transient(format!("Hub capability {cap}: {err}"))
+                }
+                Some("revoked") | None => {
+                    ProfileCallError::Invalid(format!("Hub capability {cap}: {err}"))
+                }
+                _ => ProfileCallError::MissingPermission {
+                    scope: Some(cap.to_string()),
+                    message: format!("Hub capability {cap}: {err}"),
+                },
+            }
+        }
+        other => ProfileCallError::Transient(format!("Hub capability {cap}: {other}")),
+    }
+}
+
+fn profile_call_error_from_channel(err: ChannelError) -> ProfileCallError {
+    match err.code {
+        ChannelErrorCode::AuthRevoked
+        | ChannelErrorCode::AuthExpired
+        | ChannelErrorCode::AccountChanged => {
+            ProfileCallError::Auth(map_channel_err(err).to_string())
+        }
+        ChannelErrorCode::CapabilityUnsupported => match &err.detail {
+            ErrorDetail::UnsupportedCapability {
+                reason: CapabilityGapReason::MissingPermission { scope_code },
+                ..
+            } => ProfileCallError::MissingPermission {
+                scope: Some(scope_code.clone()),
+                message: steve_i18n::t!("channels.ext_ws.refused", detail = err.to_string()),
+            },
+            ErrorDetail::UnsupportedCapability {
+                reason: CapabilityGapReason::AuthRequired,
+                ..
+            } => ProfileCallError::Auth(steve_i18n::t!("channels.ext_ws.unauthorized")),
+            _ => ProfileCallError::Unsupported(err.to_string()),
+        },
+        ChannelErrorCode::PermissionDenied => {
+            let scope = match &err.detail {
+                ErrorDetail::MissingScope { scope_code } => Some(scope_code.clone()),
+                _ => None,
+            };
+            ProfileCallError::MissingPermission {
+                scope,
+                message: steve_i18n::t!("channels.ext_ws.refused", detail = err.to_string()),
+            }
+        }
+        ChannelErrorCode::WriteForbidden | ChannelErrorCode::TargetForbidden => {
+            ProfileCallError::MissingPermission {
+                scope: None,
+                message: map_channel_err(err).to_string(),
+            }
+        }
+        ChannelErrorCode::UnsupportedVersion
+        | ChannelErrorCode::InvalidRequest
+        | ChannelErrorCode::ContentTooLarge
+        | ChannelErrorCode::AttachmentInvalid
+        | ChannelErrorCode::UnsupportedContent
+        | ChannelErrorCode::SpaceNotFound
+        | ChannelErrorCode::ThreadNotFound
+        | ChannelErrorCode::MessageNotFound
+        | ChannelErrorCode::MessageNotEditable
+        | ChannelErrorCode::NotSpaceMember
+        | ChannelErrorCode::SpaceArchived
+        | ChannelErrorCode::IdempotencyConflict
+        | ChannelErrorCode::CallbackDeadlineMissed => {
+            ProfileCallError::Invalid(map_channel_err(err).to_string())
+        }
+        ChannelErrorCode::SessionLocked
+        | ChannelErrorCode::RateLimited
+        | ChannelErrorCode::UpstreamUnavailable
+        | ChannelErrorCode::NetworkTimeout
+        | ChannelErrorCode::CursorUnknown
+        | ChannelErrorCode::CursorTooOld
+        | ChannelErrorCode::NotReady
+        | ChannelErrorCode::InternalError => {
+            ProfileCallError::Transient(map_channel_err(err).to_string())
+        }
+    }
+}
+
+fn stored_connector_manifest(
+    cx: &ConnCx,
+) -> Result<Option<crate::connector::Manifest>, ProfileCallError> {
+    cx.config()
+        .get("connector")
+        .filter(|v| !v.is_null())
+        .map(crate::connector::Manifest::parse)
+        .transpose()
+        .map_err(ProfileCallError::Invalid)
+}
+
 #[async_trait]
 impl crate::connector::ConnectorTools for ExtWs {
     fn adapter_id(&self) -> &str {
         self.adapter()
     }
 
-    async fn catalog(&self, cx: &ConnCx) -> Result<Option<crate::connector::Manifest>, String> {
+    fn cached_catalog(&self, cx: &ConnCx) -> Option<crate::connector::Manifest> {
+        stored_connector_manifest(cx).ok().flatten()
+    }
+
+    async fn catalog(
+        &self,
+        cx: &ConnCx,
+    ) -> Result<Option<crate::connector::Manifest>, ProfileCallError> {
         if let Some(live) = self.live(cx.id()) {
             let hello = live.driver.handshake();
             if hello.auth_state != AuthState::Ready {
-                return Err("connector session is not signed in".into());
+                return Err(profile_call_error_for_auth_state(hello.auth_state));
             }
             return Ok(live.connector());
         }
-        cx.config()
-            .get("connector")
-            .filter(|v| !v.is_null())
-            .map(crate::connector::Manifest::parse)
-            .transpose()
+        stored_connector_manifest(cx)
     }
 
     async fn call(
@@ -1933,23 +2270,35 @@ impl crate::connector::ConnectorTools for ExtWs {
         profile: &str,
         method: &str,
         args: Value,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, ProfileCallError> {
         if profile == WORKSPACE_OPS_PROFILE {
-            return Err("workspace_ops.v1 must be invoked via ConnectorTools::call".into());
+            return Err(ProfileCallError::Invalid(
+                "workspace_ops.v1 must be invoked via ConnectorTools::call".into(),
+            ));
         }
-        let guard = self.session(cx).await.map_err(|e| e.to_string())?;
-        let hello = guard.driver.hello().await.map_err(|e| e.to_string())?;
+        let guard = self
+            .session(cx)
+            .await
+            .map_err(profile_call_error_from_provider)?;
+        let hello = guard
+            .driver
+            .hello()
+            .await
+            .map_err(profile_call_error_from_channel)?;
         if hello.auth_state != AuthState::Ready {
-            return Err("connector session is not signed in".into());
+            return Err(profile_call_error_for_auth_state(hello.auth_state));
         }
         let profiles = non_im_profiles(&hello);
         let Some(decl) = profiles.iter().find(|p| p.id == profile) else {
-            return Err(format!("connector does not declare profile {profile}"));
+            return Err(ProfileCallError::Unsupported(format!(
+                "connector does not declare profile {profile}"
+            )));
         };
         if decl.caps.is_empty() {
-            return Err(format!(
-                "profile {profile} declares no authorized capability"
-            ));
+            return Err(ProfileCallError::MissingPermission {
+                scope: None,
+                message: format!("profile {profile} declares no authorized capability"),
+            });
         }
         match profile_method_access(profile, method) {
             ProfileAccess::Read => {
@@ -1967,7 +2316,7 @@ impl crate::connector::ConnectorTools for ExtWs {
                 for cap in required {
                     cx.connections()
                         .cx_for(cx.ws(), cx.id(), Some(cap))
-                        .map_err(|e| format!("Hub capability {cap}: {e}"))?;
+                        .map_err(|e| profile_call_error_for_cap(cx, cap, e))?;
                 }
             }
             ProfileAccess::Write => {
@@ -1978,23 +2327,28 @@ impl crate::connector::ConnectorTools for ExtWs {
                     .filter(|c| capability_access(c) == ProfileAccess::Write)
                     .collect();
                 if write_caps.is_empty() {
-                    return Err(format!(
-                        "profile {profile} does not declare a write capability for method {method}"
-                    ));
+                    return Err(ProfileCallError::MissingPermission {
+                        scope: None,
+                        message: format!(
+                            "profile {profile} does not declare a write capability for method {method}"
+                        ),
+                    });
                 }
                 for cap in write_caps {
                     cx.connections()
                         .cx_for(cx.ws(), cx.id(), Some(cap))
-                        .map_err(|e| format!("Hub capability {cap}: {e}"))?;
+                        .map_err(|e| profile_call_error_for_cap(cx, cap, e))?;
                 }
-                self.hub_writable(cx).map_err(|e| e.to_string())?;
-                check_writable(&hello).map_err(|e| e.to_string())?;
+                self.hub_writable(cx)
+                    .map_err(profile_call_error_from_provider)?;
+                check_writable(&hello).map_err(profile_call_error_from_provider)?;
             }
         }
         let raw_args = RawJson::from_str(
-            &serde_json::to_string(&args).map_err(|e| format!("encode args: {e}"))?,
+            &serde_json::to_string(&args)
+                .map_err(|e| ProfileCallError::Invalid(format!("encode args: {e}")))?,
         )
-        .map_err(|e| format!("raw json: {e}"))?;
+        .map_err(|e| ProfileCallError::Invalid(format!("raw json: {e}")))?;
         let res = guard
             .driver
             .profile_call(ProfileCallReq {
@@ -2003,8 +2357,9 @@ impl crate::connector::ConnectorTools for ExtWs {
                 arguments: raw_args,
             })
             .await
-            .map_err(|e| format!("profile call: {e}"))?;
-        serde_json::to_value(&res.result).map_err(|e| format!("profile call invalid JSON: {e}"))
+            .map_err(profile_call_error_from_channel)?;
+        serde_json::to_value(&res.result)
+            .map_err(|e| ProfileCallError::Invalid(format!("profile call invalid JSON: {e}")))
     }
 }
 
@@ -2106,6 +2461,7 @@ impl ChannelAdapter for ExtWs {
                 .map_err(map_channel_err)?;
             for m in page.members {
                 let sender = inbound_v2::principal_to_sender(SYSTEM, realm, &m.principal);
+                let role = inbound_v2::map_principal_member_role(&m.principal, m.role).to_owned();
                 out.push(MemberInfo {
                     handle: sender.handle,
                     aliases: sender.aliases,
@@ -2113,7 +2469,10 @@ impl ChannelAdapter for ExtWs {
                         .principal
                         .display_name
                         .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
-                    role: inbound_v2::map_member_role(m.role).to_owned(),
+                    avatar_asset_id: crate::avatars::sanitize_avatar_asset_id(
+                        m.principal.avatar_asset_id.as_ref(),
+                    ),
+                    role,
                     external: sender.external,
                 });
             }
@@ -2630,5 +2989,433 @@ mod tests {
             .expect("calendar.v1 profile");
         assert_eq!(write_cal.caps, vec!["cal.write"]);
         assert_eq!(write_cal.features, vec!["instances"]);
+    }
+
+    #[test]
+    fn write_gate_denials_preserve_reasons_never_fake_read_only_and_never_block_connection() {
+        use crate::outbound_v2::{WriteGateDenial, WriteGateReason};
+        use steve_channel_api::{AuthState, ChannelError, ChannelErrorCode};
+
+        let mut seen_labels = std::collections::HashSet::new();
+        for reason in WriteGateReason::ALL {
+            let label = reason.as_label();
+            assert!(!label.is_empty(), "empty label for {reason:?}");
+            assert!(
+                seen_labels.insert(label),
+                "duplicate WriteGateReason label: {label}"
+            );
+
+            let auth_states: &[Option<AuthState>] = if reason == WriteGateReason::AuthNotReady {
+                &[
+                    Some(AuthState::Degraded),
+                    Some(AuthState::Locked),
+                    Some(AuthState::AuthRequired),
+                ]
+            } else {
+                &[None]
+            };
+
+            for &auth_state in auth_states {
+                let missing_cap =
+                    (reason == WriteGateReason::MissingCap).then_some("msg.send_as_user");
+                let denial = WriteGateDenial {
+                    reason,
+                    detail: if reason == WriteGateReason::WriteBlocked {
+                        "cached raw reason".into()
+                    } else {
+                        "diagnostic detail".into()
+                    },
+                    missing_cap,
+                    auth_state,
+                    channel_error: Box::new(ChannelError::write_forbidden()),
+                };
+
+                for locale in [steve_i18n::ZH_CN, steve_i18n::EN] {
+                    let msg = steve_i18n::with(locale, || denial.user_message());
+                    assert!(
+                        msg.contains(&format!("[hub_write_gate {label}]")),
+                        "locale={locale} reason={reason:?} missing [hub_write_gate {label}] in: {msg}"
+                    );
+                    assert!(
+                        !msg.contains("只读：渠道服务不允许发送"),
+                        "locale={locale} reason={reason:?} must not impersonate zh-CN channel read-only: {msg}"
+                    );
+                    assert!(
+                        !msg.contains("Read-only: the channel service forbids sending"),
+                        "locale={locale} reason={reason:?} must not impersonate en channel read-only: {msg}"
+                    );
+                    assert!(
+                        !msg.contains("write_forbidden"),
+                        "locale={locale} reason={reason:?} must not impersonate ext_ws write_forbidden: {msg}"
+                    );
+                    assert!(
+                        !msg.contains("-32006"),
+                        "locale={locale} reason={reason:?} must not mention -32006: {msg}"
+                    );
+                }
+
+                let zh_msg = steve_i18n::with(steve_i18n::ZH_CN, || denial.user_message());
+                if reason == WriteGateReason::MissingCap {
+                    assert!(
+                        zh_msg.contains("没有开启「msg.send_as_user」"),
+                        "MissingCap must keep recovery-compatible phrasing: {zh_msg}"
+                    );
+                    assert!(crate::outbound::missing_permission(&zh_msg));
+                }
+
+                let mapped = map_write_gate_denial(denial);
+                assert!(
+                    !matches!(mapped, ProviderError::Blocked(..)),
+                    "local refusal {reason:?} (auth_state={auth_state:?}) must NEVER return ProviderError::Blocked, got {mapped:?}"
+                );
+                match (reason, auth_state) {
+                    (WriteGateReason::StoreError, _)
+                    | (WriteGateReason::AuthNotReady, Some(AuthState::Degraded)) => {
+                        assert!(
+                            matches!(mapped, ProviderError::Deferred(_)),
+                            "expected Deferred for {reason:?}/{auth_state:?}, got {mapped:?}"
+                        );
+                    }
+                    (
+                        WriteGateReason::AuthNotReady,
+                        Some(AuthState::AuthRequired | AuthState::Ready) | None,
+                    )
+                    | (
+                        WriteGateReason::ConnectionMismatch
+                        | WriteGateReason::ModeMismatch
+                        | WriteGateReason::LockedModeMismatch
+                        | WriteGateReason::RealmMismatch
+                        | WriteGateReason::PrincipalMismatch
+                        | WriteGateReason::AccountHandleMismatch,
+                        _,
+                    ) => {
+                        assert!(
+                            matches!(mapped, ProviderError::Auth(_)),
+                            "expected Auth for {reason:?}/{auth_state:?}, got {mapped:?}"
+                        );
+                    }
+                    (WriteGateReason::AuthNotReady, Some(AuthState::Locked))
+                    | (
+                        WriteGateReason::WritePolicyForbidden
+                        | WriteGateReason::ConfigWritePolicyForbidden
+                        | WriteGateReason::ConnectionMissing
+                        | WriteGateReason::BotModeRequired
+                        | WriteGateReason::DelegatedModeRequired
+                        | WriteGateReason::MissingCap
+                        | WriteGateReason::SpaceNotFound
+                        | WriteGateReason::SpaceInactive
+                        | WriteGateReason::WriteBlocked
+                        | WriteGateReason::SpaceAttentionBlocked
+                        | WriteGateReason::SpaceAttentionQuiet
+                        | WriteGateReason::SpaceOff
+                        | WriteGateReason::SpaceRecordOnly
+                        | WriteGateReason::LiveTurnNonPrivateAudience
+                        | WriteGateReason::DisclosureBlocked,
+                        _,
+                    ) => {
+                        assert!(
+                            matches!(mapped, ProviderError::Rejected(_)),
+                            "expected Rejected for {reason:?}/{auth_state:?}, got {mapped:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(seen_labels.len(), 23);
+        assert_eq!(
+            ChannelError::write_forbidden().code,
+            ChannelErrorCode::WriteForbidden
+        );
+    }
+
+    #[tokio::test]
+    async fn check_writable_treats_degraded_as_transient_and_keeps_real_external_blocks() {
+        use crate::fake::v2::{CapabilityProfile, FakeChannelDriver};
+        use steve_channel_api::{AuthState, ChannelDriver, ChannelError, WritePolicy};
+
+        let driver = FakeChannelDriver::new(CapabilityProfile::DelegatedUser);
+        let base_hello = driver.hello().await.expect("hello");
+
+        let mut degraded = base_hello.clone();
+        degraded.auth_state = AuthState::Degraded;
+        let degraded_err = check_writable(&degraded).unwrap_err();
+        assert!(
+            matches!(degraded_err, ProviderError::Deferred(_)),
+            "AuthState::Degraded must be Deferred, got {degraded_err:?}"
+        );
+        let degraded_str = degraded_err.to_string();
+        assert!(
+            !degraded_str.contains("重新授权") && !degraded_str.contains("re-authorize"),
+            "degraded error must not claim session_expired: {degraded_str}"
+        );
+
+        let mut locked = base_hello.clone();
+        locked.auth_state = AuthState::Locked;
+        assert!(matches!(
+            check_writable(&locked),
+            Err(ProviderError::Rejected(_))
+        ));
+
+        let mut auth_req = base_hello.clone();
+        auth_req.auth_state = AuthState::AuthRequired;
+        assert!(matches!(
+            check_writable(&auth_req),
+            Err(ProviderError::Auth(_))
+        ));
+
+        // S-1: non-Ready auth_state wins over WritePolicy::Forbidden so unready sessions never
+        // record a 24h connection block.
+        for unready in [
+            AuthState::Degraded,
+            AuthState::Locked,
+            AuthState::AuthRequired,
+        ] {
+            let mut mixed = base_hello.clone();
+            mixed.auth_state = unready;
+            mixed.write_policy = WritePolicy::Forbidden;
+            let err = check_writable(&mixed).unwrap_err();
+            assert!(
+                !matches!(err, ProviderError::Blocked(..)),
+                "unready {unready:?} + WritePolicy::Forbidden must not be Blocked, got {err:?}"
+            );
+        }
+
+        let mut forbidden_hello = base_hello;
+        forbidden_hello.write_policy = WritePolicy::Forbidden;
+        let policy_err = check_writable(&forbidden_hello).unwrap_err();
+        match &policy_err {
+            ProviderError::Blocked(BlockScope::Connection, msg) => {
+                assert!(
+                    msg.contains("session.write_policy=forbidden"),
+                    "missing session.write_policy=forbidden tag: {msg}"
+                );
+            }
+            other => {
+                panic!("expected connection Blocked for WritePolicy::Forbidden, got {other:?}")
+            }
+        }
+
+        let ext_err = map_write_err(ChannelError::write_forbidden());
+        match ext_err {
+            ProviderError::Blocked(BlockScope::Connection, msg) => {
+                assert!(
+                    msg.contains("write_forbidden (-32006)"),
+                    "expected real external -32006 marker, got {msg}"
+                );
+            }
+            other => {
+                panic!("expected connection Blocked for external write_forbidden, got {other:?}")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn write_gate_and_degraded_user_copy_uses_plain_language_without_internal_terms() {
+        use crate::fake::v2::{CapabilityProfile, FakeChannelDriver};
+        use crate::outbound_v2::{WriteGateDenial, WriteGateReason};
+        use steve_channel_api::{AuthState, ChannelDriver, ChannelError};
+
+        let strip_tag = |msg: &str, label: &str| -> String {
+            let tag = format!("[hub_write_gate {label}]");
+            assert!(msg.ends_with(&tag), "missing trailing tag {tag}: {msg}");
+            msg.strip_suffix(&tag).unwrap_or(msg).trim().to_string()
+        };
+
+        let zh_forbidden = [
+            "Hub",
+            "写策略",
+            "外发披露",
+            "发送拦截缓存期",
+            "降级",
+            "发送路径",
+            "实时流式卡片",
+            "本地发送策略",
+            "auth_state=degraded",
+            "audience_unresolvable",
+            "archived",
+            "left",
+            "disbanded",
+        ];
+        let en_forbidden = [
+            "hub",
+            "local write gate",
+            "write policy",
+            "write path",
+            "outbound disclosure",
+            "send-block cache",
+            "degraded",
+            "reply_as_you",
+            "delegated user mode",
+            "store check",
+            "live streaming card",
+            "auth_state=degraded",
+            "audience_unresolvable",
+            "archived",
+            "left",
+            "disbanded",
+        ];
+
+        let check_copy = |denial: WriteGateDenial, check_plain: bool| {
+            let label = denial.reason.as_label();
+            let zh = steve_i18n::with(steve_i18n::ZH_CN, || denial.user_message());
+            let zh_body = strip_tag(&zh, label);
+            if check_plain {
+                for bad in zh_forbidden {
+                    assert!(
+                        !zh_body.contains(bad),
+                        "zh-CN copy for {label} contains forbidden term {bad:?}: {zh}"
+                    );
+                }
+            }
+            if denial.reason == WriteGateReason::MissingCap {
+                assert!(
+                    zh.contains("没有开启「msg.send_as_user」"),
+                    "zh-CN MissingCap must keep recovery match phrase: {zh}"
+                );
+            }
+
+            let en = steve_i18n::with(steve_i18n::EN, || denial.user_message());
+            let en_body = strip_tag(&en, label);
+            let en_lower = en_body.to_ascii_lowercase();
+            if check_plain {
+                for bad in en_forbidden {
+                    assert!(
+                        !en_lower.contains(bad),
+                        "en copy for {label} contains forbidden term {bad:?}: {en}"
+                    );
+                }
+            }
+            (zh, en)
+        };
+
+        for reason in WriteGateReason::ALL {
+            let auth_states: &[Option<AuthState>] = if reason == WriteGateReason::AuthNotReady {
+                &[
+                    Some(AuthState::Degraded),
+                    Some(AuthState::Locked),
+                    Some(AuthState::AuthRequired),
+                ]
+            } else {
+                &[None]
+            };
+            for &auth_state in auth_states {
+                let denial = WriteGateDenial {
+                    reason,
+                    detail: if reason == WriteGateReason::DisclosureBlocked {
+                        "SecretProject".into()
+                    } else {
+                        "diagnostic detail".into()
+                    },
+                    missing_cap: (reason == WriteGateReason::MissingCap)
+                        .then_some("msg.send_as_user"),
+                    auth_state,
+                    channel_error: Box::new(ChannelError::write_forbidden()),
+                };
+                check_copy(denial, true);
+            }
+        }
+
+        for status in ["archived", "left", "disbanded", "paused"] {
+            let denial = WriteGateDenial {
+                reason: WriteGateReason::SpaceInactive,
+                detail: status.into(),
+                missing_cap: None,
+                auth_state: None,
+                channel_error: Box::new(ChannelError::write_forbidden()),
+            };
+            check_copy(denial, true);
+        }
+
+        let (zh_aud, en_aud) = check_copy(
+            WriteGateDenial {
+                reason: WriteGateReason::DisclosureBlocked,
+                detail: "audience_unresolvable".into(),
+                missing_cap: None,
+                auth_state: None,
+                channel_error: Box::new(ChannelError::write_forbidden()),
+            },
+            true,
+        );
+        assert!(
+            !zh_aud.contains("敏感词") && zh_aud.contains("会被谁看到"),
+            "zh-CN audience_unresolvable copy wrong: {zh_aud}"
+        );
+        assert!(
+            !en_aud.to_ascii_lowercase().contains("sensitive")
+                && en_aud.to_ascii_lowercase().contains("who will see"),
+            "en audience_unresolvable copy wrong: {en_aud}"
+        );
+
+        let driver = FakeChannelDriver::new(CapabilityProfile::DelegatedUser);
+        let mut degraded = driver.hello().await.expect("hello");
+        degraded.auth_state = AuthState::Degraded;
+        let degraded_err = check_writable(&degraded).unwrap_err().to_string();
+        assert!(
+            !degraded_err.contains("auth_state=degraded"),
+            "check_writable(Degraded) must not expose auth_state=degraded: {degraded_err}"
+        );
+
+        // S-7: missing_permission must recognize `[hub_write_gate missing_cap]` in both zh-CN & en.
+        let missing_cap = WriteGateDenial {
+            reason: WriteGateReason::MissingCap,
+            detail: "diagnostic detail".into(),
+            missing_cap: Some("msg.send_as_user"),
+            auth_state: None,
+            channel_error: Box::new(ChannelError::write_forbidden()),
+        };
+        let zh_cap = steve_i18n::with(steve_i18n::ZH_CN, || missing_cap.user_message());
+        let en_cap = steve_i18n::with(steve_i18n::EN, || missing_cap.user_message());
+        assert!(
+            crate::outbound::missing_permission(&zh_cap),
+            "zh-CN MissingCap should match missing_permission: {zh_cap}"
+        );
+        assert!(
+            crate::outbound::missing_permission(&en_cap),
+            "en MissingCap should match missing_permission: {en_cap}"
+        );
+    }
+
+    #[tokio::test]
+    async fn self_identity_projects_structured_keys_for_self_and_bot() {
+        use steve_channel_api::{IdentityKey, IdentityKeyKind, RealmId};
+
+        use crate::fake::v2::{CapabilityProfile, FakeChannelDriver};
+
+        let self_driver = FakeChannelDriver::new(CapabilityProfile::DelegatedUser);
+        self_driver.set_realm(RealmId::from("lark-t42"));
+        self_driver.set_self_principal(
+            PrincipalRef::human("ou_self_1", "  ")
+                .with_cross_app_key(IdentityKey::new(IdentityKeyKind::UnionId, "on_u_1"))
+                .with_cross_app_key(IdentityKey::new(IdentityKeyKind::GlobalHandle, "g_1"))
+                .with_cross_app_key(IdentityKey::new(IdentityKeyKind::TenantUserId, "tu_1"))
+                .with_cross_app_key(IdentityKey::new(
+                    IdentityKeyKind::Email,
+                    "Owner.Name@Example.COM",
+                ))
+                .with_cross_app_key(IdentityKey::new(IdentityKeyKind::UnionId, "   ")),
+        );
+        let hello = self_driver.hello().await.expect("self hello");
+        let self_info = ExtWs::new().self_identity(&hello);
+        assert_eq!(self_info.handle, "lark-t42:id:ou_self_1");
+        assert_eq!(self_info.display_name, "ou_self_1");
+        assert_eq!(self_info.owner, Owner::Me);
+        assert_eq!(self_info.kind, "personal");
+        assert!(self_info.strict_identity_owner);
+        assert_eq!(
+            self_info.aliases,
+            vec![
+                (SYSTEM.to_string(), "lark-t42:stable:on_u_1".to_string()),
+                (SYSTEM.to_string(), "lark-t42:stable:g_1".to_string()),
+                (SYSTEM.to_string(), "lark-t42:stable:tu_1".to_string()),
+                ("mail".to_string(), "owner.name@example.com".to_string()),
+            ]
+        );
+
+        let bot_driver = FakeChannelDriver::new(CapabilityProfile::FullBot);
+        let bot_hello = bot_driver.hello().await.expect("bot hello");
+        let bot_info = ExtWs::bot().self_identity(&bot_hello);
+        assert_eq!(bot_info.owner, Owner::Bot);
+        assert_eq!(bot_info.kind, "app_bot");
+        assert!(bot_info.strict_identity_owner);
     }
 }

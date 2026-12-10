@@ -854,6 +854,7 @@ async fn single_user_mail_references_keep_workspace_and_viewer_free_index_bounda
             bot_id: "fixture".into(),
             item_id: None,
             session_id: None,
+            ..Default::default()
         },
         steve_knowledge::steward::LIST,
         &json!({}),
@@ -909,6 +910,11 @@ fn single_user_mail_reference_reads_do_not_need_membership_scopes() {
                 );
                 // A viewer-free persistent index must not copy source-private subjects.
                 assert!(steve_store::References(c).name(&r)?.is_none());
+                assert!(
+                    steve_store::References(c)
+                        .name_in_workspace(WS, &r)?
+                        .is_none()
+                );
             }
             Ok::<_, StoreError>(())
         })

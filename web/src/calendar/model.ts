@@ -63,6 +63,14 @@ export const hmIn = (ms: number, tz: string) => { const z = zoned(ms, tz); retur
 export const sameClock = (ms: number, a: string, b: string) => { const x = zoned(ms, a), y = zoned(ms, b); return x.day === y.day && x.hour === y.hour && x.minute === y.minute }
 /** the browser's own zone */
 export const browserTz = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" } catch { return "UTC" } }
+/** Resolve the effective IANA time zone shared by Chat left-rail "Done today" and right-rail "Today". */
+export function resolveTodayTz(tz?: string | null): string {
+  return tz?.trim() || browserTz()
+}
+/** Calendar day key ("YYYY-MM-DD") for `ms` in `tz` (falling back to the browser zone). */
+export function todayKeyIn(ms: number, tz?: string | null): string {
+  return dayIn(ms, resolveTodayTz(tz))
+}
 /** short GMT offset label for `tz` at `ms` (e.g., "GMT+8", "GMT-5"), derived purely from Hub-resolved `range.tz` */
 export function tzOffsetLabel(tz: string, ms: number): string {
   try {
@@ -237,7 +245,7 @@ export function indexMarksByDay(todos: Todo[], firstDay: string, lastDay: string
   const byDay = new Map<string, DayMark[]>()
   if (!firstDay || !lastDay || lastDay < firstDay) return byDay
   for (const t of todos) {
-    if (t.state !== "open") continue
+    if (t.state !== "open" || t.assignee === "steve") continue
     let day: string | null
     let mark: DayMark
     if (t.kind === "goal") {
@@ -504,7 +512,7 @@ export type DayMark = { kind: "todo"; todo: Todo; overdue: boolean } | { kind: "
 export function marksOn(todos: Todo[], day: string, tz: string, now: number): DayMark[] {
   const out: DayMark[] = []
   for (const t of todos) {
-    if (t.state !== "open") continue
+    if (t.state !== "open" || t.assignee === "steve") continue
     if (t.kind === "goal") { if (t.target_date === day) out.push({ kind: "goal", todo: t }); continue }
     if (todoDay(t, tz) === day) out.push({ kind: "todo", todo: t, overdue: isOverdue(t, now) })
   }
@@ -525,11 +533,11 @@ export function summarize(events: CalEvent[], todos: Todo[], day: string, tz: st
   const meetings = today.filter(isMeeting)
   const conflicts = meetings.filter((e) => e.conflicts_with?.length)
   const invites = today.filter(awaitsReply)
-  const open = todos.filter((t) => t.state === "open" && t.kind === "todo" && !(t.snooze_until != null && t.snooze_until > now))
+  const open = todos.filter((t) => t.assignee !== "steve" && t.state === "open" && t.kind === "todo" && !(t.snooze_until != null && t.snooze_until > now))
   const dueToday = open.filter((t) => todoDay(t, tz) === day && !isOverdue(t, now))
   const overdue = open.filter((t) => isOverdue(t, now))
   const weekEnd = plusDays(mondayOf(day), 6)
-  const goals = todos.filter((t) => t.kind === "goal" && t.state === "open" && t.target_date != null && t.target_date >= day && t.target_date <= weekEnd)
+  const goals = todos.filter((t) => t.assignee !== "steve" && t.kind === "goal" && t.state === "open" && t.target_date != null && t.target_date >= day && t.target_date <= weekEnd)
   return { meetings: meetings.length, conflicts, invites, dueToday, overdue, goals, quiet: !meetings.length && !invites.length && !dueToday.length && !overdue.length }
 }
 /** the meeting on now or next on `day`: one you have not declined, not cancelled, not over */
@@ -579,6 +587,57 @@ export function groupCalendars<T extends { c: { id: string; scope: CalendarScope
     } else unassigned.push(x)
   }
   return { managed, subscribed, others, unassigned }
+}
+
+export type CalSourceStateLike = {
+  status: string
+  read_only?: boolean
+  last_synced_at?: number | null
+  calendars?: ReadonlyArray<{ synced_at: number | null; gone?: boolean }>
+}
+
+/** Structured check: whether a calendar source's connection is paused (never guesses from prose). */
+export function isSourcePaused(source: Pick<CalSourceStateLike, "status">): boolean {
+  return source.status === "paused"
+}
+
+/** Structured check: whether a calendar source is read-only (paused or explicitly marked read_only). */
+export function isSourceReadOnly(source: Pick<CalSourceStateLike, "status" | "read_only">): boolean {
+  return source.read_only === true || source.status === "paused"
+}
+
+export type CalSourceErrorCountLike = {
+  status: string
+  calendars?: ReadonlyArray<{ enabled: boolean; gone?: boolean; scope: string; sync_state: string }>
+}
+
+/** Counts visible managed/subscribed calendars in error state across live (non-paused) sources only. */
+export function countLiveFailedCalendars(sources: ReadonlyArray<CalSourceErrorCountLike>): number {
+  let n = 0
+  for (const s of sources) {
+    if (isSourcePaused(s)) continue
+    for (const c of s.calendars ?? []) {
+      if (c.enabled && !c.gone && (c.scope === "mine" || c.scope === "subscribed") && c.sync_state === "error") n++
+    }
+  }
+  return n
+}
+
+/** Latest known sync timestamp (Unix ms) across the given sources, or null if none have synced. */
+export function lastSyncedAtOf(sources: ReadonlyArray<CalSourceStateLike>): number | null {
+  let latest: number | null = null
+  for (const s of sources) {
+    if (typeof s.last_synced_at === "number" && (latest === null || s.last_synced_at > latest)) {
+      latest = s.last_synced_at
+    }
+    for (const c of s.calendars ?? []) {
+      if (c.gone) continue
+      if (typeof c.synced_at === "number" && (latest === null || c.synced_at > latest)) {
+        latest = c.synced_at
+      }
+    }
+  }
+  return latest
 }
 
 /** a meeting link the page may open: http(s) only, never a script or a file */

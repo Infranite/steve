@@ -544,12 +544,17 @@ fn personal_todo_deadlines_need_source_words_and_handoff_needs_real_item() {
                 matter: None,
                 due: Some(NOW + window::DAY_MS),
                 due_quote: None,
-                source: "steve",
                 writer: "steve",
                 packet: None,
                 refs: vec![(cv("s1"), "m1".into())],
                 parties: vec!["alice".into()],
-                ..Default::default()
+                ..todo::NewTodo::with_origin(steve_types::TodoOrigin::inferred(
+                    steve_types::SourceRef::FlowSource {
+                        connection_id: None,
+                        source: "digest".into(),
+                        scope_ext_id: Some("space:s1".into()),
+                    },
+                ))
             };
             assert!(todo::create(tx, &t, NOW).is_err());
             t.due_quote = Some("next week");
@@ -694,6 +699,8 @@ fn mail_threads_use_the_same_stored_message_window_contract() {
     let e = env();
     fixture::mail_thread(e.store()).unwrap();
     let mail = ConvRef::new("mail_thread", "mt1");
+    assert_eq!(mail.href(), "#/mail/t/mt1");
+    assert_eq!(mail.href(), steve_types::routes::mail_thread_href("mt1"));
     let r = window::cut_now(e.store(), WS, &mail, NOW).unwrap();
     assert_eq!(r.windows, 1);
     let p = &packets(&e)[0];

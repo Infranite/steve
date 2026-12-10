@@ -55,6 +55,7 @@ impl ResearchSink for Seen {
 struct Test {
     _dir: tempfile::TempDir,
     root: PathBuf,
+    hub_project: steve_core::repo::Project,
     research: ResearchAdapter,
     runtime: Arc<NodeRuntime>,
     node: Arc<LocalNode>,
@@ -70,6 +71,7 @@ impl Test {
         let store =
             Store::open(root.join("steve.sqlite3"), steve_store::FnPublisher(|_| {})).unwrap();
         store.ensure_workspace().unwrap();
+        let hub_project = seed_local_project(&store, &project);
         let cfg = NodeConfig {
             ceiling: steve_node::PolicyCeiling::unlimited(),
             node: NodeId::new("hub").unwrap(),
@@ -96,6 +98,7 @@ impl Test {
                 display: "project".into(),
                 path: project.clone(),
                 access: RootAccess::ReadOnly,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 0,
@@ -123,6 +126,7 @@ impl Test {
         Self {
             _dir: dir,
             root: root.clone(),
+            hub_project,
             research: ResearchAdapter::new(
                 hub_research,
                 steve_core::repo::Db::new(store.clone()),
@@ -136,6 +140,7 @@ impl Test {
                         display: "project".into(),
                         path: project.clone(),
                         access: RootAccess::ReadOnly,
+                        category: None,
                     }])
                 }),
             }),
@@ -146,11 +151,15 @@ impl Test {
     }
 
     fn project(&self, device: &str) -> steve_core::repo::Project {
-        sample_project(&self.root, device)
+        if device == "hub" {
+            self.hub_project.clone()
+        } else {
+            sample_project(&self.root, device)
+        }
     }
 
     fn request(&self, run: &str, models: &[&str]) -> ResearchRequest {
-        sample_request(&self.root, run, models)
+        sample_request(self.hub_project.clone(), run, models)
     }
 
     fn specs(&self) -> Vec<JobSpec> {
@@ -272,7 +281,10 @@ async fn a_remote_project_is_not_read_as_a_local_path() {
     q.project = Some(remote);
     let out = t.run(q, &Seen::default()).await;
     assert_eq!(out.end, RunEnd::Failed, "{out:?}");
-    assert!(out.error.unwrap().contains("另一节点"));
+    assert_eq!(
+        out.error.as_deref(),
+        Some(steve_i18n::t!("hub.research.project_remote_only").as_str())
+    );
     assert!(t.specs().is_empty());
     t.close().await;
 }
@@ -366,6 +378,30 @@ async fn research_streams_stage_thought_plan_and_enriched_tool_views() {
     t.close().await;
 }
 
+fn seed_local_project(store: &Store, dir: &Path) -> steve_core::repo::Project {
+    store
+        .projects()
+        .create(
+            steve_store::WS,
+            &steve_store::NewProject {
+                name: "hub".into(),
+                description: String::new(),
+                device_id: "hub".into(),
+                path: dir.display().to_string(),
+                kind: "dir".into(),
+                worktree: false,
+                default_bot: None,
+                release: None,
+                remote_url: None,
+                default_branch: None,
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
+                build_artifact_paths: Vec::new(),
+            },
+        )
+        .unwrap()
+}
+
 fn sample_project(root: &Path, device: &str) -> steve_core::repo::Project {
     steve_core::repo::Project {
         id: format!("project-{device}"),
@@ -387,10 +423,17 @@ fn sample_project(root: &Path, device: &str) -> steve_core::repo::Project {
         updated: 1,
         remote_url: None,
         default_branch: None,
+        build_artifact_paths: vec![],
+        review_skill_id: None,
+        pre_merge_checks: Vec::new(),
     }
 }
 
-fn sample_request(root: &Path, run: &str, models: &[&str]) -> ResearchRequest {
+fn sample_request(
+    hub_project: steve_core::repo::Project,
+    run: &str,
+    models: &[&str],
+) -> ResearchRequest {
     ResearchRequest {
         run: run.into(),
         ws: steve_store::WS.into(),
@@ -424,8 +467,8 @@ fn sample_request(root: &Path, run: &str, models: &[&str]) -> ResearchRequest {
             reasoning_effort: steve_types::ReasoningEffort::Default,
         },
         context: String::new(),
-        project: Some(sample_project(root, "hub")),
-        readable: vec![sample_project(root, "hub")],
+        project: Some(hub_project.clone()),
+        readable: vec![hub_project],
         files: vec![],
         earlier_files: vec![],
         resume: None,
@@ -437,6 +480,7 @@ fn sample_request(root: &Path, run: &str, models: &[&str]) -> ResearchRequest {
             effort: None,
         },
         ui: false,
+        turn_cause: Default::default(),
     }
 }
 
@@ -444,8 +488,11 @@ fn sample_request(root: &Path, run: &str, models: &[&str]) -> ResearchRequest {
 async fn research_probe_failure_fails_explicitly_without_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
     let store = Store::open(root.join("steve.sqlite3"), steve_store::FnPublisher(|_| {})).unwrap();
     store.ensure_workspace().unwrap();
+    let hub_project = seed_local_project(&store, &project);
     let fake = steve_node_api::testkit::FakeNode::new("hub");
     fake.refuse_next("probe", Error::new(Code::Internal, "probe boom"));
     let runtime = NodeRuntime::new(store.clone(), fake, Arc::new(Domain));
@@ -461,7 +508,7 @@ async fn research_probe_failure_fails_explicitly_without_fallback() {
 
     let out = adapter
         .research(
-            sample_request(&root, "run-probe-err", &["ready"]),
+            sample_request(hub_project, "run-probe-err", &["ready"]),
             &Seen::default(),
         )
         .await;

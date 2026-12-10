@@ -19,8 +19,8 @@ use crate::prices::{Price, PriceBook, PriceSource, default_prices};
 use crate::refresh::{add_turn, add_usage, timezone as tz_of};
 use steve_store::statistics::{
     Catalog, CompletedItem, DailyFilter, DailyKey, DailyRows, DecisionReads, ItemHistory,
-    ItemStats, MarkReads, Measures, ReportScope, SessionReads, StatsSettings, TimelineReads,
-    TurnFacts, TurnReads, UsageFacts, UsageReads,
+    ItemStats, MarkChange, MarkReads, Measures, ReportScope, SessionReads, StatsSettings,
+    TimelineReads, TurnFacts, TurnReads, UsageFacts, UsageReads,
 };
 use steve_store::{ItemReads, Read};
 
@@ -729,6 +729,7 @@ pub struct Throughput {
     pub created: i64,
     /// T1 by `items.source[1]` (chat, manual, signal…).
     pub created_by_source: BTreeMap<String, i64>,
+    /// Distinct items with a status mark to completed in the range.
     pub done: i64,
     pub dropped: i64,
     /// T3 rate: dropped ÷ (done + dropped).
@@ -768,9 +769,12 @@ pub struct Quality {
     pub first_pass_n: i64,
     /// Q2: rework verdicts given in the range ("验收返工").
     pub reworks: i64,
+    /// Q2 rate: rework verdicts ÷ done items.
     pub reworks_per_done: Option<f64>,
     /// Q3 by reason.
     pub fails: BTreeMap<String, i64>,
+    /// Q3 rate: failure marks ÷ done items.
+    pub fails_per_done: Option<f64>,
     /// Q4: items with a stall in the range that are done now ÷ those items.
     pub stalled_then_done: Option<f64>,
     /// Q6.
@@ -968,8 +972,8 @@ pub fn summary(c: &mut impl Read, q: &Query) -> Result<Option<Summary>> {
         *th.created_by_source.entry(key).or_default() += 1;
     }
     let status = MarkReads(c).changes(scope, "status")?;
-    let distinct = |to: &str| {
-        let mut ids: Vec<&str> = status
+    let distinct_status = |rows: &[MarkChange], to: &str| {
+        let mut ids: Vec<&str> = rows
             .iter()
             .filter(|m| m.3.as_deref() == Some(to))
             .map(|m| m.0.as_str())
@@ -978,8 +982,8 @@ pub fn summary(c: &mut impl Read, q: &Query) -> Result<Option<Summary>> {
         ids.dedup();
         ids.len() as i64
     };
-    th.done = distinct("completed");
-    th.dropped = distinct("cancelled");
+    th.done = distinct_status(&status, "completed");
+    th.dropped = distinct_status(&status, "cancelled");
     th.drop_rate = ratio(th.dropped, th.done + th.dropped);
     th.net = th.created - th.done - th.dropped;
     th.wip = ItemHistory(c).open_tasks(scope, WIP)?;
@@ -1075,6 +1079,7 @@ pub fn summary(c: &mut impl Read, q: &Query) -> Result<Option<Summary>> {
             .entry(m.3.clone().unwrap_or_else(|| "other".into()))
             .or_default() += 1;
     }
+    qu.fails_per_done = ratio(fails.len() as i64, s.throughput.done);
     let mut stalled: Vec<&str> = fails
         .iter()
         .filter(|m| m.3.as_deref() == Some("stall"))

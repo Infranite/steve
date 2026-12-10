@@ -6,7 +6,7 @@ import { getItems, getSessions, getSession } from "@/store"
  * the conversation the Hub finds, and contacts / teams (where the contacts module is). Keyboard first: ↑ ↓, Tab
  * between groups, ↵ runs, Esc clears and then closes. */
 import { useEffect, useState, type ReactNode } from "react"
-import { ActivityIcon, BookOpenIcon, BotIcon, Building2Icon, CalendarIcon, ListChecksIcon, TargetIcon, ChartNoAxesColumnIcon, ContactRoundIcon, FolderIcon, GitPullRequestIcon, HistoryIcon, InboxIcon, KeyRoundIcon, ListTodoIcon, LockIcon, MailIcon, MessageCircleIcon, MessagesSquareIcon, MoonIcon, NewspaperIcon, PlugIcon, PlusIcon, QrCodeIcon, RadioIcon, ServerIcon, SettingsIcon, SquareTerminalIcon, SunIcon, UsersRoundIcon, WorkflowIcon, BlocksIcon, UploadIcon } from "lucide-react"
+import { ActivityIcon, BookOpenIcon, BotIcon, Building2Icon, CalendarIcon, ListChecksIcon, LightbulbIcon, TargetIcon, ChartNoAxesColumnIcon, ContactRoundIcon, FolderIcon, GitPullRequestIcon, HistoryIcon, InboxIcon, KeyRoundIcon, LockIcon, MailIcon, MessageCircleIcon, MessagesSquareIcon, MoonIcon, NewspaperIcon, PlugIcon, PlusIcon, QrCodeIcon, RadioIcon, ServerIcon, SettingsIcon, SquareKanbanIcon, SquareTerminalIcon, SunIcon, UsersRoundIcon, WorkflowIcon, BlocksIcon, UploadIcon } from "lucide-react"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { CommandMenu as Menu, type CommandGroup } from "@/components/affect/command-menu-clean"
 import { api } from "@/api"
@@ -81,7 +81,8 @@ export function CommandPalette() {
   const pageList: [string, string, typeof SettingsIcon][] = [
     ["", t("shell:cmd.page.chat"), MessageCircleIcon],
     ["inbox", t("shell:cmd.page.inbox"), InboxIcon],
-    ["items", t("shell:cmd.page.items"), ListTodoIcon],
+    ["items", t("shell:cmd.page.items"), SquareKanbanIcon],
+    ["proposals", t("shell:cmd.page.proposals"), LightbulbIcon],
     ["projects", t("shell:cmd.page.projects"), FolderIcon],
     ["calendar", t("shell:cmd.page.calendar"), CalendarIcon],
     ["todos", t("shell:cmd.page.todos"), ListChecksIcon],
@@ -91,29 +92,29 @@ export function CommandPalette() {
     ["mail", t("core:nav.mail"), MailIcon],
     ["contacts", t("shell:cmd.page.contacts"), ContactRoundIcon],
     ["knowledge", t("shell:cmd.page.knowledge"), BookOpenIcon],
-    ["integrations", t("shell:cmd.page.integrations"), PlugIcon],
-    ["github", "GitHub", GitPullRequestIcon],
-    ["bots", "Bot", BotIcon],
+    ["settings/connections", t("shell:cmd.page.integrations"), PlugIcon],
+    ["settings/connections/github", "GitHub", GitPullRequestIcon],
+    ["bots", t("core:nav.bots"), BotIcon],
     ["sessions", t("shell:cmd.page.sessions"), SquareTerminalIcon],
     ["auto", t("shell:cmd.page.auto"), WorkflowIcon],
-    ["capabilities", t("shell:cmd.page.capabilities"), BlocksIcon],
-    ["signals", t("shell:cmd.page.signals"), RadioIcon],
+    ["settings/caps", t("shell:cmd.page.capabilities"), BlocksIcon],
+    ["auto/signals", t("shell:cmd.page.signals"), RadioIcon],
     ["stats", t("shell:cmd.page.stats"), ChartNoAxesColumnIcon],
     ["publications", t("pages:delivery.mine"), UploadIcon],
-    ["accounts", t("shell:cmd.page.accounts"), KeyRoundIcon],
-    ["vault", t("shell:cmd.page.vault"), LockIcon],
-    ["devices", t("shell:cmd.page.devices"), ServerIcon],
+    ["settings/connections/accounts", t("shell:cmd.page.accounts"), KeyRoundIcon],
+    ["settings/vault", t("shell:cmd.page.vault"), LockIcon],
+    ["settings/mydevices", t("shell:cmd.page.devices"), ServerIcon],
     ["settings/general", t("shell:cmd.page.settings"), SettingsIcon],
-    ["devices/hub", t("devices:cmd.hub"), ServerIcon],
-    ["devices/clients", t("devices:cmd.clients"), KeyRoundIcon],
+    ...(st.owner ? [["settings/devices", t("devices:cmd.hub"), ServerIcon] as [string, string, typeof SettingsIcon]] : []),
+    ["settings/mydevices", t("devices:cmd.clients"), KeyRoundIcon],
     ["settings/tags", t("shell:cmd.page.settingsTags"), SettingsIcon],
     ["settings/workspace", t("shell:cmd.page.settingsSpace"), SettingsIcon],
     ...(st.owner ? [
-      ["devices/monitor", t("devices:cmd.monitor"), ActivityIcon] as [string, string, typeof SettingsIcon],
+      ["settings/health", t("devices:cmd.monitor"), ActivityIcon] as [string, string, typeof SettingsIcon],
       ["settings/audit", t("shell:cmd.page.settingsAudit"), HistoryIcon] as [string, string, typeof SettingsIcon],
     ] : []),
   ]
-  const pages: CommandGroup = { id: "pages", label: t("shell:cmd.pages"), commands: pageList.map(([h, l, I]) => row("p:" + h, l, <I />, () => go("#/" + h), { data: { "data-cmd-page": h } })) }
+  const pages: CommandGroup = { id: "pages", label: t("shell:cmd.pages"), commands: pageList.map(([h, l, I], i) => row(`p:${h}:${i}`, l, <I />, () => go("#/" + h), { data: { "data-cmd-page": h } })) }
   const items: CommandGroup = { id: "items", label: t("shell:cmd.page.items"), commands: ranked(getItems(), q).map((i) => row("i:" + i.id, i.t, <StatusDot s={i.st} />, () => go("#/items/" + i.id), { hint: i.id, mono: true, data: { "data-cmd-item": i.id } })) }
   const sessions: CommandGroup = { id: "sessions", label: t("shell:cmd.page.sessions"), commands: [...new Map([...getSessions(), ...[...found.sessions].flatMap((id) => getSession(id) ?? [])].map((s) => [s.id, s])).values()].sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).map((s) => row("s:" + s.id, s.title, <SquareTerminalIcon />, () => go("#/sessions/" + s.id), { hint: s.item ? `${s.item} · #${s.n}` : undefined, mono: true, keywords: s.item ?? "", always: found.sessions.has(s.id), ...(found.sessions.has(s.id) && !local(s, q) && { hint: [s.item, t("shell:cmd.inTranscript")].filter(Boolean).join(" · "), mono: false }), data: { "data-cmd-session": s.id } })) }
   const msgs: CommandGroup = { id: "messages", label: t("shell:cmd.messages"), commands: found.msgs.filter((m) => m.id).map((m) => row("m:" + m.id, line(m.t ?? ""), <MessageCircleIcon />, () => {

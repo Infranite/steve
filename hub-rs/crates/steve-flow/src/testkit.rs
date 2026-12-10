@@ -21,36 +21,34 @@ use crate::adapter::{
     AdapterError, Batch, EventAdapter, EventTypeDef, IngestMode, PushRequest, RawEvent, ScopeDef,
 };
 use crate::nodes::{Grant, NodeOutcome, RunCx};
-use crate::ports::{Core, ItemRequest};
+use crate::ports::{
+    Core, DigestBatchCreated, DigestBatchRequest, EscalationDecisionRequest, ItemCandidateRequest,
+    ItemRequest, ItemSummary,
+};
 use crate::{Action, FlowCx, FlowSetup, GraphEngine, NodeKind};
 
 /// One call to [`FakeCore`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum CoreCall {
     Create(ItemRequest),
+    SubmitCandidate(ItemCandidateRequest),
     Pause(String),
     Resume(String),
-    Post {
-        ws: String,
-        text: String,
-        meta: Value,
-    },
-    Supplement {
-        item: String,
-        text: String,
-    },
+    Supplement { item: String, text: String },
+    Escalate(EscalationDecisionRequest),
 }
 
 /// steve-core stand-in: `create_item` inserts an `items` row `ST-<n>` (with `accept_mode`, `source`,
-/// `bot_id`, `project_id`, tags); pause/resume set `status`.
+/// `bot_id`, `project_id`, tags); `submit_item_candidate` opens an `item_proposal` decision by
+/// default or creates the item directly when `direct_intake` is enabled.
 #[derive(Default)]
 pub struct FakeCore {
     pub calls: Mutex<Vec<CoreCall>>,
     pub store: Mutex<Option<steve_store::Store>>,
-    /// Make `post_steve_message` fail.
-    pub fail_post: Mutex<bool>,
     /// [`Core::can_run`] refuses every Bot with this reason (#222).
     pub blocked: Mutex<Option<String>>,
+    /// When `true`, `submit_item_candidate` creates items immediately (`Direct` mode).
+    pub direct_intake: Mutex<bool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -72,14 +70,18 @@ impl FakeCore {
             .collect()
     }
 
-    pub fn posts(&self) -> Vec<(String, Value)> {
+    pub fn candidates(&self) -> Vec<ItemCandidateRequest> {
         self.calls()
             .into_iter()
             .filter_map(|c| match c {
-                CoreCall::Post { text, meta, .. } => Some((text, meta)),
+                CoreCall::SubmitCandidate(r) => Some(r),
                 _ => None,
             })
             .collect()
+    }
+
+    pub fn set_direct_intake(&self, direct: bool) {
+        *lock(&self.direct_intake) = direct;
     }
 
     fn with_store<T>(
@@ -120,21 +122,403 @@ impl Core for FakeCore {
                         .id
                 }
             };
-            flow_store::create_item(
+            let item_id = flow_store::create_item(
                 s,
                 flow_store::FixtureItem {
                     ws: &req.ws,
                     title: &req.title,
                     bot: &bot,
                     project: req.project.as_deref(),
-                    source: &json!([req.source.0, req.source.1]),
+                    source: (&req.source.0, req.source.1),
                     requester: req.requester.as_deref(),
                     tag_ids: &req.tag_ids,
                     propose: req.propose,
                     accept_auto: req.accept_auto,
                 },
             )
+            .map_err(|e| e.to_string())?;
+            if let Some(branch) = req.branch.as_ref().filter(|b| !b.is_empty()) {
+                let p = steve_store::ItemPatch {
+                    branch: Some(Some(branch.clone())),
+                    ..Default::default()
+                };
+                s.items().patch(&item_id, &p).map_err(|e| e.to_string())?;
+            }
+            if req.propose
+                && let Some(ref prompt) = req.proposal_prompt
+            {
+                let mut clean_prompt = prompt.clone();
+                steve_modules::outbound::strip_decision_prompt_fences(&mut clean_prompt);
+                let options = match &clean_prompt {
+                    steve_types::DecisionPrompt::ItemProposal(p) => p.decision_options(),
+                    _ => vec!["yes".into(), "no".into()],
+                };
+                s.write::<_, steve_store::StoreError>(|w| {
+                    steve_store::DecisionRows(w).open(&steve_store::NewDecision {
+                        workspace_id: req.ws.clone(),
+                        kind: "propose".into(),
+                        subject_type: "item".into(),
+                        subject_id: item_id.clone(),
+                        item_id: Some(item_id.clone()),
+                        question: String::new(),
+                        question_template: Some(clean_prompt),
+                        draft: req.proposal_draft.clone(),
+                        options: Some(options),
+                        requested_by: "steve".into(),
+                        ..Default::default()
+                    })?;
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(item_id)
+        })
+    }
+
+    async fn create_digest_batch(
+        &self,
+        req: DigestBatchRequest,
+    ) -> Result<DigestBatchCreated, String> {
+        self.with_store(|s| {
+            s.write::<_, steve_store::StoreError>(|w| {
+                let (queued, leased, _) =
+                    steve_store::digest::packets_on(w).backlog_counts(&req.ws)?;
+                let backlog_now = queued + leased;
+
+                for stale in steve_store::digest::batches_on(w).active_stale_parents(
+                    &req.ws,
+                    &req.flow_id,
+                    &req.local_day,
+                )? {
+                    if !steve_store::digest::batches_on(w)
+                        .has_open_batches(&req.ws, &stale.parent_item_id)?
+                    {
+                        steve_store::lifecycle_write_in(
+                            w,
+                            &stale.parent_item_id,
+                            &steve_store::LifecycleWrite {
+                                phase: steve_types::ItemPhase::Closed,
+                                outcome: Some("completed".into()),
+                                closed_at: Some(req.now),
+                                closed_reason: Some("digest_day_drained".into()),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                }
+
+                let parent_id = match steve_store::digest::batches_on(w).daily_parent(
+                    &req.ws,
+                    &req.flow_id,
+                    &req.local_day,
+                )? {
+                    Some(existing) => {
+                        if steve_store::item_repo::item_brief(w, &req.ws, &existing.parent_item_id)?
+                            .is_some_and(|(_, ph)| ph == "closed")
+                        {
+                            let cycle = s
+                                .items()
+                                .get(&existing.parent_item_id)?
+                                .map_or(1, |i| i.cycle);
+                            steve_store::lifecycle_write_in(
+                                w,
+                                &existing.parent_item_id,
+                                &steve_store::LifecycleWrite {
+                                    cycle: cycle + 1,
+                                    phase: steve_types::ItemPhase::Active,
+                                    ..Default::default()
+                                },
+                            )?;
+                        }
+                        existing.parent_item_id
+                    }
+                    None => {
+                        let created = s
+                            .items()
+                            .create(
+                                &req.ws,
+                                &steve_store::NewItem {
+                                    title: format!("{} · {}", req.schedule_name, req.mm_dd),
+                                    goal: format!(
+                                        "{}（{} 每日汇总）",
+                                        req.schedule_name, req.local_day
+                                    ),
+                                    bot_id: req.bot.clone(),
+                                    project_id: req.project.clone(),
+                                    kind: None,
+                                    phase: Some(steve_types::ItemPhase::Active),
+                                    source: Some((
+                                        "定时整理".into(),
+                                        steve_types::ItemSourceKind::DigestParent,
+                                    )),
+                                    parent: None,
+                                    tags: req.tag_ids.clone(),
+                                    requested_by: req.requester.clone(),
+                                    title_fallback: false,
+                                    origin: steve_types::ItemOrigin::Requested {
+                                        by: steve_types::RequestedBy::Schedule {
+                                            flow_id: req.flow_id.clone(),
+                                        },
+                                    },
+                                },
+                            )?
+                            .ok_or_else(|| {
+                                steve_store::StoreError::Hook(
+                                    "failed to create digest parent".into(),
+                                )
+                            })?;
+                        steve_store::digest::batches_on(w).insert_daily_parent(
+                            &steve_store::digest::NewDailyParent {
+                                ws: &req.ws,
+                                flow_id: &req.flow_id,
+                                local_day: &req.local_day,
+                                parent_item_id: &created.id,
+                                schedule_name: &req.schedule_name,
+                                backlog_initial: backlog_now,
+                                now: req.now,
+                            },
+                        )?
+                    }
+                };
+
+                let batch_no =
+                    steve_store::digest::batches_on(w).next_batch_no(&req.ws, &parent_id)?;
+                let child = s
+                    .items()
+                    .create(
+                        &req.ws,
+                        &steve_store::NewItem {
+                            title: format!(
+                                "{} · {} · 第 {} 批",
+                                req.schedule_name, req.mm_dd, batch_no
+                            ),
+                            goal: format!(
+                                "{}\n\n（定时整理 · {} · 第 {} 批，{}{}）",
+                                req.what, req.local_day, batch_no, req.planned, req.last
+                            ),
+                            bot_id: req.bot.clone(),
+                            project_id: req.project.clone(),
+                            kind: None,
+                            phase: Some(if req.propose {
+                                steve_types::ItemPhase::Ready
+                            } else {
+                                steve_types::ItemPhase::Active
+                            }),
+                            source: Some((
+                                "整理批次".into(),
+                                steve_types::ItemSourceKind::DigestBatch,
+                            )),
+                            parent: Some(steve_store::Parent {
+                                item: Some(Some(parent_id.clone())),
+                                ..Default::default()
+                            }),
+                            tags: req.tag_ids.clone(),
+                            requested_by: req.requester.clone(),
+                            title_fallback: false,
+                            origin: steve_types::ItemOrigin::Derived {
+                                parent: parent_id.clone(),
+                            },
+                        },
+                    )?
+                    .ok_or_else(|| {
+                        steve_store::StoreError::Hook("failed to create digest child".into())
+                    })?;
+                if req.accept_auto {
+                    s.items().patch(
+                        &child.id,
+                        &steve_store::ItemPatch {
+                            accept_mode: Some(Some("auto".into())),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                let prior =
+                    steve_store::digest::batches_on(w).batches_for_parent(&req.ws, &parent_id)?;
+                let done_so_far: i64 = prior.iter().map(|b| b.packets_done).sum();
+                let failed_so_far: i64 = prior.iter().map(|b| b.packets_failed).sum();
+                steve_store::digest::batches_on(w).insert_batch_run(
+                    &steve_store::digest::NewBatchRun {
+                        child_item_id: &child.id,
+                        parent_item_id: &parent_id,
+                        ws: &req.ws,
+                        flow_id: &req.flow_id,
+                        flow_run_id: &req.flow_run_id,
+                        batch_no,
+                        backlog_at_start: backlog_now,
+                        now: req.now,
+                    },
+                )?;
+                let total_segments = (done_so_far + backlog_now + failed_so_far).max(done_so_far);
+                let line = format!("已整理 {done_so_far} / {total_segments} 段（{batch_no} 批）");
+                if steve_store::item_repo::latest_progress(w, &parent_id)?.as_deref()
+                    != Some(line.as_str())
+                {
+                    steve_store::item_repo::add_progress(w, &parent_id, "steve", &line, req.now)?;
+                }
+                steve_store::base::links::Links(w).add(
+                    &req.ws,
+                    &steve_store::base::links::NewLink::new(
+                        steve_store::base::ObjRef::new("item", &child.id),
+                        "from",
+                        steve_store::base::ObjRef::new("flow_run", &req.flow_run_id),
+                        "sched",
+                    ),
+                )?;
+                Ok(DigestBatchCreated {
+                    parent_item_id: parent_id,
+                    child_item_id: child.id,
+                    batch_no,
+                })
+            })
             .map_err(|e| e.to_string())
+        })
+    }
+
+    async fn submit_item_candidate(
+        &self,
+        req: ItemCandidateRequest,
+    ) -> Result<steve_types::IntakeOutcome, String> {
+        lock(&self.calls).push(CoreCall::SubmitCandidate(req.clone()));
+        let direct = *lock(&self.direct_intake);
+        self.with_store(|s| {
+            if direct {
+                let bot = match req.bot.as_deref() {
+                    Some(bot) => bot.to_owned(),
+                    None => {
+                        s.bots()
+                            .list(Some(&req.ws))
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .find(|bot| bot.enabled)
+                            .ok_or("fixture has no enabled Bot")?
+                            .id
+                    }
+                };
+                let item_id = flow_store::create_item(
+                    s,
+                    flow_store::FixtureItem {
+                        ws: &req.ws,
+                        title: &req.title,
+                        bot: &bot,
+                        project: req.project.as_deref(),
+                        source: (&req.source.0, req.source.1),
+                        requester: None,
+                        tag_ids: &req.tag_ids,
+                        propose: false,
+                        accept_auto: req.accept_auto,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                s.write::<_, steve_store::StoreError>(|w| {
+                    for spec in &req.links {
+                        steve_store::base::links::Links(w).add(
+                            &req.ws,
+                            &steve_store::base::links::NewLink {
+                                subject: steve_store::base::ObjRef::new("item", &item_id),
+                                predicate: spec.predicate.clone(),
+                                object: steve_store::base::ObjRef::new(
+                                    &spec.object_kind,
+                                    &spec.object_id,
+                                ),
+                                props: spec.props.clone(),
+                                source: spec.source.clone(),
+                                confidence: spec.confidence,
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+                return Ok(steve_types::IntakeOutcome::Created { item_id });
+            }
+            let now = steve_store::now();
+            let fold_key = req
+                .fold_key_override
+                .clone()
+                .unwrap_or_else(|| req.source_ref.fold_key());
+            let scope_key = req.source_ref.scope_key();
+            let incoming_prompt = steve_types::ItemProposalPrompt {
+                path: req.path,
+                source_ref: req.source_ref.clone(),
+                source_label: req.source_label.clone(),
+                sender_name: req.sender_name.clone(),
+                space_id: req.space_id.clone(),
+                title: req.title.clone(),
+                summary: req.summary.clone(),
+                link_host: req.link_host.clone(),
+                recent: req.sample.clone().into_iter().collect(),
+                total_count: 1,
+                first_at: now,
+                last_at: now,
+                tier_decide: req.tier_decide.unwrap_or(false),
+                extra_options: vec![],
+                ci_failure: req.ci_failure.clone(),
+            };
+            let mut clean_prompt =
+                steve_types::DecisionPrompt::ItemProposal(Box::new(incoming_prompt));
+            steve_modules::outbound::strip_decision_prompt_fences(&mut clean_prompt);
+            let prompt_struct = clean_prompt
+                .item_proposal()
+                .cloned()
+                .expect("item proposal prompt");
+            let draft = prompt_struct.render_draft();
+            let options = prompt_struct.decision_options();
+            let stored_candidate = steve_store::StoredProposalCandidate {
+                title: req.title.clone(),
+                goal: req.goal.clone(),
+                bot_id: req.bot.clone(),
+                project_id: req.project.clone(),
+                explicit_no_project: false,
+                node: None,
+                node_tags: Vec::new(),
+                placement_reason: None,
+                placement_why: None,
+                accept_auto: req.accept_auto,
+                requester: None,
+                deps: Vec::new(),
+                opening: None,
+                files: Vec::new(),
+                chat_origin: None,
+                kind: None,
+                tags: req.tag_ids.clone(),
+                source: req.source.clone(),
+                title_fallback: req.title_fallback,
+                links: req.links.clone(),
+            };
+            let outcome = s
+                .write::<_, steve_store::StoreError>(|w| {
+                    let proposal_id = steve_store::uid("prp");
+                    let d = steve_store::DecisionRows(w).open(&steve_store::NewDecision {
+                        workspace_id: req.ws.clone(),
+                        kind: "propose".into(),
+                        subject_type: steve_types::ITEM_PROPOSAL_SUBJECT_TYPE.into(),
+                        subject_id: proposal_id.clone(),
+                        item_id: None,
+                        question: String::new(),
+                        question_template: Some(clean_prompt),
+                        draft: Some(draft),
+                        options: Some(options),
+                        requested_by: "steve".into(),
+                        ..Default::default()
+                    })?;
+                    steve_store::item_proposal_repo::insert(
+                        w,
+                        &steve_store::NewItemProposal {
+                            id: &proposal_id,
+                            workspace_id: &req.ws,
+                            fold_key: &fold_key,
+                            scope_key: &scope_key,
+                            source_ref: &req.source_ref,
+                            path: req.path,
+                            decision_id: &d.id,
+                            candidate: &stored_candidate,
+                            at: now,
+                        },
+                    )?;
+                    Ok(steve_types::IntakeOutcome::Proposed { decision_id: d.id })
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(outcome)
         })
     }
 
@@ -154,20 +538,56 @@ impl Core for FakeCore {
         })
     }
 
-    async fn post_steve_message(&self, ws: &str, text: &str, meta: Value) -> Result<(), String> {
-        if *lock(&self.fail_post) {
-            return Err("post failed".into());
-        }
-        lock(&self.calls).push(CoreCall::Post {
-            ws: ws.into(),
-            text: text.into(),
-            meta,
-        });
-        Ok(())
-    }
-
     async fn digest_text(&self, _: &str) -> Result<String, String> {
         Ok("现在：0 件等你，1 件在进行，今天完成 2 件。".into())
+    }
+
+    async fn start_scope_session(
+        &self,
+        _req: crate::ScopeSessionRequest,
+    ) -> Result<String, crate::ScopeSessionError> {
+        Err(crate::ScopeSessionError::Unwired)
+    }
+
+    async fn send_scope_session_message(
+        &self,
+        _ws: &str,
+        _session_id: &str,
+        _text: &str,
+        _actor: &str,
+    ) -> Result<(), crate::ScopeSessionError> {
+        Err(crate::ScopeSessionError::Unwired)
+    }
+
+    async fn end_scope_session(
+        &self,
+        _ws: &str,
+        _session_id: &str,
+    ) -> Result<(), crate::ScopeSessionError> {
+        Err(crate::ScopeSessionError::Unwired)
+    }
+
+    async fn spawn_scope_item_task(
+        &self,
+        _req: crate::SpawnScopeItemTask,
+    ) -> Result<crate::ScopeTaskCreated, steve_types::ScopeTaskError> {
+        Err(steve_types::ScopeTaskError::Unwired)
+    }
+
+    async fn drop_item(
+        &self,
+        _ws: &str,
+        _item_id: &str,
+        _actor: &str,
+    ) -> Result<(), steve_types::ScopeTaskError> {
+        Err(steve_types::ScopeTaskError::Unwired)
+    }
+
+    async fn route_scope_turn(
+        &self,
+        _req: crate::ScopeRouteRequest,
+    ) -> Result<crate::ScopeRouteOutcome, crate::ScopeRouteError> {
+        Err(crate::ScopeRouteError::Unwired)
     }
 
     async fn supplement(
@@ -197,6 +617,82 @@ impl Core for FakeCore {
             text: text.into(),
         });
         Ok(())
+    }
+
+    async fn item_info(&self, ws: &str, item_id: &str) -> Result<Option<ItemSummary>, String> {
+        let ws = ws.to_string();
+        let item_id = item_id.to_string();
+        self.with_store(|s| {
+            let Some(item) = s.items().get(&item_id).map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            if item.workspace_id != ws {
+                return Ok(None);
+            }
+            let payload = s
+                .read(|r| steve_store::item_delivery::payload(r, &item_id))
+                .map_err(|e| e.to_string())?;
+            let decision_summary = if payload.is_none() {
+                s.read(|r| steve_store::decision_repo::delivery_summary(r, &item_id))
+                    .map_err(|e| e.to_string())?
+            } else {
+                None
+            };
+            let latest_session_harness = s
+                .sessions()
+                .of_item(&item_id)
+                .ok()
+                .and_then(|v| v.into_iter().last())
+                .map(|sess| sess.harness);
+            Ok(Some(ItemSummary {
+                id: item.id,
+                workspace_id: item.workspace_id,
+                title: item.title,
+                phase: item.phase.as_str().into(),
+                outcome: item.outcome,
+                bot_id: item.bot_id,
+                project_id: item.project_id,
+                branch: item.branch,
+                source_kind: item.source.1,
+                latest_session_harness,
+                delivery_summary: payload
+                    .as_ref()
+                    .map(|p| p.summary.clone())
+                    .or(decision_summary),
+                delivery_result: payload.and_then(|p| p.result),
+            }))
+        })
+    }
+
+    async fn open_escalation_decision(
+        &self,
+        req: EscalationDecisionRequest,
+    ) -> Result<String, String> {
+        lock(&self.calls).push(CoreCall::Escalate(req.clone()));
+        self.with_store(|s| {
+            let id = s
+                .write(|w| {
+                    steve_store::DecisionRows(w).open(&steve_store::NewDecision {
+                        workspace_id: req.ws,
+                        kind: "ask".into(),
+                        subject_type: req.subject_type,
+                        subject_id: req.subject_id,
+                        item_id: req.item_id,
+                        session_id: None,
+                        question: req.question,
+                        draft: Some(req.draft),
+                        options: Some(req.options),
+                        requested_by: "steve".into(),
+                        question_template: None,
+                        source: Some(steve_store::DecisionSource::Record),
+                        wait: None,
+                        card: None,
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .id;
+            Ok(id)
+        })
     }
 }
 

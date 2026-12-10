@@ -107,15 +107,13 @@ pub enum By {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Response {
     pub by: By,
-    /// The action (after muting); `record` when skipped or handled by a flow.
+    /// The decided action; `record` when skipped or handled by a flow.
     pub act: Act,
     /// The index of the rule that matched.
     pub rule: Option<usize>,
-    /// Muting turned the matched rule's action into `record`.
-    pub muted: bool,
     /// One line for the signal and logs (“起草，等你批准”).
     pub label: String,
-    /// The decision opened (handoff, draft approval).
+    /// The decision opened (handoff, draft approval, item proposal).
     pub decision_id: Option<String>,
     /// The outbound message made (a draft; a reply the responder sent).
     pub out_message_id: Option<String>,
@@ -130,7 +128,6 @@ impl Response {
             by: By::Skipped,
             act: Act::Record,
             rule: None,
-            muted: false,
             label: label.into(),
             decision_id: None,
             out_message_id: None,
@@ -159,13 +156,16 @@ pub struct Plan {
     pub sender_name: String,
     pub act: Act,
     pub rule: Option<usize>,
-    /// The space is muted (a handoff says nothing).
-    pub muted: bool,
+    /// Effective participation mode for this space (`handoff` under `record` sends no ack).
+    pub participation_mode: steve_types::ParticipationMode,
     /// Trigger words: the instruction after them (the act is then `reply`, as you).
     pub trigger: Option<String>,
     /// All inbound message ids belonging to the same burst turn (populated by [`crate::Replies`]
     /// when a burst spans multiple messages, so multimodal prep covers the whole burst; #268/#278).
     pub burst_message_ids: Vec<String>,
+    /// Deterministic instant emoji reaction intent populated solely for accepted owner commands so
+    /// reaction dispatch happens once immediately after `begin_handoff`.
+    pub instant_intent: Option<steve_types::ReactionIntent>,
 }
 
 /// Structured compose & delivery provenance captured by a C4 [`Responder`] when a turn bypasses
@@ -210,8 +210,13 @@ pub trait Responder: Send + Sync {
     }
 
     /// An explicit conversion creates the item without sending an acknowledgement to the chat.
-    async fn to_item(&self, ch: &Channels, plan: &Plan) -> ChannelResult<Option<Acted>> {
-        let _ = (ch, plan);
+    async fn to_item(
+        &self,
+        ch: &Channels,
+        plan: &Plan,
+        actor: &str,
+    ) -> ChannelResult<Option<Acted>> {
+        let _ = (ch, plan, actor);
         Ok(None)
     }
 
@@ -323,6 +328,24 @@ pub(crate) fn open_draft_as(
             format!("以{account_name}发到「{name}」")
         }
     };
+    let opts = draft_options(t.source_message_id.is_some());
+    let mut resp_card = steve_store::card_fallback::synthesize_card(
+        DecisionKind::Approve.code(),
+        SUBJECT_MESSAGE,
+        &id,
+        None,
+        None,
+        &question,
+        None,
+        text,
+        &opts,
+        false,
+    );
+    resp_card.sources.push(steve_types::CardSource {
+        kind: steve_types::CardSourceKind::Chat,
+        label: format!("对话：{name}"),
+        href: Some(format!("#/channels/space/{}", t.space_id)),
+    });
     let d = DecisionRows(w).open(&NewDecision {
         workspace_id: t.ws.clone(),
         kind: DecisionKind::Approve.code().into(),
@@ -332,13 +355,14 @@ pub(crate) fn open_draft_as(
         session_id: None,
         question,
         draft: Some(text.to_string()),
-        options: Some(draft_options(t.source_message_id.is_some())),
+        options: Some(opts),
         requested_by: "steve".into(),
         question_template: None,
         source: Some(steve_store::DecisionSource::Revision {
             revision: format!("draft:initial:{}", crate::outbound::text_hash(text)),
         }),
         wait: None,
+        card: Some(resp_card),
     })?;
     repo::outbound::link_decision(w, &id, &d.id)?;
     retire_previous_drafts(w, &t.ws, &t.space_id, &d.id)?;
@@ -470,7 +494,6 @@ impl Channels {
             },
             act: plan.act,
             rule: plan.rule,
-            muted: false,
             label: crate::rules::action_label(plan.act).into(),
             decision_id: None,
             out_message_id: None,
@@ -534,8 +557,10 @@ impl Channels {
             && plan.act == Act::Reply
             && self.thread().is_some()
             && self.can_stream_bot_live_turn(&plan.ws, &plan.connection_id, &plan.space_id);
-        if !uses_bot_live_card {
-            self.react_ack(&plan.message_id).await;
+        // `Act::CreateItem` checks space intake policy and only places `👀` if it materializes an
+        // item directly for a human requester inside `Replies`.
+        if !uses_bot_live_card && plan.act != Act::CreateItem {
+            self.react_for_plan(plan).await;
         }
         let command = plan.trigger.is_some();
         // why a trigger word got no answer, in the words of what failed
@@ -652,7 +677,7 @@ pub(crate) fn mark_event(w: &mut W<'_>, event_id: &str, r: &Response) -> Channel
             ),
         ),
         (By::Skipped, _) | (_, Act::Record) => ("recorded", trail(TRAIL_RULES, &rule)),
-        (_, Act::CreateItem(_)) if r.item_id.is_some() => ("item", rule),
+        (_, Act::CreateItem) if r.item_id.is_some() => ("item", rule),
         _ if r.decision_id.is_some() => ("need", rule),
         _ => return Ok(()),
     };

@@ -18,8 +18,8 @@ use steve_channels::fake::feishu::{Endpoint, FakeFeishu, World, ids};
 use steve_github::fake::{FakeGitHub, defaults};
 use steve_mail::fake::{FakeGmail, FakeGraph};
 use steve_modules::accounts::connections::{
-    AccountInfo, ConnectionProvider, ConnectionUsage, Connections, FakeProvider, Health, OAuthSpec,
-    ProviderError, STATE_TTL_MS, Usage, UsageRef,
+    AccountInfo, ConnectionProvider, ConnectionUsage, Connections, FakeProvider, Health,
+    LiveHealthOutcome, OAuthSpec, ProviderError, STATE_TTL_MS, Usage, UsageRef,
 };
 use steve_modules::decisions;
 use steve_modules::testkit::{ME, OTHER, WS, caller};
@@ -222,7 +222,7 @@ async fn gmail_oauth_round_trip_creates_account_and_connection() {
         hd[header::LOCATION]
             .to_str()
             .expect("loc")
-            .starts_with("/#/accounts?error="),
+            .starts_with("/#/settings/connections/accounts?error="),
         "replayed state accepted"
     );
     // a second consent for the same mailbox reconnects the same connection
@@ -260,7 +260,10 @@ async fn callback_refuses_foreign_expired_unknown_and_denied() {
     };
     let err = |hd: &axum::http::HeaderMap| {
         let l = hd[header::LOCATION].to_str().expect("loc").to_string();
-        assert!(l.starts_with("/#/accounts?error="), "{l}");
+        assert!(
+            l.starts_with("/#/settings/connections/accounts?error="),
+            "{l}"
+        );
         let q = l.split_once("error=").expect("q").1.to_string();
         url::form_urlencoded::parse(q.as_bytes())
             .next()
@@ -538,8 +541,9 @@ async fn feishu_app_credential_and_user_oauth_with_single_use_refresh() {
         vec![
             json!(ids::APP_ID),
             json!("app_bot"),
-            json!("org"),
-            json!("self")
+            json!("contact"),
+            json!("bot"),
+            Value::Null
         ]
     );
     let c = conn_of(&h, &acc);
@@ -728,7 +732,8 @@ async fn github_app_installation_tokens_are_minted_and_cached() {
         vec![
             json!(format!("{}[bot]", defaults::APP_SLUG)),
             json!("app_bot"),
-            json!("self")
+            json!("bot"),
+            Value::Null
         ]
     );
     let c = conn_of(&h, &done.account_id);
@@ -805,7 +810,7 @@ impl ConnectionUsage for Uses {
 async fn credential_health_backoff_caps_pause_and_disconnect() {
     let mut info = AccountInfo::new("cli_fake", "Fake Bot");
     info.kind = "app_bot".into();
-    info.owner = steve_modules::accounts::connections::Owner::SelfOrg;
+    info.owner = steve_modules::accounts::connections::Owner::Bot;
     info.extra_handles = vec!["ou_fakebot".into()];
     let fp = Arc::new(FakeProvider::credential(info));
     let env_h = setup(vec![fp.clone() as Arc<dyn ConnectionProvider>]);
@@ -1787,4 +1792,95 @@ async fn reconnect_replaces_provider_transport_config_keys_wholesale_and_preserv
     let def_cfg = load_cfg(&def_first.connection_id);
     assert_eq!(def_cfg.get("url"), Some(&json!("https://keep.example")));
     assert_eq!(def_cfg.get("extra"), Some(&json!(2)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn report_while_live_preserves_reauth_and_recovers_error() {
+    let mut info = AccountInfo::new("cli_live_health", "Live Health Bot");
+    info.kind = "app_bot".into();
+    info.owner = steve_modules::accounts::connections::Owner::Bot;
+    let fp = Arc::new(FakeProvider::credential(info));
+    let h = setup(vec![fp.clone() as Arc<dyn ConnectionProvider>]);
+    let me = caller(WS, ME);
+
+    let (s, v, _) = send(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/connections",
+        Some(json!({
+            "adapter": "fake_cred",
+            "fields": {"app_id": "cli_live_health", "App Secret": "PLAINTEXT-s1"}
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let con = v["id"].as_str().expect("id").to_string();
+    let acc = v["account_id"].as_str().expect("acc").to_string();
+
+    // 3 transient failures transition ok -> error; background report_while_live(Ok) clears it.
+    for _ in 0..3 {
+        assert_eq!(
+            h.conns
+                .record_while_live(WS, &con, Health::Failed("transient".into()))
+                .await,
+            LiveHealthOutcome::Recorded
+        );
+    }
+    assert_eq!(conn_of(&h, &acc)[1], "error");
+    assert_eq!(
+        h.conns.record_while_live(WS, &con, Health::Ok).await,
+        LiveHealthOutcome::Recorded
+    );
+    assert_eq!(conn_of(&h, &acc)[1], "ok");
+
+    // Auth failure moves connection to reauth with one open decision; stale live-only health reports
+    // (Ok or Failed) must return SkippedNotLive and leave reauth + decision untouched.
+    h.conns
+        .record(WS, &con, Health::Auth("calendar token revoked".into()))
+        .await;
+    assert_eq!(conn_of(&h, &acc)[1], "reauth");
+    let decisions_before = open_decisions(&h, &con);
+    assert_eq!(decisions_before.len(), 1);
+
+    assert_eq!(
+        h.conns.record_while_live(WS, &con, Health::Ok).await,
+        LiveHealthOutcome::SkippedNotLive
+    );
+    assert_eq!(
+        h.conns
+            .record_while_live(WS, &con, Health::Failed("stale error".into()))
+            .await,
+        LiveHealthOutcome::SkippedNotLive
+    );
+    assert_eq!(conn_of(&h, &acc)[1], "reauth");
+    assert_eq!(open_decisions(&h, &con), decisions_before);
+
+    // Explicit manual `POST /connections/:id/test` (which uses `record`, not `record_while_live`)
+    // still recovers `reauth -> ok` and settles the open decision.
+    let (s, tested, _) = send(
+        &h.api,
+        Some(&me),
+        "POST",
+        &format!("/connections/{con}/test"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!((s, tested["status"].as_str()), (200, Some("ok")));
+    assert!(open_decisions(&h, &con).is_empty());
+
+    // Paused connection also returns SkippedNotLive from report_while_live.
+    h.conns.record(WS, &con, Health::Auth("again".into())).await;
+    let dec = fixture::open_decision(h.env.store(), &con).expect("decision");
+    decisions::dispatch(&h.env.modules, &me, &dec, "pause", "")
+        .unwrap()
+        .unwrap();
+    assert_eq!(conn_of(&h, &acc)[1], "paused");
+    assert_eq!(
+        h.conns.record_while_live(WS, &con, Health::Ok).await,
+        LiveHealthOutcome::SkippedNotLive
+    );
+    assert_eq!(conn_of(&h, &acc)[1], "paused");
 }

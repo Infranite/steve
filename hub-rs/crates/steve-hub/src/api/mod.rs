@@ -18,11 +18,13 @@ mod items;
 pub(crate) mod misc;
 mod node_context;
 mod node_env;
-mod node_harnesses;
+pub(crate) mod node_harnesses;
 pub(crate) mod node_tags;
 pub(crate) mod outputs;
+mod profile;
 mod project_setup;
-mod projects;
+pub(crate) mod projects;
+pub(crate) mod proposals;
 mod sessions;
 pub mod slim;
 pub mod stats;
@@ -76,6 +78,8 @@ pub struct Inner {
     pub optional_modules: steve_types::integrations::OptionalModules,
     /// Remote Nodes (enabled by default): pairing, the `/node/ws` listener, their coordinators.
     pub nodes: Option<Arc<crate::nodes::NodeService>>,
+    /// Unified Node-channel operations (direct reads, sandboxed exec, harness maintenance).
+    pub node_ops: Option<Arc<crate::nodes::ops::NodeOpsService>>,
     /// The colocated local Node's coordinator, for `/healthz`.
     pub node: Option<Arc<crate::wire::node_runtime::NodeRuntime>>,
     /// Local history discovery, independent of whether agent sessions run here.
@@ -91,6 +95,27 @@ pub struct Inner {
     pub projection: Option<Arc<crate::projection::Projection>>,
     /// Unified deterministic health watch & silent-failure alert engine (B-24).
     pub health_watch: Option<Arc<crate::health_watch::HealthWatch>>,
+}
+
+pub fn is_hub_admin_role(role: Option<&str>) -> bool {
+    steve_store::is_hub_admin_role(role)
+}
+
+pub fn is_hub_admin(c: &Ctx) -> bool {
+    is_hub_admin_role(c.user.get("role").and_then(serde_json::Value::as_str))
+}
+
+pub fn is_hub_admin_in_db(r: &mut impl steve_store::Read, user: &str) -> steve_store::Result<bool> {
+    steve_store::UserRows(r).is_hub_admin(user)
+}
+
+pub async fn is_hub_admin_async(store: &steve_store::Store, user: &str) -> bool {
+    let store = store.clone();
+    let user = user.to_string();
+    matches!(
+        tokio::task::spawn_blocking(move || store.read(|r| is_hub_admin_in_db(r, &user))).await,
+        Ok(Ok(true))
+    )
 }
 
 fn runtime_routes(inner: &Inner) -> crate::projection::RuntimeRoutes {
@@ -133,6 +158,7 @@ impl AppState {
             modules: None,
             optional_modules: Default::default(),
             nodes: None,
+            node_ops: None,
             node: None,
             history: None,
             workspaces: None,
@@ -238,6 +264,19 @@ impl AppState {
                     }));
                 }
                 inner.nodes = nodes;
+                AppState(Arc::new(inner))
+            }
+            Err(shared) => AppState(shared),
+        }
+    }
+
+    pub fn with_node_ops(self, ops: Option<Arc<crate::nodes::ops::NodeOpsService>>) -> Self {
+        match Arc::try_unwrap(self.0) {
+            Ok(mut inner) => {
+                if let Some(svc) = &ops {
+                    svc.bind_caches(inner.node_harnesses.clone(), inner.runtimes.clone());
+                }
+                inner.node_ops = ops;
                 AppState(Arc::new(inner))
             }
             Err(shared) => AppState(shared),
@@ -644,6 +683,7 @@ pub fn router(st: AppState, modules: Router) -> Router {
         node_env::routes,
         files::routes,
         avatar::routes,
+        profile::routes,
         items::routes,
         diagnostics::routes,
         outputs::routes,
@@ -653,6 +693,7 @@ pub fn router(st: AppState, modules: Router) -> Router {
         bots::routes,
         projects::routes,
         project_setup::routes,
+        proposals::routes,
         hub_metadata::routes,
         node_context::routes,
         node_tags::routes,
@@ -768,6 +809,7 @@ pub(crate) enum Noun {
     File,
     Project,
     Bot,
+    Skill,
 }
 
 impl Noun {
@@ -781,6 +823,7 @@ impl Noun {
             Noun::File => steve_i18n::t!("hub.not_found.file"),
             Noun::Project => steve_i18n::t!("hub.not_found.project"),
             Noun::Bot => steve_i18n::t!("hub.not_found.bot"),
+            Noun::Skill => steve_i18n::t!("hub.not_found.skill"),
         }
     }
 }
@@ -799,6 +842,15 @@ pub(crate) fn own_bot(r: &StoreBackend, id: &str, ws: &str) -> BResult<()> {
         Ok(())
     } else {
         Err(BackendError::not_found(Noun::Bot.missing()))
+    }
+}
+
+/// `ownSkill(id)`: the skill must exist in the current workspace.
+pub(crate) fn own_skill(r: &StoreBackend, id: &str, ws: &str) -> BResult<()> {
+    if r.skill_in_workspace(id, ws)? {
+        Ok(())
+    } else {
+        Err(BackendError::not_found(Noun::Skill.missing()))
     }
 }
 

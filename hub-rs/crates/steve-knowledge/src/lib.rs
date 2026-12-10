@@ -32,6 +32,7 @@ pub mod extract;
 pub mod ingest;
 pub mod memory_file;
 pub mod policy;
+pub mod profile;
 pub mod proposals;
 pub mod synthesis;
 
@@ -56,6 +57,7 @@ pub use context::{KnowledgeContext, chat_context, session_context};
 pub mod drafts;
 
 // Provenance, subjects and the memory upkeep tools (knowledge page, knowledge steward).
+pub mod party_memory;
 pub mod provenance;
 pub mod steward;
 pub mod subjects;

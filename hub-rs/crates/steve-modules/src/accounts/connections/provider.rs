@@ -196,10 +196,6 @@ pub fn fields_shown<P: ConnectionProvider + ?Sized>(p: &P) -> Option<Vec<FieldOu
 pub enum Owner {
     /// The connecting user's “我” (OAuth user tokens, PATs, mailboxes).
     Me,
-    /// The workspace's own organization (app bots, GitHub Apps).
-    SelfOrg,
-    /// A team party.
-    Team(String),
     /// A bot party of its own, named after the account (an app bot is not a person).
     /// Its 负责人 is the person the provider names ([`AccountInfo::steward_hint`], source `sync`),
     /// else the connecting user (source `connect`).
@@ -310,6 +306,11 @@ pub enum ProviderError {
     /// Network, timeout, 5xx, rate limit: counts toward `error` with backoff.
     #[error("{0}")]
     Transient(String),
+    /// Local pre-dispatch deferral (for example connection `Degraded` or temporary store check
+    /// failure before any upstream write RPC ran). Caller must keep the row queued with backoff
+    /// rather than marking it sent-with-lost-answer (`unknown`).
+    #[error("{0}")]
+    Deferred(String),
     /// Steve's side is not set up (no OAuth client configured, vault locked).
     #[error("{0}")]
     Config(String),
@@ -339,7 +340,7 @@ impl From<ProviderError> for steve_types::Error {
         let code = match error {
             ProviderError::Auth(_) => Code::Unauthenticated,
             ProviderError::Rejected(_) => Code::Forbidden,
-            ProviderError::Transient(_) => Code::Unavailable,
+            ProviderError::Transient(_) | ProviderError::Deferred(_) => Code::Unavailable,
             ProviderError::Config(_) => Code::NotConfigured,
             ProviderError::Unsupported => Code::Unsupported,
             ProviderError::Blocked(scope, _) => {
@@ -382,6 +383,11 @@ mod error_contract_tests {
             ),
             (
                 ProviderError::Transient("transient".into()),
+                Code::Unavailable,
+                None,
+            ),
+            (
+                ProviderError::Deferred("deferred".into()),
                 Code::Unavailable,
                 None,
             ),
@@ -670,6 +676,14 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         caps: &[super::integration::CapState],
     ) -> Option<Value> {
         let _ = (config, caps);
+        None
+    }
+
+    /// Structured tenant or installation target name owned by this connection itself
+    /// (for example, a GitHub App installation's `account_login`), never inherited from
+    /// another platform's organization party. Default: none.
+    fn integration_tenant(&self, config: &Value) -> Option<String> {
+        let _ = config;
         None
     }
 

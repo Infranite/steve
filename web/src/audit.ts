@@ -15,6 +15,9 @@ export const actionKey = (action: string) => action.replaceAll(".", "_")
  *  (`party.create` of an `org`) for that type, then for itself */
 export function actionKeys(e: AuditEntry): string[] {
   const key = actionKey(e.action), type = e.detail?.type
+  if (e.action === "preauthorized.public_repo_push" && e.detail?.action === "push_branch_pr_open_failed") {
+    return ["preauthorized_public_repo_push_pr_failed", key]
+  }
   return typeof type === "string" && /^[a-z_]+$/.test(type) ? [`${key}_${type}`, key] : [key]
 }
 
@@ -86,6 +89,15 @@ export function auditTitle(e: AuditEntry, w: AuditWords): string {
   return target ? tr("manage:audit.withTarget", { action, target }) : action
 }
 
+const KIB = 1024, MIB = KIB * 1024, GIB = MIB * 1024, TIB = GIB * 1024
+function fmtAuditBytes(bytes: number): string {
+  if (bytes >= TIB) return (bytes / TIB).toFixed(1).replace(/\.0$/, "") + " TB"
+  if (bytes >= GIB) return (bytes / GIB).toFixed(1).replace(/\.0$/, "") + " GB"
+  if (bytes >= MIB) return (bytes / MIB).toFixed(1).replace(/\.0$/, "") + " MB"
+  if (bytes >= KIB) return (bytes / KIB).toFixed(1).replace(/\.0$/, "") + " KB"
+  return `${Math.round(bytes)} B`
+}
+
 /** concise secondary summary shown beside the row title */
 export function auditSummary(e: AuditEntry, w: AuditWords): string {
   const d = e.detail ?? {}, sep = tr("shell:list.sep")
@@ -99,6 +111,14 @@ export function auditSummary(e: AuditEntry, w: AuditWords): string {
   if (e.action.startsWith("onboard.")) {
     parts.push(...list(d.purposes).map(purpose), ...list(d.created))
     if (typeof d.how === "string") parts.push(tr(`manage:audit.how.${d.how}`, { defaultValue: d.how }))
+  }
+  if (e.action.startsWith("disk.")) {
+    if (typeof d.trigger === "string") parts.push(tr(`manage:audit.diskTrigger.${d.trigger}`, { defaultValue: d.trigger }))
+    if (typeof d.freed_bytes === "number" && d.freed_bytes > 0) parts.push(tr("manage:audit.diskFreed", { bytes: fmtAuditBytes(d.freed_bytes) }))
+    const items = Array.isArray(d.items) ? d.items.length : 0
+    if (items > 0) parts.push(tr("manage:audit.diskItems", { count: items }))
+    const removed = Array.isArray(d.removed) ? d.removed.length : 0
+    if (removed > 0) parts.push(tr("manage:audit.diskRemoved", { count: removed }))
   }
   if (e.action.startsWith("plugin.")) {
     if (typeof d.from === "string" && typeof d.to === "string") {

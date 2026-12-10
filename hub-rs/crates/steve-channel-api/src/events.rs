@@ -166,6 +166,10 @@ pub struct MessageReactionSummary {
     pub count: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactors: Vec<PrincipalId>,
+    /// Optional resolved actor profiles for `reactors` (display names, avatars, cross-app keys)
+    /// carried on historical/fetched snapshots so cold reactors persist readable names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactor_profiles: Vec<PrincipalRef>,
     #[serde(default)]
     pub includes_self: bool,
 }
@@ -225,6 +229,21 @@ pub struct MessageEditedEvent {
     pub revision: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor: Option<PrincipalRef>,
+    pub actor_origin: ActorOrigin,
+    pub new_content: MessageContent,
+}
+
+/// An existing message's rendered content changed without constituting a user edit
+/// (for example interactive card updates or streaming chunk snapshots).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct MessageContentUpdatedEvent {
+    pub target: MessageLocator,
+    pub updated_at: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<PrincipalRef>,
     pub actor_origin: ActorOrigin,
     pub new_content: MessageContent,
 }
@@ -463,6 +482,7 @@ pub enum InboundEvent {
     // 1. Message lifecycle
     MessageCreated(MessageCreatedEvent),
     MessageEdited(MessageEditedEvent),
+    MessageContentUpdated(MessageContentUpdatedEvent),
     MessageDeleted(MessageDeletedEvent),
     ReactionChanged(ReactionChangedEvent),
     ReadUpdated(ReadUpdatedEvent),

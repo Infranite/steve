@@ -55,14 +55,14 @@ struct FakeThread {
 }
 
 impl Thread for FakeThread {
-    fn say(&self, ws: &str, turn: Turn) -> Result<String, String> {
+    fn say(&self, ws: &str, turn: Turn) -> Result<conversations::SayReceipt, String> {
         let id = self
             .store
             .messages()
             .add(ws, "me", &turn.text, None, &turn.meta, &turn.space)
             .map_err(|e| e.to_string())?;
         self.turns.lock().unwrap().push((id.clone(), turn));
-        Ok(id)
+        Ok(conversations::SayReceipt::accepted(id))
     }
 }
 
@@ -84,17 +84,64 @@ impl Core for NoopCore {
     async fn create_item(&self, _req: ItemRequest) -> Result<String, String> {
         Ok("ST-1".into())
     }
+    async fn submit_item_candidate(
+        &self,
+        _req: steve_flow::ports::ItemCandidateRequest,
+    ) -> Result<steve_types::IntakeOutcome, String> {
+        Ok(steve_types::IntakeOutcome::Proposed {
+            decision_id: "dec_noop".into(),
+        })
+    }
     async fn pause_item(&self, _ws: &str, _item_id: &str) -> Result<(), String> {
         Ok(())
     }
     async fn resume_item(&self, _ws: &str, _item_id: &str) -> Result<(), String> {
         Ok(())
     }
-    async fn post_steve_message(&self, _ws: &str, _text: &str, _meta: Value) -> Result<(), String> {
-        Ok(())
-    }
     async fn digest_text(&self, _ws: &str) -> Result<String, String> {
         Ok(String::new())
+    }
+    async fn start_scope_session(
+        &self,
+        _req: steve_flow::ScopeSessionRequest,
+    ) -> Result<String, steve_flow::ScopeSessionError> {
+        Err(steve_flow::ScopeSessionError::Unwired)
+    }
+    async fn send_scope_session_message(
+        &self,
+        _ws: &str,
+        _session_id: &str,
+        _text: &str,
+        _actor: &str,
+    ) -> Result<(), steve_flow::ScopeSessionError> {
+        Err(steve_flow::ScopeSessionError::Unwired)
+    }
+    async fn end_scope_session(
+        &self,
+        _ws: &str,
+        _session_id: &str,
+    ) -> Result<(), steve_flow::ScopeSessionError> {
+        Err(steve_flow::ScopeSessionError::Unwired)
+    }
+    async fn spawn_scope_item_task(
+        &self,
+        _req: steve_flow::SpawnScopeItemTask,
+    ) -> Result<steve_flow::ScopeTaskCreated, steve_types::ScopeTaskError> {
+        Err(steve_types::ScopeTaskError::Unwired)
+    }
+    async fn drop_item(
+        &self,
+        _ws: &str,
+        _item_id: &str,
+        _actor: &str,
+    ) -> Result<(), steve_types::ScopeTaskError> {
+        Err(steve_types::ScopeTaskError::Unwired)
+    }
+    async fn route_scope_turn(
+        &self,
+        _req: steve_flow::ScopeRouteRequest,
+    ) -> Result<steve_flow::ScopeRouteOutcome, steve_flow::ScopeRouteError> {
+        Err(steve_flow::ScopeRouteError::Unwired)
     }
 }
 
@@ -196,7 +243,7 @@ async fn setup_with(composed: &str) -> H {
                     bot_count: None,
                     membership_verified_conn: None,
                     has_external: false,
-                    muted: false,
+                    participation_mode: steve_types::ParticipationMode::Active,
                     now,
                     platform: None,
                 },
@@ -786,7 +833,7 @@ async fn w34_thread_replay_channels_out_14_converse_web_fallback_zero_outbound()
     let react_done =
         inspect::messages::chan_reaction_state_by_message(h.env.store(), &a.message_id).unwrap()
             == json!("done");
-    let saw_done_reaction = h.fake.reactions_on("d_w1").contains(&ReactionKind::Done);
+    let kept_ack_only = h.fake.reactions_on("d_w1") == vec![ReactionKind::Ack];
     report.case(
         "chan.out.14_converse_web_fallback_zero_outbound",
         &[
@@ -795,7 +842,7 @@ async fn w34_thread_replay_channels_out_14_converse_web_fallback_zero_outbound()
                 "zero_provider_sends",
                 h.fake.send_calls.lock().unwrap().is_empty(),
             ),
-            ("reaction_finished_done", react_done && saw_done_reaction),
+            ("reaction_finished_done", react_done && kept_ack_only),
         ],
         &[],
     );
@@ -1058,9 +1105,18 @@ async fn w34_thread_replay_channels_reply_18_issue275_owner_cross_context_and_57
             &steve_store::NewItem {
                 title: "星河发布灰度准备".into(),
                 goal: "核对星河发布清单".into(),
+                bot_id: String::new(),
+                project_id: None,
                 kind: Some("task".into()),
+                phase: None,
+                source: None,
+                parent: None,
                 tags: vec![feat_tag],
-                ..Default::default()
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap();
@@ -1336,9 +1392,12 @@ async fn w34_thread_replay_channels_reply_23_issue213_silent_new_group_escalatio
         .read(|r| spaces::settings(r, &fresh.space_id))
         .unwrap();
     let fresh_silent = fresh.decision_id.is_none()
-        && fresh_set.muted
+        && fresh_set.participation_mode == steve_types::ParticipationMode::Record
         && !fresh_set.configured
-        && fresh.response.as_ref().is_some_and(|r| r.muted);
+        && fresh
+            .response
+            .as_ref()
+            .is_some_and(|r| r.act == steve_channels::rules::Act::Record);
 
     // 4 working-hour escalation on unhandled DM draft (Thu 2026-01-15 16:00 -> Fri 11:00 = 4h)
     let tz = chrono_tz::Asia::Shanghai;

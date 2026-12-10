@@ -308,7 +308,19 @@ test("summarizeUninstallImpact lists connections blocker, cache, Vault secrets, 
 test("pluginDestination routes strictly by platform-agnostic kind", () => {
   assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: "any-platform" })), {
     kind: "integrations",
-    href: "#/integrations",
+    href: "#/settings/connections/any-platform",
+  })
+  assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: "acme/chat 1" })), {
+    kind: "integrations",
+    href: "#/settings/connections/acme%2Fchat%201",
+  })
+  assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: null })), {
+    kind: "integrations",
+    href: "#/settings/connections",
+  })
+  assert.deepEqual(m.pluginDestination(makePlugin({ kind: "provider", platform: "   " })), {
+    kind: "integrations",
+    href: "#/settings/connections",
   })
   assert.deepEqual(m.pluginDestination(makePlugin({ kind: "theme" })), {
     kind: "appearance",
@@ -316,7 +328,7 @@ test("pluginDestination routes strictly by platform-agnostic kind", () => {
   })
   assert.deepEqual(m.pluginDestination(makePlugin({ kind: "driver" })), {
     kind: "data",
-    href: "#/settings/data",
+    href: "#/settings/retention",
   })
   assert.equal(m.pluginDestination(makePlugin({ kind: "unknown" })), null)
 })
@@ -328,10 +340,10 @@ test("isHttpUrl and connectionDetailHref validate URLs and build connection deta
   assert.equal(m.isHttpUrl("/relative/path"), false)
   assert.equal(m.isHttpUrl(null), false)
 
-  assert.equal(m.connectionDetailHref("con_abc123"), "#/integrations/connections/con_abc123")
-  assert.equal(m.connectionDetailHref("con/with space"), "#/integrations/connections/con%2Fwith%20space")
-  assert.equal(m.connectionDetailHref(null), "#/integrations")
-  assert.equal(m.connectionDetailHref(""), "#/integrations")
+  assert.equal(m.connectionDetailHref("con_abc123"), "#/settings/connections/connections/con_abc123")
+  assert.equal(m.connectionDetailHref("con/with space"), "#/settings/connections/connections/con%2Fwith%20space")
+  assert.equal(m.connectionDetailHref(null), "#/settings/connections")
+  assert.equal(m.connectionDetailHref(""), "#/settings/connections")
 })
 
 test("provider plugin discovery, shared companion gating, and optional blank config serialization", () => {
@@ -500,4 +512,104 @@ test("collectAttentionItems and countTabIndicators surface discarded stale store
   )
   const counts = m.countTabIndicators(view)
   assert.equal(counts.sourcesTroubles, 1)
+})
+
+test("unsupportedReasonSpec distinguishes retired protocols from newer Hub requirements", () => {
+  assert.deepEqual(m.unsupportedReasonSpec("protocol_retired", { protocol: 1 }), {
+    key: "pages:plugins.protocolRetiredVersion",
+    params: { version: 1 },
+    tone: "neutral",
+  })
+  assert.deepEqual(m.unsupportedReasonSpec("protocol_retired"), {
+    key: "pages:plugins.protocolRetired",
+    tone: "neutral",
+  })
+  assert.deepEqual(m.unsupportedReasonSpec("protocol_newer", { protocol: 99 }), {
+    key: "pages:plugins.needsNewer",
+    tone: "warning",
+  })
+  assert.deepEqual(m.unsupportedReasonSpec("min_hub", { minHub: "0.99.0" }), {
+    key: "pages:plugins.needsNewerHub",
+    params: { version: "0.99.0" },
+    tone: "warning",
+  })
+  assert.deepEqual(m.unsupportedReasonSpec("kind"), {
+    key: "pages:plugins.unsupportedKind",
+    tone: "neutral",
+  })
+  assert.deepEqual(m.unsupportedReasonSpec(null), {
+    key: "pages:plugins.incompatible",
+    tone: "neutral",
+  })
+})
+
+test("pluginLeftovers sorts installs before instances, builds typed removal targets, and rolls into attention indicators", () => {
+  const leftovers = [
+    { kind: "instance", key: "inst_b", id: "inst_b", reason: "unreadable", removable: true },
+    { kind: "install", key: "z-lib/old-im", store: "z-lib", plugin: "old-im", reason: "invalid_manifest", removable: true },
+    { kind: "instance", key: "inst_a", id: "inst_a", reason: "missing_manifest", removable: true },
+    { kind: "install", key: "a-lib/bad.pkg", store: "a-lib", plugin: "bad.pkg", reason: "invalid_id", removable: true },
+  ]
+  const view = { target: "aarch64-apple-darwin", owner: true, stores: [], leftovers }
+  const sorted = m.pluginLeftovers(view)
+  assert.deepEqual(
+    sorted.map((item) => `${item.kind}:${item.key}`),
+    ["install:a-lib/bad.pkg", "install:z-lib/old-im", "instance:inst_a", "instance:inst_b"],
+  )
+  assert.deepEqual(m.pluginLeftoverTarget(sorted[0]), { kind: "install", store: "a-lib", plugin: "bad.pkg" })
+  assert.deepEqual(m.pluginLeftoverTarget(sorted[2]), { kind: "instance", id: "inst_a" })
+  assert.equal(
+    m.pluginLeftoverTarget({ kind: "install", key: "broken", reason: "invalid_manifest", removable: true }),
+    null,
+  )
+  assert.equal(m.leftoverReasonKey("missing_manifest"), "pages:plugins.leftoverReason.missingManifest")
+  assert.equal(m.leftoverReasonKey("unreadable"), "pages:plugins.leftoverReason.unreadable")
+  assert.equal(
+    m.leftoverReasonKey("temporarily_unreadable"),
+    "pages:plugins.leftoverReason.temporarilyUnreadable",
+  )
+  assert.equal(m.leftoverReasonKey("invalid_manifest"), "pages:plugins.leftoverReason.invalidManifest")
+  assert.equal(m.leftoverReasonKey("invalid_id"), "pages:plugins.leftoverReason.invalidId")
+
+  assert.equal(m.canRemoveLeftover(sorted[0], true), true)
+  assert.equal(m.canRemoveLeftover(sorted[0], false), false)
+  assert.equal(
+    m.canRemoveLeftover(
+      { kind: "instance", key: "inst_temp", id: "inst_temp", reason: "temporarily_unreadable", removable: false },
+      true,
+    ),
+    false,
+  )
+  assert.equal(
+    m.canRemoveLeftover(
+      { kind: "instance", key: "inst_temp_default", id: "inst_temp_default", reason: "temporarily_unreadable" },
+      true,
+    ),
+    false,
+  )
+  assert.equal(
+    m.canRemoveLeftover(
+      { kind: "instance", key: "inst_missing_flag", id: "inst_missing_flag", reason: "invalid_manifest" },
+      true,
+    ),
+    false,
+  )
+  assert.equal(
+    m.canRemoveLeftover(
+      { kind: "instance", key: "inst_active", id: "inst_active", reason: "unreadable", removable: false },
+      true,
+    ),
+    false,
+  )
+  assert.equal(
+    m.canRemoveLeftover({ kind: "install", key: "broken", reason: "invalid_manifest", removable: true }, true),
+    false,
+  )
+
+  const attn = m.collectAttentionItems(view)
+  assert.equal(attn.leftovers.length, 4)
+  const counts = m.countTabIndicators(view)
+  assert.equal(counts.installedCount, 0)
+  assert.equal(counts.leftoversCount, 4)
+  assert.equal(counts.installedTroubles, 4)
 })

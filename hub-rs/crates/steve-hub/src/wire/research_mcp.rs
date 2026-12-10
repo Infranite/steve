@@ -21,6 +21,9 @@ pub const ITEM_READ: &str = "steve_item_read";
 pub const SESSIONS_LIST: &str = "steve_sessions_list";
 pub const BOTS_LIST: &str = "steve_bots_list";
 pub const NODES_LIST: &str = "steve_nodes_list";
+pub const TOOLS_SEARCH: &str = steve_modules::caps::tools::SEARCH;
+pub const TOOLS_CALL: &str = steve_modules::caps::tools::CALL;
+pub const IM_READ: &str = steve_channels::im_mcp::READ;
 /// The answer to any other tool.
 pub const REFUSED: &str = "This tool is not available in a read-only research run.";
 /// Maximum recent completed or failed items reported per Bot by `steve_bots_list`.
@@ -88,10 +91,26 @@ pub struct BotInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JoinableBotInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    pub harness: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub perm_mode: String,
+    pub workspaces: Vec<String>,
+    pub bound_nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BotsListResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_default_team: Option<NamedRef>,
     pub bots: Vec<BotInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joinable_bots: Vec<JoinableBotInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -103,6 +122,12 @@ pub struct NodeHarnessInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
     pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeUnavailableHarnessInfo {
+    pub name: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -138,10 +163,26 @@ pub struct NodeInfo {
     pub id: String,
     pub name: String,
     pub online: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_mode: Option<steve_types::devices::NodeLinkMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_reason: Option<steve_types::devices::NodeOfflineReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exec_allowed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confinement: Option<steve_node_api::ConfinementStatus>,
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bound_projects: Vec<NamedRef>,
     pub harnesses: Vec<NodeHarnessInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_harnesses: Vec<NodeUnavailableHarnessInfo>,
     pub load: NodeLoadInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity: Option<NodeCapacityInfo>,
@@ -161,12 +202,12 @@ fn dispatch_tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": BOTS_LIST,
-            "description": "List this workspace's Bots with their id, name, role, specialties, harness, model, reasoning effort, permission mode, Teams (with per-Team allowed_nodes restrictions when set), default project, bound execution Nodes, current load (active items and running sessions), and up to 5 recent completed or failed items. Use this before choosing a Bot to dispatch work.",
+            "description": "List this workspace's Bots (id, name, role, specialties, harness, model, reasoning effort, permission mode, Teams with per-Team allowed_nodes, default project, bound execution Nodes, load, and recent items), plus `joinable_bots` owned by the workspace owner in other workspaces (a Bot can belong to multiple workspaces). Remote machines run via the Steve Node channel, never SSH. Call this with steve_nodes_list before choosing or explaining Bot dispatch.",
             "inputSchema": schema(json!({}), &[]),
         }),
         json!({
             "name": NODES_LIST,
-            "description": "List execution Nodes visible in this workspace with online status, tags, actively bound projects, ready harnesses (version, supported permission modes, default model, and available models), current load, capacity limits (when online), and disk free/total space. Use this with steve_bots_list to verify Bot Nodes ∩ Project Nodes before dispatching work.",
+            "description": "List execution Nodes visible in this workspace with online status, paused state, link_mode (`normal` or `upgrade_only`), transport (`local`, `tailcat`, `direct`, `proxy`), rtt_ms, offline_reason, exec_allowed (from Node execution policy), OS confinement (`bubblewrap` / `seatbelt` / `unconfined`), tags, actively bound projects, ready harnesses (version, supported permission modes, default model, models), unavailable_harnesses with reasons, load, capacity limits, and disk space. Remote machines are operated through the Steve Node channel (Bot sessions / Node operations), NEVER SSH (tailcat SSH is only for initial remote Node installation). Use this with steve_bots_list to inspect Node readiness and verify Bot Nodes ∩ Project Nodes before dispatching work.",
             "inputSchema": schema(json!({}), &[]),
         }),
     ]
@@ -249,6 +290,19 @@ impl ItemScope {
             .read(|r| steve_store::item_repo::in_conversation(r, &m.workspace_id, &m.space))
             .map_err(|e| e.to_string())?;
         Ok(Self::Conversation(ids.into_iter().collect()))
+    }
+
+    /// Run-aware scope: `GoalTick` runs have a synthetic `origin_message_id` and authorize
+    /// directly via `run.user_id` (`fail-closed`).
+    pub fn of_run(store: &Store, run: &ThreadTask) -> Result<Self, String> {
+        if run.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+            return Ok(if own_reader_for_run(store, run)? {
+                Self::All
+            } else {
+                Self::Conversation(Default::default())
+            });
+        }
+        Self::of(store, &run.origin_message_id)
     }
 
     pub(super) fn sees(&self, item: &str) -> bool {
@@ -356,9 +410,25 @@ pub fn sessions_list(store: &Store, ws: &str, all: bool) -> Result<String, Strin
 }
 
 /// `steve_bots_list`: strongly-typed workspace Bot facts for Steve's dispatch judgment.
-pub fn bots_list(store: &Store, ws: &str) -> Result<BotsListResponse, String> {
-    let mut facts = store
-        .read(|r| steve_store::bot_dispatch::workspace_bot_facts(r, ws, MAX_RECENT_ITEMS_PER_BOT))
+/// `joinable_owner` must only be supplied for a verified workspace owner so non-owner members
+/// never learn names/Bots from the owner's other private workspaces.
+pub fn bots_list(
+    store: &Store,
+    ws: &str,
+    joinable_owner: Option<&str>,
+) -> Result<BotsListResponse, String> {
+    let (mut facts, joinable_rows) = store
+        .read(|r| {
+            let facts =
+                steve_store::bot_dispatch::workspace_bot_facts(r, ws, MAX_RECENT_ITEMS_PER_BOT)?;
+            let joinable = match joinable_owner {
+                Some(owner_id) if steve_store::Members::new(r).is_owner(ws, owner_id)? => {
+                    steve_store::bot_dispatch::joinable_bots_for_workspace(r, ws, owner_id)?
+                }
+                _ => Vec::new(),
+            };
+            Ok::<_, steve_store::StoreError>((facts, joinable))
+        })
         .map_err(|e| e.to_string())?;
     let bots = facts
         .bots
@@ -429,12 +499,30 @@ pub fn bots_list(store: &Store, ws: &str) -> Result<BotsListResponse, String> {
             }
         })
         .collect();
+    let joinable_bots = joinable_rows
+        .into_iter()
+        .map(|row| JoinableBotInfo {
+            id: row.bot.id,
+            name: row.bot.name,
+            role: row.bot.role,
+            harness: row.bot.harness,
+            model: row.bot.model,
+            perm_mode: row.bot.perm_mode,
+            workspaces: row
+                .workspaces
+                .into_iter()
+                .map(|(id, name)| if name.is_empty() { id } else { name })
+                .collect(),
+            bound_nodes: row.bound_nodes,
+        })
+        .collect();
     Ok(BotsListResponse {
         workspace_default_team: facts.default_team.map(|t| NamedRef {
             id: t.id,
             name: t.name,
         }),
         bots,
+        joinable_bots,
     })
 }
 
@@ -490,89 +578,279 @@ fn ready_harness_info(cap: &HarnessCapability) -> Option<NodeHarnessInfo> {
     })
 }
 
+fn unavailable_harness_reason(cap: &HarnessCapability) -> Option<String> {
+    if let Some(setup) = cap.setup.as_ref() {
+        match setup.state {
+            SetupState::NotInstalled => return Some("not_installed".into()),
+            SetupState::Installing => return Some("installing".into()),
+            SetupState::Unavailable | SetupState::Unknown => return Some("unavailable".into()),
+            SetupState::Ready => {}
+        }
+    }
+    let Some(adapter) = cap.adapter.as_ref() else {
+        return Some("unavailable".into());
+    };
+    if adapter.session_auth_required == Some(true) {
+        return Some("signin".into());
+    }
+    match adapter.status {
+        AdapterStatus::AdapterMissing => return Some("not_installed".into()),
+        AdapterStatus::InitializeFailed => return Some("initialize_failed".into()),
+        AdapterStatus::Ready => {}
+    }
+    if adapter.session.is_none() {
+        return Some(if adapter.session_error.is_some() {
+            "session_probe".into()
+        } else {
+            "unavailable".into()
+        });
+    }
+    None
+}
+
+fn parse_transport(raw_link: Option<&str>) -> Option<String> {
+    let raw = raw_link?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    val.get("via")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_confinement(raw_host: Option<&str>) -> Option<steve_node_api::ConfinementStatus> {
+    let raw = raw_host?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let host: steve_node_api::HostInfo = serde_json::from_str(raw).ok()?;
+    host.confinement
+}
+
+fn classify_offline_reason(
+    state: &str,
+    failure: Option<&str>,
+    last_seen: Option<i64>,
+) -> steve_types::devices::NodeOfflineReason {
+    use steve_types::devices::NodeOfflineReason::*;
+    match (state, failure, last_seen) {
+        ("pending", _, _) => AwaitingConfirmation,
+        ("revoked", _, _) => Revoked,
+        (_, Some(why), _) if why.starts_with("incompatible:") => ProtocolMismatch,
+        (_, Some(_), _) => HandshakeFailed,
+        (_, None, None) => NeverConnected,
+        _ => Unreachable,
+    }
+}
+
+struct RemoteFacts {
+    online: bool,
+    paused: bool,
+    upgrade_only: bool,
+    offline_reason: Option<steve_types::devices::NodeOfflineReason>,
+    transport: Option<String>,
+    rtt_ms: Option<i64>,
+    exec_allowed: Option<bool>,
+    confinement: Option<steve_node_api::ConfinementStatus>,
+    harnesses: Vec<NodeHarnessInfo>,
+    unavailable_harnesses: Vec<NodeUnavailableHarnessInfo>,
+    capacity: Option<NodeCapacityInfo>,
+}
+
+fn extract_node_harnesses(
+    raw_caps: &[HarnessCapability],
+) -> (Vec<NodeHarnessInfo>, Vec<NodeUnavailableHarnessInfo>) {
+    let mut ready = Vec::new();
+    let mut unavailable = Vec::new();
+    for cap in raw_caps {
+        if let Some(info) = ready_harness_info(cap) {
+            ready.push(info);
+        } else if let Some(reason) = unavailable_harness_reason(cap) {
+            unavailable.push(NodeUnavailableHarnessInfo {
+                name: cap.name.clone(),
+                reason,
+            });
+        }
+    }
+    ready.sort_by(|a, b| a.name.cmp(&b.name));
+    unavailable.sort_by(|a, b| a.name.cmp(&b.name));
+    (ready, unavailable)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_remote_node_facts(
+    id: &str,
+    state: &str,
+    host: Option<&str>,
+    link: Option<&str>,
+    last_seen: Option<i64>,
+    fleet: Option<&crate::nodes::NodeFleet>,
+    raw_rtt_ms: Option<i64>,
+    harnesses_svc: Option<&crate::harnesses::HubHarnesses>,
+) -> RemoteFacts {
+    let paused = state == "paused";
+    let (online, upgrade_only, generation, cached_caps, link_failure) =
+        match (fleet, NodeId::new(id.to_owned()).ok()) {
+            (Some(fleet), Some(nid)) => {
+                let remote = fleet.remote(&nid);
+                let upgrade = remote.is_upgrade();
+                let link_gen = (!upgrade).then(|| remote.ready_generation()).flatten();
+                let cached = remote.cached_capabilities();
+                let online = link_gen.is_some();
+                let fail = fleet.link_snapshot(id).link_failure.map(|f| f.reason);
+                (online, upgrade, link_gen, cached, fail)
+            }
+            _ => (false, false, None, None, None),
+        };
+    let rtt_ms = raw_rtt_ms.filter(|_| online);
+    let transport = parse_transport(link);
+    let offline_reason = (!online && !upgrade_only)
+        .then(|| classify_offline_reason(state, link_failure.as_deref(), last_seen));
+    let (harnesses, unavailable_harnesses) = if online {
+        let raw_caps = harnesses_svc
+            .and_then(|h| h.node_report(id, generation))
+            .or_else(|| cached_caps.as_ref().map(|c| c.harnesses.clone()))
+            .unwrap_or_default();
+        extract_node_harnesses(&raw_caps)
+    } else {
+        (vec![], vec![])
+    };
+    let (exec_allowed, capacity) = if online {
+        let exec_allowed = cached_caps.as_ref().map(|c| c.capacity.execs > 0);
+        let capacity = cached_caps.map(|c| NodeCapacityInfo {
+            sessions: c.capacity.sessions,
+            jobs: c.capacity.jobs,
+            execs: c.capacity.execs,
+        });
+        (exec_allowed, capacity)
+    } else {
+        (None, None)
+    };
+    let confinement = parse_confinement(host);
+    RemoteFacts {
+        online,
+        paused,
+        upgrade_only,
+        offline_reason,
+        transport,
+        rtt_ms,
+        exec_allowed,
+        confinement,
+        harnesses,
+        unavailable_harnesses,
+        capacity,
+    }
+}
+
+/// Snapshot non-local remote Nodes visible in `ws` over the Node channel.
+pub(crate) fn inspect_remote_nodes(
+    store: &Store,
+    fleet: Option<&crate::nodes::NodeFleet>,
+    harnesses: Option<&crate::harnesses::HubHarnesses>,
+    ws: &str,
+) -> steve_store::Result<Vec<steve_core::runtime::RemoteNodeSnapshot>> {
+    let entries =
+        store.read(|r| steve_store::node_directory::workspace_nodes_for_inspection(r, ws))?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| {
+            let facts = inspect_remote_node_facts(
+                &entry.id,
+                &entry.state,
+                entry.host.as_deref(),
+                entry.link.as_deref(),
+                entry.last_seen,
+                fleet,
+                None,
+                harnesses,
+            );
+            steve_core::runtime::RemoteNodeSnapshot {
+                id: entry.id,
+                name: entry.name,
+                online: facts.online,
+                paused: facts.paused,
+                upgrade_only: facts.upgrade_only,
+                offline_reason: facts.offline_reason,
+                transport: facts.transport,
+                rtt_ms: facts.rtt_ms,
+                exec_allowed: facts.exec_allowed,
+                confinement: facts.confinement,
+                ready_harnesses: facts.harnesses.into_iter().map(|h| h.name).collect(),
+                unavailable_harnesses: facts
+                    .unavailable_harnesses
+                    .into_iter()
+                    .map(|u| format!("{} ({})", u.name, u.reason))
+                    .collect(),
+            }
+        })
+        .collect())
+}
+
 /// `steve_nodes_list`: strongly-typed workspace-visible Node facts for Steve's dispatch judgment.
 pub fn nodes_list(
     store: &Store,
     facts: Option<&DispatchFacts>,
     ws: &str,
 ) -> Result<NodesListResponse, String> {
-    let (visible, tags_by_node, projects_by_node) = store
+    struct VisibleNodeEntry {
+        id: String,
+        name: String,
+        local: bool,
+        state: String,
+        host: Option<String>,
+        link: Option<String>,
+        last_seen: Option<i64>,
+    }
+
+    let (visible, tags_by_node, projects_by_node, project_remotes) = store
         .read(|r| {
             let local_name =
                 steve_store::node_directory::name(r, "local")?.unwrap_or_else(|| "Hub".to_string());
-            let mut list = vec![("local".to_string(), local_name)];
-            for n in steve_store::node_directory::workspace_candidates(r, ws)? {
-                list.push((n.id, n.name));
+            let local_host = steve_store::node_directory::host(r, "local")?;
+            let mut list = vec![VisibleNodeEntry {
+                id: "local".to_string(),
+                name: local_name,
+                local: true,
+                state: "active".to_string(),
+                host: local_host,
+                link: None,
+                last_seen: None,
+            }];
+            for n in steve_store::node_directory::workspace_nodes_for_inspection(r, ws)? {
+                list.push(VisibleNodeEntry {
+                    id: n.id,
+                    name: n.name,
+                    local: false,
+                    state: n.state,
+                    host: n.host,
+                    link: n.link,
+                    last_seen: n.last_seen,
+                });
             }
             let tags = steve_store::nodes::all_tags(r)?;
-            let raw_projects = steve_store::projects::active_projects_by_node(r, ws)?;
-            let mut projects = std::collections::BTreeMap::new();
-            for (node_id, items) in raw_projects {
-                let mut eligible = Vec::new();
-                for (pid, pname) in items {
-                    if crate::wire::bot_dispatch::can_execute_project_binding(
-                        r, ws, &pid, false, ws, &node_id,
-                    )? {
-                        eligible.push((pid, pname));
+            let projects = steve_store::projects::active_projects_by_node(r, ws)?;
+            let mut project_remotes = std::collections::HashMap::new();
+            for items in projects.values() {
+                for (pid, _) in items {
+                    if !project_remotes.contains_key(pid) {
+                        let remote_url =
+                            steve_store::projects::project(r, ws, pid)?.and_then(|p| p.remote_url);
+                        project_remotes.insert(pid.clone(), remote_url);
                     }
                 }
-                if !eligible.is_empty() {
-                    projects.insert(node_id, eligible);
-                }
             }
-            Ok::<_, steve_store::StoreError>((list, tags, projects))
+            Ok::<_, steve_store::StoreError>((list, tags, projects, project_remotes))
         })
         .map_err(|e| e.to_string())?;
     let since = crate::nodes::now() - NODE_VITALS_MAX_AGE_MS;
     let nodes = visible
         .into_iter()
-        .map(|(id, name)| {
-            let (online, generation, cached_caps) = match facts {
-                Some(f) if id == "local" => {
-                    let ln = f.local_node.as_ref().filter(|n| !n.is_upgrade_only());
-                    let cached = ln.and_then(|n| n.cached_capabilities());
-                    match (ln, &f.nodes) {
-                        (None, _) => (false, None, None),
-                        (Some(_), Some(svc)) => {
-                            let link_gen = NodeId::new("local")
-                                .ok()
-                                .and_then(|nid| svc.fleet.remote(&nid).ready_generation());
-                            if let Some(g) = link_gen {
-                                (true, Some(g), cached)
-                            } else if f.harnesses.node_report("local", None).is_some() {
-                                (true, None, cached)
-                            } else {
-                                (false, None, cached)
-                            }
-                        }
-                        (Some(_), None) => (true, None, cached),
-                    }
-                }
-                Some(f) => match (&f.nodes, NodeId::new(id.clone()).ok()) {
-                    (Some(svc), Some(nid)) => {
-                        let remote = svc.fleet.remote(&nid);
-                        let link_gen = (!remote.is_upgrade())
-                            .then(|| remote.ready_generation())
-                            .flatten();
-                        let cached = remote.cached_capabilities();
-                        (link_gen.is_some(), link_gen, cached)
-                    }
-                    _ => (false, None, None),
-                },
-                None => (false, None, None),
-            };
-            let harnesses = if online {
-                let raw_caps = facts
-                    .and_then(|f| f.harnesses.node_report(&id, generation))
-                    .or_else(|| cached_caps.as_ref().map(|c| c.harnesses.clone()))
-                    .unwrap_or_default();
-                let mut list: Vec<NodeHarnessInfo> =
-                    raw_caps.iter().filter_map(ready_harness_info).collect();
-                list.sort_by(|a, b| a.name.cmp(&b.name));
-                list
-            } else {
-                vec![]
-            };
+        .map(|entry| {
+            let id = entry.id;
+            let name = entry.name;
             let vitals = crate::metrics::latest_node(&id, since);
             let (load, disk) = match vitals {
                 Some(v) => (
@@ -603,32 +881,154 @@ pub fn nodes_list(
                     vec![],
                 ),
             };
-            let capacity = if online {
-                cached_caps.map(|c| NodeCapacityInfo {
-                    sessions: c.capacity.sessions,
-                    jobs: c.capacity.jobs,
-                    execs: c.capacity.execs,
+            let (remote, cached_caps) = if entry.local {
+                let (online, upgrade_only, generation, cached_caps, rtt_ms, link_failure) =
+                    match facts {
+                        Some(f) => {
+                            let ln = f.local_node.as_ref();
+                            let upgrade = ln.is_some_and(|n| n.is_upgrade_only());
+                            let cached = ln.and_then(|n| n.cached_capabilities());
+                            match (ln, &f.nodes) {
+                                (None, _) => (false, false, None, None, None, None),
+                                (Some(_), Some(svc)) => {
+                                    let link_gen = NodeId::new("local")
+                                        .ok()
+                                        .and_then(|nid| svc.fleet.remote(&nid).ready_generation());
+                                    let online = !upgrade
+                                        && (link_gen.is_some()
+                                            || f.harnesses.node_report("local", None).is_some());
+                                    let rtt =
+                                        svc.registry.rtt("local").filter(|_| online).map(|r| r.0);
+                                    let fail = svc
+                                        .fleet
+                                        .link_snapshot("local")
+                                        .link_failure
+                                        .map(|f| f.reason);
+                                    (online, upgrade, link_gen, cached, rtt, fail)
+                                }
+                                (Some(_), None) => (!upgrade, upgrade, None, cached, None, None),
+                            }
+                        }
+                        None => (false, false, None, None, None, None),
+                    };
+                let (harnesses, unavailable_harnesses) = if online {
+                    let raw_caps = facts
+                        .and_then(|f| f.harnesses.node_report(&id, generation))
+                        .or_else(|| cached_caps.as_ref().map(|c| c.harnesses.clone()))
+                        .unwrap_or_default();
+                    extract_node_harnesses(&raw_caps)
+                } else {
+                    (vec![], vec![])
+                };
+                let (exec_allowed, capacity) = if online {
+                    let exec_allowed = cached_caps.as_ref().map(|c| c.capacity.execs > 0);
+                    let capacity = cached_caps.as_ref().map(|c| NodeCapacityInfo {
+                        sessions: c.capacity.sessions,
+                        jobs: c.capacity.jobs,
+                        execs: c.capacity.execs,
+                    });
+                    (exec_allowed, capacity)
+                } else {
+                    (None, None)
+                };
+                let remote = RemoteFacts {
+                    online,
+                    paused: false,
+                    upgrade_only,
+                    offline_reason: (!online && !upgrade_only).then(|| {
+                        classify_offline_reason(
+                            &entry.state,
+                            link_failure.as_deref(),
+                            entry.last_seen,
+                        )
+                    }),
+                    transport: Some("local".to_string()),
+                    rtt_ms,
+                    exec_allowed,
+                    confinement: parse_confinement(entry.host.as_deref()),
+                    harnesses,
+                    unavailable_harnesses,
+                    capacity,
+                };
+                (remote, cached_caps)
+            } else {
+                let fleet = facts.and_then(|f| f.nodes.as_ref().map(|svc| svc.fleet.as_ref()));
+                let cached_caps = match (fleet, NodeId::new(id.clone()).ok()) {
+                    (Some(fleet), Some(nid)) => fleet.remote(&nid).cached_capabilities(),
+                    _ => None,
+                };
+                let rtt = facts
+                    .and_then(|f| f.nodes.as_ref())
+                    .and_then(|svc| svc.registry.rtt(&id).map(|r| r.0));
+                let harnesses_svc = facts.map(|f| f.harnesses.as_ref());
+                let remote = inspect_remote_node_facts(
+                    &id,
+                    &entry.state,
+                    entry.host.as_deref(),
+                    entry.link.as_deref(),
+                    entry.last_seen,
+                    fleet,
+                    rtt,
+                    harnesses_svc,
+                );
+                (remote, cached_caps)
+            };
+            let bound_projects = projects_by_node
+                .get(&id)
+                .map(|items| {
+                    let check_caps = facts.is_some();
+                    store
+                        .read::<_, steve_store::StoreError>(|r| {
+                            let mut out = Vec::with_capacity(items.len());
+                            for (pid, pname) in items {
+                                let remote_url =
+                                    project_remotes.get(pid).and_then(|u| u.as_deref());
+                                if crate::wire::bot_dispatch::can_execute_project_binding(
+                                    r,
+                                    ws,
+                                    pid,
+                                    false,
+                                    ws,
+                                    remote_url,
+                                    &id,
+                                    cached_caps.as_ref(),
+                                    check_caps,
+                                )? {
+                                    out.push(NamedRef {
+                                        id: pid.clone(),
+                                        name: pname.clone(),
+                                    });
+                                }
+                            }
+                            Ok(out)
+                        })
+                        .unwrap_or_default()
                 })
+                .unwrap_or_default();
+            let link_mode = if remote.upgrade_only {
+                Some(steve_types::devices::NodeLinkMode::UpgradeOnly)
+            } else if remote.online {
+                Some(steve_types::devices::NodeLinkMode::Normal)
             } else {
                 None
             };
             NodeInfo {
                 tags: tags_by_node.get(&id).cloned().unwrap_or_default(),
-                bound_projects: projects_by_node
-                    .get(&id)
-                    .into_iter()
-                    .flatten()
-                    .map(|(pid, pname)| NamedRef {
-                        id: pid.clone(),
-                        name: pname.clone(),
-                    })
-                    .collect(),
+                bound_projects,
                 id,
                 name,
-                online,
-                harnesses,
+                online: remote.online,
+                paused: remote.paused,
+                link_mode,
+                transport: remote.transport,
+                rtt_ms: remote.rtt_ms,
+                offline_reason: remote.offline_reason,
+                exec_allowed: remote.exec_allowed,
+                confinement: remote.confinement,
+                harnesses: remote.harnesses,
+                unavailable_harnesses: remote.unavailable_harnesses,
                 load,
-                capacity,
+                capacity: remote.capacity,
                 disk,
             }
         })
@@ -648,7 +1048,7 @@ pub async fn dispatch_call(
     let ws = ws.to_owned();
     match name {
         BOTS_LIST => tokio::task::spawn_blocking(move || {
-            let resp = bots_list(&store, &ws)?;
+            let resp = bots_list(&store, &ws, None)?;
             serde_json::to_string(&resp).map_err(|e| e.to_string())
         })
         .await
@@ -663,23 +1063,26 @@ pub async fn dispatch_call(
     }
 }
 
-/// Only the owner reads the answer to message `origin`: Steve's own conversation, or a chat the channel
-/// marked `owner_only` that still is one now (its members are read again, not taken from the mark).
-fn own_reader(store: &Store, origin: &str) -> Result<bool, String> {
+const AUDIT_PERSIST_ERR: &str =
+    "Disclosure audit recording failed; refusing to return unaudited tool output.";
+
+/// Only the owner reads the answer to message `origin`: returns `(origin_marked_owner_only, live_owner_only)`.
+fn live_own_reader_state(store: &Store, origin: &str) -> Result<(bool, bool), String> {
     let Some(m) = store.messages().get(origin).map_err(|e| e.to_string())? else {
-        return Ok(false);
+        return Ok((true, false));
     };
     if m.space == steve_core::thread::MAIN {
-        return Ok(true);
+        return Ok((true, true));
     }
     let Some(space_id) = m.space.strip_prefix("chan:") else {
-        return Ok(false);
+        return Ok((false, false));
     };
-    if m.meta["chan"]["owner_only"] != json!(true) {
-        return Ok(false);
+    let marked_owner_only = m.meta["chan"]["owner_only"] == json!(true);
+    if !marked_owner_only {
+        return Ok((false, false));
     }
     let conn = m.meta["chan"]["connection"].as_str().unwrap_or_default();
-    store
+    let live_own = store
         .read(|r| -> steve_channels::ChannelResult<bool> {
             match steve_store::channel_spaces::rows::get_in_workspace(r, &m.workspace_id, space_id)?
             {
@@ -693,7 +1096,42 @@ fn own_reader(store: &Store, origin: &str) -> Result<bool, String> {
                 None => Ok(false),
             }
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok((marked_owner_only, live_own))
+}
+
+/// Only the owner reads the answer to message `origin`: Steve's own conversation, or a chat the channel
+/// marked `owner_only` that still is one now (its members are read again, not taken from the mark).
+pub(super) fn own_reader(store: &Store, origin: &str) -> Result<bool, String> {
+    live_own_reader_state(store, origin).map(|(_, live)| live)
+}
+
+fn goal_tick_actor(run: &ThreadTask) -> Result<&str, String> {
+    run.user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| REFUSED.to_string())
+}
+
+fn live_own_reader_state_for_run(store: &Store, run: &ThreadTask) -> Result<(bool, bool), String> {
+    if run.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+        if run.space != steve_core::thread::MAIN {
+            return Ok((true, false));
+        }
+        let Ok(actor) = goal_tick_actor(run) else {
+            return Ok((true, false));
+        };
+        let is_owner = store
+            .read(|r| steve_store::approval::owner(r, &run.workspace_id, actor))
+            .map_err(|e| e.to_string())?;
+        return Ok((true, is_owner));
+    }
+    live_own_reader_state(store, &run.origin_message_id)
+}
+
+fn own_reader_for_run(store: &Store, run: &ThreadTask) -> Result<bool, String> {
+    live_own_reader_state_for_run(store, run).map(|(_, live)| live)
 }
 
 /// `steve_item_read`: one item of this workspace (in a conversation scope: one of its own items, title,
@@ -781,9 +1219,12 @@ fn rpc(id: &Value, result: Value) -> Response {
         .into_response()
 }
 
-fn text_result(id: &Value, out: Result<String, String>) -> Response {
+fn text_result(id: &Value, tool: &str, out: Result<String, String>) -> Response {
     match out {
-        Ok(t) => rpc(id, json!({"content": [{"type": "text", "text": t}]})),
+        Ok(t) => rpc(
+            id,
+            json!({"content": [{"type": "text", "text": super::tool_service::bound_result(tool, t)}]}),
+        ),
         Err(t) => rpc(
             id,
             json!({"content": [{"type": "text", "text": t}], "isError": true}),
@@ -791,17 +1232,275 @@ fn text_result(id: &Value, out: Result<String, String>) -> Response {
     }
 }
 
-/// The same read-only allowlist for HTTP MCP and authenticated Node research jobs.
-/// Callers establish the live run identity; audience checks are repeated inside every tool.
-pub async fn call(
+enum CallOutcomeKind {
+    Ok,
+    Refused,
+    Error,
+}
+
+impl CallOutcomeKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Refused => "refused",
+            Self::Error => "error",
+        }
+    }
+}
+
+struct CallAuditMeta {
+    tool: String,
+    metric_tool: String,
+    source: &'static str,
+    via_registry: bool,
+    records_knowledge: bool,
+    refused: bool,
+}
+
+fn known_metric_tool(name: &str) -> &'static str {
+    match name {
+        super::diagnostics::TOOL => super::diagnostics::TOOL,
+        steve_knowledge::tools::SEARCH => steve_knowledge::tools::SEARCH,
+        steve_knowledge::tools::READ => steve_knowledge::tools::READ,
+        ITEMS_SEARCH => ITEMS_SEARCH,
+        ITEM_READ => ITEM_READ,
+        SESSIONS_LIST => SESSIONS_LIST,
+        BOTS_LIST => BOTS_LIST,
+        NODES_LIST => NODES_LIST,
+        TOOLS_SEARCH => TOOLS_SEARCH,
+        TOOLS_CALL => TOOLS_CALL,
+        IM_READ => IM_READ,
+        steve_channels::im_conv_mcp::HISTORY => steve_channels::im_conv_mcp::HISTORY,
+        steve_channels::im_conv_mcp::THREAD => steve_channels::im_conv_mcp::THREAD,
+        steve_channels::im_conv_mcp::MEDIA => steve_channels::im_conv_mcp::MEDIA,
+        steve_calendar::tools::AGENDA => steve_calendar::tools::AGENDA,
+        steve_calendar::tools::SEARCH => steve_calendar::tools::SEARCH,
+        steve_calendar::tools::GET => steve_calendar::tools::GET,
+        steve_calendar::tools::FIND_TIME => steve_calendar::tools::FIND_TIME,
+        steve_digest::todo_tools::LIST => steve_digest::todo_tools::LIST,
+        steve_digest::todo_tools::ADD => steve_digest::todo_tools::ADD,
+        steve_digest::todo_tools::UPDATE => steve_digest::todo_tools::UPDATE,
+        steve_digest::todo_tools::COMPLETE => steve_digest::todo_tools::COMPLETE,
+        super::outside_mcp::ITEM_CREATE => super::outside_mcp::ITEM_CREATE,
+        n if super::onboard_mcp::is(n) => "steve_onboard",
+        super::node_ops_mcp::NODE_READ => super::node_ops_mcp::NODE_READ,
+        super::node_ops_mcp::NODE_EXEC => super::node_ops_mcp::NODE_EXEC,
+        super::node_ops_mcp::NODE_HARNESS_MAINTAIN => super::node_ops_mcp::NODE_HARNESS_MAINTAIN,
+        super::node_ops_mcp::NODE_MAINTENANCE_LOG => super::node_ops_mcp::NODE_MAINTENANCE_LOG,
+        _ => "unknown",
+    }
+}
+
+fn refused_source_of(name: &str) -> &'static str {
+    if steve_calendar::tools::handles(name) {
+        "calendar"
+    } else if matches!(name, TOOLS_SEARCH | TOOLS_CALL | IM_READ) {
+        "registry"
+    } else {
+        "other"
+    }
+}
+
+pub(super) fn build_tool_knowledge(
+    scope: &steve_channels::conversations::CommandToolScope,
+    tool: &str,
+    source: &str,
+    text: &str,
+) -> steve_channels::conversations::NewToolKnowledge {
+    if steve_channels::im_conv_mcp::handles(tool) {
+        steve_channels::conversations::NewToolKnowledge {
+            tool: tool.to_string(),
+            source: "im_conv".into(),
+            source_label: format!("本会话工具 {tool}"),
+            level: scope.space_disclosure,
+            visibility: steve_store::base::Visibility::Space(scope.space_id.clone()),
+            text: text.to_string(),
+        }
+    } else {
+        let source_label = if steve_calendar::tools::handles(tool) {
+            format!("日程工具 {tool}")
+        } else if source == "connector" {
+            format!("连接器工具 {tool}")
+        } else if tool == IM_READ {
+            "跨会话工具 steve_im_read".to_string()
+        } else if matches!(
+            tool,
+            steve_knowledge::tools::SEARCH | steve_knowledge::tools::READ
+        ) {
+            format!("知识检索 {tool}")
+        } else {
+            format!("工具 {tool}")
+        };
+        steve_channels::conversations::NewToolKnowledge {
+            tool: tool.to_string(),
+            source: source.to_string(),
+            source_label,
+            level: steve_store::base::Level::Reasoning,
+            visibility: steve_store::base::Visibility::Private,
+            text: text.to_string(),
+        }
+    }
+}
+
+async fn record_command_audit(
     x: &Extra,
     run: &ThreadTask,
+    scope: &steve_channels::conversations::CommandToolScope,
+    meta: CallAuditMeta,
+    res: &Result<String, String>,
+    ms: i64,
+) -> Result<(), String> {
+    record_command_audit_with_channels(x.tools.channels.clone(), run, scope, meta, res, ms).await
+}
+
+async fn record_command_audit_with_channels(
+    ch: steve_channels::Channels,
+    run: &ThreadTask,
+    scope: &steve_channels::conversations::CommandToolScope,
+    meta: CallAuditMeta,
+    res: &Result<String, String>,
+    ms: i64,
+) -> Result<(), String> {
+    metrics::counter!(
+        "steve_channel_command_tool_calls_total",
+        "tool" => meta.metric_tool,
+        "boundary" => scope.boundary.code(),
+    )
+    .increment(1);
+    let outcome = match res {
+        Ok(_) => CallOutcomeKind::Ok,
+        Err(_) if meta.refused => CallOutcomeKind::Refused,
+        Err(_) => CallOutcomeKind::Error,
+    };
+    let knowledge = res
+        .as_ref()
+        .ok()
+        .filter(|_| meta.records_knowledge)
+        .map(|text| build_tool_knowledge(scope, &meta.tool, meta.source, text));
+    let requires_private_audit = knowledge.as_ref().is_some_and(|k| {
+        !matches!(k.visibility, steve_store::base::Visibility::Space(_))
+            && !k.text.trim().is_empty()
+    });
+    let ws = run.workspace_id.clone();
+    let origin = run.origin_message_id.clone();
+    let run_id = run.id.clone();
+    let audit = steve_channels::conversations::CommandToolAudit {
+        tool: meta.tool,
+        source: meta.source.to_string(),
+        boundary: scope.boundary.code().to_string(),
+        outcome: outcome.as_str().to_string(),
+        ms: ms.max(0),
+        via_registry: meta.via_registry,
+    };
+    match tokio::task::spawn_blocking(move || {
+        ch.record_command_tool_use(&ws, &origin, &run_id, audit, knowledge)
+    })
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            tracing::warn!(
+                boundary = scope.boundary.code(),
+                "command tool audit record failed: {e}"
+            );
+            if requires_private_audit {
+                Err(AUDIT_PERSIST_ERR.into())
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                boundary = scope.boundary.code(),
+                "command tool audit join failed: {e}"
+            );
+            if requires_private_audit {
+                Err(AUDIT_PERSIST_ERR.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Runs one directly-listed research built-in tool for `run`, enforcing audience gates.
+pub(super) async fn call_builtin_direct(
+    x: &Extra,
+    run: &ThreadTask,
+    cmd_scope: &steve_channels::conversations::CommandToolScope,
+    name: &str,
+    args: &Value,
+    owner: &str,
+) -> Result<String, String> {
+    if name == IM_READ {
+        let cx = steve_modules::contacts::mcp::McpCx {
+            ws: cmd_scope.ws.clone(),
+            user: cmd_scope.user_id.clone(),
+            bot_id: "steve".into(),
+            item_id: None,
+            session_id: None,
+            ..Default::default()
+        };
+        return steve_channels::im_mcp::call(&x.tools.channels, &cx, name, args).await;
+    }
+    Box::pin(call_builtin_without_command_scope(
+        x,
+        run,
+        Some(cmd_scope),
+        name,
+        args,
+        owner,
+    ))
+    .await
+}
+
+async fn call_builtin_without_command_scope(
+    x: &Extra,
+    run: &ThreadTask,
+    cmd_scope: Option<&steve_channels::conversations::CommandToolScope>,
     name: &str,
     args: &Value,
     owner: &str,
 ) -> Result<String, String> {
     let ws = run.workspace_id.clone();
+    if run.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+        if run.space != steve_core::thread::MAIN {
+            return Err(REFUSED.into());
+        }
+        let user = goal_tick_actor(run)?.to_owned();
+        let store = x.store.clone();
+        let ws_check = ws.clone();
+        let user_check = user.clone();
+        let is_member = tokio::task::spawn_blocking(move || {
+            store.read(|r| {
+                Ok::<_, steve_store::StoreError>(
+                    r.members().role(&ws_check, &user_check)?.is_some(),
+                )
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if !is_member {
+            return Err(REFUSED.into());
+        }
+        if steve_digest::todo_tools::handles(name) {
+            let cx = steve_modules::contacts::mcp::McpCx {
+                ws,
+                user,
+                bot_id: "steve".into(),
+                item_id: None,
+                session_id: None,
+                turn_cause: steve_types::TurnCause::GoalTick,
+            };
+            return steve_digest::todo_tools::call(&x.modules, &cx, name, args).await;
+        }
+        if name == super::outside_mcp::ITEM_CREATE {
+            return super::outside_mcp::create_item_for(x, &ws, &user, "goal_tick", args).await;
+        }
+    }
     match name {
+        n if super::node_ops_mcp::is(n) => super::node_ops_mcp::call(x, run, n, args).await,
         n if super::onboard_mcp::is(n) => super::onboard_mcp::call(x, run, n, args, owner).await,
         super::diagnostics::TOOL => {
             let (store, core, run, args) = (
@@ -817,12 +1516,17 @@ pub async fn call(
             .map_err(|_| "Diagnostic query unavailable.".to_string())?
         }
         steve_knowledge::tools::SEARCH | steve_knowledge::tools::READ => {
-            // A user's view only when only the owner reads the answer.
-            let (store, origin) = (x.store.clone(), run.origin_message_id.clone());
-            let own = tokio::task::spawn_blocking(move || own_reader(&store, &origin))
+            let (store, run_copy) = (x.store.clone(), run.clone());
+            let own = tokio::task::spawn_blocking(move || own_reader_for_run(&store, &run_copy))
                 .await
                 .map_err(|e| e.to_string())??;
-            let user = if own {
+            let user = if run.turn_cause == steve_types::TurnCause::GoalTick.as_str() {
+                if own {
+                    goal_tick_actor(run)?.to_owned()
+                } else {
+                    String::new()
+                }
+            } else if own || cmd_scope.is_some_and(|s| s.owner_only) {
                 run.user_id.clone().unwrap_or_else(|| owner.into())
             } else {
                 String::new()
@@ -833,6 +1537,7 @@ pub async fn call(
                 bot_id: "steve".into(),
                 item_id: None,
                 session_id: None,
+                ..Default::default()
             };
             steve_knowledge::tools::call(&x.modules, &x.kb, &cx, name, args).await
         }
@@ -841,9 +1546,9 @@ pub async fn call(
                 x.store.clone(),
                 args["query"].as_str().unwrap_or("").to_string(),
             );
-            let origin = run.origin_message_id.clone();
+            let run_copy = run.clone();
             tokio::task::spawn_blocking(move || {
-                items_search(&store, &ws, &ItemScope::of(&store, &origin)?, &q)
+                items_search(&store, &ws, &ItemScope::of_run(&store, &run_copy)?, &q)
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
@@ -853,22 +1558,18 @@ pub async fn call(
                 x.store.clone(),
                 args["id"].as_str().unwrap_or("").to_string(),
             );
-            let origin = run.origin_message_id.clone();
+            let run_copy = run.clone();
             tokio::task::spawn_blocking(move || {
-                item_read(&store, &ws, &ItemScope::of(&store, &origin)?, &i)
+                item_read(&store, &ws, &ItemScope::of_run(&store, &run_copy)?, &i)
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
         }
-        n if steve_channels::im_conv_mcp::handles(n) => {
-            im_conv(x, run, n, args).await.map(|a| a.text_only())
-        }
         SESSIONS_LIST => {
             let (store, all) = (x.store.clone(), args["all"].as_bool().unwrap_or(false));
-            let origin = run.origin_message_id.clone();
+            let run_copy = run.clone();
             tokio::task::spawn_blocking(move || {
-                // your agents' sessions are yours: not for a run answering someone else
-                if !own_reader(&store, &origin)? {
+                if !own_reader_for_run(&store, &run_copy)? {
                     return Err(REFUSED.to_string());
                 }
                 sessions_list(&store, &ws, all)
@@ -878,12 +1579,27 @@ pub async fn call(
         }
         BOTS_LIST => {
             let store = x.store.clone();
-            let origin = run.origin_message_id.clone();
+            let run_copy = run.clone();
             tokio::task::spawn_blocking(move || {
-                if !own_reader(&store, &origin)? {
+                if !own_reader_for_run(&store, &run_copy)? {
                     return Err(REFUSED.to_string());
                 }
-                let resp = bots_list(&store, &ws)?;
+                let joinable_owner = match run_copy.user_id.as_deref() {
+                    Some(uid) => store
+                        .read(|r| {
+                            Ok::<_, steve_store::StoreError>(
+                                steve_store::Members::new(r)
+                                    .is_owner(&ws, uid)?
+                                    .then(|| uid.to_owned()),
+                            )
+                        })
+                        .map_err(|e| e.to_string())?,
+                    None if store.users().count().map_err(|e| e.to_string())? <= 1 => store
+                        .read(|r| steve_store::Members::new(r).owner(&ws))
+                        .map_err(|e| e.to_string())?,
+                    None => None,
+                };
+                let resp = bots_list(&store, &ws, joinable_owner.as_deref())?;
                 serde_json::to_string(&resp).map_err(|e| e.to_string())
             })
             .await
@@ -892,9 +1608,9 @@ pub async fn call(
         NODES_LIST => {
             let store = x.store.clone();
             let facts = x.dispatch_facts.clone();
-            let origin = run.origin_message_id.clone();
+            let run_copy = run.clone();
             tokio::task::spawn_blocking(move || {
-                if !own_reader(&store, &origin)? {
+                if !own_reader_for_run(&store, &run_copy)? {
                     return Err(REFUSED.to_string());
                 }
                 let resp = nodes_list(&store, facts.as_ref(), &ws)?;
@@ -905,6 +1621,516 @@ pub async fn call(
         }
         _ => Err(REFUSED.into()),
     }
+}
+
+fn record_registry_metric(tier: &'static str, source: &'static str, outcome: &'static str) {
+    metrics::counter!(
+        "steve_research_registry_calls_total",
+        "tier" => tier,
+        "source" => source,
+        "outcome" => outcome,
+    )
+    .increment(1);
+}
+
+fn registry_error(
+    tool: impl Into<String>,
+    metric_tool: impl Into<String>,
+    source: &'static str,
+    via_registry: bool,
+    outcome: &'static str,
+    err: String,
+) -> (CallAuditMeta, Result<String, String>) {
+    record_registry_metric("full_read_only", source, outcome);
+    (
+        CallAuditMeta {
+            tool: tool.into(),
+            metric_tool: metric_tool.into(),
+            source,
+            via_registry,
+            records_knowledge: false,
+            refused: outcome == "refused",
+        },
+        Err(err),
+    )
+}
+
+async fn call_calendar(
+    x: &Extra,
+    run: &ThreadTask,
+    name: &str,
+    args: &Value,
+) -> (CallAuditMeta, Result<String, String>) {
+    let Some(grant) = calendar_grant(x, run).await else {
+        metrics::counter!(
+            "steve_research_calendar_calls_total",
+            "outcome" => "refused"
+        )
+        .increment(1);
+        return (
+            CallAuditMeta {
+                tool: name.to_string(),
+                metric_tool: known_metric_tool(name).to_string(),
+                source: "calendar",
+                via_registry: false,
+                records_knowledge: false,
+                refused: true,
+            },
+            Err(REFUSED.into()),
+        );
+    };
+    let cx = steve_modules::contacts::mcp::McpCx {
+        ws: run.workspace_id.clone(),
+        user: grant.user_id,
+        bot_id: "steve".into(),
+        item_id: None,
+        session_id: None,
+        ..Default::default()
+    };
+    let scope = steve_calendar::tools::CalendarReadScope {
+        allowed_connections: Some(grant.allowed_connections),
+        allow_other_people: false,
+    };
+    let r = steve_calendar::tools::call_scoped(&x.tools.calendar, &cx, &scope, name, args).await;
+    let outcome = if r.is_ok() { "ok" } else { "error" };
+    metrics::counter!(
+        "steve_research_calendar_calls_total",
+        "outcome" => outcome
+    )
+    .increment(1);
+    (
+        CallAuditMeta {
+            tool: name.to_string(),
+            metric_tool: known_metric_tool(name).to_string(),
+            source: "calendar",
+            via_registry: false,
+            records_knowledge: true,
+            refused: false,
+        },
+        r,
+    )
+}
+
+async fn call_tools_search(
+    x: &Extra,
+    scope: &steve_channels::conversations::CommandToolScope,
+    args: &Value,
+) -> (CallAuditMeta, Result<String, String>) {
+    let schema = registry_search_tool_json()["inputSchema"].clone();
+    if let Err(issues) = super::tool_registry::validate(&schema, args) {
+        return registry_error(
+            TOOLS_SEARCH,
+            TOOLS_SEARCH,
+            "search",
+            false,
+            "error",
+            format!(
+                "MCP error -32602: Invalid arguments for tool {TOOLS_SEARCH}: {}. Its inputSchema: {schema}",
+                issues.join("; ")
+            ),
+        );
+    }
+    let q = super::tool_registry::Query::from_args(args);
+    if let Some(k) = q.kind.as_deref()
+        && k != "read"
+    {
+        return registry_error(
+            TOOLS_SEARCH,
+            TOOLS_SEARCH,
+            "search",
+            false,
+            "refused",
+            format!("{TOOLS_SEARCH}: only read tools are available in research mode."),
+        );
+    }
+    let reg = super::tool_service::research_registry(x, scope).await;
+    let (found, total) = super::tool_registry::search(&reg.entries, &[], &q);
+    let out = super::tool_registry::search_answer(&found, total, &reg.unreachable);
+    record_registry_metric("full_read_only", "search", "ok");
+    (
+        CallAuditMeta {
+            tool: TOOLS_SEARCH.into(),
+            metric_tool: TOOLS_SEARCH.into(),
+            source: "search",
+            via_registry: false,
+            records_knowledge: false,
+            refused: false,
+        },
+        Ok(out),
+    )
+}
+
+async fn call_tools_call(
+    x: &Extra,
+    run: &ThreadTask,
+    scope: &steve_channels::conversations::CommandToolScope,
+    args: &Value,
+    owner: &str,
+) -> (CallAuditMeta, Result<String, String>) {
+    let call_schema = registry_call_tool_json()["inputSchema"].clone();
+    if let Err(issues) = super::tool_registry::validate(&call_schema, args) {
+        return registry_error(
+            TOOLS_CALL,
+            TOOLS_CALL,
+            "registry",
+            true,
+            "error",
+            format!(
+                "MCP error -32602: Invalid arguments for tool {TOOLS_CALL}: {}. Its inputSchema: {call_schema}",
+                issues.join("; ")
+            ),
+        );
+    }
+    let inner = args["name"].as_str().unwrap_or_default().trim().to_string();
+    if inner.is_empty() {
+        return registry_error(
+            TOOLS_CALL,
+            TOOLS_CALL,
+            "registry",
+            true,
+            "error",
+            format!(
+                "{TOOLS_CALL} needs `name`: the read-only tool to run (find it with {TOOLS_SEARCH})."
+            ),
+        );
+    }
+    if inner == TOOLS_CALL || inner == TOOLS_SEARCH {
+        let msg = format!("Call {inner} directly, not through {TOOLS_CALL}.");
+        return registry_error(
+            inner.clone(),
+            known_metric_tool(&inner),
+            "registry",
+            true,
+            "refused",
+            msg,
+        );
+    }
+    if steve_calendar::tools::handles(&inner) {
+        let msg = if scope.has_cal_read {
+            format!("Call {inner} directly instead of through {TOOLS_CALL}.")
+        } else {
+            REFUSED.into()
+        };
+        return registry_error(
+            inner.clone(),
+            known_metric_tool(&inner),
+            "calendar",
+            true,
+            "refused",
+            msg,
+        );
+    }
+    if inner == super::diagnostics::TOOL || steve_channels::im_conv_mcp::handles(&inner) {
+        let msg = format!("Call {inner} directly instead of through {TOOLS_CALL}.");
+        return registry_error(
+            inner.clone(),
+            known_metric_tool(&inner),
+            "steve",
+            true,
+            "refused",
+            msg,
+        );
+    }
+    let inner_args = match &args["arguments"] {
+        Value::Null => json!({}),
+        v => v.clone(),
+    };
+    let reg = super::tool_service::research_registry(x, scope).await;
+    let Some(entry) = reg.get(&inner).cloned() else {
+        return registry_error(
+            "unknown",
+            "unknown",
+            "registry",
+            true,
+            "refused",
+            REFUSED.into(),
+        );
+    };
+    if !entry.read_only || entry.as_you {
+        return registry_error(
+            inner,
+            "unknown",
+            "registry",
+            true,
+            "refused",
+            REFUSED.into(),
+        );
+    }
+    let src = match entry.source {
+        super::tool_registry::Source::Connector { .. } => "connector",
+        super::tool_registry::Source::Steve => "steve",
+        _ => "registry",
+    };
+    let metric_tool = registry_metric_tool(&entry.source, &inner);
+    if let Err(issues) = super::tool_registry::validate(&entry.input_schema, &inner_args) {
+        return registry_error(
+            inner.clone(),
+            metric_tool,
+            src,
+            true,
+            "error",
+            format!(
+                "MCP error -32602: Invalid arguments for tool {inner}: {}. Its inputSchema: {}",
+                issues.join("; "),
+                entry.input_schema
+            ),
+        );
+    }
+    match &entry.source {
+        super::tool_registry::Source::Connector { .. } => {
+            let caller = steve_modules::Caller {
+                ws: scope.ws.clone(),
+                me: scope.user_id.clone(),
+            };
+            // Live authorization re-check right before dispatch.
+            let allowed_live = x
+                .tools
+                .channels
+                .connector_tools(&caller)
+                .await
+                .ok()
+                .is_some_and(|list| {
+                    list.iter().any(|t| {
+                        t.name == inner && t.operation.read_only() && !t.operation.as_you()
+                    })
+                });
+            if !allowed_live {
+                return registry_error(
+                    inner.clone(),
+                    metric_tool,
+                    "connector",
+                    true,
+                    "refused",
+                    REFUSED.into(),
+                );
+            }
+            let req_key = uuid::Uuid::new_v4().to_string();
+            let r = x
+                .tools
+                .channels
+                .connector_call(&caller, &inner, inner_args, &req_key)
+                .await
+                .map(|v| super::tool_service::bound_result(&inner, v.to_string()));
+            record_registry_metric(
+                "full_read_only",
+                "connector",
+                if r.is_ok() { "ok" } else { "error" },
+            );
+            (
+                CallAuditMeta {
+                    tool: inner.clone(),
+                    metric_tool,
+                    source: "connector",
+                    via_registry: true,
+                    records_knowledge: true,
+                    refused: false,
+                },
+                r,
+            )
+        }
+        super::tool_registry::Source::Steve => {
+            let r = super::tool_service::call_research_builtin(
+                x, run, scope, &inner, inner_args, owner,
+            )
+            .await
+            .map(|text| super::tool_service::bound_result(&inner, text));
+            let is_refused = r.as_ref().is_err_and(|e| e == REFUSED);
+            let outcome = match &r {
+                Ok(_) => "ok",
+                Err(_) if is_refused => "refused",
+                Err(_) => "error",
+            };
+            record_registry_metric("full_read_only", "steve", outcome);
+            (
+                CallAuditMeta {
+                    tool: inner.clone(),
+                    metric_tool,
+                    source: "steve",
+                    via_registry: true,
+                    records_knowledge: true,
+                    refused: is_refused,
+                },
+                r,
+            )
+        }
+        _ => registry_error(
+            inner,
+            "unknown",
+            "registry",
+            true,
+            "refused",
+            REFUSED.into(),
+        ),
+    }
+}
+
+/// Normalizes registry inner tool labels to bounded metric cardinality (never emit per-connection
+/// connector instance hashes into `steve_channel_command_tool_calls_total{tool}`).
+fn registry_metric_tool(source: &super::tool_registry::Source, inner: &str) -> String {
+    match source {
+        super::tool_registry::Source::Connector { .. } => TOOLS_CALL.to_string(),
+        super::tool_registry::Source::Steve => {
+            let known = known_metric_tool(inner);
+            if known == "unknown" {
+                TOOLS_CALL.to_string()
+            } else {
+                known.to_string()
+            }
+        }
+        _ => "unknown".to_string(),
+    }
+}
+
+/// The same read-only allowlist for HTTP MCP and authenticated Node research jobs.
+/// Callers establish the live run identity; audience checks are repeated inside every tool.
+pub async fn call(
+    x: &Extra,
+    run: &ThreadTask,
+    name: &str,
+    args: &Value,
+    owner: &str,
+) -> Result<String, String> {
+    let t0 = std::time::Instant::now();
+    let auth = research_tool_auth(x, run).await;
+    let cmd_scope = auth.cmd_scope;
+    let is_space_only = auth.space_only;
+
+    let (meta, res) = if is_space_only && !steve_channels::im_conv_mcp::handles(name) {
+        let src = refused_source_of(name);
+        record_registry_metric("space_only", src, "refused");
+        (
+            CallAuditMeta {
+                tool: name.to_string(),
+                metric_tool: known_metric_tool(name).to_string(),
+                source: src,
+                via_registry: false,
+                records_knowledge: false,
+                refused: true,
+            },
+            Err(REFUSED.into()),
+        )
+    } else {
+        match name {
+            n if steve_channels::im_conv_mcp::handles(n) => {
+                let r = im_conv(x, run, n, args).await.map(|a| a.text_only());
+                (
+                    CallAuditMeta {
+                        tool: n.to_string(),
+                        metric_tool: known_metric_tool(n).to_string(),
+                        source: "im_conv",
+                        via_registry: false,
+                        records_knowledge: true,
+                        refused: r.as_ref().is_err_and(|e| e == REFUSED),
+                    },
+                    r,
+                )
+            }
+            steve_calendar::tools::AGENDA
+            | steve_calendar::tools::SEARCH
+            | steve_calendar::tools::GET
+            | steve_calendar::tools::FIND_TIME => call_calendar(x, run, name, args).await,
+            TOOLS_SEARCH => match cmd_scope
+                .as_ref()
+                .filter(|s| s.tier == steve_channels::conversations::CommandToolTier::FullReadOnly)
+            {
+                Some(scope) => call_tools_search(x, scope, args).await,
+                None => registry_error(
+                    TOOLS_SEARCH,
+                    TOOLS_SEARCH,
+                    "search",
+                    false,
+                    "refused",
+                    REFUSED.into(),
+                ),
+            },
+            TOOLS_CALL => match cmd_scope
+                .as_ref()
+                .filter(|s| s.tier == steve_channels::conversations::CommandToolTier::FullReadOnly)
+            {
+                Some(scope) => call_tools_call(x, run, scope, args, owner).await,
+                None => registry_error(
+                    TOOLS_CALL,
+                    TOOLS_CALL,
+                    "registry",
+                    true,
+                    "refused",
+                    REFUSED.into(),
+                ),
+            },
+            IM_READ => match cmd_scope
+                .as_ref()
+                .filter(|s| s.tier == steve_channels::conversations::CommandToolTier::FullReadOnly)
+            {
+                Some(scope) => {
+                    let cx = steve_modules::contacts::mcp::McpCx {
+                        ws: scope.ws.clone(),
+                        user: scope.user_id.clone(),
+                        bot_id: "steve".into(),
+                        item_id: None,
+                        session_id: None,
+                        ..Default::default()
+                    };
+                    let r = steve_channels::im_mcp::call(&x.tools.channels, &cx, IM_READ, args)
+                        .await
+                        .map(|text| super::tool_service::bound_result(IM_READ, text));
+                    record_registry_metric(
+                        "full_read_only",
+                        "steve",
+                        if r.is_ok() { "ok" } else { "error" },
+                    );
+                    (
+                        CallAuditMeta {
+                            tool: IM_READ.into(),
+                            metric_tool: IM_READ.into(),
+                            source: "steve",
+                            via_registry: false,
+                            records_knowledge: true,
+                            refused: false,
+                        },
+                        r,
+                    )
+                }
+                None => registry_error(IM_READ, IM_READ, "steve", false, "refused", REFUSED.into()),
+            },
+            _ => {
+                let r = call_builtin_without_command_scope(
+                    x,
+                    run,
+                    cmd_scope.as_ref(),
+                    name,
+                    args,
+                    owner,
+                )
+                .await;
+                let is_refused = r.as_ref().is_err_and(|e| e == REFUSED);
+                let mtool = known_metric_tool(name).to_string();
+                let tool_name = if mtool == "unknown" {
+                    "unknown".to_string()
+                } else {
+                    name.to_string()
+                };
+                (
+                    CallAuditMeta {
+                        tool: tool_name,
+                        metric_tool: mtool,
+                        source: "steve",
+                        via_registry: false,
+                        records_knowledge: true,
+                        refused: is_refused,
+                    },
+                    r,
+                )
+            }
+        }
+    };
+
+    if let Some(ref scope) = cmd_scope
+        && let Err(e) =
+            record_command_audit(x, run, scope, meta, &res, t0.elapsed().as_millis() as i64).await
+    {
+        return Err(e);
+    }
+    res
 }
 
 /// The chat read scope of `run`: `Some` only for a run answering a channel conversation's turn.
@@ -935,8 +2161,304 @@ async fn im_conv(
     steve_channels::im_conv_mcp::call(&x.tools.channels, &scope, name, args).await
 }
 
-fn im_descriptors() -> Vec<steve_node_api::ToolDescriptor> {
+pub(super) fn im_descriptors() -> Vec<steve_node_api::ToolDescriptor> {
     steve_channels::im_conv_mcp::tools()
+        .into_iter()
+        .map(|t| steve_node_api::ToolDescriptor {
+            name: t["name"].as_str().unwrap_or_default().to_string(),
+            description: t["description"].as_str().unwrap_or_default().to_string(),
+            input_schema: t["inputSchema"].clone(),
+            read_only: true,
+            annotations: serde_json::Value::Null,
+        })
+        .collect()
+}
+
+/// Atomic fail-closed authorization snapshot `(cmd_scope, space_only)` for `run`.
+pub(super) async fn research_tool_auth(
+    x: &Extra,
+    run: &ThreadTask,
+) -> steve_channels::conversations::ResearchToolAuth {
+    let (ch, ws, space, origin, user_id) = (
+        x.tools.channels.clone(),
+        run.workspace_id.clone(),
+        run.space.clone(),
+        run.origin_message_id.clone(),
+        run.user_id.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        ch.conv_research_tool_auth(&ws, &space, &origin, user_id.as_deref())
+    })
+    .await
+    .ok()
+    .and_then(|r| {
+        r.map_err(|e| tracing::warn!("research tool auth check failed: {e}"))
+            .ok()
+    })
+    .unwrap_or(steve_channels::conversations::ResearchToolAuth {
+        cmd_scope: None,
+        space_only: true,
+    })
+}
+
+/// Live read-only calendar authorization of `run`: `Some` only for the workspace owner's `/a`
+/// command turn (`run.user_id == Some(scope.user_id)`) in Tier B/C (`FullReadOnly`) whose owning
+/// connection has `cal.read`.
+pub(super) async fn calendar_grant(
+    x: &Extra,
+    run: &ThreadTask,
+) -> Option<steve_channels::conversations::CalendarCommandScope> {
+    let (ch, ws, origin) = (
+        x.tools.channels.clone(),
+        run.workspace_id.clone(),
+        run.origin_message_id.clone(),
+    );
+    let scope = tokio::task::spawn_blocking(move || ch.conv_calendar_scope(&ws, &origin))
+        .await
+        .ok()?
+        .map_err(|e| tracing::warn!("research calendar scope not read: {e}"))
+        .ok()
+        .flatten()?;
+    if run.user_id.as_deref() != Some(scope.user_id.as_str()) {
+        return None;
+    }
+    Some(scope)
+}
+
+fn descriptor_of(t: Value) -> steve_node_api::ToolDescriptor {
+    let read_only = t
+        .pointer("/annotations/readOnlyHint")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    steve_node_api::ToolDescriptor {
+        name: t["name"].as_str().unwrap_or_default().to_string(),
+        description: t["description"].as_str().unwrap_or_default().to_string(),
+        input_schema: t["inputSchema"].clone(),
+        read_only,
+        annotations: serde_json::Value::Null,
+    }
+}
+
+fn registry_search_tool_json() -> Value {
+    let d = super::tool_registry::search_tool();
+    let mut schema = d.input_schema;
+    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut)
+        && let Some(kind) = props.get_mut("kind").and_then(Value::as_object_mut)
+    {
+        kind.insert("enum".into(), json!(["read"]));
+    }
+    json!({
+        "name": TOOLS_SEARCH,
+        "description": "Find read-only tools available in this research run (read-only Steve tools and authorized read-only connector operations). Give keywords or optional filters (`source`, `resource`, `limit`), then call matching read-only tools via `steve_tool_call`.",
+        "inputSchema": schema,
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+        }
+    })
+}
+
+fn registry_call_tool_json() -> Value {
+    let d = super::tool_registry::call_tool();
+    json!({
+        "name": TOOLS_CALL,
+        "description": "Run a read-only Steve tool or authorized read-only plugin connector operation found with `steve_tools_search`. The Hub enforces strictly read-only, non-`as_you` execution and validates `arguments` against the tool's `inputSchema`.",
+        "inputSchema": d.input_schema,
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": true
+        }
+    })
+}
+
+fn registry_tools() -> Vec<Value> {
+    let mut out = vec![registry_search_tool_json(), registry_call_tool_json()];
+    out.extend(steve_channels::im_mcp::tools());
+    out
+}
+
+/// Read-only registry/cross-chat tools unlocked for Tier B / Tier C (`FullReadOnly`) `/a` runs.
+pub fn registry_descriptors() -> Vec<steve_node_api::ToolDescriptor> {
+    registry_tools().into_iter().map(descriptor_of).collect()
+}
+
+async fn live_own_reader(x: &Extra, run: &ThreadTask) -> (bool, bool) {
+    let (store, run_copy) = (x.store.clone(), run.clone());
+    tokio::task::spawn_blocking(move || live_own_reader_state_for_run(&store, &run_copy))
+        .await
+        .ok()
+        .and_then(|r| {
+            r.map_err(|e| tracing::warn!("research cached own-reader check failed: {e}"))
+                .ok()
+        })
+        .unwrap_or((true, false))
+}
+
+/// Re-authorizes a cached Node ledger entry (`saved` / `cancel_call`) for a research run.
+pub(super) async fn authorize_cached_tool(
+    x: &Extra,
+    run: &ThreadTask,
+    name: &str,
+    args: Option<&Value>,
+) -> bool {
+    if steve_channels::im_conv_mcp::handles(name) {
+        return im_scope(x, run).await.is_some();
+    }
+    let auth = research_tool_auth(x, run).await;
+    if auth.space_only {
+        return false;
+    }
+    if steve_calendar::tools::handles(name) {
+        return calendar_grant(x, run).await.is_some();
+    }
+    if matches!(name, TOOLS_SEARCH | IM_READ) {
+        return auth.cmd_scope.as_ref().is_some_and(|s| {
+            s.tier == steve_channels::conversations::CommandToolTier::FullReadOnly
+        });
+    }
+    let is_main = run.space == steve_core::thread::MAIN;
+    if name == TOOLS_CALL {
+        let Some(scope) = auth
+            .cmd_scope
+            .as_ref()
+            .filter(|s| s.tier == steve_channels::conversations::CommandToolTier::FullReadOnly)
+        else {
+            return false;
+        };
+        if let Some(v) = args {
+            let Some(inner) = v["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            let inner_args = match &v["arguments"] {
+                Value::Null => json!({}),
+                other => other.clone(),
+            };
+            let reg = super::tool_service::research_registry(x, scope).await;
+            let Some(entry) = reg.get(inner) else {
+                return false;
+            };
+            if !entry.read_only || entry.as_you {
+                return false;
+            }
+            return match &entry.source {
+                super::tool_registry::Source::Connector { .. } => true,
+                super::tool_registry::Source::Steve => {
+                    let (was_owner, is_own) = live_own_reader(x, run).await;
+                    super::tool_service::authorize_cached_research_builtin(
+                        inner,
+                        &inner_args,
+                        scope,
+                        is_main,
+                        was_owner,
+                        is_own,
+                    )
+                }
+                _ => false,
+            };
+        }
+        // `call_status` / `cancel_call` have no args on the ledger row: fail closed if owner_only
+        // dropped (e.g. a DM expanded with an external member) or if any audited connector call is
+        // no longer allowed live.
+        if !scope.owner_only {
+            return false;
+        }
+        let (ch, ws, origin, run_id) = (
+            x.tools.channels.clone(),
+            run.workspace_id.clone(),
+            run.origin_message_id.clone(),
+            run.id.clone(),
+        );
+        let Ok(Ok(audit)) =
+            tokio::task::spawn_blocking(move || ch.conv_command_tool_audit(&ws, &origin, &run_id))
+                .await
+        else {
+            return false;
+        };
+        let audited_connectors: Vec<String> = audit
+            .into_iter()
+            .filter(|a| a.via_registry && a.source == "connector")
+            .map(|a| a.tool)
+            .collect();
+        if !audited_connectors.is_empty() {
+            let caller = steve_modules::Caller {
+                ws: scope.ws.clone(),
+                me: scope.user_id.clone(),
+            };
+            let Ok(live_tools) = x.tools.channels.connector_tools(&caller).await else {
+                return false;
+            };
+            if !audited_connectors.iter().all(|name| {
+                live_tools
+                    .iter()
+                    .any(|t| t.name == *name && t.operation.read_only() && !t.operation.as_you())
+            }) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if matches!(name, SESSIONS_LIST | BOTS_LIST | NODES_LIST) {
+        return live_own_reader(x, run).await.1;
+    }
+    if matches!(
+        name,
+        steve_knowledge::tools::SEARCH | steve_knowledge::tools::READ
+    ) {
+        if is_main {
+            return true;
+        }
+        return live_own_reader(x, run).await.1
+            && auth.cmd_scope.as_ref().is_none_or(|s| s.owner_only);
+    }
+    if matches!(name, ITEMS_SEARCH | ITEM_READ) {
+        if is_main {
+            return true;
+        }
+        let (was_owner, is_own) = live_own_reader(x, run).await;
+        return !was_owner || is_own;
+    }
+    if super::onboard_mcp::is(name) {
+        return meeting(x, run).await;
+    }
+    if super::node_ops_mcp::is(name) {
+        return node_ops_allowed(x, run).await;
+    }
+    true
+}
+
+/// Owner-initiated coordinator runs in the workspace's `MAIN` conversation may directly
+/// inspect/operate connected Nodes via Node channel (shared with `node_ops_mcp::call`).
+async fn node_ops_allowed(x: &Extra, run: &ThreadTask) -> bool {
+    if x.node_ops.is_none() {
+        return false;
+    }
+    let (store, run) = (x.store.clone(), run.clone());
+    tokio::task::spawn_blocking(move || super::node_ops_mcp::node_ops_actor(&store, &run))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .is_some()
+}
+
+fn calendar_tools() -> Vec<Value> {
+    steve_calendar::tools::tools()
+        .into_iter()
+        .map(|mut tool| {
+            tool["annotations"] = json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "openWorldHint": false
+            });
+            tool
+        })
+        .collect()
+}
+
+fn calendar_descriptors() -> Vec<steve_node_api::ToolDescriptor> {
+    steve_calendar::tools::tools()
         .into_iter()
         .map(|t| steve_node_api::ToolDescriptor {
             name: t["name"].as_str().unwrap_or_default().to_string(),
@@ -957,14 +2479,41 @@ async fn meeting(x: &Extra, run: &ThreadTask) -> bool {
 }
 
 /// What `/mcp` lists for `run`: the research tools, the chat read tools in a channel conversation,
-/// and the first meeting's while it is on for it.
-async fn listed(x: &Extra, run: &ThreadTask) -> Vec<Value> {
+/// the owner's read-only calendar tools on a qualifying `/a` command turn, the first meeting's
+/// while it is on for it, and owner-only direct Node-channel tools.
+pub(super) async fn listed(x: &Extra, run: &ThreadTask) -> Vec<Value> {
+    let auth = research_tool_auth(x, run).await;
+    if auth.space_only {
+        return if im_scope(x, run).await.is_some() {
+            steve_channels::im_conv_mcp::tools()
+        } else {
+            vec![]
+        };
+    }
     let mut list = tools();
     if im_scope(x, run).await.is_some() {
         list.extend(steve_channels::im_conv_mcp::tools());
     }
+    if let Some(scope) = auth.cmd_scope
+        && scope.tier == steve_channels::conversations::CommandToolTier::FullReadOnly
+    {
+        if scope.has_cal_read {
+            list.extend(calendar_tools());
+        }
+        list.extend(registry_tools());
+    }
     if meeting(x, run).await {
         list.extend(super::onboard_mcp::tools());
+    }
+    if node_ops_allowed(x, run).await {
+        list.extend(super::node_ops_mcp::tools());
+    }
+    if run.turn_cause == steve_types::TurnCause::GoalTick.as_str()
+        && run.space == steve_core::thread::MAIN
+        && goal_tick_actor(run).is_ok()
+    {
+        list.extend(steve_digest::todo_tools::tools());
+        list.push(super::outside_mcp::item_create_tool());
     }
     list
 }
@@ -972,27 +2521,47 @@ async fn listed(x: &Extra, run: &ThreadTask) -> Vec<Value> {
 /// The research tools as a Node's catalog (a research job's grant): the very set `/mcp` lists for
 /// an in-process run's token.
 pub fn descriptors() -> Vec<steve_node_api::ToolDescriptor> {
-    tools()
-        .into_iter()
-        .map(|t| steve_node_api::ToolDescriptor {
-            name: t["name"].as_str().unwrap_or_default().to_string(),
-            description: t["description"].as_str().unwrap_or_default().to_string(),
-            input_schema: t["inputSchema"].clone(),
-            read_only: true,
-            annotations: serde_json::Value::Null,
-        })
-        .collect()
+    tools().into_iter().map(descriptor_of).collect()
 }
 
-/// The catalog of the research job of `run`: [`descriptors`], the chat read tools in a channel
-/// conversation, and the first meeting's tools while it is on for that run.
+/// The catalog of the research job of `run`.
 pub async fn catalog(x: &Extra, run: &ThreadTask) -> Vec<steve_node_api::ToolDescriptor> {
+    let auth = research_tool_auth(x, run).await;
+    if auth.space_only {
+        return if im_scope(x, run).await.is_some() {
+            im_descriptors()
+        } else {
+            vec![]
+        };
+    }
     let mut list = descriptors();
     if im_scope(x, run).await.is_some() {
         list.extend(im_descriptors());
     }
+    if let Some(scope) = auth.cmd_scope
+        && scope.tier == steve_channels::conversations::CommandToolTier::FullReadOnly
+    {
+        if scope.has_cal_read {
+            list.extend(calendar_descriptors());
+        }
+        list.extend(registry_descriptors());
+    }
     if meeting(x, run).await {
         list.extend(super::onboard_mcp::descriptors());
+    }
+    if node_ops_allowed(x, run).await {
+        list.extend(super::node_ops_mcp::descriptors());
+    }
+    if run.turn_cause == steve_types::TurnCause::GoalTick.as_str()
+        && run.space == steve_core::thread::MAIN
+        && goal_tick_actor(run).is_ok()
+    {
+        list.extend(
+            steve_digest::todo_tools::tools()
+                .into_iter()
+                .map(descriptor_of),
+        );
+        list.push(descriptor_of(super::outside_mcp::item_create_tool()));
     }
     list
 }
@@ -1043,17 +2612,47 @@ pub async fn handle(x: &Extra, run: ThreadTask, msg: Value, owner: String) -> Re
                 .unwrap_or_else(|| json!({}));
             // a chat image goes along as MCP image content; anything else is text
             if name == steve_channels::im_conv_mcp::MEDIA {
-                return match im_conv(x, &run, &name, &args).await {
+                let t0 = std::time::Instant::now();
+                let auth = research_tool_auth(x, &run).await;
+                let res = im_conv(x, &run, &name, &args).await;
+                let bounded_text_res = res
+                    .as_ref()
+                    .map(|a| super::tool_service::bound_result(&name, a.text.clone()))
+                    .map_err(|e| e.clone());
+                if let Some(ref scope) = auth.cmd_scope {
+                    let is_refused = res.as_ref().is_err_and(|e| e == REFUSED);
+                    if let Err(audit_err) = record_command_audit(
+                        x,
+                        &run,
+                        scope,
+                        CallAuditMeta {
+                            tool: name.clone(),
+                            metric_tool: name.clone(),
+                            source: "im_conv",
+                            via_registry: false,
+                            records_knowledge: true,
+                            refused: is_refused,
+                        },
+                        &bounded_text_res,
+                        t0.elapsed().as_millis() as i64,
+                    )
+                    .await
+                    {
+                        return text_result(&id, &name, Err(audit_err));
+                    }
+                }
+                return match res {
                     Ok(a) => {
-                        let mut content = vec![json!({"type": "text", "text": a.text})];
+                        let bounded = bounded_text_res.unwrap_or_default();
+                        let mut content = vec![json!({"type": "text", "text": bounded})];
                         content.extend(a.mcp_images());
                         rpc(&id, json!({"content": content}))
                     }
-                    Err(t) => text_result(&id, Err(t)),
+                    Err(t) => text_result(&id, &name, Err(t)),
                 };
             }
             let out = call(x, &run, &name, &args, &owner).await;
-            text_result(&id, out)
+            text_result(&id, &name, out)
         }
         _ => (
             StatusCode::OK,
@@ -1078,8 +2677,12 @@ mod tests {
             .chain(descriptors().into_iter().map(|d| d.name))
             .collect();
         for name in [
+            steve_channels::im_conv_mcp::HISTORY,
             steve_channels::im_conv_mcp::THREAD,
             steve_channels::im_conv_mcp::MEDIA,
+            TOOLS_SEARCH,
+            TOOLS_CALL,
+            IM_READ,
         ] {
             assert!(!fixed.iter().any(|n| n == name), "{name}");
         }
@@ -1087,11 +2690,18 @@ mod tests {
         assert_eq!(
             im.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
             [
+                steve_channels::im_conv_mcp::HISTORY,
                 steve_channels::im_conv_mcp::THREAD,
                 steve_channels::im_conv_mcp::MEDIA
             ]
         );
         assert!(im.iter().all(|d| d.read_only));
+        let reg = registry_descriptors();
+        assert_eq!(
+            reg.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            [TOOLS_SEARCH, TOOLS_CALL, IM_READ]
+        );
+        assert!(reg.iter().all(|d| d.read_only));
         assert!(fixed.iter().any(|n| n == BOTS_LIST));
         assert!(fixed.iter().any(|n| n == NODES_LIST));
         let dispatch = dispatch_descriptors();
@@ -1143,6 +2753,17 @@ mod tests {
                     item_prefix: None,
                 },
                 &owner_id,
+            )
+            .unwrap();
+        let stranger_ws = store
+            .workspaces()
+            .create(
+                &steve_store::NewWorkspace {
+                    name: "Stranger".into(),
+                    description: None,
+                    item_prefix: None,
+                },
+                &other_id,
             )
             .unwrap();
         store
@@ -1214,6 +2835,19 @@ mod tests {
                 &shared_ws.id,
             )
             .unwrap();
+        store
+            .bots()
+            .seed(
+                "stranger_bot",
+                false,
+                &steve_store::NewBot {
+                    name: "Stranger".into(),
+                    harness: "codex".into(),
+                    ..Default::default()
+                },
+                &stranger_ws.id,
+            )
+            .unwrap();
         let team_id = store
             .write(|w| {
                 let id = steve_store::bot_admin::save(
@@ -1244,9 +2878,19 @@ mod tests {
                 ws,
                 &steve_store::NewItem {
                     title: "Active task".into(),
+                    goal: String::new(),
                     bot_id: "dev".into(),
+                    project_id: None,
+                    kind: None,
+                    phase: None,
+                    source: None,
+                    parent: None,
                     tags: vec![kind_tag.clone()],
-                    ..Default::default()
+                    requested_by: None,
+                    title_fallback: false,
+                    origin: steve_types::ItemOrigin::Requested {
+                        by: steve_types::RequestedBy::Member { id: "me".into() },
+                    },
                 },
             )
             .unwrap()
@@ -1258,9 +2902,19 @@ mod tests {
                     ws,
                     &steve_store::NewItem {
                         title: format!("Closed #{i}"),
+                        goal: String::new(),
                         bot_id: "dev".into(),
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
                         tags: vec![kind_tag.clone()],
-                        ..Default::default()
+                        requested_by: None,
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member { id: "me".into() },
+                        },
                     },
                 )
                 .unwrap()
@@ -1306,7 +2960,23 @@ mod tests {
             )
             .unwrap();
 
-        let bots = bots_list(&store, ws).unwrap();
+        let ws_owner = store
+            .read(|r| steve_store::Members::new(r).owner(ws))
+            .unwrap()
+            .expect("workspace owner");
+        let regular_member = store
+            .users()
+            .create("member_bots_list", "Regular Member", None, "member")
+            .unwrap();
+        let member_bots = bots_list(&store, ws, Some(&regular_member)).unwrap();
+        assert!(
+            member_bots.joinable_bots.is_empty(),
+            "non-owner member must not see owner's joinable_bots across workspaces"
+        );
+        let anon_bots = bots_list(&store, ws, None).unwrap();
+        assert!(anon_bots.joinable_bots.is_empty());
+
+        let bots = bots_list(&store, ws, Some(&ws_owner)).unwrap();
         assert_eq!(
             bots.workspace_default_team,
             Some(NamedRef {
@@ -1315,6 +2985,14 @@ mod tests {
             })
         );
         assert!(bots.bots.iter().all(|b| b.id != "other_bot"));
+        assert_eq!(
+            bots.joinable_bots
+                .iter()
+                .map(|b| b.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["other_bot"]
+        );
+        assert!(bots.joinable_bots.iter().all(|b| b.id != "stranger_bot"));
         let dev = bots.bots.iter().find(|b| b.id == "dev").expect("dev bot");
         assert_eq!(dev.role, "Rust & frontend");
         assert_eq!(dev.specialties, vec!["rust", "ui"]);
@@ -1493,6 +3171,13 @@ mod tests {
         );
         let local = &resp.nodes[0];
         assert!(local.online);
+        assert!(!local.paused);
+        assert_eq!(
+            local.link_mode,
+            Some(steve_types::devices::NodeLinkMode::Normal)
+        );
+        assert_eq!(local.transport.as_deref(), Some("local"));
+        assert_eq!(local.exec_allowed, Some(true));
         assert_eq!(local.tags, vec!["gpu"]);
         assert_eq!(
             local.bound_projects,
@@ -1502,6 +3187,13 @@ mod tests {
             }]
         );
         assert_eq!(local.harnesses.len(), 1);
+        assert_eq!(
+            local.unavailable_harnesses,
+            vec![NodeUnavailableHarnessInfo {
+                name: "claude-code".into(),
+                reason: "not_installed".into(),
+            }]
+        );
         assert_eq!(local.harnesses[0].name, "codex");
         assert_eq!(local.harnesses[0].version.as_deref(), Some("1.2.3"));
         assert_eq!(local.harnesses[0].permission_modes, vec!["plan", "ask"]);
@@ -1518,9 +3210,466 @@ mod tests {
         );
         let remote = &resp.nodes[1];
         assert!(!remote.online);
+        assert!(!remote.paused);
+        assert_eq!(remote.link_mode, None);
+        assert_eq!(
+            remote.offline_reason,
+            Some(steve_types::devices::NodeOfflineReason::NeverConnected)
+        );
         assert!(remote.harnesses.is_empty());
         assert_eq!(remote.capacity, None);
         assert_eq!(remote.load.running_sessions, None);
         assert_eq!(remote.tags, vec!["linux"]);
+
+        // Paused remote Node explicitly reports `paused = true`.
+        let transitioned = store
+            .write(|w| {
+                steve_store::nodes::set_state(w, "node_remote", &owner_id, "active", "paused")
+            })
+            .unwrap();
+        assert!(transitioned);
+        let paused_resp = nodes_list(&store, Some(&facts), ws).unwrap();
+        let paused_remote = paused_resp
+            .nodes
+            .iter()
+            .find(|n| n.id == "node_remote")
+            .unwrap();
+        assert!(paused_remote.paused);
+    }
+
+    #[test]
+    fn the_calendar_read_tools_are_listed_only_per_run() {
+        let fixed: Vec<String> = tools()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .chain(descriptors().into_iter().map(|d| d.name))
+            .collect();
+        for name in steve_calendar::tools::READ_ONLY {
+            assert!(!fixed.iter().any(|n| n == name), "{name}");
+        }
+        let cal_tools = calendar_tools();
+        assert_eq!(
+            cal_tools
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .collect::<Vec<_>>(),
+            steve_calendar::tools::READ_ONLY
+        );
+        for t in &cal_tools {
+            assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
+            assert_eq!(t["annotations"]["destructiveHint"], false, "{t}");
+            assert_eq!(t["annotations"]["openWorldHint"], false, "{t}");
+        }
+        let cal_descs = calendar_descriptors();
+        assert_eq!(
+            cal_descs
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            steve_calendar::tools::READ_ONLY
+        );
+        assert!(cal_descs.iter().all(|d| d.read_only));
+    }
+
+    #[test]
+    fn command_tool_calls_metric_records_tool_and_boundary_without_payload_text() {
+        use steve_channels::conversations::{CommandBoundary, CommandToolScope, CommandToolTier};
+        use steve_store::base::Level;
+
+        steve_modules::net::forbid_in_this_process();
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path().to_path_buf();
+        let vars: std::collections::HashMap<&str, String> = [
+            ("HOME", h.display().to_string()),
+            ("STEVE_HOME", h.join("steve").display().to_string()),
+            ("STEVE_HOST", "127.0.0.1".into()),
+            ("STEVE_PUBLIC_URL", "http://127.0.0.1:9".into()),
+            ("STEVE_DEV_LOGIN", "1".into()),
+            ("STEVE_REPO", "/nonexistent".into()),
+            ("STEVE_VAULT_KEYSTORE", "file".into()),
+            ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+            ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CLAUDE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
+            ("STEVE_WEB_DIR", h.join("no-web").display().to_string()),
+            ("STEVE_NO_RESUME", "1".into()),
+        ]
+        .into_iter()
+        .collect();
+        let get = move |k: &str| vars.get(k).cloned();
+        let cfg = Arc::new(crate::config::Config::from_vars(&get).unwrap());
+        for d in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let recorder = crate::metrics::test_recorder();
+        let handle = recorder.handle();
+
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let w = super::super::wire_with(
+                    &cfg,
+                    &crate::bus::Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+                        Default::default(),
+                    ))),
+                    Arc::new(get),
+                )
+                .unwrap();
+                let run = steve_store::ThreadTask {
+                    id: "tt_metric".into(),
+                    workspace_id: "default".into(),
+                    space: "chan:spc_ext".into(),
+                    origin_message_id: "missing_origin".into(),
+                    reply_revision: 0,
+                    origin_version: 0,
+                    input_seq: 0,
+                    status: "running".into(),
+                    generation: 1,
+                    lease_token: None,
+                    token_hash: None,
+                    cancel_requested_at: None,
+                    cancel_reason: None,
+                    user_id: Some("usr_owner".into()),
+                    project_id: None,
+                    conv_json: None,
+                    to_item: None,
+                    to_reply_to: None,
+                    refs_json: None,
+                    files_json: None,
+                    mentions_json: None,
+                    reply_to_message_id: None,
+                    forced_kind: None,
+                    route_json: None,
+                    offer_json: None,
+                    prev_receipt_id: None,
+                    read_task_intent_key: None,
+                    receipt_id: None,
+                    created: 1,
+                    claimed_at: None,
+                    turn_cause: "user_message".into(),
+                    updated: 1,
+                };
+                let scope = CommandToolScope {
+                    tier: CommandToolTier::FullReadOnly,
+                    boundary: CommandBoundary::External,
+                    space_disclosure: Level::Public,
+                    ws: "default".into(),
+                    space_id: "spc_ext".into(),
+                    connection_id: "con_1".into(),
+                    user_id: "usr_owner".into(),
+                    owner_only: false,
+                    has_cal_read: false,
+                    external_or_unknown: true,
+                };
+                record_registry_metric("full_read_only", "connector", "ok");
+                let audit_res = record_command_audit_with_channels(
+                    w.tools.channels.clone(),
+                    &run,
+                    &scope,
+                    CallAuditMeta {
+                        tool: "connector:fixture/con_1/search".into(),
+                        metric_tool: registry_metric_tool(
+                            &crate::wire::tool_registry::Source::Connector {
+                                connector: "fixture".into(),
+                                account: "con_1".into(),
+                            },
+                            "connector:fixture/con_1/search",
+                        ),
+                        source: "connector",
+                        via_registry: true,
+                        records_knowledge: true,
+                        refused: false,
+                    },
+                    &Ok("SECRET_PAYLOAD_MUST_NOT_APPEAR_IN_METRICS".into()),
+                    12,
+                )
+                .await;
+                assert!(
+                    audit_res.is_err(),
+                    "MUST-3: missing origin during private external audit must fail closed"
+                );
+
+                let dm_scope = CommandToolScope {
+                    tier: CommandToolTier::FullReadOnly,
+                    boundary: CommandBoundary::Internal,
+                    space_disclosure: Level::Public,
+                    ws: "default".into(),
+                    space_id: "spc_dm".into(),
+                    connection_id: "con_1".into(),
+                    user_id: "usr_owner".into(),
+                    owner_only: true,
+                    has_cal_read: false,
+                    external_or_unknown: false,
+                };
+                let dm_audit_res = record_command_audit_with_channels(
+                    w.tools.channels.clone(),
+                    &run,
+                    &dm_scope,
+                    CallAuditMeta {
+                        tool: "connector:fixture/con_1/search".into(),
+                        metric_tool: TOOLS_CALL.into(),
+                        source: "connector",
+                        via_registry: true,
+                        records_knowledge: true,
+                        refused: false,
+                    },
+                    &Ok("PRIVATE_DM_PAYLOAD_MUST_AUDIT".into()),
+                    10,
+                )
+                .await;
+                assert!(
+                    dm_audit_res.is_err(),
+                    "OBS-3: missing origin during owner_only private audit must also fail closed"
+                );
+                w.domain.shutdown().await;
+            });
+        });
+
+        assert_eq!(
+            registry_metric_tool(
+                &crate::wire::tool_registry::Source::Connector {
+                    connector: "fixture".into(),
+                    account: "con_hash_xyz".into(),
+                },
+                "connector:fixture/con_hash_xyz/search",
+            ),
+            TOOLS_CALL
+        );
+        assert_eq!(
+            registry_metric_tool(&crate::wire::tool_registry::Source::Steve, SESSIONS_LIST),
+            SESSIONS_LIST
+        );
+        assert_eq!(
+            registry_metric_tool(
+                &crate::wire::tool_registry::Source::Steve,
+                "steve_contacts_find",
+            ),
+            TOOLS_CALL
+        );
+
+        let text = handle.render();
+        assert!(
+            text.lines().any(|line| {
+                line.starts_with("steve_channel_command_tool_calls_total{")
+                    && line.contains("tool=\"steve_tool_call\"")
+                    && line.contains("boundary=\"external\"")
+                    && line.ends_with(" 1")
+            }),
+            "missing steve_channel_command_tool_calls_total:\n{text}"
+        );
+        assert!(
+            text.lines().any(|line| {
+                line.starts_with("steve_research_registry_calls_total{")
+                    && line.contains("tier=\"full_read_only\"")
+                    && line.contains("source=\"connector\"")
+                    && line.contains("outcome=\"ok\"")
+                    && line.ends_with(" 1")
+            }),
+            "missing steve_research_registry_calls_total:\n{text}"
+        );
+        assert!(
+            !text.contains("SECRET_PAYLOAD_MUST_NOT_APPEAR_IN_METRICS"),
+            "metric series must never contain payload text:\n{text}"
+        );
+    }
+
+    #[test]
+    fn goal_tick_read_auth_and_todo_tool_descriptors_fail_closed_when_missing_actor() {
+        steve_modules::net::forbid_in_this_process();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for (k, v) in [
+            ("HOME", dir.path().display().to_string()),
+            ("STEVE_HOME", dir.path().join("steve").display().to_string()),
+            ("STEVE_PORT", "1".into()),
+            ("STEVE_HOST", "127.0.0.1".into()),
+            ("STEVE_PUBLIC_URL", "http://127.0.0.1:1".into()),
+            ("STEVE_DEV_LOGIN", "1".into()),
+            ("STEVE_REPO", "/nonexistent".into()),
+            ("STEVE_VAULT_KEYSTORE", "file".into()),
+            ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+            ("STEVE_LOCAL_NODE_PORT", "0".into()),
+            ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CLAUDE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
+            (
+                "STEVE_WEB_DIR",
+                dir.path().join("no-web").display().to_string(),
+            ),
+        ] {
+            vars.insert(k.into(), v);
+        }
+        let vars = Arc::new(vars);
+        let get: crate::wire::Vars = Arc::new(move |k: &str| vars.get(k).cloned());
+        let cfg = Arc::new(crate::config::Config::from_vars(&*get).expect("config"));
+        for d in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+            std::fs::create_dir_all(d).expect("dirs");
+        }
+        let bus = crate::bus::Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+
+        rt.block_on(async {
+            let w = crate::wire::wire_with(&cfg, &bus, get).expect("wire");
+            let x = &w.tool_service.extra;
+            x.store.ensure_workspace().unwrap();
+            x.store
+                .write(|tx| {
+                    steve_store::UserRows(tx).insert(
+                        "usr_owner",
+                        "default",
+                        "sub_o",
+                        "Owner",
+                        "owner",
+                        1,
+                    )?;
+                    steve_store::UserRows(tx).insert(
+                        "usr_member",
+                        "default",
+                        "sub_m",
+                        "Member",
+                        "member",
+                        2,
+                    )?;
+                    tx.members().add("default", "usr_owner", "owner", 1)?;
+                    tx.members().add("default", "usr_member", "member", 2)?;
+                    Ok::<_, steve_store::StoreError>(())
+                })
+                .unwrap();
+            let item = x
+                .store
+                .items()
+                .create(
+                    "default",
+                    &steve_store::NewItem {
+                        title: "Verify release checklist".into(),
+                        goal: "Verify release checklist".into(),
+                        bot_id: String::new(),
+                        project_id: None,
+                        kind: None,
+                        phase: None,
+                        source: None,
+                        parent: None,
+                        tags: vec![],
+                        requested_by: None,
+                        title_fallback: false,
+                        origin: steve_types::ItemOrigin::Requested {
+                            by: steve_types::RequestedBy::Member {
+                                id: "usr_owner".into(),
+                            },
+                        },
+                    },
+                )
+                .unwrap()
+                .unwrap();
+
+            let owner_tick = x
+                .store
+                .write(|w| {
+                    steve_store::thread::enqueue_goal_tick_task(
+                        w,
+                        "default",
+                        "usr_owner",
+                        "td_g1",
+                        "{}",
+                        100,
+                    )
+                })
+                .unwrap();
+            for (tool, args) in [
+                (ITEMS_SEARCH, json!({"query": "release"})),
+                (ITEM_READ, json!({"id": item.id})),
+                (BOTS_LIST, json!({})),
+                (NODES_LIST, json!({})),
+                (SESSIONS_LIST, json!({})),
+            ] {
+                let res = call(x, &owner_tick, tool, &args, "usr_owner").await;
+                assert!(
+                    res.is_ok(),
+                    "owner GoalTick tool {tool} with synthetic origin must succeed: {res:?}"
+                );
+            }
+            let search_out = call(
+                x,
+                &owner_tick,
+                ITEMS_SEARCH,
+                &json!({"query": "release"}),
+                "usr_owner",
+            )
+            .await
+            .unwrap();
+            assert!(
+                search_out.contains(&item.id) && search_out.contains("Verify release checklist"),
+                "expected matching item in owner GoalTick search output, got: {search_out}"
+            );
+
+            let cat = catalog(x, &owner_tick).await;
+            let find_ro = |name: &str| cat.iter().find(|d| d.name == name).map(|d| d.read_only);
+            assert_eq!(find_ro(steve_digest::todo_tools::LIST), Some(true));
+            assert_eq!(find_ro(steve_digest::todo_tools::ADD), Some(false));
+            assert_eq!(find_ro(steve_digest::todo_tools::UPDATE), Some(false));
+            assert_eq!(find_ro(steve_digest::todo_tools::COMPLETE), Some(false));
+
+            // Non-owner GoalTick cannot read owner-only workspace items/bots/nodes/sessions.
+            let member_tick = ThreadTask {
+                user_id: Some("usr_member".into()),
+                ..owner_tick.clone()
+            };
+            for tool in [BOTS_LIST, NODES_LIST, SESSIONS_LIST] {
+                let res = call(x, &member_tick, tool, &json!({}), "usr_owner").await;
+                assert!(res.is_err(), "non-owner GoalTick {tool} must refuse");
+            }
+            let member_search = call(
+                x,
+                &member_tick,
+                ITEMS_SEARCH,
+                &json!({"query": "release"}),
+                "usr_owner",
+            )
+            .await
+            .unwrap();
+            assert_eq!(member_search, "No items match.");
+            assert!(
+                !member_search.contains(&item.id),
+                "non-owner GoalTick search must not leak owner item: {member_search}"
+            );
+
+            // Missing or empty user_id must fail closed and never impersonate owner.
+            let missing_user_tick = ThreadTask {
+                user_id: None,
+                ..owner_tick
+            };
+            assert!(
+                catalog(x, &missing_user_tick)
+                    .await
+                    .iter()
+                    .all(|d| !steve_digest::todo_tools::handles(&d.name))
+            );
+            for (tool, args) in [
+                (steve_digest::todo_tools::LIST, json!({})),
+                (steve_digest::todo_tools::ADD, json!({"text": "hijack"})),
+                (
+                    crate::wire::outside_mcp::ITEM_CREATE,
+                    json!({"goal": "hijack"}),
+                ),
+                (BOTS_LIST, json!({})),
+                (NODES_LIST, json!({})),
+                (SESSIONS_LIST, json!({})),
+            ] {
+                let res = call(x, &missing_user_tick, tool, &args, "usr_owner").await;
+                assert!(
+                    res.is_err(),
+                    "GoalTick with missing user_id calling {tool} must fail closed"
+                );
+            }
+            w.domain.shutdown().await;
+        });
     }
 }

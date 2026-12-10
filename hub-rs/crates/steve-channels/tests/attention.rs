@@ -99,3 +99,118 @@ fn channels_use_actual_live_incoming_visible_ids_not_unread_count_or_rowid() {
             .is_empty()
     );
 }
+
+#[test]
+fn backfill_and_late_messages_count_as_unread_while_before_stays_excluded() {
+    use steve_channels::conv_record::{UNREAD_HORIZON_MS, mark_read, unread};
+    use steve_store::channel_spaces::conversations as repo;
+
+    let e = setup();
+    add(&e, "dm", "dm", "bot");
+    add(&e, "bf_only", "group", "bot");
+    let base = 10 * 24 * 3_600_000;
+    let now = base + 100;
+    seed::messages::seed_unseen_history_variants(e.store(), "dm", base).unwrap();
+    seed::messages::seed_single_history_message(
+        e.store(),
+        "bf_only_msg",
+        "bf_only",
+        Some("backfill"),
+        base + 15,
+    )
+    .unwrap();
+
+    e.store()
+        .read(|r| {
+            // Live (NULL), backfill, and late count; before, unknown "sync", outbound, self, and >7d do not.
+            assert_eq!(unread(r, "dm", ME, None, now).unwrap(), 3);
+            assert_eq!(unread(r, "bf_only", ME, None, now).unwrap(), 1);
+            let since = now - UNREAD_HORIZON_MS;
+            assert_eq!(
+                repo::latest_unseen(r, "dm", ME, since).unwrap(),
+                Some(("u_late".into(), base + 30))
+            );
+            assert_eq!(
+                repo::latest_unseen(r, "bf_only", ME, since).unwrap(),
+                Some(("bf_only_msg".into(), base + 15))
+            );
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    let entries = e
+        .store()
+        .read(|c| conversations::attention(c, WS, &Viewer::bare(WS, ME), now))
+        .unwrap();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert!(
+        entries
+            .iter()
+            .any(|x| x.id == "chan:dm" && x.event_id == "u_late" && x.notify)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|x| x.id == "chan:bf_only" && x.event_id == "bf_only_msg" && !x.notify)
+    );
+
+    // Monotonic read_up_to clears live -> backfill -> late cleanly without regressing.
+    e.store()
+        .write(|tx| mark_read(tx, WS, &Viewer::bare(WS, ME), "chan:dm", base + 15, now))
+        .unwrap();
+    assert_eq!(
+        e.store()
+            .read(|r| unread(r, "dm", ME, Some(base + 15), now))
+            .unwrap(),
+        2
+    );
+    // Attempting an older marker does not move read_up_to backwards.
+    e.store()
+        .write(|tx| mark_read(tx, WS, &Viewer::bare(WS, ME), "chan:dm", base + 5, now))
+        .unwrap();
+    assert_eq!(
+        e.store()
+            .read(|r| unread(r, "dm", ME, Some(base + 15), now))
+            .unwrap(),
+        2
+    );
+    e.store()
+        .write(|tx| mark_read(tx, WS, &Viewer::bare(WS, ME), "chan:dm", base + 25, now))
+        .unwrap();
+    assert_eq!(
+        e.store()
+            .read(|r| unread(r, "dm", ME, Some(base + 25), now))
+            .unwrap(),
+        1
+    );
+    e.store()
+        .write(|tx| mark_read(tx, WS, &Viewer::bare(WS, ME), "chan:dm", base + 30, now))
+        .unwrap();
+    e.store()
+        .read(|r| {
+            assert_eq!(unread(r, "dm", ME, Some(base + 30), now).unwrap(), 0);
+            assert_eq!(repo::latest_unseen(r, "dm", ME, base + 30).unwrap(), None);
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    e.store()
+        .write(|tx| {
+            mark_read(
+                tx,
+                WS,
+                &Viewer::bare(WS, ME),
+                "chan:bf_only",
+                base + 15,
+                now,
+            )
+        })
+        .unwrap();
+    assert!(list(&e, ME).is_empty());
+    assert!(
+        e.store()
+            .read(|c| conversations::attention(c, WS, &Viewer::bare(WS, ME), now))
+            .unwrap()
+            .is_empty()
+    );
+}

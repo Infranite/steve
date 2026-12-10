@@ -396,7 +396,16 @@ async fn closing_a_parent_archives_a_historical_failed_child_over_http() {
                 title: "parent".into(),
                 goal: "fixture parent".into(),
                 bot_id: "steve".into(),
-                ..Default::default()
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Requested {
+                    by: steve_types::RequestedBy::Member { id: "me".into() },
+                },
             },
         )
         .unwrap()
@@ -419,11 +428,19 @@ async fn closing_a_parent_archives_a_historical_failed_child_over_http() {
                 title: "failed child".into(),
                 goal: "fixture attempt".into(),
                 bot_id: "steve".into(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
                 parent: Some(steve_store::Parent {
                     item: Some(Some(parent.id.clone())),
                     ..Default::default()
                 }),
-                ..Default::default()
+                requested_by: None,
+                title_fallback: false,
+                origin: steve_types::ItemOrigin::Derived {
+                    parent: parent.id.clone(),
+                },
             },
         )
         .unwrap()
@@ -1388,7 +1405,11 @@ async fn project_setup_requires_owner_and_a_current_preview_and_registers_after_
     v["preview"] = preview["path"].clone();
     v["node"] = json!("remote");
     let (s, _) = e.call("POST", "/api/projects/setup", Some(v.clone())).await;
-    assert_eq!(s, 400);
+    assert_eq!(s, 404, "unknown valid NodeId returns anti-enumeration 404");
+    assert!(!target.exists());
+    v["node"] = json!("bad/node");
+    let (s, _) = e.call("POST", "/api/projects/setup", Some(v.clone())).await;
+    assert_eq!(s, 400, "malformed NodeId returns 400");
     assert!(!target.exists());
     v["node"] = json!("hub");
     let (s, answer) = e.call("POST", "/api/projects/setup", Some(v.clone())).await;

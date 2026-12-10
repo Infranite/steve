@@ -25,7 +25,10 @@ fn live_event_origin_key(ch: &Channels, live: &WorkLiveEvent) -> Option<String> 
         WorkLiveEvent::SteveDraft { mid, .. }
         | WorkLiveEvent::SteveTool { mid, .. }
         | WorkLiveEvent::SteveProgress { mid, .. } => mid.as_str(),
-        WorkLiveEvent::SteveThinking { .. } | WorkLiveEvent::Event { .. } => return None,
+        WorkLiveEvent::SteveThinking { mid: Some(mid), .. } => mid.as_str(),
+        WorkLiveEvent::SteveThinking { mid: None, .. } | WorkLiveEvent::Event { .. } => {
+            return None;
+        }
     };
     if mid.is_empty() {
         return None;

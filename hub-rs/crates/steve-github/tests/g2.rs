@@ -169,7 +169,10 @@ async fn install(h: &H) -> String {
         &format!("/github/app/manifest/callback?code={code}&state={state}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
     let (s, loc) = nav(
         &h.api,
         &me,
@@ -179,7 +182,7 @@ async fn install(h: &H) -> String {
         ),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
     q(h, Inspect::ConnectionsId2, &[])
         .as_str()
         .expect("connection")
@@ -1883,14 +1886,17 @@ async fn multiple_apps_list_repos_suggest_links_and_isolate_webhooks() {
             &format!("/github/app/manifest/callback?code={code}&state={state}"),
         )
         .await;
-        assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+        assert_eq!(
+            (s, loc.as_str()),
+            (302, "/#/settings/connections/github?app=created")
+        );
         let (s, loc) = nav(
             &h.api,
             &me,
             &format!("/github/app/installed?installation_id={inst_id}&setup_action=install"),
         )
         .await;
-        assert_eq!((s, loc.as_str()), (302, "/#/github"));
+        assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
     }
 
     // Seed two local git projects matching both App repos' origins.
@@ -2142,7 +2148,7 @@ async fn multiple_apps_list_repos_suggest_links_and_isolate_webhooks() {
     let rows = h
         .env
         .store()
-        .read(|c| steve_store::github::deliveries(c, WS, None, 20, false))
+        .read(|c| steve_store::github::deliveries(c, WS, None, 20))
         .expect("deliveries");
     let row = rows
         .iter()
@@ -2198,7 +2204,7 @@ async fn webhook_for_unbound_repository_is_ignored_without_side_effects() {
     let rows = h
         .env
         .store()
-        .read(|c| steve_store::github::deliveries(c, WS, None, 20, false))
+        .read(|c| steve_store::github::deliveries(c, WS, None, 20))
         .expect("deliveries");
     for id in [&d_pr.id, &d_issue.id] {
         let row = rows
@@ -2303,14 +2309,17 @@ async fn revoked_app_connection_does_not_shadow_new_active_connection_webhook() 
         &format!("/github/app/manifest/callback?code={code1}&state={state1}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
     let (s, loc) = nav(
         &h.api,
         &me,
         &format!("/github/app/installed?installation_id={SHARED_INST}&setup_action=install"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
 
     let old_conn_id = h
         .env
@@ -2349,14 +2358,17 @@ async fn revoked_app_connection_does_not_shadow_new_active_connection_webhook() 
         &format!("/github/app/manifest/callback?code={code2}&state={state2}"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(
+        (s, loc.as_str()),
+        (302, "/#/settings/connections/github?app=created")
+    );
     let (s, loc) = nav(
         &h.api,
         &me,
         &format!("/github/app/installed?installation_id={SHARED_INST}&setup_action=install"),
     )
     .await;
-    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
 
     let new_conn_id = h
         .env
@@ -2530,14 +2542,17 @@ async fn app_ping_ignores_unverified_payload_hook_app_id() {
             &format!("/github/app/manifest/callback?code={code}&state={state}"),
         )
         .await;
-        assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+        assert_eq!(
+            (s, loc.as_str()),
+            (302, "/#/settings/connections/github?app=created")
+        );
         let (s, loc) = nav(
             &h.api,
             &me,
             &format!("/github/app/installed?installation_id={inst_id}&setup_action=install"),
         )
         .await;
-        assert_eq!((s, loc.as_str()), (302, "/#/github"));
+        assert_eq!((s, loc.as_str()), (302, "/#/settings/connections/github"));
     }
 
     let org_conn_id = h
