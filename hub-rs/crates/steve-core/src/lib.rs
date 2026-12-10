@@ -89,6 +89,10 @@ pub use runtime::{
 };
 pub use steve_modules::outbound::{strip_decision_prompt_fences, strip_untrusted_fences};
 pub use thread::ProjectCandidate;
+pub use thread::{
+    ScopeRouteError, ScopeRouteKind, ScopeRouteOutcome, ScopeRouteRequest, ScopeRouteSaid,
+    ScopeRouteTarget, ScopeRouteTask,
+};
 pub use unpushed_guard::{BranchDeliveryGuard, UnpushedBranchSummary};
 pub use workflow_run::{
     ChildResultError, MAX_BUDGET_ALLOWANCE_DELTA, MAX_CONCURRENT_WORKFLOW_STEPS,

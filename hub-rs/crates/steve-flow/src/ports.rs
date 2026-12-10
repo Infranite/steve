@@ -238,7 +238,113 @@ pub trait Core: Send + Sync {
         item_id: &str,
         actor: &str,
     ) -> Result<(), steve_types::ScopeTaskError>;
+    /// Routes an owner turn inside a persistent IM conversation scope using the core thread router
+    /// without exposing `steve-core` directly to `steve-channels` (#1276).
+    async fn route_scope_turn(
+        &self,
+        req: ScopeRouteRequest,
+    ) -> Result<ScopeRouteOutcome, ScopeRouteError>;
 }
+
+/// Active background task exposed to [`Core::route_scope_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeRouteTask {
+    Item {
+        item_id: String,
+        ref_code: String,
+        title: String,
+        status: String,
+        origin: String,
+    },
+    ResearchTask {
+        ref_code: String,
+        title: String,
+        origin: String,
+    },
+}
+
+/// Verified supplement/status target returned by [`Core::route_scope_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeRouteTarget {
+    Item { item_id: String },
+    ResearchTask { ref_code: String },
+}
+
+/// Allowed routing classification for an owner persistent IM conversation scope turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeRouteKind {
+    Answer,
+    Research,
+    Item,
+    Supplement,
+    Ask,
+    Status,
+}
+
+impl ScopeRouteKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Answer => "answer",
+            Self::Research => "research",
+            Self::Item => "item",
+            Self::Supplement => "supplement",
+            Self::Ask => "ask",
+            Self::Status => "status",
+        }
+    }
+}
+
+/// Prior utterance passed as compact history to [`Core::route_scope_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeRouteSaid {
+    pub author: String,
+    pub text: String,
+}
+
+/// Request payload for [`Core::route_scope_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeRouteRequest {
+    pub ws: String,
+    pub text: String,
+    pub history: Vec<ScopeRouteSaid>,
+    pub active_tasks: Vec<ScopeRouteTask>,
+    pub refs: Vec<steve_types::ThreadRef>,
+    /// Strips workspace-wide projects, bots, and tags from router context for external/unknown or
+    /// `SpaceOnly` scopes.
+    pub isolate_workspace_catalog: bool,
+}
+
+/// Output payload returned by [`Core::route_scope_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeRouteOutcome {
+    pub kind: ScopeRouteKind,
+    pub target: Option<ScopeRouteTarget>,
+    pub title: String,
+    pub goal: String,
+    pub reply: String,
+    pub project: Option<String>,
+    pub needs_task_clarify: bool,
+    pub used_model: bool,
+}
+
+/// Typed routing error surfaced by [`Core::route_scope_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeRouteError {
+    LocalNodeUpdating(String),
+    Failed(String),
+    Unwired,
+}
+
+impl std::fmt::Display for ScopeRouteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LocalNodeUpdating(msg) | Self::Failed(msg) => f.write_str(msg),
+            Self::Unwired => f.write_str("scope router is not wired"),
+        }
+    }
+}
+
+impl std::error::Error for ScopeRouteError {}
 
 /// Request to spawn a background work item anchored to a persistent conversation scope (#1275).
 #[derive(Debug, Clone, PartialEq, Eq)]

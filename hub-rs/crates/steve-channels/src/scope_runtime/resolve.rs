@@ -11,8 +11,7 @@ use steve_store::channel_message_repo::ingress::{self, Stored, StoredMention};
 use steve_store::channel_spaces::rows as space_rows;
 use steve_store::conversation_scopes::{self, ConversationScope};
 use steve_types::{
-    CommandBoundary, CommandToolScope, CommandToolTier, ConversationScopeRef, ItemId,
-    MAX_THREAD_REFS, ScopeKind, ThreadRef,
+    CommandToolScope, ConversationScopeRef, ItemId, MAX_THREAD_REFS, ScopeKind, ThreadRef,
 };
 
 static TASK_REF_CODE_RE: LazyLock<Regex> =
@@ -270,25 +269,14 @@ pub fn resolve_live_target_scope(
     Ok(Ok(terminal))
 }
 
-fn boundary_breadth_rank(boundary: CommandBoundary) -> u8 {
-    match boundary {
-        CommandBoundary::Private => 0,
-        CommandBoundary::Internal => 1,
-        CommandBoundary::External => 2,
-        CommandBoundary::Unknown => 3,
-    }
-}
-
-/// Returns `true` when transitioning from `prev` to `next` widens the audience boundary or tightens
-/// the allowed command tool tier, requiring the stored snapshot update and a generation reset so an
-/// older foreground session cannot retain narrower-audience context.
+/// Returns `true` when transitioning from `prev` to `next` drifts scope identity, widens the
+/// audience boundary, or tightens the allowed command tool tier, requiring the stored snapshot
+/// update and a generation reset so an older session cannot retain narrower-audience context.
 pub fn tool_scope_requires_reset(prev: Option<&CommandToolScope>, next: &CommandToolScope) -> bool {
     let Some(prev) = prev else {
         return next.external_or_unknown;
     };
-    boundary_breadth_rank(next.boundary) > boundary_breadth_rank(prev.boundary)
-        || (prev.owner_only && !next.owner_only)
-        || (prev.tier == CommandToolTier::FullReadOnly && next.tier == CommandToolTier::SpaceOnly)
+    conversation_scopes::scope_audience_widened(prev, next)
 }
 
 /// Deterministically reconstructs up to [`MAX_THREAD_REFS`] deduplicated, workspace-verified
@@ -430,7 +418,7 @@ pub(crate) fn extract_dispatch_instruction(
     Ok(crate::media::with_unread_note(&body, &stored.attachments))
 }
 
-fn is_connection_owner_sender(
+pub(crate) fn is_connection_owner_sender(
     r: &mut impl steve_store::Read,
     ws: &str,
     conn: &str,

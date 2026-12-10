@@ -907,6 +907,33 @@ fn postgres_queries_avoid_untyped_select_literals() -> Result<()> {
         super::Param::try_from(value)?;
     }
 
+    let (task_by_sess_sql, task_by_sess_values) = Dialect::Postgres
+        .render(&crate::conversation_scopes::get_latest_task_by_session_query("w", "sess_1"))?;
+    assert!(
+        !task_by_sess_sql.contains("SELECT $"),
+        "get_latest_task_by_session must not bind untyped SELECT literal on PG: {task_by_sess_sql}"
+    );
+    for value in &task_by_sess_values.0 {
+        super::Param::try_from(value)?;
+    }
+
+    let (prior_turns_sql, prior_turns_values) = Dialect::Postgres.render(
+        &crate::conversation_scopes::list_prior_turns_in_generation_query(
+            "w",
+            "a".repeat(64).as_str(),
+            0,
+            5,
+            12,
+        ),
+    )?;
+    assert!(
+        !prior_turns_sql.contains("SELECT $"),
+        "list_prior_turns_in_generation must not bind untyped SELECT literal on PG: {prior_turns_sql}"
+    );
+    for value in &prior_turns_values.0 {
+        super::Param::try_from(value)?;
+    }
+
     let dir = tempfile::tempdir().map_err(|e| StoreError::Storage(e.to_string()))?;
     let store = Store::open(dir.path().join("store.sqlite3"), FnPublisher(|_| {}))?;
     store.write(|w| Workspaces(w).insert("w", "Workspace", 1))?;
@@ -2614,6 +2641,295 @@ fn postgres_contract_conversation_scopes(f: &mut Fixture) -> Result<()> {
             conversation_scopes::merge_into(w, WS, &sh_b, &sh_a, at + 20),
             Err(StoreError::Rejected(_))
         ));
+
+        // PR 4b helpers on an isolated scope (`sh_pr4b`) leaving zero pending turns or running tasks.
+        let ts_pr4b_priv = steve_types::CommandToolScope {
+            tier: steve_types::CommandToolTier::FullReadOnly,
+            boundary: steve_types::CommandBoundary::Private,
+            space_disclosure: steve_types::Level::Conclusion,
+            ws: WS.to_string(),
+            space_id: "sp_pr4b".to_string(),
+            connection_id: "conn_pr4b".to_string(),
+            user_id: "u_owner".to_string(),
+            owner_only: true,
+            has_cal_read: true,
+            external_or_unknown: false,
+        };
+        let ts_pr4b_wide = steve_types::CommandToolScope {
+            boundary: steve_types::CommandBoundary::External,
+            owner_only: false,
+            external_or_unknown: true,
+            ..ts_pr4b_priv.clone()
+        };
+        w.db().batch(
+            "INSERT INTO connections (id, workspace_id) VALUES ('conn_pr4b', 'w') ON CONFLICT DO NOTHING;",
+        )?;
+        let ref_pr4b = ConversationScopeRef::im_topic(WS, "sp_pr4b", "th_pr4b");
+        let sh_pr4b = conversation_scopes::open_or_get(
+            w,
+            &OpenScope {
+                scope_ref: &ref_pr4b,
+                title: Some("PG PR4b"),
+                connection_id: Some("conn_pr4b"),
+                owner_user_id: "u_owner",
+                parent_scope_hash: None,
+                tool_scope: Some(&ts_pr4b_priv),
+                now_ms: at + 30,
+            },
+        )?
+        .scope
+        .scope_hash;
+        w.db().batch(
+            "INSERT INTO sessions (id, workspace_id) VALUES ('sess_pg_pr4b_1', 'w') ON CONFLICT DO NOTHING;
+             INSERT INTO sessions (id, workspace_id) VALUES ('sess_pg_pr4b_2', 'w') ON CONFLICT DO NOTHING;
+             INSERT INTO sessions (id, workspace_id) VALUES ('sess_pg_pr4b_nobind', 'w') ON CONFLICT DO NOTHING;",
+        )?;
+        let bind_payload = serde_json::json!({
+            "scope_session": true,
+            "scope_hash": sh_pr4b,
+            "generation": 0,
+            "read_only": true,
+            "tool_scope": ts_pr4b_priv,
+        })
+        .to_string();
+        for sid in ["sess_pg_pr4b_1", "sess_pg_pr4b_2"] {
+            w.exec(
+                sea_query::Query::insert()
+                    .into_table("events")
+                    .columns(["session_id", "ts", "kind", "data", "format"])
+                    .values_panic([
+                        sid.into(),
+                        (at + 30).into(),
+                        "system".into(),
+                        bind_payload.as_str().into(),
+                        "steve.v1".into(),
+                    ]),
+            )?;
+        }
+        // Pre-CAS `active_session_id = None` window stays `Active { role: Foreground }`.
+        assert!(matches!(
+            conversation_scopes::validate_live_scope_session_in(w, WS, "sess_pg_pr4b_1")?,
+            conversation_scopes::LiveScopeSessionState::Active {
+                role: conversation_scopes::ScopeSessionRole::Foreground,
+                ..
+            }
+        ));
+        assert!(conversation_scopes::set_active_session_if_generation(
+            w,
+            WS,
+            &sh_pr4b,
+            0,
+            Some("sess_pg_pr4b_2"),
+            at + 31,
+        )?);
+        assert!(matches!(
+            conversation_scopes::validate_live_scope_session_in(w, WS, "sess_pg_pr4b_1")?,
+            conversation_scopes::LiveScopeSessionState::Denied {
+                reason: "scope_session_superseded"
+            }
+        ));
+        let pt1 = conversation_scopes::enqueue_turn(
+            w,
+            WS,
+            &NewScopeTurn {
+                scope_hash: &sh_pr4b,
+                generation: 0,
+                turn_seq: None,
+                trigger_message_id: "pg_pr4b_m1",
+                trigger_external_id: Some("ext_pr4b_1"),
+                route_kind: TurnRouteKind::Answer,
+                target_item_id: None,
+                reaction_emoji: None,
+                now_ms: at + 31,
+            },
+        )?;
+        let pt2 = conversation_scopes::enqueue_turn(
+            w,
+            WS,
+            &NewScopeTurn {
+                scope_hash: &sh_pr4b,
+                generation: 0,
+                turn_seq: None,
+                trigger_message_id: "pg_pr4b_m2",
+                trigger_external_id: Some("ext_pr4b_2"),
+                route_kind: TurnRouteKind::Answer,
+                target_item_id: None,
+                reaction_emoji: None,
+                now_ms: at + 32,
+            },
+        )?;
+        let prior = conversation_scopes::list_prior_turns_in_generation(
+            w,
+            WS,
+            &sh_pr4b,
+            0,
+            pt2.turn_seq,
+            12,
+        )?;
+        assert_eq!(prior.len(), 1);
+        assert_eq!(prior[0].id, pt1.id);
+        assert!(matches!(
+            conversation_scopes::claim_next_queued_turn(w, WS, &sh_pr4b)?,
+            conversation_scopes::ClaimNextTurnOutcome::Claimed { .. }
+        ));
+        assert!(conversation_scopes::update_turn_route(
+            w,
+            WS,
+            &pt1.id,
+            0,
+            TurnRouteKind::Research,
+            None,
+        )?);
+        assert_eq!(
+            conversation_scopes::promote_running_turn_to_research_task(
+                w,
+                WS,
+                &sh_pr4b,
+                &pt1.id,
+                0,
+                "pgprom000001",
+                "PG promoted research",
+                0,
+                at + 33,
+            )?,
+            conversation_scopes::PromoteTurnOutcome::CapExceeded
+        );
+        let promoted_task = match conversation_scopes::promote_running_turn_to_research_task(
+            w,
+            WS,
+            &sh_pr4b,
+            &pt1.id,
+            0,
+            "pgprom000001",
+            "PG promoted research",
+            2,
+            at + 33,
+        )? {
+            conversation_scopes::PromoteTurnOutcome::Promoted { task, session_id } => {
+                assert_eq!(session_id, "sess_pg_pr4b_2");
+                task
+            }
+            other => panic!("expected Promoted, got {other:?}"),
+        };
+        assert_eq!(
+            conversation_scopes::get_latest_task_by_session(w, WS, "sess_pg_pr4b_2")?
+                .map(|t| t.id),
+            Some(promoted_task.id.clone())
+        );
+        assert!(conversation_scopes::try_increment_task_milestone(
+            w,
+            WS,
+            &promoted_task.id,
+            1,
+            at + 34,
+        )?);
+        assert!(!conversation_scopes::try_increment_task_milestone(
+            w,
+            WS,
+            &promoted_task.id,
+            1,
+            at + 35,
+        )?);
+        // Resetting generation (G = 0 -> 1) keeps promoted research task Active.
+        let mh_pr4b = mutation_hash(&sh_pr4b, "pg_pr4b_reset").unwrap();
+        let _ = conversation_scopes::reset_generation(
+            w,
+            WS,
+            &ResetGeneration {
+                scope_hash: &sh_pr4b,
+                mutation_hash: &mh_pr4b,
+                suffix_tail: UUID_G1,
+                now_ms: at + 36,
+            },
+        )?;
+        assert!(matches!(
+            conversation_scopes::validate_live_scope_session_in(w, WS, "sess_pg_pr4b_2")?,
+            conversation_scopes::LiveScopeSessionState::Active {
+                role: conversation_scopes::ScopeSessionRole::PromotedResearch { ref task_id, task_generation: 0 },
+                ..
+            } if task_id == &promoted_task.id
+        ));
+        assert!(conversation_scopes::set_tool_scope(
+            w,
+            WS,
+            &sh_pr4b,
+            Some(&ts_pr4b_wide),
+            at + 37,
+        )?);
+        assert!(matches!(
+            conversation_scopes::validate_live_scope_session_in(w, WS, "sess_pg_pr4b_2")?,
+            conversation_scopes::LiveScopeSessionState::Denied {
+                reason: "scope_audience_widened"
+            }
+        ));
+        assert!(conversation_scopes::set_tool_scope(
+            w,
+            WS,
+            &sh_pr4b,
+            Some(&ts_pr4b_priv),
+            at + 38,
+        )?);
+        assert!(conversation_scopes::try_mark_task_final_delivered(
+            w,
+            WS,
+            &promoted_task.id,
+            at + 39,
+        )?);
+        assert!(!conversation_scopes::try_mark_task_final_delivered(
+            w,
+            WS,
+            &promoted_task.id,
+            at + 40,
+        )?);
+        assert!(conversation_scopes::transition_task_status(
+            w,
+            WS,
+            &promoted_task.id,
+            ScopeTaskStatus::Running,
+            ScopeTaskStatus::Completed,
+            None,
+            at + 41,
+        )?);
+        assert!(matches!(
+            conversation_scopes::validate_live_scope_session_in(w, WS, "sess_pg_pr4b_2")?,
+            conversation_scopes::LiveScopeSessionState::Denied {
+                reason: "scope_task_not_running"
+            }
+        ));
+        // Unmarked session attached to `conversation_scope_tasks.session_id` must fail closed.
+        let nobind_task = conversation_scopes::create_task(
+            w,
+            WS,
+            &NewScopeTask {
+                scope_hash: &sh_pr4b,
+                generation: 1,
+                task_kind: ScopeTaskKind::Research,
+                item_id: None,
+                session_id: Some("sess_pg_pr4b_nobind"),
+                ref_code: "pgprom000002",
+                origin: ScopeTaskOrigin::Promoted,
+                title: "Unmarked session",
+                workspace_key: None,
+                trigger_message_id: "pg_pr4b_m3",
+                trigger_external_id: None,
+                now_ms: at + 42,
+            },
+        )?;
+        assert!(matches!(
+            conversation_scopes::validate_live_scope_session_in(w, WS, "sess_pg_pr4b_nobind")?,
+            conversation_scopes::LiveScopeSessionState::Denied {
+                reason: "task_scope_session_missing_binding"
+            }
+        ));
+        assert!(conversation_scopes::transition_task_status(
+            w,
+            WS,
+            &nobind_task.id,
+            ScopeTaskStatus::Running,
+            ScopeTaskStatus::Cancelled,
+            None,
+            at + 43,
+        )?);
         Ok((sh_a, sh_b, turn1.id, task.id))
     })?;
 

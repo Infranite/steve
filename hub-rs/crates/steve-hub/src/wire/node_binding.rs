@@ -362,7 +362,10 @@ fn plan_scope_session(
         return Err(Mode(bot.perm_mode.clone()));
     }
     let prepare = PrepareKind::Scratch;
-    let base_resource = format!("scope:{}:{}", binding.scope_hash, binding.generation);
+    let base_resource = format!(
+        "scope:{}:{}:{}",
+        binding.scope_hash, binding.generation, s.id
+    );
     let original = prepared_as_on(store, node_id, &base_resource).map_err(|_| Unreadable)?;
     let resource =
         workspace_resource(&base_resource, original.as_ref(), &prepare).map_err(|_| Unreadable)?;

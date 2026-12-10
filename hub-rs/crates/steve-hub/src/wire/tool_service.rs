@@ -89,9 +89,17 @@ fn scope_spawn_task_tool() -> ToolDescriptor {
     }
 }
 
-fn scope_direct_descriptors(tier: steve_types::CommandToolTier) -> Vec<ToolDescriptor> {
+fn scope_direct_descriptors(
+    tier: steve_types::CommandToolTier,
+    role: &steve_store::conversation_scopes::ScopeSessionRole,
+) -> Vec<ToolDescriptor> {
     let mut out = vec![scope_send_tool()];
-    if tier == steve_types::CommandToolTier::FullReadOnly {
+    if tier == steve_types::CommandToolTier::FullReadOnly
+        && matches!(
+            role,
+            steve_store::conversation_scopes::ScopeSessionRole::Foreground
+        )
+    {
         out.push(scope_spawn_task_tool());
     }
     out
@@ -475,9 +483,13 @@ impl ToolService {
         Ok(state)
     }
 
-    async fn scope_registry(&self, scope: &steve_types::CommandToolScope) -> Registry {
+    async fn scope_registry(
+        &self,
+        scope: &steve_types::CommandToolScope,
+        role: &steve_store::conversation_scopes::ScopeSessionRole,
+    ) -> Registry {
         let mut direct_descriptors = super::research_mcp::im_descriptors();
-        direct_descriptors.extend(scope_direct_descriptors(scope.tier));
+        direct_descriptors.extend(scope_direct_descriptors(scope.tier, role));
         let im_entries = tool_registry::steve_entries(direct_descriptors.clone());
         if scope.tier == steve_types::CommandToolTier::SpaceOnly {
             let listed = im_entries.iter().map(|e| e.name.clone()).collect();
@@ -518,6 +530,7 @@ impl ToolService {
         s: steve_store::Session,
         binding: steve_store::conversation_scopes::ScopeSessionBinding,
         scope: steve_types::CommandToolScope,
+        role: steve_store::conversation_scopes::ScopeSessionRole,
         name: &str,
         args: Value,
     ) -> Result<String, String> {
@@ -534,21 +547,55 @@ impl ToolService {
                     super::diagnostics::ToolObservation::new(&self.mcp.store, &s, name);
                 observation
                     .run(async {
-                        let out = scope_rt
-                            .scope_send(
-                                channels,
-                                &s.workspace_id,
-                                &binding.scope_hash,
-                                binding.generation,
-                                req,
-                                channels.now(),
-                            )
-                            .await?;
+                        let out = match &role {
+                            steve_store::conversation_scopes::ScopeSessionRole::Foreground => {
+                                scope_rt
+                                    .scope_send(
+                                        channels,
+                                        &s.workspace_id,
+                                        &binding.scope_hash,
+                                        binding.generation,
+                                        &s.id,
+                                        req,
+                                        channels.now(),
+                                    )
+                                    .await?
+                            }
+                            steve_store::conversation_scopes::ScopeSessionRole::PromotedResearch {
+                                task_id,
+                                task_generation,
+                            } => {
+                                scope_rt
+                                    .scope_send_for_promoted_task(
+                                        channels,
+                                        &s.workspace_id,
+                                        &binding.scope_hash,
+                                        task_id,
+                                        *task_generation,
+                                        &s.id,
+                                        req,
+                                        channels.now(),
+                                    )
+                                    .await?
+                            }
+                        };
                         serde_json::to_string(&out).map_err(|e| format!("{SCOPE_SEND}: {e}"))
                     })
                     .await
             }
             SCOPE_SPAWN_TASK => {
+                if matches!(
+                    role,
+                    steve_store::conversation_scopes::ScopeSessionRole::PromotedResearch { .. }
+                ) {
+                    metrics::counter!(
+                        "steve_security_refusals_total",
+                        "boundary" => "scope_tool",
+                        "reason" => "promoted_research_spawn_forbidden"
+                    )
+                    .increment(1);
+                    return Err(super::research_mcp::REFUSED.into());
+                }
                 if scope.tier == steve_types::CommandToolTier::SpaceOnly {
                     metrics::counter!(
                         "steve_security_refusals_total",
@@ -588,11 +635,24 @@ impl ToolService {
                                 &s.workspace_id,
                                 &binding.scope_hash,
                                 binding.generation,
+                                &s.id,
                                 propose,
                                 req,
                                 channels.now(),
                             )
-                            .await?;
+                            .await
+                            .map_err(|err| match err {
+                                steve_channels::scope_runtime::tasks::ScopeSpawnCallError::PromotedResearchForbidden => {
+                                    metrics::counter!(
+                                        "steve_security_refusals_total",
+                                        "boundary" => "scope_tool",
+                                        "reason" => "promoted_research_spawn_forbidden"
+                                    )
+                                    .increment(1);
+                                    super::research_mcp::REFUSED.to_string()
+                                }
+                                steve_channels::scope_runtime::tasks::ScopeSpawnCallError::Message(msg) => msg,
+                            })?;
                         serde_json::to_string(&out).map_err(|e| format!("{SCOPE_SPAWN_TASK}: {e}"))
                     })
                     .await
@@ -631,24 +691,28 @@ impl ToolService {
                 let observation =
                     super::diagnostics::ToolObservation::new(&self.mcp.store, &s, &inner);
                 observation
-                    .run(self.call_scope_read_tool(&s, &binding, &scope, &inner, inner_args, true))
+                    .run(self.call_scope_read_tool(
+                        &s, &binding, &scope, &role, &inner, inner_args, true,
+                    ))
                     .await
             }
             _ => {
                 let observation =
                     super::diagnostics::ToolObservation::new(&self.mcp.store, &s, name);
                 observation
-                    .run(self.call_scope_read_tool(&s, &binding, &scope, name, args, false))
+                    .run(self.call_scope_read_tool(&s, &binding, &scope, &role, name, args, false))
                     .await
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn call_scope_read_tool(
         &self,
         s: &steve_store::Session,
         binding: &steve_store::conversation_scopes::ScopeSessionBinding,
         scope: &steve_types::CommandToolScope,
+        role: &steve_store::conversation_scopes::ScopeSessionRole,
         name: &str,
         args: Value,
         checked: bool,
@@ -927,15 +991,17 @@ impl ToolService {
         };
         let store = self.extra.store.clone();
         let ws = scope.ws.clone();
-        let scope_hash = binding.scope_hash.clone();
-        let generation = binding.generation;
+        let session_id = s.id.clone();
+        let entered_as_foreground = matches!(
+            role,
+            steve_store::conversation_scopes::ScopeSessionRole::Foreground
+        );
         let now_ms = steve_store::now();
         let recorded = tokio::task::spawn_blocking(move || {
-            steve_channels::scope_runtime::disclosure::record_foreground_knowledge_entry(
+            steve_channels::scope_runtime::disclosure::record_live_scope_knowledge_entry(
                 &store,
                 &ws,
-                &scope_hash,
-                generation,
+                &session_id,
                 &knowledge,
                 now_ms,
             )
@@ -943,16 +1009,18 @@ impl ToolService {
         .await;
         match recorded {
             Ok(Ok(
-                steve_channels::scope_runtime::disclosure::ForegroundKnowledgeDecision::Continue
-                | steve_channels::scope_runtime::disclosure::ForegroundKnowledgeDecision::Truncated,
+                steve_channels::scope_runtime::disclosure::LiveScopeKnowledgeDecision::Continue
+                | steve_channels::scope_runtime::disclosure::LiveScopeKnowledgeDecision::Truncated,
             )) => {
                 self.count(s, vec![tool_label], 0, 1);
                 Ok(output)
             }
             Ok(Ok(
-                steve_channels::scope_runtime::disclosure::ForegroundKnowledgeDecision::AbortStaleGeneration,
+                steve_channels::scope_runtime::disclosure::LiveScopeKnowledgeDecision::StaleForegroundGeneration,
             )) => {
-                if let Some(scope_rt) = self.extra.tools.channels.scope_runtime() {
+                if entered_as_foreground
+                    && let Some(scope_rt) = self.extra.tools.channels.scope_runtime()
+                {
                     scope_rt.abort_stale_generation(
                         &scope.ws,
                         &binding.scope_hash,
@@ -961,23 +1029,37 @@ impl ToolService {
                 }
                 Err("Conversation scope generation changed; tool result withheld.".into())
             }
+            Ok(Ok(
+                steve_channels::scope_runtime::disclosure::LiveScopeKnowledgeDecision::Withheld {
+                    reason,
+                },
+            )) => {
+                tracing::info!(
+                    session = %s.id,
+                    scope_hash = %binding.scope_hash,
+                    tool = %tool_label,
+                    reason,
+                    "scope session knowledge recording withheld tool output"
+                );
+                Err("Scope session is no longer active for this role; tool result withheld.".into())
+            }
             Ok(Err(err)) => {
                 tracing::warn!(
                     session = %s.id,
                     scope_hash = %binding.scope_hash,
                     tool = %tool_label,
-                    "failed to record foreground scope knowledge: {err}"
+                    "failed to record live scope knowledge: {err}"
                 );
-                Err("Failed to record foreground disclosure knowledge; tool result withheld.".into())
+                Err("Failed to record scope disclosure knowledge; tool result withheld.".into())
             }
             Err(err) => {
                 tracing::warn!(
                     session = %s.id,
                     scope_hash = %binding.scope_hash,
                     tool = %tool_label,
-                    "foreground scope knowledge task failed: {err}"
+                    "live scope knowledge task failed: {err}"
                 );
-                Err("Failed to record foreground disclosure knowledge; tool result withheld.".into())
+                Err("Failed to record scope disclosure knowledge; tool result withheld.".into())
             }
         }
     }
@@ -990,8 +1072,9 @@ impl ToolService {
             Ok(steve_store::conversation_scopes::LiveScopeSessionState::NotScope) => {}
             Ok(steve_store::conversation_scopes::LiveScopeSessionState::Active {
                 effective_tool_scope,
+                role,
                 ..
-            }) => return self.scope_registry(&effective_tool_scope).await,
+            }) => return self.scope_registry(&effective_tool_scope, &role).await,
             Ok(steve_store::conversation_scopes::LiveScopeSessionState::Denied { reason })
             | Err(reason) => {
                 tracing::warn!(session = %s.id, reason, "denying scope session tool registry");
@@ -1129,9 +1212,17 @@ impl ToolService {
                 Ok(steve_store::conversation_scopes::LiveScopeSessionState::Active {
                     binding,
                     effective_tool_scope,
+                    role,
                 }) => {
                     return self
-                        .call_scope_tool(s.clone(), *binding, *effective_tool_scope, name, args)
+                        .call_scope_tool(
+                            s.clone(),
+                            *binding,
+                            *effective_tool_scope,
+                            role,
+                            name,
+                            args,
+                        )
                         .await;
                 }
                 Ok(steve_store::conversation_scopes::LiveScopeSessionState::Denied { reason })

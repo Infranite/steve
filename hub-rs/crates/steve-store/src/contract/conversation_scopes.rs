@@ -1027,19 +1027,46 @@ pub enum ScopeSessionLookup {
     Invalid { reason: &'static str },
 }
 
+/// Execution role assigned to a validated active persistent conversation scope session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeSessionRole {
+    /// Current foreground turn session for `(binding.scope_hash, binding.generation)`.
+    Foreground,
+    /// Former foreground session auto-promoted to a running background `research` task.
+    PromotedResearch {
+        task_id: String,
+        task_generation: i64,
+    },
+}
+
 /// Live authorization decision for a session across Hub approval, node binding, and tool dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveScopeSessionState {
     /// Ordinary (non-scope) session.
     NotScope,
-    /// Active read-only scope session whose binding matches the open live scope generation.
+    /// Active read-only scope session whose binding matches the open live scope (or a running
+    /// promoted background research task originated from that scope).
     Active {
         binding: Box<ScopeSessionBinding>,
         effective_tool_scope: Box<CommandToolScope>,
+        role: ScopeSessionRole,
     },
-    /// Scope session whose binding is invalid, missing `tool_scope`, non-open, or stale-generation.
+    /// Scope session whose binding is invalid, missing `tool_scope`, non-open, superseded,
+    /// audience-widened, or stale-generation.
     /// Callers MUST fail closed (never fall through to unrestricted Bot permissions or tools).
     Denied { reason: &'static str },
+}
+
+/// Outcome of atomically promoting the active foreground running turn into a background
+/// `ScopeTaskKind::Research` task without advancing `conversation_scopes.generation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum PromoteTurnOutcome {
+    Promoted { task: ScopeTask, session_id: String },
+    CapExceeded,
+    NotRunning,
+    StaleGeneration,
+    ScopeNotOpen,
 }
 
 fn boundary_breadth_rank(boundary: CommandBoundary) -> u8 {
@@ -1058,6 +1085,22 @@ fn disclosure_strictness_rank(level: Level) -> u8 {
         Level::Reasoning => 2,
         Level::Never => 3,
     }
+}
+
+/// Returns `true` when moving from `bound` to `live` drifts scope identity, widens audience
+/// visibility, or narrows the command tool tier from `FullReadOnly` to `SpaceOnly`.
+///
+/// Shared between live scope session authorization (notably promoted background `research` tasks
+/// that may outlive foreground turns) and channel scope reset checks.
+pub fn scope_audience_widened(bound: &CommandToolScope, live: &CommandToolScope) -> bool {
+    bound.ws != live.ws
+        || bound.space_id != live.space_id
+        || bound.connection_id != live.connection_id
+        || bound.user_id != live.user_id
+        || boundary_breadth_rank(live.boundary) > boundary_breadth_rank(bound.boundary)
+        || (bound.owner_only && !live.owner_only)
+        || (!bound.external_or_unknown && live.external_or_unknown)
+        || (bound.tier == CommandToolTier::FullReadOnly && live.tier == CommandToolTier::SpaceOnly)
 }
 
 /// Intersects the session-creation `CommandToolScope` snapshot with the live scope snapshot,
@@ -1234,8 +1277,12 @@ pub fn read_scope_session_binding(
     store.read(|r| read_scope_session_binding_in(r, ws, session_id))
 }
 
-/// Validates a session's immutable scope binding against the current `conversation_scopes` row.
-/// Also fails closed if a session is linked via `active_session_id` without its initial binding.
+/// Validates a session's immutable scope binding against the current `conversation_scopes` row and
+/// any linked `conversation_scope_tasks` row. Fails closed if a session is linked via
+/// `active_session_id` or `conversation_scope_tasks.session_id` without its initial binding, if
+/// multiple task rows reference the same `session_id`, if a foreground session was superseded in
+/// the same generation, or if a promoted research task is no longer running or experienced audience
+/// widening.
 pub fn validate_live_scope_session_in(
     r: &mut impl Read,
     ws: &str,
@@ -1247,6 +1294,20 @@ pub fn validate_live_scope_session_in(
                 return Ok(LiveScopeSessionState::Denied {
                     reason: "active_scope_session_missing_binding",
                 });
+            }
+            match get_latest_task_by_session(r, ws, session_id) {
+                Ok(Some(_)) => {
+                    return Ok(LiveScopeSessionState::Denied {
+                        reason: "task_scope_session_missing_binding",
+                    });
+                }
+                Err(StoreError::Conflict(_)) => {
+                    return Ok(LiveScopeSessionState::Denied {
+                        reason: "scope_task_ambiguous",
+                    });
+                }
+                Err(err) => return Err(err),
+                Ok(None) => {}
             }
             return Ok(LiveScopeSessionState::NotScope);
         }
@@ -1270,11 +1331,53 @@ pub fn validate_live_scope_session_in(
             reason: "scope_not_open",
         });
     }
-    if scope.generation != binding.generation {
-        return Ok(LiveScopeSessionState::Denied {
-            reason: "scope_generation_stale",
-        });
-    }
+    let linked_task = match get_latest_task_by_session(r, ws, session_id) {
+        Ok(task) => task,
+        Err(StoreError::Conflict(_)) => {
+            return Ok(LiveScopeSessionState::Denied {
+                reason: "scope_task_ambiguous",
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    let role = if let Some(task) = linked_task {
+        if task.task_kind != ScopeTaskKind::Research
+            || task.scope_hash != binding.scope_hash
+            || task.generation != binding.generation
+        {
+            return Ok(LiveScopeSessionState::Denied {
+                reason: "scope_task_binding_mismatch",
+            });
+        }
+        if scope.generation < binding.generation {
+            return Ok(LiveScopeSessionState::Denied {
+                reason: "scope_generation_stale",
+            });
+        }
+        if task.status != ScopeTaskStatus::Running {
+            return Ok(LiveScopeSessionState::Denied {
+                reason: "scope_task_not_running",
+            });
+        }
+        ScopeSessionRole::PromotedResearch {
+            task_id: task.id,
+            task_generation: task.generation,
+        }
+    } else {
+        if scope.generation != binding.generation {
+            return Ok(LiveScopeSessionState::Denied {
+                reason: "scope_generation_stale",
+            });
+        }
+        if scope.active_session_id.is_some()
+            && scope.active_session_id.as_deref() != Some(session_id)
+        {
+            return Ok(LiveScopeSessionState::Denied {
+                reason: "scope_session_superseded",
+            });
+        }
+        ScopeSessionRole::Foreground
+    };
     let Some(live_ts) = scope.tool_scope.as_ref() else {
         return Ok(LiveScopeSessionState::Denied {
             reason: "missing_live_tool_scope",
@@ -1293,9 +1396,17 @@ pub fn validate_live_scope_session_in(
             reason: "tool_scope_row_mismatch",
         });
     }
+    if matches!(role, ScopeSessionRole::PromotedResearch { .. })
+        && scope_audience_widened(binding_ts, live_ts)
+    {
+        return Ok(LiveScopeSessionState::Denied {
+            reason: "scope_audience_widened",
+        });
+    }
     Ok(LiveScopeSessionState::Active {
         binding: Box::new(binding),
         effective_tool_scope: Box::new(effective_tool_scope),
+        role,
     })
 }
 
@@ -2286,6 +2397,48 @@ pub fn list_turns_by_scope_status(
     r.all(&q, turn_from_row)
 }
 
+/// Builds the workspace-scoped query fetching up to `limit` most recent turns strictly preceding
+/// `before_turn_seq` in `(scope_hash, generation)`.
+pub(crate) fn list_prior_turns_in_generation_query(
+    ws: &str,
+    scope_hash: &str,
+    generation: i64,
+    before_turn_seq: i64,
+    limit: u64,
+) -> SelectStatement {
+    let mut q = Query::select();
+    q.columns(TURN_COLUMNS)
+        .from("conversation_scope_turns")
+        .and_where(Expr::col("scope_hash").eq(scope_hash))
+        .and_where(Expr::col("generation").eq(generation))
+        .and_where(Expr::col("turn_seq").lt(before_turn_seq))
+        .and_where(scope_in_ws_exists("conversation_scope_turns", ws))
+        .order_by("turn_seq", Order::Desc)
+        .order_by("id", Order::Desc)
+        .limit(limit);
+    q
+}
+
+/// Lists up to `limit` recent turns in `(ws, scope_hash, generation)` with `turn_seq <
+/// before_turn_seq`, returned in ascending `(turn_seq, id)` order for bounded checkpoint assembly.
+pub fn list_prior_turns_in_generation(
+    r: &mut impl Read,
+    ws: &str,
+    scope_hash: &str,
+    generation: i64,
+    before_turn_seq: i64,
+    limit: u64,
+) -> Result<Vec<ScopeTurn>> {
+    let Some(limit) = clamp_list_limit(limit) else {
+        return Ok(Vec::new());
+    };
+    let q =
+        list_prior_turns_in_generation_query(ws, scope_hash, generation, before_turn_seq, limit);
+    let mut rows = r.all(&q, turn_from_row)?;
+    rows.reverse();
+    Ok(rows)
+}
+
 /// Under the Level-2 scope row lock, checks that `scope_hash` is effectively `open` and has no
 /// `running` turn in its current generation, then atomically transitions the earliest `queued`
 /// turn of `scope.generation` (`turn_seq ASC, created_at ASC, id ASC`) to `running`.
@@ -2442,6 +2595,161 @@ pub fn transition_turn_status(
     }
     let changed = w.exec(&q)?;
     Ok(changed > 0)
+}
+
+/// Updates `route_kind` and `target_item_id` for a currently `running` turn in `ws` matching
+/// `expected_generation` under the Level-2 scope row lock.
+pub fn update_turn_route(
+    w: &mut W<'_>,
+    ws: &str,
+    id: &str,
+    expected_generation: i64,
+    route_kind: TurnRouteKind,
+    target_item_id: Option<&str>,
+) -> Result<bool> {
+    if expected_generation < 0 {
+        return Err(rejected("expected turn generation must be >= 0"));
+    }
+    let scope_hash: Option<String> = w.one(
+        Query::select()
+            .column("scope_hash")
+            .from("conversation_scope_turns")
+            .and_where(Expr::col("id").eq(id))
+            .and_where(scope_in_ws_exists("conversation_scope_turns", ws)),
+        |row| row.get(0),
+    )?;
+    let Some(scope_hash) = scope_hash else {
+        return Ok(false);
+    };
+    lock_scope_row(w, ws, &scope_hash)?;
+    if let Some(item_id) = target_item_id {
+        ensure_entity_in_workspace(w, "items", item_id, ws, "target item not found")?;
+    }
+    let changed = w.exec(
+        Query::update()
+            .table("conversation_scope_turns")
+            .value("route_kind", route_kind.as_str())
+            .value("target_item_id", target_item_id)
+            .and_where(Expr::col("id").eq(id))
+            .and_where(Expr::col("scope_hash").eq(scope_hash.as_str()))
+            .and_where(Expr::col("generation").eq(expected_generation))
+            .and_where(Expr::col("status").eq(TurnStatus::Running.as_str()))
+            .and_where(scope_in_ws_exists("conversation_scope_turns", ws)),
+    )?;
+    Ok(changed > 0)
+}
+
+/// Atomically transitions a currently `running` foreground turn (with `final_sent == false` and a
+/// bound `active_session_id`) into `TurnStatus::Promoted`, inserts a running
+/// `ScopeTaskKind::Research` row inheriting `scope.knowledge_truncated`, and clears
+/// `conversation_scopes.active_session_id` without advancing `scope.generation`.
+#[allow(clippy::too_many_arguments)]
+pub fn promote_running_turn_to_research_task(
+    w: &mut W<'_>,
+    ws: &str,
+    scope_hash: &str,
+    turn_id: &str,
+    expected_generation: i64,
+    ref_code: &str,
+    title: &str,
+    max_running: usize,
+    now_ms: i64,
+) -> Result<PromoteTurnOutcome> {
+    validate_sha256_hex("scope_hash", scope_hash).map_err(map_val_err)?;
+    if expected_generation < 0 {
+        return Err(rejected("expected turn generation must be >= 0"));
+    }
+    let effective_max = max_running.min(MAX_BACKGROUND_TASKS_CEILING);
+    lock_scope_row(w, ws, scope_hash)?;
+    let scope = get(w, ws, scope_hash)?
+        .ok_or_else(|| StoreError::NotFound("conversation scope not found"))?;
+    if scope.effective_state() != ScopeState::Open {
+        return Ok(PromoteTurnOutcome::ScopeNotOpen);
+    }
+    if scope.generation != expected_generation {
+        return Ok(PromoteTurnOutcome::StaleGeneration);
+    }
+    let Some(turn) = get_turn(w, ws, turn_id)? else {
+        return Ok(PromoteTurnOutcome::NotRunning);
+    };
+    if turn.scope_hash != scope_hash {
+        return Ok(PromoteTurnOutcome::NotRunning);
+    }
+    if turn.generation != expected_generation {
+        return Ok(PromoteTurnOutcome::StaleGeneration);
+    }
+    if turn.status != TurnStatus::Running || turn.final_sent {
+        return Ok(PromoteTurnOutcome::NotRunning);
+    }
+    let Some(busy_sid) = scope.active_session_id.clone() else {
+        return Ok(PromoteTurnOutcome::NotRunning);
+    };
+    if get_latest_task_by_session(w, ws, &busy_sid)?.is_some() {
+        return Ok(PromoteTurnOutcome::NotRunning);
+    }
+    ensure_entity_in_workspace(w, "sessions", &busy_sid, ws, "task session not found")?;
+    let running_count: i64 = w
+        .one(
+            Query::select()
+                .expr(Func::count(Expr::col("id")))
+                .from("conversation_scope_tasks")
+                .and_where(Expr::col("scope_hash").eq(scope_hash))
+                .and_where(Expr::cust(SQL_TASK_RUNNING_PREDICATE)),
+            |row| row.get(0),
+        )?
+        .unwrap_or(0);
+    if running_count < 0 || running_count as usize >= effective_max {
+        return Ok(PromoteTurnOutcome::CapExceeded);
+    }
+    let new_task = NewScopeTask {
+        scope_hash,
+        generation: expected_generation,
+        task_kind: ScopeTaskKind::Research,
+        item_id: None,
+        session_id: Some(busy_sid.as_str()),
+        ref_code,
+        origin: ScopeTaskOrigin::Promoted,
+        title,
+        workspace_key: None,
+        trigger_message_id: &turn.trigger_message_id,
+        trigger_external_id: turn.trigger_external_id.as_deref(),
+        now_ms,
+    };
+    validate_new_scope_task(&new_task)?;
+    let promoted = transition_turn_status(
+        w,
+        ws,
+        turn_id,
+        TurnStatus::Running,
+        expected_generation,
+        TurnStatus::Promoted,
+        None,
+        None,
+    )?;
+    if !promoted {
+        return Ok(PromoteTurnOutcome::NotRunning);
+    }
+    let id = insert_scope_task_row(w, &new_task, i64::from(scope.knowledge_truncated))?;
+    let cleared = w.exec(
+        Query::update()
+            .table("conversation_scopes")
+            .value("active_session_id", Option::<String>::None)
+            .value("updated_at", now_ms)
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("scope_hash").eq(scope_hash))
+            .and_where(Expr::col("generation").eq(expected_generation)),
+    )?;
+    if cleared == 0 {
+        return Err(StoreError::Conflict(
+            "conversation scope generation changed while promoting turn".into(),
+        ));
+    }
+    let task = get_task_unchecked(w, &id)?
+        .ok_or_else(|| StoreError::NotFound("scope task missing after promote"))?;
+    Ok(PromoteTurnOutcome::Promoted {
+        task,
+        session_id: busy_sid,
+    })
 }
 
 /// Updates a turn's lifecycle `status`, optional `target_item_id` (verified in `ws`), and `delivered_at`.
@@ -2895,6 +3203,39 @@ pub fn get_task_by_item(r: &mut impl Read, ws: &str, item_id: &str) -> Result<Op
     Ok(Some(task))
 }
 
+/// Builds the workspace-scoped lookup query backed by `conversation_scope_tasks_session`.
+/// Fetches up to 2 rows so callers detect ambiguous duplicate session bindings and fail closed.
+pub(crate) fn get_latest_task_by_session_query(ws: &str, session_id: &str) -> SelectStatement {
+    let mut q = Query::select();
+    q.columns(TASK_COLUMNS)
+        .from("conversation_scope_tasks")
+        .and_where(Expr::col("session_id").is_not_null())
+        .and_where(Expr::col("session_id").eq(session_id))
+        .and_where(scope_in_ws_exists("conversation_scope_tasks", ws))
+        .order_by("created_at", Order::Desc)
+        .order_by("id", Order::Desc)
+        .limit(2);
+    q
+}
+
+/// Looks up the unique background [`ScopeTask`] in `ws` bound to `session_id` via
+/// `conversation_scope_tasks_session`. Fails closed with `StoreError::Conflict` if more than one
+/// row references the same `session_id`.
+pub fn get_latest_task_by_session(
+    r: &mut impl Read,
+    ws: &str,
+    session_id: &str,
+) -> Result<Option<ScopeTask>> {
+    let q = get_latest_task_by_session_query(ws, session_id);
+    let mut rows = r.all(&q, task_from_row)?;
+    if rows.len() > 1 {
+        return Err(StoreError::Conflict(
+            "multiple conversation scope tasks bound to the same session".into(),
+        ));
+    }
+    Ok(rows.pop())
+}
+
 /// Finds the currently running task in `ws` locking `workspace_key` via
 /// `conversation_scope_tasks_workspace_busy` (returns `None` when held by another workspace so
 /// metadata never leaks across tenants).
@@ -3139,6 +3480,86 @@ pub fn increment_task_milestone(w: &mut W<'_>, ws: &str, id: &str, now_ms: i64) 
             .value("milestone_count", Expr::col("milestone_count").add(1_i64))
             .value("updated_at", now_ms)
             .and_where(Expr::col("id").eq(id))
+            .and_where(scope_in_ws_exists("conversation_scope_tasks", ws)),
+    )?;
+    Ok(changed > 0)
+}
+
+/// Atomically checks `status = 'running' AND result_delivered_at IS NULL AND milestone_count <
+/// max_appends` and increments `milestone_count` by 1 under the Level-2 scope lock followed by the
+/// Level-3 task lock.
+pub fn try_increment_task_milestone(
+    w: &mut W<'_>,
+    ws: &str,
+    task_id: &str,
+    max_appends: i64,
+    now_ms: i64,
+) -> Result<bool> {
+    if max_appends <= 0 {
+        return Ok(false);
+    }
+    let scope_hash: Option<String> = w.one(
+        Query::select()
+            .column("scope_hash")
+            .from("conversation_scope_tasks")
+            .and_where(Expr::col("id").eq(task_id))
+            .and_where(scope_in_ws_exists("conversation_scope_tasks", ws)),
+        |row| row.get(0),
+    )?;
+    let Some(scope_hash) = scope_hash else {
+        return Ok(false);
+    };
+    lock_scope_row(w, ws, &scope_hash)?;
+    lock_task_row(w, task_id)?;
+    let changed = w.exec(
+        Query::update()
+            .table("conversation_scope_tasks")
+            .value(
+                "milestone_count",
+                Expr::col("milestone_count").add(Expr::Constant(1_i64.into())),
+            )
+            .value("updated_at", now_ms)
+            .and_where(Expr::col("id").eq(task_id))
+            .and_where(Expr::col("scope_hash").eq(scope_hash.as_str()))
+            .and_where(Expr::col("status").eq(ScopeTaskStatus::Running.as_str()))
+            .and_where(Expr::col("result_delivered_at").is_null())
+            .and_where(Expr::col("milestone_count").lt(max_appends))
+            .and_where(scope_in_ws_exists("conversation_scope_tasks", ws)),
+    )?;
+    Ok(changed > 0)
+}
+
+/// Atomically records `result_delivered_at = now_ms` when a task in `ws` is still `running` and
+/// has not yet recorded final delivery, under the Level-2 scope lock followed by the Level-3 task
+/// lock.
+pub fn try_mark_task_final_delivered(
+    w: &mut W<'_>,
+    ws: &str,
+    task_id: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    let scope_hash: Option<String> = w.one(
+        Query::select()
+            .column("scope_hash")
+            .from("conversation_scope_tasks")
+            .and_where(Expr::col("id").eq(task_id))
+            .and_where(scope_in_ws_exists("conversation_scope_tasks", ws)),
+        |row| row.get(0),
+    )?;
+    let Some(scope_hash) = scope_hash else {
+        return Ok(false);
+    };
+    lock_scope_row(w, ws, &scope_hash)?;
+    lock_task_row(w, task_id)?;
+    let changed = w.exec(
+        Query::update()
+            .table("conversation_scope_tasks")
+            .value("result_delivered_at", now_ms)
+            .value("updated_at", now_ms)
+            .and_where(Expr::col("id").eq(task_id))
+            .and_where(Expr::col("scope_hash").eq(scope_hash.as_str()))
+            .and_where(Expr::col("status").eq(ScopeTaskStatus::Running.as_str()))
+            .and_where(Expr::col("result_delivered_at").is_null())
             .and_where(scope_in_ws_exists("conversation_scope_tasks", ws)),
     )?;
     Ok(changed > 0)

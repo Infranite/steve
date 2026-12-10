@@ -343,12 +343,198 @@ pub struct SayTo {
     pub refs: Vec<ThreadRef>,
 }
 
-/// Optional per-turn offer, structured-reference, and retry options passed into the thread router.
+/// Maximum retries when the thread router returns unusable (malformed/invalid) output.
+/// One retry recovers occasional bad JSON without hiding persistent failures or stalling turns.
+pub(super) const ROUTE_UNUSABLE_OUTPUT_MAX_RETRIES: u32 = 1;
+/// Maximum retries when a tool-less router call fails with `GatewayError::NeedsTools`.
+/// One deterministic retry (preferring an alternate model if available, plus an explicit tool-ban
+/// reminder) recovers occasional model slips without looping or reclassifying to research.
+pub(super) const ROUTE_NEEDS_TOOLS_MAX_RETRIES: u32 = 1;
+
+/// Prefix isolating promoted background `research` tasks from workspace `items.id` inside the
+/// router allowlist and focus list.
+const SCOPE_RESEARCH_TASK_PREFIX: &str = "task:";
+
+/// Active background task presented to the owner-scope router (#1276).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeRouteTask {
+    Item {
+        item_id: String,
+        ref_code: String,
+        title: String,
+        status: String,
+        origin: String,
+    },
+    ResearchTask {
+        ref_code: String,
+        title: String,
+        origin: String,
+    },
+}
+
+impl ScopeRouteTask {
+    fn ref_code(&self) -> &str {
+        match self {
+            Self::Item { ref_code, .. } | Self::ResearchTask { ref_code, .. } => ref_code,
+        }
+    }
+}
+
+/// Verified target emitted when the owner-scope router picks `supplement` (or `status`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeRouteTarget {
+    Item { item_id: String },
+    ResearchTask { ref_code: String },
+}
+
+/// Allowed routing classification inside an owner persistent conversation scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeRouteKind {
+    Answer,
+    Research,
+    Item,
+    Supplement,
+    Ask,
+    Status,
+}
+
+impl ScopeRouteKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Answer => "answer",
+            Self::Research => "research",
+            Self::Item => "item",
+            Self::Supplement => "supplement",
+            Self::Ask => "ask",
+            Self::Status => "status",
+        }
+    }
+}
+
+/// Compact prior turn utterance passed to [`Core::route_scope_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeRouteSaid {
+    pub author: String,
+    pub text: String,
+}
+
+/// Input contract for [`Core::route_scope_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeRouteRequest {
+    pub ws: String,
+    pub text: String,
+    pub history: Vec<ScopeRouteSaid>,
+    pub active_tasks: Vec<ScopeRouteTask>,
+    pub refs: Vec<ThreadRef>,
+    /// Strips workspace-wide projects, bots, and tags from router context for external/unknown or
+    /// `SpaceOnly` scopes.
+    pub isolate_workspace_catalog: bool,
+}
+
+/// Resolved routing decision returned by [`Core::route_scope_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeRouteOutcome {
+    pub kind: ScopeRouteKind,
+    pub target: Option<ScopeRouteTarget>,
+    pub title: String,
+    pub goal: String,
+    pub reply: String,
+    pub project: Option<String>,
+    /// True when the caller should list running tasks (`ref_code` + title) for owner disambiguation.
+    pub needs_task_clarify: bool,
+    pub used_model: bool,
+}
+
+/// Typed failure surfaced by [`Core::route_scope_turn`] (never silently converted into an `Item`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeRouteError {
+    LocalNodeUpdating(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for ScopeRouteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LocalNodeUpdating(msg) | Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ScopeRouteError {}
+
+/// Optional per-turn offer, structured-reference, scope focus override, and retry options passed
+/// into the thread router.
 #[derive(Default)]
 pub(crate) struct RouteTurnContext<'a> {
     pub active_offers: Option<gateway::ActiveOfferContext>,
     pub refs: &'a [ThreadRef],
+    pub focus_override: Option<Vec<gateway::FocusItem>>,
+    pub extra_item_ids: &'a [String],
+    pub scope_isolated: bool,
+    pub strip_workspace_catalog: bool,
     pub options: gateway::RouteOptions<'a>,
+}
+
+pub(crate) enum RouteRetryOutcome {
+    Routed(Box<Route>),
+    Stopped,
+}
+
+pub(crate) struct RouteRetryParams<'a> {
+    pub run_id: &'a str,
+    pub ws: &'a str,
+    pub text: &'a str,
+    pub history: &'a [Said],
+    pub promote: bool,
+    pub guest: bool,
+    pub active_offers: Option<gateway::ActiveOfferContext>,
+    pub refs: &'a [ThreadRef],
+    pub focus_override: Option<Vec<gateway::FocusItem>>,
+    pub extra_item_ids: &'a [String],
+    pub scope_isolated: bool,
+    pub strip_workspace_catalog: bool,
+}
+
+fn text_contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    !needle.is_empty()
+        && haystack
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
+}
+
+fn resolve_scope_route_target(
+    raw: Option<&str>,
+    active_tasks: &[ScopeRouteTask],
+) -> Option<ScopeRouteTarget> {
+    let trimmed = raw?.trim().trim_start_matches('#');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let prefix_len = SCOPE_RESEARCH_TASK_PREFIX.len();
+    if trimmed.len() > prefix_len
+        && trimmed.is_char_boundary(prefix_len)
+        && trimmed[..prefix_len].eq_ignore_ascii_case(SCOPE_RESEARCH_TASK_PREFIX)
+    {
+        let raw_ref = trimmed[prefix_len..].trim();
+        return active_tasks.iter().find_map(|task| match task {
+            ScopeRouteTask::ResearchTask { ref_code, .. }
+                if ref_code.eq_ignore_ascii_case(raw_ref) =>
+            {
+                Some(ScopeRouteTarget::ResearchTask {
+                    ref_code: ref_code.clone(),
+                })
+            }
+            _ => None,
+        });
+    }
+    active_tasks.iter().find_map(|task| match task {
+        ScopeRouteTask::Item { item_id, .. } if item_id.eq_ignore_ascii_case(trimmed) => {
+            Some(ScopeRouteTarget::Item {
+                item_id: item_id.clone(),
+            })
+        }
+        _ => None,
+    })
 }
 
 /// Outcome returned after submitting a message to a thread space.
@@ -1605,12 +1791,273 @@ impl Core {
         let mut c = self.route_ctx_for_team(ws, guest, None)?;
         c.active_offers = extra.active_offers;
         c.refs = extra.refs.to_vec();
+        if let Some(focus) = extra.focus_override {
+            c.focus = focus;
+        }
+        if extra.scope_isolated {
+            c.recent_items.clear();
+            c.pending.clear();
+            c.researching = false;
+            c.items.clear();
+        }
+        for id in extra.extra_item_ids {
+            if !c.items.iter().any(|existing| existing == id) {
+                c.items.push(id.clone());
+            }
+        }
+        if extra.strip_workspace_catalog {
+            c.projects.clear();
+            c.bots.clear();
+            c.tags.clear();
+            c.steve_project = None;
+        }
         Ok(crate::stats::tagged(
             "route",
             ws,
             gateway::route_with_options(self.gw(), &c, text, history, promote, extra.options),
         )
         .await)
+    }
+
+    /// Runs [`Self::route_in_with_context`] with the shared single-retry contract for
+    /// `RouteError::UnusableOutput` and `GatewayError::NeedsTools` (enforcing `exclude_model`,
+    /// `no_tools_reminder`, and `steve_router_retries_total`).
+    pub(crate) async fn route_with_needs_tools_retry<F>(
+        &self,
+        params: RouteRetryParams<'_>,
+        mut stop_fut: F,
+    ) -> Result<RouteRetryOutcome>
+    where
+        F: std::future::Future<Output = ()> + Unpin,
+    {
+        let mut unusable_retries = 0u32;
+        let mut needs_tools_retries = 0u32;
+        let mut excluded_model: Option<String> = None;
+        let mut no_tools_reminder = false;
+        loop {
+            let options = gateway::RouteOptions {
+                exclude_model: excluded_model.as_deref(),
+                no_tools_reminder,
+            };
+            let routed = tokio::select! {
+                res = self.route_in_with_context(
+                    params.ws,
+                    params.text,
+                    params.history,
+                    params.promote,
+                    params.guest,
+                    RouteTurnContext {
+                        active_offers: params.active_offers.clone(),
+                        refs: params.refs,
+                        focus_override: params.focus_override.clone(),
+                        extra_item_ids: params.extra_item_ids,
+                        scope_isolated: params.scope_isolated,
+                        strip_workspace_catalog: params.strip_workspace_catalog,
+                        options,
+                    },
+                ) => res,
+                _ = &mut stop_fut => return Ok(RouteRetryOutcome::Stopped),
+            };
+            match routed {
+                Ok(Ok(r)) => return Ok(RouteRetryOutcome::Routed(Box::new(r))),
+                Ok(Err(ref attempt_err))
+                    if matches!(attempt_err.error, gateway::RouteError::UnusableOutput(_))
+                        && unusable_retries < ROUTE_UNUSABLE_OUTPUT_MAX_RETRIES =>
+                {
+                    unusable_retries += 1;
+                    tracing::warn!(
+                        run = params.run_id,
+                        ws = params.ws,
+                        attempt = unusable_retries,
+                        "thread router returned unusable output ({}); retrying",
+                        attempt_err.error
+                    );
+                    metrics::counter!(
+                        "steve_router_retries_total",
+                        "reason" => "unusable_output"
+                    )
+                    .increment(1);
+                }
+                Ok(Err(ref attempt_err))
+                    if matches!(
+                        attempt_err.error,
+                        gateway::RouteError::ModelCall(gateway::GatewayError::NeedsTools)
+                    ) && needs_tools_retries < ROUTE_NEEDS_TOOLS_MAX_RETRIES =>
+                {
+                    needs_tools_retries += 1;
+                    excluded_model =
+                        (!attempt_err.model.is_empty()).then(|| attempt_err.model.clone());
+                    no_tools_reminder = true;
+                    tracing::warn!(
+                        run = params.run_id,
+                        ws = params.ws,
+                        attempt = needs_tools_retries,
+                        harness = %attempt_err.harness,
+                        model = %attempt_err.model,
+                        exclude_model = ?excluded_model,
+                        "thread router attempted tool use under tools_off; retrying once"
+                    );
+                    metrics::counter!(
+                        "steve_router_retries_total",
+                        "reason" => "needs_tools"
+                    )
+                    .increment(1);
+                }
+                Ok(Err(attempt_err)) => return Err(attempt_err.error.into()),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Classifies an inbound owner turn inside a persistent IM conversation scope by reusing the
+    /// shared `tools_off`-enforced thread router retry loop and [`decide::for_owner_command_scope`].
+    pub async fn route_scope_turn(
+        &self,
+        req: ScopeRouteRequest,
+    ) -> std::result::Result<ScopeRouteOutcome, ScopeRouteError> {
+        let mentions_active_ref = req
+            .active_tasks
+            .iter()
+            .any(|task| text_contains_ascii_ci(&req.text, task.ref_code()));
+        if decide::obvious_reply(&req.text, false) && req.refs.is_empty() && !mentions_active_ref {
+            return Ok(ScopeRouteOutcome {
+                kind: ScopeRouteKind::Answer,
+                target: None,
+                title: String::new(),
+                goal: req.text,
+                reply: String::new(),
+                project: None,
+                needs_task_clarify: false,
+                used_model: false,
+            });
+        }
+        let mut focus_override = Vec::with_capacity(req.active_tasks.len());
+        let mut extra_item_ids = Vec::with_capacity(req.active_tasks.len());
+        for task in &req.active_tasks {
+            match task {
+                ScopeRouteTask::Item {
+                    item_id,
+                    title,
+                    status,
+                    origin,
+                    ..
+                } => {
+                    focus_override.push(FocusItem {
+                        id: item_id.clone(),
+                        title: title.clone(),
+                        status: status.clone(),
+                        origin: origin.clone(),
+                    });
+                    // `gateway::parse_route` uppercases candidate ids before matching `RouteCtx::items`.
+                    extra_item_ids.push(item_id.to_ascii_uppercase());
+                }
+                ScopeRouteTask::ResearchTask {
+                    ref_code,
+                    title,
+                    origin,
+                } => {
+                    focus_override.push(FocusItem {
+                        id: format!("{SCOPE_RESEARCH_TASK_PREFIX}{ref_code}"),
+                        title: title.clone(),
+                        status: "running_research".to_string(),
+                        origin: origin.clone(),
+                    });
+                    extra_item_ids.push(format!(
+                        "{}{}",
+                        SCOPE_RESEARCH_TASK_PREFIX.to_ascii_uppercase(),
+                        ref_code.to_ascii_uppercase()
+                    ));
+                }
+            }
+        }
+        let history: Vec<Said> = req
+            .history
+            .into_iter()
+            .map(|entry| Said {
+                author: entry.author,
+                text: entry.text,
+            })
+            .collect();
+        let routed = self
+            .route_with_needs_tools_retry(
+                RouteRetryParams {
+                    run_id: "scope_route",
+                    ws: &req.ws,
+                    text: &req.text,
+                    history: &history,
+                    promote: false,
+                    guest: false,
+                    active_offers: None,
+                    refs: &req.refs,
+                    focus_override: Some(focus_override),
+                    extra_item_ids: &extra_item_ids,
+                    scope_isolated: true,
+                    strip_workspace_catalog: req.isolate_workspace_catalog,
+                },
+                std::future::pending(),
+            )
+            .await
+            .map_err(|err| match err {
+                crate::CoreError::Gateway(gateway::GatewayError::LocalNodeUpdating)
+                | crate::CoreError::Route(gateway::RouteError::ModelCall(
+                    gateway::GatewayError::LocalNodeUpdating,
+                )) => ScopeRouteError::LocalNodeUpdating(err.to_string()),
+                other => ScopeRouteError::Failed(other.to_string()),
+            })?;
+        let r = match routed {
+            RouteRetryOutcome::Routed(r) => *r,
+            RouteRetryOutcome::Stopped => {
+                return Err(ScopeRouteError::Failed("scope route cancelled".to_string()));
+            }
+        };
+        if r.item_ref_rejected || r.relations_rejected > 0 {
+            record_route_ref_rejected("model");
+        }
+        let base = decide::decide(&r, &req.text, decide::DecideCtx { named_bot: false });
+        let mut decision = decide::for_owner_command_scope(base, &r, req.active_tasks.len());
+        if decision.kind == "answer"
+            && (decide::needs_machine_tools(&req.text) || decide::wants_lookup_research(&r))
+        {
+            decision.kind = "research".into();
+        }
+        let (kind, target, needs_task_clarify) = match decision.kind.as_str() {
+            "answer" => (ScopeRouteKind::Answer, None, false),
+            "research" => (ScopeRouteKind::Research, None, false),
+            "item" => (ScopeRouteKind::Item, None, false),
+            "status" => (
+                ScopeRouteKind::Status,
+                resolve_scope_route_target(r.item.as_deref(), &req.active_tasks),
+                false,
+            ),
+            "ask" => (
+                ScopeRouteKind::Ask,
+                None,
+                decision.guard == Some("5") && req.active_tasks.len() >= 2,
+            ),
+            "supplement" => {
+                match resolve_scope_route_target(r.item.as_deref(), &req.active_tasks) {
+                    Some(target) => (ScopeRouteKind::Supplement, Some(target), false),
+                    None if req.active_tasks.len() >= 2 => (ScopeRouteKind::Ask, None, true),
+                    None => (ScopeRouteKind::Research, None, false),
+                }
+            }
+            _ => (ScopeRouteKind::Answer, None, false),
+        };
+        let goal = if r.goal.trim().is_empty() {
+            req.text
+        } else {
+            r.goal
+        };
+        Ok(ScopeRouteOutcome {
+            kind,
+            target,
+            title: r.title,
+            goal,
+            reply: r.reply,
+            project: r.project,
+            needs_task_clarify,
+            used_model: true,
+        })
     }
 
     pub async fn route_for_team(

@@ -1510,6 +1510,12 @@ async fn rework_action_falls_back_to_new_item_when_supplement_returns_item_close
         ) -> Result<(), steve_types::ScopeTaskError> {
             self.0.drop_item(ws, item_id, actor).await
         }
+        async fn route_scope_turn(
+            &self,
+            req: steve_flow::ScopeRouteRequest,
+        ) -> Result<steve_flow::ScopeRouteOutcome, steve_flow::ScopeRouteError> {
+            self.0.route_scope_turn(req).await
+        }
     }
 
     let fake = FakeGitHub::start().await.expect("fake github");

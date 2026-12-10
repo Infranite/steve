@@ -8,6 +8,7 @@
 
 pub mod control;
 pub mod disclosure;
+pub mod promote;
 pub mod queue;
 pub mod recovery;
 pub mod resolve;
@@ -18,7 +19,7 @@ pub mod tasks;
 mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ use steve_store::conversation_scopes::ConversationScope;
 use steve_types::{
     DomainEvent, ItemId, Notification, ScopeKind, ScopeSurface, SessionId, WorkEvent,
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::inbound::Inbound;
@@ -87,6 +88,7 @@ pub(crate) struct ActiveTurnSlot {
     pub(crate) cancel: CancellationToken,
     pub(crate) done: CancellationToken,
     pub(crate) dispatching: Arc<AtomicBool>,
+    pub(crate) dispatch_done: Arc<Notify>,
     pub(crate) saw_event_while_dispatching: Arc<AtomicBool>,
 }
 
@@ -94,6 +96,7 @@ pub(crate) struct ActiveTurnSlot {
 /// exits early, or unwinds. Uses `SeqCst` ordering paired with [`ScopeRuntime::defer_if_dispatching`].
 pub(crate) struct DispatchingGuard {
     dispatching: Arc<AtomicBool>,
+    dispatch_done: Arc<Notify>,
     saw_event: Arc<AtomicBool>,
     active: bool,
 }
@@ -103,6 +106,7 @@ impl DispatchingGuard {
     /// deferred itself while dispatch was in flight.
     pub(crate) fn finish_and_take_saw_event(mut self) -> bool {
         self.dispatching.store(false, Ordering::SeqCst);
+        self.dispatch_done.notify_waiters();
         self.active = false;
         self.saw_event.swap(false, Ordering::SeqCst)
     }
@@ -112,6 +116,7 @@ impl Drop for DispatchingGuard {
     fn drop(&mut self) {
         if self.active {
             self.dispatching.store(false, Ordering::SeqCst);
+            self.dispatch_done.notify_waiters();
         }
     }
 }
@@ -298,6 +303,8 @@ pub struct ScopeRuntime {
     in_flight_disclosures: Mutex<HashMap<String, Weak<AtomicBool>>>,
     pub(crate) send_limiters: Mutex<send::TurnSendLimiterCache>,
     pending_task_summaries: Mutex<PendingTaskSummaryCache>,
+    incoming_notifies: Mutex<HashMap<ScopeKey, Weak<Notify>>>,
+    research_promote_delay_ms: AtomicU64,
     active_turns: Mutex<HashMap<ScopeKey, ActiveTurnSlot>>,
     settling_turns: Arc<Mutex<HashSet<String>>>,
     session_cursors: Mutex<SessionCursorCache>,
@@ -314,6 +321,8 @@ impl Default for ScopeRuntime {
             in_flight_disclosures: Mutex::default(),
             send_limiters: Mutex::default(),
             pending_task_summaries: Mutex::default(),
+            incoming_notifies: Mutex::default(),
+            research_promote_delay_ms: AtomicU64::new(steve_types::AUTO_BACKGROUND_RESEARCH_MS),
             active_turns: Mutex::default(),
             settling_turns: Arc::default(),
             session_cursors: Mutex::default(),
@@ -351,6 +360,7 @@ impl ScopeRuntime {
         started_at_ms: i64,
     ) -> (ActiveTurnSlot, DispatchingGuard) {
         let dispatching = Arc::new(AtomicBool::new(true));
+        let dispatch_done = Arc::new(Notify::new());
         let saw_event = Arc::new(AtomicBool::new(false));
         let slot = ActiveTurnSlot {
             turn_id,
@@ -359,6 +369,7 @@ impl ScopeRuntime {
             cancel: CancellationToken::new(),
             done: CancellationToken::new(),
             dispatching: dispatching.clone(),
+            dispatch_done: dispatch_done.clone(),
             saw_event_while_dispatching: saw_event.clone(),
         };
         let key = (ws.to_string(), scope_hash.to_string());
@@ -375,10 +386,59 @@ impl ScopeRuntime {
             slot,
             DispatchingGuard {
                 dispatching,
+                dispatch_done,
                 saw_event,
                 active: true,
             },
         )
+    }
+
+    pub(crate) fn has_active_turn(&self, ws: &str, scope_hash: &str) -> bool {
+        let key = (ws.to_string(), scope_hash.to_string());
+        self.active_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key)
+    }
+
+    /// Registers a per-scope wake handle notified when a subsequent owner turn is queued while a
+    /// foreground `research` turn is active. Prunes expired weak handles before inserting.
+    pub(crate) fn register_incoming_notify(&self, ws: &str, scope_hash: &str) -> Arc<Notify> {
+        let key = (ws.to_string(), scope_hash.to_string());
+        let mut map = self
+            .incoming_notifies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, v| v.strong_count() > 0);
+        let notify = Arc::new(Notify::new());
+        map.insert(key, Arc::downgrade(&notify));
+        notify
+    }
+
+    /// Stores a wake permit on the active research-promotion watcher for `(ws, scope_hash)`, if any.
+    pub(crate) fn notify_incoming(&self, ws: &str, scope_hash: &str) {
+        let key = (ws.to_string(), scope_hash.to_string());
+        let target = {
+            let mut map = self
+                .incoming_notifies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, v| v.strong_count() > 0);
+            map.get(&key).and_then(Weak::upgrade)
+        };
+        if let Some(notify) = target {
+            notify.notify_one();
+        }
+    }
+
+    pub(crate) fn research_promote_delay(&self) -> Duration {
+        Duration::from_millis(self.research_promote_delay_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_research_promote_delay(&self, delay: Duration) {
+        let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.research_promote_delay_ms.store(ms, Ordering::Relaxed);
     }
 
     pub(crate) fn release_active_turn(
@@ -832,6 +892,16 @@ pub(crate) fn record_turn_terminal(outcome: &'static str, started_at_ms: i64, fi
         "outcome" => outcome,
     )
     .record(elapsed_secs);
+}
+
+pub(crate) fn record_route(kind: &'static str, origin: &'static str) {
+    metrics::counter!(
+        "steve_scope_route_total",
+        "surface" => SURFACE_CHANNEL,
+        "kind" => kind,
+        "origin" => origin,
+    )
+    .increment(1);
 }
 
 pub(crate) fn record_disclosure_verdict(stage: &'static str, verdict: &'static str) {
